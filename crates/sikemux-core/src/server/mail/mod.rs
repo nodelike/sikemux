@@ -939,10 +939,15 @@ async fn tool_send(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
     let agent_id = crate::server::caller::agent_of(request, "mail_send")?;
     let account = resolve_account(core, str_param(&request.params, "account"))?;
 
-    // 1. Lethal-Trifecta egress taint gate (cannot be bypassed).
-    core.space()
-        .taint()
-        .check_egress(&agent_id, &format!("mail_send ({})", account.alias))?;
+    // 1. Hard-block ExternalChatTaint and Vault/secret leaks; route ordinary untrusted/tainted
+    //    sends through the mandatory human approval card tagged with taint provenance.
+    let vault_secrets = core.agent_vault().sensitive_secret_tokens();
+    core.space().taint().check_mail_egress(
+        &agent_id,
+        &format!("mail_send ({})", account.alias),
+        &request.params,
+        &vault_secrets,
+    )?;
 
     // 2. Home/Work and cross-Org Space boundary guard.
     check_account_space_boundary(core, Some(&agent_id), &account)?;
@@ -1037,7 +1042,9 @@ async fn tool_send(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
                     "{reason}. Retry after {retry_after_secs}s or ask the person to adjust OutboundBudget."
                 ));
             }
-            sikemux_repo::server::attention::OutboundDecision::Bundle { release_at, reason } => {
+            sikemux_repo::server::attention::OutboundDecision::Bundle { release_at, reason }
+                if !core.space().taint().state(&agent_id).read_untrusted =>
+            {
                 let bundle =
                     core.attention()
                         .queue_bundle(sikemux_repo::server::attention::StoredBundle {
@@ -1066,7 +1073,8 @@ async fn tool_send(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
                 }));
             }
             sikemux_repo::server::attention::OutboundDecision::Allow
-            | sikemux_repo::server::attention::OutboundDecision::Hold { .. } => {}
+            | sikemux_repo::server::attention::OutboundDecision::Hold { .. }
+            | sikemux_repo::server::attention::OutboundDecision::Bundle { .. } => {}
         }
     }
 

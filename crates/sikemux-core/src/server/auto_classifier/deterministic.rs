@@ -69,8 +69,13 @@ pub(crate) fn evaluate_deterministic(
         };
     }
 
-    // 3b. ExternalChatTaint hard-denies outbound egress, file writes, browser, and external surfaces.
+    // 3b. ExternalChatTaint hard-denies outbound egress, file writes, browser, and external surfaces,
+    //     except verified same-org read-only inspection plugins (`plugin.read.*`).
+    let same_org_readonly_plugin = candidate.taint.external_chat_same_org_readonly
+        && candidate.action.starts_with("plugin.read.")
+        && candidate.reversible == Reversibility::Reversible;
     if candidate.taint.external_chat
+        && !same_org_readonly_plugin
         && (is_external_egress_or_mutation(candidate)
             || matches!(
                 candidate.surface,

@@ -24,7 +24,8 @@ use super::dream::store::verify_org_partition;
 use super::index::build_fts_query;
 use super::person::run;
 use super::sources::{
-    ingest_source, read_source_window, resolve_project_source_scopes,
+    ingest_source, read_source_window, read_source_window_in_scopes,
+    resolve_bound_project_source_scopes, resolve_project_source_scopes,
     strip_prompt_smuggling_unicode, IngestSourceRequest, TrustClass,
 };
 use super::{PERSONAL, SPACE_PREFIX};
@@ -2000,6 +2001,43 @@ pub(crate) async fn tool_read_source(
             .map(str::to_owned)
             .or(parsed_anchor);
         let window_chars = input.window_chars.unwrap_or(3_600);
+
+        if let Some(ext_taint) = core.space().taint().external_chat(&agent) {
+            if !crate::server::peer_a2a::is_verified_same_org_a2a_consult(&core, &ext_taint)
+                || !crate::server::space::taint::is_folder_within(&project, &ext_taint.bound_folder)
+            {
+                return Err(
+                    "Blocked by external A2A ChatTaint sandbox: `research.read.source` is hard-blocked outside verified same-org bound-project consults."
+                        .into(),
+                );
+            }
+            let bound_scopes = resolve_bound_project_source_scopes(&core, &project);
+            return match read_source_window_in_scopes(
+                &core,
+                &source_id,
+                &bound_scopes,
+                anchor.as_deref(),
+                input.char_offset,
+                window_chars,
+                Some(&agent),
+            )? {
+                Some(win) => Ok(json!({
+                    "sourceId": win.source_id,
+                    "sourceRef": win.source_ref,
+                    "title": win.title,
+                    "trustClass": win.trust_class.as_str(),
+                    "untrusted": win.trust_class.is_untrusted(),
+                    "anchor": win.anchor,
+                    "charStart": win.char_start,
+                    "charEnd": win.char_end,
+                    "totalChars": win.total_chars,
+                    "text": format_window_text(&win),
+                })),
+                None => Err(format!(
+                    "Blocked by external A2A ChatTaint sandbox: source `{source_id}` is not in the bound project's research scope."
+                )),
+            };
+        }
 
         let mut candidate_orgs = Vec::new();
         for (_, org) in resolve_project_source_scopes(&core, &project) {

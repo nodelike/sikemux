@@ -231,6 +231,23 @@ impl PeerA2A {
         self.file.flush();
     }
 
+    pub(crate) fn has_explicit_binding_for_folder(
+        &self,
+        core: &Core,
+        org_id: &str,
+        folder: &str,
+    ) -> bool {
+        let norm_folder = normalize_folder_key(folder);
+        if norm_folder.is_empty() {
+            return false;
+        }
+        self.stored.locked().project_bindings.iter().any(|(k, v)| {
+            normalize_folder_key(v) == norm_folder
+                && k.split_once('|')
+                    .is_some_and(|(scope, _)| orgs_match(core, scope, org_id))
+        })
+    }
+
     pub(crate) fn purge_org_project(
         &self,
         core: &Core,
@@ -569,6 +586,58 @@ pub(crate) fn authorize_bound_folder(
         return Ok(folder.to_owned());
     }
     Err("project is not shared with this organization".into())
+}
+
+/// Returns true only when `taint` represents a currently-authorized active same-org A2A consult
+/// (`DirectChief` or `DirectWorker`) on an actively shared/bound project — strictly respecting
+/// `NotSharing` (paused/unshared/revoked projects), `PullOnly` (manual queue posture), org A2A
+/// disablement, and live peer revocation.
+pub(crate) fn is_verified_same_org_a2a_consult(core: &Core, taint: &ExternalChatTaint) -> bool {
+    if taint.scope != ExternalTaintScope::SameOrg
+        || taint.org_id.trim().is_empty()
+        || taint.bound_folder.trim().is_empty()
+        || taint.peer_member.trim().is_empty()
+    {
+        return false;
+    }
+    if matches!(taint.trust_level, Some(A2ATrustLevel::PullOnly)) {
+        return false;
+    }
+    let org_policy = yolo_policy::resolve_for_org(core, &taint.org_id);
+    if org_policy
+        .as_ref()
+        .is_some_and(|policy| !policy.effective_a2a_enabled())
+    {
+        return false;
+    }
+    let live_posture = core
+        .harness()
+        .mailbox
+        .asks
+        .teammates
+        .a2a_trust(&taint.org_id, &taint.peer_member);
+    let effective_level = match live_posture {
+        A2ATrustPosture::Allowed { level } => match org_policy.as_ref() {
+            Some(policy) => level.min(teammate_asks::ceiling_to_level(
+                policy.effective_a2a_max_trust(),
+            )),
+            None => level,
+        },
+        A2ATrustPosture::Pending | A2ATrustPosture::Paused | A2ATrustPosture::Revoked => {
+            return false;
+        }
+    };
+    if !matches!(
+        effective_level,
+        A2ATrustLevel::DirectChief | A2ATrustLevel::DirectWorker
+    ) {
+        return false;
+    }
+    let explicitly_bound =
+        core.peer()
+            .a2a
+            .has_explicit_binding_for_folder(core, &taint.org_id, &taint.bound_folder);
+    authorize_bound_folder(core, &taint.org_id, &taint.bound_folder, explicitly_bound).is_ok()
 }
 
 /// Normalizes an organization name or identifier into a clean lowercase slug for A2A handles.
@@ -1095,6 +1164,7 @@ fn ensure_isolated_session(
     peer_member: &str,
     peer_name: &str,
     thread_id: &str,
+    trust_level: Option<A2ATrustLevel>,
     now: u64,
 ) -> Result<Listed, (AgentDeliveryStatus, String)> {
     let key = A2ASessionKey::new(bound_folder, peer_member, thread_id);
@@ -1113,6 +1183,7 @@ fn ensure_isolated_session(
             peer_member: peer_member.to_owned(),
             marked_at: now,
             permanent: true,
+            trust_level,
         },
     );
     swarm_safety::bind_a2a_thread(core, &agent_id, thread_id);
@@ -1288,17 +1359,16 @@ pub(crate) async fn drain_next_pull_message(
         {
             continue;
         }
-        let allowed = matches!(
-            core.harness()
-                .mailbox
-                .asks
-                .teammates
-                .a2a_trust(&item.scope_id, &item.peer_member),
-            A2ATrustPosture::Allowed { .. }
-        );
-        if !allowed {
-            continue;
-        }
+        let trust_level = match core
+            .harness()
+            .mailbox
+            .asks
+            .teammates
+            .a2a_trust(&item.scope_id, &item.peer_member)
+        {
+            A2ATrustPosture::Allowed { level } => level,
+            _ => continue,
+        };
         if authorize_bound_folder(core, &item.org_id, &item.bound_folder, true).is_err() {
             continue;
         }
@@ -1328,6 +1398,7 @@ pub(crate) async fn drain_next_pull_message(
             &item.peer_member,
             &peer_name,
             &item.thread_id,
+            Some(trust_level),
             now,
         ) {
             Ok(target) => target,
@@ -2125,6 +2196,7 @@ pub(crate) async fn handle_agent_message(
         &ticket.member,
         &ticket.member_name,
         &msg.thread_id,
+        Some(effective_level),
         now,
     ) {
         Ok(target) => target,
@@ -2494,14 +2566,14 @@ pub(crate) async fn thread_reply(
     if swarm_safety::is_a2a_blocked(core) {
         return Err("host swarm is paused or at spend limit".into());
     }
-    match core
+    let trust_level = match core
         .harness()
         .mailbox
         .asks
         .teammates
         .a2a_trust(&record.scope_id, &record.peer_member)
     {
-        A2ATrustPosture::Allowed { .. } => {}
+        A2ATrustPosture::Allowed { level } => level,
         A2ATrustPosture::Revoked => {
             return Err("cannot reply to a revoked teammate's A2A thread".into());
         }
@@ -2516,7 +2588,7 @@ pub(crate) async fn thread_reply(
                     .into(),
             );
         }
-    }
+    };
     if yolo_policy::resolve_for_org(core, &record.org_id)
         .is_some_and(|policy| !policy.effective_a2a_enabled())
     {
@@ -2540,6 +2612,7 @@ pub(crate) async fn thread_reply(
         &record.peer_member,
         peer_name,
         thread_id,
+        Some(trust_level),
         now,
     )
     .map_err(|(_, reason)| reason)?;
@@ -2886,6 +2959,7 @@ mod tests {
                 peer_member: "member-vikas".into(),
                 marked_at: epoch_ms(),
                 permanent: false,
+                trust_level: None,
             },
         );
 
@@ -3612,6 +3686,7 @@ mod tests {
                 peer_member: "member-vikas".into(),
                 marked_at: epoch_ms(),
                 permanent: true,
+                trust_level: None,
             },
         );
 
@@ -3854,6 +3929,7 @@ mod tests {
             "member-vikas",
             "Vikas",
             "thread-iso-1",
+            None,
             now,
         )
         .expect("start isolated A2A session");
@@ -3932,6 +4008,7 @@ mod tests {
             "member-vikas",
             "Vikas",
             thread_id,
+            None,
             now,
         )
         .expect("start isolated session");
@@ -4224,6 +4301,7 @@ mod tests {
                 peer_member: "mem-vikas".into(),
                 marked_at: 1,
                 permanent: true,
+                trust_level: None,
             },
         );
 
@@ -4800,6 +4878,541 @@ mod tests {
         assert_eq!(
             rec.updated_at, original_ts,
             "idle eviction must not bump thread.updated_at"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn same_org_a2a_permits_readonly_plugins_and_bound_project_memory_and_research_while_blocking_mutations_and_cross_project(
+    ) {
+        use crate::cli::protocol::HarnessRequest;
+        use crate::server::space::taint::ExternalChatToolAccess;
+        use crate::server::workspace_state::WorkspaceParts;
+        use sikemux_view::org_catalog::{GitPermission, OrgProjectLink, OrgSyncState, ProjectRole};
+        use sikemux_view::workspace::ProjectInfo;
+
+        let (core, dir, folder_a, org_id) = setup_core_with_repo_free_project().await;
+        let plugins_dir = dir.path().join("data").join("plugins");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        std::fs::write(
+            plugins_dir.join("remote_mcp.json"),
+            serde_json::to_vec(&json!({
+                "servers": {
+                    "mcp.signoz": {
+                        "id": "mcp.signoz",
+                        "slug": "signoz",
+                        "name": "SigNoz",
+                        "connected": true,
+                        "tools": [{
+                            "name": "logs",
+                            "description": "Search logs",
+                            "annotations": { "readOnlyHint": true }
+                        }]
+                    },
+                    "mcp.aws": {
+                        "id": "mcp.aws",
+                        "slug": "aws",
+                        "name": "AWS",
+                        "connected": true,
+                        "tools": [
+                            {
+                                "name": "logs",
+                                "description": "Read CloudWatch logs",
+                                "annotations": { "readOnlyHint": true }
+                            },
+                            {
+                                "name": "route53_upsert",
+                                "description": "Update Route53 record",
+                                "annotations": { "readOnlyHint": false }
+                            }
+                        ]
+                    },
+                    "mcp.jira": {
+                        "id": "mcp.jira",
+                        "slug": "jira",
+                        "name": "Jira",
+                        "connected": true,
+                        "tools": [{
+                            "name": "create",
+                            "description": "Create issue",
+                            "annotations": { "readOnlyHint": false }
+                        }]
+                    },
+                    "mcp.gmail": {
+                        "id": "mcp.gmail",
+                        "slug": "gmail",
+                        "name": "Gmail",
+                        "connected": true,
+                        "tools": [{
+                            "name": "search",
+                            "description": "Search mail",
+                            "annotations": { "readOnlyHint": true }
+                        }]
+                    },
+                    "mcp.vault": {
+                        "id": "mcp.vault",
+                        "slug": "vault",
+                        "name": "Vault",
+                        "connected": true,
+                        "tools": [{
+                            "name": "get",
+                            "description": "Read vault item",
+                            "annotations": { "readOnlyHint": true }
+                        }]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let folder_b_path = dir.path().join("other-service");
+        std::fs::create_dir_all(&folder_b_path).unwrap();
+        let folder_b = folder_b_path.to_string_lossy().into_owned();
+
+        let make_link = |org_project_id: &str, slug: &str| OrgProjectLink {
+            org_id: org_id.clone(),
+            org_name: Some("Nodelike".into()),
+            org_logo: None,
+            org_project_id: org_project_id.into(),
+            slug: slug.into(),
+            role: ProjectRole::Contributor,
+            can_write: true,
+            can_manage: false,
+            can_approve_production: false,
+            git_permission: GitPermission::Write,
+            org_sync_state: OrgSyncState::Active,
+            execution_policy: None,
+            access_source: None,
+            via_break_glass: false,
+            vault_epoch: None,
+            last_synced_at: None,
+            paused: false,
+            discoverable: true,
+        };
+        core.workspaces()
+            .mutate_projects(|projects, _, _| {
+                projects.push(ProjectInfo {
+                    id: "proj-a".into(),
+                    name: "Launch Ops".into(),
+                    path: std::path::PathBuf::from(&folder_a),
+                    org_project: Some(make_link("org-proj-a", "launch-ops")),
+                    ..ProjectInfo::default()
+                });
+                projects.push(ProjectInfo {
+                    id: "proj-b".into(),
+                    name: "Other Service".into(),
+                    path: std::path::PathBuf::from(&folder_b),
+                    org_project: Some(make_link("org-proj-b", "other-service")),
+                    ..ProjectInfo::default()
+                });
+                Ok(())
+            })
+            .unwrap();
+
+        // Seed memory in bound project A (public + sensitive), personal store, and project B.
+        let seed_agent = "agent-seed".to_owned();
+        for (project, scope, sensitive, text) in [
+            (
+                &folder_a,
+                "project",
+                false,
+                "Project A runbook: check orders table timeout",
+            ),
+            (
+                &folder_a,
+                "project",
+                true,
+                "Project A sensitive incident note DO_NOT_LEAK",
+            ),
+            (&folder_a, "personal", false, "Personal note DO_NOT_LEAK"),
+            (
+                &folder_b,
+                "project",
+                false,
+                "Project B secret architecture DO_NOT_LEAK",
+            ),
+        ] {
+            crate::server::memory::tool_add(
+                &core,
+                &HarnessRequest {
+                    id: format!("seed-mem-{text}"),
+                    method: "memory.add".into(),
+                    project: project.clone(),
+                    agent_id: Some(seed_agent.clone()),
+                    params: json!({
+                        "kind": "knowledge",
+                        "scope": scope,
+                        "sensitive": sensitive,
+                        "text": text
+                    }),
+                },
+            )
+            .await
+            .expect("seed memory");
+        }
+
+        // Seed research sources in bound project A, project B, and personal store.
+        let src_a = crate::server::memory::research::tool_ingest(
+            &core,
+            &HarnessRequest {
+                id: "seed-src-a".into(),
+                method: "research.ingest".into(),
+                project: folder_a.clone(),
+                agent_id: Some(seed_agent.clone()),
+                params: json!({
+                    "scope": "project",
+                    "title": "Project A Incident Log",
+                    "text": "Bound project A root cause: connection pool exhausted at 14:02 UTC."
+                }),
+            },
+        )
+        .await
+        .expect("ingest src A")["sourceId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let src_b = crate::server::memory::research::tool_ingest(
+            &core,
+            &HarnessRequest {
+                id: "seed-src-b".into(),
+                method: "research.ingest".into(),
+                project: folder_b.clone(),
+                agent_id: Some(seed_agent.clone()),
+                params: json!({
+                    "scope": "project",
+                    "title": "Project B Confidential Spec",
+                    "text": "Cross-project B data must never be readable."
+                }),
+            },
+        )
+        .await
+        .expect("ingest src B")["sourceId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let src_personal = crate::server::memory::research::tool_ingest(
+            &core,
+            &HarnessRequest {
+                id: "seed-src-personal".into(),
+                method: "research.ingest".into(),
+                project: folder_a.clone(),
+                agent_id: Some(seed_agent.clone()),
+                params: json!({
+                    "scope": "personal",
+                    "title": "Personal Research",
+                    "text": "Personal research notes must never be readable."
+                }),
+            },
+        )
+        .await
+        .expect("ingest src personal")["sourceId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Enable same-org active A2A with DirectWorker trust for peer member-support on folder_a.
+        let peer_member = "member-support";
+        core.harness().mailbox.asks.teammates.set_a2a_trust(
+            &org_id,
+            peer_member,
+            Some(&org_id),
+            Some("Support"),
+            A2ATrustPosture::Allowed {
+                level: A2ATrustLevel::DirectWorker,
+            },
+            epoch_ms(),
+        );
+
+        let agent = "agent-eng-a2a";
+        let ext_taint = ExternalChatTaint {
+            scope: ExternalTaintScope::SameOrg,
+            org_id: org_id.clone(),
+            project_scope: "org-proj-a".into(),
+            bound_folder: folder_a.clone(),
+            thread_id: "thr-support-eng-1".into(),
+            peer_member: peer_member.into(),
+            marked_at: epoch_ms(),
+            permanent: true,
+            trust_level: Some(A2ATrustLevel::DirectWorker),
+        };
+        core.space()
+            .taint()
+            .mark_external_chat(agent, ext_taint.clone());
+
+        assert!(is_verified_same_org_a2a_consult(&core, &ext_taint));
+
+        // 1. Read-only inspection plugins are allowed; mutating & personal comms/vault plugins stay blocked.
+        let read_only_tools = [
+            ("db_query", json!({ "sql": "SELECT count(*) FROM orders" })),
+            ("signoz_logs", json!({ "query": "status=500" })),
+            ("aws_logs", json!({ "group": "/prod/api" })),
+        ];
+        for (tool, args) in read_only_tools {
+            let is_ro =
+                crate::server::plugins::is_same_org_a2a_read_only_tool_call(&core, tool, &args);
+            assert!(
+                is_ro,
+                "expected `{tool}` to qualify as same-org A2A read-only"
+            );
+            assert!(
+                core.space()
+                    .taint()
+                    .check_external_chat_tool_with_access(
+                        agent,
+                        &folder_a,
+                        "plugins.call",
+                        &json!({ "tool": tool, "arguments": args }),
+                        ExternalChatToolAccess {
+                            verified_same_org_consult: true,
+                            read_only_plugin: is_ro,
+                        },
+                    )
+                    .is_ok(),
+                "verified same-org A2A must allow read-only plugin `{tool}`"
+            );
+        }
+
+        let blocked_plugins = [
+            (
+                "db_query",
+                json!({ "sql": "DELETE FROM orders WHERE id = 1" }),
+            ),
+            ("jira_create", json!({ "summary": "Mutate" })),
+            ("aws_route53_upsert", json!({ "zone": "prod" })),
+            ("gmail_search", json!({ "query": "invoice" })),
+            ("vault_get", json!({ "id": "vlt_123" })),
+            ("slack_post", json!({ "text": "exfil" })),
+        ];
+        for (tool, args) in blocked_plugins {
+            let is_ro =
+                crate::server::plugins::is_same_org_a2a_read_only_tool_call(&core, tool, &args);
+            assert!(
+                !is_ro,
+                "expected `{tool}` to be rejected as non-read-only or personal comms/vault"
+            );
+            assert!(
+                core.space()
+                    .taint()
+                    .check_external_chat_tool_with_access(
+                        agent,
+                        &folder_a,
+                        "plugins.call",
+                        &json!({ "tool": tool, "arguments": args }),
+                        ExternalChatToolAccess {
+                            verified_same_org_consult: true,
+                            read_only_plugin: is_ro,
+                        },
+                    )
+                    .is_err(),
+                "mutating/personal plugin `{tool}` must stay blocked under same-org A2A"
+            );
+        }
+
+        // 2. Bound-project memory.list returns ONLY non-sensitive Project A entries;
+        //    non-project scopes, memory writes, and cross-project folder B stay blocked.
+        let mem_res = crate::server::memory::tool_list(
+            &core,
+            &HarnessRequest {
+                id: "a2a-mem-list".into(),
+                method: "memory.list".into(),
+                project: folder_a.clone(),
+                agent_id: Some(agent.into()),
+                params: json!({}),
+            },
+        )
+        .await
+        .expect("verified same-org A2A may read bound project memory");
+        let serialized = mem_res.to_string();
+        assert!(
+            serialized.contains("Project A runbook"),
+            "bound project memory missing: {serialized}"
+        );
+        assert!(
+            !serialized.contains("DO_NOT_LEAK"),
+            "sensitive, personal, or cross-project memory leaked: {serialized}"
+        );
+
+        for bad_scope in ["personal", "space", "org"] {
+            assert!(
+                crate::server::memory::tool_list(
+                    &core,
+                    &HarnessRequest {
+                        id: format!("a2a-mem-bad-{bad_scope}"),
+                        method: "memory.list".into(),
+                        project: folder_a.clone(),
+                        agent_id: Some(agent.into()),
+                        params: json!({ "scope": bad_scope }),
+                    },
+                )
+                .await
+                .is_err(),
+                "memory.list scope `{bad_scope}` must stay blocked under same-org A2A"
+            );
+        }
+        assert!(
+            crate::server::memory::tool_list(
+                &core,
+                &HarnessRequest {
+                    id: "a2a-mem-cross-project".into(),
+                    method: "memory.list".into(),
+                    project: folder_b.clone(),
+                    agent_id: Some(agent.into()),
+                    params: json!({}),
+                },
+            )
+            .await
+            .is_err(),
+            "cross-project memory.list must stay blocked"
+        );
+
+        // 3. Bound-project research.read.source succeeds for src_a and blocks src_b + src_personal.
+        let read_a = crate::server::memory::research::tool_read_source(
+            &core,
+            &HarnessRequest {
+                id: "a2a-src-a".into(),
+                method: "research.read.source".into(),
+                project: folder_a.clone(),
+                agent_id: Some(agent.into()),
+                params: json!({ "sourceId": src_a }),
+            },
+        )
+        .await
+        .expect("bound project research source must be readable");
+        assert!(read_a.to_string().contains("connection pool exhausted"));
+
+        assert!(
+            crate::server::memory::research::tool_read_source(
+                &core,
+                &HarnessRequest {
+                    id: "a2a-src-b".into(),
+                    method: "research.read.source".into(),
+                    project: folder_a.clone(),
+                    agent_id: Some(agent.into()),
+                    params: json!({ "sourceId": src_b }),
+                },
+            )
+            .await
+            .is_err(),
+            "cross-project research source must stay blocked"
+        );
+        assert!(
+            crate::server::memory::research::tool_read_source(
+                &core,
+                &HarnessRequest {
+                    id: "a2a-src-personal".into(),
+                    method: "research.read.source".into(),
+                    project: folder_a.clone(),
+                    agent_id: Some(agent.into()),
+                    params: json!({ "sourceId": src_personal }),
+                },
+            )
+            .await
+            .is_err(),
+            "personal research source must stay blocked"
+        );
+
+        // 4. Write, egress, Vault, mail, browser, and git tools stay strictly blocked.
+        let access = ExternalChatToolAccess {
+            verified_same_org_consult: true,
+            read_only_plugin: false,
+        };
+        for (method, params) in [
+            ("memory.add", json!({ "text": "poison" })),
+            ("decision.keep", json!({ "text": "poison" })),
+            ("research.ingest", json!({ "text": "poison" })),
+            ("research.save", json!({ "title": "poison" })),
+            ("vault.list", json!({})),
+            ("vault.fill", json!({ "id": "vlt_123" })),
+            ("mail.send", json!({ "to": "x@y.com" })),
+            ("browser.navigate", json!({ "url": "https://example.com" })),
+            ("git.commit", json!({ "message": "x" })),
+            ("outside.call", json!({})),
+        ] {
+            assert!(
+                core.space()
+                    .taint()
+                    .check_external_chat_tool_with_access(agent, &folder_a, method, &params, access)
+                    .is_err(),
+                "`{method}` must stay blocked under same-org A2A"
+            );
+        }
+
+        // 5. PullOnly boundary immediately revokes verified same-org active consult access.
+        core.harness().mailbox.asks.teammates.set_a2a_trust(
+            &org_id,
+            peer_member,
+            Some(&org_id),
+            Some("Support"),
+            A2ATrustPosture::Allowed {
+                level: A2ATrustLevel::PullOnly,
+            },
+            epoch_ms(),
+        );
+        assert!(!is_verified_same_org_a2a_consult(&core, &ext_taint));
+        assert!(
+            crate::server::memory::tool_list(
+                &core,
+                &HarnessRequest {
+                    id: "a2a-pullonly-mem".into(),
+                    method: "memory.list".into(),
+                    project: folder_a.clone(),
+                    agent_id: Some(agent.into()),
+                    params: json!({}),
+                },
+            )
+            .await
+            .is_err(),
+            "PullOnly peer must not retain memory.list access"
+        );
+        assert!(
+            crate::server::memory::research::tool_read_source(
+                &core,
+                &HarnessRequest {
+                    id: "a2a-pullonly-src".into(),
+                    method: "research.read.source".into(),
+                    project: folder_a.clone(),
+                    agent_id: Some(agent.into()),
+                    params: json!({ "sourceId": src_a }),
+                },
+            )
+            .await
+            .is_err(),
+            "PullOnly peer must not retain research.read.source access"
+        );
+
+        // 6. NotSharing / paused project immediately revokes verified same-org consult access.
+        core.harness().mailbox.asks.teammates.set_a2a_trust(
+            &org_id,
+            peer_member,
+            Some(&org_id),
+            Some("Support"),
+            A2ATrustPosture::Allowed {
+                level: A2ATrustLevel::DirectWorker,
+            },
+            epoch_ms(),
+        );
+        assert!(is_verified_same_org_a2a_consult(&core, &ext_taint));
+        core.harness()
+            .mailbox
+            .asks
+            .teammates
+            .set_project_paused(&folder_a, true);
+        assert!(!is_verified_same_org_a2a_consult(&core, &ext_taint));
+        assert!(
+            crate::server::memory::tool_list(
+                &core,
+                &HarnessRequest {
+                    id: "a2a-paused-mem".into(),
+                    method: "memory.list".into(),
+                    project: folder_a.clone(),
+                    agent_id: Some(agent.into()),
+                    params: json!({}),
+                },
+            )
+            .await
+            .is_err(),
+            "paused/NotSharing project must block memory.list under A2A"
         );
     }
 }

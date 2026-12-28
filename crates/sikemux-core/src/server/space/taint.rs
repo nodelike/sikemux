@@ -40,6 +40,16 @@ pub(crate) struct ExternalChatTaint {
     pub(crate) marked_at: u64,
     #[serde(default)]
     pub(crate) permanent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) trust_level: Option<sikemux_view::peer_a2a::A2ATrustLevel>,
+}
+
+/// Live authorization context computed by core before checking an `ExternalChatTaint` tool call.
+/// Defaults to fail-closed (`false` / `false`) when omitted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExternalChatToolAccess {
+    pub(crate) verified_same_org_consult: bool,
+    pub(crate) read_only_plugin: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,7 +118,7 @@ impl TaintRegistry {
         let mut sessions = self.sessions.locked();
         let entry = sessions.entry(agent_id.to_owned()).or_default();
         entry.read_private = true;
-        if source.starts_with("vault:") {
+        if source.starts_with("vault:") || source.starts_with("vault_") {
             entry.read_personal_vault = true;
         }
         push_unique(&mut entry.private_sources, source);
@@ -419,12 +429,30 @@ impl TaintRegistry {
 
     /// Mechanical Internal-only ceiling enforced on every MCP tool dispatch while `agent_id`
     /// carries an active `ExternalChatTaint`.
+    #[cfg(test)]
     pub(crate) fn check_external_chat_tool(
         &self,
         agent_id: &str,
         request_project: &str,
         method: &str,
         params: &serde_json::Value,
+    ) -> Result<(), String> {
+        self.check_external_chat_tool_with_access(
+            agent_id,
+            request_project,
+            method,
+            params,
+            ExternalChatToolAccess::default(),
+        )
+    }
+
+    pub(crate) fn check_external_chat_tool_with_access(
+        &self,
+        agent_id: &str,
+        request_project: &str,
+        method: &str,
+        params: &serde_json::Value,
+        access: ExternalChatToolAccess,
     ) -> Result<(), String> {
         let Some(taint) = self.external_chat(agent_id) else {
             if agent_id.starts_with("a2a-") {
@@ -434,9 +462,9 @@ impl TaintRegistry {
             }
             return Ok(());
         };
-        let bound = normalize_folder(&taint.bound_folder);
-        let req_folder = normalize_folder(request_project);
-        if !req_folder.is_empty() && !folder_within(req_folder, bound) {
+        if !request_project.trim().is_empty()
+            && !is_folder_within(request_project, &taint.bound_folder)
+        {
             return Err(format!(
                 "Blocked by external A2A ChatTaint sandbox: tool `{method}` targets project outside bound project."
             ));
@@ -460,13 +488,47 @@ impl TaintRegistry {
                     .into(),
             );
         }
-        if matches!(
-            method,
-            "memory.list" | "memory.add" | "memory.update" | "decision.keep"
-        ) {
+        if matches!(method, "memory.add" | "memory.update" | "decision.keep") {
             return Err(format!(
-                "Blocked by external A2A ChatTaint sandbox: `{method}` (personal memory / org rules) is hard-blocked during external peer turns."
+                "Blocked by external A2A ChatTaint sandbox: `{method}` (memory/rule writes) is hard-blocked during external peer turns."
             ));
+        }
+        if method == "memory.list" {
+            if !access.verified_same_org_consult {
+                return Err(
+                    "Blocked by external A2A ChatTaint sandbox: `memory.list` is hard-blocked outside verified same-org A2A consults."
+                        .into(),
+                );
+            }
+            let scope = params
+                .get("scope")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .unwrap_or("all");
+            if !matches!(scope, "" | "all" | "project") {
+                return Err(format!(
+                    "Blocked by external A2A ChatTaint sandbox: `memory.list` scope `{scope}` is hard-blocked during external peer turns; only bound-project memory is permitted."
+                ));
+            }
+            return Ok(());
+        }
+        if method == "research.read.source" {
+            if !access.verified_same_org_consult {
+                return Err(
+                    "Blocked by external A2A ChatTaint sandbox: `research.read.source` is hard-blocked outside verified same-org A2A consults."
+                        .into(),
+                );
+            }
+            return Ok(());
+        }
+        if method == "plugins.call" {
+            if access.verified_same_org_consult && access.read_only_plugin {
+                return Ok(());
+            }
+            return Err(
+                "Blocked by external A2A ChatTaint sandbox: `plugins.call` is restricted to verified read-only inspection plugins during same-org A2A consults."
+                    .into(),
+            );
         }
         if method.starts_with("browser.")
             || method.starts_with("outside.")
@@ -479,8 +541,7 @@ impl TaintRegistry {
             || method.starts_with("research.")
             || matches!(
                 method,
-                "plugins.call"
-                    | "plugins.signin"
+                "plugins.signin"
                     | "skills.manage"
                     | "page.share"
                     | "bug.report"
@@ -556,11 +617,10 @@ impl TaintRegistry {
                 .map(normalize_folder)
                 .filter(|p| !p.is_empty())
             {
-                if !folder_within(target_project, bound) {
-                    return Err(
-                        "Blocked by external A2A ChatTaint sandbox: `agent.send` cannot target another project outside the bound project."
-                            .into(),
-                    );
+                if !is_folder_within(target_project, &taint.bound_folder) {
+                    return Err(format!(
+                        "Blocked by external A2A ChatTaint sandbox: `{method}` cannot target another project outside the bound project."
+                    ));
                 }
             }
             if params
@@ -680,7 +740,18 @@ impl TaintRegistry {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn check_navigate(&self, agent_id: &str, url: &str) -> Result<(), String> {
+        self.check_navigate_with_vault(agent_id, url, &[], &[])
+    }
+
+    pub(crate) fn check_navigate_with_vault(
+        &self,
+        agent_id: &str,
+        url: &str,
+        vault_domains: &[String],
+        vault_secret_tokens: &[String],
+    ) -> Result<(), String> {
         let state = self.state(agent_id);
         if state.external_chat.is_some() {
             return Err(format!(
@@ -700,7 +771,41 @@ impl TaintRegistry {
         {
             return Ok(());
         }
+        if is_vault_allowed_navigation_url(url, vault_domains, vault_secret_tokens)? {
+            return Ok(());
+        }
         self.check_egress(agent_id, &format!("external URL `{url}`"))
+    }
+
+    /// Hard-block gate for `mail_send` / `mail_reply`.
+    ///
+    /// - External A2A ChatTaint: always hard-blocked.
+    /// - Personal Vault secret exposure + untrusted taint: always hard-blocked.
+    /// - Outbound payload containing a Vault secret value, `vault:...` blind-fill reference, or
+    ///   detected credential/API key: always hard-blocked.
+    /// - Ordinary untrusted-input / non-Vault Lethal-Trifecta taint: allowed through so `mail_send`
+    ///   routes to its mandatory human approval card with explicit `tainted_egress` provenance.
+    pub(crate) fn check_mail_egress(
+        &self,
+        agent_id: &str,
+        target: &str,
+        params: &serde_json::Value,
+        vault_secret_tokens: &[String],
+    ) -> Result<(), String> {
+        let state = self.state(agent_id);
+        if state.external_chat.is_some() {
+            return Err(format!(
+                "Blocked by external A2A ChatTaint sandbox: outbound network egress to {target} is hard-blocked during external peer turns."
+            ));
+        }
+        if state.read_personal_vault && state.read_untrusted {
+            return Err(format!(
+                "Blocked by Vault secret egress taint: session read Vault secret data ({}) and untrusted input ({}). Outbound {target} is hard-blocked.",
+                state.private_sources.join(", "),
+                state.untrusted_sources.join(", "),
+            ));
+        }
+        check_mail_payload_for_secrets(params, vault_secret_tokens)
     }
 
     pub(crate) fn check_egress(&self, agent_id: &str, target: &str) -> Result<(), String> {
@@ -876,6 +981,24 @@ fn normalize_folder(path: &str) -> &str {
         return trimmed;
     }
     trimmed.trim_end_matches('/')
+}
+
+pub(crate) fn is_folder_within(candidate: &str, bound: &str) -> bool {
+    let cand = normalize_folder(candidate);
+    let bnd = normalize_folder(bound);
+    if folder_within(cand, bnd) {
+        return true;
+    }
+    if cand.is_empty() || bnd.is_empty() {
+        return false;
+    }
+    let (Ok(canon_cand), Ok(canon_bound)) = (
+        sikemux_process::files::real_path(cand),
+        sikemux_process::files::real_path(bnd),
+    ) else {
+        return false;
+    };
+    canon_cand == canon_bound || canon_cand.starts_with(&canon_bound)
 }
 
 fn folder_within(candidate: &str, bound: &str) -> bool {
@@ -1326,6 +1449,322 @@ fn is_two_label_public_or_shared_suffix(suffix: &str) -> bool {
             | "onrender.com"
             | "railway.app"
     )
+}
+
+const MAX_VAULT_NAV_QUERY_LEN: usize = 256;
+const MAX_VAULT_NAV_QUERY_PARAMS: usize = 8;
+const MAX_VAULT_NAV_PARAM_VALUE_LEN: usize = 128;
+const MAX_VAULT_NAV_FRAGMENT_LEN: usize = 256;
+const OPAQUE_EXFIL_PARAM_MIN_LEN: usize = 48;
+
+fn check_mail_payload_for_secrets(
+    params: &serde_json::Value,
+    vault_secret_tokens: &[String],
+) -> Result<(), String> {
+    let mut fields: Vec<&str> = Vec::new();
+    for key in ["subject", "body", "inReplyTo", "references"] {
+        if let Some(s) = params.get(key).and_then(serde_json::Value::as_str) {
+            if !s.trim().is_empty() {
+                fields.push(s);
+            }
+        }
+    }
+    for key in ["to", "cc"] {
+        match params.get(key) {
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => fields.push(s),
+            Some(serde_json::Value::Array(arr)) => {
+                for item in arr {
+                    if let Some(s) = item.as_str().filter(|s| !s.trim().is_empty()) {
+                        fields.push(s);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for text in fields {
+        if contains_vault_blind_fill_ref(text) {
+            return Err(
+                "Blocked mail_send: outbound email payload contains a Vault blind-fill reference (`vault:...`), which cannot be sent over email."
+                    .into(),
+            );
+        }
+        if contains_literal_vault_secret(text, vault_secret_tokens) {
+            return Err(
+                "Blocked mail_send: outbound email payload contains a saved Vault secret value."
+                    .into(),
+            );
+        }
+        if let Some(category) = detect_secret_category(text) {
+            return Err(format!(
+                "Blocked mail_send: outbound email payload appears to contain a secret or credential ({}).",
+                category.as_str()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn contains_vault_blind_fill_ref(text: &str) -> bool {
+    text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`' | ',' | ';'
+            )
+    })
+    .any(|raw| {
+        let candidate = raw.trim_matches(['.', ':', '!', '?']);
+        crate::server::agent_vault::crypto::parse_vault_ref(candidate).is_some()
+    })
+}
+
+fn contains_literal_vault_secret(text: &str, vault_secret_tokens: &[String]) -> bool {
+    vault_secret_tokens
+        .iter()
+        .any(|token| token.chars().count() >= 6 && text.contains(token.as_str()))
+}
+
+/// Checks whether `raw_url` is an HTTPS URL whose host strictly matches a saved Vault entry
+/// (exact host or safe non-public-suffix wildcard, never subdomain spoofing or HTTP) AND carries
+/// no query-string, path, or fragment secret exfiltration payload.
+pub(crate) fn is_vault_allowed_navigation_url(
+    raw_url: &str,
+    vault_domains: &[String],
+    vault_secret_tokens: &[String],
+) -> Result<bool, String> {
+    if vault_domains.is_empty() {
+        return Ok(false);
+    }
+    let Ok(parsed) = url::Url::parse(raw_url.trim()) else {
+        return Ok(false);
+    };
+    if parsed.scheme() != "https" {
+        return Ok(false);
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(
+            "Blocked tainted browser navigation: URL embedded credentials are not allowed.".into(),
+        );
+    }
+    if parsed.port().is_some_and(|port| port != 443) {
+        return Ok(false);
+    }
+    let Some(host) = parsed.host_str() else {
+        return Ok(false);
+    };
+    if is_local_host(host) {
+        return Ok(false);
+    }
+    if !vault_domains
+        .iter()
+        .any(|pattern| vault_host_matches(pattern, host))
+    {
+        return Ok(false);
+    }
+    check_tainted_url_for_exfiltration(&parsed, vault_secret_tokens)?;
+    Ok(true)
+}
+
+fn normalize_vault_domain_pattern(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let (wildcard, rest) = match trimmed.strip_prefix("*.") {
+        Some(tail) => (true, tail),
+        None => (false, trimmed.as_str()),
+    };
+    let host = if !wildcard && rest.contains("://") {
+        let parsed = url::Url::parse(rest).ok()?;
+        parsed.host_str()?.trim_end_matches('.').to_owned()
+    } else {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+        if authority.contains('@') {
+            return None;
+        }
+        authority
+            .split(':')
+            .next()
+            .unwrap_or(authority)
+            .trim()
+            .trim_end_matches('.')
+            .to_owned()
+    };
+    if host.is_empty() || host.contains('*') || is_local_host(&host) {
+        return None;
+    }
+    let cleaned = if wildcard {
+        host
+    } else {
+        host.strip_prefix("www.")
+            .filter(|tail| tail.contains('.'))
+            .unwrap_or(&host)
+            .to_owned()
+    };
+    if cleaned.is_empty() || !cleaned.contains('.') {
+        return None;
+    }
+    if wildcard {
+        // Reject overly broad wildcards over bare public or multi-tenant hosting suffixes.
+        let site = registrable_site(&cleaned)?;
+        if cleaned != site && !cleaned.ends_with(&format!(".{site}")) {
+            return None;
+        }
+        Some(format!("*.{cleaned}"))
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn vault_host_matches(saved_pattern: &str, target_host: &str) -> bool {
+    let Some(pattern) = normalize_vault_domain_pattern(saved_pattern) else {
+        return false;
+    };
+    let target = target_host
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if target.is_empty() || is_local_host(&target) {
+        return false;
+    }
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        let matches_suffix = target == suffix || target.ends_with(&format!(".{suffix}"));
+        if !matches_suffix {
+            return false;
+        }
+        return match (registrable_site(&target), registrable_site(suffix)) {
+            (Some(t), Some(s)) => t == s,
+            _ => false,
+        };
+    }
+    if target == pattern {
+        return true;
+    }
+    // Allow `www.<exact>` alias for a saved exact host without matching arbitrary subdomains.
+    target
+        .strip_prefix("www.")
+        .is_some_and(|stripped| stripped == pattern)
+}
+
+fn is_secret_query_param_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "password"
+            | "passwd"
+            | "pwd"
+            | "secret"
+            | "api_key"
+            | "apikey"
+            | "token"
+            | "access_token"
+            | "auth_token"
+            | "auth"
+            | "session"
+            | "session_id"
+            | "sid"
+            | "private_key"
+            | "client_secret"
+            | "bearer"
+            | "jwt"
+            | "credential"
+            | "credentials"
+            | "ssn"
+            | "card_number"
+            | "card"
+            | "cvc"
+            | "cvv"
+            | "totp"
+            | "otp"
+    )
+}
+
+fn looks_like_opaque_exfil_value(val: &str) -> bool {
+    let trimmed = val.trim();
+    if trimmed.len() >= OPAQUE_EXFIL_PARAM_MIN_LEN
+        && !trimmed.contains(char::is_whitespace)
+        && !trimmed.contains('/')
+        && !trimmed.starts_with("http://")
+        && !trimmed.starts_with("https://")
+    {
+        return true;
+    }
+    is_high_entropy_key(trimmed)
+}
+
+fn check_tainted_url_for_exfiltration(
+    parsed: &url::Url,
+    vault_secret_tokens: &[String],
+) -> Result<(), String> {
+    let path = parsed.path();
+    if contains_literal_vault_secret(path, vault_secret_tokens)
+        || detect_secret_category(path).is_some()
+    {
+        return Err(
+            "Blocked tainted browser navigation: URL path appears to contain a secret or credential."
+                .into(),
+        );
+    }
+
+    if let Some(fragment) = parsed.fragment() {
+        if fragment.len() > MAX_VAULT_NAV_FRAGMENT_LEN
+            || contains_literal_vault_secret(fragment, vault_secret_tokens)
+            || detect_secret_category(fragment).is_some()
+        {
+            return Err(
+                "Blocked tainted browser navigation: URL fragment is suspiciously long or contains secret data."
+                    .into(),
+            );
+        }
+    }
+
+    if let Some(raw_query) = parsed.query() {
+        if raw_query.len() > MAX_VAULT_NAV_QUERY_LEN {
+            return Err(format!(
+                "Blocked tainted browser navigation: URL query string exceeds {MAX_VAULT_NAV_QUERY_LEN} bytes while session is tainted."
+            ));
+        }
+        if contains_literal_vault_secret(raw_query, vault_secret_tokens)
+            || detect_secret_category(raw_query).is_some()
+        {
+            return Err(
+                "Blocked tainted browser navigation: URL query string appears to contain a secret or credential."
+                    .into(),
+            );
+        }
+        let mut param_count = 0usize;
+        for (key, value) in parsed.query_pairs() {
+            param_count += 1;
+            if param_count > MAX_VAULT_NAV_QUERY_PARAMS {
+                return Err(format!(
+                    "Blocked tainted browser navigation: URL carries more than {MAX_VAULT_NAV_QUERY_PARAMS} query parameters while session is tainted."
+                ));
+            }
+            if value.len() > MAX_VAULT_NAV_PARAM_VALUE_LEN {
+                return Err(format!(
+                    "Blocked tainted browser navigation: query parameter `{key}` exceeds {MAX_VAULT_NAV_PARAM_VALUE_LEN} bytes while session is tainted."
+                ));
+            }
+            if !value.trim().is_empty() && is_secret_query_param_key(&key) {
+                return Err(format!(
+                    "Blocked tainted browser navigation: secret-bearing query parameter `{key}` is not allowed while session is tainted."
+                ));
+            }
+            if contains_literal_vault_secret(&value, vault_secret_tokens)
+                || contains_vault_blind_fill_ref(&value)
+                || detect_secret_category(&value).is_some()
+                || detect_secret_category(&format!("{key}={value}")).is_some()
+                || looks_like_opaque_exfil_value(&value)
+            {
+                return Err(format!(
+                    "Blocked tainted browser navigation: query parameter `{key}` appears to carry secret or exfiltrated data."
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -514,7 +514,7 @@ pub(crate) async fn gate_harness_call(
     let auth_snapshot =
         capture_auth_snapshot(core, agent_id, PermissionMode::Auto, policy.as_ref());
 
-    let Some(candidate) = ActionCandidate::from_harness_request(
+    let Some(mut candidate) = ActionCandidate::from_harness_request(
         agent_id,
         None,
         request,
@@ -524,6 +524,10 @@ pub(crate) async fn gate_harness_call(
     ) else {
         return Ok(Gate::Open);
     };
+    if let Some(ext_taint) = taint.external_chat.as_ref() {
+        candidate.taint.external_chat_same_org_readonly =
+            super::peer_a2a::is_verified_same_org_a2a_consult(core, ext_taint);
+    }
 
     let workspace_root = core
         .chats()

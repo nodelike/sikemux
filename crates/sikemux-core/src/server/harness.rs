@@ -802,12 +802,33 @@ async fn dispatch(
     }
     core.harness().renumbered_once(&request)?;
     if let Some(agent_id) = request.agent_id.as_deref() {
-        core.space().taint().check_external_chat_tool(
-            agent_id,
-            &request.project,
-            &request.method,
-            &request.params,
-        )?;
+        if let Some(ext_taint) = core.space().taint().external_chat(agent_id) {
+            let verified_same_org_consult =
+                super::peer_a2a::is_verified_same_org_a2a_consult(core, &ext_taint);
+            let read_only_plugin = if verified_same_org_consult && request.method == "plugins.call"
+            {
+                let tool = request
+                    .params
+                    .get("tool")
+                    .or_else(|| request.params.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let args = request.params.get("arguments").unwrap_or(&Value::Null);
+                super::plugins::is_same_org_a2a_read_only_tool_call(core, tool, args)
+            } else {
+                false
+            };
+            core.space().taint().check_external_chat_tool_with_access(
+                agent_id,
+                &request.project,
+                &request.method,
+                &request.params,
+                super::space::taint::ExternalChatToolAccess {
+                    verified_same_org_consult,
+                    read_only_plugin,
+                },
+            )?;
+        }
         check_egress_taint(core, agent_id, &request.method, &request.params)?;
     }
     super::evidence_gate::check_harness_gate(
@@ -1533,8 +1554,47 @@ fn check_egress_taint(
                 let org_policy =
                     super::yolo_policy::resolve_for_agent(core, agent_id).unwrap_or_default();
                 let taint = core.space().taint().state(agent_id);
-                super::egress_proxy::check_browser_url_policy(url, &org_policy, &taint, true)?;
-                core.space().taint().check_navigate(agent_id, url)?;
+                let (vault_domains, vault_secret_tokens) = if taint.is_lethal_trifecta() {
+                    let allowed_org_id = core
+                        .chats()
+                        .get(agent_id)
+                        .map(|chat| chat.launch.cwd.to_string_lossy().into_owned())
+                        .or_else(|| {
+                            core.workspaces()
+                                .agent(agent_id)
+                                .map(|agent| agent.cwd.to_string_lossy().into_owned())
+                        })
+                        .and_then(|folder| super::shares::boundary_org_id(core, &folder))
+                        .or_else(|| {
+                            (taint.read_orgs.len() == 1)
+                                .then(|| taint.read_orgs.first().cloned())
+                                .flatten()
+                        });
+                    let org_shed = core.host_mode().is_org_shed()
+                        || !taint.read_orgs.is_empty()
+                        || allowed_org_id.is_some();
+                    (
+                        core.agent_vault()
+                            .saved_navigation_domains(org_shed, allowed_org_id.as_deref()),
+                        core.agent_vault().sensitive_secret_tokens(),
+                    )
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                super::egress_proxy::check_browser_url_policy_with_vault(
+                    url,
+                    &org_policy,
+                    &taint,
+                    true,
+                    &vault_domains,
+                    &vault_secret_tokens,
+                )?;
+                core.space().taint().check_navigate_with_vault(
+                    agent_id,
+                    url,
+                    &vault_domains,
+                    &vault_secret_tokens,
+                )?;
             }
         }
         "browser.evaluate" | "browser.drive" => {
@@ -1558,7 +1618,16 @@ fn check_egress_taint(
                     .check_egress(agent_id, &format!("external connector `{tool}`"))?;
             }
         }
-        "mail.send" | "mail.draft" => {
+        "mail.send" => {
+            let vault_secrets = core.agent_vault().sensitive_secret_tokens();
+            core.space().taint().check_mail_egress(
+                agent_id,
+                "mail_send",
+                params,
+                &vault_secrets,
+            )?;
+        }
+        "mail.draft" => {
             core.space().taint().check_egress(agent_id, method)?;
         }
         "request.create" => {

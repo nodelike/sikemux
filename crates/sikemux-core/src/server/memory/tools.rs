@@ -691,6 +691,26 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
             "scope must be one of all, project, space, personal, org (got {scope})"
         ));
     }
+    let external_chat = core.space().taint().external_chat(&agent);
+    let a2a_project_only = if let Some(ext_taint) = external_chat.as_ref() {
+        if !crate::server::peer_a2a::is_verified_same_org_a2a_consult(core, ext_taint)
+            || !crate::server::space::taint::is_folder_within(&project, &ext_taint.bound_folder)
+        {
+            return Err(
+                "Blocked by external A2A ChatTaint sandbox: `memory.list` is hard-blocked outside verified same-org bound-project consults."
+                    .into(),
+            );
+        }
+        if !matches!(scope, "all" | "project") {
+            return Err(format!(
+                "Blocked by external A2A ChatTaint sandbox: `memory.list` scope `{scope}` is hard-blocked during external peer turns; only bound-project memory is permitted."
+            ));
+        }
+        true
+    } else {
+        false
+    };
+    let effective_scope = if a2a_project_only { "project" } else { scope };
     let pinned_only = request
         .params
         .get("pinned")
@@ -731,7 +751,7 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
             .collect(),
         None => HashMap::new(),
     };
-    let matches_scope = |store: Store| match scope {
+    let matches_scope = |store: Store| match effective_scope {
         "project" => store == Store::Project,
         "space" => store == Store::Space,
         "personal" => store == Store::Personal,
@@ -742,7 +762,7 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
     let want_rules = matches!(kind, "all" | "rules");
     let want_knowledge = matches!(kind, "all" | "knowledge");
     let want_decisions = matches!(kind, "all" | "decisions");
-    let want_goal = matches!(kind, "all" | "goal") && matches!(scope, "all" | "project");
+    let want_goal = matches!(kind, "all" | "goal") && matches!(effective_scope, "all" | "project");
 
     let mut listed = serde_json::Map::new();
     let mut totals = serde_json::Map::new();
@@ -834,6 +854,9 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
                             continue;
                         }
                     }
+                    if a2a_project_only && rule.sensitive {
+                        continue;
+                    }
                     if held.store == Store::Personal && hide_personal_sensitive && rule.sensitive {
                         continue;
                     }
@@ -890,6 +913,9 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
                             continue;
                         }
                     }
+                    if a2a_project_only && apart.rule.sensitive {
+                        continue;
+                    }
                     if held.store == Store::Personal
                         && hide_personal_sensitive
                         && apart.rule.sensitive
@@ -908,6 +934,9 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
                         if known.id != wanted_id {
                             continue;
                         }
+                    }
+                    if a2a_project_only && known.sensitive {
+                        continue;
                     }
                     if held.store == Store::Personal && hide_personal_sensitive && known.sensitive {
                         continue;
