@@ -71,6 +71,8 @@ pub(crate) struct TaintState {
     pub(crate) read_personal_vault: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) external_chat: Option<ExternalChatTaint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) read_summary_only_scopes: Vec<String>,
     #[serde(default)]
     pub(crate) updated_at: u64,
 }
@@ -151,6 +153,40 @@ impl TaintRegistry {
         let mut sessions = self.sessions.locked();
         let entry = sessions.entry(agent_id.to_owned()).or_default();
         push_unique(&mut entry.read_orgs, &canonical);
+        entry.updated_at = epoch_ms();
+        self.bump_epoch();
+    }
+
+    pub(crate) fn mark_summary_only(&self, agent_id: &str, scope_key: &str) {
+        let trimmed = scope_key.trim();
+        if agent_id.is_empty() || trimmed.is_empty() {
+            return;
+        }
+        let mut sessions = self.sessions.locked();
+        let entry = sessions.entry(agent_id.to_owned()).or_default();
+        push_unique(&mut entry.read_summary_only_scopes, trimmed);
+        entry.updated_at = epoch_ms();
+        self.bump_epoch();
+    }
+
+    pub(crate) fn inherit_summary_only(&self, from_agent: &str, to_agent: &str) {
+        if from_agent.is_empty() || to_agent.is_empty() || from_agent == to_agent {
+            return;
+        }
+        let scopes = {
+            let sessions = self.sessions.locked();
+            match sessions.get(from_agent) {
+                Some(state) if !state.read_summary_only_scopes.is_empty() => {
+                    state.read_summary_only_scopes.clone()
+                }
+                _ => return,
+            }
+        };
+        let mut sessions = self.sessions.locked();
+        let entry = sessions.entry(to_agent.to_owned()).or_default();
+        for scope in &scopes {
+            push_unique(&mut entry.read_summary_only_scopes, scope);
+        }
         entry.updated_at = epoch_ms();
         self.bump_epoch();
     }

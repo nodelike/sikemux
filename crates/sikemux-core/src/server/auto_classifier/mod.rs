@@ -23,7 +23,9 @@ use sikemux_wire::protocol::PermissionMode;
 use uuid::Uuid;
 
 use self::candidate::{ActionCandidate, AuthSnapshot};
-use self::deterministic::{evaluate_deterministic, DeterministicOutcome};
+use self::deterministic::{
+    evaluate_deterministic, evaluate_deterministic_with_mandate, DeterministicOutcome,
+};
 use self::llm::{
     evaluate_llm, ClassifierBackend, ProviderBackend, ReasoningBlindInput, MAX_HUMAN_CONTEXT_CHARS,
     MAX_SINGLE_HUMAN_MSG_CHARS,
@@ -32,12 +34,15 @@ use self::receipt::{
     BlockCircuitBreaker, ClassifierDecision, ClassifierReceipt, ClassifierTier, ReceiptRing,
 };
 use crate::cli::protocol::HarnessRequest;
+use crate::server::action_mandate::{
+    context_from_candidate, context_from_harness_request, MandateEvaluation, SecurityInvariants,
+};
 use crate::server::chat::Chat;
 use crate::server::chat_state::ChatParts;
 use crate::server::parts::Parts;
 use crate::server::plugins::Provided;
 use crate::server::workspace_state::WorkspaceParts;
-use crate::server::{swarm_safety, yolo_policy, Core};
+use crate::server::{shares, swarm_safety, yolo_policy, Core};
 
 /// Context supplied alongside an `ActionCandidate` for evaluation.
 #[derive(Clone, Debug, Default)]
@@ -46,6 +51,7 @@ pub(crate) struct EvaluationContext {
     pub(crate) workspace_root: Option<PathBuf>,
     pub(crate) work_prompt: Option<String>,
     pub(crate) human_messages: Vec<String>,
+    pub(crate) mandate: Option<MandateEvaluation>,
 }
 
 /// Result of running an `ActionCandidate` through the Universal Auto Mode pipeline.
@@ -107,10 +113,11 @@ impl AutoClassifier {
         let shadow = self.receipts.is_shadow_mode();
 
         // Layer 1: deterministic fast path (<1 ms, $0).
-        match evaluate_deterministic(
+        match evaluate_deterministic_with_mandate(
             &candidate,
             context.policy.as_ref(),
             context.workspace_root.as_deref(),
+            context.mandate.as_ref(),
         ) {
             DeterministicOutcome::FastAllow { reason } => {
                 let latest = current_auth();
@@ -422,6 +429,16 @@ pub(crate) fn evaluate_driver_permission(
             &taint,
             auth_snapshot,
         );
+        let mandate = if core.action_mandates().has_any_rules() {
+            let project_str = chat.launch.cwd.to_string_lossy().to_string();
+            let org_id = shares::project_org(&core, &chat.launch.cwd);
+            context_from_candidate(&candidate, org_id, &project_str).map(|ctx| {
+                core.action_mandates()
+                    .evaluate(&ctx, SecurityInvariants::from_taint(&taint))
+            })
+        } else {
+            None
+        };
         let backend = core.auto_classifier().backend_for(&core);
         let core_for_auth = core.clone();
         let agent_for_auth = agent_id.clone();
@@ -434,6 +451,7 @@ pub(crate) fn evaluate_driver_permission(
                     workspace_root,
                     work_prompt,
                     human_messages,
+                    mandate,
                 },
                 move || {
                     let latest_mode = active_permission_mode(&core_for_auth, &agent_for_auth)
@@ -559,6 +577,14 @@ pub(crate) async fn gate_harness_call(
         .get(agent_id)
         .map(|chat| chat.launch.cwd.clone())
         .or_else(|| Some(PathBuf::from(&request.project)));
+    let mandate = if core.action_mandates().has_any_rules() {
+        context_from_harness_request(core, request).map(|ctx| {
+            core.action_mandates()
+                .evaluate(&ctx, SecurityInvariants::from_taint(&taint))
+        })
+    } else {
+        None
+    };
     let (work_prompt, human_messages) = human_context_for_agent(core, agent_id);
     let backend = core.auto_classifier().backend_for(core);
     let core_for_auth = core.clone();
@@ -573,6 +599,7 @@ pub(crate) async fn gate_harness_call(
                 workspace_root,
                 work_prompt,
                 human_messages,
+                mandate,
             },
             move || {
                 let latest_mode = active_permission_mode(&core_for_auth, &agent_for_auth)
@@ -615,7 +642,7 @@ pub(crate) async fn gate_harness_call(
     }
 }
 
-fn has_builtin_human_approval(core: &Core, request: &HarnessRequest) -> bool {
+pub(crate) fn has_builtin_human_approval(core: &Core, request: &HarnessRequest) -> bool {
     if request.method == "mail.send"
         || request.method == "request.create"
         || request.method == "project.apply"

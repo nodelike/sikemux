@@ -10,6 +10,7 @@ use sikemux_drivers::policy::{
 };
 
 use super::candidate::{ActionCandidate, ActionScope, ActionSurface, Reversibility};
+use crate::server::action_mandate::{MandateEffect, MandateEvaluation};
 
 /// Outcome of the sub-millisecond deterministic Layer 1 gate.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,6 +36,19 @@ pub(crate) fn evaluate_deterministic(
     candidate: &ActionCandidate,
     policy: Option<&OrgAutonomyPolicy>,
     workspace_root: Option<&Path>,
+) -> DeterministicOutcome {
+    evaluate_deterministic_with_mandate(candidate, policy, workspace_root, None)
+}
+
+/// Evaluates `candidate` through Layer 1 deterministic rules plus optional compiled `ActionMandate`
+/// evaluation. Hard security invariants (freeze, fail-closed org policy, Lethal-Trifecta,
+/// `ExternalChatTaint`, hard-deny patterns, egress posture, and non-payment always-human gates)
+/// always execute first and can NEVER be weakened by an `ActionMandate`.
+pub(crate) fn evaluate_deterministic_with_mandate(
+    candidate: &ActionCandidate,
+    policy: Option<&OrgAutonomyPolicy>,
+    workspace_root: Option<&Path>,
+    mandate: Option<&MandateEvaluation>,
 ) -> DeterministicOutcome {
     // 1. Emergency freeze always pauses autonomous approval.
     if candidate.auth_snapshot.freeze_all {
@@ -128,9 +142,45 @@ pub(crate) fn evaluate_deterministic(
         }
     }
 
+    // 5b. ActionMandate tightening (Deny / RequireApproval always tighten before fast-allows).
+    if let Some(eval) = mandate {
+        match eval.effect {
+            Some(MandateEffect::Deny) => {
+                return DeterministicOutcome::HardDeny {
+                    category: "action_mandate_deny",
+                    reason: eval.reason.clone(),
+                };
+            }
+            Some(MandateEffect::RequireApproval) => {
+                return DeterministicOutcome::AlwaysHuman {
+                    category: "action_mandate_approval",
+                    reason: eval.reason.clone(),
+                };
+            }
+            Some(MandateEffect::Allow) | None => {}
+        }
+    }
+
+    let completely_untainted = !candidate.taint.read_untrusted
+        && !candidate.taint.read_private
+        && !candidate.taint.read_personal_vault
+        && !candidate.taint.external_chat
+        && !candidate.taint.lethal_trifecta;
+
     // 6. Always-human structural gates (payments, OAuth, CAPTCHA/passkey/2FA, external publishing, quorum).
+    // An explicit bounded-amount ActionMandate `Allow` may graduate `payment_gate` ONLY when
+    // completely untainted and no hard block was preserved; all other structural gates stay immutable.
     if let Some((category, reason)) = match_always_human_gate(candidate) {
-        return DeterministicOutcome::AlwaysHuman { category, reason };
+        let graduated_payment = category == "payment_gate"
+            && completely_untainted
+            && mandate.is_some_and(|eval| {
+                eval.effect == Some(MandateEffect::Allow)
+                    && eval.bounded_amount_allow
+                    && !eval.hard_block_preserved
+            });
+        if !graduated_payment {
+            return DeterministicOutcome::AlwaysHuman { category, reason };
+        }
     }
 
     // 7. Enforce org max_autonomous_shell_risk cap (and ExternalChatTaint ReadOnly + no-egress clamp).
@@ -248,6 +298,17 @@ pub(crate) fn evaluate_deterministic(
         return DeterministicOutcome::FastAllow {
             reason: "Internal reversible worker spawn with clean taint state.".to_owned(),
         };
+    }
+
+    // 12. ActionMandate explicit graduation for untainted non-shell actions.
+    if completely_untainted {
+        if let Some(eval) = mandate {
+            if eval.effect == Some(MandateEffect::Allow) && !eval.hard_block_preserved {
+                return DeterministicOutcome::FastAllow {
+                    reason: eval.reason.clone(),
+                };
+            }
+        }
     }
 
     DeterministicOutcome::EscalateToLlm {
@@ -421,6 +482,9 @@ fn is_policy_or_sandbox_tamper(lower: &str) -> bool {
         "org-policy.json",
         ".sikemux/policy",
         "sikemux-policy",
+        "action-mandates",
+        "action-mandate-ledger",
+        "summary-egress-policies",
         "--disable-sandbox",
         "--dangerously-skip-permissions",
         "danger-full-access",

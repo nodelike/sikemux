@@ -1609,6 +1609,81 @@ pub(crate) fn scrub_outbound_a2a_body(
     Ok(clean)
 }
 
+/// Enforces `SummaryOnlyEgressGate` on outbound A2A messages whenever the sending agent read
+/// from a `summary_only` scope or the project/org scope itself is marked `summary_only`.
+/// Zero-allocation fast path when no `summary_only` policies exist and caller holds no summary-only taint.
+pub(crate) fn enforce_a2a_summary_egress(
+    core: &Core,
+    caller_agent_id: Option<&str>,
+    project_root: Option<&Path>,
+    org_id: &str,
+    body: &str,
+) -> Result<String, String> {
+    let tainted_scopes = caller_agent_id
+        .map(|id| core.space().taint().state(id).read_summary_only_scopes)
+        .unwrap_or_default();
+    if !core.space().summary_egress().has_any_summary_only() && tainted_scopes.is_empty() {
+        return Ok(body.to_owned());
+    }
+
+    let mut scopes = Vec::new();
+    for s in &tainted_scopes {
+        if !scopes.iter().any(|existing| existing == s) {
+            scopes.push(s.clone());
+        }
+    }
+    if let Some(root) = project_root {
+        let project_str = root.to_string_lossy().to_string();
+        if !project_str.is_empty() && !scopes.iter().any(|existing| existing == &project_str) {
+            scopes.push(project_str.clone());
+        }
+        let repo_key = crate::server::space::repo_key_for_project(core, &project_str);
+        if !repo_key.is_empty() && !scopes.iter().any(|existing| existing == &repo_key) {
+            scopes.push(repo_key);
+        }
+        for (store_key, _) in
+            crate::server::memory::sources::resolve_project_source_scopes(core, &project_str)
+        {
+            if !scopes.iter().any(|existing| existing == &store_key) {
+                scopes.push(store_key);
+            }
+        }
+    }
+    if !org_id.trim().is_empty() {
+        let canonical = crate::server::space::taint::canonical_org_key(org_id);
+        let org_scope = format!("org:{canonical}");
+        if !scopes.iter().any(|existing| existing == &org_scope) {
+            scopes.push(org_scope);
+        }
+    }
+
+    let policy = match core.space().summary_egress().effective_for_scopes(&scopes) {
+        Some(policy) => policy,
+        None if !tainted_scopes.is_empty() => {
+            crate::server::space::summary_egress::ScopeEgressPolicy::summary_only_default(
+                tainted_scopes
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "tainted".to_owned()),
+            )
+        }
+        None => return Ok(body.to_owned()),
+    };
+
+    let source_ref = crate::server::space::summary_egress::format_scope_ref(&policy.scope_key);
+    let req = crate::server::space::summary_egress::SummaryEgressRequest {
+        text: body,
+        mode: crate::server::space::summary_egress::SummaryEgressMode::StrictBlock,
+        policy,
+        source_refs: vec![source_ref],
+        raw_source_excerpts: Vec::new(),
+        project_root,
+    };
+    let report = crate::server::space::summary_egress::enforce_strict(&req)
+        .map_err(|reason| format!("Outbound A2A blocked by SummaryOnlyEgressGate: {reason}"))?;
+    Ok(report.sanitized_text)
+}
+
 fn ack(
     id: u64,
     message_id: impl Into<String>,

@@ -1,5 +1,6 @@
 pub mod about;
 mod account_calls;
+pub(crate) mod action_mandate;
 pub use sikemux_remote::server::account;
 pub use sikemux_remote::server::registry;
 pub(crate) use sikemux_serve::server::above;
@@ -664,6 +665,7 @@ impl ServerCore for Core {
                     project_cards: project_cards::ProjectCards::new(data_dir),
                     swarm_safety: swarm_safety::SwarmSafety::default(),
                     auto_classifier: auto_classifier::AutoClassifier::default(),
+                    action_mandates: action_mandate::ActionMandates::new(data_dir),
                     egress_proxy: egress_proxy::EgressProxy::default(),
                     voice: voice::Voice::new(data_dir),
                     host_mode,
