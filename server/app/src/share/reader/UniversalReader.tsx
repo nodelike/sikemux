@@ -14,6 +14,7 @@ import {
   type ShareAssetEntry,
   type SharedDeliverableItem,
 } from "../chunkedAssets.ts";
+import { useAuthConfig } from "../../auth/context.tsx";
 import { ReaderBar } from "../ReaderBar.tsx";
 import { framedHtml, SandboxFrame, type ScrollPos } from "../SandboxFrame.tsx";
 import { DeckView, SlideView, useNarrow } from "./Deck.tsx";
@@ -340,6 +341,7 @@ export default function UniversalReader({
     [page],
   );
   const narrow = useNarrow();
+  const selfHosted = useAuthConfig().provider === "oidc";
   const [index, setIndex] = useState(() =>
     Math.max(
       0,
@@ -439,31 +441,40 @@ export default function UniversalReader({
 
   const itemBusy = busy.has(item.id);
   const canDownload = Boolean(item.assetRef || item.html);
+  // With no bar, a file keeps its download in the corner; a web page has the whole window.
+  const floatDownload =
+    selfHosted &&
+    canDownload &&
+    item.kind !== "artifact" &&
+    item.kind !== "html" &&
+    viewingOf(item).kind !== "card";
   return (
     <div className={single ? "shared-page rd single" : "shared-page rd set"}>
-      <ReaderBar
-        center={
-          <span className="rd-name" title={item.name}>
-            <img src={iconOf(item)} alt="" />
-            <span>{item.name}</span>
-          </span>
-        }
-        actions={
-          canDownload ? (
-            <button
-              type="button"
-              className="sh-btn q rd-download"
-              disabled={itemBusy}
-              aria-busy={itemBusy}
-              aria-label={`Download ${downloadName(item)}`}
-              onClick={() => downloadOne(item)}
-            >
-              <DownloadIcon />
-              <span>Download</span>
-            </button>
-          ) : null
-        }
-      />
+      {selfHosted ? null : (
+        <ReaderBar
+          center={
+            <span className="rd-name" title={item.name}>
+              <img src={iconOf(item)} alt="" />
+              <span>{item.name}</span>
+            </span>
+          }
+          actions={
+            canDownload ? (
+              <button
+                type="button"
+                className="sh-btn q rd-download"
+                disabled={itemBusy}
+                aria-busy={itemBusy}
+                aria-label={`Download ${downloadName(item)}`}
+                onClick={() => downloadOne(item)}
+              >
+                <DownloadIcon />
+                <span>Download</span>
+              </button>
+            ) : null
+          }
+        />
+      )}
       <div className="rd-body">
         {single ? null : (
           <nav className="rd-rail" aria-label="Files">
@@ -522,6 +533,19 @@ export default function UniversalReader({
             busy={itemBusy}
             onDownload={() => downloadOne(item)}
           />
+          {floatDownload ? (
+            <button
+              type="button"
+              className="sh-btn q rd-float"
+              disabled={itemBusy}
+              aria-busy={itemBusy}
+              title="Download"
+              aria-label={`Download ${downloadName(item)}`}
+              onClick={() => downloadOne(item)}
+            >
+              <DownloadIcon />
+            </button>
+          ) : null}
         </main>
       </div>
       {toast ? (

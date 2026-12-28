@@ -56,6 +56,7 @@
 }
 
 .rd-view {
+  position: relative;
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -339,6 +340,19 @@
 
 .rd-card .sh-btn {
   margin-top: 14px;
+  border: 0;
+  cursor: pointer;
+}
+
+/* Clears a workbook's sheet tabs. */
+.sh-btn.rd-float {
+  position: absolute;
+  right: 16px;
+  bottom: 40px;
+  z-index: 5;
+  width: 36px;
+  height: 36px;
+  padding: 0;
   border: 0;
   cursor: pointer;
 }
