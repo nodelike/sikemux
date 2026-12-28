@@ -284,9 +284,19 @@ impl Tab {
         self.run(move |webview| crate::macos::load(webview, &url));
     }
 
-    pub(crate) fn navigate_after(&self, url: &str, before: impl FnOnce() + Send + 'static) {
+    pub(crate) fn navigate_after(
+        &self,
+        url: &str,
+        on_started: impl FnOnce(Option<usize>) + Send + 'static,
+    ) {
         let url = url.to_owned();
-        self.run(move |webview| crate::macos::load_after(webview, &url, before));
+        self.run(move |webview| crate::macos::load_after(webview, &url, on_started));
+    }
+
+    pub(crate) fn set_user_agent(&self, agent: &'static str) {
+        self.run(move |webview| {
+            crate::macos::set_user_agent(webview, agent);
+        });
     }
 
     /// Puts the page at `frame` (x, y, width, height), top-down in the window.

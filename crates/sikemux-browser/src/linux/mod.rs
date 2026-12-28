@@ -631,13 +631,21 @@ impl Tab {
         });
     }
 
-    pub(crate) fn navigate_after(&self, url: &str, before: impl FnOnce() + Send + 'static) {
+    pub(crate) fn navigate_after(
+        &self,
+        url: &str,
+        on_started: impl FnOnce(Option<usize>) + Send + 'static,
+    ) {
         let url = url.to_owned();
         self.with(move |view| {
             webkit2gtk::WebViewExt::stop_loading(&view.webview());
-            before();
+            on_started(None);
             let _ = view.load_url(&url);
         });
+    }
+
+    pub(crate) fn set_user_agent(&self, agent: &'static str) {
+        self.run(move |webview| page::introduce_as(webview, agent));
     }
 
     /// Puts the page at `frame` (x, y, width, height), top-down in the window, with `sides`

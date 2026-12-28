@@ -375,8 +375,8 @@ impl Drop for PageView {
         // this `PageView`. Clear delegates and handlers in both worlds, then terminate its
         // WebContent process before `_close` so hung scripts cannot outlive the view.
         unsafe {
-            self.view.stopLoading();
             self.view.setNavigationDelegate(None);
+            self.view.stopLoading();
             let controller = self.view.configuration().userContentController();
             controller.removeAllScriptMessageHandlers();
             if let Some(mtm) = MainThreadMarker::new() {

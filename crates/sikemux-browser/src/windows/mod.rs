@@ -506,16 +506,24 @@ impl Tab {
         });
     }
 
-    pub(crate) fn navigate_after(&self, url: &str, before: impl FnOnce() + Send + 'static) {
+    pub(crate) fn navigate_after(
+        &self,
+        url: &str,
+        on_started: impl FnOnce(Option<usize>) + Send + 'static,
+    ) {
         let url = HSTRING::from(url);
         self.held.with(move |page| {
             // SAFETY: on the window's thread, with the page's live webview.
             unsafe {
                 let _ = page.webview.Stop();
-                before();
+                on_started(None);
                 let _ = page.webview.Navigate(&url);
             }
         });
+    }
+
+    pub(crate) fn set_user_agent(&self, agent: &'static str) {
+        self.run(move |page| page::introduce_as(page, agent));
     }
 
     /// Puts the page at `frame` (x, y, width, height), top-down in the window, with `sides`

@@ -372,14 +372,9 @@ fn start(
     }
 }
 
-/// Lets go of the answers a closed tab's scripts still owed, returning how many were pending.
-pub(super) fn forget(view: usize) -> usize {
-    WAITING.with(|waiting| {
-        let mut waiting = waiting.borrow_mut();
-        let before = waiting.len();
-        waiting.retain(|_, entry| entry.view != view);
-        before - waiting.len()
-    })
+/// Lets go of the answers a closed tab's scripts still owed.
+pub(super) fn forget(view: usize) {
+    WAITING.with(|waiting| waiting.borrow_mut().retain(|_, entry| entry.view != view));
 }
 
 /// Settles pending scripts for `view` immediately when a navigation tears down or replaces its
