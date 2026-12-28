@@ -5,10 +5,10 @@
 //! - Every inbound message body is sanitized (HTML/CSS/invisible-Unicode stripped) and wrapped in
 //!   a per-call nonce-delimited `<untrusted_mail>` envelope.
 //! - Every inbound read marks the calling agent tainted (`taint.mark_untrusted`).
-//! - `mail.draft` is always safe without blocking.
+//! - `mail.draft` checks Space boundary and Lethal-Trifecta egress taint (including attachments).
 //! - `mail.send` ALWAYS checks Lethal-Trifecta egress taint, Home/Work Space boundary isolation,
-//!   OutboundBudget, and requires non-bypassable person confirmation (`propose_mail_send`) even
-//!   in YOLO permission mode.
+//!   OutboundBudget, attachment SHA-256 integrity, and requires non-bypassable person confirmation
+//!   (`propose_mail_send`) even in YOLO permission mode.
 
 pub(crate) mod auth;
 pub(crate) mod gmail;
@@ -17,22 +17,22 @@ pub(crate) mod mime;
 pub(crate) mod sanitize;
 pub(crate) mod smtp;
 
-use std::collections::HashSet;
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::cli::protocol::HarnessRequest;
 use crate::server::changed::{ChangedCore, What};
 use crate::server::parts::Parts;
-use crate::server::space::taint::WriteTarget;
+use crate::server::space::taint::{canonical_org_key, WriteTarget};
 use crate::server::Core;
-use sikemux_process::files::real_path;
+use sikemux_process::files::{private_folder, private_options, real_path, write_atomic};
 use sikemux_remote::server::workspace_state::WorkspaceParts;
 use sikemux_repo::server::repo_state::RepoParts;
 
@@ -45,7 +45,8 @@ use auth::{
 use imap::ImapAuth;
 use mime::{
     build_rfc5322_message, build_rfc5322_message_for_smtp, extract_email_address, guess_mime_type,
-    parse_raw_message, sanitize_attachment_filename, OutboundAttachment, OutboundMessage,
+    parse_raw_message, sanitize_attachment_filename, validate_mime_type, OutboundAttachment,
+    OutboundMessage,
 };
 use sanitize::{wrap_untrusted_mail, EnvelopeMeta};
 use smtp::SmtpAuth;
@@ -54,33 +55,88 @@ pub(crate) const MAX_INBOUND_ATTACHMENT_BYTES: usize = 15 * 1024 * 1024;
 pub(crate) const MAX_OUTBOUND_ATTACHMENTS: usize = 10;
 pub(crate) const MAX_OUTBOUND_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 pub(crate) const MAX_OUTBOUND_TOTAL_ATTACHMENT_BYTES: usize = 18 * 1024 * 1024;
+const TAINTED_ATTACHMENTS_FILE: &str = "mail-tainted-attachments.json";
+const MAX_TAINTED_ATTACHMENT_RECORDS: usize = 5_000;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TaintedAttachmentRecord {
+    pub(crate) path: String,
+    pub(crate) sha256: String,
+    pub(crate) space_scope: MailSpaceScope,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TaintedAttachmentStoreFile {
+    #[serde(default)]
+    records: Vec<TaintedAttachmentRecord>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TaintedAttachmentMatch {
+    pub(crate) is_tainted: bool,
+    pub(crate) org_ids: Vec<String>,
+}
 
 pub(crate) struct Mail {
     data_dir: Option<PathBuf>,
     token_provider: RwLock<Option<Arc<dyn MailTokenProvider>>>,
     http: OnceLock<reqwest::Client>,
-    tainted_attachment_paths: RwLock<HashSet<PathBuf>>,
+    tainted_attachments: RwLock<Vec<TaintedAttachmentRecord>>,
 }
 
 impl Mail {
     pub(crate) fn new(data_dir: Option<&Path>) -> Self {
+        let loaded = data_dir
+            .and_then(|dir| std::fs::read(dir.join(TAINTED_ATTACHMENTS_FILE)).ok())
+            .and_then(|bytes| serde_json::from_slice::<TaintedAttachmentStoreFile>(&bytes).ok())
+            .map(|store| store.records)
+            .unwrap_or_default();
         Self {
             data_dir: data_dir.map(Path::to_path_buf),
             token_provider: RwLock::new(None),
             http: OnceLock::new(),
-            tainted_attachment_paths: RwLock::new(HashSet::new()),
+            tainted_attachments: RwLock::new(loaded),
         }
     }
 
-    pub(crate) fn record_tainted_attachment_path(&self, path: PathBuf) {
-        if let Ok(mut guard) = self.tainted_attachment_paths.write() {
-            guard.insert(path);
+    pub(crate) fn record_tainted_attachment(
+        &self,
+        path: PathBuf,
+        sha256: String,
+        space_scope: MailSpaceScope,
+    ) {
+        let path_str = path.to_string_lossy().into_owned();
+        let snapshot = if let Ok(mut guard) = self.tainted_attachments.write() {
+            let record = TaintedAttachmentRecord {
+                path: path_str,
+                sha256,
+                space_scope,
+            };
+            if !guard.contains(&record) {
+                guard.push(record);
+                if guard.len() > MAX_TAINTED_ATTACHMENT_RECORDS {
+                    let excess = guard.len() - MAX_TAINTED_ATTACHMENT_RECORDS;
+                    guard.drain(..excess);
+                }
+            }
+            Some(guard.clone())
+        } else {
+            None
+        };
+        if let (Some(dir), Some(records)) = (self.data_dir.as_ref(), snapshot) {
+            if let Ok(bytes) = serde_json::to_vec(&TaintedAttachmentStoreFile { records }) {
+                let _ = write_atomic(&dir.join(TAINTED_ATTACHMENTS_FILE), &bytes, true);
+            }
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn is_tainted_attachment_path(&self, core: &Core, canon_path: &Path) -> bool {
-        if let Ok(guard) = self.tainted_attachment_paths.read() {
-            if guard.contains(canon_path) {
+        let path_str = canon_path.to_string_lossy();
+        if let Ok(guard) = self.tainted_attachments.read() {
+            if guard.iter().any(|rec| rec.path == path_str.as_ref()) {
                 return true;
             }
         }
@@ -91,6 +147,36 @@ impl Mail {
             }
         }
         false
+    }
+
+    pub(crate) fn tainted_attachment_match(
+        &self,
+        core: &Core,
+        canon_path: &Path,
+        sha256: &str,
+    ) -> TaintedAttachmentMatch {
+        let mut matched = TaintedAttachmentMatch::default();
+        let path_str = canon_path.to_string_lossy();
+        if let Ok(guard) = self.tainted_attachments.read() {
+            for rec in guard.iter() {
+                if rec.path == path_str.as_ref() || (!sha256.is_empty() && rec.sha256 == sha256) {
+                    matched.is_tainted = true;
+                    if let MailSpaceScope::Org { org_id } = &rec.space_scope {
+                        let canonical = canonical_org_key(org_id);
+                        if !canonical.is_empty() && !matched.org_ids.contains(&canonical) {
+                            matched.org_ids.push(canonical);
+                        }
+                    }
+                }
+            }
+        }
+        let sandbox = sandbox_attachments_root(core);
+        if let Ok(canon_sandbox) = real_path(&sandbox) {
+            if canon_path.starts_with(&canon_sandbox) {
+                matched.is_tainted = true;
+            }
+        }
+        matched
     }
 
     /// Installs the host OAuth token provider (e.g. PR 1's multi-account `remote_mcp` token
@@ -508,6 +594,12 @@ async fn tool_attachment(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                 .ok_or_else(|| {
                     format!("attachment `{attachment_id}` not found on IMAP message UID {uid}")
                 })?;
+            if let Some(decode_err) = found.decode_error {
+                return Err(format!(
+                    "attachment `{}` could not be decoded: {decode_err}",
+                    found.meta.filename
+                ));
+            }
             if found.data.len() > MAX_INBOUND_ATTACHMENT_BYTES {
                 return Err(format!(
                     "attachment `{}` exceeds maximum download size ({} > {} bytes)",
@@ -654,6 +746,11 @@ async fn tool_thread(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
 async fn tool_draft(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
     let account = resolve_account(core, str_param(&request.params, "account"))?;
     check_account_space_boundary(core, request.agent_id.as_deref(), &account)?;
+    if let Some(agent_id) = request.agent_id.as_deref() {
+        core.space()
+            .taint()
+            .check_egress(agent_id, &format!("mail_draft ({})", account.alias))?;
+    }
     let to = string_list_param(&request.params, "to")?;
     let cc = string_list_param(&request.params, "cc")?;
     let bcc = string_list_param(&request.params, "bcc")?;
@@ -669,13 +766,13 @@ async fn tool_draft(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value,
         &request.project,
         &request.params,
     )?;
-    if loaded_attachments.touched_tainted {
-        if let Some(agent_id) = request.agent_id.as_deref() {
-            core.space()
-                .taint()
-                .mark_untrusted(agent_id, "mail.attachment_file");
-        }
-    }
+    enforce_outbound_attachment_taint(
+        core,
+        request.agent_id.as_deref(),
+        &account,
+        &loaded_attachments,
+        "mail_draft",
+    )?;
     let draft_id = str_param(&request.params, "draftId");
     let thread_id = str_param(&request.params, "threadId");
     let in_reply_to = str_param(&request.params, "inReplyTo");
@@ -852,6 +949,7 @@ async fn tool_send(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
 
     // 3. Validate payload before creating the approval card.
     let draft_id = str_param(&request.params, "draftId");
+    let thread_id = str_param(&request.params, "threadId");
     let to = string_list_param(&request.params, "to")?;
     let cc = string_list_param(&request.params, "cc")?;
     let bcc = string_list_param(&request.params, "bcc")?;
@@ -867,14 +965,39 @@ async fn tool_send(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
     }
     let loaded_attachments =
         load_outbound_attachments(core, Some(&agent_id), &request.project, &request.params)?;
-    if loaded_attachments.touched_tainted {
-        core.space()
-            .taint()
-            .mark_untrusted(&agent_id, "mail.attachment_file");
-        core.space()
-            .taint()
-            .check_egress(&agent_id, &format!("mail_send ({})", account.alias))?;
+    if let Some(did) = draft_id {
+        match &account.backend {
+            MailBackend::Gmail { .. } => {
+                let _ = gmail::validate_gmail_path_segment("draftId", did)?;
+                if html.is_some() || !loaded_attachments.items.is_empty() {
+                    return Err(
+                        "mail_send cannot combine `draftId` with `html` or `attachments`; update the draft with `mail_draft` first or omit `draftId`"
+                            .to_owned(),
+                    );
+                }
+            }
+            MailBackend::ImapSmtp { .. } => {
+                if to.is_empty() || subject.trim().is_empty() || !has_content {
+                    return Err(
+                        "IMAP/SMTP mail_send cannot send by `draftId` alone; provide `to`, `subject`, and `body`/`html`"
+                            .to_owned(),
+                    );
+                }
+            }
+        }
     }
+    if matches!(&account.backend, MailBackend::Gmail { .. }) {
+        if let Some(tid) = thread_id {
+            let _ = gmail::validate_gmail_path_segment("threadId", tid)?;
+        }
+    }
+    enforce_outbound_attachment_taint(
+        core,
+        Some(&agent_id),
+        &account,
+        &loaded_attachments,
+        "mail_send",
+    )?;
     if !to.is_empty() {
         let preview_msg = OutboundMessage {
             from: account.self_addresses.first().map(String::as_str),
@@ -957,14 +1080,22 @@ async fn tool_send(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
                 Value::String(request.project.clone()),
             );
         }
-        if !loaded_attachments.canonical_paths.is_empty() {
+        if !loaded_attachments.bound.is_empty() {
             map.insert(
                 "attachments".to_owned(),
                 Value::Array(
                     loaded_attachments
-                        .canonical_paths
+                        .bound
                         .iter()
-                        .map(|p| Value::String(p.to_string_lossy().into_owned()))
+                        .map(|att| {
+                            json!({
+                                "path": att.path.to_string_lossy(),
+                                "sha256": att.sha256,
+                                "size": att.size,
+                                "filename": att.filename,
+                                "mimeType": att.mime_type,
+                            })
+                        })
                         .collect(),
                 ),
             );
@@ -992,7 +1123,15 @@ pub(crate) async fn execute_approved_send(
     arguments: &Value,
 ) -> Result<Value, String> {
     let account = resolve_account(core, str_param(arguments, "account"))?;
-    let auth = resolve_auth(core, &account).await?;
+
+    // Re-check Space boundary and Lethal-Trifecta egress taint at execution time (post-approval).
+    check_account_space_boundary(core, agent_id, &account)?;
+    if let Some(aid) = agent_id {
+        core.space()
+            .taint()
+            .check_egress(aid, &format!("mail_send ({})", account.alias))?;
+    }
+
     let draft_id = str_param(arguments, "draftId");
     let thread_id = str_param(arguments, "threadId");
     let to = string_list_param(arguments, "to")?;
@@ -1005,6 +1144,19 @@ pub(crate) async fn execute_approved_send(
     let references = str_param(arguments, "references");
     let project = str_param(arguments, "_project").unwrap_or("");
     let loaded_attachments = load_outbound_attachments(core, agent_id, project, arguments)?;
+
+    // Fail closed if any attachment changed on disk between approval and send (TOCTOU guard).
+    verify_approved_attachment_bindings(arguments, &loaded_attachments)?;
+
+    // Re-check taint & org boundaries after inspecting live attachments.
+    enforce_outbound_attachment_taint(core, agent_id, &account, &loaded_attachments, "mail_send")?;
+    if agent_id.is_none() && loaded_attachments.touched_tainted {
+        return Err(
+            "refusing to send tainted mail attachment without a verified calling agent".to_owned(),
+        );
+    }
+
+    let auth = resolve_auth(core, &account).await?;
 
     match (&account.backend, auth) {
         (MailBackend::Gmail { .. }, ResolvedAuth::GmailBearer { access_token }) => {
@@ -1119,6 +1271,7 @@ pub(crate) async fn execute_approved_send(
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct SavedInboundAttachment {
     pub(crate) path: PathBuf,
     pub(crate) filename: String,
@@ -1126,10 +1279,136 @@ pub(crate) struct SavedInboundAttachment {
     pub(crate) sha256: String,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct BoundOutboundAttachment {
+    pub(crate) path: PathBuf,
+    pub(crate) sha256: String,
+    pub(crate) size: usize,
+    pub(crate) filename: String,
+    pub(crate) mime_type: String,
+}
+
+#[derive(Debug)]
 pub(crate) struct LoadedOutboundAttachments {
     pub(crate) items: Vec<OutboundAttachment>,
-    pub(crate) canonical_paths: Vec<PathBuf>,
+    pub(crate) bound: Vec<BoundOutboundAttachment>,
     pub(crate) touched_tainted: bool,
+    pub(crate) touched_tainted_orgs: Vec<String>,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    hex::encode(digest)
+}
+
+fn verify_approved_attachment_bindings(
+    arguments: &Value,
+    loaded: &LoadedOutboundAttachments,
+) -> Result<(), String> {
+    let Some(raw_list) = arguments.get("attachments") else {
+        return Ok(());
+    };
+    if raw_list.is_null() {
+        return Ok(());
+    }
+    let arr = raw_list
+        .as_array()
+        .ok_or_else(|| "`attachments` must be an array".to_owned())?;
+    if arr.len() != loaded.bound.len() {
+        return Err(
+            "approved attachment list count mismatch; refusing to send modified attachments"
+                .to_owned(),
+        );
+    }
+    for (entry, live) in arr.iter().zip(loaded.bound.iter()) {
+        let Some(obj) = entry.as_object() else {
+            return Err(format!(
+                "approved attachment `{}` is missing integrity binding (sha256/size); re-propose mail_send",
+                live.filename
+            ));
+        };
+        let expected_sha = obj
+            .get("sha256")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "approved attachment `{}` is missing expected `sha256`",
+                    live.filename
+                )
+            })?;
+        let expected_size = obj
+            .get("size")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| {
+                format!(
+                    "approved attachment `{}` is missing expected `size`",
+                    live.filename
+                )
+            })?;
+        if live.sha256 != expected_sha || live.size != expected_size {
+            return Err(format!(
+                "attachment `{}` changed after approval (expected size {expected_size}, sha256 {}; got size {}, sha256 {}); refusing to send",
+                live.filename,
+                expected_sha.get(..12).unwrap_or(expected_sha),
+                live.size,
+                live.sha256.get(..12).unwrap_or(&live.sha256),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn enforce_outbound_attachment_taint(
+    core: &Core,
+    agent_id: Option<&str>,
+    account: &MailAccount,
+    loaded: &LoadedOutboundAttachments,
+    tool_name: &str,
+) -> Result<(), String> {
+    if !loaded.touched_tainted && loaded.touched_tainted_orgs.is_empty() {
+        return Ok(());
+    }
+    if let Some(aid) = agent_id {
+        if loaded.touched_tainted {
+            core.space()
+                .taint()
+                .mark_untrusted(aid, "mail.attachment_file");
+        }
+        for org_id in &loaded.touched_tainted_orgs {
+            core.space().taint().mark_org(aid, org_id);
+        }
+        check_account_space_boundary(core, Some(aid), account)?;
+        core.space()
+            .taint()
+            .check_egress(aid, &format!("{tool_name} ({})", account.alias))?;
+    } else if !loaded.touched_tainted_orgs.is_empty() {
+        match &account.space_scope {
+            MailSpaceScope::Home => {
+                return Err(format!(
+                    "Home/Work boundary guard refused attaching org mail content ({}) to Home mail account `{}`",
+                    loaded.touched_tainted_orgs.join(", "),
+                    account.alias
+                ));
+            }
+            MailSpaceScope::Org { org_id } => {
+                let target_org = canonical_org_key(org_id);
+                if let Some(other) = loaded
+                    .touched_tainted_orgs
+                    .iter()
+                    .find(|org| org.as_str() != target_org.as_str())
+                {
+                    return Err(format!(
+                        "Org boundary guard refused attaching org `{other}` mail content to org `{target_org}` account `{}`",
+                        account.alias
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn sandbox_attachments_root(core: &Core) -> PathBuf {
@@ -1139,25 +1418,36 @@ pub(crate) fn sandbox_attachments_root(core: &Core) -> PathBuf {
     if let Some(dir) = core.mail().data_dir.as_ref() {
         return dir.join("mail-attachments");
     }
-    std::env::temp_dir().join("sikemux-mail-attachments")
+    #[cfg(unix)]
+    let fallback_name = {
+        // SAFETY: `geteuid` takes no arguments and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        format!("sikemux-mail-attachments-{uid}")
+    };
+    #[cfg(not(unix))]
+    let fallback_name = "sikemux-mail-attachments".to_owned();
+    std::env::temp_dir().join(fallback_name)
 }
 
 fn allowed_attachment_roots(core: &Core, agent_id: Option<&str>, project: &str) -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     let sandbox = sandbox_attachments_root(core);
-    let _ = std::fs::create_dir_all(&sandbox);
+    let _ = private_folder(&sandbox);
     candidates.push(sandbox);
-    if let Some(dir) = core.config().attachment_dir.as_ref() {
-        candidates.push(dir.clone());
-    }
     if !project.trim().is_empty() {
-        candidates.push(PathBuf::from(project));
+        let project_path = PathBuf::from(project);
+        if project_path.is_absolute() {
+            candidates.push(project_path);
+        }
     }
     if let Some(agent) = agent_id.and_then(|id| core.workspaces().agent(id)) {
         if !agent.project.trim().is_empty() {
-            candidates.push(PathBuf::from(&agent.project));
+            let agent_project = PathBuf::from(&agent.project);
+            if agent_project.is_absolute() {
+                candidates.push(agent_project);
+            }
         }
-        if !agent.cwd.as_os_str().is_empty() {
+        if agent.cwd.is_absolute() {
             candidates.push(agent.cwd.clone());
         }
     }
@@ -1170,6 +1460,81 @@ fn allowed_attachment_roots(core: &Core, agent_id: Option<&str>, project: &str) 
         }
     }
     roots
+}
+
+fn path_boundary_org_id(core: &Core, path: &Path) -> Option<String> {
+    let folder = core.workspaces().project_of(path);
+    let lookup = if folder.is_empty() {
+        path.to_string_lossy().into_owned()
+    } else {
+        folder
+    };
+    crate::server::shares::boundary_org_id(core, &lookup)
+        .map(|org| canonical_org_key(&org))
+        .filter(|org| !org.is_empty())
+}
+
+fn enforce_inbound_dest_space_scope(
+    core: &Core,
+    account: &MailAccount,
+    canon_sandbox: &Path,
+    dest_dir: &Path,
+) -> Result<(), String> {
+    if dest_dir.starts_with(canon_sandbox) {
+        return Ok(());
+    }
+    let dest_org = path_boundary_org_id(core, dest_dir);
+    match &account.space_scope {
+        MailSpaceScope::Org { org_id } => {
+            let acct_org = canonical_org_key(org_id);
+            if dest_org.as_deref() != Some(acct_org.as_str()) {
+                return Err(format!(
+                    "Home/Work boundary guard refused downloading attachment from org `{acct_org}` mail account `{}` into a non-matching workspace directory; omit `destDir` to save inside the mail sandbox",
+                    account.alias
+                ));
+            }
+        }
+        MailSpaceScope::Home => {
+            if let Some(target_org) = dest_org {
+                return Err(format!(
+                    "Home/Work boundary guard refused downloading attachment from Home mail account `{}` into org `{target_org}` workspace; omit `destDir` to save inside the mail sandbox",
+                    account.alias
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reject_sensitive_secret_path(path: &Path) -> Result<(), String> {
+    for comp in path.components() {
+        if let Component::Normal(seg) = comp {
+            let lower = seg.to_string_lossy().to_ascii_lowercase();
+            if matches!(lower.as_str(), ".git" | ".ssh" | ".aws") {
+                return Err(format!(
+                    "refusing to attach sensitive path containing `{}`",
+                    seg.to_string_lossy()
+                ));
+            }
+        }
+    }
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        let lower = name.to_ascii_lowercase();
+        let blocked = lower == ".env"
+            || lower.starts_with(".env.")
+            || lower.ends_with(".pem")
+            || lower.ends_with(".key")
+            || lower.starts_with("id_rsa")
+            || lower.starts_with("id_ed25519")
+            || lower.starts_with("id_ecdsa")
+            || lower.starts_with("id_dsa")
+            || lower == ".npmrc"
+            || lower == ".netrc";
+        if blocked {
+            return Err(format!("refusing to attach sensitive secret file `{name}`"));
+        }
+    }
+    Ok(())
 }
 
 fn sanitize_path_segment(raw: &str) -> String {
@@ -1230,13 +1595,13 @@ fn resolve_inbound_dest_dir(
     core: &Core,
     agent_id: Option<&str>,
     project: &str,
-    account_alias: &str,
+    account: &MailAccount,
     message_id: &str,
     dest_dir_param: Option<&str>,
 ) -> Result<PathBuf, String> {
     let allowed = allowed_attachment_roots(core, agent_id, project);
     let sandbox_raw = sandbox_attachments_root(core);
-    std::fs::create_dir_all(&sandbox_raw)
+    private_folder(&sandbox_raw)
         .map_err(|e| format!("failed to create mail attachments directory: {e}"))?;
     let canon_sandbox = real_path(&sandbox_raw)
         .map_err(|e| format!("failed to resolve mail attachments directory: {e}"))?;
@@ -1244,9 +1609,9 @@ fn resolve_inbound_dest_dir(
     let (root, candidate) = match dest_dir_param {
         None => {
             let sub = canon_sandbox
-                .join(sanitize_path_segment(account_alias))
+                .join(sanitize_path_segment(&account.alias))
                 .join(sanitize_path_segment(message_id));
-            (canon_sandbox, sub)
+            (canon_sandbox.clone(), sub)
         }
         Some(raw_dest) => {
             if raw_dest.contains('\0') || raw_dest.chars().any(char::is_control) {
@@ -1261,8 +1626,11 @@ fn resolve_inbound_dest_dir(
                 let base = agent_id
                     .and_then(|id| core.workspaces().agent(id))
                     .map(|a| a.cwd)
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .or_else(|| (!project.trim().is_empty()).then(|| PathBuf::from(project)))
+                    .filter(|p| p.is_absolute())
+                    .or_else(|| {
+                        let p = PathBuf::from(project);
+                        p.is_absolute().then_some(p)
+                    })
                     .unwrap_or_else(|| canon_sandbox.clone());
                 let canon_base = real_path(&base)
                     .map_err(|e| format!("failed to resolve workspace directory: {e}"))?;
@@ -1295,13 +1663,15 @@ fn resolve_inbound_dest_dir(
     };
 
     ensure_no_symlink_components(&root, &candidate)?;
-    std::fs::create_dir_all(&candidate)
+    enforce_inbound_dest_space_scope(core, account, &canon_sandbox, &candidate)?;
+    private_folder(&candidate)
         .map_err(|e| format!("failed to create attachment destination directory: {e}"))?;
     let canon_dest = real_path(&candidate)
         .map_err(|e| format!("failed to canonicalize attachment destination: {e}"))?;
     if !canon_dest.starts_with(&root) {
         return Err("attachment destination escaped allowed root directory".to_owned());
     }
+    enforce_inbound_dest_space_scope(core, account, &canon_sandbox, &canon_dest)?;
     Ok(canon_dest)
 }
 
@@ -1322,14 +1692,8 @@ pub(crate) fn save_inbound_attachment(
             bytes.len()
         ));
     }
-    let dest_dir = resolve_inbound_dest_dir(
-        core,
-        agent_id,
-        project,
-        &account.alias,
-        message_id,
-        dest_dir_param,
-    )?;
+    let dest_dir =
+        resolve_inbound_dest_dir(core, agent_id, project, account, message_id, dest_dir_param)?;
     let safe_name = sanitize_attachment_filename(raw_filename);
     let (file_path, final_name) = write_attachment_file_atomic(&dest_dir, &safe_name, bytes)?;
     let canon_path = real_path(&file_path)
@@ -1339,17 +1703,12 @@ pub(crate) fn save_inbound_attachment(
         return Err("saved attachment escaped destination directory".to_owned());
     }
 
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let digest = hasher.finalize();
-    let mut sha256 = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut sha256, "{byte:02x}");
-    }
-
-    core.mail()
-        .record_tainted_attachment_path(canon_path.clone());
+    let sha256 = sha256_hex(bytes);
+    core.mail().record_tainted_attachment(
+        canon_path.clone(),
+        sha256.clone(),
+        account.space_scope.clone(),
+    );
     mark_mail_read_taint(core, agent_id, account, "mail.attachment");
     if let Some(aid) = agent_id {
         core.space().taint().mark_untrusted(
@@ -1387,14 +1746,16 @@ fn write_attachment_file_atomic(
         if std::fs::symlink_metadata(&candidate_path).is_ok() {
             continue;
         }
-        match OpenOptions::new()
+        match private_options()
             .write(true)
             .create_new(true)
             .open(&candidate_path)
         {
             Ok(mut file) => {
-                file.write_all(bytes)
-                    .map_err(|e| format!("failed to write attachment file: {e}"))?;
+                if let Err(err) = file.write_all(bytes) {
+                    let _ = std::fs::remove_file(&candidate_path);
+                    return Err(format!("failed to write attachment file: {err}"));
+                }
                 return Ok((candidate_path, candidate_name));
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -1402,6 +1763,42 @@ fn write_attachment_file_atomic(
         }
     }
     Err("could not allocate unique filename for mail attachment".to_owned())
+}
+
+fn open_regular_file_bounded(path: &Path, raw_label: &str) -> Result<Vec<u8>, String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("attachment `{raw_label}` could not be opened: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("attachment `{raw_label}` could not be inspected: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("attachment `{raw_label}` is not a regular file"));
+    }
+    let file_len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+    if file_len > MAX_OUTBOUND_ATTACHMENT_BYTES {
+        return Err(format!(
+            "attachment `{raw_label}` exceeds maximum file size ({file_len} > {MAX_OUTBOUND_ATTACHMENT_BYTES} bytes)"
+        ));
+    }
+    let mut data = Vec::with_capacity(file_len.min(MAX_OUTBOUND_ATTACHMENT_BYTES));
+    file.take((MAX_OUTBOUND_ATTACHMENT_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut data)
+        .map_err(|e| format!("attachment `{raw_label}` could not be read: {e}"))?;
+    if data.len() > MAX_OUTBOUND_ATTACHMENT_BYTES {
+        return Err(format!(
+            "attachment `{raw_label}` exceeds maximum file size ({} > {MAX_OUTBOUND_ATTACHMENT_BYTES} bytes)",
+            data.len()
+        ));
+    }
+    Ok(data)
 }
 
 pub(crate) fn load_outbound_attachments(
@@ -1413,15 +1810,17 @@ pub(crate) fn load_outbound_attachments(
     let Some(raw_list) = params.get("attachments") else {
         return Ok(LoadedOutboundAttachments {
             items: Vec::new(),
-            canonical_paths: Vec::new(),
+            bound: Vec::new(),
             touched_tainted: false,
+            touched_tainted_orgs: Vec::new(),
         });
     };
     if raw_list.is_null() {
         return Ok(LoadedOutboundAttachments {
             items: Vec::new(),
-            canonical_paths: Vec::new(),
+            bound: Vec::new(),
             touched_tainted: false,
+            touched_tainted_orgs: Vec::new(),
         });
     }
     let arr = raw_list
@@ -1430,8 +1829,9 @@ pub(crate) fn load_outbound_attachments(
     if arr.is_empty() {
         return Ok(LoadedOutboundAttachments {
             items: Vec::new(),
-            canonical_paths: Vec::new(),
+            bound: Vec::new(),
             touched_tainted: false,
+            touched_tainted_orgs: Vec::new(),
         });
     }
     if arr.len() > MAX_OUTBOUND_ATTACHMENTS {
@@ -1448,14 +1848,18 @@ pub(crate) fn load_outbound_attachments(
     let relative_base = agent_id
         .and_then(|id| core.workspaces().agent(id))
         .map(|a| a.cwd)
-        .filter(|p| !p.as_os_str().is_empty())
-        .or_else(|| (!project.trim().is_empty()).then(|| PathBuf::from(project)))
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            let p = PathBuf::from(project);
+            p.is_absolute().then_some(p)
+        })
         .unwrap_or_else(|| allowed.first().cloned().unwrap_or_default());
 
     let mut items = Vec::with_capacity(arr.len());
-    let mut canonical_paths = Vec::with_capacity(arr.len());
+    let mut bound = Vec::with_capacity(arr.len());
     let mut total_bytes = 0usize;
     let mut touched_tainted = false;
+    let mut touched_tainted_orgs: Vec<String> = Vec::new();
 
     for entry in arr {
         let (raw_path, filename_override, mime_override) = match entry {
@@ -1499,47 +1903,33 @@ pub(crate) fn load_outbound_attachments(
         } else {
             relative_base.join(path_obj)
         };
+        reject_sensitive_secret_path(&resolved)?;
         let canon = real_path(&resolved)
             .map_err(|e| format!("attachment `{raw_path}` could not be resolved: {e}"))?;
+        reject_sensitive_secret_path(&canon)?;
         if !allowed.iter().any(|root| canon.starts_with(root)) {
             return Err(format!(
                 "attachment `{raw_path}` is outside allowed workspace directories"
             ));
         }
-        let meta = std::fs::metadata(&canon)
-            .map_err(|e| format!("attachment `{raw_path}` could not be inspected: {e}"))?;
-        if !meta.is_file() {
-            return Err(format!("attachment `{raw_path}` is not a regular file"));
-        }
-        let file_len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
-        if file_len > MAX_OUTBOUND_ATTACHMENT_BYTES {
-            return Err(format!(
-                "attachment `{raw_path}` exceeds maximum file size ({file_len} > {MAX_OUTBOUND_ATTACHMENT_BYTES} bytes)"
-            ));
-        }
-        if total_bytes.saturating_add(file_len) > MAX_OUTBOUND_TOTAL_ATTACHMENT_BYTES {
-            return Err(format!(
-                "total attachment size exceeds maximum ({MAX_OUTBOUND_TOTAL_ATTACHMENT_BYTES} bytes)"
-            ));
-        }
 
-        if core.mail().is_tainted_attachment_path(core, &canon) {
-            touched_tainted = true;
-        }
-
-        let data = std::fs::read(&canon)
-            .map_err(|e| format!("attachment `{raw_path}` could not be read: {e}"))?;
-        if data.len() > MAX_OUTBOUND_ATTACHMENT_BYTES {
-            return Err(format!(
-                "attachment `{raw_path}` exceeds maximum file size ({} > {MAX_OUTBOUND_ATTACHMENT_BYTES} bytes)",
-                data.len()
-            ));
-        }
+        let data = open_regular_file_bounded(&canon, raw_path)?;
         total_bytes = total_bytes.saturating_add(data.len());
         if total_bytes > MAX_OUTBOUND_TOTAL_ATTACHMENT_BYTES {
             return Err(format!(
                 "total attachment size exceeds maximum ({MAX_OUTBOUND_TOTAL_ATTACHMENT_BYTES} bytes)"
             ));
+        }
+
+        let sha256 = sha256_hex(&data);
+        let taint_match = core.mail().tainted_attachment_match(core, &canon, &sha256);
+        if taint_match.is_tainted {
+            touched_tainted = true;
+            for org_id in taint_match.org_ids {
+                if !touched_tainted_orgs.contains(&org_id) {
+                    touched_tainted_orgs.push(org_id);
+                }
+            }
         }
 
         let default_name = canon
@@ -1550,8 +1940,16 @@ pub(crate) fn load_outbound_attachments(
         let mime_type = mime_override
             .unwrap_or_else(|| guess_mime_type(&canon))
             .to_owned();
+        validate_mime_type(&mime_type)?;
 
-        canonical_paths.push(canon);
+        let size = data.len();
+        bound.push(BoundOutboundAttachment {
+            path: canon,
+            sha256,
+            size,
+            filename: filename.clone(),
+            mime_type: mime_type.clone(),
+        });
         items.push(OutboundAttachment {
             filename,
             mime_type,
@@ -1561,8 +1959,9 @@ pub(crate) fn load_outbound_attachments(
 
     Ok(LoadedOutboundAttachments {
         items,
-        canonical_paths,
+        bound,
         touched_tainted,
+        touched_tainted_orgs,
     })
 }
 

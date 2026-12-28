@@ -245,6 +245,16 @@ impl Approval {
             .is_some_and(|record| record.hold_id.is_some())
     }
 
+    #[cfg(test)]
+    pub(crate) fn target_for_test(&self) -> (&str, &str) {
+        (&self.plugin, &self.method)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held_arguments_for_test(&self) -> Option<&Value> {
+        self.held.as_ref().map(|held| &held.arguments)
+    }
+
     pub(crate) fn action_summary(&self) -> Option<String> {
         self.agent_tool
             .clone()
@@ -845,7 +855,7 @@ pub(crate) fn propose_mail_send(
         ));
     }
     if let Some(Value::Array(atts)) = arguments.get("attachments") {
-        let names: Vec<String> = atts
+        let descriptions: Vec<String> = atts
             .iter()
             .filter_map(|item| {
                 let raw = item
@@ -856,14 +866,30 @@ pub(crate) fn propose_mail_send(
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or(raw);
-                (!base.is_empty()).then(|| base.to_owned())
+                if base.is_empty() {
+                    return None;
+                }
+                let size = item.get("size").and_then(Value::as_u64);
+                let short_hash = item
+                    .get("sha256")
+                    .and_then(Value::as_str)
+                    .and_then(|h| h.get(..8))
+                    .filter(|h| !h.is_empty());
+                Some(match (size, short_hash) {
+                    (Some(sz), Some(hash)) => {
+                        format!("{base} ({}, sha256:{hash})", format_attachment_size(sz))
+                    }
+                    (Some(sz), None) => format!("{base} ({})", format_attachment_size(sz)),
+                    (None, Some(hash)) => format!("{base} (sha256:{hash})"),
+                    (None, None) => base.to_owned(),
+                })
             })
             .collect();
-        if !names.is_empty() {
+        if !descriptions.is_empty() {
             lines.push(format!(
                 "Attachments ({}): {}",
-                names.len(),
-                crate::text::clipped(&names.join(", "), 160)
+                descriptions.len(),
+                crate::text::clipped(&descriptions.join(", "), 220)
             ));
         }
     }
@@ -930,6 +956,16 @@ pub(crate) fn propose_mail_send(
     Ok(json!(
         "Sending email requires the person's confirmation and has been sent for approval. Stop here and end your turn without retrying: their decision comes to you as a message."
     ))
+}
+
+fn format_attachment_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
 }
 
 /// Non-bypassable confirmation for `external_request_create` (always asked even in YOLO mode).

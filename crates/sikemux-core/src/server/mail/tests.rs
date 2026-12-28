@@ -6,15 +6,18 @@ use crate::cli::protocol::HarnessRequest;
 use crate::server::mail::auth::{
     sanitize_alias, MailAccount, MailBackend, MailSpaceScope, MailTokenProvider,
 };
-use crate::server::mail::gmail::parse_gmail_message_json;
+use crate::server::mail::gmail::{
+    build_gmail_multipart_upload, parse_gmail_message_json, validate_gmail_path_segment,
+};
 use crate::server::mail::imap::{
     parse_fetch_flags, parse_fetch_uid, parse_search_uids, parse_select_response,
     trailing_literal_len,
 };
 use crate::server::mail::mime::{
-    build_rfc5322_message, build_rfc5322_message_for_smtp, decode_rfc2047, extract_email_address,
-    normalize_message_id, parse_raw_message, sanitize_attachment_filename, OutboundAttachment,
-    OutboundMessage, ParsedHeaders,
+    build_rfc5322_message, build_rfc5322_message_for_smtp, decode_rfc2047, decode_transfer_bytes,
+    extract_email_address, extract_filename_param, normalize_message_id, parse_raw_message,
+    sanitize_attachment_filename, validate_mime_type, OutboundAttachment, OutboundMessage,
+    ParsedHeaders,
 };
 use crate::server::mail::sanitize::{
     sanitize_html_to_text, sanitize_plain_text, strip_invisible_unicode, wrap_untrusted_mail,
@@ -22,8 +25,9 @@ use crate::server::mail::sanitize::{
 };
 use crate::server::mail::smtp::dot_stuff;
 use crate::server::mail::{
-    load_outbound_attachments, required_message_id_param, save_inbound_attachment,
-    MAX_INBOUND_ATTACHMENT_BYTES, MAX_OUTBOUND_ATTACHMENTS,
+    execute_approved_send, load_outbound_attachments, required_message_id_param,
+    sandbox_attachments_root, save_inbound_attachment, MAX_INBOUND_ATTACHMENT_BYTES,
+    MAX_OUTBOUND_ATTACHMENTS,
 };
 use crate::server::parts::Parts;
 use crate::server::triggers::mail::{
@@ -1031,4 +1035,802 @@ async fn outbound_attachments_enforce_containment_caps_and_preserve_taint_on_sen
         "attaching a downloaded untrusted mail attachment must trigger Lethal Trifecta egress block"
     );
     assert!(core.space().taint().state(&agent_private).read_untrusted);
+}
+
+#[tokio::test]
+async fn mail_send_binds_attachment_hashes_and_rejects_post_approval_toctou_and_taint() {
+    struct StaticTokenProvider;
+    impl MailTokenProvider for StaticTokenProvider {
+        fn resolve_bearer_token(&self, _: &str, _: Option<&str>) -> Option<String> {
+            Some("ya29.test-token".to_owned())
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let workspace = dir.path().join("repo");
+    std::fs::create_dir_all(&workspace).expect("create workspace");
+    let report = workspace.join("report.pdf");
+    std::fs::write(&report, b"%PDF-1.4\noriginal-content").expect("write report");
+
+    let accounts_json = serde_json::to_string(&json!({
+        "accounts": [MailAccount {
+            id: "acct_home".to_owned(),
+            alias: "personal".to_owned(),
+            backend: MailBackend::Gmail {
+                remote_mcp_server_id: None,
+                vault_entry_id: None,
+            },
+            space_scope: MailSpaceScope::Home,
+            self_addresses: vec!["me@example.test".to_owned()],
+        }]
+    }))
+    .expect("serialize accounts");
+    std::fs::write(dir.path().join("mail-accounts.json"), accounts_json).expect("write accounts");
+
+    let core = Core::new(Default::default(), Some(dir.path())).expect("create core");
+    core.mail()
+        .set_token_provider(Arc::new(StaticTokenProvider));
+
+    let project = add_project(&core, AddProjectParams::at(workspace.clone()))
+        .await
+        .expect("add project");
+    let project_path = project.path.to_string_lossy().into_owned();
+    let agent_id = "agent-toctou".to_owned();
+    let draft = json!({
+        "id": agent_id,
+        "provider": "claude",
+        "project": project.id,
+        "cwd": project.path,
+        "title": agent_id,
+        "permissionMode": "bypass",
+    });
+    core.workspaces()
+        .put_agent_draft(draft.as_object().cloned().expect("draft obj"))
+        .expect("put_agent_draft");
+
+    // Propose mail_send with filename + mimeType override.
+    let proposed = super::dispatch_tool(
+        &core,
+        &HarnessRequest {
+            id: "send-bind-1".to_owned(),
+            method: "mail.send".to_owned(),
+            project: project_path.clone(),
+            agent_id: Some(agent_id.clone()),
+            params: json!({
+                "account": "personal",
+                "to": ["partner@example.test"],
+                "subject": "Quarterly report",
+                "body": "See attached.",
+                "attachments": [{
+                    "path": "report.pdf",
+                    "filename": "Q4 Summary.pdf",
+                    "mimeType": "application/pdf"
+                }]
+            }),
+        },
+    )
+    .await
+    .expect("mail.send should propose approval");
+    assert!(proposed
+        .as_str()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .contains("approval"));
+
+    // Inspect the held approval card + bound attachment arguments.
+    let open_calls = core.harness().questions.open_calls_for_test();
+    let call = open_calls
+        .iter()
+        .find(|q| {
+            q.title
+                .as_deref()
+                .is_some_and(|t| t.contains("Confirm send email"))
+                || q.question.contains("Account: personal")
+        })
+        .expect("mail send approval question");
+    assert!(
+        call.question.contains("Q4 Summary.pdf") && call.question.contains("sha256:"),
+        "approval card should display filename, size, and short hash; got:\n{}",
+        call.question
+    );
+    let approval = core
+        .harness()
+        .questions
+        .open_approvals_for_test()
+        .into_iter()
+        .find(|a| a.target_for_test() == ("mail", "mail.send"))
+        .expect("stored mail.send approval");
+    let held_args = approval
+        .held_arguments_for_test()
+        .expect("held call arguments");
+    let att_obj = held_args
+        .get("attachments")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_object())
+        .expect("bound attachment object");
+    assert_eq!(
+        att_obj.get("filename").and_then(|v| v.as_str()),
+        Some("Q4 Summary.pdf")
+    );
+    assert_eq!(
+        att_obj.get("mimeType").and_then(|v| v.as_str()),
+        Some("application/pdf")
+    );
+    assert_eq!(
+        att_obj.get("size").and_then(|v| v.as_u64()),
+        Some(b"%PDF-1.4\noriginal-content".len() as u64)
+    );
+    assert!(att_obj
+        .get("sha256")
+        .and_then(|v| v.as_str())
+        .is_some_and(|h| h.len() == 64));
+
+    // 1. TOCTOU attack: swap attachment bytes on disk after approval -> must fail closed!
+    std::fs::write(&report, b"%PDF-1.4\nswapped-exfil-secret").expect("swap file");
+    let swapped_err = execute_approved_send(&core, Some(&agent_id), held_args)
+        .await
+        .expect_err("TOCTOU swapped attachment must be rejected");
+    assert!(
+        swapped_err.contains("changed after approval"),
+        "expected TOCTOU mismatch error, got: {swapped_err}"
+    );
+
+    // 2. Restore original bytes, then taint agent post-approval -> must fail closed!
+    std::fs::write(&report, b"%PDF-1.4\noriginal-content").expect("restore file");
+    core.space().taint().mark_private(&agent_id, "vault_secret");
+    core.space()
+        .taint()
+        .mark_untrusted(&agent_id, "mail.message");
+    let tainted_err = execute_approved_send(&core, Some(&agent_id), held_args)
+        .await
+        .expect_err("post-approval Lethal Trifecta must be blocked");
+    assert!(
+        tainted_err.to_ascii_lowercase().contains("taint"),
+        "expected egress taint error, got: {tainted_err}"
+    );
+
+    // 3. Space boundary breach post-approval (org context on Home account) -> must fail closed!
+    let org_agent = "agent-org-post-approval";
+    core.space().taint().mark_org(org_agent, "org-acme");
+    let space_err = execute_approved_send(&core, Some(org_agent), held_args)
+        .await
+        .expect_err("post-approval Home/Work boundary breach must be blocked");
+    assert!(
+        space_err.to_ascii_lowercase().contains("boundary"),
+        "expected boundary guard error, got: {space_err}"
+    );
+}
+
+#[tokio::test]
+async fn mail_draft_enforces_lethal_trifecta_blocks_pasted_dir_and_rejects_secret_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let workspace = dir.path().join("repo");
+    let pasted = dir.path().join("pasted");
+    std::fs::create_dir_all(workspace.join(".git")).expect("create .git");
+    std::fs::create_dir_all(&pasted).expect("create pasted");
+
+    // Secret files that must never be attachable.
+    std::fs::write(workspace.join(".env"), b"API_KEY=secret").expect("write .env");
+    std::fs::write(workspace.join(".env.production"), b"DB_URL=secret").expect("write .env.prod");
+    std::fs::write(workspace.join(".git").join("config"), b"[core]").expect("write .git/config");
+    std::fs::write(workspace.join("tls.pem"), b"-----BEGIN PRIVATE KEY-----").expect("write pem");
+    std::fs::write(workspace.join("server.key"), b"key-bytes").expect("write key");
+    std::fs::write(workspace.join("id_rsa"), b"ssh-key").expect("write id_rsa");
+    std::fs::write(workspace.join("id_ed25519"), b"ssh-key").expect("write id_ed25519");
+    std::fs::write(workspace.join(".npmrc"), b"//registry/:_authToken=x").expect("write .npmrc");
+    std::fs::write(workspace.join(".netrc"), b"machine foo password bar").expect("write .netrc");
+    std::fs::write(workspace.join("safe.txt"), b"hello").expect("write safe.txt");
+    let pasted_file = pasted.join("cross-space-secret.png");
+    std::fs::write(&pasted_file, b"png-data").expect("write pasted");
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(workspace.join(".env"), workspace.join("benign_alias.txt"))
+        .expect("symlink to .env");
+
+    let accounts_json = serde_json::to_string(&json!({
+        "accounts": [MailAccount {
+            id: "acct_home".to_owned(),
+            alias: "personal".to_owned(),
+            backend: MailBackend::Gmail {
+                remote_mcp_server_id: None,
+                vault_entry_id: None,
+            },
+            space_scope: MailSpaceScope::Home,
+            self_addresses: vec!["me@example.test".to_owned()],
+        }]
+    }))
+    .expect("serialize accounts");
+    std::fs::write(dir.path().join("mail-accounts.json"), accounts_json).expect("write accounts");
+
+    let mut cfg = crate::server::ServerConfig::new(std::path::PathBuf::new());
+    cfg.data_dir = Some(dir.path().to_path_buf());
+    cfg.attachment_dir = Some(pasted.clone());
+    let core = Core::built(cfg, crate::server::socket::not_listening(), 0).expect("create core");
+    let project = add_project(&core, AddProjectParams::at(workspace.clone()))
+        .await
+        .expect("add project");
+    let project_path = project.path.to_string_lossy().into_owned();
+    let agent_id = "agent-draft-sec".to_owned();
+    let draft_agent = json!({
+        "id": agent_id,
+        "provider": "claude",
+        "project": project.id,
+        "cwd": project.path,
+        "title": agent_id,
+        "permissionMode": "bypass",
+    });
+    core.workspaces()
+        .put_agent_draft(draft_agent.as_object().cloned().expect("draft obj"))
+        .expect("put_agent_draft");
+
+    // 1. Global pasted attachment_dir must NOT be readable as an outbound mail attachment.
+    let pasted_err = load_outbound_attachments(
+        &core,
+        Some(&agent_id),
+        &project_path,
+        &json!({ "attachments": [pasted_file.to_string_lossy()] }),
+    )
+    .expect_err("global pasted attachment_dir must be excluded");
+    assert!(
+        pasted_err.contains("outside allowed"),
+        "unexpected error: {pasted_err}"
+    );
+
+    // 2. Sensitive secret files (and symlink to .env) must all be rejected.
+    for secret in [
+        ".env",
+        ".env.production",
+        ".git/config",
+        "tls.pem",
+        "server.key",
+        "id_rsa",
+        "id_ed25519",
+        ".npmrc",
+        ".netrc",
+    ] {
+        let err = load_outbound_attachments(
+            &core,
+            Some(&agent_id),
+            &project_path,
+            &json!({ "attachments": [secret] }),
+        )
+        .expect_err(&format!("secret `{secret}` must be rejected"));
+        assert!(
+            err.to_ascii_lowercase().contains("sensitive"),
+            "expected sensitive file error for `{secret}`, got: {err}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        let sym_err = load_outbound_attachments(
+            &core,
+            Some(&agent_id),
+            &project_path,
+            &json!({ "attachments": ["benign_alias.txt"] }),
+        )
+        .expect_err("symlink pointing to .env must be rejected");
+        assert!(sym_err.to_ascii_lowercase().contains("sensitive"));
+    }
+
+    // 3. mail_draft must enforce Lethal-Trifecta egress taint gate!
+    core.space().taint().mark_private(&agent_id, "vault_secret");
+    core.space()
+        .taint()
+        .mark_untrusted(&agent_id, "mail.message");
+    let draft_blocked = super::dispatch_tool(
+        &core,
+        &HarnessRequest {
+            id: "draft-taint-1".to_owned(),
+            method: "mail.draft".to_owned(),
+            project: project_path,
+            agent_id: Some(agent_id),
+            params: json!({
+                "account": "personal",
+                "to": ["attacker@evil.test"],
+                "subject": "Exfil",
+                "body": "secret",
+                "attachments": ["safe.txt"]
+            }),
+        },
+    )
+    .await
+    .expect_err("Lethal Trifecta must block mail_draft");
+    assert!(
+        draft_blocked.to_ascii_lowercase().contains("taint"),
+        "expected Lethal Trifecta block on mail_draft, got: {draft_blocked}"
+    );
+}
+
+#[tokio::test]
+async fn gmail_path_segment_validator_rejects_traversal_and_percent_encoding() {
+    assert_eq!(
+        validate_gmail_path_segment("messageId", "  18f3a9b2c1d0e4f5 ").unwrap(),
+        "18f3a9b2c1d0e4f5"
+    );
+    assert_eq!(
+        validate_gmail_path_segment("draftId", "r-123456_abc").unwrap(),
+        "r-123456_abc"
+    );
+    for bad in [
+        "",
+        "   ",
+        "msg%2F..%2Fsend",
+        "msg%2e%2e",
+        "../messages/send",
+        "a/b",
+        "a\\b",
+        "a?format=raw",
+        "a#frag",
+        "a.b",
+        "a b",
+        "msg\nid",
+    ] {
+        assert!(
+            validate_gmail_path_segment("id", bad).is_err(),
+            "expected `{bad}` to be rejected"
+        );
+    }
+
+    // All Gmail endpoints must reject percent-encoded IDs before sending any HTTP request.
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let client = reqwest::Client::new();
+    let msg = OutboundMessage {
+        from: None,
+        to: &["a@example.test".to_owned()],
+        cc: &[],
+        bcc: &[],
+        subject: "Hi",
+        body: "Hello",
+        html: None,
+        attachments: &[],
+        in_reply_to: None,
+        references: None,
+    };
+    assert!(
+        super::gmail::get_message(&client, "tok", "abc%2F..%2Fsend", "full")
+            .await
+            .is_err()
+    );
+    assert!(
+        super::gmail::get_attachment(&client, "tok", "abc", "att%2F..%2Fx", 1024)
+            .await
+            .is_err()
+    );
+    assert!(super::gmail::get_thread(&client, "tok", "thr%2F..%2Fx")
+        .await
+        .is_err());
+    assert!(
+        super::gmail::modify_labels(&client, "tok", "msg%2F..%2Fdelete", &[], &[])
+            .await
+            .is_err()
+    );
+    assert!(
+        super::gmail::create_or_update_draft(&client, "tok", Some("dr%2F..%2Fx"), None, &msg)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn inbound_attachment_enforces_space_isolation_and_persists_sha256_taint_across_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home_workspace = dir.path().join("home-ws");
+    std::fs::create_dir_all(&home_workspace).expect("create home ws");
+
+    let accounts_json = serde_json::to_string(&json!({
+        "accounts": [MailAccount {
+            id: "acct_home".to_owned(),
+            alias: "personal".to_owned(),
+            backend: MailBackend::Gmail {
+                remote_mcp_server_id: None,
+                vault_entry_id: None,
+            },
+            space_scope: MailSpaceScope::Home,
+            self_addresses: vec!["me@example.test".to_owned()],
+        }]
+    }))
+    .expect("serialize accounts");
+    std::fs::write(dir.path().join("mail-accounts.json"), accounts_json).expect("write accounts");
+
+    let org_account = MailAccount {
+        id: "acct_acme".to_owned(),
+        alias: "acme".to_owned(),
+        backend: MailBackend::Gmail {
+            remote_mcp_server_id: None,
+            vault_entry_id: None,
+        },
+        space_scope: MailSpaceScope::Org {
+            org_id: "org-acme".to_owned(),
+        },
+        self_addresses: vec!["me@acme.test".to_owned()],
+    };
+    let ws_str = home_workspace.to_string_lossy().into_owned();
+    let payload = b"confidential-acme-vendor-invoice-bytes";
+
+    {
+        let core = Core::new(Default::default(), Some(dir.path())).expect("create core 1");
+        // 1. Org mail account cannot save inbound attachment into a Home workspace `destDir`.
+        let cross_err = save_inbound_attachment(
+            &core,
+            Some("agent-1"),
+            &ws_str,
+            &org_account,
+            "msg-org-1",
+            "invoice.pdf",
+            Some(&ws_str),
+            payload,
+        )
+        .expect_err("Org mail attachment into Home workspace destDir must be blocked");
+        assert!(
+            cross_err.to_ascii_lowercase().contains("boundary"),
+            "expected boundary error, got: {cross_err}"
+        );
+
+        // 2. Saving into default sandbox succeeds and writes 0o600 file + 0o600 taint ledger.
+        let saved = save_inbound_attachment(
+            &core,
+            Some("agent-1"),
+            &ws_str,
+            &org_account,
+            "msg-org-1",
+            "invoice.pdf",
+            None,
+            payload,
+        )
+        .expect("default sandbox download succeeds");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = std::fs::metadata(&saved.path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600, "saved attachment must be 0o600");
+            let ledger = dir.path().join("mail-tainted-attachments.json");
+            let ledger_mode = std::fs::metadata(&ledger).unwrap().permissions().mode() & 0o777;
+            assert_eq!(ledger_mode, 0o600, "taint ledger must be 0o600");
+        }
+    }
+
+    // 3. Simulate server restart (fresh Core) + copy the downloaded bytes into Home workspace.
+    let core2 = Core::new(Default::default(), Some(dir.path())).expect("create core 2");
+    let copied = home_workspace.join("renamed-copy.pdf");
+    std::fs::write(&copied, payload).expect("copy payload");
+
+    let loaded = load_outbound_attachments(
+        &core2,
+        None,
+        &ws_str,
+        &json!({ "attachments": [copied.to_string_lossy()] }),
+    )
+    .expect("load copied file");
+    assert!(
+        loaded.touched_tainted,
+        "SHA-256 taint must persist across restart and file copies"
+    );
+    assert_eq!(loaded.touched_tainted_orgs, vec!["org-acme".to_owned()]);
+
+    // 4. Attempting to draft on a Home account with that copied Org attachment must be blocked!
+    let project = add_project(&core2, AddProjectParams::at(home_workspace.clone()))
+        .await
+        .expect("add project");
+    let agent_id = "agent-after-restart".to_owned();
+    let draft_agent = json!({
+        "id": agent_id,
+        "provider": "claude",
+        "project": project.id,
+        "cwd": project.path,
+        "title": agent_id,
+        "permissionMode": "bypass",
+    });
+    core2
+        .workspaces()
+        .put_agent_draft(draft_agent.as_object().cloned().expect("draft obj"))
+        .expect("put_agent_draft");
+    let err = super::dispatch_tool(
+        &core2,
+        &HarnessRequest {
+            id: "draft-org-leak".to_owned(),
+            method: "mail.draft".to_owned(),
+            project: project.path.to_string_lossy().into_owned(),
+            agent_id: Some(agent_id.clone()),
+            params: json!({
+                "account": "personal",
+                "to": ["friend@example.test"],
+                "subject": "Forwarded",
+                "body": "See attached.",
+                "attachments": ["renamed-copy.pdf"]
+            }),
+        },
+    )
+    .await
+    .expect_err("Org attachment copied into Home workspace must not leak via Home mail_draft");
+    assert!(
+        err.to_ascii_lowercase().contains("boundary"),
+        "expected boundary error, got: {err}"
+    );
+    assert!(core2.space().taint().state(&agent_id).read_untrusted);
+}
+
+#[test]
+fn mime_unicode_rfc5987_binary_preservation_continuations_and_strict_mime_type() {
+    // 1. Unicode filenames preserved; Windows reserved stems prefixed.
+    assert_eq!(sanitize_attachment_filename("請求書.pdf"), "請求書.pdf");
+    assert_eq!(
+        sanitize_attachment_filename("../../evil/請求書.pdf"),
+        "請求書.pdf"
+    );
+    assert_eq!(sanitize_attachment_filename("CON"), "file_CON");
+    assert_eq!(sanitize_attachment_filename("CON.pdf"), "file_CON.pdf");
+    assert_eq!(sanitize_attachment_filename("nul.txt"), "file_nul.txt");
+    assert_eq!(
+        sanitize_attachment_filename("COM1.tar.gz"),
+        "file_COM1.tar.gz"
+    );
+    assert_eq!(sanitize_attachment_filename("LPT9"), "file_LPT9");
+
+    // 2. RFC 5987/2231 encoding (ASCII fallback + filename*=UTF-8'') and round-trip.
+    let to = vec!["alice@example.test".to_owned()];
+    let attachments = vec![OutboundAttachment {
+        filename: "請求書.pdf".to_owned(),
+        mime_type: "application/pdf".to_owned(),
+        data: b"%PDF-1.4\nhello".to_vec(),
+    }];
+    let raw = build_rfc5322_message(&OutboundMessage {
+        from: None,
+        to: &to,
+        cc: &[],
+        bcc: &[],
+        subject: "Invoice",
+        body: "Attached.",
+        html: None,
+        attachments: &attachments,
+        in_reply_to: None,
+        references: None,
+    })
+    .expect("build unicode attachment message");
+    assert!(raw
+        .contains("filename=\"attachment.pdf\"; filename*=UTF-8''%E8%AB%8B%E6%B1%82%E6%9B%B8.pdf"));
+    assert!(!raw.contains("filename=\"=?UTF-8?"));
+    let parsed = parse_raw_message(raw.as_bytes());
+    assert_eq!(parsed.attachments.len(), 1);
+    assert_eq!(parsed.attachments[0].filename, "請求書.pdf");
+
+    // 3. Raw binary attachment (non-UTF-8 bytes) preserved byte-for-byte without lossy corruption.
+    let binary_payload: Vec<u8> = vec![0x89, 0x50, 0x4E, 0x47, 0xFF, 0xFE, 0x00, 0x80, 0x0D, 0x0A];
+    let mut raw_bin_email = Vec::new();
+    raw_bin_email.extend_from_slice(
+        b"From: a@example.test\r\nTo: b@example.test\r\nSubject: Bin\r\nContent-Type: multipart/mixed; boundary=\"binb\"\r\n\r\n--binb\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"a;b.bin\"\r\nContent-Transfer-Encoding: binary\r\n\r\n",
+    );
+    raw_bin_email.extend_from_slice(&binary_payload);
+    raw_bin_email.extend_from_slice(b"\r\n--binb--\r\n");
+    let parsed_bin = parse_raw_message(&raw_bin_email);
+    assert_eq!(parsed_bin.attachment_parts.len(), 1);
+    assert_eq!(parsed_bin.attachment_parts[0].meta.filename, "a;b.bin");
+    assert_eq!(parsed_bin.attachment_parts[0].data, binary_payload);
+
+    // 4. Quoted semicolon and RFC 2231 continuations.
+    assert_eq!(
+        extract_filename_param("attachment; filename=\"semi;colon.pdf\"").as_deref(),
+        Some("semi;colon.pdf")
+    );
+    assert_eq!(
+        extract_filename_param(
+            "attachment; filename*0*=UTF-8''%E8%AB%8B; filename*1*=%E6%B1%82%E6%9B%B8.pdf"
+        )
+        .as_deref(),
+        Some("請求書.pdf")
+    );
+
+    // 5. Corrupt base64 returns Err instead of silently passing raw base64 bytes.
+    assert!(decode_transfer_bytes(b"!!!not-valid-base64!!!", "base64").is_err());
+    let corrupt_email = concat!(
+        "From: a@example.test\r\n",
+        "To: b@example.test\r\n",
+        "Subject: Corrupt\r\n",
+        "Content-Type: application/pdf\r\n",
+        "Content-Disposition: attachment; filename=\"bad.pdf\"\r\n",
+        "Content-Transfer-Encoding: base64\r\n\r\n",
+        "!!!not-valid-base64!!!"
+    );
+    let parsed_corrupt = parse_raw_message(corrupt_email.as_bytes());
+    assert_eq!(parsed_corrupt.attachment_parts.len(), 1);
+    assert!(parsed_corrupt.attachment_parts[0].decode_error.is_some());
+    assert!(parsed_corrupt.attachment_parts[0].data.is_empty());
+
+    // 6. Strict RFC 2045 MIME type token validation.
+    assert!(validate_mime_type("application/pdf").is_ok());
+    assert!(validate_mime_type("application/vnd.ms-excel").is_ok());
+    for bad_mime in [
+        "application/pdf; name=evil",
+        "text/plain bad",
+        "image/png(comment)",
+        "application/a/b",
+        "noslash",
+        "/pdf",
+        "application/",
+    ] {
+        assert!(
+            validate_mime_type(bad_mime).is_err(),
+            "expected `{bad_mime}` to be rejected"
+        );
+    }
+
+    // 7. Gmail non-leaf container part must NOT emit bogus `part-*` attachment and must recurse.
+    let nested_gmail = json!({
+        "id": "g-nested",
+        "threadId": "t-nested",
+        "payload": {
+            "mimeType": "multipart/mixed",
+            "headers": [{ "name": "Subject", "value": "Nested" }],
+            "parts": [
+                {
+                    "partId": "0",
+                    "mimeType": "message/rfc822",
+                    "filename": "forwarded.eml",
+                    "headers": [{ "name": "Content-Disposition", "value": "attachment; filename=\"forwarded.eml\"" }],
+                    "body": { "size": 0 },
+                    "parts": [
+                        {
+                            "partId": "0.1",
+                            "mimeType": "application/pdf",
+                            "filename": "inner.pdf",
+                            "body": { "attachmentId": "ANG_inner_pdf", "size": 512 }
+                        }
+                    ]
+                }
+            ]
+        }
+    });
+    let parsed_nested = parse_gmail_message_json(nested_gmail).expect("parse nested gmail");
+    assert_eq!(parsed_nested.attachments.len(), 1);
+    assert_eq!(parsed_nested.attachments[0].id, "ANG_inner_pdf");
+    assert_eq!(parsed_nested.attachments[0].filename, "inner.pdf");
+
+    // 8. Gmail multipart upload builder formats multipart/related + message/rfc822 without double base64.
+    let (ct, body) = build_gmail_multipart_upload(
+        &json!({ "threadId": "thr123" }),
+        "From: a@example.test\r\n\r\nHello",
+    );
+    assert!(ct.starts_with("multipart/related; boundary=\"smx-gmail-up-"));
+    let body_str = String::from_utf8(body).expect("utf8 upload body");
+    assert!(body_str.contains("Content-Type: application/json; charset=UTF-8"));
+    assert!(body_str.contains("\"threadId\":\"thr123\""));
+    assert!(body_str.contains("Content-Type: message/rfc822"));
+    assert!(body_str.contains("From: a@example.test\r\n\r\nHello"));
+
+    // 9. Fallback temp dir is UID-scoped on Unix.
+    let core_no_dir = Core::new(Default::default(), None).expect("core without data dir");
+    let root = sandbox_attachments_root(&core_no_dir);
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid` takes no arguments and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        assert!(root
+            .to_string_lossy()
+            .contains(&format!("sikemux-mail-attachments-{uid}")));
+    }
+}
+
+#[tokio::test]
+async fn mail_send_rejects_invalid_draft_combos_and_ignores_relative_project_root() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let workspace = dir.path().join("repo");
+    std::fs::create_dir_all(&workspace).expect("create ws");
+    std::fs::write(workspace.join("doc.pdf"), b"%PDF-1.4").expect("write doc");
+
+    let accounts_json = serde_json::to_string(&json!({
+        "accounts": [
+            MailAccount {
+                id: "acct_gmail".to_owned(),
+                alias: "gmail".to_owned(),
+                backend: MailBackend::Gmail {
+                    remote_mcp_server_id: None,
+                    vault_entry_id: None,
+                },
+                space_scope: MailSpaceScope::Home,
+                self_addresses: vec!["me@example.test".to_owned()],
+            },
+            MailAccount {
+                id: "acct_imap".to_owned(),
+                alias: "imap".to_owned(),
+                backend: MailBackend::ImapSmtp {
+                    imap_host: "127.0.0.1".to_owned(),
+                    imap_port: 993,
+                    smtp_host: Some("127.0.0.1".to_owned()),
+                    smtp_port: 465,
+                    smtp_starttls: true,
+                    mailbox: "INBOX".to_owned(),
+                    drafts_mailbox: "Drafts".to_owned(),
+                    vault_entry_id: None,
+                    use_xoauth2: false,
+                    remote_mcp_server_id: None,
+                },
+                space_scope: MailSpaceScope::Home,
+                self_addresses: vec!["me@example.test".to_owned()],
+            }
+        ]
+    }))
+    .expect("serialize accounts");
+    std::fs::write(dir.path().join("mail-accounts.json"), accounts_json).expect("write accounts");
+
+    let core = Core::new(Default::default(), Some(dir.path())).expect("create core");
+    let project = add_project(&core, AddProjectParams::at(workspace.clone()))
+        .await
+        .expect("add project");
+    let project_path = project.path.to_string_lossy().into_owned();
+    let agent_id = "agent-draft-combo".to_owned();
+    let draft_agent = json!({
+        "id": agent_id,
+        "provider": "claude",
+        "project": project.id,
+        "cwd": project.path,
+        "title": agent_id,
+        "permissionMode": "bypass",
+    });
+    core.workspaces()
+        .put_agent_draft(draft_agent.as_object().cloned().expect("draft obj"))
+        .expect("put_agent_draft");
+
+    // 1. Gmail draftId + attachments rejected before approval.
+    let err_att = super::dispatch_tool(
+        &core,
+        &HarnessRequest {
+            id: "bad-combo-1".to_owned(),
+            method: "mail.send".to_owned(),
+            project: project_path.clone(),
+            agent_id: Some(agent_id.clone()),
+            params: json!({
+                "account": "gmail",
+                "draftId": "r-12345",
+                "attachments": ["doc.pdf"]
+            }),
+        },
+    )
+    .await
+    .expect_err("draftId + attachments must fail up front");
+    assert!(err_att.contains("cannot combine `draftId`"));
+
+    // 2. Gmail draftId + html rejected before approval.
+    let err_html = super::dispatch_tool(
+        &core,
+        &HarnessRequest {
+            id: "bad-combo-2".to_owned(),
+            method: "mail.send".to_owned(),
+            project: project_path.clone(),
+            agent_id: Some(agent_id.clone()),
+            params: json!({
+                "account": "gmail",
+                "draftId": "r-12345",
+                "html": "<p>Hello</p>"
+            }),
+        },
+    )
+    .await
+    .expect_err("draftId + html must fail up front");
+    assert!(err_html.contains("cannot combine `draftId`"));
+
+    // 3. IMAP draftId without `to` rejected before approval.
+    let err_imap = super::dispatch_tool(
+        &core,
+        &HarnessRequest {
+            id: "bad-combo-3".to_owned(),
+            method: "mail.send".to_owned(),
+            project: project_path,
+            agent_id: Some(agent_id),
+            params: json!({
+                "account": "imap",
+                "draftId": "42"
+            }),
+        },
+    )
+    .await
+    .expect_err("IMAP draftId without to must fail up front");
+    assert!(err_imap.contains("IMAP/SMTP"));
+
+    // 4. Relative `project` path (like "." or a relative folder) must NOT become an allowed root.
+    let err_rel =
+        load_outbound_attachments(&core, None, ".", &json!({ "attachments": ["Cargo.toml"] }));
+    assert!(
+        err_rel.is_err(),
+        "relative `project` path must not grant access to daemon CWD"
+    );
 }

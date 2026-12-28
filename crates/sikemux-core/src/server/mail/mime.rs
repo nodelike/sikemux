@@ -24,6 +24,7 @@ pub(crate) struct AttachmentMeta {
 pub(crate) struct ParsedAttachment {
     pub(crate) meta: AttachmentMeta,
     pub(crate) data: Vec<u8>,
+    pub(crate) decode_error: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -104,16 +105,16 @@ pub(crate) fn parse_headers(raw_headers: &str) -> ParsedHeaders {
 /// Parses a full raw RFC 5322 / MIME email into headers, sanitized plain-text body, and
 /// attachments (metadata + decoded bytes).
 pub(crate) fn parse_raw_message(raw: &[u8]) -> ParsedMessage {
-    let text = String::from_utf8_lossy(raw);
-    let (header_part, body_part) = split_header_and_body(&text);
-    let headers = parse_headers(header_part);
+    let (header_bytes, body_bytes) = split_header_and_body_bytes(raw);
+    let header_text = String::from_utf8_lossy(header_bytes);
+    let headers = parse_headers(&header_text);
     let mut plain_parts: Vec<String> = Vec::new();
     let mut html_parts: Vec<String> = Vec::new();
     let mut attachment_parts: Vec<ParsedAttachment> = Vec::new();
 
     extract_mime_entity(
         &headers,
-        body_part,
+        body_bytes,
         0,
         &mut plain_parts,
         &mut html_parts,
@@ -174,25 +175,76 @@ pub(crate) fn extract_email_address(header_value: &str) -> Option<String> {
     None
 }
 
-fn split_header_and_body(raw: &str) -> (&str, &str) {
-    if let Some(idx) = raw.find("\r\n\r\n") {
-        return (
-            raw.get(..idx).unwrap_or(""),
-            raw.get(idx + 4..).unwrap_or(""),
-        );
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
     }
-    if let Some(idx) = raw.find("\n\n") {
-        return (
-            raw.get(..idx).unwrap_or(""),
-            raw.get(idx + 2..).unwrap_or(""),
-        );
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn split_header_and_body_bytes(raw: &[u8]) -> (&[u8], &[u8]) {
+    let crlf = find_subslice(raw, b"\r\n\r\n");
+    let lf = find_subslice(raw, b"\n\n");
+    match (crlf, lf) {
+        (Some(c), Some(l)) if c <= l => {
+            (raw.get(..c).unwrap_or(b""), raw.get(c + 4..).unwrap_or(b""))
+        }
+        (Some(_), Some(l)) => (raw.get(..l).unwrap_or(b""), raw.get(l + 2..).unwrap_or(b"")),
+        (Some(c), None) => (raw.get(..c).unwrap_or(b""), raw.get(c + 4..).unwrap_or(b"")),
+        (None, Some(l)) => (raw.get(..l).unwrap_or(b""), raw.get(l + 2..).unwrap_or(b"")),
+        (None, None) => (raw, b""),
     }
-    (raw, "")
+}
+
+fn split_multipart_bytes<'a>(body: &'a [u8], delimiter: &[u8]) -> Vec<&'a [u8]> {
+    let mut parts = Vec::new();
+    let Some(first) = find_subslice(body, delimiter) else {
+        return parts;
+    };
+    let mut cursor = first + delimiter.len();
+
+    loop {
+        let rest = body.get(cursor..).unwrap_or(b"");
+        if rest.starts_with(b"--") {
+            break;
+        }
+        // Skip optional trailing linear whitespace on the boundary line and its single EOL.
+        let mut line_end = 0usize;
+        while let Some(&b) = rest.get(line_end) {
+            if b == b' ' || b == b'\t' {
+                line_end += 1;
+            } else {
+                break;
+            }
+        }
+        if rest.get(line_end..line_end + 2) == Some(b"\r\n") {
+            line_end += 2;
+        } else if rest.get(line_end) == Some(&b'\n') {
+            line_end += 1;
+        }
+        let part_start = cursor + line_end;
+        let tail = body.get(part_start..).unwrap_or(b"");
+        let Some(rel_next) = find_subslice(tail, delimiter) else {
+            break;
+        };
+        let mut part = tail.get(..rel_next).unwrap_or(b"");
+        // Strip the single boundary-preceding CRLF or LF (RFC 2046 §5.1.1).
+        if let Some(stripped) = part.strip_suffix(b"\r\n") {
+            part = stripped;
+        } else if let Some(stripped) = part.strip_suffix(b"\n") {
+            part = stripped;
+        }
+        parts.push(part);
+        cursor = part_start + rel_next + delimiter.len();
+    }
+    parts
 }
 
 fn extract_mime_entity(
     headers: &ParsedHeaders,
-    body: &str,
+    body: &[u8],
     depth: usize,
     plain_parts: &mut Vec<String>,
     html_parts: &mut Vec<String>,
@@ -221,16 +273,13 @@ fn extract_mime_entity(
     if mime_type.starts_with("multipart/") {
         if let Some(boundary) = extract_param(content_type, "boundary") {
             let delimiter = format!("--{boundary}");
-            for part in body.split(&delimiter).skip(1) {
-                let trimmed = part.trim_start_matches(['\r', '\n']);
-                if trimmed.starts_with("--") {
-                    break;
-                }
-                let (part_hdr_raw, part_body) = split_header_and_body(trimmed);
-                let part_headers = parse_headers(part_hdr_raw);
+            for part in split_multipart_bytes(body, delimiter.as_bytes()) {
+                let (part_hdr_bytes, part_body_bytes) = split_header_and_body_bytes(part);
+                let part_hdr_text = String::from_utf8_lossy(part_hdr_bytes);
+                let part_headers = parse_headers(&part_hdr_text);
                 extract_mime_entity(
                     &part_headers,
-                    part_body.trim_end_matches(['\r', '\n']),
+                    part_body_bytes,
                     depth + 1,
                     plain_parts,
                     html_parts,
@@ -243,13 +292,16 @@ fn extract_mime_entity(
 
     let explicit_attachment = disposition.starts_with("attachment");
     let header_filename =
-        extract_filename_param(raw_disposition).or_else(|| extract_param(content_type, "name"));
+        extract_filename_param(raw_disposition).or_else(|| extract_name_param(content_type));
     let is_attachment = explicit_attachment
         || (header_filename.is_some() && mime_type != "text/plain" && mime_type != "text/html");
     if is_attachment {
         let filename = header_filename.unwrap_or_else(|| "attachment".to_owned());
-        let decoded = decode_transfer_bytes(body, &encoding);
         let id = format!("att-{}", attachment_parts.len() + 1);
+        let (decoded, decode_error) = match decode_transfer_bytes(body, &encoding) {
+            Ok(bytes) => (bytes, None),
+            Err(err) => (Vec::new(), Some(err)),
+        };
         let meta = AttachmentMeta {
             id,
             filename: strip_invisible_unicode(&decode_rfc2047(&filename)),
@@ -259,46 +311,141 @@ fn extract_mime_entity(
         attachment_parts.push(ParsedAttachment {
             meta,
             data: decoded,
+            decode_error,
         });
         return;
     }
 
-    let decoded_bytes = decode_transfer_bytes(body, &encoding);
+    let decoded_result = decode_transfer_bytes(body, &encoding);
     if mime_type == "text/html" {
-        html_parts.push(String::from_utf8_lossy(&decoded_bytes).into_owned());
+        if let Ok(decoded_bytes) = decoded_result {
+            html_parts.push(String::from_utf8_lossy(&decoded_bytes).into_owned());
+        }
     } else if mime_type.starts_with("text/") {
-        plain_parts.push(String::from_utf8_lossy(&decoded_bytes).into_owned());
-    } else if !decoded_bytes.is_empty() {
-        let filename = header_filename.unwrap_or_else(|| "part".to_owned());
-        let id = format!("att-{}", attachment_parts.len() + 1);
-        let meta = AttachmentMeta {
-            id,
-            filename: strip_invisible_unicode(&decode_rfc2047(&filename)),
-            mime_type,
-            size: decoded_bytes.len(),
-        };
-        attachment_parts.push(ParsedAttachment {
-            meta,
-            data: decoded_bytes,
-        });
+        if let Ok(decoded_bytes) = decoded_result {
+            plain_parts.push(String::from_utf8_lossy(&decoded_bytes).into_owned());
+        }
+    } else {
+        match decoded_result {
+            Ok(decoded_bytes) if !decoded_bytes.is_empty() => {
+                let filename = header_filename.unwrap_or_else(|| "part".to_owned());
+                let id = format!("att-{}", attachment_parts.len() + 1);
+                let meta = AttachmentMeta {
+                    id,
+                    filename: strip_invisible_unicode(&decode_rfc2047(&filename)),
+                    mime_type,
+                    size: decoded_bytes.len(),
+                };
+                attachment_parts.push(ParsedAttachment {
+                    meta,
+                    data: decoded_bytes,
+                    decode_error: None,
+                });
+            }
+            Err(err) => {
+                let filename = header_filename.unwrap_or_else(|| "part".to_owned());
+                let id = format!("att-{}", attachment_parts.len() + 1);
+                let meta = AttachmentMeta {
+                    id,
+                    filename: strip_invisible_unicode(&decode_rfc2047(&filename)),
+                    mime_type,
+                    size: 0,
+                };
+                attachment_parts.push(ParsedAttachment {
+                    meta,
+                    data: Vec::new(),
+                    decode_error: Some(err),
+                });
+            }
+            Ok(_) => {}
+        }
     }
 }
 
 pub(crate) fn extract_filename_param(header: &str) -> Option<String> {
-    if let Some(ext) = extract_param(header, "filename*") {
-        if let Some((_, encoded)) = ext.split_once("''") {
-            let decoded = percent_decode_utf8(encoded);
-            if !decoded.is_empty() {
-                return Some(decoded);
+    extract_rfc2231_param(header, "filename")
+}
+
+fn extract_name_param(header: &str) -> Option<String> {
+    extract_rfc2231_param(header, "name")
+}
+
+fn extract_rfc2231_param(header: &str, base_key: &str) -> Option<String> {
+    let params = parse_header_params(header);
+    let star_key = format!("{base_key}*");
+
+    // 1. Single extended RFC 5987/2231 parameter: `filename*=UTF-8'lang'%XX...`
+    if let Some((_, ext)) = params.iter().find(|(k, _)| k == &star_key) {
+        let decoded = decode_rfc2231_extended_value(ext);
+        if !decoded.is_empty() {
+            return Some(decoded);
+        }
+    }
+
+    // 2. RFC 2231 continuation parameters: `filename*0*`, `filename*1*`, `filename*0`, `filename*1`.
+    let mut continuations: Vec<(usize, bool, &str)> = Vec::new();
+    for (k, v) in &params {
+        let Some(rest) = k.strip_prefix(&star_key) else {
+            continue;
+        };
+        if rest.is_empty() {
+            continue;
+        }
+        let (digits, is_extended) = match rest.strip_suffix('*') {
+            Some(d) => (d, true),
+            None => (rest, false),
+        };
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(idx) = digits.parse::<usize>() {
+                continuations.push((idx, is_extended, v.as_str()));
             }
         }
     }
-    extract_param(header, "filename")
+    if !continuations.is_empty() {
+        continuations.sort_by_key(|(idx, _, _)| *idx);
+        let mut combined_bytes: Vec<u8> = Vec::new();
+        for (pos, (idx, is_extended, val)) in continuations.into_iter().enumerate() {
+            if is_extended {
+                let encoded = if pos == 0 && idx == 0 {
+                    strip_rfc2231_charset_lang(val)
+                } else {
+                    val
+                };
+                percent_decode_into(encoded, &mut combined_bytes);
+            } else {
+                combined_bytes.extend_from_slice(val.as_bytes());
+            }
+        }
+        let decoded = String::from_utf8_lossy(&combined_bytes).into_owned();
+        if !decoded.is_empty() {
+            return Some(decoded);
+        }
+    }
+
+    // 3. Plain `filename="..."` parameter.
+    params
+        .into_iter()
+        .find(|(k, _)| k == base_key)
+        .map(|(_, v)| v)
+        .filter(|v| !v.is_empty())
 }
 
-fn percent_decode_utf8(input: &str) -> String {
+fn strip_rfc2231_charset_lang(raw: &str) -> &str {
+    let mut parts = raw.splitn(3, '\'');
+    let _charset = parts.next();
+    let _lang = parts.next();
+    parts.next().unwrap_or(raw)
+}
+
+fn decode_rfc2231_extended_value(ext: &str) -> String {
+    let encoded = strip_rfc2231_charset_lang(ext);
+    let mut out = Vec::with_capacity(encoded.len());
+    percent_decode_into(encoded, &mut out);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn percent_decode_into(input: &str, out: &mut Vec<u8>) {
     let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
     while let Some(&b) = bytes.get(i) {
         if b == b'%' {
@@ -313,39 +460,143 @@ fn percent_decode_utf8(input: &str) -> String {
         out.push(b);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parses RFC 2045 / RFC 2231 header parameters respecting double-quoted values containing `;`
+/// and backslash escapes.
+fn parse_header_params(header: &str) -> Vec<(String, String)> {
+    let mut params = Vec::new();
+    let chars: Vec<char> = header.chars().collect();
+    let len = chars.len();
+    let mut i = 0usize;
+
+    // Skip the main header value before the first unquoted `;`.
+    let mut in_quotes = false;
+    while i < len {
+        let ch = chars.get(i).copied().unwrap_or('\0');
+        if in_quotes {
+            if ch == '\\' {
+                i = (i + 2).min(len);
+                continue;
+            }
+            if ch == '"' {
+                in_quotes = false;
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else if ch == ';' {
+            i += 1;
+            break;
+        }
+        i += 1;
+    }
+
+    while i < len {
+        while i < len && chars.get(i).is_some_and(|c| c.is_whitespace() || *c == ';') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+
+        // Read parameter key up to `=` or `;`.
+        let key_start = i;
+        while i < len && !matches!(chars.get(i), Some('=' | ';')) {
+            i += 1;
+        }
+        let key: String = chars
+            .get(key_start..i)
+            .unwrap_or(&[])
+            .iter()
+            .collect::<String>()
+            .trim()
+            .to_ascii_lowercase();
+        if chars.get(i) != Some(&'=') {
+            if i < len {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1; // consume `=`
+
+        while i < len && chars.get(i).is_some_and(|c| c.is_whitespace()) {
+            i += 1;
+        }
+        let value = if chars.get(i) == Some(&'"') {
+            i += 1; // consume opening `"`
+            let mut buf = String::new();
+            while i < len {
+                let ch = chars.get(i).copied().unwrap_or('\0');
+                if ch == '\\' {
+                    if let Some(&escaped) = chars.get(i + 1) {
+                        buf.push(escaped);
+                        i += 2;
+                        continue;
+                    }
+                }
+                if ch == '"' {
+                    i += 1;
+                    break;
+                }
+                buf.push(ch);
+                i += 1;
+            }
+            while i < len && chars.get(i) != Some(&';') {
+                i += 1;
+            }
+            buf
+        } else {
+            let val_start = i;
+            while i < len && chars.get(i) != Some(&';') {
+                i += 1;
+            }
+            chars
+                .get(val_start..i)
+                .unwrap_or(&[])
+                .iter()
+                .collect::<String>()
+                .trim()
+                .to_owned()
+        };
+
+        if !key.is_empty() && !value.is_empty() {
+            params.push((key, value));
+        }
+    }
+    params
 }
 
 fn extract_param(header: &str, key: &str) -> Option<String> {
-    for segment in header.split(';').skip(1) {
-        let Some((k, v)) = segment.split_once('=') else {
-            continue;
-        };
-        if k.trim().eq_ignore_ascii_case(key) {
-            let trimmed = v.trim().trim_matches('"').trim_matches('\'');
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_owned());
-            }
-        }
-    }
-    None
+    let wanted = key.to_ascii_lowercase();
+    parse_header_params(header)
+        .into_iter()
+        .find(|(k, _)| k == &wanted)
+        .map(|(_, v)| v)
+        .filter(|v| !v.is_empty())
 }
 
-fn decode_transfer_bytes(body: &str, encoding: &str) -> Vec<u8> {
+pub(crate) fn decode_transfer_bytes(body: &[u8], encoding: &str) -> Result<Vec<u8>, String> {
     match encoding {
         "base64" => {
-            let compact: String = body.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+            let compact: Vec<u8> = body
+                .iter()
+                .copied()
+                .filter(|b| !b.is_ascii_whitespace())
+                .collect();
             BASE64_STANDARD
-                .decode(compact.as_bytes())
-                .unwrap_or_else(|_| body.as_bytes().to_vec())
+                .decode(&compact)
+                .map_err(|err| format!("base64 transfer decode failed: {err}"))
         }
-        "quoted-printable" => decode_quoted_printable(body),
-        _ => body.as_bytes().to_vec(),
+        "quoted-printable" => Ok(decode_quoted_printable_bytes(body)),
+        _ => Ok(body.to_vec()),
     }
 }
 
 pub(crate) fn decode_quoted_printable(input: &str) -> Vec<u8> {
-    let bytes = input.as_bytes();
+    decode_quoted_printable_bytes(input.as_bytes())
+}
+
+fn decode_quoted_printable_bytes(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
     while let Some(&b) = bytes.get(i) {
@@ -479,10 +730,7 @@ fn build_rfc5322_message_with_options(
         validate_header_value("references", refs)?;
     }
     for att in msg.attachments {
-        validate_header_value("attachment mimeType", &att.mime_type)?;
-        if att.mime_type.contains(';') || !att.mime_type.contains('/') {
-            return Err(format!("invalid attachment MIME type: `{}`", att.mime_type));
-        }
+        validate_mime_type(&att.mime_type)?;
     }
 
     let date = OffsetDateTime::now_utc()
@@ -552,15 +800,26 @@ fn build_rfc5322_message_with_options(
         raw.push_str("\r\n");
         for att in msg.attachments {
             let safe_name = sanitize_attachment_filename(&att.filename);
-            let encoded_name = encode_mime_param_filename(&safe_name);
+            let ascii_fallback = ascii_fallback_filename(&safe_name);
             raw.push_str(&format!("--{mix_boundary}\r\n"));
-            raw.push_str(&format!(
-                "Content-Type: {}; name=\"{encoded_name}\"\r\n",
-                att.mime_type
-            ));
-            raw.push_str(&format!(
-                "Content-Disposition: attachment; filename=\"{encoded_name}\"\r\n"
-            ));
+            if safe_name.is_ascii() {
+                raw.push_str(&format!(
+                    "Content-Type: {}; name=\"{ascii_fallback}\"\r\n",
+                    att.mime_type
+                ));
+                raw.push_str(&format!(
+                    "Content-Disposition: attachment; filename=\"{ascii_fallback}\"\r\n"
+                ));
+            } else {
+                let encoded_star = rfc5987_encode(&safe_name);
+                raw.push_str(&format!(
+                    "Content-Type: {}; name=\"{ascii_fallback}\"; name*=UTF-8''{encoded_star}\r\n",
+                    att.mime_type
+                ));
+                raw.push_str(&format!(
+                    "Content-Disposition: attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded_star}\r\n"
+                ));
+            }
             raw.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
             push_base64_mime_lines(&mut raw, &att.data);
             raw.push_str("\r\n");
@@ -602,17 +861,136 @@ fn push_base64_mime_lines(out: &mut String, bytes: &[u8]) {
     }
 }
 
-fn encode_mime_param_filename(safe_name: &str) -> String {
-    let cleaned = safe_name.replace(['"', '\\', '\r', '\n', '\0'], "_");
-    if cleaned.is_ascii() {
-        cleaned
-    } else {
-        format!("=?UTF-8?B?{}?=", BASE64_STANDARD.encode(cleaned.as_bytes()))
+/// Validates that a MIME type is strictly `type/subtype` using RFC 2045 §5.1 token characters.
+pub(crate) fn validate_mime_type(mime_type: &str) -> Result<(), String> {
+    validate_header_value("attachment mimeType", mime_type)?;
+    let Some((kind, subtype)) = mime_type.split_once('/') else {
+        return Err(format!("invalid attachment MIME type: `{mime_type}`"));
+    };
+    if kind.is_empty()
+        || subtype.is_empty()
+        || kind.len() > 127
+        || subtype.len() > 127
+        || !kind.bytes().all(is_rfc2045_token_byte)
+        || !subtype.bytes().all(is_rfc2045_token_byte)
+    {
+        return Err(format!("invalid attachment MIME type: `{mime_type}`"));
     }
+    Ok(())
+}
+
+fn is_rfc2045_token_byte(b: u8) -> bool {
+    b.is_ascii_graphic()
+        && !matches!(
+            b,
+            b'(' | b')'
+                | b'<'
+                | b'>'
+                | b'@'
+                | b','
+                | b';'
+                | b':'
+                | b'\\'
+                | b'"'
+                | b'/'
+                | b'['
+                | b']'
+                | b'?'
+                | b'='
+        )
+}
+
+fn ascii_fallback_filename(safe_name: &str) -> String {
+    let mut cleaned = String::with_capacity(safe_name.len());
+    for ch in safe_name.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | ' ') {
+            cleaned.push(ch);
+        }
+    }
+    let trimmed = cleaned.trim().trim_matches('.').trim();
+    if trimmed.is_empty() || !trimmed.chars().any(|c| c.is_ascii_alphanumeric()) {
+        if let Some((_, ext)) = safe_name.rsplit_once('.') {
+            let ascii_ext: String = ext
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(16)
+                .collect();
+            if !ascii_ext.is_empty() {
+                return format!("attachment.{ascii_ext}");
+            }
+        }
+        return "attachment.bin".to_owned();
+    }
+    if safe_name.contains('.') && !trimmed.contains('.') {
+        // e.g. "請求書.pdf" -> trimmed became "pdf"; keep extension intact on "attachment.pdf"
+        if let Some((stem, ext)) = safe_name.rsplit_once('.') {
+            let ascii_stem: String = stem
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ' '))
+                .collect();
+            let ascii_ext: String = ext
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(16)
+                .collect();
+            if ascii_stem.trim().is_empty() && !ascii_ext.is_empty() {
+                return format!("attachment.{ascii_ext}");
+            }
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn rfc5987_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 3);
+    for &b in input.as_bytes() {
+        let is_attr_char = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+            );
+        if is_attr_char {
+            out.push(char::from(b));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    let upper = stem.trim_end_matches([' ', '.']).to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 /// Strictly sanitizes an untrusted attachment filename into a safe single path component.
-/// Strips directory traversal (`../`, `..\`), leading dots, control chars, and invisible Unicode.
+/// Strips directory traversal (`../`, `..\`), leading dots, control chars, invisible Unicode,
+/// and Windows reserved device names while preserving valid Unicode characters.
 pub(crate) fn sanitize_attachment_filename(raw: &str) -> String {
     let stripped = strip_invisible_unicode(raw);
     let base = stripped
@@ -625,16 +1003,18 @@ pub(crate) fn sanitize_attachment_filename(raw: &str) -> String {
     let mut cleaned = String::with_capacity(base.len().min(120));
     let mut prev_underscore = false;
     for ch in base.chars() {
-        if ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+        if ch.is_control()
+            || ch == '\u{007f}'
+            || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        {
             if !prev_underscore && !cleaned.is_empty() {
                 cleaned.push('_');
                 prev_underscore = true;
             }
-        } else if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | ' ') {
+        } else if ch.is_alphanumeric() || matches!(ch, '.' | '-' | '_' | ' ') {
             cleaned.push(ch);
             prev_underscore = ch == '_';
-        } else if !ch.is_whitespace() && !ch.is_control() && !prev_underscore && !cleaned.is_empty()
-        {
+        } else if !ch.is_whitespace() && !prev_underscore && !cleaned.is_empty() {
             cleaned.push('_');
             prev_underscore = true;
         }
@@ -645,11 +1025,18 @@ pub(crate) fn sanitize_attachment_filename(raw: &str) -> String {
         return "attachment.bin".to_owned();
     }
 
-    // Cap length to 120 ASCII chars while preserving a short extension.
-    if trimmed.len() <= 120 {
-        return trimmed.to_owned();
+    let first_stem = trimmed.split('.').next().unwrap_or(trimmed);
+    let safe = if is_windows_reserved_stem(first_stem) {
+        format!("file_{trimmed}")
+    } else {
+        trimmed.to_owned()
+    };
+
+    // Cap length to 120 UTF-8 bytes while preserving a short extension on char boundaries.
+    if safe.len() <= 120 {
+        return safe;
     }
-    if let Some((stem, ext)) = trimmed.rsplit_once('.') {
+    if let Some((stem, ext)) = safe.rsplit_once('.') {
         if !ext.is_empty() && ext.len() <= 16 && !stem.is_empty() {
             let max_stem = 120usize.saturating_sub(ext.len() + 1);
             let mut prefix = String::new();
@@ -665,7 +1052,19 @@ pub(crate) fn sanitize_attachment_filename(raw: &str) -> String {
             }
         }
     }
-    trimmed.chars().take(120).collect()
+    let mut truncated = String::new();
+    for ch in safe.chars() {
+        if truncated.len() + ch.len_utf8() > 120 {
+            break;
+        }
+        truncated.push(ch);
+    }
+    let truncated = truncated.trim_end_matches(['.', ' ', '_']);
+    if truncated.is_empty() {
+        "attachment.bin".to_owned()
+    } else {
+        truncated.to_owned()
+    }
 }
 
 pub(crate) fn guess_mime_type(path: &std::path::Path) -> &'static str {
