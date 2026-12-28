@@ -156,6 +156,41 @@ fn settings(core: &Core, agreed: &mut BTreeMap<String, Setting>) -> CoreResult<V
     let mut writes = Vec::new();
     for (key, here) in of_person(core) {
         let theirs = account.get(&key);
+        if key == "lastSeenVersion" {
+            let here_str = here.as_str().unwrap_or("");
+            let theirs_str = theirs.and_then(Value::as_str);
+            let merged = merge_last_seen_version(here_str, theirs_str);
+            if merged.is_empty() {
+                continue;
+            }
+            let merged_val = Value::String(merged.clone());
+            if merged != here_str {
+                if let Err(error) =
+                    preferences::set(core, PreferenceChange::LastSeenVersion(merged.clone()))
+                {
+                    eprintln!("sikemux core: the synced setting {key} was not taken: {error}");
+                    continue;
+                }
+            }
+            if theirs_str != Some(merged.as_str()) {
+                writes.push(Write {
+                    collection: SETTINGS.to_owned(),
+                    id: key.clone(),
+                    change: Change::Set(Map::from_iter([(
+                        VALUE.to_owned(),
+                        merged_val.to_string().into(),
+                    )])),
+                });
+            }
+            agreed.insert(
+                key,
+                Setting {
+                    account: merged_val.clone(),
+                    here: merged_val,
+                },
+            );
+            continue;
+        }
         let known = agreed.get(&key);
         let ours_moved = known.is_none_or(|known| known.here != here);
         let theirs_moved = theirs != known.map(|known| &known.account);
@@ -191,6 +226,13 @@ fn settings(core: &Core, agreed: &mut BTreeMap<String, Setting>) -> CoreResult<V
         }
     }
     Ok(writes)
+}
+
+fn merge_last_seen_version(here: &str, theirs: Option<&str>) -> String {
+    match theirs {
+        Some(theirs) => crate::releases::max_version(here, theirs),
+        None => here.to_owned(),
+    }
 }
 
 /// The value of each preference of the person's this host holds, by its key.
@@ -429,5 +471,31 @@ fn remove_up_to(folder: &Path, target: &Path) {
             break;
         }
         parent = dir.parent();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_seen_version_sync_is_monotonic_semver_max() {
+        assert_eq!(
+            merge_last_seen_version("0.6.5-nightly.128", Some("0.6.11-nightly.7")),
+            "0.6.11-nightly.7"
+        );
+        // Host B on an older build must never pull Host A's newer version backwards.
+        assert_eq!(
+            merge_last_seen_version("0.6.11-nightly.7", Some("0.6.10")),
+            "0.6.11-nightly.7"
+        );
+        // Stable release is newer than a prerelease of the same core version.
+        assert_eq!(
+            merge_last_seen_version("0.6.10-nightly.126", Some("0.6.10")),
+            "0.6.10"
+        );
+        assert_eq!(merge_last_seen_version("", Some("0.6.10")), "0.6.10");
+        assert_eq!(merge_last_seen_version("0.6.10", None), "0.6.10");
+        assert_eq!(merge_last_seen_version("", Some("")), "");
     }
 }

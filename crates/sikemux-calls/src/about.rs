@@ -21,6 +21,10 @@ pub struct WhatsNew {
     pub unseen: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<String>,
+    /// Previous installed/seen version whenever it is strictly older than `version`,
+    /// regardless of update channel or whether this build auto-updated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]

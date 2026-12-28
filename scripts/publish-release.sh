@@ -102,6 +102,9 @@ RELEASE_CMD=(gh release create "v$VERSION" --verify-tag --title "v$VERSION" --no
 if (( ${#BROWSERD[@]} > 0 )); then
   RELEASE_CMD+=("${BROWSERD[@]}" "${BROWSERD_SHA[@]}")
 fi
+if [[ -s "$ROOT/RELEASE_CHANGES.md" ]]; then
+  RELEASE_CMD+=("$ROOT/RELEASE_CHANGES.md")
+fi
 # The staff feed takes a nightly unless it serves a newer build, or a stable candidate that
 # has not shipped yet or is still building: staff machines must update to the candidate, and
 # never would from a nightly of the release after it.
@@ -134,7 +137,7 @@ else
   gh api "repos/{owner}/{repo}/git/ref/tags/v$VERSION" >/dev/null 2>&1 ||
     gh api -X POST "repos/{owner}/{repo}/git/refs" -f "ref=refs/tags/v$VERSION" -f "sha=$(git rev-parse HEAD)" >/dev/null ||
     fail "GitHub refused to make the tag v$VERSION on $(git rev-parse HEAD)"
-  "${RELEASE_CMD[@]}" "$MANIFEST" "$ROOT/RELEASE_CHANGES.md" --prerelease
+  "${RELEASE_CMD[@]}" "$MANIFEST" --prerelease
   if staff_feed_takes "$VERSION"; then scripts/move-feed.sh staff "$VERSION"; fi
   gh workflow run nightly-soak.yml -f "version=$VERSION"
   echo "✓ Released nightly v$VERSION; the nightly feed follows once it has soaked"

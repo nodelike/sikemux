@@ -119,8 +119,8 @@ done
 if [[ "$NOTARIZED" == "1" ]]; then
   [[ -x /usr/sbin/spctl && -x /usr/bin/xcrun ]] || fail "Gatekeeper and Xcode tools are required for a notarized release"
 fi
-# A nightly's version and notes are stamped onto main's files by scripts/stamp-nightly.sh before it runs.
-STAMPED=()
+# Release history is stamped during CI planning for both channels; a nightly also stamps version and notes onto main.
+STAMPED=(':!RELEASE_CHANGES.md')
 [[ "$CHANNEL" == "nightly" ]] && STAMPED=(':!package.json' ':!Cargo.toml' ':!Cargo.lock' ':!RELEASE_NOTES.md' ':!RELEASE_CHANGES.md')
 [[ -z "$(git status --porcelain --untracked-files=all -- . ${STAMPED[@]+"${STAMPED[@]}"})" ]] || fail "working tree must be clean"
 # Stable ships from a release line so a hotfix can go out while main runs ahead.

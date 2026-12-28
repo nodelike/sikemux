@@ -12,6 +12,7 @@ node --check scripts/verify-updater-signature.mjs
 node --check scripts/app-metadata.mjs
 node --check scripts/release-credits.mjs
 node --check scripts/release-notes.mjs
+node --check scripts/release-history.mjs
 node --check scripts/build-core.mjs
 node --check scripts/smoke-core.mjs
 node --check scripts/build-voice-helper.mjs
@@ -153,6 +154,8 @@ if (!publish.includes('"$PACKAGES_INDEX" "$DMG"')) fail("releases do not carry t
 const ship = fs.readFileSync("scripts/ship-release.sh", "utf8");
 if (!ship.includes("gh workflow run packages.yml -f suite=stable") || !ship.includes("gh workflow run packages.yml -f suite=nightly")) fail("shipping a stable release does not move both package suites");
 if (!publish.includes('"${RELEASE_CMD[@]}" "$MANIFEST" --prerelease\n  scripts/move-feed.sh staff "$VERSION"')) fail("a stable build does not publish as a candidate only the staff feed serves");
+if (!publish.includes('RELEASE_CMD+=("$ROOT/RELEASE_CHANGES.md")')) fail("releases do not attach RELEASE_CHANGES.md to both stable and nightly builds");
+if (!releaseWorkflow.includes("<!-- sikemux-release-manifest")) fail("the Release workflow does not verify the bundled release manifest in RELEASE_CHANGES.md");
 const shipWorkflow = fs.readFileSync(".github/workflows/ship.yml", "utf8");
 if (!/ship:[\s\S]*?needs: \[find, gate\]\n\s*if: needs\.gate\.outputs\.ready == 'true'/.test(shipWorkflow)) fail("Ship publishes without its gate passing");
 if (!moveFeed.includes("gh workflow run packages.yml -f suite=nightly")) fail("moving the nightly feed does not move the nightly package suite");
@@ -379,6 +382,50 @@ if [[ -z "$(cd "$NOTES_REPO" && node "$OLDPWD/scripts/release-notes.mjs" app HEA
   echo "0.6.4-nightly.239's notes list nothing" >&2
   exit 1
 fi
+
+# Verify internal PR review/audit subjects are filtered while real user-facing notes and
+# multi-release bundled manifests are generated cleanly across stable boundaries.
+HISTORY_REPO="$TMP/history-repo"
+mkdir -p "$HISTORY_REPO/app/src"
+git -C "$HISTORY_REPO" init --quiet
+git -C "$HISTORY_REPO" -c user.name="Alice" -c user.email="alice@example.com" commit --quiet --allow-empty -m "init"
+git -C "$HISTORY_REPO" tag v0.1.0
+printf 'a\n' >"$HISTORY_REPO/app/src/a.rs"
+git -C "$HISTORY_REPO" add app/src/a.rs
+git -C "$HISTORY_REPO" -c user.name="Alice" -c user.email="alice@example.com" commit --quiet -m "chat: keep scroll position when new messages arrive"
+git -C "$HISTORY_REPO" tag v0.2.0-nightly.1
+printf 'b\n' >"$HISTORY_REPO/app/src/a.rs"
+git -C "$HISTORY_REPO" add app/src/a.rs
+git -C "$HISTORY_REPO" -c user.name="Bob" -c user.email="bob@example.com" commit --quiet -m "Accounts: address PR #743 review findings"
+printf 'c\n' >"$HISTORY_REPO/app/src/a.rs"
+git -C "$HISTORY_REPO" add app/src/a.rs
+git -C "$HISTORY_REPO" -c user.name="Bob" -c user.email="bob@example.com" commit --quiet -m "Permissions: address PR #738 audit findings"
+git -C "$HISTORY_REPO" tag v0.2.0
+printf 'd\n' >"$HISTORY_REPO/app/src/a.rs"
+git -C "$HISTORY_REPO" add app/src/a.rs
+git -C "$HISTORY_REPO" -c user.name="Alice" -c user.email="alice@example.com" commit --quiet -m "macos: add terminal button beside the Desk toggle"
+(cd "$HISTORY_REPO" && node "$OLDPWD/scripts/release-history.mjs" 0.3.0-nightly.1 HEAD --nightly --offline >"$TMP/history.md")
+node - "$TMP/history.md" <<'NODE'
+const fs = require("node:fs");
+const text = fs.readFileSync(process.argv[2], "utf8");
+if (text.includes("PR #743") || text.includes("PR #738")) {
+  throw new Error("release-notes.mjs leaked internal PR review/audit subjects");
+}
+if (!text.includes("macOS: add terminal button beside the Desk toggle")) {
+  throw new Error("release-notes.mjs did not preserve brand casing for macOS");
+}
+const match = text.match(/<!-- sikemux-release-manifest\n([\s\S]*?)\n-->/);
+if (!match) throw new Error("release-history.mjs omitted embedded manifest");
+const manifest = JSON.parse(match[1]);
+if (manifest.base !== "v0.1.0" || manifest.target !== "v0.3.0-nightly.1") {
+  throw new Error(`unexpected manifest bounds: ${manifest.base}..${manifest.target}`);
+}
+const total = manifest.releases.reduce((sum, r) => sum + r.commits, 0);
+if (total !== 4) throw new Error(`expected 4 commits across fixture releases, got ${total}`);
+if (!manifest.releases.some((r) => r.tag === "v0.2.0" && r.stable === true)) {
+  throw new Error("manifest did not preserve intermediate stable release v0.2.0");
+}
+NODE
 
 # Exercise the verifier against a fresh ephemeral key and prove that changing
 # the signed bytes, or signing with another key, is rejected. The fixture signs

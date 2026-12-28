@@ -4,6 +4,8 @@
 // when nobody would notice any of them. What only people on nightly can see yet, in a commit's
 // `Nightly:` lines or about Team, is listed with --nightly alone.
 import { execFileSync } from "node:child_process";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const CODE = {
   app: /^(app\/(src|crates|assets|locales)|crates|plugins|helpers|shared|packaging|tools)\/|^Cargo\.toml$/,
@@ -16,20 +18,31 @@ const UNSEEN_FILES =
   /(^|[/_])tests?(\/|\.\w+$)|[/._-]test\.\w+$|^app\/src\/drive\.rs$|\/Cargo\.toml$|\.(md|lock)$|^mobile\/(app\/scripts|ios\/\w*Tests)\//;
 const UNSEEN_KINDS =
   /^(test|chore|docs|ci|build|refactor|style|film|shots|drive|deps|release|server|deploy)$| (test|check)s?$/;
-const UNSEEN_WORDS = /\b(tests?|unused|(byte|schema) budgets?|swift-format)\b/;
+const UNSEEN_WORDS =
+  /\b(tests?|unused|(byte|schema) budgets?|swift-format|clippy|rustfmt|cargo\s+fmt|eslint|prettier)\b/i;
+// Internal PR review, audit, rebase, and migration-housekeeping follow-ups without a `Docs:` line.
+const INTERNAL_SUBJECT =
+  /\b(?:(?:re-?)?audit|review)\s+(?:findings?|feedback|comments?|fixes?|nits?)\b|\b(?:address|resolve|fix|handle|apply)\s+pr\s*#\d+\b|\b(?:after|per|against|from)\s+(?:a\s+)?(?:(?:security|delta|code|adversarial)\s+)*(?:audit|review|rebase)\b|\brebase\b.*\bonto\s+main\b|\brenumber\b.*\bmigration\b|\bdelta\s+security\s+gaps?\b/i;
 const READABLE = 160;
 /** About Team, which stable doesn't have, in whichever line of a commit says it. */
 const TEAM = /\borgs?\b|\bTeam (plan|preview)\b|^team: /i;
+const LEADING_BRANDS = [
+  [/^ui\b/i, "UI"],
+  [/^macos\b/i, "macOS"],
+  [/^ios\b/i, "iOS"],
+  [/^a2a\b/i, "A2A"],
+  [/^mcp\b/i, "MCP"],
+  [/^ssh\b/i, "SSH"],
+  [/^lsp\b/i, "LSP"],
+  [/^pty\b/i, "PTY"],
+  [/^cli\b/i, "CLI"],
+  [/^api\b/i, "API"],
+  [/^sso\b/i, "SSO"],
+  [/^oauth\b/i, "OAuth"],
+  [/^gpui\b/i, "GPUI"],
+];
 
-const args = process.argv.slice(2);
-const nightly = args.includes("--nightly");
-const [audience, from, to] = args.filter((arg) => arg !== "--nightly");
-if (!CODE[audience] || !to) {
-  console.error("Usage: release-notes.mjs app|phone <from> <to> [--nightly]");
-  process.exit(2);
-}
-
-function commits() {
+function commits(from, to) {
   const log = execFileSync(
     "git",
     [
@@ -74,7 +87,7 @@ function parts(subject) {
 }
 
 /** Its first sentence, and no more of a long one than reads in a line. */
-function readable(text) {
+export function readable(text) {
   let line = /^.*?[^.]\.(?=\s|$)/.exec(text)?.[0] ?? text;
   if (line.length > READABLE) {
     const clause = line.lastIndexOf("; ", READABLE);
@@ -83,17 +96,20 @@ function readable(text) {
     else if (pause > 0) line = `${line.slice(0, pause)}…`;
   }
   // GitHub would read a bare tag as HTML, and an @name as a person to notify.
-  return line
+  let out = line
     .replace(/\.$/, "")
     .replace(/`[^`]*`|<[^<>]+>|(?<!\w)@\w+/g, (it) =>
       it.startsWith("`") ? it : `\`${it}\``,
-    )
-    .replace(/^ui\b/, "UI")
-    .replace(/^(?!ios\b)[a-z](?![\w.-]*_)/, (first) => first.toUpperCase())
-    .replace(/^ios\b/, "iOS");
+    );
+  for (const [pattern, replacement] of LEADING_BRANDS) {
+    if (pattern.test(out)) return out.replace(pattern, replacement);
+  }
+  return out.replace(/^(?!iOS\b|macOS\b)[a-z](?![\w.-]*_)/, (first) =>
+    first.toUpperCase(),
+  );
 }
 
-function notes({ subject, body, files }) {
+function notesForCommit({ subject, body, files }, audience, nightly) {
   const docs = marked("Docs", body);
   const early = marked("Nightly", body);
   const said = [...docs, ...(nightly ? early : [])].filter(
@@ -114,19 +130,39 @@ function notes({ subject, body, files }) {
     return [];
   const { kind, area, words } = parts(subject);
   if ([kind, area].some((it) => it && UNSEEN_KINDS.test(it))) return [];
-  if (UNSEEN_WORDS.test(words)) return [];
+  if (UNSEEN_WORDS.test(words) || INTERNAL_SUBJECT.test(subject)) return [];
   return [readable(area ? `${area}: ${words}` : words)];
 }
 
-const all = commits();
-const undone = new Set();
-for (const revert of all.filter(({ subject }) => /^revert\b/i.test(subject))) {
-  const named = /\b[0-9a-f]{7,40}\b/.exec(revert.body)?.[0];
-  const reverted = named && all.find(({ sha }) => sha.startsWith(named));
-  if (reverted) undone.add(reverted).add(revert);
+export function extractNotes(all, { audience = "app", nightly = false } = {}) {
+  const undone = new Set();
+  for (const revert of all.filter(({ subject }) =>
+    /^revert\b/i.test(subject),
+  )) {
+    const named = /\b[0-9a-f]{7,40}\b/.exec(revert.body)?.[0];
+    const reverted = named && all.find(({ sha }) => sha.startsWith(named));
+    if (reverted) undone.add(reverted).add(revert);
+  }
+  const listed = all
+    .filter((commit) => !undone.has(commit))
+    .flatMap((commit) => notesForCommit(commit, audience, nightly))
+    .filter((line) => nightly || !TEAM.test(line));
+  return [...new Set(listed)];
 }
-const listed = all
-  .filter((commit) => !undone.has(commit))
-  .flatMap(notes)
-  .filter((line) => nightly || !TEAM.test(line));
-for (const line of new Set(listed)) console.log(`- ${line}`);
+
+const isCli =
+  process.argv[1] &&
+  resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isCli) {
+  const args = process.argv.slice(2);
+  const nightly = args.includes("--nightly");
+  const [audience, from, to] = args.filter((arg) => arg !== "--nightly");
+  if (!CODE[audience] || !to) {
+    console.error("Usage: release-notes.mjs app|phone <from> <to> [--nightly]");
+    process.exit(2);
+  }
+  for (const line of extractNotes(commits(from, to), { audience, nightly })) {
+    console.log(`- ${line}`);
+  }
+}

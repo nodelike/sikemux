@@ -36,15 +36,28 @@ pub(crate) async fn release_avatars(params: AvatarsParams) -> HashMap<String, St
 /// installs itself after every idle break, so its notes wait to be asked for.
 pub(crate) fn whats_new(core: &Core) -> WhatsNew {
     let preferences = core.preferences().get();
-    let version = core.config().build.version.clone();
-    let unread = super::updates::updates_by_itself(core)
-        && preferences.onboarding_complete
-        && preferences.last_seen_version != version;
+    whats_new_state(
+        core.config().build.version.clone(),
+        &preferences.last_seen_version,
+        preferences.onboarding_complete,
+        super::updates::updates_by_itself(core),
+    )
+}
+
+pub(crate) fn whats_new_state(
+    version: String,
+    last_seen: &str,
+    onboarding_complete: bool,
+    updates_by_itself: bool,
+) -> WhatsNew {
+    let seen_current_or_newer = releases::is_same_or_newer_version(last_seen, &version);
+    let unread = updates_by_itself && onboarding_complete && !seen_current_or_newer;
     let nightly = version.contains("-nightly.");
-    let since = Some(preferences.last_seen_version).filter(|seen| !seen.is_empty());
+    let from = releases::is_older_version(last_seen, &version).then(|| last_seen.to_owned());
     WhatsNew {
         unseen: unread && !nightly,
-        since: since.filter(|_| unread && nightly),
+        since: from.clone().filter(|_| unread && nightly),
+        from,
         version,
     }
 }
@@ -107,4 +120,42 @@ pub(crate) async fn tools() -> CoreResult<Tools> {
         tools
     };
     Ok(tools)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whats_new_preserves_from_across_channels_and_never_flags_older_host_unread() {
+        // Unread nightly auto-update: quiet rail chip (`since`) + full range (`from`), no modal popup (`unseen = false`).
+        let nightly = whats_new_state("0.6.11-nightly.7".into(), "0.6.5-nightly.128", true, true);
+        assert!(!nightly.unseen);
+        assert_eq!(nightly.since.as_deref(), Some("0.6.5-nightly.128"));
+        assert_eq!(nightly.from.as_deref(), Some("0.6.5-nightly.128"));
+
+        // Unread stable auto-update: modal popup (`unseen = true`) + full range (`from`), no nightly rail chip.
+        let stable = whats_new_state("0.6.10".into(), "0.6.8", true, true);
+        assert!(stable.unseen);
+        assert_eq!(stable.since, None);
+        assert_eq!(stable.from.as_deref(), Some("0.6.8"));
+
+        // Manual install (`updates_by_itself = false`): no auto-popup, but `from` still preserves the range.
+        let manual = whats_new_state("0.6.10".into(), "0.6.8", true, false);
+        assert!(!manual.unseen);
+        assert_eq!(manual.since, None);
+        assert_eq!(manual.from.as_deref(), Some("0.6.8"));
+
+        // Cross-host sync: Host B running 0.6.10 received lastSeenVersion = 0.6.11-nightly.7 from Host A.
+        let behind = whats_new_state("0.6.10".into(), "0.6.11-nightly.7", true, true);
+        assert!(!behind.unseen);
+        assert_eq!(behind.since, None);
+        assert_eq!(behind.from, None);
+
+        // Already seen current build: neither unread nor ranged.
+        let seen = whats_new_state("0.6.11-nightly.7".into(), "0.6.11-nightly.7", true, true);
+        assert!(!seen.unseen);
+        assert_eq!(seen.since, None);
+        assert_eq!(seen.from, None);
+    }
 }
