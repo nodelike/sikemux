@@ -111,7 +111,8 @@ made for other apps.
   left to its refill, with the hour it refills in the line's tooltip. The lines start under the
   icon, never indented to the name. Meters are quiet ink, amber from 70% and red from 90%, and are
   all one length on one pair of edges: names, percents and times take only the room they need, a
-  name too long is cut, and the meters have all the rest. An account that holds resets says how many
+  model's name too long is cut in its middle, alike on each of its lines, and the meters have all
+  the rest. An account that holds resets says how many
   are left under its meters, with their kinds and the first one's last day. Header, rows and footer
   share one margin on both sides. Accounts without limits wait behind a plain "N more accounts".
 - An account goes by the name its agent gives for it and a masked email, "Sam · sam…e@acme.com",

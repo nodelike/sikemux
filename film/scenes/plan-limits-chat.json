@@ -1,0 +1,9 @@
+[
+  {
+    "when": "onto payment intents",
+    "steps": [
+      { "say": "Reading how the checkout charges a card today.", "perSecond": 60 },
+      { "tool": "Bash", "input": { "command": "pnpm test checkout" }, "ms": 600000, "result": "" }
+    ]
+  }
+]

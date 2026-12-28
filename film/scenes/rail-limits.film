@@ -2,6 +2,7 @@
 # row opens, and the section folded away.
 stage 1440 900
 window 1440 900
+replies plan-limits-chat.json
 prefer tabRailAllAgents true
 project storefront line-shop
 core setFaceStyle {"on":false,"pack":"glow","shape":"mixed","motion":false}
@@ -10,7 +11,7 @@ key cmd-w
 wait 1
 chat Vega claude claude-opus-5-5
 title "Move checkout onto payment intents"
-say "hold 600000"
+say "Move the checkout onto payment intents."
 limits plan-limits.json
 settle 15
 snap rail-limits
