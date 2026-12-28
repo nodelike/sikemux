@@ -300,8 +300,8 @@ made for other apps.
   and each stays 0.8 s. Rows in it do not open, though a file's name is still a link. Pressing
   the line springs it open onto the whole trace. When the reply starts, the line settles and
   the reply grows into the window's room; what a short one leaves folds once as the turn
-  ends. Under reduced motion the lines snap, at most once every 0.8 s. Caught up, shut away or
-  out of sight, it draws no frames.
+  ends. Under reduced motion the lines snap, at most once every 0.8 s, and behind another app
+  they land as they come. Caught up, shut away or out of sight, it draws no frames.
 - The trace is one flat list wherever work opens (a turn, live work, each wake of a quiet
   stretch), hung off one neutral hairline rail under the slot (never a colour on the row's
   left edge): no branches, no cards, no fold inside the fold. A 5 dot in quiet ink stands on

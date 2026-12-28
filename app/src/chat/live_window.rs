@@ -8,8 +8,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    div, px, App, Context, Div, Entity, IntoElement, ParentElement, Pixels, Render, SharedString,
-    Styled, Task, TextRun, WeakEntity, Window,
+    canvas, div, px, App, Context, Div, Entity, IntoElement, ParentElement, Pixels, Render,
+    SharedString, Styled, Task, TextRun, WeakEntity, Window,
 };
 use gpui_transcript::Transcript;
 use sikemux_view::chat::ChatPart;
@@ -40,8 +40,10 @@ const STILL: Duration = Duration::from_millis(800);
 const LEAVE: f32 = 0.09;
 const ARRIVE: f32 = 0.16;
 const RISE: f32 = 6.;
-/// Over how much of its head and its foot lines fade out.
+/// Over how much of its head and its foot lines fade out. The head's fade is whole before what
+/// has left reaches the first letters, so none is ever cut across.
 const FADE_TOP: f32 = 26.;
+const FADE_GROWS: f32 = 3.;
 const FADE_FOOT: f32 = 14.;
 const FADE_OVER: f32 = 0.1;
 
@@ -490,6 +492,12 @@ impl LiveWindow {
         true
     }
 
+    /// Lets in all there is at once: a window behind others gets no frames to move it in.
+    fn land(&mut self) {
+        self.shown = self.whole(0.);
+        (self.turning, self.still, self.foot) = (None, None, 0.);
+    }
+
     /// How clearly the lines show, and how far under their place, while a page turns.
     fn turned(&self, now: Instant) -> (f32, f32) {
         let Some(turning) = self.turning else {
@@ -594,7 +602,13 @@ impl Render for LiveWindow {
         let now = motion::now();
         self.waking = None;
         let moving = match self.step(cx.reduce_motion(), now) {
-            Next::Frame => clock::tick(window, cx),
+            Next::Frame => {
+                let ticks = clock::tick(window, cx);
+                if !ticks {
+                    self.land();
+                }
+                ticks
+            }
             Next::At(at) => {
                 self.waking = Some(cx.spawn(async move |this, cx| {
                     let left = at.saturating_duration_since(motion::now());
@@ -611,8 +625,7 @@ impl Render for LiveWindow {
         let open = self.place.open;
         let whole = self.whole(open);
         let shown = self.shown + (whole - self.shown) * open;
-        // What the reply leaves of the window is known only as it is laid out; it is never more
-        // than the whole of it, which is as far up as there is anything to draw.
+        // The reply may leave less of the window than this, which only hides more of the lines.
         let tall = HEIGHT + (whole - HEIGHT).max(0.) * open;
         let over = (shown - tall).max(0.);
         let (clear, rise) = self.turned(now);
@@ -647,21 +660,25 @@ impl Render for LiveWindow {
             .h(px(shown))
             .min_h_full()
             .child(let_in);
-        // Drawn again on its own, it only fits its place with nothing in it to size it by.
-        div()
-            .relative()
-            .size_full()
-            .overflow_hidden()
-            .fade_edges(px(over.min(FADE_TOP)), px(0.))
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
+        // What has left at its head is known only once it has its place.
+        canvas(
+            move |place, window, cx| {
+                let left = (shown - place.size.height / px(1.)).max(0.);
+                let mut held = div()
+                    .size_full()
                     .flex()
                     .flex_col()
                     .justify_end()
-                    .child(hung),
-            )
+                    .overflow_hidden()
+                    .fade_edges(px((left * FADE_GROWS).min(FADE_TOP)), px(0.))
+                    .child(hung)
+                    .into_any_element();
+                held.prepaint_as_root(place.origin, place.size.into(), window, cx);
+                held
+            },
+            |_, mut held, window, cx| held.paint(window, cx),
+        )
+        .size_full()
     }
 }
 
@@ -739,4 +756,82 @@ fn rows_of(text: &SharedString, size: Pixels, width: Pixels, window: &Window) ->
     }
     rows.extend(text.get(from..).map(|row| row.to_owned().into()));
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{AppContext, TestAppContext, VisualTestContext};
+
+    use super::*;
+
+    /// Draws `view` once with this many thoughts in it.
+    fn think(view: &Entity<LiveWindow>, thoughts: usize, cx: &mut VisualTestContext) {
+        let parts: Vec<_> = (0..thoughts)
+            .map(|at| ChatPart::Thought {
+                id: at.to_string(),
+                text: "Reading the summary first".into(),
+                md: None,
+                cut_bytes: None,
+            })
+            .collect();
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                let place = Place {
+                    width: px(600.),
+                    ..view.place
+                };
+                let parts = parts.iter().enumerate().map(|(at, part)| (0, at, part));
+                view.follow(parts, place, window);
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        });
+    }
+
+    #[gpui::test]
+    fn lines_land_at_once_behind_another_app(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(cx);
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            window.activate_window();
+            let reader = cx.new(|_| super::super::Reading::default());
+            let running = reader.read(cx).running.clone();
+            let (asks, _) = tokio::sync::mpsc::unbounded_channel();
+            let looks = Looks::new(
+                crate::theme::Tokens::get(cx),
+                "claude",
+                (reader, running),
+                (WeakEntity::new_invalid(), asks.into()),
+                "agent".into(),
+                Rc::default(),
+            );
+            LiveWindow::new(
+                Rc::new(RefCell::new(Rc::new(looks))),
+                WeakEntity::new_invalid(),
+            )
+        });
+        let landed = |view: &Entity<LiveWindow>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| {
+                assert!(view.whole(0.) > 0.);
+                assert_eq!(view.shown, view.whole(0.));
+                assert!(view.turning.is_none() && view.foot == 0.);
+            });
+        };
+
+        cx.deactivate_window();
+        think(&view, 1, cx);
+        landed(&view, cx);
+        think(&view, 2, cx);
+        landed(&view, cx);
+
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        think(&view, 40, cx);
+        view.read_with(cx, |view, _| assert!(view.shown < view.whole(0.)));
+        cx.deactivate_window();
+        think(&view, 40, cx);
+        landed(&view, cx);
+    }
 }
