@@ -827,4 +827,98 @@ mod tests {
         assert!(restarts_sikemux("echo hi && killall Sikemux"));
         assert!(restarts_sikemux("kill $(pgrep sikemux-host)"));
     }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn sandboxed_process_start_allows_loopback_listen_agent_bin_and_shots_locks_while_blocking_egress(
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let data_dir = tempfile::tempdir().unwrap();
+        let data_root = sikemux_process::files::real_path(data_dir.path()).unwrap();
+        let agent_bin = data_root.join("agent-bin");
+        std::fs::create_dir_all(&agent_bin).unwrap();
+        std::fs::write(data_root.join("vault.json"), "{\"secret\":\"no\"}\n").unwrap();
+        let fake_git = agent_bin.join("git");
+        std::fs::write(&fake_git, "#!/bin/sh\necho shim-ok\n").unwrap();
+        std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let core = Arc::new(Core::new(Default::default(), Some(&data_root)).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let project = sikemux_process::files::real_path(dir.path())
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        // Mark agent tainted so `prepare_containment` activates macOS Seatbelt WorkspaceWrite +
+        // LoopbackProxyOnly, matching the dogfood path reported in Tasks #4165 and #4167.
+        let agent_id = "agent-sandbox-loopback-regression";
+        core.space().taint().mark_private(agent_id, "vault:test");
+
+        let shots_lock = sikemux_process::paths::cache_dir()
+            .unwrap()
+            .join("shots/bins/.locks")
+            .join(format!("regression-{}.lock", std::process::id()));
+        let _ = std::fs::remove_file(&shots_lock);
+
+        let py = format!(
+            "\
+import errno, os, socket, subprocess
+s4 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s4.bind(('127.0.0.1', 0))
+s4.listen(1)
+s4.close()
+s6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+s6.bind(('::1', 0))
+s6.listen(1)
+s6.close()
+se = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+se.settimeout(2)
+egress_blocked = False
+try:
+    se.connect(('1.1.1.1', 80))
+except OSError as e:
+    egress_blocked = (e.errno == errno.EPERM)
+finally:
+    se.close()
+assert egress_blocked, 'external egress must fail with EPERM'
+out = subprocess.check_output(['git'], env=dict(os.environ, PATH={agent_bin:?} + ':/usr/bin:/bin'), text=True).strip()
+assert out == 'shim-ok', f'unexpected shim output: {{out}}'
+vault_blocked = False
+try:
+    open({vault:?}).read()
+except OSError as e:
+    vault_blocked = (e.errno == errno.EPERM)
+assert vault_blocked, 'data_dir vault.json must remain EPERM'
+os.makedirs(os.path.dirname({lock:?}), exist_ok=True)
+open({lock:?}, 'w').write('ok')
+os.remove({lock:?})
+print('SANDBOX_REGRESSION_PASS', flush=True)
+",
+            agent_bin = agent_bin.to_string_lossy(),
+            vault = data_root.join("vault.json").to_string_lossy(),
+            lock = shots_lock.to_string_lossy(),
+        );
+        let probe_script = dir.path().join("probe.py");
+        std::fs::write(&probe_script, py).unwrap();
+        let command = "/usr/bin/python3 probe.py && sleep 5";
+
+        let request = HarnessRequest {
+            id: "sandbox-regression".to_owned(),
+            project: project.clone(),
+            agent_id: Some(agent_id.to_owned()),
+            method: "process.start".to_owned(),
+            params: json!({
+                "label": "sandbox-regression",
+                "command": command,
+                "readyWhen": "SANDBOX_REGRESSION_PASS",
+            }),
+        };
+        let answer = process_start(&core, &request, false).await.unwrap();
+        let execution_id = answer["executionId"].as_str().unwrap().to_owned();
+        let _ = stop_run(&core, &execution_id).await;
+        let _ = std::fs::remove_file(&shots_lock);
+
+        assert_eq!(answer["ready"], json!(true), "answer: {answer}");
+    }
 }

@@ -187,6 +187,7 @@ pub fn build_bwrap_args(
         .extra_writable_roots
         .iter()
         .chain(&policy.extra_readable_roots)
+        .chain(&policy.runtime_readonly_dirs)
         .chain(&policy.deny_read_paths)
         .chain(&policy.deny_write_paths)
         .chain(&policy.deny_unix_sockets)
@@ -288,6 +289,13 @@ pub fn build_bwrap_args(
                     args.push(denied.as_os_str().to_os_string());
                 }
             }
+        }
+    }
+
+    // Re-bind explicit read-only runtime shim dirs (e.g. `<data_dir>/agent-bin`) after masks.
+    if policy.mode != SandboxMode::Off {
+        for dir in &policy.runtime_readonly_dirs {
+            push_flag_pair(&mut args, "--ro-bind-try", dir, dir);
         }
     }
 
