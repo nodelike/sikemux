@@ -156,7 +156,7 @@ use gpui::{
     point, px, size, AnyWindowHandle, AppContext, Bounds, ElementId, ExternalPaths, FileDropEvent,
     HeadlessAppContext, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PinchEvent, PlatformInput, Role, ScrollDelta, ScrollEvent, ScrollSource,
-    SharedString, TouchPhase,
+    SharedString, Styled as _, TouchPhase,
 };
 use serde_json::{json, Value};
 use sikemux_client::client::CoreClient;
@@ -328,7 +328,10 @@ fn main() -> anyhow::Result<()> {
             |window, cx| {
                 let view = cx.new(|cx| workbench::Workbench::new(link, window, cx));
                 *kept.borrow_mut() = Some(view.clone());
-                cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
+                // Clear over the window's ground, as the app's own windows are.
+                cx.new(|cx| {
+                    gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+                })
             },
         )
     })?;

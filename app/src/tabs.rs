@@ -528,14 +528,14 @@ fn new_tab_button() -> impl IntoElement {
 
 /// What the strip remembers between draws to move its tabs: those drawn last, for telling
 /// those that have just opened and closed, where they were, for the chosen surface to glide
-/// between them, how far they are scrolled, with the tab last scrolled into view, and how
-/// they share its width.
+/// between them, how far they are scrolled, with the tab last scrolled into view and its
+/// width, and how they share the strip's width.
 #[derive(Default)]
 pub struct StripMotion {
     pub(crate) seen: RefCell<motion::ListMemory<LayoutTab>>,
     pub(crate) glide: RefCell<motion::GlideTrack>,
     pub(crate) scroll: gpui_kit::ScrollHandle,
-    pub(crate) scrolled_to: RefCell<Option<String>>,
+    pub(crate) scrolled_to: RefCell<Option<(String, Option<f32>)>>,
     pub(crate) fit: Rc<StripFit>,
 }
 
@@ -566,13 +566,15 @@ fn strip_tabs(
         order.insert(gone.at.min(order.len()), gone.id.clone());
     }
     let mut scrolled_to = bench.strip.scrolled_to.borrow_mut();
-    if *scrolled_to != front {
+    // Tabs that change width move the one in front, so it is brought into view again.
+    let reveal = front.clone().map(|front| (front, width));
+    if *scrolled_to != reveal {
         if let Some(at) = order.iter().position(|id| Some(id) == front.as_ref()) {
             bench.strip.scroll.scroll_to_item(at);
         }
         // A tab that is still growing in has not reached its width, so it is scrolled to again.
         if !front.as_ref().is_some_and(|front| arriving.contains(front)) {
-            *scrolled_to = front.clone();
+            *scrolled_to = reveal;
         }
     }
     let mut glide = bench.strip.glide.borrow_mut();
