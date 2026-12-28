@@ -907,9 +907,10 @@ fn match_single_rule(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
     {
-        if ctx.groups.is_empty() && ctx.groups_unresolved {
-            // Fail closed: cannot verify caller is outside a group-restricted Deny/RequireApproval
-            // rule, and cannot grant an Allow rule without verified group membership.
+        if ctx.groups_unresolved {
+            // Fail closed: when authoritative org group memberships are unavailable, we cannot
+            // verify the caller is outside a group-restricted Deny/RequireApproval rule, nor can
+            // we grant a group-restricted Allow rule.
             if rule.effect == MandateEffect::Allow {
                 return None;
             }
@@ -1148,9 +1149,10 @@ fn evaluate_amount_ceiling(
     }
 }
 
-/// Resolves the workspace scope (`space:<id>`) and caller org groups for a project.
-/// When org membership groups are not locally cached, sets `groups_unresolved = true` so
-/// `group_pattern` rules fail closed instead of silently failing open.
+/// Resolves the workspace scope (`space:<id>`) and caller groups for a project.
+/// For org-scoped projects, local UI workspace space names are NEVER conflated with authoritative
+/// org security group memberships: `groups_unresolved` stays `true` until authoritative org
+/// groups are locally verified so `group_pattern` rules fail closed instead of silently failing open.
 pub(crate) fn resolve_scope_and_groups(
     core: &Core,
     project: &str,
@@ -1162,6 +1164,9 @@ pub(crate) fn resolve_scope_and_groups(
         .into_iter()
         .find(|p| p.path.to_string_lossy() == project)
         .and_then(|p| p.space.map(|s| format!("space:{s}")));
+    if org_id.is_some_and(|id| !id.trim().is_empty()) {
+        return (space_scope, Vec::new(), true);
+    }
     let mut groups = Vec::new();
     if let Some(space_id) = space_scope
         .as_deref()
@@ -1178,8 +1183,7 @@ pub(crate) fn resolve_scope_and_groups(
             }
         }
     }
-    let groups_unresolved = org_id.is_some() && groups.is_empty();
-    (space_scope, groups, groups_unresolved)
+    (space_scope, groups, false)
 }
 
 /// Builds a `MandateActionContext` from a live `HarnessRequest` for non-shell surfaces.
@@ -1403,6 +1407,24 @@ pub(crate) fn context_from_harness_request(
                 None,
             )
         }
+        "request.create" => {
+            let target = params
+                .get("recipientLabel")
+                .or_else(|| params.get("title"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("request.create")
+                .to_owned();
+            (
+                MandateSurface::Request,
+                TrustBoundary::External,
+                method.to_owned(),
+                target,
+                params,
+                None,
+            )
+        }
         "org.apply" | "project.apply" | "org.project.access" | "org.requests" => {
             let boundary = if method == "org.requests" {
                 TrustBoundary::Internal
@@ -1576,6 +1598,10 @@ impl MandateReservationGuard {
             core,
             inner: Some(inner),
         }
+    }
+
+    pub(crate) fn evaluation(&self) -> Option<&MandateEvaluation> {
+        self.inner.as_ref().map(|r| &r.eval)
     }
 
     pub(crate) fn commit_auto(mut self, agent_id: Option<&str>) {
@@ -2057,7 +2083,7 @@ fn collect_strings(value: &Value, out: &mut Vec<String>, max: usize) {
 pub(crate) fn extract_amount_and_currency(value: &Value) -> (Option<ActionAmount>, bool) {
     let mut best: Option<ActionAmount> = None;
     let mut malformed = false;
-    extract_amount_recursive(value, None, 0, &mut best, &mut malformed);
+    extract_amount_recursive(value, None, 0, false, false, &mut best, &mut malformed);
     if malformed {
         (None, true)
     } else {
@@ -2069,6 +2095,8 @@ fn extract_amount_recursive(
     value: &Value,
     inherited_currency: Option<&str>,
     depth: usize,
+    within_amount_object: bool,
+    inherited_cents: bool,
     best: &mut Option<ActionAmount>,
     malformed: &mut bool,
 ) {
@@ -2088,11 +2116,11 @@ fn extract_amount_recursive(
                 .map(str::to_owned);
 
             for (key, raw) in obj {
-                let is_cents = matches!(
+                let is_cents_key = matches!(
                     key.as_str(),
                     "amountCents" | "amount_cents" | "unitAmount" | "unit_amount"
-                );
-                let is_major = matches!(
+                ) || (within_amount_object && key == "cents");
+                let is_major_key = matches!(
                     key.as_str(),
                     "amount"
                         | "total"
@@ -2103,14 +2131,19 @@ fn extract_amount_recursive(
                         | "maxUsd"
                         | "spend"
                         | "subtotal"
-                );
-                if is_cents || is_major {
+                ) || (within_amount_object
+                    && matches!(key.as_str(), "value" | "units"));
+                if is_cents_key || is_major_key {
+                    let is_cents =
+                        is_cents_key || (within_amount_object && inherited_cents && key == "value");
                     match raw {
                         Value::Object(_) | Value::Array(_) => {
                             extract_amount_recursive(
                                 raw,
                                 effective_ccy.as_deref(),
                                 depth + 1,
+                                true,
+                                is_cents,
                                 best,
                                 malformed,
                             );
@@ -2136,6 +2169,8 @@ fn extract_amount_recursive(
                         raw,
                         effective_ccy.as_deref(),
                         depth + 1,
+                        false,
+                        false,
                         best,
                         malformed,
                     );
@@ -2144,7 +2179,15 @@ fn extract_amount_recursive(
         }
         Value::Array(items) => {
             for item in items.iter().take(64) {
-                extract_amount_recursive(item, inherited_currency, depth + 1, best, malformed);
+                extract_amount_recursive(
+                    item,
+                    inherited_currency,
+                    depth + 1,
+                    within_amount_object,
+                    inherited_cents,
+                    best,
+                    malformed,
+                );
                 if *malformed {
                     break;
                 }

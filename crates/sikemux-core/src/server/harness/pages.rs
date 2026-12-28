@@ -816,6 +816,70 @@ pub(crate) async fn show_page(
                 if crate::pages::page_file(&dir, &id).is_none() {
                     let _ = crate::server::hosts::pages::fetch_from_linked_hosts(core, &id).await;
                 }
+                // P0-2: Updating an already-shared page triggers background public share upload
+                // (`page_shares.wake_now`), so enforce SummaryOnlyEgressGate BEFORE mutating disk.
+                let already_shared = blocking({
+                    let idx = index.clone();
+                    let pid = id.clone();
+                    move || {
+                        idx.share_of(&pid)
+                            .map(|opt| opt.is_some())
+                            .map_err(CoreError::from)
+                    }
+                })
+                .await
+                .unwrap_or(true);
+                if already_shared {
+                    let page_meta = blocking({
+                        let idx = index.clone();
+                        let pid = id.clone();
+                        move || Ok(idx.project_and_agent_of(&pid))
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    let mut projects_to_check: Vec<&str> = Vec::new();
+                    for candidate_proj in [
+                        project.as_str(),
+                        request.project.as_str(),
+                        page_meta.as_ref().map(|(p, _)| p.as_str()).unwrap_or(""),
+                    ] {
+                        if !candidate_proj.trim().is_empty()
+                            && !projects_to_check.contains(&candidate_proj)
+                        {
+                            projects_to_check.push(candidate_proj);
+                        }
+                    }
+                    if projects_to_check.is_empty() {
+                        projects_to_check.push("");
+                    }
+                    let candidate_path = explicit_path.clone().or_else(|| {
+                        std::fs::read_to_string(sikemux_pages::source_file(&dir, &id))
+                            .ok()
+                            .map(|s| PathBuf::from(s.trim()))
+                    });
+                    for effective_project in projects_to_check {
+                        if let Some(path) = candidate_path.as_deref() {
+                            enforce_candidate_file_summary_egress_for_caller(
+                                core,
+                                asker.as_deref(),
+                                effective_project,
+                                &id,
+                                &dir,
+                                path,
+                            )
+                            .await?;
+                        } else {
+                            enforce_page_share_summary_egress_for_caller(
+                                core,
+                                asker.as_deref(),
+                                effective_project,
+                                &id,
+                            )
+                            .await?;
+                        }
+                    }
+                }
                 let fallback_agent = asker.clone().unwrap_or_default();
                 let fallback_name = asker
                     .as_deref()
@@ -965,6 +1029,33 @@ pub(crate) async fn show_page(
                 }
                 let title = required_text(&request.params, "title")?.to_owned();
                 let owner = asker.clone().unwrap_or_default();
+                // P0-2: Publishing a new version under an already-shared `(scope, title)` group
+                // automatically marks that share dirty for upload; enforce SummaryOnlyEgressGate
+                // before writing the new version to disk.
+                let shares_same_group = blocking({
+                    let idx = index.clone();
+                    let proj = project.clone();
+                    let own = owner.clone();
+                    let ttl = title.clone();
+                    move || {
+                        idx.share_for_scope_title(&proj, &own, &ttl)
+                            .map(|opt| opt.is_some())
+                            .map_err(CoreError::from)
+                    }
+                })
+                .await
+                .unwrap_or(true);
+                if shares_same_group {
+                    enforce_candidate_file_summary_egress_for_caller(
+                        core,
+                        asker.as_deref(),
+                        &project,
+                        &title,
+                        &dir,
+                        &path,
+                    )
+                    .await?;
+                }
                 let work_id = request.params.get("workId").and_then(Value::as_i64);
                 let agent_name = (asker.as_deref())
                     .and_then(|agent_id| core.names().get(agent_id))
@@ -1574,7 +1665,26 @@ pub(crate) async fn enforce_page_share_summary_egress(
     request: &HarnessRequest,
     page_id: &str,
 ) -> Result<(), String> {
-    let Some((policy, excerpts, project)) = resolve_page_share_summary_policy(core, request)?
+    let project = crate::server::caller::project_of(core, request);
+    enforce_page_share_summary_egress_for_caller(
+        core,
+        request.agent_id.as_deref(),
+        &project,
+        page_id,
+    )
+    .await
+}
+
+pub(crate) async fn enforce_page_share_summary_egress_for_caller(
+    core: &Core,
+    agent_id: Option<&str>,
+    project: &str,
+    page_id: &str,
+) -> Result<(), String> {
+    let Some((policy, excerpts)) =
+        crate::server::space::summary_egress::resolve_active_egress_policy(
+            core, agent_id, project, None,
+        )?
     else {
         return Ok(());
     };
@@ -1589,8 +1699,51 @@ pub(crate) async fn enforce_page_share_summary_egress(
             "External page share blocked fail-closed by SummaryOnlyEgressGate: page `{page_id}` could not be located locally or from linked hosts for verification."
         ));
     };
-    let page_id_owned = page_id.to_owned();
-    let dir_clone = dir.clone();
+    enforce_file_path_with_policy(
+        file_path,
+        page_id.to_owned(),
+        dir,
+        policy,
+        excerpts,
+        project.to_owned(),
+    )
+    .await
+}
+
+async fn enforce_candidate_file_summary_egress_for_caller(
+    core: &Core,
+    agent_id: Option<&str>,
+    project: &str,
+    page_label: &str,
+    dir: &Path,
+    candidate_path: &Path,
+) -> Result<(), String> {
+    let Some((policy, excerpts)) =
+        crate::server::space::summary_egress::resolve_active_egress_policy(
+            core, agent_id, project, None,
+        )?
+    else {
+        return Ok(());
+    };
+    enforce_file_path_with_policy(
+        candidate_path.to_path_buf(),
+        page_label.to_owned(),
+        dir.to_path_buf(),
+        policy,
+        excerpts,
+        project.to_owned(),
+    )
+    .await
+}
+
+async fn enforce_file_path_with_policy(
+    file_path: PathBuf,
+    page_id_owned: String,
+    dir_clone: PathBuf,
+    policy: crate::server::space::summary_egress::ScopeEgressPolicy,
+    excerpts: Vec<String>,
+    project: String,
+) -> Result<(), String> {
     blocking(move || {
         let meta = std::fs::metadata(&file_path).map_err(|error| {
             CoreError::from(format!(
@@ -1602,27 +1755,52 @@ pub(crate) async fn enforce_page_share_summary_egress(
                 "External page share blocked by SummaryOnlyEgressGate: page `{page_id_owned}` exceeds max verification size."
             )));
         }
-        let content = std::fs::read_to_string(&file_path).map_err(|error| {
-            CoreError::from(format!(
-                "SummaryOnlyEgressGate could not read page `{page_id_owned}`: {error}"
-            ))
-        })?;
-        let is_html = file_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "html" | "htm"));
+        let is_compressed = crate::pages::is_compressed_page(&file_path);
+        let content = if is_compressed {
+            crate::pages::read_file_html(&file_path).map_err(|error| {
+                CoreError::from(format!(
+                    "SummaryOnlyEgressGate could not decompress page `{page_id_owned}`: {error}"
+                ))
+            })?
+        } else {
+            std::fs::read_to_string(&file_path).map_err(|error| {
+                CoreError::from(format!(
+                    "SummaryOnlyEgressGate could not read page `{page_id_owned}`: {error}"
+                ))
+            })?
+        };
+        if content.len() as u64 > MAX_SHARE_GATE_BYTES {
+            return Err(CoreError::from(format!(
+                "External page share blocked by SummaryOnlyEgressGate: decompressed page `{page_id_owned}` exceeds max verification size."
+            )));
+        }
+        let is_html = is_compressed
+            || file_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "html" | "htm"));
         let project_root = (!project.is_empty()).then_some(std::path::Path::new(&project));
         let excerpt_refs: Vec<&str> = excerpts.iter().map(String::as_str).collect();
         if is_html {
-            // Check both the raw HTML and the fully inlined share output so local assets cannot
-            // bypass verification.
-            let inlined = crate::pages::for_share(
-                &dir_clone,
-                &page_id_owned,
-                &content,
-                MAX_SHARE_GATE_BYTES as usize,
-            )
-            .unwrap_or_else(|_| content.clone());
+            // Check the fully inlined share output so local assets cannot bypass verification,
+            // failing closed if `for_share` errors (P2-1).
+            let inlined = if crate::pages::is_page_id(&page_id_owned)
+                && crate::pages::page_file(&dir_clone, &page_id_owned).is_some()
+            {
+                crate::pages::for_share(
+                    &dir_clone,
+                    &page_id_owned,
+                    &content,
+                    MAX_SHARE_GATE_BYTES as usize,
+                )
+                .map_err(|error| {
+                    CoreError::from(format!(
+                        "External page share blocked fail-closed by SummaryOnlyEgressGate: could not prepare HTML for verification ({error})."
+                    ))
+                })?
+            } else {
+                content.clone()
+            };
             crate::server::space::summary_egress::enforce_html_unmodified_strict(
                 &inlined,
                 policy,
@@ -2682,29 +2860,61 @@ async fn sync_pending(core: &Arc<Core>, data_dir: &Path, failures: u32) -> SyncO
             Ok(prepared) => {
                 let group_index = index.clone();
                 let pid = page_id.clone();
-                let group = blocking(move || Ok(group_index.group_of(&pid)))
-                    .await
-                    .ok()
-                    .flatten();
-                match server_for_agent(core, group.as_ref().map(|(agent, _)| agent.as_str())) {
-                    Ok(server) => {
-                        tokio::select! {
-                            biased;
-                            _ = cancelled.changed() => {
-                                more = true;
-                                continue;
+                let (group, page_meta) = blocking(move || {
+                    Ok((
+                        group_index.group_of(&pid),
+                        group_index.project_and_agent_of(&pid),
+                    ))
+                })
+                .await
+                .ok()
+                .unwrap_or((None, None));
+                let page_project = page_meta
+                    .as_ref()
+                    .map(|(p, _)| p.as_str())
+                    .unwrap_or_default();
+                let page_agent = page_meta
+                    .as_ref()
+                    .map(|(_, a)| a.as_str())
+                    .filter(|a| !a.is_empty())
+                    .or_else(|| {
+                        group
+                            .as_ref()
+                            .map(|(a, _)| a.as_str())
+                            .filter(|a| !a.is_empty())
+                    });
+                // P0-2: Re-verify SummaryOnlyEgressGate right before every background share upload
+                // so post-share mutations (or newly enabled policies) fail closed and pause sync.
+                if let Err(reason) = enforce_page_share_summary_egress_for_caller(
+                    core,
+                    page_agent,
+                    page_project,
+                    &page_id,
+                )
+                .await
+                {
+                    Err(PutError::Refused(reason))
+                } else {
+                    match server_for_agent(core, group.as_ref().map(|(agent, _)| agent.as_str())) {
+                        Ok(server) => {
+                            tokio::select! {
+                                biased;
+                                _ = cancelled.changed() => {
+                                    more = true;
+                                    continue;
+                                }
+                                outcome = upload_prepared(
+                                    &server,
+                                    &pages_folder,
+                                    &page_id,
+                                    &share.link,
+                                    &share.title,
+                                    &prepared,
+                                ) => outcome,
                             }
-                            outcome = upload_prepared(
-                                &server,
-                                &pages_folder,
-                                &page_id,
-                                &share.link,
-                                &share.title,
-                                &prepared,
-                            ) => outcome,
                         }
+                        Err(error) => Err(PutError::Refused(error.message)),
                     }
-                    Err(error) => Err(PutError::Refused(error.message)),
                 }
             }
             Err(message) => Err(PutError::Refused(message)),

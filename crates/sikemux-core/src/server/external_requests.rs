@@ -146,6 +146,52 @@ pub(crate) async fn handle(core: &Arc<Core>, request: HarnessRequest) -> Result<
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn enforce_external_request_summary_egress(
+    core: &Arc<Core>,
+    agent_id: &str,
+    project: &str,
+    title: &str,
+    summary: Option<&str>,
+    question: Option<&str>,
+    sender_label: Option<&str>,
+    recipient_label: Option<&str>,
+    page_id: Option<&str>,
+) -> Result<(), String> {
+    let mut texts: Vec<&str> = vec![title];
+    if let Some(v) = summary {
+        texts.push(v);
+    }
+    if let Some(v) = question {
+        texts.push(v);
+    }
+    if let Some(v) = sender_label {
+        texts.push(v);
+    }
+    if let Some(v) = recipient_label {
+        texts.push(v);
+    }
+    crate::server::space::summary_egress::check_tainted_external_egress(
+        core,
+        agent_id,
+        project,
+        "request.create",
+        &texts,
+    )?;
+    if let Some(pid) = page_id {
+        if crate::pages::is_page_id(pid) {
+            super::harness::pages::enforce_page_share_summary_egress_for_caller(
+                core,
+                Some(agent_id),
+                project,
+                pid,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 async fn tool_create(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
     let agent_id = crate::server::caller::agent_of(request, "external_request_create")?;
     let project = crate::server::caller::project_of(core, request);
@@ -173,6 +219,21 @@ async fn tool_create(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
             );
         }
     }
+
+    // 2b. SummaryOnlyEgressGate enforcement on external magic-link metadata and any attached page
+    //     BEFORE proposing the approval card.
+    enforce_external_request_summary_egress(
+        core,
+        &agent_id,
+        &project,
+        &title,
+        summary.as_deref(),
+        question.as_deref(),
+        sender_label.as_deref(),
+        recipient_label.as_deref(),
+        page_id.as_deref(),
+    )
+    .await?;
 
     let allowed_actions = parse_allowed_actions(params)?;
     let response_policy = parse_policy(params)?;
@@ -294,6 +355,21 @@ pub(crate) async fn execute_approved_create(
     let page_id_input = optional_page_id(arguments)?;
     let explicit_page_key = optional_str(arguments, "pageKey", 128)?;
     let work_id = arguments.get("work").and_then(Value::as_u64);
+
+    // 0. Re-enforce SummaryOnlyEgressGate right before sharing any local page or publishing the
+    //    external magic link so post-proposal page edits or policy changes fail closed.
+    enforce_external_request_summary_egress(
+        core,
+        agent_id,
+        &project,
+        &title,
+        summary.as_deref(),
+        question.as_deref(),
+        sender_label.as_deref(),
+        recipient_label.as_deref(),
+        page_id_input.as_deref(),
+    )
+    .await?;
 
     // 1. If a local 32-char artifact pageId was provided, share it via Sikemux's E2EE page share
     //    infrastructure so the external /r/<token>#<pageKey> link reuses /p/<shareId>#<key>.

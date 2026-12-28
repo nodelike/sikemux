@@ -209,7 +209,20 @@ impl SummaryEgressRegistry {
         if state.fail_closed_reason.is_some() {
             return Some(ScopeEgressPolicy::summary_only_default(key));
         }
-        state.stored.policies.get(&key).cloned()
+        if let Some(exact) = state.stored.policies.get(&key) {
+            return Some(exact.clone());
+        }
+        if key.starts_with('/') {
+            let target_canon = canonical_scope_path(&key);
+            for policy in state.stored.policies.values() {
+                if policy.scope_key.starts_with('/')
+                    && canonical_scope_path(&policy.scope_key) == target_canon
+                {
+                    return Some(policy.clone());
+                }
+            }
+        }
+        None
     }
 
     /// Returns the strictest active `summary_only` policy across any of `candidate_scopes`.
@@ -229,13 +242,30 @@ impl SummaryEgressRegistry {
                 .unwrap_or_else(|| "corrupt-policy-fail-closed".to_owned());
             return Some(ScopeEgressPolicy::summary_only_default(key));
         }
-        let mut chosen: Option<ScopeEgressPolicy> = None;
+        let mut candidate_keys: HashSet<String> =
+            HashSet::with_capacity(candidate_scopes.len() * 2);
+        let mut has_path_candidate = false;
         for raw in candidate_scopes {
             let key = normalize_scope_key(raw);
-            let Some(policy) = state.stored.policies.get(&key) else {
+            if key.is_empty() {
                 continue;
-            };
+            }
+            if key.starts_with('/') {
+                has_path_candidate = true;
+                candidate_keys.insert(canonical_scope_path(&key));
+            }
+            candidate_keys.insert(key);
+        }
+        let mut chosen: Option<ScopeEgressPolicy> = None;
+        for policy in state.stored.policies.values() {
             if !policy.summary_only {
+                continue;
+            }
+            let matched = candidate_keys.contains(&policy.scope_key)
+                || (has_path_candidate
+                    && policy.scope_key.starts_with('/')
+                    && candidate_keys.contains(&canonical_scope_path(&policy.scope_key)));
+            if !matched {
                 continue;
             }
             chosen = Some(match chosen {
@@ -595,6 +625,13 @@ fn normalize_scope_key(raw: &str) -> String {
     } else {
         trimmed.trim_end_matches('/').to_owned()
     }
+}
+
+fn canonical_scope_path(path: &str) -> String {
+    let normalized = normalize_scope_key(path);
+    sikemux_process::files::real_path(Path::new(&normalized))
+        .map(|p| normalize_scope_key(&p.to_string_lossy()))
+        .unwrap_or(normalized)
 }
 
 fn push_unique_cat(list: &mut Vec<String>, cat: &str) {
@@ -1370,8 +1407,10 @@ pub(crate) fn enforce_unmodified_strict(
 }
 
 /// Enforces `SummaryOnlyEgressGate` on an HTML artifact before external publishing or teammate
-/// transfer. Rejects embedded `data:` payloads, unchecked local file/image asset references,
-/// literal secrets, Vault refs, raw PII, verbatim dumps/copies, and missing `Sources:` attribution.
+/// transfer. Rejects `<script>` blocks, HTML comments, arbitrary `data:`/`file:`/`javascript:`
+/// URIs, unchecked local asset paths, literal secrets, Vault refs, invisible smuggling, raw PII,
+/// verbatim dumps/copies (in both visible text and attributes/styles), and missing `Sources:`
+/// attribution.
 pub(crate) fn enforce_html_unmodified_strict(
     html: &str,
     policy: ScopeEgressPolicy,
@@ -1379,28 +1418,90 @@ pub(crate) fn enforce_html_unmodified_strict(
     raw_source_excerpts: Vec<&str>,
     project_root: Option<&Path>,
 ) -> Result<SummaryEgressReport, String> {
-    let lower = html.to_ascii_lowercase();
-    if lower.contains("data:image/")
-        || lower.contains("data:application/")
-        || lower.contains("data:text/")
-        || lower.contains("src=\"/")
-        || lower.contains("src='/")
-        || lower.contains("src=\"file:")
-        || lower.contains("href=\"file:")
-    {
+    enforce_html_unmodified_strict_inner(
+        html,
+        policy,
+        source_refs,
+        raw_source_excerpts,
+        project_root,
+        true,
+    )
+}
+
+fn enforce_html_unmodified_strict_inner(
+    html: &str,
+    policy: ScopeEgressPolicy,
+    source_refs: Vec<String>,
+    raw_source_excerpts: Vec<&str>,
+    project_root: Option<&Path>,
+    require_existing_attribution: bool,
+) -> Result<SummaryEgressReport, String> {
+    // Reject `<script>` blocks and HTML comments outright: both are invisible smuggling channels.
+    if contains_html_tag_open(html, "script") {
         return Err(
-            "Blocked by SummaryOnlyEgressGate: HTML artifact embeds binary data URIs or local file assets that cannot be verified as summary-only."
+            "Blocked by SummaryOnlyEgressGate: HTML artifact contains a `<script>` block, which is disallowed in summary-only external output."
                 .to_owned(),
         );
     }
-    // Check raw HTML for secrets/Vault refs first so hidden attributes or comments cannot smuggle.
+    if html.contains("<!--") || html.contains("-->") {
+        return Err(
+            "Blocked by SummaryOnlyEgressGate: HTML artifact contains HTML comments (`<!--`), which are disallowed in summary-only external output."
+                .to_owned(),
+        );
+    }
+    if let Some(reason) = detect_forbidden_html_uri(html) {
+        return Err(format!("Blocked by SummaryOnlyEgressGate: {reason}"));
+    }
+    // Check raw HTML for secrets, Vault refs, and invisible Unicode smuggling before tag parsing.
     if contains_vault_ref(html) || detect_literal_secret(html).is_some() {
         return Err(
             "Blocked by SummaryOnlyEgressGate: HTML artifact contains a literal secret or Vault reference."
                 .to_owned(),
         );
     }
-    let visible = strip_html_tags_for_gate(html);
+    if strip_invisible_smuggling(html) != html {
+        return Err(
+            "Blocked by SummaryOnlyEgressGate: HTML artifact contains invisible Unicode smuggling characters."
+                .to_owned(),
+        );
+    }
+
+    let parts = extract_html_parts_for_gate(html)?;
+    for attr in &parts.attr_values_all {
+        if let Some(reason) = detect_forbidden_attr_uri(attr) {
+            return Err(format!("Blocked by SummaryOnlyEgressGate: {reason}"));
+        }
+    }
+
+    // 1. Scan non-structural attribute values (data-*, title, alt, href, content, aria-*, etc.)
+    //    with full summary bounds, PII, secret, dump, and verbatim overlap enforcement.
+    if !parts.attr_values_bounded.is_empty() {
+        let bounded_attrs = parts.attr_values_bounded.join("\n");
+        enforce_unmodified_strict(
+            &SummaryEgressRequest {
+                text: &bounded_attrs,
+                mode: SummaryEgressMode::StrictBlock,
+                policy: policy.clone(),
+                source_refs: source_refs.clone(),
+                raw_source_excerpts: raw_source_excerpts.clone(),
+                project_root,
+            },
+            false,
+        )
+        .map_err(|reason| format!("HTML attribute smuggling detected: {reason}"))?;
+    }
+
+    // 2. Scan structural styling attributes (class/style) and <style> bodies for PII, secrets,
+    //    dumps, high-entropy blobs, long CSS string literals, and verbatim source overlap
+    //    without false-positiving on legitimate 4-space CSS indentation or `>` child selectors.
+    if !parts.style_and_class_texts.is_empty() {
+        let style_text = parts.style_and_class_texts.join("\n");
+        enforce_html_style_no_smuggling(&style_text, &policy, &raw_source_excerpts, project_root)
+            .map_err(|reason| format!("HTML style/class smuggling detected: {reason}"))?;
+    }
+
+    // 3. Enforce full summary-only policy + visible `Sources:` attribution on visible text.
+    let visible = parts.visible;
     let text_to_check = if visible.trim().is_empty() {
         html
     } else {
@@ -1415,50 +1516,453 @@ pub(crate) fn enforce_html_unmodified_strict(
             raw_source_excerpts,
             project_root,
         },
-        true,
+        require_existing_attribution,
     )
 }
 
-fn strip_html_tags_for_gate(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
-    let mut in_tag = false;
-    let mut in_style_or_script = false;
-    let lower = html.to_ascii_lowercase();
-    let mut i = 0usize;
-    while i < html.len() {
-        let lower_rest = lower.get(i..).unwrap_or("");
-        if !in_tag && (lower_rest.starts_with("<script") || lower_rest.starts_with("<style")) {
-            in_style_or_script = true;
-        } else if in_style_or_script && lower_rest.starts_with("</script>") {
-            in_style_or_script = false;
-            i += 9;
-            continue;
-        } else if in_style_or_script && lower_rest.starts_with("</style>") {
-            in_style_or_script = false;
-            i += 8;
+struct HtmlGateParts {
+    visible: String,
+    attr_values_bounded: Vec<String>,
+    attr_values_all: Vec<String>,
+    style_and_class_texts: Vec<String>,
+}
+
+fn enforce_html_style_no_smuggling(
+    style_text: &str,
+    policy: &ScopeEgressPolicy,
+    raw_source_excerpts: &[&str],
+    project_root: Option<&Path>,
+) -> Result<(), String> {
+    if contains_vault_ref(style_text) || detect_literal_secret(style_text).is_some() {
+        return Err("style/class contains a literal secret or Vault reference.".to_owned());
+    }
+    if strip_invisible_smuggling(style_text) != style_text {
+        return Err("style/class contains invisible Unicode smuggling characters.".to_owned());
+    }
+    let mut pii_categories = Vec::new();
+    let _ = scrub_egress_pii(style_text, project_root, &mut pii_categories);
+    if !pii_categories.is_empty() {
+        return Err(format!(
+            "style/class contains raw PII ({}).",
+            pii_categories.join(", ")
+        ));
+    }
+    if !raw_source_excerpts.is_empty()
+        && !detect_verbatim_source_overlap(style_text, raw_source_excerpts).is_empty()
+    {
+        return Err("style/class contains verbatim confidential source text.".to_owned());
+    }
+    for line in style_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
             continue;
         }
-        let Some(ch) = html.get(i..).and_then(|s| s.chars().next()) else {
-            break;
-        };
-        i += ch.len_utf8();
-        if in_style_or_script {
-            continue;
-        }
-        match ch {
-            '<' => {
-                in_tag = true;
-                out.push(' ');
-            }
-            '>' => {
-                in_tag = false;
-                out.push(' ');
-            }
-            _ if !in_tag => out.push(ch),
-            _ => {}
+        if contains_high_entropy_encoded_blob(trimmed) || looks_like_single_line_json_dump(trimmed)
+        {
+            return Err(
+                "style/class contains an encoded payload or serialized data dump.".to_owned(),
+            );
         }
     }
-    out
+    if let Some(reason) = detect_css_smuggling_literals(style_text, policy.max_verbatim_run_chars) {
+        return Err(reason);
+    }
+    Ok(())
+}
+
+/// Properly lexes CSS comments (`/* ... */`) and quoted string literals (`"..."` / `'...'`)
+/// so legitimate minified CSS selectors (e.g. `[data-a="x"]...[data-b="y"]`) do not falsely
+/// pair across quotes while long smuggled strings (`content: "..."`) and comments are blocked.
+fn detect_css_smuggling_literals(css: &str, max_verbatim_chars: usize) -> Option<String> {
+    let bytes = css.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes.get(i) == Some(&b'/') && bytes.get(i + 1) == Some(&b'*') {
+            let body_start = i + 2;
+            let Some(rel_end) = css.get(body_start..).and_then(|s| s.find("*/")) else {
+                return Some("style/class contains an unclosed CSS comment.".to_owned());
+            };
+            let comment_body = css.get(body_start..body_start + rel_end).unwrap_or("");
+            if comment_body.chars().count() > max_verbatim_chars {
+                return Some(format!(
+                    "style/class contains a CSS comment exceeding {max_verbatim_chars} chars."
+                ));
+            }
+            i = body_start + rel_end + 2;
+            continue;
+        }
+        if let Some(q @ (b'"' | b'\'')) = bytes.get(i).copied() {
+            i += 1;
+            let lit_start = i;
+            let mut closed = false;
+            while i < bytes.len() {
+                match bytes.get(i).copied() {
+                    Some(b'\\') => {
+                        let next_len = css
+                            .get(i + 1..)
+                            .and_then(|s| s.chars().next())
+                            .map_or(0, char::len_utf8);
+                        i = (i + 1 + next_len).min(bytes.len());
+                    }
+                    Some(b) if b == q => {
+                        closed = true;
+                        break;
+                    }
+                    Some(b'\n') => break,
+                    _ => i += 1,
+                }
+            }
+            if !closed {
+                return Some("style/class contains an unclosed quoted literal.".to_owned());
+            }
+            let literal = css.get(lit_start..i).unwrap_or("");
+            if literal.chars().count() > max_verbatim_chars {
+                return Some(format!(
+                    "style/class contains a quoted literal exceeding {max_verbatim_chars} chars."
+                ));
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn contains_html_tag_open(html: &str, tag_name: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    let needle = format!("<{tag_name}");
+    let bytes = lower.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = lower.get(pos..).and_then(|s| s.find(&needle)) {
+        let after = pos + rel + needle.len();
+        let next = bytes.get(after).copied();
+        if next.is_none() || next.is_some_and(|b| b.is_ascii_whitespace() || b == b'>' || b == b'/')
+        {
+            return true;
+        }
+        pos = after;
+    }
+    false
+}
+
+fn detect_forbidden_html_uri(html: &str) -> Option<&'static str> {
+    let lower = html.to_ascii_lowercase();
+    // Catch `data:` URIs with any media type, `;base64`, or bare `data:,` (quoted or unquoted).
+    let mut pos = 0usize;
+    while let Some(rel) = lower.get(pos..).and_then(|s| s.find("data:")) {
+        let start = pos + rel;
+        let prev = if start == 0 {
+            None
+        } else {
+            lower.as_bytes().get(start - 1).copied()
+        };
+        let boundary_ok = prev.is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'-' && b != b'_');
+        let after = lower.get(start + 5..).unwrap_or("");
+        let rest_trimmed =
+            after.trim_start_matches(|c: char| c.is_ascii_whitespace() || c.is_control());
+        if boundary_ok && looks_like_data_uri_body(rest_trimmed) {
+            return Some(
+                "HTML artifact embeds a `data:` URI that cannot be verified as summary-only.",
+            );
+        }
+        pos = start + 5;
+    }
+    // Catch `file:` and `javascript:` URIs (single-quoted, double-quoted, unquoted, or CSS url()).
+    for (scheme, msg) in [
+        (
+            "file:",
+            "HTML artifact references a `file:` URI that cannot be verified as summary-only.",
+        ),
+        (
+            "javascript:",
+            "HTML artifact contains a `javascript:` URI, which is disallowed in summary-only external output.",
+        ),
+    ] {
+        let mut p = 0usize;
+        while let Some(rel) = lower.get(p..).and_then(|s| s.find(scheme)) {
+            let start = p + rel;
+            let prev = if start == 0 {
+                None
+            } else {
+                lower.as_bytes().get(start - 1).copied()
+            };
+            let boundary_ok = prev.is_none_or(|b| {
+                matches!(
+                    b,
+                    b'=' | b'"' | b'\'' | b'(' | b' ' | b'\t' | b'\n' | b'\r'
+                )
+            });
+            if boundary_ok {
+                return Some(msg);
+            }
+            p = start + scheme.len();
+        }
+    }
+    None
+}
+
+fn looks_like_data_uri_body(rest: &str) -> bool {
+    if rest.starts_with(',') || rest.starts_with(';') {
+        return true;
+    }
+    // Check `<type>/<subtype>...` (e.g. `image/png`, `audio/mpeg`, `text/html`, `application/pdf`).
+    let prefix = rest
+        .split([',', ';', '"', '\'', ')', '>', ' ', '\t', '\n', '\r'])
+        .next()
+        .unwrap_or("");
+    if let Some((ty, sub)) = prefix.split_once('/') {
+        let valid_part = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'+' | b'.'))
+        };
+        if valid_part(ty) && valid_part(sub) {
+            return true;
+        }
+    }
+    false
+}
+
+fn detect_forbidden_attr_uri(attr_value: &str) -> Option<&'static str> {
+    // Strip ASCII control chars and whitespace to defeat `da\tta:...` / `fi\nle:...` obfuscation.
+    let collapsed: String = attr_value
+        .chars()
+        .filter(|c| !c.is_ascii_control() && !c.is_ascii_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if collapsed.starts_with("data:") || collapsed.contains("url(data:") {
+        return Some(
+            "HTML artifact attribute embeds a `data:` URI that cannot be verified as summary-only.",
+        );
+    }
+    if collapsed.starts_with("file:") || collapsed.contains("url(file:") {
+        return Some("HTML artifact attribute references a `file:` URI that cannot be verified as summary-only.");
+    }
+    if collapsed.starts_with("javascript:") || collapsed.contains("url(javascript:") {
+        return Some("HTML artifact attribute contains a `javascript:` URI, which is disallowed in summary-only external output.");
+    }
+    if collapsed.contains("url(/") || collapsed.contains("url('/") || collapsed.contains("url(\"/")
+    {
+        return Some("HTML artifact references a local filesystem asset path that cannot be verified as summary-only.");
+    }
+    None
+}
+
+fn extract_html_parts_for_gate(html: &str) -> Result<HtmlGateParts, String> {
+    let mut visible = String::with_capacity(html.len());
+    let mut attr_values_bounded = Vec::new();
+    let mut attr_values_all = Vec::new();
+    let mut style_and_class_texts = Vec::new();
+
+    let bytes = html.as_bytes();
+    let lower = html.to_ascii_lowercase();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes.get(i) == Some(&b'<') {
+            // Find end of opening/closing tag respecting quoted attribute values so `>` inside
+            // `data-x="a>b"` cannot prematurely close the tag.
+            let tag_start = i;
+            let mut j = i + 1;
+            let mut quote: Option<u8> = None;
+            while j < bytes.len() {
+                let b = bytes.get(j).copied().unwrap_or(0);
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                } else if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b'>' {
+                    break;
+                }
+                j += 1;
+            }
+            if j >= bytes.len() {
+                return Err(
+                    "Blocked by SummaryOnlyEgressGate: HTML artifact contains an unclosed tag."
+                        .to_owned(),
+                );
+            }
+            let tag_inner = html.get(tag_start + 1..j).unwrap_or("");
+            let tag_lower = lower.get(tag_start + 1..j).unwrap_or("").trim_start();
+            let tag_name = tag_lower
+                .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                .next()
+                .unwrap_or("");
+            if tag_name == "script" {
+                return Err(
+                    "Blocked by SummaryOnlyEgressGate: HTML artifact contains a `<script>` block."
+                        .to_owned(),
+                );
+            }
+            parse_tag_attributes(
+                tag_inner,
+                &mut attr_values_bounded,
+                &mut attr_values_all,
+                &mut style_and_class_texts,
+            )?;
+            visible.push(' ');
+            i = j + 1;
+
+            if tag_name == "style" && !tag_lower.ends_with('/') {
+                let style_start = i;
+                let Some((close_start, close_end)) = find_closing_tag_ci(&lower, i, "style") else {
+                    return Err(
+                        "Blocked by SummaryOnlyEgressGate: HTML artifact contains an unclosed `<style>` block."
+                            .to_owned(),
+                    );
+                };
+                if let Some(body) = html.get(style_start..close_start) {
+                    let trimmed = body.trim();
+                    if !trimmed.is_empty() {
+                        if let Some(reason) = detect_forbidden_attr_uri(trimmed) {
+                            return Err(format!("Blocked by SummaryOnlyEgressGate: {reason}"));
+                        }
+                        style_and_class_texts.push(trimmed.to_owned());
+                    }
+                }
+                i = close_end;
+            }
+        } else {
+            let Some(ch) = html.get(i..).and_then(|s| s.chars().next()) else {
+                break;
+            };
+            visible.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    Ok(HtmlGateParts {
+        visible,
+        attr_values_bounded,
+        attr_values_all,
+        style_and_class_texts,
+    })
+}
+
+/// Finds `</{tag_name}\s*>` (allowing arbitrary ASCII whitespace before `>`).
+/// Returns `(start_of_closing_tag, byte_index_after_closing_gt)`.
+fn find_closing_tag_ci(lower: &str, from: usize, tag_name: &str) -> Option<(usize, usize)> {
+    let prefix = format!("</{tag_name}");
+    let bytes = lower.as_bytes();
+    let mut pos = from;
+    while let Some(rel) = lower.get(pos..).and_then(|s| s.find(&prefix)) {
+        let start = pos + rel;
+        let mut cur = start + prefix.len();
+        while cur < bytes.len() && bytes.get(cur).is_some_and(u8::is_ascii_whitespace) {
+            cur += 1;
+        }
+        if bytes.get(cur) == Some(&b'>') {
+            return Some((start, cur + 1));
+        }
+        pos = start + prefix.len();
+    }
+    None
+}
+
+fn parse_tag_attributes(
+    tag_inner: &str,
+    attr_values_bounded: &mut Vec<String>,
+    attr_values_all: &mut Vec<String>,
+    style_and_class_texts: &mut Vec<String>,
+) -> Result<(), String> {
+    let trimmed = tag_inner.trim();
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.starts_with('!') {
+        return Ok(());
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    // Skip tag name.
+    while i < bytes.len()
+        && bytes
+            .get(i)
+            .is_some_and(|b| !b.is_ascii_whitespace() && *b != b'/')
+    {
+        i += 1;
+    }
+    while i < bytes.len() {
+        while i < bytes.len()
+            && bytes
+                .get(i)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'/')
+        {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && bytes
+                .get(i)
+                .is_some_and(|b| !b.is_ascii_whitespace() && *b != b'=' && *b != b'/')
+        {
+            i += 1;
+        }
+        let attr_name = trimmed
+            .get(name_start..i)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        while i < bytes.len() && bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'=') {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let value = match bytes.get(i).copied() {
+            Some(q @ (b'"' | b'\'')) => {
+                i += 1;
+                let val_start = i;
+                while i < bytes.len() && bytes.get(i) != Some(&q) {
+                    i += 1;
+                }
+                let val = trimmed.get(val_start..i).unwrap_or("");
+                if i < bytes.len() {
+                    i += 1;
+                }
+                val
+            }
+            _ => {
+                let val_start = i;
+                while i < bytes.len() && bytes.get(i).is_some_and(|b| !b.is_ascii_whitespace()) {
+                    i += 1;
+                }
+                trimmed.get(val_start..i).unwrap_or("")
+            }
+        };
+        let clean_val = value.trim();
+        if clean_val.is_empty() {
+            continue;
+        }
+        // Reject local absolute paths on resource/link attributes (`src`, `href`, `poster`, `data`, `action`, `srcset`).
+        if matches!(
+            attr_name.as_str(),
+            "src" | "href" | "poster" | "data" | "action" | "srcset"
+        ) && clean_val.starts_with('/')
+            && !clean_val.starts_with("//")
+        {
+            return Err(
+                "Blocked by SummaryOnlyEgressGate: HTML artifact references a local filesystem asset path that cannot be verified as summary-only."
+                    .to_owned(),
+            );
+        }
+        attr_values_all.push(clean_val.to_owned());
+        if matches!(attr_name.as_str(), "class" | "style") {
+            style_and_class_texts.push(clean_val.to_owned());
+        } else {
+            attr_values_bounded.push(clean_val.to_owned());
+        }
+    }
+    Ok(())
 }
 
 /// Resolves the effective `SummaryOnlyEgressGate` policy and recent confidential source excerpts
@@ -1483,10 +1987,16 @@ pub(crate) fn resolve_active_egress_policy(
     }
 
     let mut scopes = taint.read_summary_only_scopes.clone();
-    if !project.trim().is_empty() && !scopes.iter().any(|s| s == project) {
-        scopes.push(project.to_owned());
-    }
     if !project.trim().is_empty() {
+        if !scopes.iter().any(|s| s == project) {
+            scopes.push(project.to_owned());
+        }
+        if let Ok(canon) = sikemux_process::files::real_path(Path::new(project)) {
+            let canon_str = canon.to_string_lossy().into_owned();
+            if !canon_str.is_empty() && !scopes.iter().any(|s| s == &canon_str) {
+                scopes.push(canon_str);
+            }
+        }
         let repo_key = crate::server::space::repo_key_for_project(core, project);
         if !repo_key.is_empty() && !scopes.iter().any(|s| s == &repo_key) {
             scopes.push(repo_key);
@@ -1521,8 +2031,20 @@ pub(crate) fn resolve_active_egress_policy(
     Ok(Some((policy, taint.summary_only_excerpts)))
 }
 
-/// Checks external outbound payloads (mail, connectors/plugins, browser form/script/URL) whenever
-/// the caller holds `read_summary_only_scopes` taint or the policy store is fail-closed.
+/// Returns `Ok(true)` when a `summary_only` policy applies to `agent_id`, `project`, its repo, or
+/// its org; fails closed (`Err`) if the persisted policy file is corrupted.
+pub(crate) fn is_summary_only_active(
+    core: &crate::server::Core,
+    agent_id: Option<&str>,
+    project: &str,
+    org_id: Option<&str>,
+) -> Result<bool, String> {
+    Ok(resolve_active_egress_policy(core, agent_id, project, org_id)?.is_some())
+}
+
+/// Checks external outbound payloads (mail, connectors/plugins, browser form/script/URL,
+/// external magic approval requests) whenever a `summary_only` policy applies to the caller,
+/// active project/repo/org, or the policy store is fail-closed.
 pub(crate) fn check_tainted_external_egress(
     core: &crate::server::Core,
     agent_id: &str,
@@ -1530,18 +2052,9 @@ pub(crate) fn check_tainted_external_egress(
     surface_label: &str,
     texts: &[&str],
 ) -> Result<(), String> {
-    use crate::server::parts::Parts;
-    if let Some(reason) = core.space().summary_egress().fail_closed_reason() {
-        return Err(format!(
-            "{surface_label} blocked by SummaryOnlyEgressGate: {reason}"
-        ));
-    }
-    let taint = core.space().taint().state(agent_id);
-    if taint.read_summary_only_scopes.is_empty() {
-        return Ok(());
-    }
-    let Some((policy, excerpts)) =
-        resolve_active_egress_policy(core, Some(agent_id), project, None)?
+    let opt_agent = (!agent_id.trim().is_empty()).then_some(agent_id);
+    let Some((policy, excerpts)) = resolve_active_egress_policy(core, opt_agent, project, None)
+        .map_err(|reason| format!("{surface_label} blocked by SummaryOnlyEgressGate: {reason}"))?
     else {
         return Ok(());
     };
@@ -1566,6 +2079,36 @@ pub(crate) fn check_tainted_external_egress(
             raw_source_excerpts: excerpt_refs,
             project_root,
         },
+        false,
+    )
+    .map(|_| ())
+    .map_err(|reason| format!("{surface_label} blocked by SummaryOnlyEgressGate: {reason}"))
+}
+
+/// Checks external outbound HTML payloads (such as HTML mail drafts/sends) whenever a
+/// `summary_only` policy applies to the caller or active project/repo/org.
+pub(crate) fn check_html_external_egress(
+    core: &crate::server::Core,
+    agent_id: &str,
+    project: &str,
+    surface_label: &str,
+    html: &str,
+) -> Result<(), String> {
+    let opt_agent = (!agent_id.trim().is_empty()).then_some(agent_id);
+    let Some((policy, excerpts)) = resolve_active_egress_policy(core, opt_agent, project, None)
+        .map_err(|reason| format!("{surface_label} blocked by SummaryOnlyEgressGate: {reason}"))?
+    else {
+        return Ok(());
+    };
+    let excerpt_refs: Vec<&str> = excerpts.iter().map(String::as_str).collect();
+    let project_root = (!project.trim().is_empty()).then_some(Path::new(project));
+    let source_ref = format_scope_ref(&policy.scope_key);
+    enforce_html_unmodified_strict_inner(
+        html,
+        policy,
+        vec![source_ref],
+        excerpt_refs,
+        project_root,
         false,
     )
     .map(|_| ())

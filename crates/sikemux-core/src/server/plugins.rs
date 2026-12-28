@@ -376,9 +376,20 @@ pub(crate) async fn agent_tools(core: &Core, project: &str) -> Result<Value, Str
 
 /// Runs the tool an agent called, or puts the call to the person when they
 /// approve each one.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn call_agent_tool(
     core: &Arc<Core>,
     request: &HarnessRequest,
+) -> Result<Value, String> {
+    call_agent_tool_with_mandate(core, request, None).await
+}
+
+/// Runs the tool an agent called using an optional pre-evaluated `MandateEvaluation` from
+/// `check_harness_mandate` so active in-flight spend reservations are not double-counted.
+pub(crate) async fn call_agent_tool_with_mandate(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+    pre_evaluated_mandate: Option<&super::action_mandate::MandateEvaluation>,
 ) -> Result<Value, String> {
     super::approvals::prune_dropped_holds(core);
     super::attention_calls::maybe_spawn_due_flush(core);
@@ -504,7 +515,9 @@ pub(crate) async fn call_agent_tool(
         } else {
             sikemux_drivers::policy::ActionScope::Internal
         };
-        let mandate_requires_approval = if core.action_mandates().has_any_rules() {
+        let mandate_requires_approval = if let Some(eval) = pre_evaluated_mandate {
+            eval.effect == Some(super::action_mandate::MandateEffect::RequireApproval)
+        } else if core.action_mandates().has_any_rules() {
             let invariants = request
                 .agent_id
                 .as_deref()
