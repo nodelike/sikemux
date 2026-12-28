@@ -281,7 +281,8 @@ export function PeoplePage({
             />
           </Toolbar>
           <InviteTable
-            org={org}
+            part={part}
+            groups={teams}
             invites={invites}
             open={editable}
             fresh={made?.invite.id}
@@ -309,7 +310,9 @@ export function PeoplePage({
 
       {!editable ? null : dialog === "invite" ? (
         <InviteDialog
-          org={org}
+          part={part}
+          groups={teams}
+          notes={notes}
           made={made}
           onMade={(created) => {
             keepLink(created);
