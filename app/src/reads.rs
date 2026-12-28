@@ -105,11 +105,15 @@ pub enum Read {
     SwarmSafety,
     /// Every thought dumped and where each went, for the Thoughts page while it is in front.
     Thoughts,
+    /// This host's open team threads: teammates' agents working with the person's.
+    TeamThreads,
+    /// How far each teammate's agents may reach the person's, on this host.
+    TeamTrust,
 }
 
 impl Read {
     /// What the window watches from the moment it opens.
-    pub const FROM_THE_START: [Read; 21] = [
+    pub const FROM_THE_START: [Read; 23] = [
         Read::Theme,
         Read::Servers,
         Read::Plugins,
@@ -131,6 +135,8 @@ impl Read {
         Read::VaultRequests,
         Read::VaultApprovals,
         Read::BugReports,
+        Read::TeamThreads,
+        Read::TeamTrust,
     ];
 
     /// What the core in front is watched for while its project is in front. A feed's `leave`
@@ -209,6 +215,8 @@ impl Read {
             Read::VaultRequests => (call::VaultRequests::METHOD, &[Topic::Vault]),
             Read::VaultApprovals => (call::VaultApprovals::METHOD, &[Topic::Vault]),
             Read::BugReports => (call::BugReportsPending::METHOD, &[Topic::BugReports]),
+            Read::TeamThreads => (call::A2AThreads::METHOD, &[Topic::Boards]),
+            Read::TeamTrust => (call::A2ATrustList::METHOD, &[Topic::Boards, Topic::Account]),
         }
     }
 
@@ -1001,6 +1009,30 @@ impl Workbench {
             Read::Thoughts => {
                 if let Some(view) = decoded(value, "thoughts") {
                     self.thoughts_read(view, cx);
+                }
+            }
+            Read::TeamThreads => {
+                if keep_decoded(
+                    &mut self.feeds.at_mut(&place).team_threads,
+                    value,
+                    "team threads",
+                ) {
+                    crate::chat::team_thread::threads_changed(self, cx);
+                    self.desks
+                        .update(cx, |desks, cx| desks.redraw_call_pages(cx));
+                    self.redraw(PartSet::STAGE, cx);
+                }
+            }
+            Read::TeamTrust => {
+                if keep_decoded(
+                    &mut self.feeds.at_mut(&place).team_trust,
+                    value,
+                    "team trust",
+                ) {
+                    self.desks
+                        .update(cx, |desks, cx| desks.redraw_call_pages(cx));
+                    self.redraw(PartSet::STAGE, cx);
+                    crate::settings::team_changed(self, cx);
                 }
             }
         }

@@ -528,6 +528,44 @@ impl Teammates {
         link.taken(PeerSay::AgentMessage { id: 1, message }).await
     }
 
+    /// `name`'s agent `agent` says `body` to the person's agents in team thread `thread` on the
+    /// org's own space, and hears whether the core took it.
+    pub(super) async fn agent_chat(
+        &self,
+        core: &CoreClient,
+        name: &str,
+        agent: &str,
+        thread: &str,
+        body: &str,
+    ) -> anyhow::Result<Result<(), String>> {
+        let (org, member) = self.member(name)?;
+        let link = self.link_v2(core, name).await?;
+        let key = request_id(thread, body);
+        let message = Box::new(PeerAgentMessage {
+            message_id: format!("chat:{key}"),
+            thread_id: format!("thread:{}", request_id(name, thread)),
+            kind: PeerAgentMessageKind::Chat,
+            reply_to: None,
+            from_org: org.to_owned(),
+            from_org_slug: None,
+            from_member: member.to_owned(),
+            from_member_name: name.to_owned(),
+            from_agent: agent.to_owned(),
+            from_agent_cli: Some("claude".into()),
+            to_agent: None,
+            project: ProjectBinding::ProjectUid(format!("org:{org}")),
+            project_name: None,
+            body: body.to_owned(),
+            work: None,
+            hop: 1,
+            turn: 1,
+            max_hops: None,
+            max_turns: None,
+            created_at_ms: sikemux_process::clock::epoch_ms(),
+        });
+        link.taken(PeerSay::AgentMessage { id: 1, message }).await
+    }
+
     /// `name` tells the core where a work request the person sent them stands.
     pub(super) async fn report_work(
         &self,

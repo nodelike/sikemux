@@ -723,6 +723,12 @@ impl Segmented {
         self.disabled = reason.map(Into::into);
         self
     }
+
+    /// What each choice does, in a line, shown over it.
+    pub fn tips(mut self, tips: Vec<SharedString>) -> Self {
+        self.tooltips = tips;
+        self
+    }
 }
 
 impl Segmented {

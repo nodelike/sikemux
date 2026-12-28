@@ -93,8 +93,8 @@ pub struct Strip {
     pub worktree: Option<AnyElement>,
     /// A worktree agent's pull request, beside the worktree.
     pub pull: Option<AnyElement>,
-    /// Recent teammate asks answered from this chat's work, right-aligned quiet footprint.
-    pub asked_by: Option<AnyElement>,
+    /// Team threads open on the chat's project, right-aligned; it opens the one in front.
+    pub team: Option<AnyElement>,
     /// Active triggers and project automations, right-aligned quiet telemetry.
     pub listening: Option<AnyElement>,
     pub account: Option<AnyElement>,
@@ -117,7 +117,7 @@ impl Strip {
             && self.branch.is_none()
             && self.worktree.is_none()
             && self.pull.is_none()
-            && self.asked_by.is_none()
+            && self.team.is_none()
             && self.listening.is_none()
             && self.account.is_none()
             && self.sync.is_none()
@@ -1009,7 +1009,7 @@ fn context_line(strip: Strip, full_width: bool, cx: &App) -> impl IntoElement {
                 .justify_end()
                 .items_center()
                 .gap_x(SPACE_4)
-                .children(strip.asked_by)
+                .children(strip.team)
                 .children(strip.listening)
                 .children(picked.map(|why| {
                     div()

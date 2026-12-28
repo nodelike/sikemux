@@ -1154,6 +1154,10 @@ impl Workbench {
         let closing = match &item {
             DeskItem::File(path) => vec![crate::editor::FileKey::new(self.place(), path)],
             DeskItem::Terminal { .. } => Vec::new(),
+            DeskItem::TeamThread(id) => {
+                crate::chat::team_thread::closed(self, id, cx);
+                Vec::new()
+            }
             DeskItem::Mod(id) => {
                 if let Some((core, _)) = self.home_of(agent) {
                     core.call_typed::<call::CloseDeskMod>(DeskModParams {
@@ -1180,7 +1184,7 @@ impl Workbench {
                                 .remove(&key)
                                 .then_some((place.clone(), *session))
                         }
-                        DeskItem::File(_) | DeskItem::Mod(_) => None,
+                        DeskItem::File(_) | DeskItem::Mod(_) | DeskItem::TeamThread(_) => None,
                     }
                 });
                 if let Some((place, session)) = shell {

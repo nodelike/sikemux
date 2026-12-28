@@ -215,6 +215,8 @@ pub enum DeskItem {
     },
     /// A mod, by its id, which its core keeps on the desk.
     Mod(String),
+    /// A team thread, by its id: a teammate's agent working with the person's.
+    TeamThread(String),
 }
 
 /// An agent and the tab holding it: its strip, the tab and its view there.
@@ -233,6 +235,7 @@ impl DeskItem {
             DeskItem::File(_) => DeskKind::Files,
             DeskItem::Terminal { .. } => DeskKind::Terminals,
             DeskItem::Mod(_) => DeskKind::Mods,
+            DeskItem::TeamThread(_) => DeskKind::Team,
         }
     }
 
@@ -244,6 +247,7 @@ impl DeskItem {
                 crate::hosts::Place::Account(host) => format!("{TERMINAL_TAB}{host}:{session}"),
             },
             DeskItem::Mod(id) => format!("{MOD_TAB}{id}"),
+            DeskItem::TeamThread(id) => format!("{TEAM_TAB}{id}"),
         }
     }
 
@@ -263,6 +267,7 @@ impl DeskItem {
                 },
             ) => one_place == other_place && one == other,
             (DeskItem::Mod(one), DeskItem::Mod(other)) => one == other,
+            (DeskItem::TeamThread(one), DeskItem::TeamThread(other)) => one == other,
             _ => false,
         }
     }
@@ -316,6 +321,7 @@ const PAGE_TAB: &str = "page:";
 const FILE_TAB: &str = "file:";
 const TERMINAL_TAB: &str = "terminal:";
 const MOD_TAB: &str = "mod:";
+const TEAM_TAB: &str = "team:";
 const SIM_TAB: &str = sikemux_view::goals::SIMULATOR_TAB;
 
 /// How many site icons the desks keep decoded.
@@ -343,6 +349,7 @@ pub enum DeskKind {
     Simulator,
     Calls,
     Tasks,
+    Team,
 }
 
 pub(crate) enum DisplayedPage<'a> {
@@ -1080,7 +1087,7 @@ impl Desks {
                             running: false,
                         })
                     }
-                    DeskItem::Mod(_) => {}
+                    DeskItem::Mod(_) | DeskItem::TeamThread(_) => {}
                 }
             }
         }
@@ -1110,7 +1117,7 @@ impl Desks {
     fn files(&self) -> impl Iterator<Item = &PathBuf> {
         self.items.values().flatten().filter_map(|item| match item {
             DeskItem::File(path) => Some(path),
-            DeskItem::Terminal { .. } | DeskItem::Mod(_) => None,
+            DeskItem::Terminal { .. } | DeskItem::Mod(_) | DeskItem::TeamThread(_) => None,
         })
     }
 }

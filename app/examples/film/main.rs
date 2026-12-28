@@ -277,8 +277,12 @@ fn main() -> anyhow::Result<()> {
     }
     let clock = args.work.join("clock");
     std::fs::write(&clock, "0")?;
-    let asks = (steps.iter())
-        .any(|step| matches!(step.verb.as_str(), "ask" | "work-request" | "work-status"));
+    let asks = (steps.iter()).any(|step| {
+        matches!(
+            step.verb.as_str(),
+            "ask" | "work-request" | "work-status" | "a2a" | "trust"
+        )
+    });
     let account = (steps.iter())
         .any(|step| matches!(step.verb.as_str(), "signed-in" | "host"))
         .then(|| {
