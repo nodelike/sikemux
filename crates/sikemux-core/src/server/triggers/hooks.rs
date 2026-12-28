@@ -54,6 +54,7 @@ pub(crate) fn park_in_line(
             stopped: None,
             set: Some(learned(core, Some(agent_id))),
             held: Vec::new(),
+            held_prompts: Vec::new(),
             dropped: 0,
             from_github: false,
             timezone: None,
@@ -105,6 +106,7 @@ pub(crate) fn park_for_thing(
             stopped: None,
             set: Some(learned(core, Some(agent_id))),
             held: Vec::new(),
+            held_prompts: Vec::new(),
             dropped: 0,
             from_github: false,
             timezone: None,
@@ -265,6 +267,7 @@ fn watch_after_push(core: &Arc<Core>, watch: ci::CiWatch) {
                     stopped: None,
                     set: None,
                     held: Vec::new(),
+                    held_prompts: Vec::new(),
                     dropped: 0,
                     from_github: false,
                     timezone: None,
@@ -389,6 +392,67 @@ pub(crate) fn delivered(core: &Arc<Core>, delivery: HookDelivery) -> Result<(), 
     {
         return Ok(());
     }
+    if let Some(watch) = trigger.external_request.clone() {
+        if trigger.stopped.is_some() {
+            return Ok(());
+        }
+        let outcome =
+            super::super::external_requests::process_callback(core, trigger.id, &watch, &delivery);
+        if outcome.ignored {
+            return Ok(());
+        }
+        if outcome.terminal {
+            let (mut firing_trigger, in_flight) =
+                match take_for_firing(core, |kept| kept.id == trigger.id) {
+                    Some(taken) => taken,
+                    None => (trigger.clone(), None),
+                };
+            firing_trigger.prompt = outcome.prompt;
+            let firing = Firing {
+                trigger: firing_trigger,
+                late: None,
+                last: true,
+                request: None,
+                in_flight,
+            };
+            tokio::spawn(fire(core.clone(), firing));
+            return Ok(());
+        }
+        if let Some(updated) = outcome.updated_watch {
+            let updated_title = updated.wait_label();
+            core.triggers().change(|state| {
+                if let Some(kept) = state.triggers.iter_mut().find(|k| k.id == trigger.id) {
+                    kept.external_request = Some(updated);
+                    kept.title = updated_title;
+                }
+            });
+        }
+        if trigger.paused.is_some() {
+            core.triggers().change(|state| {
+                let Some(kept) = state.triggers.iter_mut().find(|k| k.id == trigger.id) else {
+                    return;
+                };
+                kept.held_prompts.push(outcome.prompt);
+                if kept.held_prompts.len() > MAX_HELD_REQUESTS {
+                    kept.held_prompts.remove(0);
+                    kept.dropped += 1;
+                }
+            });
+            return Ok(());
+        }
+        let guard = core.triggers().begin_firing(core, &trigger);
+        let mut firing_trigger = trigger.clone();
+        firing_trigger.prompt = outcome.prompt;
+        let firing = Firing {
+            trigger: firing_trigger,
+            late: None,
+            last: false,
+            request: None,
+            in_flight: guard,
+        };
+        tokio::spawn(fire(core.clone(), firing));
+        return Ok(());
+    }
     if trigger.paused.is_some() && trigger.stopped.is_none() && trigger.work_id.is_none() {
         let request = fired_request(delivery);
         core.triggers().change(|state| {
@@ -404,38 +468,6 @@ pub(crate) fn delivered(core: &Arc<Core>, delivery: HookDelivery) -> Result<(), 
         return Ok(());
     }
     if trigger.rests() {
-        return Ok(());
-    }
-    if let Some(watch) = trigger.external_request.clone() {
-        let outcome =
-            super::super::external_requests::process_callback(core, trigger.id, &watch, &delivery);
-        let (mut firing_trigger, in_flight) = if outcome.terminal {
-            match take_for_firing(core, |kept| kept.id == trigger.id) {
-                Some(taken) => taken,
-                None => (trigger.clone(), None),
-            }
-        } else {
-            if let Some(updated) = outcome.updated_watch {
-                let updated_title = updated.wait_label();
-                core.triggers().change(|state| {
-                    if let Some(kept) = state.triggers.iter_mut().find(|k| k.id == trigger.id) {
-                        kept.external_request = Some(updated);
-                        kept.title = updated_title;
-                    }
-                });
-            }
-            let guard = core.triggers().begin_firing(core, &trigger);
-            (trigger.clone(), guard)
-        };
-        firing_trigger.prompt = outcome.prompt;
-        let firing = Firing {
-            trigger: firing_trigger,
-            late: None,
-            last: outcome.terminal,
-            request: None,
-            in_flight,
-        };
-        tokio::spawn(fire(core.clone(), firing));
         return Ok(());
     }
     if let (Some(project), Some(work_id)) = (trigger.work_project.clone(), trigger.work_id) {

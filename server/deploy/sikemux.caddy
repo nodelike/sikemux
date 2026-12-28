@@ -167,7 +167,7 @@ app.sikemux.com {
 		format filter {
 			wrap json
 			fields {
-				request>uri regexp ^/(s|p)/[^/?#]+ /${1}/-
+				request>uri regexp ^/(s|p|r)/[^/?#]+ /${1}/-
 				request>headers>Referer delete
 			}
 		}

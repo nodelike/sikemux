@@ -454,6 +454,12 @@ impl TaintRegistry {
                     .into(),
             );
         }
+        if method.starts_with("request.") {
+            return Err(
+                "Blocked by external A2A ChatTaint sandbox: External approval link access is hard-blocked during external peer turns."
+                    .into(),
+            );
+        }
         if matches!(
             method,
             "memory.list" | "memory.add" | "memory.update" | "decision.keep"

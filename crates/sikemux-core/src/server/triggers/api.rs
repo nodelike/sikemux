@@ -302,6 +302,7 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             stopped: None,
             set: Some(learned(core, Some(&agent_id))),
             held: Vec::new(),
+            held_prompts: Vec::new(),
             dropped: 0,
             from_github: false,
             timezone,
@@ -485,6 +486,7 @@ pub(crate) async fn add_own(
             stopped: None,
             set: Some(learned(core, None)),
             held: Vec::new(),
+            held_prompts: Vec::new(),
             dropped: 0,
             from_github: false,
             timezone,
@@ -683,7 +685,6 @@ pub(crate) fn add_external_request_watch(
     core: &Arc<Core>,
     agent_id: &str,
     hook_id: &str,
-    hook_url: &str,
     watch: super::super::external_requests::ExternalRequestWatch,
 ) -> Result<u64, String> {
     let title = watch.wait_label();
@@ -704,6 +705,8 @@ pub(crate) fn add_external_request_watch(
             ));
         }
         state.next_id += 1;
+        // Never persist or expose the raw webhook secret URL in trigger listings/state;
+        // external request callbacks are dispatched internally by `hook_id`.
         let trigger = Trigger {
             id: state.next_id,
             agent_id: agent_id.to_owned(),
@@ -713,7 +716,7 @@ pub(crate) fn add_external_request_watch(
             title,
             prompt: "External magic approval link response received.".to_owned(),
             when: TriggerWhen::Webhook {
-                url: hook_url.to_owned(),
+                url: format!("external_request:{}", watch.root_request_id),
             },
             next_at: None,
             hook_id: Some(hook_id.to_owned()),
@@ -729,6 +732,7 @@ pub(crate) fn add_external_request_watch(
             stopped: None,
             set: Some(learned(core, Some(agent_id))),
             held: Vec::new(),
+            held_prompts: Vec::new(),
             dropped: 0,
             from_github: false,
             timezone: None,

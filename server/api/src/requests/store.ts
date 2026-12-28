@@ -1,9 +1,4 @@
-import {
-  createHash,
-  randomBytes,
-  scryptSync,
-  timingSafeEqual,
-} from "node:crypto";
+import { createHash, randomBytes, scrypt, timingSafeEqual } from "node:crypto";
 import type {
   ExternalRequestAction,
   ExternalRequestCreate,
@@ -85,13 +80,25 @@ function newToken(): string {
   return randomBytes(32).toString("base64url");
 }
 
-export function hashPasscode(passcode: string): string {
+function scryptDerived(passcode: string, salt: Buffer): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    scrypt(passcode, salt, 32, { N: 16384, r: 8, p: 1 }, (err, derived) => {
+      if (err) reject(err);
+      else resolve(derived);
+    });
+  });
+}
+
+export async function hashPasscode(passcode: string): Promise<string> {
   const salt = randomBytes(16);
-  const derived = scryptSync(passcode, salt, 32, { N: 16384, r: 8, p: 1 });
+  const derived = await scryptDerived(passcode, salt);
   return `scrypt$${salt.toString("hex")}$${derived.toString("hex")}`;
 }
 
-export function verifyPasscode(passcode: string, stored: string): boolean {
+export async function verifyPasscode(
+  passcode: string,
+  stored: string,
+): Promise<boolean> {
   const parts = stored.split("$");
   if (parts.length !== 3 || parts[0] !== "scrypt") return false;
   const [, saltHex, derivedHex] = parts;
@@ -99,8 +106,17 @@ export function verifyPasscode(passcode: string, stored: string): boolean {
   const salt = Buffer.from(saltHex, "hex");
   const expected = Buffer.from(derivedHex, "hex");
   if (salt.length !== 16 || expected.length !== 32) return false;
-  const actual = scryptSync(passcode, salt, 32, { N: 16384, r: 8, p: 1 });
+  const actual = await scryptDerived(passcode, salt);
   return timingSafeEqual(actual, expected);
+}
+
+async function lockRequestChain(
+  trx: Transaction<Tables>,
+  rootRequestId: string,
+): Promise<void> {
+  await sql`select pg_advisory_xact_lock(hashtext(${`external_request:${rootRequestId}`}))`.execute(
+    trx,
+  );
 }
 
 function sanitizeOptionalText(
@@ -224,21 +240,27 @@ async function checkPasscodeGate(
     );
   }
 
-  if (!verifyPasscode(supplied, row.passcode_hash)) {
+  if (!(await verifyPasscode(supplied, row.passcode_hash))) {
     const updated = await db
       .updateTable("external_requests")
       .set({
-        passcode_failures: sql<number>`passcode_failures + 1`,
-        passcode_locked_until: sql<Date | null>`case when passcode_failures + 1 >= ${MAX_PASSCODE_FAILURES} then now() + make_interval(secs => ${PASSCODE_LOCKOUT_SECONDS}) else passcode_locked_until end`,
-        updated_at: now,
+        passcode_failures: sql<number>`case when passcode_locked_until is not null and passcode_locked_until <= now() then 1 else passcode_failures + 1 end`,
+        passcode_locked_until: sql<Date | null>`case when (case when passcode_locked_until is not null and passcode_locked_until <= now() then 1 else passcode_failures + 1 end) >= ${MAX_PASSCODE_FAILURES} then now() + make_interval(secs => ${PASSCODE_LOCKOUT_SECONDS}) else null end`,
+        updated_at: sql<Date>`now()`,
       })
       .where("id", "=", row.id)
+      .where((eb) =>
+        eb.or([
+          eb("passcode_locked_until", "is", null),
+          eb("passcode_locked_until", "<=", sql<Date>`now()`),
+        ]),
+      )
       .returning(["passcode_failures", "passcode_locked_until"])
       .executeTakeFirst();
     if (
-      updated &&
-      updated.passcode_failures >= MAX_PASSCODE_FAILURES &&
-      updated.passcode_locked_until
+      !updated ||
+      (updated.passcode_failures >= MAX_PASSCODE_FAILURES &&
+        updated.passcode_locked_until)
     ) {
       throw new ApiFailure(
         429,
@@ -251,16 +273,30 @@ async function checkPasscodeGate(
     throw forbidden("Incorrect passcode.");
   }
 
-  if (row.passcode_failures > 0 || row.passcode_locked_until !== null) {
-    await db
-      .updateTable("external_requests")
-      .set({
-        passcode_failures: 0,
-        passcode_locked_until: null,
-        updated_at: now,
-      })
-      .where("id", "=", row.id)
-      .execute();
+  const unlocked = await db
+    .updateTable("external_requests")
+    .set({
+      passcode_failures: 0,
+      passcode_locked_until: null,
+      updated_at: sql<Date>`now()`,
+    })
+    .where("id", "=", row.id)
+    .where((eb) =>
+      eb.or([
+        eb("passcode_locked_until", "is", null),
+        eb("passcode_locked_until", "<=", sql<Date>`now()`),
+      ]),
+    )
+    .returning("id")
+    .executeTakeFirst();
+  if (!unlocked) {
+    throw new ApiFailure(
+      429,
+      "rate_limited",
+      "Too many incorrect passcode attempts. Try again later.",
+      {},
+      PASSCODE_LOCKOUT_SECONDS,
+    );
   }
   return "unlocked";
 }
@@ -558,7 +594,7 @@ export async function createExternalRequest(
   }
 
   const passcodeHash =
-    input.passcode !== undefined ? hashPasscode(input.passcode) : null;
+    input.passcode !== undefined ? await hashPasscode(input.passcode) : null;
   const id = newId();
   const rawToken = newToken();
   const tokenHash = sha256Buffer(rawToken);
@@ -796,6 +832,7 @@ export async function respondExternalRequest(
     .selectFrom("external_requests")
     .select([
       "id",
+      "root_request_id",
       "status",
       "expires_at",
       "revoked_at",
@@ -918,6 +955,7 @@ export async function respondExternalRequest(
 
   try {
     const result = await db.transaction().execute(async (trx) => {
+      await lockRequestChain(trx, existing.root_request_id);
       const row = await trx
         .selectFrom("external_requests")
         .selectAll()
@@ -1083,6 +1121,7 @@ export async function forwardExternalRequest(
     .selectFrom("external_requests")
     .select([
       "id",
+      "root_request_id",
       "status",
       "expires_at",
       "revoked_at",
@@ -1118,12 +1157,13 @@ export async function forwardExternalRequest(
   const childTokenHash = sha256Buffer(childToken);
   const childPasscodeHash =
     input.newPasscode !== undefined
-      ? hashPasscode(input.newPasscode)
+      ? await hashPasscode(input.newPasscode)
       : existing.passcode_hash;
   const responseId = newId();
   const now = new Date();
 
   const forwarded = await db.transaction().execute(async (trx) => {
+    await lockRequestChain(trx, existing.root_request_id);
     const parent = await trx
       .selectFrom("external_requests")
       .selectAll()
@@ -1176,6 +1216,7 @@ export async function forwardExternalRequest(
         passcode_hash: childPasscodeHash,
         max_upload_bytes: parent.max_upload_bytes,
         max_uploads: parent.max_uploads,
+        upload_count: parent.upload_count,
         max_forward_depth: parent.max_forward_depth,
         forward_depth: parent.forward_depth + 1,
         root_request_id: parent.root_request_id,
@@ -1238,6 +1279,7 @@ export async function forwardExternalRequest(
       action: "forward",
       status: "forwarded",
       title: forwarded.parent.title,
+      actorName,
       fromLabel: actorName ?? forwarded.parent.recipient_label,
       forwardedToLabel: recipientLabel.slice(0, 120),
       note,
@@ -1294,7 +1336,6 @@ export async function revokeExternalRequest(
             ? eb("id", "=", idOrToken)
             : eb("token_sha256", "=", sha256Buffer(idOrToken)),
       )
-      .forUpdate()
       .executeTakeFirst();
 
     if (!target) throw notFound("No request matches that id or token.");
@@ -1303,6 +1344,8 @@ export async function revokeExternalRequest(
       (target.scope_id !== null &&
         (await isAuthorizedScope(trx, target.scope_id, userId)));
     if (!allowed) throw notFound("No request matches that id or token.");
+
+    await lockRequestChain(trx, target.root_request_id);
 
     if (cascade) {
       const updated = await trx
