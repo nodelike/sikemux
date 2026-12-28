@@ -9,7 +9,7 @@ use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    div, px, Anchor, AnyElement, App, ClickEvent, Context, ElementId, FontWeight,
+    div, px, relative, Anchor, AnyElement, App, ClickEvent, Context, ElementId, FontWeight,
     InteractiveElement, IntoElement, ParentElement, RenderOnce, Role, SharedString,
     StatefulInteractiveElement, Styled, Window,
 };
@@ -759,6 +759,7 @@ impl RenderOnce for Tab {
                             text(self.label, TEXT_XS, FontWeight::MEDIUM)
                                 .min_w_0()
                                 .max_w(px(label_most))
+                                .line_height(relative(super::LABEL_LINE))
                                 .overflow_hidden()
                                 .text_ellipsis()
                                 .when(self.italic, |label| label.italic()),
