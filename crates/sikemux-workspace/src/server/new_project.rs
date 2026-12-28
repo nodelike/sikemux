@@ -136,20 +136,21 @@ fn home_of(core: &Core) -> CoreResult<PathBuf> {
         .ok_or_else(|| CoreError::from("this host has no folder outside a git repository for it"))
 }
 
-/// A new project folder named for the project (0-repo by default unless `init_git` is set or
-/// `repos` are supplied to attach).
+/// A new project (managed repo-free workspace by default when no folder, `init_git`, or attached
+/// `repos` are supplied; creates a local folder when `folder` or `init_git` is requested).
 pub async fn create(core: &Arc<Core>, params: NewProjectParams) -> CoreResult<ProjectInfo> {
     let name = params.name.trim().to_owned();
     if name.is_empty() {
         return Err("a new project needs a name".into());
     }
     let init_git = params.init_git;
-    let (dir, created_dir) = match params.folder {
+    let has_repos = !params.repos.is_empty();
+    let (dir, created_dir, managed_id) = match params.folder {
         Some(folder) => {
             if !folder.is_absolute() {
                 return Err("a project's folder must be an absolute path".into());
             }
-            blocking(move || {
+            let (dir, created) = blocking(move || {
                 let existed = folder.exists();
                 if existed && !folder.is_dir() {
                     return Err(format!("{} is not a folder", folder.display()).into());
@@ -170,28 +171,60 @@ pub async fn create(core: &Arc<Core>, params: NewProjectParams) -> CoreResult<Pr
                 }
                 Ok((dir, !existed))
             })
-            .await?
+            .await?;
+            (dir, created, None)
         }
+        None if !init_git && !has_repos => {
+            let new_id = uuid::Uuid::new_v4().to_string();
+            let dir = core.workspaces().project_dir(&new_id);
+            let dir = blocking(move || {
+                std::fs::create_dir_all(&dir).map_err(|error| {
+                    CoreError::from(format!("could not make {}: {error}", dir.display()))
+                })?;
+                Ok(sikemux_process::files::real_path(&dir).unwrap_or(dir))
+            })
+            .await?;
+            (dir, true, Some(new_id))
+        }
+        None if !init_git => match projects_folder(core) {
+            Some(parent) => {
+                let folder = folder_name(&name);
+                let dir = blocking(move || claim_folder(&parent, &folder).map_err(CoreError::from))
+                    .await?;
+                (dir, true, None)
+            }
+            None => {
+                let new_id = uuid::Uuid::new_v4().to_string();
+                let dir = core.workspaces().project_dir(&new_id);
+                let dir = blocking(move || {
+                    std::fs::create_dir_all(&dir).map_err(|error| {
+                        CoreError::from(format!("could not make {}: {error}", dir.display()))
+                    })?;
+                    Ok(sikemux_process::files::real_path(&dir).unwrap_or(dir))
+                })
+                .await?;
+                (dir, true, Some(new_id))
+            }
+        },
         None => {
             let parent = home_of(core)?;
             let folder = folder_name(&name);
             let dir = blocking(move || {
                 let dir = claim_folder(&parent, &folder)?;
-                if init_git {
-                    if let Err(error) = init_git_repo(&dir) {
-                        let _ = std::fs::remove_dir_all(&dir);
-                        return Err(error);
-                    }
+                if let Err(error) = init_git_repo(&dir) {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return Err(error);
                 }
                 Ok(dir)
             })
             .await?;
-            (dir, true)
+            (dir, true, None)
         }
     };
     let mut project = match super::workspace::add_project(
         core,
         AddProjectParams {
+            id: managed_id,
             space: params.space,
             ..AddProjectParams::named(dir.clone(), name)
         },

@@ -8,7 +8,8 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sikemux_core::cli::manifest::{
     compact_family_action_signature, compact_tool_signature, format_tool_line_with_signature,
-    gateway_instructions_with_list, is_tool_offered, GATEWAY_CALL, GUIDE, TOOLS,
+    gateway_instructions_for_workspace, git_only_properties, is_tool_offered, GATEWAY_CALL, GUIDE,
+    TOOLS,
 };
 use sikemux_core::cli::protocol::{
     ADVISOR_OFFER, GIT_OFFER, ORG_PROJECT_CHIEF_OFFER, ORG_SPACE_CHIEF_OFFER, RESOURCES_OFFER,
@@ -67,6 +68,7 @@ pub struct Manifest {
     guide_text: String,
     tools: Vec<Tool>,
     families: Vec<Family>,
+    git: bool,
 }
 
 impl Manifest {
@@ -90,6 +92,7 @@ impl Manifest {
             guide_text: GUIDE.to_owned(),
             tools: built.tools,
             families: built.families,
+            git: true,
         }
     }
 
@@ -131,6 +134,7 @@ impl Manifest {
                 .get("families")
                 .and_then(|families| Vec::<Family>::deserialize(families).ok())
                 .unwrap_or_default(),
+            git: true,
         })
     }
 
@@ -156,9 +160,11 @@ impl Manifest {
         self
     }
 
-    /// Offers Git-specific tools (`git_commit`, `who_wrote`, `why`) only inside a Git repository
-    /// so non-Git org workspaces never pay for Git tool schemas (Rule #134).
+    /// Offers Git-specific tools (`git_commit`, `who_wrote`, `why`) and Git-specific parameters
+    /// (`checkout`, `branch`, `repo`, `uncommitted`, `ci`, `commit`) only inside a Git-backed
+    /// workspace so repo-free workspaces never pay for Git tool schemas or wording (Rule #134).
     pub fn with_git(mut self, git: bool) -> Self {
+        self.git = git;
         self.tools.retain_mut(|tool| match tool.offered.as_deref() {
             Some(GIT_OFFER) if git => {
                 tool.offered = None;
@@ -167,6 +173,19 @@ impl Manifest {
             Some(GIT_OFFER) => false,
             _ => true,
         });
+        if !git {
+            for tool in &mut self.tools {
+                for key in git_only_properties(&tool.name) {
+                    tool.properties.remove(*key);
+                    tool.required.retain(|req| req != key);
+                }
+            }
+            for family in &mut self.families {
+                if family.name == "trigger" {
+                    family.description = family.description.replace("CI, ", "");
+                }
+            }
+        }
         self
     }
 
@@ -298,13 +317,18 @@ impl Manifest {
     }
 
     pub fn instructions(&self) -> String {
-        sikemux_core::cli::manifest::instructions_for(&self.guide.name, self.offers_simulator())
+        sikemux_core::cli::manifest::instructions_for_workspace(
+            &self.guide.name,
+            self.offers_simulator(),
+            self.git,
+        )
     }
 
     pub fn gateway_instructions(&self, plugins: &[Tool], setup: bool) -> String {
-        gateway_instructions_with_list(
+        gateway_instructions_for_workspace(
             &self.guide.name,
             self.offers_simulator(),
+            self.git,
             &self.offered_summary(plugins, setup),
         )
     }

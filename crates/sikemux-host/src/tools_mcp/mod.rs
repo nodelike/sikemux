@@ -68,7 +68,12 @@ pub fn run(gateway: bool, omit_instructions: bool) -> i32 {
     let resources = cwd
         .as_deref()
         .is_some_and(sikemux_core::tasks::config::names_resources_near);
-    let git = cwd.as_deref().is_some_and(has_git_near);
+    let git = project_git_from_env(
+        std::env::var(sikemux_process::vars::PROJECT_GIT)
+            .ok()
+            .as_deref(),
+        cwd.as_deref(),
+    );
     let session_for_close = agent_id.clone();
     serve(
         Arc::new(Offer::new(
@@ -85,6 +90,14 @@ pub fn run(gateway: bool, omit_instructions: bool) -> i32 {
     );
     bound::close_session(&session_for_close);
     0
+}
+
+fn project_git_from_env(env_value: Option<&str>, cwd: Option<&std::path::Path>) -> bool {
+    match env_value.map(str::trim) {
+        Some("1" | "true" | "TRUE" | "yes") => true,
+        Some("0" | "false" | "FALSE" | "no") => false,
+        _ => cwd.is_some_and(has_git_near),
+    }
 }
 
 fn has_git_near(cwd: &std::path::Path) -> bool {

@@ -212,6 +212,8 @@ fn hosts_untold(core: &Core, chief: &str) -> Option<ChatContext> {
         });
         return None;
     }
+    let has_git = project_of_chief(core, chief)
+        .is_none_or(|project| crate::server::launching::project_has_git(core, &project.path));
     let band_line = |name: &str, status: &HostStatus| -> String {
         let total_gb = (status.memory_total + GIB / 2) / GIB;
         let mut parts = vec![
@@ -222,19 +224,21 @@ fn hosts_untold(core: &Core, chief: &str) -> Option<ChatContext> {
         if !status.capabilities.is_empty() {
             parts.push(status.capabilities.join("/"));
         }
-        let key_tools: Vec<&str> = status
-            .tools
-            .iter()
-            .filter(|tool| {
-                matches!(
-                    tool.as_str(),
-                    "cargo" | "node" | "docker" | "kache" | "sccache"
-                )
-            })
-            .map(String::as_str)
-            .collect();
-        if !key_tools.is_empty() {
-            parts.push(format!("tools:{}", key_tools.join("/")));
+        if has_git {
+            let key_tools: Vec<&str> = status
+                .tools
+                .iter()
+                .filter(|tool| {
+                    matches!(
+                        tool.as_str(),
+                        "cargo" | "node" | "docker" | "kache" | "sccache"
+                    )
+                })
+                .map(String::as_str)
+                .collect();
+            if !key_tools.is_empty() {
+                parts.push(format!("tools:{}", key_tools.join("/")));
+            }
         }
         if !status.clis.is_empty() {
             let clis = status

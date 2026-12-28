@@ -55,6 +55,7 @@ const LEGACY_SEEDED_SHA256: &[(&str, &[&str])] = &[
             "48ebd811bce2cdaf380935fb2ea6c6e973ff4ee1c255fa0c9f4bc5ce40e07de5",
             "6c6e5956fe7716eb0af2800c8436be5cb255e0fd65700c4b73288c813db9dc3d",
             "09da1703624eae4139a0cb6ee8c302498355aa2f2318232adaba37b15fe2ba19",
+            "cc9e3ca1ab79022895a1faad65537aa5df942e202cfd53ae10696d6ce35699ad",
         ],
     ),
     (
@@ -139,6 +140,11 @@ pub fn default_skill_body(data_dir: Option<&Path>, name: &str) -> Option<String>
             }
         }
     }
+    shipped_default_skill_body(name)
+}
+
+/// The bundled body of an editable default skill shipped with Sikemux.
+pub fn shipped_default_skill_body(name: &str) -> Option<String> {
     DEFAULT_EDITABLE
         .iter()
         .find(|(shipped, _)| *shipped == name)

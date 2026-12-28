@@ -193,17 +193,33 @@ impl Tools {
         agent_program: &str,
         instructions: Option<&str>,
     ) -> Result<TerminalTools, String> {
+        self.terminal_for_workspace(agent_id, agent_type, agent_program, instructions, true)
+            .await
+    }
+
+    /// What `agent_type` running `agent_program` in a terminal needs to reach
+    /// the tools, tagged with whether its project is Git-backed.
+    pub async fn terminal_for_workspace(
+        &self,
+        agent_id: &str,
+        agent_type: &str,
+        agent_program: &str,
+        instructions: Option<&str>,
+        git: bool,
+    ) -> Result<TerminalTools, String> {
         let Some(kind) = AgentKind::from_name(agent_type) else {
             return Ok(TerminalTools::default());
         };
         valid_agent_id(agent_id)?;
         let data_dir = self.skills_dir();
+        let mut environment = self.base_environment(agent_id);
+        environment.push((vars::PROJECT_GIT.into(), if git { "1" } else { "0" }.into()));
         let mut setup = TerminalSetup {
             tools: self,
             agent_id,
             program: agent_program,
             launch: self.mcp(),
-            environment: self.base_environment(agent_id),
+            environment,
             data_dir,
             library: data_dir.map(crate::skills::library),
             instructions,
@@ -222,6 +238,17 @@ impl Tools {
         gateway: bool,
         omit_instructions: bool,
     ) -> Result<Value, String> {
+        self.chat_server_for_workspace(agent_id, gateway, omit_instructions, true)
+    }
+
+    /// The tools as a chat is handed them, tagged with whether its project is Git-backed.
+    pub fn chat_server_for_workspace(
+        &self,
+        agent_id: &str,
+        gateway: bool,
+        omit_instructions: bool,
+        git: bool,
+    ) -> Result<Value, String> {
         valid_agent_id(agent_id)?;
         let mut server = McpServerStdio::new(TOOLS_SERVER, absolute_command(&self.executable)?);
         let mut args = vec![TOOLS_MCP_FLAG.into()];
@@ -232,8 +259,9 @@ impl Tools {
             args.push(TOOLS_MCP_NO_INSTRUCTIONS_FLAG.into());
         }
         server.args = args;
-        server.env = self
-            .base_environment(agent_id)
+        let mut env = self.base_environment(agent_id);
+        env.push((vars::PROJECT_GIT.into(), if git { "1" } else { "0" }.into()));
+        server.env = env
             .into_iter()
             .map(|(name, value)| EnvVariable::new(name, value))
             .collect();

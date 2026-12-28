@@ -3388,3 +3388,98 @@ fn the_org_tool_is_scoped_to_org_space_chief_and_stays_under_2600_bytes() {
         "folded org schema exceeded 2,600 B budget: got {schema_bytes} B"
     );
 }
+
+#[test]
+fn repo_free_manifest_omits_git_instructions_and_git_only_tool_parameters() {
+    let repo_free = Manifest::load().offering(false).with_git(false);
+    let git_backed = Manifest::load().offering(false).with_git(true);
+
+    let free_instructions = repo_free.instructions();
+    for forbidden in [
+        "git_commit",
+        "git commit",
+        "hand staging",
+        "servers/builds/watchers",
+        "Agents & Git",
+    ] {
+        assert!(
+            !free_instructions.contains(forbidden),
+            "repo-free instructions must omit '{forbidden}': {free_instructions}"
+        );
+    }
+    assert!(free_instructions.contains("- Agents: reach agents via `agent`"));
+
+    let git_instructions = git_backed.instructions();
+    for required in ["git_commit", "Agents & Git", "servers/builds/watchers"] {
+        assert!(
+            git_instructions.contains(required),
+            "git-backed instructions must retain '{required}': {git_instructions}"
+        );
+    }
+
+    let free_gw = repo_free.gateway_instructions(&[], false);
+    assert!(!free_gw.contains("git_commit"));
+    assert!(!free_gw.contains("CI, "));
+    let git_gw = git_backed.gateway_instructions(&[], false);
+    assert!(git_gw.contains("git_commit"));
+    assert!(git_gw.contains("CI, "));
+
+    let prop_names = |manifest: &Manifest, tool_name: &str| -> Vec<String> {
+        let decl = manifest
+            .declarations(&[], false)
+            .into_iter()
+            .find(|tool| field(tool, "name") == tool_name)
+            .unwrap_or_else(|| panic!("{tool_name} should be declared"));
+        decl.pointer("/inputSchema/properties")
+            .and_then(Value::as_object)
+            .map(|props| props.keys().cloned().collect())
+            .unwrap_or_default()
+    };
+
+    let free_agent_props = prop_names(&repo_free, "agent");
+    for git_only in ["checkout", "branch", "repo", "uncommitted"] {
+        assert!(
+            !free_agent_props.iter().any(|p| p == git_only),
+            "repo-free agent schema must omit '{git_only}'"
+        );
+    }
+    let git_agent_props = prop_names(&git_backed, "agent");
+    for git_only in ["checkout", "branch", "repo", "uncommitted"] {
+        assert!(
+            git_agent_props.iter().any(|p| p == git_only),
+            "git-backed agent schema must retain '{git_only}'"
+        );
+    }
+
+    assert!(!prop_names(&repo_free, "trigger").iter().any(|p| p == "ci"));
+    assert!(prop_names(&git_backed, "trigger").iter().any(|p| p == "ci"));
+    assert!(!prop_names(&repo_free, "task").iter().any(|p| p == "commit"));
+    assert!(prop_names(&git_backed, "task")
+        .iter()
+        .any(|p| p == "commit"));
+
+    let raw_manifest: Value =
+        serde_json::from_str(sikemux_core::cli::manifest::TOOLS).expect("tools.json parses");
+    assert_eq!(
+        sikemux_core::cli::manifest::gateway_tool_list_for(
+            &raw_manifest,
+            false,
+            false,
+            false,
+            false,
+            &[],
+        ),
+        repo_free.offered_summary(&[], false),
+        "corekit non-git gateway_tool_list_for drifted from Manifest::with_git(false)"
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let non_git_dir = tmp.path().join("ops");
+    let git_dir = tmp.path().join("code");
+    std::fs::create_dir_all(&non_git_dir).unwrap();
+    std::fs::create_dir_all(git_dir.join(".git")).unwrap();
+    assert!(project_git_from_env(Some("1"), Some(&non_git_dir)));
+    assert!(!project_git_from_env(Some("0"), Some(&git_dir)));
+    assert!(!project_git_from_env(None, Some(&non_git_dir)));
+    assert!(project_git_from_env(None, Some(&git_dir)));
+}

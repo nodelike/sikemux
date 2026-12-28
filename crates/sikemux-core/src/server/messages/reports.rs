@@ -198,14 +198,20 @@ pub(crate) async fn report_as(
         }
     }
     let has_artifacts = text.contains(crate::server::harness::pages::ARTIFACTS_HANDOFF_HEADING);
+    let has_git = crate::server::launching::agent_has_git(core, &worker, Some(&lead));
     let note = move |called: &str| {
         let artifacts_hint = if has_artifacts {
             " Reuse any sikemux://artifact/<id> links listed under \"Artifacts shown in this turn\" verbatim."
         } else {
             ""
         };
+        let done_phrase = if has_git {
+            "once its work has landed"
+        } else {
+            "once its work is done"
+        };
         format!(
-            "{called} is an agent you started, and this is how its turn ended, sent by Sikemux.{artifacts_hint} Reply with agent_send to it if it needs more; once its work has landed and you need nothing more, close it with agent_close."
+            "{called} is an agent you started, and this is how its turn ended, sent by Sikemux.{artifacts_hint} Reply with agent_send to it if it needs more; {done_phrase} and you need nothing more, close it with agent_close."
         )
     };
     report_noted(core, worker, name, lead, text, false, note).await;

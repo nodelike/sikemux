@@ -100,19 +100,23 @@ pub(crate) async fn terminal_agent(
         spawn.env.extend(own_temp(core, agent_id));
     }
     if let (Some(agent_id), Some(tools)) = (context.agent_id.as_deref(), tools(core)) {
+        let cwd = PathBuf::from(spawn.cwd.clone().unwrap_or_default());
+        let git = project_has_git(core, &cwd);
         let instructions = if AgentKind::from_name(&agent_type) == Some(AgentKind::Hermes) {
-            let cwd = PathBuf::from(spawn.cwd.clone().unwrap_or_default());
             let simulator = simulator_offered(core, agent_id, &cwd).await;
-            Some(crate::cli::manifest::instructions(simulator))
+            Some(crate::cli::manifest::instructions_for_project(
+                simulator, git,
+            ))
         } else {
             None
         };
         match tools
-            .terminal(
+            .terminal_for_workspace(
                 agent_id,
                 &agent_type,
                 &command.program,
                 instructions.as_deref(),
+                git,
             )
             .await
         {
@@ -352,11 +356,74 @@ async fn launch_terminal(
     Ok(id)
 }
 
+/// Whether `cwd` belongs to a Git-backed workspace (a direct Git checkout, a project with
+/// attached Git repositories, or a Space home whose space contains a Git-backed project).
+/// Gated purely on structural repository presence (Rule #134).
+pub(crate) fn project_has_git(core: &Core, cwd: &Path) -> bool {
+    if cwd.as_os_str().is_empty() {
+        return false;
+    }
+    if crate::git::is_git_repo(cwd) {
+        return true;
+    }
+    let resolved = core.workspaces().project_of(cwd);
+    let Some(project) = core
+        .workspaces()
+        .project_by_path_or_id(&resolved)
+        .or_else(|| {
+            core.workspaces()
+                .project_by_path_or_id(&cwd.to_string_lossy())
+        })
+    else {
+        return false;
+    };
+    if project.has_repos() {
+        return true;
+    }
+    if project.space_home {
+        if let Some(space_id) = project.space.as_deref() {
+            return core
+                .workspaces()
+                .projects_in_space(space_id)
+                .into_iter()
+                .filter(|candidate| !candidate.space_home)
+                .any(|candidate| {
+                    candidate.has_repos() || crate::git::is_git_repo(&candidate.path)
+                });
+        }
+    }
+    false
+}
+
+/// Whether `agent_id` (falling back to `fallback_agent_id`) runs inside a Git-backed workspace.
+pub(crate) fn agent_has_git(core: &Core, agent_id: &str, fallback_agent_id: Option<&str>) -> bool {
+    let cwd_of = |id: &str| {
+        core.workspaces()
+            .agent(id)
+            .map(|agent| agent.cwd)
+            .or_else(|| core.chats().get(id).map(|chat| chat.launch.cwd.clone()))
+            .or_else(|| {
+                core.names()
+                    .get(id)
+                    .map(|named| PathBuf::from(named.project))
+            })
+    };
+    cwd_of(agent_id)
+        .or_else(|| fallback_agent_id.and_then(cwd_of))
+        .as_deref()
+        .is_some_and(|dir| project_has_git(core, dir))
+}
+
 /// Gives a chat about to start the tools that are its own, only for its agent.
 pub(crate) fn own_tools(core: &Core, launch: &mut ChatLaunch) {
+    let git = project_has_git(core, &launch.cwd);
     launch
         .env
         .insert(vars::AGENT_ID.into(), launch.agent_id.clone());
+    launch.env.insert(
+        vars::PROJECT_GIT.into(),
+        if git { "1" } else { "0" }.to_owned(),
+    );
     let temp = own_temp(core, &launch.agent_id);
     launch.env.extend(temp);
     // Isolated external A2A sessions carry ExternalChatTaint from birth and must never mount
@@ -393,7 +460,7 @@ pub(crate) fn own_tools(core: &Core, launch: &mut ChatLaunch) {
         }
     }
     let antigravity = AgentKind::from_name(&launch.provider) == Some(AgentKind::Antigravity);
-    match tools.chat_server(&launch.agent_id, false, antigravity) {
+    match tools.chat_server_for_workspace(&launch.agent_id, false, antigravity, git) {
         Ok(server) => launch.mcp_servers = vec![server],
         Err(error) => {
             eprintln!("sikemux core: Sikemux tools are unavailable to this chat: {error}")
@@ -408,7 +475,8 @@ pub(crate) async fn tool_instructions(
     cwd: &Path,
 ) -> String {
     let simulator = simulator_offered(core, agent_id, cwd).await;
-    sikemux_corekit::cli::manifest::instructions(simulator)
+    let git = project_has_git(core, cwd);
+    sikemux_corekit::cli::manifest::instructions_for_project(simulator, git)
 }
 
 /// Whether `agent_id` is offered the simulator tools on its desk.
@@ -451,7 +519,10 @@ pub(crate) async fn own_home(core: &Core, launch: &mut ChatLaunch) -> bool {
             server.get("name").and_then(Value::as_str) == Some(crate::launch::tools::TOOLS_SERVER)
         }) {
         let simulator = simulator_offered(core, &launch.agent_id, &launch.cwd).await;
-        Some(crate::cli::manifest::instructions(simulator))
+        let git = project_has_git(core, &launch.cwd);
+        Some(crate::cli::manifest::instructions_for_project(
+            simulator, git,
+        ))
     } else {
         None
     };
