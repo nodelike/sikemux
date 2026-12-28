@@ -1369,25 +1369,34 @@ async fn prepare_containment(
         cwd
     };
     let workspace_root_str = workspace_root.to_string_lossy().into_owned();
-    // Point contained `scripts/shots.mjs` runs at a workspace-isolated temp directory rather than
-    // granting write access to the host-trusted `<cache_dir>/shots` binary cache.
-    if mode == sikemux_sandbox::SandboxMode::WorkspaceWrite {
-        let shots_home = sandbox_shots_home(&workspace_root)
-            .to_string_lossy()
-            .into_owned();
-        match target {
-            SpawnTarget::Task { request } => {
-                request
-                    .env
-                    .insert("SIKEMUX_SHOTS_HOME".to_owned(), shots_home);
+    // Point contained `scripts/shots.mjs` runs at a per-workspace isolated directory rather than
+    // granting write access to the host-trusted `<cache_dir>/shots` binary cache or shared temp.
+    let shots_home_grant = if mode == sikemux_sandbox::SandboxMode::WorkspaceWrite {
+        let prepared = prepare_sandbox_shots_home(&workspace_root);
+        match (&prepared, target) {
+            (Some(shots), SpawnTarget::Task { request }) => {
+                request.env.insert(
+                    "SIKEMUX_SHOTS_HOME".to_owned(),
+                    shots.env_path.to_string_lossy().into_owned(),
+                );
             }
-            SpawnTarget::Terminal(spawn) => {
-                spawn
-                    .env
-                    .insert("SIKEMUX_SHOTS_HOME".to_owned(), shots_home);
+            (Some(shots), SpawnTarget::Terminal(spawn)) => {
+                spawn.env.insert(
+                    "SIKEMUX_SHOTS_HOME".to_owned(),
+                    shots.env_path.to_string_lossy().into_owned(),
+                );
+            }
+            (None, SpawnTarget::Task { request }) => {
+                request.env.remove("SIKEMUX_SHOTS_HOME");
+            }
+            (None, SpawnTarget::Terminal(spawn)) => {
+                spawn.env.remove("SIKEMUX_SHOTS_HOME");
             }
         }
-    }
+        prepared.and_then(|shots| shots.extra_writable_root)
+    } else {
+        None
+    };
     let mut policy = match mode {
         sikemux_sandbox::SandboxMode::ReadOnly => {
             sikemux_sandbox::SandboxPolicy::read_only(workspace_root)
@@ -1397,6 +1406,9 @@ async fn prepare_containment(
         }
         sikemux_sandbox::SandboxMode::Off => sikemux_sandbox::SandboxPolicy::off(workspace_root),
     };
+    if let Some(writable_leaf) = shots_home_grant {
+        policy = policy.with_extra_writable_root(writable_leaf);
+    }
     policy = policy
         .with_network(network)
         .with_require_enforced(org_policy.enforce_fail_closed)
@@ -1416,42 +1428,88 @@ async fn prepare_containment(
     Ok((grant, Some(policy)))
 }
 
-fn sandbox_shots_home(workspace_root: &Path) -> PathBuf {
+struct SandboxShotsHome {
+    env_path: PathBuf,
+    extra_writable_root: Option<PathBuf>,
+}
+
+pub(crate) fn sandbox_shots_workspace_hash(workspace_root: &Path) -> String {
     use sha2::{Digest, Sha256};
 
     let canonical = sikemux_process::files::real_path(workspace_root)
         .unwrap_or_else(|_| workspace_root.to_path_buf());
     let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
-    let hash = hex::encode(digest.get(..8).unwrap_or(digest.as_slice()));
-    let temp_base = {
-        let candidate = std::env::temp_dir();
-        #[cfg(target_os = "macos")]
+    hex::encode(digest.get(..8).unwrap_or(digest.as_slice()))
+}
+
+fn prepare_sandbox_shots_home(workspace_root: &Path) -> Option<SandboxShotsHome> {
+    let hash = sandbox_shots_workspace_hash(workspace_root);
+
+    #[cfg(target_os = "linux")]
+    {
+        // Linux bwrap mounts a fresh private `--tmpfs /tmp` per sandbox.
+        Some(SandboxShotsHome {
+            env_path: PathBuf::from(format!("/tmp/sikemux-shots-{hash}")),
+            extra_writable_root: None,
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // macOS Seatbelt shares `/tmp` and `$TMPDIR` across sandboxes, so place each workspace's
+        // shots home under `<cache_dir>/shots-sandbox/<16hex>` and grant write ONLY to that leaf.
+        let cache_dir = sikemux_process::paths::cache_dir()?;
+        prepare_sandbox_shots_home_in(&cache_dir, &hash)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn prepare_sandbox_shots_home_in(cache_dir: &Path, hash: &str) -> Option<SandboxShotsHome> {
+    std::fs::create_dir_all(cache_dir).ok()?;
+    let parent = ensure_private_non_symlink_dir(&cache_dir.join("shots-sandbox"))?;
+    let leaf = ensure_private_non_symlink_dir(&parent.join(hash))?;
+    let canonical_parent = sikemux_process::files::real_path(&parent).ok()?;
+    let canonical_leaf = sikemux_process::files::real_path(&leaf).ok()?;
+    if canonical_leaf.parent() != Some(canonical_parent.as_path()) {
+        return None;
+    }
+    Some(SandboxShotsHome {
+        env_path: canonical_leaf.clone(),
+        extra_writable_root: Some(canonical_leaf),
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ensure_private_non_symlink_dir(path: &Path) -> Option<PathBuf> {
+    let verify = |p: &Path| -> Option<PathBuf> {
+        let meta = std::fs::symlink_metadata(p).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+        #[cfg(unix)]
         {
-            let allowed = [
-                Path::new("/tmp"),
-                Path::new("/private/tmp"),
-                Path::new("/var/folders"),
-                Path::new("/private/var/folders"),
-            ];
-            let resolved = sikemux_process::files::real_path(&candidate).unwrap_or(candidate);
-            if allowed.iter().any(|root| resolved.starts_with(root)) {
-                resolved
-            } else {
-                PathBuf::from("/tmp")
+            use std::os::unix::fs::PermissionsExt;
+            if (meta.permissions().mode() & 0o777) != 0o700 {
+                let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700));
             }
         }
-        #[cfg(target_os = "linux")]
-        {
-            let _ = candidate;
-            // Linux bwrap mounts a fresh private `--tmpfs /tmp`.
-            PathBuf::from("/tmp")
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        {
-            candidate
-        }
+        Some(p.to_path_buf())
     };
-    temp_base.join(format!("sikemux-shots-{hash}"))
+
+    if std::fs::symlink_metadata(path).is_ok() {
+        return verify(path);
+    }
+
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    match builder.create(path) {
+        Ok(()) => verify(path),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => verify(path),
+        Err(_) => None,
+    }
 }
 
 pub(crate) fn desired_sandbox_mode(
@@ -1554,4 +1612,58 @@ fn terminal_program_fallback(provider: &str, explicit: Option<&str>) -> String {
                 .into_owned()
         })
         .unwrap_or_else(|| provider.to_owned())
+}
+
+#[cfg(all(test, not(target_os = "linux")))]
+mod shots_home_tests {
+    use super::*;
+
+    #[test]
+    fn sandbox_shots_home_creates_private_leaf_and_rejects_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        let prepared = prepare_sandbox_shots_home_in(&cache, "deadbeef00112233")
+            .expect("should create private shots-sandbox leaf");
+        assert_eq!(
+            prepared.extra_writable_root.as_ref(),
+            Some(&prepared.env_path)
+        );
+        assert!(prepared
+            .env_path
+            .ends_with("shots-sandbox/deadbeef00112233"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let parent_mode = std::fs::symlink_metadata(cache.join("shots-sandbox"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let leaf_mode = std::fs::symlink_metadata(&prepared.env_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(parent_mode, 0o700);
+            assert_eq!(leaf_mode, 0o700);
+
+            let decoy = tmp.path().join("decoy");
+            std::fs::create_dir_all(&decoy).unwrap();
+            let symlink_leaf = cache.join("shots-sandbox").join("1111222233334444");
+            symlink(&decoy, &symlink_leaf).unwrap();
+            assert!(
+                prepare_sandbox_shots_home_in(&cache, "1111222233334444").is_none(),
+                "symlinked leaf must be rejected"
+            );
+
+            let cache2 = tmp.path().join("cache2");
+            std::fs::create_dir_all(&cache2).unwrap();
+            symlink(&decoy, cache2.join("shots-sandbox")).unwrap();
+            assert!(
+                prepare_sandbox_shots_home_in(&cache2, "deadbeef00112233").is_none(),
+                "symlinked shots-sandbox parent must be rejected"
+            );
+        }
+    }
 }

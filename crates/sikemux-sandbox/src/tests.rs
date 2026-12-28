@@ -904,9 +904,14 @@ fn macos_seatbelt_allows_agent_bin_exec_and_isolated_shots_while_blocking_host_c
     let agent_bin = data_dir.join("agent-bin");
     let cache_dir = base.join("caches");
     let host_shots_dir = cache_dir.join("shots");
+    let shots_sandbox_root = cache_dir.join("shots-sandbox");
+    let workspace_shots_leaf = shots_sandbox_root.join("aaaa1111bbbb2222");
+    let sibling_shots_leaf = shots_sandbox_root.join("cccc3333dddd4444");
     std::fs::create_dir_all(&workspace).expect("create workspace");
     std::fs::create_dir_all(&agent_bin).expect("create agent-bin");
     std::fs::create_dir_all(&host_shots_dir).expect("create host shots cache");
+    std::fs::create_dir_all(&workspace_shots_leaf).expect("create workspace shots leaf");
+    std::fs::create_dir_all(&sibling_shots_leaf).expect("create sibling shots leaf");
     std::fs::write(data_dir.join("vault.json"), "{\"secret\":\"top\"}\n").expect("write vault");
 
     let fake_git = agent_bin.join("git");
@@ -917,6 +922,7 @@ fn macos_seatbelt_allows_agent_bin_exec_and_isolated_shots_while_blocking_host_c
     let policy = SandboxPolicy::workspace_write(&workspace)
         .with_sikemux_account_dir(&data_dir)
         .with_runtime_readonly_dir(&agent_bin)
+        .with_extra_writable_root(&workspace_shots_leaf)
         .with_require_enforced(true);
 
     // 1. Bare `git` resolved from `<data_dir>/agent-bin` on PATH executes cleanly.
@@ -987,12 +993,29 @@ fn macos_seatbelt_allows_agent_bin_exec_and_isolated_shots_while_blocking_host_c
     );
     assert!(!poisoned_bin.exists());
 
-    // 5. Creating and writing `<temp>/sikemux-shots-.../bins/.locks/*.lock` succeeds inside
-    //    WorkspaceWrite temp roots without weakening host cache isolation.
-    let isolated_shots_dir =
-        std::env::temp_dir().join(format!("sikemux-shots-sandbox-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&isolated_shots_dir);
-    let lock_file = isolated_shots_dir.join("bins/.locks/mac-abc.lock");
+    // 5. Writing into a sibling workspace's `<cache>/shots-sandbox/<other>` leaf (or the parent)
+    //    remains denied, proving cross-project isolation.
+    let poisoned_sibling = sibling_shots_leaf.join("pwn.lock");
+    let write_sibling = wrap_command(
+        &policy,
+        CommandSpec::new("/bin/sh").args([
+            "-c",
+            &format!("echo pwn > '{}'", poisoned_sibling.display()),
+        ]),
+    )
+    .expect("wrap sibling shots write");
+    let sibling_out = Command::new(&write_sibling.program)
+        .args(&write_sibling.args)
+        .output()
+        .expect("run sibling shots write");
+    assert!(
+        !sibling_out.status.success(),
+        "writing to sibling <cache>/shots-sandbox/<other> must remain denied"
+    );
+    assert!(!poisoned_sibling.exists());
+
+    // 6. Creating and writing `<cache>/shots-sandbox/<own>/bins/.locks/*.lock` succeeds.
+    let lock_file = workspace_shots_leaf.join("bins/.locks/mac-abc.lock");
     let write_lock = wrap_command(
         &policy,
         CommandSpec::new("/bin/sh").args([
@@ -1019,6 +1042,5 @@ fn macos_seatbelt_allows_agent_bin_exec_and_isolated_shots_while_blocking_host_c
         "ok\n"
     );
 
-    let _ = std::fs::remove_dir_all(&isolated_shots_dir);
     let _ = std::fs::remove_dir_all(&base);
 }

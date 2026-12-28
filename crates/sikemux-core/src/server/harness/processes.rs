@@ -858,7 +858,32 @@ mod tests {
         let agent_id = "agent-sandbox-loopback-regression";
         core.space().taint().mark_private(agent_id, "vault:test");
 
-        let real_shots_dir = sikemux_process::paths::cache_dir().unwrap().join("shots");
+        let real_cache_dir = sikemux_process::paths::cache_dir().unwrap();
+        let real_shots_dir = real_cache_dir.join("shots");
+        let shots_sandbox_parent = real_cache_dir.join("shots-sandbox");
+        std::fs::create_dir_all(&shots_sandbox_parent).unwrap();
+        std::fs::set_permissions(
+            &shots_sandbox_parent,
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+
+        struct RemoveDirOnDrop(std::path::PathBuf);
+        impl Drop for RemoveDirOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let expected_hash =
+            crate::server::launching::sandbox_shots_workspace_hash(std::path::Path::new(&project));
+        let expected_leaf = shots_sandbox_parent.join(&expected_hash);
+        let sibling_leaf =
+            shots_sandbox_parent.join(format!("sibling-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&sibling_leaf).unwrap();
+        std::fs::set_permissions(&sibling_leaf, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _cleanup_own_leaf = RemoveDirOnDrop(expected_leaf.clone());
+        let _cleanup_sibling_leaf = RemoveDirOnDrop(sibling_leaf.clone());
 
         let py = format!(
             "\
@@ -897,8 +922,13 @@ assert vault_blocked, 'data_dir vault.json must remain EPERM'
 
 shots_home = os.environ.get('SIKEMUX_SHOTS_HOME', '').strip()
 assert shots_home, 'SIKEMUX_SHOTS_HOME must be injected under WorkspaceWrite containment'
+assert not os.path.islink(shots_home), f'SIKEMUX_SHOTS_HOME must not be a symlink: {{shots_home}}'
 real_shots = os.path.realpath({real_shots:?})
 resolved_shots_home = os.path.realpath(shots_home)
+resolved_expected_leaf = os.path.realpath({expected_leaf:?})
+assert resolved_shots_home == resolved_expected_leaf, (
+    f'SIKEMUX_SHOTS_HOME must match per-workspace shots-sandbox leaf: got {{resolved_shots_home}}, want {{resolved_expected_leaf}}'
+)
 assert resolved_shots_home != real_shots and not resolved_shots_home.startswith(real_shots + os.sep), (
     f'SIKEMUX_SHOTS_HOME must be isolated from host shots cache: {{shots_home}}'
 )
@@ -906,7 +936,7 @@ isolated_lock = os.path.join(shots_home, 'bins', '.locks', 'regression.lock')
 os.makedirs(os.path.dirname(isolated_lock), exist_ok=True)
 with open(isolated_lock, 'w') as f:
     f.write('ok')
-shutil.rmtree(shots_home, ignore_errors=True)
+shutil.rmtree(os.path.join(shots_home, 'bins'), ignore_errors=True)
 
 real_shots_blocked = False
 try:
@@ -918,12 +948,30 @@ try:
 except OSError as e:
     real_shots_blocked = (e.errno == errno.EPERM)
 assert real_shots_blocked, 'writing to host <cache_dir>/shots must fail with EPERM'
+
+sibling_blocked = False
+try:
+    with open(os.path.join({sibling_leaf:?}, 'cross-project-pwn.lock'), 'w') as f:
+        f.write('pwn')
+except OSError as e:
+    sibling_blocked = (e.errno == errno.EPERM)
+assert sibling_blocked, 'writing to sibling <cache_dir>/shots-sandbox/<other> must fail with EPERM'
+
+parent_blocked = False
+try:
+    os.makedirs(os.path.join({shots_sandbox_parent:?}, 'parent-pwn'))
+except OSError as e:
+    parent_blocked = (e.errno == errno.EPERM)
+assert parent_blocked, 'creating sibling dirs in <cache_dir>/shots-sandbox must fail with EPERM'
 print('SANDBOX_REGRESSION_PASS', flush=True)
 ",
             agent_bin = agent_bin.to_string_lossy(),
             agent_hook_file = agent_hook.join("hook.json").to_string_lossy(),
             vault = data_root.join("vault.json").to_string_lossy(),
             real_shots = real_shots_dir.to_string_lossy(),
+            expected_leaf = expected_leaf.to_string_lossy(),
+            sibling_leaf = sibling_leaf.to_string_lossy(),
+            shots_sandbox_parent = shots_sandbox_parent.to_string_lossy(),
         );
         let probe_script = dir.path().join("probe.py");
         std::fs::write(&probe_script, py).unwrap();
