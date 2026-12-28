@@ -108,14 +108,16 @@ impl Wording {
     }
 }
 
-/// Where the picked option's own label ends in `words`, so a full stop inside it ends nothing.
+/// Where the picked option's prefix and label end in `words`, so a full stop inside them ends
+/// nothing.
 fn label_end(words: &str, index: usize, label: &str) -> usize {
     let named = strip_option_prefix(index, words.trim_start_matches([' ', '\t', '*']));
+    let prefix = words.trim_end().len() - named.len();
     let starts = (named.get(..label.len())).is_some_and(|start| start.eq_ignore_ascii_case(label));
     if starts {
-        words.trim_end().len() - named.len() + label.len()
+        prefix + label.len()
     } else {
-        0
+        prefix
     }
 }
 
@@ -201,5 +203,38 @@ mod tests {
             wording.context.as_deref(),
             Some("**OK to ship it tonight?**")
         );
+    }
+
+    #[test]
+    fn an_option_prefix_without_the_label_does_not_end_the_pick_sentence() {
+        for text in [
+            "Cache is slow. **Pick:** A. Shared across servers.",
+            "Cache is slow. Pick: A. Shared across servers.",
+        ] {
+            let mut options = redis(None);
+            let wording = Wording::of(text, &mut options, Some("1"));
+            assert_eq!(wording.question, "Cache is slow.", "{text}");
+            assert_eq!(wording.context, None, "{text}");
+            assert_eq!(
+                options[0].detail.as_deref(),
+                Some("Shared across servers."),
+                "{text}"
+            );
+        }
+
+        for text in [
+            "Cache is slow. **Pick:** 1. Shared across servers. OK to ship?",
+            "Cache is slow. Pick: 1. Shared across servers. OK to ship?",
+        ] {
+            let mut options = redis(None);
+            let wording = Wording::of(text, &mut options, Some("1"));
+            assert_eq!(wording.question, "Cache is slow.", "{text}");
+            assert_eq!(wording.context.as_deref(), Some("OK to ship?"), "{text}");
+            assert_eq!(
+                options[0].detail.as_deref(),
+                Some("Shared across servers."),
+                "{text}"
+            );
+        }
     }
 }
