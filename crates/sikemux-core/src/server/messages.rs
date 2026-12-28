@@ -134,6 +134,7 @@ pub(crate) async fn hand_task(
             from,
             kind: MessageKind::Message,
             awaited: false,
+            prompt_wake: false,
             calm: None,
             group: None,
         }),
@@ -1084,6 +1085,7 @@ async fn carry(
             from: letter.from_id.clone(),
             kind: letter.kind,
             awaited: letter.awaited,
+            prompt_wake: letter.prompt_wake,
             calm: letter.calm,
             group: letter.group.clone(),
         }),
@@ -1221,6 +1223,7 @@ pub(crate) async fn from_host(
         paths: Vec::new(),
         waits: false,
         awaited: false,
+        prompt_wake: false,
         calm: None,
         consult_hop: None,
         group: None,
@@ -1370,6 +1373,7 @@ pub(crate) async fn answer(
             paths,
             waits: false,
             awaited: false,
+            prompt_wake: false,
             calm: None,
             consult_hop: None,
             group: None,
@@ -1470,10 +1474,24 @@ pub(crate) async fn from_trigger_coalescing(
     note: String,
     coalesce: Option<String>,
 ) -> Result<Value, String> {
+    from_trigger_delivery(core, to, text, note, coalesce, false).await
+}
+
+/// Like [`from_trigger_coalescing`], with `prompt_wake` choosing the short idle settle delay
+/// (`SETTLE_MS`) for one-shot or explicitly waited triggers instead of 30 s coalescing.
+pub(crate) async fn from_trigger_delivery(
+    core: &Arc<Core>,
+    to: String,
+    text: String,
+    note: String,
+    coalesce: Option<String>,
+    prompt_wake: bool,
+) -> Result<Value, String> {
     let target = running(core, to).await?;
     super::mail::taint_for_untrusted_envelope(core, &target.agent_id, &text);
     let mut letter = Letter::from_sender(Sender::Trigger, MessageKind::Message, text, Some(note));
     letter.coalesce = coalesce;
+    letter.prompt_wake = prompt_wake;
     deliver(core, &target, letter).await
 }
 

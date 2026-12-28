@@ -687,9 +687,16 @@ async fn tell_pushers(core: &Arc<Core>, watch: &CiWatch, said: String, how: CiEn
                     how,
                 });
                 let text = format!("After your push: {said}");
-                messages::from_trigger(core, agent.clone(), text, AFTER_PUSH.to_owned())
-                    .await
-                    .map(drop)
+                messages::from_trigger_delivery(
+                    core,
+                    agent.clone(),
+                    text,
+                    AFTER_PUSH.to_owned(),
+                    None,
+                    true,
+                )
+                .await
+                .map(drop)
             }
             (CiEnded::Failed, false) => {
                 if let Some(to) = crate::server::roster::hears_of(core, agent).agent() {

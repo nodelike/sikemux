@@ -4,6 +4,7 @@
 
 use crate::server::chat_state::ChatParts;
 use crate::server::workspace_state::WorkspaceParts;
+use std::collections::VecDeque;
 use std::ops::ControlFlow;
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
@@ -951,31 +952,33 @@ pub async fn run<B: Backend>(
     };
     rotation::runs_on(&running.chat, running.footing());
     running.opened(replay).await;
-    let mut next_command: Option<ChatCommand> = None;
+    let mut deferred = VecDeque::new();
     let mut pending_permission_sync: Option<tokio::time::Instant> = None;
     let end = loop {
-        if !running.chat.prompted() && commands.is_empty() && next_command.is_none() {
+        if !running.chat.prompted() && deferred.is_empty() && commands.is_empty() {
             running.ready_rotation(commands).await;
-            if !running.chat.working() && !running.chat.prompted() && commands.is_empty() {
+            if !running.chat.working()
+                && !running.chat.prompted()
+                && deferred.is_empty()
+                && commands.is_empty()
+            {
                 running.compact_over_cap().await;
             }
         }
-        if next_command.is_none() {
-            running.rest();
-        }
-        // What the agent already said is taken in before the next command,
-        // so a turn's failure or end is never cut off by letting go of the
-        // agent.
-        let retry_at = running
-            .state
-            .network_retry_wait
-            .as_ref()
-            .map(|wait| wait.next_at);
-        let sync_at = pending_permission_sync
-            .filter(|_| !running.chat.prompted() && running.backend.needs_permission_sync());
-        let woke = if let Some(command) = next_command.take() {
+        let woke = if let Some(command) = deferred.pop_front() {
             Woke::Command(Some(command))
         } else {
+            running.rest();
+            // What the agent already said is taken in before the next command,
+            // so a turn's failure or end is never cut off by letting go of the
+            // agent.
+            let retry_at = running
+                .state
+                .network_retry_wait
+                .as_ref()
+                .map(|wait| wait.next_at);
+            let sync_at = pending_permission_sync
+                .filter(|_| !running.chat.prompted() && running.backend.needs_permission_sync());
             tokio::select! {
                 biased;
                 Some(reason) = running.broken.recv() => Woke::Broken(reason),
@@ -1002,18 +1005,30 @@ pub async fn run<B: Backend>(
         let next = match woke {
             Woke::Command(Some(ChatCommand::SetPermissionMode { mut mode, reply })) => {
                 let mut replies = vec![reply];
-                while let Ok(queued) = commands.try_recv() {
-                    match queued {
-                        ChatCommand::SetPermissionMode {
-                            mode: newer,
-                            reply: newer_reply,
-                        } => {
-                            mode = newer;
-                            replies.push(newer_reply);
-                        }
-                        other => {
-                            next_command = Some(other);
-                            break;
+                while matches!(deferred.front(), Some(ChatCommand::SetPermissionMode { .. })) {
+                    if let Some(ChatCommand::SetPermissionMode {
+                        mode: newer,
+                        reply: newer_reply,
+                    }) = deferred.pop_front()
+                    {
+                        mode = newer;
+                        replies.push(newer_reply);
+                    }
+                }
+                if deferred.is_empty() {
+                    while let Ok(queued) = commands.try_recv() {
+                        match queued {
+                            ChatCommand::SetPermissionMode {
+                                mode: newer,
+                                reply: newer_reply,
+                            } => {
+                                mode = newer;
+                                replies.push(newer_reply);
+                            }
+                            other => {
+                                deferred.push_back(other);
+                                break;
+                            }
                         }
                     }
                 }
@@ -1025,7 +1040,7 @@ pub async fn run<B: Backend>(
                 ControlFlow::Continue(())
             }
             Woke::SyncPermissionMode => {
-                if !running.chat.prompted() && commands.is_empty() && next_command.is_none() {
+                if !running.chat.prompted() && deferred.is_empty() && commands.is_empty() {
                     pending_permission_sync = None;
                     if running.backend.needs_permission_sync() {
                         match running.backend.sync_permission_mode().await {
@@ -1045,6 +1060,7 @@ pub async fn run<B: Backend>(
                 if running.chat.working()
                     || running.chat.prompted()
                     || running.chat.feed.has_queued()
+                    || !deferred.is_empty()
                     || !commands.is_empty()
                 {
                     running.chat.meter.compaction_failed();
@@ -1073,6 +1089,7 @@ pub async fn run<B: Backend>(
                 if running.chat.working()
                     || running.chat.prompted()
                     || running.chat.feed.has_queued()
+                    || !deferred.is_empty()
                     || !commands.is_empty()
                 {
                     running.chat.meter.compaction_failed();
@@ -1082,7 +1099,7 @@ pub async fn run<B: Backend>(
                 }
                 ControlFlow::Continue(())
             }
-            Woke::Command(Some(command)) => running.command(command).await,
+            Woke::Command(Some(command)) => running.command(command, commands, &mut deferred).await,
             Woke::Command(None) => ControlFlow::Break(Outcome::Ended(SessionEnd::Requested)),
             Woke::Closed(reason) => ControlFlow::Break(running.stopped(false, reason).await),
             Woke::Broken(reason) => ControlFlow::Break(running.stopped(true, reason).await),
@@ -1116,6 +1133,7 @@ struct Running<'a, B> {
 enum Summarise {
     Ready,
     Cancelled,
+    Ended,
     Stopped { broke: bool, reason: String },
 }
 
@@ -1336,8 +1354,15 @@ impl<B: Backend> Running<'_, B> {
     }
 
     /// Waits for any in-flight backend compaction to finish before starting a turn, so
-    /// messages never race with compaction or miss post-compaction context.
-    async fn wait_for_compaction(&mut self) -> Summarise {
+    /// messages never race with compaction or miss post-compaction context. Keeps servicing
+    /// inbound commands (steers, queued prompts, mailbox letters, cancel) so user messages
+    /// render immediately instead of stalling behind compaction.
+    async fn wait_for_compaction(
+        &mut self,
+        mut replay: Option<&mut Replay>,
+        commands: &mut mpsc::UnboundedReceiver<ChatCommand>,
+        deferred: &mut VecDeque<ChatCommand>,
+    ) -> Summarise {
         const LOOK: std::time::Duration = std::time::Duration::from_millis(200);
         if !self.chat.meter.compacting() {
             return Summarise::Ready;
@@ -1360,6 +1385,129 @@ impl<B: Backend> Running<'_, B> {
                     self.chat.meter.compaction_over();
                     return Summarise::Stopped { broke: false, reason };
                 }
+                command = commands.recv() => match command {
+                    None => {
+                        let _ = self.backend.cancel().await;
+                        self.chat.meter.compaction_over();
+                        return Summarise::Ended;
+                    }
+                    Some(ChatCommand::Cancel) => {
+                        let _ = self.backend.cancel().await;
+                        self.chat.meter.compaction_over();
+                        return Summarise::Cancelled;
+                    }
+                    Some(ChatCommand::Steer {
+                        text,
+                        paths,
+                        context,
+                        shown,
+                        whose,
+                        reply,
+                    }) => {
+                        if let Some(pending) = replay.as_deref_mut().filter(|_| self.chat.prompted()) {
+                            let non_empty = !text.trim().is_empty()
+                                || !paths.is_empty()
+                                || !context.is_empty();
+                            if non_empty {
+                                if !shown {
+                                    self.chat.record_prompt(None, &text, &paths, &context, whose);
+                                }
+                                if crate::server::chat::prompt::is_command(&pending.text) {
+                                    after_turn(
+                                        self.chat.clone(),
+                                        ChatCommand::Prompt {
+                                            message_id: None,
+                                            text,
+                                            paths,
+                                            context,
+                                            shown: true,
+                                            whose,
+                                        },
+                                    );
+                                } else {
+                                    merge_steer_into_replay(pending, text, paths, context, whose);
+                                }
+                            }
+                            let _ = reply.send(Ok(Steered::Injected));
+                        } else {
+                            let _ = reply.send(Ok(Steered::PromptRequired));
+                        }
+                    }
+                    Some(ChatCommand::Prompt {
+                        message_id,
+                        text,
+                        paths,
+                        context,
+                        shown,
+                        whose,
+                    }) if self.chat.prompted() => {
+                        if shown {
+                            after_turn(
+                                self.chat.clone(),
+                                ChatCommand::Prompt {
+                                    message_id,
+                                    text,
+                                    paths,
+                                    context,
+                                    shown,
+                                    whose,
+                                },
+                            );
+                        } else if !self.chat.feed.enqueue(super::super::queue::Queued::new(
+                            message_id, text, paths, context, whose,
+                        )) {
+                            self.chat.error(error_message(
+                                "too many messages are waiting for this turn",
+                            ));
+                        }
+                    }
+                    Some(ChatCommand::Letter { reply, .. }) => {
+                        let _ = reply.send(Delivery::Refused);
+                    }
+                    Some(
+                        ChatCommand::Compact
+                        | ChatCommand::TakeHandoff
+                        | ChatCommand::Suggest,
+                    ) => {}
+                    Some(ChatCommand::Edit { reply, .. }) if self.chat.prompted() => {
+                        let _ = reply.send(Err(
+                            "Stop the current turn before editing a message".into(),
+                        ));
+                    }
+                    Some(ChatCommand::SetPermissionMode { reply, .. }) if self.chat.prompted() => {
+                        let _ = reply.send(Err(
+                            "Stop the current turn before changing permissions".into(),
+                        ));
+                    }
+                    Some(ChatCommand::SetConfig {
+                        config_id,
+                        value,
+                        reply,
+                    }) => {
+                        if self.chat.prompted() && !(B::EFFORT_MID_TURN && self.is_effort(&config_id))
+                        {
+                            let _ = reply.send(Err(
+                                "Stop the current turn before changing the model".into(),
+                            ));
+                        } else {
+                            deferred.push_back(ChatCommand::SetConfig {
+                                config_id,
+                                value,
+                                reply,
+                            });
+                        }
+                    }
+                    Some(ChatCommand::AnswerDialog { id, answer, choice }) => {
+                        self.backend.answer_dialog(&id, answer, choice);
+                    }
+                    Some(ChatCommand::McpApp { request, reply }) => {
+                        let asking = self.backend.mcp_app(request);
+                        tokio::spawn(async move {
+                            let _ = reply.send(asking.await);
+                        });
+                    }
+                    Some(other) => deferred.push_back(other),
+                },
                 () = notified => {}
                 () = tokio::time::sleep(LOOK) => {}
             }
@@ -1374,7 +1522,12 @@ impl<B: Backend> Running<'_, B> {
 
     /// Summarises a big chat whose prompt cache expired before its message goes, unless the
     /// person keeps the full history, so the message reads the summary rather than all of it.
-    async fn summarise_first(&mut self) -> Summarise {
+    async fn summarise_first(
+        &mut self,
+        replay: &mut Replay,
+        commands: &mut mpsc::UnboundedReceiver<ChatCommand>,
+        deferred: &mut VecDeque<ChatCommand>,
+    ) -> Summarise {
         if !self.backend.supports_compact() || !cap::summarises_first(&self.chat) {
             return Summarise::Ready;
         }
@@ -1384,7 +1537,8 @@ impl<B: Backend> Running<'_, B> {
             self.chat.meter.compaction_failed();
             return Summarise::Ready;
         }
-        self.wait_for_compaction().await
+        self.wait_for_compaction(Some(replay), commands, deferred)
+            .await
     }
 
     /// Writes down where the chat stands before the loop waits for what comes next.
@@ -2072,7 +2226,12 @@ impl<B: Backend> Running<'_, B> {
         ControlFlow::Break(Outcome::Ended(SessionEnd::Exited))
     }
 
-    async fn command(&mut self, command: ChatCommand) -> ControlFlow<Outcome> {
+    async fn command(
+        &mut self,
+        command: ChatCommand,
+        commands: &mut mpsc::UnboundedReceiver<ChatCommand>,
+        deferred: &mut VecDeque<ChatCommand>,
+    ) -> ControlFlow<Outcome> {
         match command {
             ChatCommand::Letter {
                 text,
@@ -2082,7 +2241,15 @@ impl<B: Backend> Running<'_, B> {
             } if !self.chat.prompted() => {
                 let _ = reply.send(Delivery::NewTurn);
                 return self
-                    .prompt(None, text, paths, Vec::new(), Sent::Letter { person })
+                    .prompt(
+                        None,
+                        text,
+                        paths,
+                        Vec::new(),
+                        Sent::Letter { person },
+                        commands,
+                        deferred,
+                    )
                     .await;
             }
             ChatCommand::Letter {
@@ -2106,6 +2273,8 @@ impl<B: Backend> Running<'_, B> {
                         paths,
                         context,
                         Sent::Prompt { shown, whose },
+                        commands,
+                        deferred,
                     )
                     .await;
             }
@@ -2115,7 +2284,11 @@ impl<B: Backend> Running<'_, B> {
                 paths,
                 context,
                 reply,
-            } => return self.edit(message_id, text, paths, context, reply).await,
+            } => {
+                return self
+                    .edit(message_id, text, paths, context, reply, commands, deferred)
+                    .await;
+            }
             ChatCommand::SwitchAccount { account, moved } => {
                 return self.switch_account(account, moved).await;
             }
@@ -2142,10 +2315,10 @@ impl<B: Backend> Running<'_, B> {
             }
             ChatCommand::Resume { prompt } => {
                 if !self.chat.start_prompted() {
-                    return self.again(prompt).await;
+                    return self.again(prompt, commands, deferred).await;
                 }
             }
-            ChatCommand::RetryFailed => return self.retry_failed().await,
+            ChatCommand::RetryFailed => return self.retry_failed(commands, deferred).await,
             ChatCommand::Authenticate { method_id, reply } => {
                 let answer = if offers_sign_in(&self.state.capabilities, &method_id) {
                     self.backend.authenticate(&method_id).await
@@ -2222,6 +2395,7 @@ impl<B: Backend> Running<'_, B> {
     }
 
     /// Starts a turn with what was sent, or holds it for after the running turn.
+    #[allow(clippy::too_many_arguments)]
     async fn prompt(
         &mut self,
         message_id: Option<String>,
@@ -2229,6 +2403,8 @@ impl<B: Backend> Running<'_, B> {
         paths: Vec<String>,
         context: Vec<ChatContext>,
         sent: Sent,
+        commands: &mut mpsc::UnboundedReceiver<ChatCommand>,
+        deferred: &mut VecDeque<ChatCommand>,
     ) -> ControlFlow<Outcome> {
         let (shown, whose, by_letter) = match sent {
             Sent::Prompt { shown, whose } => (shown, whose, false),
@@ -2294,11 +2470,17 @@ impl<B: Backend> Running<'_, B> {
             self.take_calm_reports(&mut replay);
             self.show(&replay);
         }
-        match self.wait_for_compaction().await {
+        match self
+            .wait_for_compaction(Some(&mut replay), commands, deferred)
+            .await
+        {
             Summarise::Ready => {}
             Summarise::Cancelled => {
                 self.chat.finish_turn(turn_answer(StopReason::Cancelled));
                 return ControlFlow::Continue(());
+            }
+            Summarise::Ended => {
+                return ControlFlow::Break(Outcome::Ended(SessionEnd::Requested));
             }
             Summarise::Stopped { broke, reason } => {
                 return ControlFlow::Break(self.stopped(broke, reason).await);
@@ -2310,11 +2492,14 @@ impl<B: Backend> Running<'_, B> {
         }
         if !crate::server::chat::prompt::is_command(&replay.text) {
             self.rotate_if_due().await;
-            match self.summarise_first().await {
+            match self.summarise_first(&mut replay, commands, deferred).await {
                 Summarise::Ready => {}
                 Summarise::Cancelled => {
                     self.chat.finish_turn(turn_answer(StopReason::Cancelled));
                     return ControlFlow::Continue(());
+                }
+                Summarise::Ended => {
+                    return ControlFlow::Break(Outcome::Ended(SessionEnd::Requested));
                 }
                 Summarise::Stopped { broke, reason } => {
                     return ControlFlow::Break(self.stopped(broke, reason).await);
@@ -2327,6 +2512,7 @@ impl<B: Backend> Running<'_, B> {
 
     /// Takes the conversation back to before the person's message `message_id` and sends
     /// its new text in its place.
+    #[allow(clippy::too_many_arguments)]
     async fn edit(
         &mut self,
         message_id: String,
@@ -2334,16 +2520,22 @@ impl<B: Backend> Running<'_, B> {
         paths: Vec<String>,
         mut context: Vec<ChatContext>,
         reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+        commands: &mut mpsc::UnboundedReceiver<ChatCommand>,
+        deferred: &mut VecDeque<ChatCommand>,
     ) -> ControlFlow<Outcome> {
         if self.chat.prompted() {
             let _ = reply.send(Err("Stop the current turn before editing a message".into()));
             return ControlFlow::Continue(());
         }
-        match self.wait_for_compaction().await {
+        match self.wait_for_compaction(None, commands, deferred).await {
             Summarise::Ready => {}
             Summarise::Cancelled => {
                 let _ = reply.send(Err("Compaction was stopped before editing".into()));
                 return ControlFlow::Continue(());
+            }
+            Summarise::Ended => {
+                let _ = reply.send(Err("The chat ended before editing".into()));
+                return ControlFlow::Break(Outcome::Ended(SessionEnd::Requested));
             }
             Summarise::Stopped { broke, reason } => {
                 let _ = reply.send(Err(reason.clone()));
@@ -2600,9 +2792,17 @@ impl<B: Backend> Running<'_, B> {
     }
 
     /// Sends a prompt that ran before as a new turn.
-    async fn again(&mut self, prompt: Replay) -> ControlFlow<Outcome> {
+    async fn again(
+        &mut self,
+        mut prompt: Replay,
+        commands: &mut mpsc::UnboundedReceiver<ChatCommand>,
+        deferred: &mut VecDeque<ChatCommand>,
+    ) -> ControlFlow<Outcome> {
         self.state.fresh_turn(&self.chat);
-        match self.wait_for_compaction().await {
+        match self
+            .wait_for_compaction(Some(&mut prompt), commands, deferred)
+            .await
+        {
             Summarise::Ready => {
                 self.send(prompt).await;
                 ControlFlow::Continue(())
@@ -2611,13 +2811,18 @@ impl<B: Backend> Running<'_, B> {
                 self.chat.finish_turn(turn_answer(StopReason::Cancelled));
                 ControlFlow::Continue(())
             }
+            Summarise::Ended => ControlFlow::Break(Outcome::Ended(SessionEnd::Requested)),
             Summarise::Stopped { broke, reason } => {
                 ControlFlow::Break(self.stopped(broke, reason).await)
             }
         }
     }
 
-    async fn retry_failed(&mut self) -> ControlFlow<Outcome> {
+    async fn retry_failed(
+        &mut self,
+        commands: &mut mpsc::UnboundedReceiver<ChatCommand>,
+        deferred: &mut VecDeque<ChatCommand>,
+    ) -> ControlFlow<Outcome> {
         if self.state.network_retry_wait.is_some() {
             return self.execute_network_retry(true).await;
         }
@@ -2648,7 +2853,7 @@ impl<B: Backend> Running<'_, B> {
                 })));
             }
         }
-        self.again(prompt).await
+        self.again(prompt, commands, deferred).await
     }
 
     async fn cancel(&mut self) {
@@ -2905,6 +3110,39 @@ fn offers_sign_in(capabilities: &Value, method_id: &str) -> bool {
 
 /// Whether `replay` is a raw message typed by the person (not a slash command,
 /// agent-message envelope, system prompt, trigger, or wrapped tool output).
+fn merge_steer_into_replay(
+    replay: &mut Replay,
+    text: String,
+    paths: Vec<String>,
+    context: Vec<ChatContext>,
+    whose: Whose,
+) {
+    let trimmed = text.trim();
+    if !trimmed.is_empty() {
+        if !replay.text.trim().is_empty() {
+            replay.text.push_str("\n\n");
+        } else {
+            replay.text.clear();
+        }
+        replay.text.push_str(trimmed);
+    }
+    for path in paths {
+        if !replay.paths.contains(&path) {
+            replay.paths.push(path);
+        }
+    }
+    for item in context {
+        if !replay
+            .context
+            .iter()
+            .any(|existing| existing.uri == item.uri)
+        {
+            replay.context.push(item);
+        }
+    }
+    replay.person |= whose.person;
+}
+
 pub(crate) fn is_raw_user_message(replay: &Replay) -> bool {
     if !replay.person {
         return false;

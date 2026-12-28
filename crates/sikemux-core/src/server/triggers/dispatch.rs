@@ -545,12 +545,19 @@ pub(super) async fn fire(core: Arc<Core>, mut firing: Firing) {
         && trigger.park.is_none()
         && trigger.rundeck.is_none())
     .then(|| format!("trigger:{}", trigger.id));
-    if let Err(error) = messages::from_trigger_coalescing(
+    let prompt_wake = firing.last
+        || trigger.ci.is_some()
+        || trigger.park.is_some()
+        || trigger.rundeck.is_some()
+        || trigger.external_request.is_some()
+        || trigger.by_person();
+    if let Err(error) = messages::from_trigger_delivery(
         &core,
         trigger.agent_id.clone(),
         text,
         note.trim().to_owned(),
         coalesce,
+        prompt_wake,
     )
     .await
     {

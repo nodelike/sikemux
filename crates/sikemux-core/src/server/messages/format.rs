@@ -32,6 +32,9 @@ pub(super) struct Letter {
     /// call, or starts an agent its lead stopped, so the agent reads it soon after its turn, as
     /// it would the person's own words.
     pub(super) awaited: bool,
+    /// Uses the short idle settle delay (1.5 s) instead of 30 s coalescing while still letting
+    /// a fresh person prompt run ahead via `after_turn`.
+    pub(super) prompt_wake: bool,
     /// When a worker's turn that ended with nothing for its lead to act on may start a lead's
     /// turn; until then it waits as one line for the lead's next turn.
     pub(super) calm: Option<CalmWait>,
@@ -156,6 +159,7 @@ impl Letter {
             paths: Vec::new(),
             waits: false,
             awaited: false,
+            prompt_wake: false,
             calm: None,
             consult_hop: None,
             group: None,
@@ -388,6 +392,7 @@ pub(crate) fn task_with_tail(
         paths: Vec::new(),
         waits: false,
         awaited: false,
+        prompt_wake: false,
         calm: None,
         consult_hop: None,
         group: None,
@@ -440,6 +445,7 @@ pub(super) fn letter_from(
         paths: Vec::new(),
         waits: false,
         awaited: false,
+        prompt_wake: false,
         calm: None,
         consult_hop: None,
         group: None,

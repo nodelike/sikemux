@@ -661,6 +661,7 @@ fn group_barrier_and_origin_group_persist_across_mailbox_reload() {
                 from: "w1".into(),
                 kind: MessageKind::Report,
                 awaited: false,
+                prompt_wake: false,
                 calm: None,
                 group: Some("persist-g".into()),
             }),
