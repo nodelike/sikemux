@@ -190,7 +190,7 @@ class StoryDeckController(
                 )
                 store.edit(call.id) { it.copy(sending = false, typed = "", attachments = emptyList(), problem = null) }
                 val handle = call.asker.name.removePrefix("@")
-                store.note.show(AwayNoteState(text = "Sent to @$handle, ask stays open"))
+                store.note.show(AwayNoteState(text = "Sent to @$handle's chat"))
                 Haptics.sendMessage()
                 onDone()
             } catch (cancelled: CancellationException) {

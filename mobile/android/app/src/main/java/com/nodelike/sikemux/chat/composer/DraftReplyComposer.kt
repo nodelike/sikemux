@@ -3,7 +3,7 @@ package com.nodelike.sikemux.chat.composer
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.isImeVisible
@@ -16,7 +16,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.style.TextOverflow
 import com.nodelike.sikemux.core.HostFiles
 import com.nodelike.sikemux.core.LIMITS
 import com.nodelike.sikemux.design.SikemuxSpace
@@ -40,9 +39,9 @@ fun DraftReplyComposer(
     allowSendTapWhenDim: Boolean = false,
     hostFiles: HostFiles? = null,
     topStrip: (@Composable () -> Unit)? = null,
-    footerNote: String? = null,
     onEngagedChange: (Boolean) -> Unit = {},
     onDictationKept: () -> Unit = {},
+    askInChat: AskInChat? = null,
 ) {
     var focused by remember(draft) { mutableStateOf(false) }
     var attaching by remember { mutableStateOf(false) }
@@ -87,9 +86,13 @@ fun DraftReplyComposer(
             canAdd = editable && room > 0,
             onFocus = { focused = it },
             topStrip = topStrip,
-            middle = { ReplyNote(footerNote) },
+            middle = { Spacer(Modifier.weight(1f)) },
             primary = {
-                SendCircle(busy = busy, dim = !enabled || (!canSend && !busy), onClick = tapSend)
+                val dim = !enabled || (!canSend && !busy)
+                when {
+                    askInChat == null -> SendCircle(busy = busy, dim = dim, onClick = tapSend)
+                    engaged -> AnswerButtons(ask = askInChat, dim = dim, onAnswer = tapSend)
+                }
             },
         )
     }
@@ -100,18 +103,6 @@ fun DraftReplyComposer(
         onDismissRequest = { attaching = false },
         onAttach = attachPicked,
         onProblem = onProblem,
-    )
-}
-
-@Composable
-private fun RowScope.ReplyNote(note: String?) {
-    Text(
-        text = note.orEmpty(),
-        style = SikemuxTheme.typography.meta,
-        color = SikemuxTheme.palette.tertiary,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-        modifier = Modifier.weight(1f).padding(start = SikemuxSpace.s2),
     )
 }
 

@@ -1,7 +1,6 @@
 import SwiftUI
 
 struct StoryDeckComposerBar: View {
-    @Environment(\.palette) private var palette
     let core: String
     let call: PersonCall
     @Bindable var draft: CallDraft
@@ -11,35 +10,28 @@ struct StoryDeckComposerBar: View {
     var onEngagedChange: (Bool) -> Void = { _ in }
 
     @StateObject private var focus = ComposerFocus()
-    @State private var engaged = false
 
-    private var mode: DeckComposerMode {
-        StoryDeckRules.composerMode(call, explicitChoice: draft.explicitChosen)
-    }
+    private var hasPick: Bool { !draft.explicitChosen.isEmpty }
 
     var body: some View {
-        let hint = StoryDeckRules.composerHint(call, mode: mode)
         let hasText = !draft.typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let hasFiles = !draft.attachments.isEmpty
-        let canSend = canAnswer && !draft.sending && Self.canSubmit(mode: mode, hasText: hasText)
+        let open = canAnswer && !draft.sending
+        let canSend = open && (hasPick || hasText)
         DraftReplyComposer(
             draft: draft.composer,
             focus: focus,
             target: .ask(core: core, callId: call.id, agentId: call.asker.agentId),
-            hint: hint,
+            hint: StoryDeckRules.composerHint(call),
             canSend: canSend,
-            onSend: sendNormal,
+            onSend: answer,
             onProblem: { report($0) },
             problem: problem ?? (canAnswer ? nil : CallWords.notConnected),
             busy: draft.sending,
             enabled: canAnswer,
             allowSendTapWhenDim: hasFiles && !canSend && canAnswer,
-            footerNote: StoryDeckRules.composerFooterNote(mode, hasText: hasText, hasFiles: hasFiles),
-            onEngagedChange: {
-                engaged = $0
-                onEngagedChange($0)
-            },
-            topStrip: AnyView(bindingStrip)
+            onEngagedChange: onEngagedChange,
+            askInChat: AskInChat(enabled: open && (hasText || hasFiles), action: askInChat)
         )
         // Each ask gets a composer of its own, so swiping on starts at rest.
         .id(call.id)
@@ -48,81 +40,21 @@ struct StoryDeckComposerBar: View {
         }
     }
 
-    @ViewBuilder
-    private var bindingStrip: some View {
-        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-        switch mode {
-        case .withPick:
-            HStack {
-                boundPickChip
-                Spacer(minLength: 4)
-            }
-            .padding(.horizontal, 4)
-            .padding(.bottom, 4)
-        case .offerPick:
-            if engaged, let pick = StoryDeckRules.pickOption(call) {
-                HStack {
-                    Button {
-                        Haptics.select()
-                        draft.chooseExplicit(pick.id, in: call)
-                    } label: {
-                        HStack(spacing: 4) {
-                            IconView(icon: Icons.plus, size: 11).foregroundStyle(palette.secondary)
-                            Text("Add pick: \(StoryDeckRules.shortLabel(pick))")
-                                .font(Theme.ui(12, .medium))
-                                .foregroundStyle(palette.secondary)
-                                .lineLimit(1)
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(shape.fill(palette.raised))
-                        .overlay(shape.strokeBorder(palette.borderStrong, lineWidth: 1))
-                    }
-                    .buttonStyle(PressFade())
-                    Spacer(minLength: 4)
-                }
-                .padding(.horizontal, 4)
-                .padding(.bottom, 4)
-            }
-        case .plainNoteOnly:
-            EmptyView()
-        }
+    /// Puts the words in the asker's chat and leaves the ask open.
+    private func askInChat() {
+        guard canAnswer, !draft.sending else { return }
+        report(nil)
+        StoryDeckSession.shared.sendNoteWithoutApproving(
+            core: core, call: call, text: draft.typed, attachments: draft.attachments,
+            onDone: empty, onError: { report($0) }
+        )
     }
 
-    private var boundPickChip: some View {
-        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-        let label = draft.explicitChosen
-            .compactMap { id in call.options.first { $0.id == id }.map(StoryDeckRules.shortLabel) }
-            .joined(separator: ", ")
-        let shown = label.isEmpty ? "Selected" : label
-        return HStack(spacing: 4) {
-            Text("With pick: \(shown)")
-                .font(Theme.ui(12, .semibold))
-                .foregroundStyle(palette.accent)
-                .lineLimit(1)
-                .truncationMode(.tail)
-            Button {
-                Haptics.select()
-                draft.clearExplicit()
-            } label: {
-                IconView(icon: Icons.close, size: 11)
-                    .foregroundStyle(palette.accent)
-                    .frame(width: 16, height: 16)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Drop pick")
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(shape.fill(palette.accentSoft))
-        .overlay(shape.strokeBorder(palette.accent.opacity(0.55), lineWidth: 1))
-    }
-
-    private func sendNormal() {
+    private func answer() {
         let trimmed = draft.typed.trimmingCharacters(in: .whitespacesAndNewlines)
         let files = draft.attachments
         guard canAnswer, !draft.sending else { return }
-        guard Self.canSubmit(mode: mode, hasText: !trimmed.isEmpty) else {
+        guard hasPick || !trimmed.isEmpty else {
             if !files.isEmpty {
                 Haptics.failure()
                 report(call.options.isEmpty ? CallWords.filesNeedWords : CallWords.filesNeedChoiceOrWords)
@@ -131,52 +63,42 @@ struct StoryDeckComposerBar: View {
         }
         report(nil)
         Keyboard.dismiss()
-        switch mode {
-        case .withPick:
-            let chosen = draft.explicitChosen
-            let params =
-                call.multi == true
-                ? AnswerCallParams(id: call.id, options: chosen, note: trimmed.isEmpty ? nil : trimmed)
-                : AnswerCallParams(id: call.id, option: chosen.first, note: trimmed.isEmpty ? nil : trimmed)
-            let label = chosen.first.flatMap { id in call.options.first { $0.id == id }?.label } ?? "Answered"
-            let summary = "Picked: \(label)"
-            if StoryDeckRules.answersWithUndo(call) {
-                empty()
-                StoryDeckSession.shared.commitWithUndo(
-                    core: core,
-                    call: call,
-                    params: params,
-                    summary: summary,
-                    attachments: files
-                )
-            } else {
-                StoryDeckSession.shared.recordImmediate(core: core, call: call, summary: summary)
-                HostCalls.of(core).answer(call, params, report: { report($0) })
-            }
-        case .offerPick, .plainNoteOnly:
-            let params = AnswerCallParams(id: call.id, words: trimmed)
+        guard hasPick else {
+            empty()
+            let handle = call.asker.name.replacingOccurrences(of: "@", with: "")
+            StoryDeckSession.shared.commitWithUndo(
+                core: core,
+                call: call,
+                params: AnswerCallParams(id: call.id, words: trimmed),
+                summary: String(localized: "Sent your answer to @\(handle)"),
+                attachments: files
+            )
+            return
+        }
+        let chosen = draft.explicitChosen
+        let params =
+            call.multi == true
+            ? AnswerCallParams(id: call.id, options: chosen, note: trimmed.isEmpty ? nil : trimmed)
+            : AnswerCallParams(id: call.id, option: chosen.first, note: trimmed.isEmpty ? nil : trimmed)
+        let label = chosen.first.flatMap { id in call.options.first { $0.id == id }?.label } ?? "Answered"
+        let summary = "Picked: \(label)"
+        if StoryDeckRules.answersWithUndo(call) {
             empty()
             StoryDeckSession.shared.commitWithUndo(
                 core: core,
                 call: call,
                 params: params,
-                summary: String(localized: "Sent note"),
+                summary: summary,
                 attachments: files
             )
+        } else {
+            StoryDeckSession.shared.recordImmediate(core: core, call: call, summary: summary)
+            HostCalls.of(core).answer(call, params, report: { report($0) })
         }
     }
 
     private func empty() {
         draft.composer.clear()
         focus.clear()
-    }
-
-    private static func canSubmit(mode: DeckComposerMode, hasText: Bool) -> Bool {
-        switch mode {
-        case .withPick:
-            return true
-        case .offerPick, .plainNoteOnly:
-            return hasText
-        }
     }
 }
