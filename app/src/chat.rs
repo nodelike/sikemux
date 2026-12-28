@@ -226,6 +226,14 @@ pub enum Press {
     Pick,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OptimisticMode {
+    pub(crate) mode: PermissionMode,
+    pub(crate) generation: u64,
+    pub(crate) in_flight: bool,
+    pub(crate) settled_at: Option<std::time::Instant>,
+}
+
 #[derive(Default)]
 pub struct Chats {
     pub open: HashMap<String, Chat>,
@@ -243,6 +251,8 @@ pub struct Chats {
     pub(crate) warm_lru: Vec<String>,
     /// Team threads open on a desk, by thread id.
     pub(crate) team: HashMap<String, team_thread::Open>,
+    pub(crate) optimistic_modes: HashMap<String, OptimisticMode>,
+    pub(crate) mode_generation: u64,
 }
 
 impl Chats {
@@ -267,6 +277,7 @@ impl Chats {
 
     pub(crate) fn forget(&mut self, agent: &str) {
         self.warm_lru.retain(|id| id != agent);
+        self.optimistic_modes.remove(agent);
     }
 
     /// Up to `WARM_CHAT_LIMIT` most recently visited open chats that stay attached off-stage.

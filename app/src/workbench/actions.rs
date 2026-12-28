@@ -107,7 +107,7 @@ commands! {
     /// Starts or ends a live voice call with the active agent or @Chief.
     ToggleLiveCall = "voice.liveCall" acts |bench, window, cx| bench.toggle_live_call(window, cx);
     /// Lets the agent in front run without asking, or has it ask again.
-    ToggleYolo = "agent.permissions" acts |bench, _, _| bench.toggle_yolo_in_front();
+    ToggleYolo = "agent.permissions" acts |bench, _, cx| bench.toggle_yolo_in_front(cx);
     /// The tab rail's terminals.
     FocusTerminals = "session.command" opens |bench, _, _| {
         bench.target().call_typed::<call::ShowTerminals>(NoParams {});

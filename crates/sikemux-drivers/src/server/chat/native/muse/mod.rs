@@ -255,6 +255,8 @@ struct Kept {
     model: String,
     effort: Option<String>,
     mode: PermissionMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    launched_mode: Option<PermissionMode>,
     /// What `skill/list` answered, for the commands the chat offers.
     skills: Value,
 }
@@ -623,7 +625,11 @@ impl Muse {
         let old = std::mem::replace(&mut self.host, host);
         // The old host lets go of the session only once it has died.
         old.process.stop().await;
-        Self::open(&self.host, &launch, mode, false).await.map(drop)
+        Self::open(&self.host, &launch, mode, false)
+            .await
+            .map(drop)?;
+        self.kept.launched_mode = Some(mode);
+        Ok(())
     }
 }
 
@@ -724,6 +730,7 @@ impl Backend for Muse {
                 model,
                 effort,
                 mode,
+                launched_mode: Some(mode),
                 skills: Value::Null,
             },
         };
@@ -742,6 +749,9 @@ impl Backend for Muse {
     }
 
     async fn prompt(&mut self, turn: u64, prompt: Prompt) -> Result<(), String> {
+        if self.needs_permission_sync() {
+            self.sync_permission_mode().await?;
+        }
         if let Some(command) = commands::parse(&prompt.text, &self.kept.skills) {
             return self.command(turn, &prompt, command).await;
         }
@@ -776,17 +786,30 @@ impl Backend for Muse {
     }
 
     async fn set_permission_mode(&mut self, mode: PermissionMode) -> Result<(), String> {
-        if config::serve_args(mode) != config::serve_args(self.kept.mode) {
-            self.restart(mode).await?;
-        } else {
-            self.rpc()
-                .request(
-                    "session/setApprovalMode",
-                    json!({ "sessionId": self.session_id(), "commandId": command_id(), "mode": config::approval_mode(mode) }),
-                )
-                .await?;
+        let launched = self.kept.launched_mode.unwrap_or(self.kept.mode);
+        if config::serve_args(mode) != config::serve_args(launched) {
+            self.kept.mode = mode;
+            return Ok(());
         }
+        self.rpc()
+            .request(
+                "session/setApprovalMode",
+                json!({ "sessionId": self.session_id(), "commandId": command_id(), "mode": config::approval_mode(mode) }),
+            )
+            .await?;
         self.kept.mode = mode;
+        Ok(())
+    }
+
+    fn needs_permission_sync(&self) -> bool {
+        let launched = self.kept.launched_mode.unwrap_or(self.kept.mode);
+        config::serve_args(self.kept.mode) != config::serve_args(launched)
+    }
+
+    async fn sync_permission_mode(&mut self) -> Result<(), String> {
+        if self.needs_permission_sync() {
+            self.restart(self.kept.mode).await?;
+        }
         Ok(())
     }
 

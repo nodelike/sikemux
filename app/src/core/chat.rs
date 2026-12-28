@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -6,16 +8,202 @@ use serde_json::Value;
 use sikemux_calls::chat::{ChatLeftOutParams, ChatPageParams, QueuedParams, ToolDetailParams};
 use sikemux_calls::launching::StartParams;
 use sikemux_calls::params::AgentParams;
-use sikemux_calls::workspace::UpdateAgentParams;
+use sikemux_calls::workspace::{AgentPatch, UpdateAgentParams};
 use sikemux_calls::{call, Call};
 use sikemux_client::client::{ClientError, CoreClient};
+use sikemux_linked::Linked;
 use sikemux_view::chat::ChatPage;
 use sikemux_view::layout::{At, OpenTab, PaneKind};
-use sikemux_wire::protocol::{ask, ChatAttachment, ChatMark, ErrorKind};
+use sikemux_wire::protocol::{ask, ChatAttachment, ChatMark, ErrorKind, PermissionMode};
 use tokio::sync::{mpsc, oneshot};
 
 use super::target::CallError;
 use super::types::{ChatAsk, ChatAttached, ChatNews, NewChat, Update};
+
+const CHAT_NOT_RUNNING: &str = "This chat is not running";
+const MODE_WORKER_IDLE: Duration = Duration::from_secs(30);
+
+type ModeQueueKey = (Option<String>, String);
+type ModeSwitch = (PermissionMode, u64);
+
+/// Serializes and coalesces permission-mode switches per `(host, agent)` so rapid
+/// toggles never reorder on the wire and superseded intermediate clicks are skipped.
+#[derive(Default)]
+pub(super) struct ModeQueues {
+    queues: HashMap<ModeQueueKey, mpsc::UnboundedSender<ModeSwitch>>,
+}
+
+impl ModeQueues {
+    pub(super) fn enqueue_local(
+        &mut self,
+        client: Arc<CoreClient>,
+        updates: mpsc::UnboundedSender<Update>,
+        agent: String,
+        mode: PermissionMode,
+        generation: u64,
+    ) {
+        self.enqueue(
+            None,
+            agent.clone(),
+            mode,
+            generation,
+            move |mut rx| async move {
+                loop {
+                    let next = match tokio::time::timeout(MODE_WORKER_IDLE, rx.recv()).await {
+                        Ok(Some(item)) => Some(item),
+                        Ok(None) => None,
+                        Err(_) => {
+                            rx.close();
+                            rx.try_recv().ok()
+                        }
+                    };
+                    let Some((mut mode, mut generation)) = next else {
+                        break;
+                    };
+                    while let Ok(newer) = rx.try_recv() {
+                        mode = newer.0;
+                        generation = newer.1;
+                    }
+                    switch_mode(&client, agent.clone(), mode, generation, &updates).await;
+                }
+            },
+        );
+    }
+
+    pub(super) fn enqueue_remote(
+        &mut self,
+        linked: Option<Arc<Linked>>,
+        host: String,
+        updates: mpsc::UnboundedSender<Update>,
+        agent: String,
+        mode: PermissionMode,
+        generation: u64,
+    ) {
+        self.enqueue(
+            Some(host.clone()),
+            agent.clone(),
+            mode,
+            generation,
+            move |mut rx| async move {
+                loop {
+                    let next = match tokio::time::timeout(MODE_WORKER_IDLE, rx.recv()).await {
+                        Ok(Some(item)) => Some(item),
+                        Ok(None) => None,
+                        Err(_) => {
+                            rx.close();
+                            rx.try_recv().ok()
+                        }
+                    };
+                    let Some((mut mode, mut generation)) = next else {
+                        break;
+                    };
+                    while let Ok(newer) = rx.try_recv() {
+                        mode = newer.0;
+                        generation = newer.1;
+                    }
+                    let client = match &linked {
+                        Some(linked) => linked.client(&host).await.ok(),
+                        None => None,
+                    };
+                    match client {
+                        Some(client) => {
+                            switch_mode(&client, agent.clone(), mode, generation, &updates).await;
+                        }
+                        None => {
+                            eprintln!("sikemux: {host}'s chats are out of reach");
+                            let _ = updates.send(Update::Chat(
+                                agent.clone(),
+                                ChatNews::ModeSettled {
+                                    generation,
+                                    mode,
+                                    error: Some(format!("{host} is out of reach")),
+                                },
+                            ));
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    fn enqueue<F, Fut>(
+        &mut self,
+        host: Option<String>,
+        agent: String,
+        mode: PermissionMode,
+        generation: u64,
+        spawn_worker: F,
+    ) where
+        F: FnOnce(mpsc::UnboundedReceiver<(PermissionMode, u64)>) -> Fut,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let key = (host, agent);
+        if let Some(tx) = self.queues.get(&key) {
+            if tx.send((mode, generation)).is_ok() {
+                return;
+            }
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        let _ = tx.send((mode, generation));
+        self.queues.insert(key, tx);
+        tokio::spawn(spawn_worker(rx));
+    }
+}
+
+pub(super) async fn switch_mode(
+    client: &CoreClient,
+    agent: String,
+    mode: PermissionMode,
+    generation: u64,
+    updates: &mpsc::UnboundedSender<Update>,
+) {
+    let switched = client
+        .ask(ask::AcpSetPermissionMode {
+            agent_id: agent.clone(),
+            mode,
+        })
+        .await;
+    let error = match switched {
+        Ok(()) => {
+            let _ = called::<call::UpdateAgent>(
+                client,
+                UpdateAgentParams::new(
+                    &agent,
+                    AgentPatch {
+                        permission_mode: Some(mode),
+                        ..AgentPatch::default()
+                    },
+                ),
+            )
+            .await;
+            None
+        }
+        Err(error) if error.to_string().contains(CHAT_NOT_RUNNING) => called::<call::UpdateAgent>(
+            client,
+            UpdateAgentParams::new(
+                &agent,
+                AgentPatch {
+                    permission_mode: Some(mode),
+                    ..AgentPatch::default()
+                },
+            ),
+        )
+        .await
+        .err(),
+        Err(error) => {
+            eprintln!("sikemux: the core refused to switch the mode of: {error}");
+            Some(error.to_string())
+        }
+    };
+    let _ = updates.send(Update::Chat(
+        agent,
+        ChatNews::ModeSettled {
+            generation,
+            mode,
+            error,
+        },
+    ));
+}
 
 pub(super) struct Beginning {
     pub(super) launcher: String,
@@ -399,16 +587,13 @@ pub(super) async fn chat(
                 }
             }
         }
-        ChatAsk::Mode { agent, mode } => {
-            return report(
-                "switch the mode of",
-                client
-                    .ask(ask::AcpSetPermissionMode {
-                        agent_id: agent,
-                        mode,
-                    })
-                    .await,
-            )
+        ChatAsk::Mode {
+            agent,
+            mode,
+            generation,
+        } => {
+            switch_mode(client, agent, mode, generation, updates).await;
+            return;
         }
     };
     let _ = updates.send(Update::Chat(agent, news));
@@ -432,6 +617,20 @@ pub(super) fn refuse_chat_ask(
         }
         ChatAsk::Move { agent, .. } | ChatAsk::Restart { agent, held: true } => {
             let _ = updates.send(Update::Chat(agent, ChatNews::MoveFailed { error }));
+        }
+        ChatAsk::Mode {
+            agent,
+            mode,
+            generation,
+        } => {
+            let _ = updates.send(Update::Chat(
+                agent,
+                ChatNews::ModeSettled {
+                    generation,
+                    mode,
+                    error: Some(error),
+                },
+            ));
         }
         ChatAsk::Keep { kept, .. } => {
             let _ = kept.send(Err(error));

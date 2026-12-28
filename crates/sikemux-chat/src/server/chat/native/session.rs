@@ -146,6 +146,10 @@ struct PendingNetworkRetry {
     needs_catalog_rebind: bool,
 }
 
+/// Delay before running a deferred backend process restart for a permission
+/// mode switch, so rapid toggles coalesce without spawning throwaway processes.
+const PERMISSION_SYNC_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(350);
+
 enum Woke {
     Command(Option<ChatCommand>),
     Closed(String),
@@ -153,6 +157,7 @@ enum Woke {
     Failed(Failed),
     Stalled(u64),
     Settled(Settled),
+    SyncPermissionMode,
     RetryNetwork,
 }
 
@@ -946,14 +951,18 @@ pub async fn run<B: Backend>(
     };
     rotation::runs_on(&running.chat, running.footing());
     running.opened(replay).await;
+    let mut next_command: Option<ChatCommand> = None;
+    let mut pending_permission_sync: Option<tokio::time::Instant> = None;
     let end = loop {
-        if !running.chat.prompted() && commands.is_empty() {
+        if !running.chat.prompted() && commands.is_empty() && next_command.is_none() {
             running.ready_rotation(commands).await;
             if !running.chat.working() && !running.chat.prompted() && commands.is_empty() {
                 running.compact_over_cap().await;
             }
         }
-        running.rest();
+        if next_command.is_none() {
+            running.rest();
+        }
         // What the agent already said is taken in before the next command,
         // so a turn's failure or end is never cut off by letting go of the
         // agent.
@@ -962,23 +971,73 @@ pub async fn run<B: Backend>(
             .network_retry_wait
             .as_ref()
             .map(|wait| wait.next_at);
-        let woke = tokio::select! {
-            biased;
-            Some(reason) = running.broken.recv() => Woke::Broken(reason),
-            Some(failed) = failed_rx.recv() => Woke::Failed(failed),
-            Some(stalled) = stalled_rx.recv() => Woke::Stalled(stalled),
-            Some(settled) = settled_rx.recv() => Woke::Settled(settled),
-            reason = running.backend.closed() => Woke::Closed(reason),
-            command = commands.recv() => Woke::Command(command),
-            () = async {
-                match retry_at {
-                    Some(at) => tokio::time::sleep_until(at).await,
-                    None => std::future::pending().await,
-                }
-            } => Woke::RetryNetwork,
+        let sync_at = pending_permission_sync
+            .filter(|_| !running.chat.prompted() && running.backend.needs_permission_sync());
+        let woke = if let Some(command) = next_command.take() {
+            Woke::Command(Some(command))
+        } else {
+            tokio::select! {
+                biased;
+                Some(reason) = running.broken.recv() => Woke::Broken(reason),
+                Some(failed) = failed_rx.recv() => Woke::Failed(failed),
+                Some(stalled) = stalled_rx.recv() => Woke::Stalled(stalled),
+                Some(settled) = settled_rx.recv() => Woke::Settled(settled),
+                reason = running.backend.closed() => Woke::Closed(reason),
+                command = commands.recv() => Woke::Command(command),
+                () = async {
+                    match sync_at {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => Woke::SyncPermissionMode,
+                () = async {
+                    match retry_at {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => Woke::RetryNetwork,
+            }
         };
         running.chat.at_rest.store(false, Ordering::Release);
         let next = match woke {
+            Woke::Command(Some(ChatCommand::SetPermissionMode { mut mode, reply })) => {
+                let mut replies = vec![reply];
+                while let Ok(queued) = commands.try_recv() {
+                    match queued {
+                        ChatCommand::SetPermissionMode {
+                            mode: newer,
+                            reply: newer_reply,
+                        } => {
+                            mode = newer;
+                            replies.push(newer_reply);
+                        }
+                        other => {
+                            next_command = Some(other);
+                            break;
+                        }
+                    }
+                }
+                running.set_permission_mode(mode, replies).await;
+                pending_permission_sync = running
+                    .backend
+                    .needs_permission_sync()
+                    .then(|| tokio::time::Instant::now() + PERMISSION_SYNC_DEBOUNCE);
+                ControlFlow::Continue(())
+            }
+            Woke::SyncPermissionMode => {
+                if !running.chat.prompted() && commands.is_empty() && next_command.is_none() {
+                    pending_permission_sync = None;
+                    if running.backend.needs_permission_sync() {
+                        match running.backend.sync_permission_mode().await {
+                            Ok(()) => running.chat.note_agent(running.backend.pid()),
+                            Err(error) => {
+                                eprintln!("sikemux core: deferred permission sync failed: {error}");
+                            }
+                        }
+                    }
+                }
+                ControlFlow::Continue(())
+            }
             Woke::Command(Some(ChatCommand::HandOver { reply })) => {
                 return Ok(running.hand_over(reply).await);
             }
@@ -1455,6 +1514,13 @@ impl<B: Backend> Running<'_, B> {
                 }
             }
         }
+        if self.backend.needs_permission_sync() {
+            if let Err(error) = self.backend.sync_permission_mode().await {
+                self.chat.fail_turn(error_message(error));
+                return;
+            }
+            self.chat.note_agent(self.backend.pid());
+        }
         let prompt_res = self
             .backend
             .prompt(self.state.turn, Prompt::from(&replay))
@@ -1650,6 +1716,14 @@ impl<B: Backend> Running<'_, B> {
         );
         self.chat.clear_open_tools();
         self.state.turn += 1;
+        if self.backend.needs_permission_sync() {
+            if let Err(error) = self.backend.sync_permission_mode().await {
+                self.state.network_retry_active = None;
+                self.chat.fail_turn(error_message(error));
+                return ControlFlow::Continue(());
+            }
+            self.chat.note_agent(self.backend.pid());
+        }
         if let Err(error) = self
             .backend
             .prompt(self.state.turn, Prompt::from(&prompt))
@@ -2034,7 +2108,7 @@ impl<B: Backend> Running<'_, B> {
                 return self.switch_account(account, moved).await;
             }
             ChatCommand::SetPermissionMode { mode, reply } => {
-                self.set_permission_mode(mode, reply).await
+                self.set_permission_mode(mode, vec![reply]).await
             }
             ChatCommand::SetConfig {
                 config_id,
@@ -2382,7 +2456,7 @@ impl<B: Backend> Running<'_, B> {
     async fn set_permission_mode(
         &mut self,
         mode: PermissionMode,
-        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+        replies: Vec<tokio::sync::oneshot::Sender<Result<(), String>>>,
     ) {
         let result = if self.chat.prompted() {
             Err("Stop the current turn before changing permissions".into())
@@ -2390,9 +2464,12 @@ impl<B: Backend> Running<'_, B> {
             self.backend.set_permission_mode(mode).await
         };
         if result.is_ok() {
+            self.chat.note_agent(self.backend.pid());
             self.chat.set_permission_mode(mode);
         }
-        let _ = reply.send(result);
+        for reply in replies {
+            let _ = reply.send(result.clone());
+        }
     }
 
     async fn set_config(

@@ -348,7 +348,21 @@ calls! { core, client, method, params;
     "recentChats" = RecentChats: Watch => super::chat_search::recent_chats(&core, params).await?,
     "setAgentDefaults" = SetAgentDefaults: Owner => workspace::set_defaults(&core, params).await?,
     "createAgent": Owner, counted => answer(workspace::create_agent(&core, parse(params)?)?),
-    "updateAgent" = UpdateAgent: Owner => workspace::update_agent(&core, params)?,
+    "updateAgent" = UpdateAgent: Owner => {
+        let mode_changed = params.patch.permission_mode;
+        if let Some(mode) = mode_changed {
+            if let sikemux_drivers::policy::YoloDecision::Denied { reason } =
+                super::yolo_policy::enforce_mode_switch(&core, &params.agent_id, mode)
+            {
+                return Err(CoreError::from(reason));
+            }
+        }
+        let updated = workspace::update_agent(&core, params)?;
+        if mode_changed.is_some() {
+            core.changed(What::ViewNow);
+        }
+        updated
+    },
     "moveAgentToProject" = MoveAgentToProject: Owner, counted => super::move_agent::move_agent(&core, params).await?,
     "moveAgentToFolder" = MoveAgentToFolder: Owner => super::move_agent::move_to_folder(&core, params).await?,
     "closeAgents" = CloseAgents: Owner => {

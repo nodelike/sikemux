@@ -204,6 +204,36 @@ impl Workbench {
             Update::Chat(agent, news) => {
                 match news {
                     ChatNews::Found { asked, found } => self.found(&agent, asked, found, cx),
+                    ChatNews::ModeSettled {
+                        generation,
+                        mode,
+                        error,
+                    } => {
+                        let current_gen = self
+                            .chats
+                            .optimistic_modes
+                            .get(&agent)
+                            .map(|opt| opt.generation);
+                        if current_gen != Some(generation) {
+                            return;
+                        }
+                        if let Some(error) = error {
+                            self.chats.optimistic_modes.remove(&agent);
+                            self.redraw_composer(&agent, cx);
+                            self.parts.redraw_set(PartSet::AGENTS, cx);
+                            self.notify(toast::error(error), cx);
+                            return;
+                        }
+                        if self.authoritative_permission_mode(&agent) == Some(mode) {
+                            self.chats.optimistic_modes.remove(&agent);
+                        } else if let Some(opt) = self.chats.optimistic_modes.get_mut(&agent) {
+                            opt.in_flight = false;
+                            opt.settled_at = Some(std::time::Instant::now());
+                        }
+                        self.redraw_composer(&agent, cx);
+                        self.parts.redraw_set(PartSet::AGENTS, cx);
+                        return;
+                    }
                     news => match self.chats.open.get_mut(&agent) {
                         Some(chat) => {
                             let was_running = chat.running();
@@ -215,6 +245,7 @@ impl Workbench {
                         None => return self.chat_arrives(agent, news),
                     },
                 }
+                self.reconcile_optimistic_mode(&agent);
                 if self.chats.finds.contains_key(&agent) {
                     self.find_once_attached(agent.clone(), None, cx);
                 }
@@ -563,6 +594,26 @@ impl Workbench {
                     crate::project_repos::attached_moved(&shown.workspace, &view.workspace, folder)
                 },
             );
+        let mode_changed_agents: Vec<String> = self
+            .view_at(&place)
+            .map(|shown| {
+                view.workspace
+                    .agents
+                    .iter()
+                    .filter(|next_agent| {
+                        shown
+                            .workspace
+                            .agents
+                            .iter()
+                            .find(|prev_agent| prev_agent.id == next_agent.id)
+                            .is_some_and(|prev_agent| {
+                                prev_agent.permission_mode != next_agent.permission_mode
+                            })
+                    })
+                    .map(|agent| agent.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         match &place {
             Place::This => {
                 let voice_call = view.voice_call.clone();
@@ -586,6 +637,15 @@ impl Workbench {
             }
         }
         dirty |= self.reconcile_optimistic_front(&place, &view, cx);
+        let optimistic_ids: Vec<String> = self.chats.optimistic_modes.keys().cloned().collect();
+        for id in optimistic_ids {
+            if self.reconcile_optimistic_mode(&id) {
+                self.redraw_composer(&id, cx);
+            }
+        }
+        for id in mode_changed_agents {
+            self.redraw_composer(&id, cx);
+        }
         if repos_moved {
             self.follow_attached(cx);
         }

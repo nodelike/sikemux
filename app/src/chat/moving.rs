@@ -181,14 +181,15 @@ impl Workbench {
 
     /// Lets the agent of the tab in front, or of its desk, act without asking, or has it ask
     /// again, wherever the keys are.
-    pub fn toggle_yolo_in_front(&self) {
+    pub fn toggle_yolo_in_front(&mut self, cx: &mut Context<Self>) {
         let Some(tab) = self.tab() else {
             return;
         };
         let agent = (self.chat_in(tab))
-            .or_else(|| crate::tabs::shows(tab, sikemux_view::layout::PaneKind::Desk));
+            .or_else(|| crate::tabs::shows(tab, sikemux_view::layout::PaneKind::Desk))
+            .cloned();
         if let Some(agent) = agent {
-            self.toggle_yolo(agent);
+            self.toggle_yolo(&agent, cx);
         }
     }
 
@@ -229,7 +230,7 @@ impl Workbench {
     }
 
     /// Lets `agent` run without asking, or has it ask again, when its kind of agent can.
-    pub fn toggle_yolo(&self, agent: &str) {
+    pub fn toggle_yolo(&mut self, agent: &str, cx: &mut Context<Self>) {
         let Some(saved) = self.saved_agent(agent) else {
             return;
         };
@@ -239,15 +240,18 @@ impl Workbench {
         if !kind.can_skip_asking(self.in_terminal(agent)) {
             return;
         }
+        let current = self
+            .effective_permission_mode(agent)
+            .unwrap_or(saved.permission_mode);
         let auto_by_default = kind.auto
             && self
                 .this_view()
                 .is_some_and(|view| view.workspace.permission_mode == PermissionMode::Auto);
-        let mode = match saved.permission_mode {
+        let mode = match current {
             PermissionMode::Bypass if auto_by_default => PermissionMode::Auto,
             PermissionMode::Bypass => PermissionMode::WorkspaceWrite,
             _ => PermissionMode::Bypass,
         };
-        self.switch_mode(agent, mode);
+        self.switch_mode(agent, mode, cx);
     }
 }

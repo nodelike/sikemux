@@ -551,18 +551,29 @@ pub(super) async fn run(
                 client.answer::<ask::AcpStop>(request_id, Ok(()));
             }
             Request::AcpSetPermissionMode(ask::AcpSetPermissionMode { agent_id, mode }) => {
-                sikemux_base::runtime::spawn_task(async move {
-                    let result =
-                        match super::yolo_policy::enforce_mode_switch(&core, &agent_id, mode) {
-                            sikemux_drivers::policy::YoloDecision::Allowed => {
-                                chat::set_permission_mode(&core, &agent_id, mode).await
-                            }
-                            sikemux_drivers::policy::YoloDecision::Denied { reason } => {
-                                Err(CoreError::from(reason))
-                            }
-                        };
-                    client.answer::<ask::AcpSetPermissionMode>(request_id, result);
-                });
+                let pending = match super::yolo_policy::enforce_mode_switch(&core, &agent_id, mode)
+                {
+                    sikemux_drivers::policy::YoloDecision::Allowed => {
+                        chat::start_permission_mode_switch(&core, &agent_id, mode)
+                    }
+                    sikemux_drivers::policy::YoloDecision::Denied { reason } => {
+                        Err(CoreError::from(reason))
+                    }
+                };
+                match pending {
+                    Ok(chat::PendingPermissionMode::Done(result)) => {
+                        client.answer::<ask::AcpSetPermissionMode>(request_id, result);
+                    }
+                    Ok(pending @ chat::PendingPermissionMode::Waiting { .. }) => {
+                        sikemux_base::runtime::spawn_task(async move {
+                            let result = pending.finish().await;
+                            client.answer::<ask::AcpSetPermissionMode>(request_id, result);
+                        });
+                    }
+                    Err(error) => {
+                        client.answer::<ask::AcpSetPermissionMode>(request_id, Err(error));
+                    }
+                }
             }
             Request::RemoteStatus => {
                 let status = Box::new(core.remote().status());

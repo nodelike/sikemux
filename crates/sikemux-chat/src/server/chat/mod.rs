@@ -41,7 +41,7 @@ use sikemux_view::chat::{SignInMethod, StopReason};
 use sikemux_view::questions::QuestionChoice;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -348,6 +348,18 @@ pub struct Origin {
     pub launcher: Option<String>,
 }
 
+pub(crate) struct ChangingModeGuard {
+    chat: Arc<Chat>,
+}
+
+impl Drop for ChangingModeGuard {
+    fn drop(&mut self) {
+        if self.chat.changing_mode_count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.chat.feed.set_changing_mode(false);
+        }
+    }
+}
+
 pub struct Chat {
     /// How the chat was first started. Its agent, provider and folder never
     /// change; the rest can, and [`Chat::current_launch`] has it as it is now.
@@ -426,6 +438,7 @@ pub struct Chat {
     pub rotation: rotation::State,
     streamed_at: AtomicU64,
     seen_mem_rev: AtomicU64,
+    changing_mode_count: AtomicUsize,
     open_tools: Mutex<HashSet<String>>,
     #[cfg(test)]
     network_retry_policy: Mutex<Option<native::NetworkRetryPolicy>>,
@@ -481,6 +494,7 @@ impl Chat {
             rotation: Default::default(),
             streamed_at: AtomicU64::new(0),
             seen_mem_rev: AtomicU64::new(0),
+            changing_mode_count: AtomicUsize::new(0),
             open_tools: Mutex::default(),
             #[cfg(test)]
             network_retry_policy: Mutex::new(None),
@@ -1368,13 +1382,22 @@ impl Chat {
         self.feed.permission_mode() == PermissionMode::Auto
     }
 
+    pub(crate) fn begin_changing_mode(self: &Arc<Self>) -> ChangingModeGuard {
+        if self.changing_mode_count.fetch_add(1, Ordering::AcqRel) == 0 {
+            self.feed.set_changing_mode(true);
+        }
+        ChangingModeGuard {
+            chat: Arc::clone(self),
+        }
+    }
+
     pub fn set_permission_mode(&self, mode: PermissionMode) {
         self.feed.set_permission_mode(mode);
         self.current.locked().permission_mode = mode;
         if let Some(core) = self.core.upgrade() {
             core.workspaces()
                 .sync_agent_permission_mode(self.agent_id(), mode);
-            core.changed(What::View);
+            core.changed(What::ViewNow);
         }
     }
 

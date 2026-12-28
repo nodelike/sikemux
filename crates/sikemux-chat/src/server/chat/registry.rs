@@ -798,6 +798,7 @@ impl Chats {
                 rotation: Default::default(),
                 streamed_at: AtomicU64::new(0),
                 seen_mem_rev: AtomicU64::new(0),
+                changing_mode_count: AtomicUsize::new(0),
                 open_tools: Mutex::default(),
                 #[cfg(test)]
                 network_retry_policy: Mutex::new(None),

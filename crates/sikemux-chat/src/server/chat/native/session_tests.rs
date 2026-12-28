@@ -2958,3 +2958,213 @@ async fn rebind_awaits_backend_stop_before_resuming_same_thread() {
     let _ = task.await;
     ACTIVE_WRITER_HELD.store(false, Ordering::Release);
 }
+
+#[tokio::test]
+async fn rapid_permission_mode_switches_coalesce_and_sync_before_prompt() {
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    static LOG: std::sync::OnceLock<Arc<StdMutex<Vec<String>>>> = std::sync::OnceLock::new();
+    let log = LOG
+        .get_or_init(|| Arc::new(StdMutex::new(Vec::new())))
+        .clone();
+    log.lock().unwrap().clear();
+
+    struct DeferredModeBackend {
+        sink: Sink,
+        launched: PermissionMode,
+        requested: PermissionMode,
+    }
+
+    impl Backend for DeferredModeBackend {
+        type Reply = Value;
+
+        async fn start(
+            launch: &ChatLaunch,
+            _brief: Option<&str>,
+            sink: Sink,
+        ) -> Result<(Self, Opened), String> {
+            Ok((
+                Self {
+                    sink,
+                    launched: launch.permission_mode,
+                    requested: launch.permission_mode,
+                },
+                Opened {
+                    session_id: "ses-mode".to_owned(),
+                    capabilities: json!({}),
+                    setup: json!({}),
+                },
+            ))
+        }
+
+        async fn prompt(&mut self, turn: u64, _prompt: Prompt) -> Result<(), String> {
+            let log = LOG.get().unwrap();
+            log.lock()
+                .unwrap()
+                .push(format!("prompt:{:?}:{:?}", self.launched, self.requested));
+            self.sink.end_turn(
+                turn,
+                TurnEnd::Completed(json!({ "stopReason": "end_turn" })),
+            );
+            Ok(())
+        }
+
+        fn steer(
+            &mut self,
+            _prompt: Prompt,
+        ) -> impl std::future::Future<Output = Result<Steered, String>> + Send + 'static {
+            std::future::ready(Ok(Steered::PromptRequired))
+        }
+
+        async fn cancel(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn set_permission_mode(&mut self, mode: PermissionMode) -> Result<(), String> {
+            self.requested = mode;
+            LOG.get()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .push(format!("set:{mode:?}"));
+            Ok(())
+        }
+
+        fn needs_permission_sync(&self) -> bool {
+            self.launched != self.requested
+        }
+
+        async fn sync_permission_mode(&mut self) -> Result<(), String> {
+            self.launched = self.requested;
+            LOG.get()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .push(format!("sync:{:?}", self.launched));
+            Ok(())
+        }
+
+        async fn set_config(&mut self, _config_id: &str, _value: &str) -> Result<Value, String> {
+            Ok(Value::Null)
+        }
+
+        async fn stop_task(&mut self, _task_id: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn rewind(&mut self, _message_id: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+
+        async fn closed(&self) -> String {
+            std::future::pending().await
+        }
+
+        fn pid(&self) -> u32 {
+            42
+        }
+
+        async fn release(self) -> Result<(Value, Released), String> {
+            Err("unused".into())
+        }
+
+        fn adopt(
+            _launch: &ChatLaunch,
+            _sink: Sink,
+            _state: Value,
+            _agent: (Process, Writer, Lines),
+        ) -> Result<Self, String> {
+            Err("unused".into())
+        }
+
+        fn responder(&self, _reply: Self::Reply) -> Respond {
+            Box::new(|_| {})
+        }
+    }
+
+    let mut launch = antigravity_launch();
+    launch.permission_mode = PermissionMode::WorkspaceWrite;
+    let (chat, mut rx) = Chat::for_test(launch.clone(), true);
+
+    // Enqueue 3 rapid toggles BEFORE the session consumes commands: they must coalesce to
+    // a single backend.set_permission_mode(Bypass) call and reply to all 3 callers.
+    let (tx1, rx1) = tokio::sync::oneshot::channel();
+    let (tx2, rx2) = tokio::sync::oneshot::channel();
+    let (tx3, rx3) = tokio::sync::oneshot::channel();
+    chat.send(ChatCommand::SetPermissionMode {
+        mode: PermissionMode::Bypass,
+        reply: tx1,
+    })
+    .unwrap();
+    chat.send(ChatCommand::SetPermissionMode {
+        mode: PermissionMode::WorkspaceWrite,
+        reply: tx2,
+    })
+    .unwrap();
+    chat.send(ChatCommand::SetPermissionMode {
+        mode: PermissionMode::Bypass,
+        reply: tx3,
+    })
+    .unwrap();
+
+    let runner = tokio::spawn({
+        let chat = chat.clone();
+        async move {
+            run::<DeferredModeBackend>(
+                chat,
+                launch,
+                &mut rx,
+                Begin::Start {
+                    rebind: None,
+                    notice: None,
+                },
+            )
+            .await
+        }
+    });
+
+    rx1.await.unwrap().expect("r1");
+    rx2.await.unwrap().expect("r2");
+    rx3.await.unwrap().expect("r3");
+    assert_eq!(chat.feed.permission_mode(), PermissionMode::Bypass);
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec!["set:Bypass".to_owned()],
+        "rapid queued toggles must coalesce into one backend call without inline sync"
+    );
+
+    // Sending a prompt immediately (before the 350ms idle sync debounce) must flush
+    // sync_permission_mode BEFORE backend.prompt executes.
+    chat.send(ChatCommand::Prompt {
+        message_id: Some("m1".into()),
+        text: "go".into(),
+        paths: Vec::new(),
+        context: Vec::new(),
+        shown: false,
+        whose: Whose::of(true),
+    })
+    .unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if log.lock().unwrap().iter().any(|e| e.starts_with("prompt:")) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("prompt ran");
+
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            "set:Bypass".to_owned(),
+            "sync:Bypass".to_owned(),
+            "prompt:Bypass:Bypass".to_owned(),
+        ]
+    );
+
+    runner.abort();
+    let _ = runner.await;
+}

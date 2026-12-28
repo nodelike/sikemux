@@ -1120,7 +1120,7 @@ impl Workbench {
                 Own::Fork => self.fork_chat(agent, cx),
                 Own::Yolo => {
                     crate::keymap::count(crate::workbench::actions::ToggleYolo::ID.name(), cx);
-                    self.toggle_yolo(agent)
+                    self.toggle_yolo(agent, cx)
                 }
             }
             return self.redraw_composer(agent, cx);

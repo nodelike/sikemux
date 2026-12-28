@@ -26,7 +26,6 @@ use crate::core::ChatAsk;
 use crate::ui::list_picker::{Choose, Close, Next, Previous};
 use crate::worktrees::switch::Switch;
 use sikemux_calls::workspace::AgentPatch;
-use sikemux_calls::workspace::UpdateAgentParams;
 
 /// Puts `text` at the end of the draft after a blank line, keeping what it holds, chips
 /// and all, with the caret after it.
@@ -913,11 +912,11 @@ pub(super) fn composer(
     if model.is_some() || effort.is_some() {
         composer = composer.pickers(model, effort, pick.clone());
     }
-    let mode = (head.map(|head| head.permission_mode))
-        .or_else(|| saved.map(|saved| saved.permission_mode))
+    let mode = bench
+        .effective_permission_mode(&agent.id)
         .filter(|_| kind.is_some_and(|kind| kind.bypass));
     if let Some(mode) = mode {
-        let held = head.is_some_and(|head| head.changing_mode || !head.permissions.is_empty());
+        let held = head.is_some_and(|head| !head.permissions.is_empty());
         let agent = agent.id.clone();
         let offered = [
             Some(PermissionMode::WorkspaceWrite),
@@ -930,7 +929,7 @@ pub(super) fn composer(
             offered: offered.into_iter().flatten().collect(),
             held,
             pick: Rc::new(move |chosen, _, cx| {
-                this.update(cx, |bench, _| bench.switch_mode(&agent, chosen))
+                this.update(cx, |bench, cx| bench.switch_mode(&agent, chosen, cx))
                     .ok();
             }),
             work: head
@@ -1916,19 +1915,62 @@ impl Workbench {
         }
     }
 
-    /// Whether the agent asks before it acts, kept for its next session and changed in the one running.
-    pub fn switch_mode(&self, agent: &str, mode: PermissionMode) {
-        self.chat_target(agent)
-            .call_typed::<call::UpdateAgent>(UpdateAgentParams::new(
-                agent,
-                AgentPatch {
-                    permission_mode: Some(mode),
-                    ..AgentPatch::default()
-                },
-            ));
+    /// The live permission mode shown in the composer and menus: optimistic user
+    /// selection first, then running chat head, then persisted workspace agent.
+    pub(crate) fn effective_permission_mode(&self, agent: &str) -> Option<PermissionMode> {
+        if let Some(opt) = self.chats.optimistic_modes.get(agent) {
+            return Some(opt.mode);
+        }
+        self.authoritative_permission_mode(agent)
+    }
+
+    pub(crate) fn authoritative_permission_mode(&self, agent: &str) -> Option<PermissionMode> {
+        self.chats
+            .open
+            .get(agent)
+            .and_then(|chat| chat.state.as_ref())
+            .map(|head| head.permission_mode)
+            .or_else(|| self.saved_agent(agent).map(|saved| saved.permission_mode))
+    }
+
+    pub(crate) fn reconcile_optimistic_mode(&mut self, agent: &str) -> bool {
+        let Some(opt) = self.chats.optimistic_modes.get(agent).copied() else {
+            return false;
+        };
+        if opt.in_flight {
+            return false;
+        }
+        let confirmed = self.authoritative_permission_mode(agent) == Some(opt.mode);
+        let expired = opt
+            .settled_at
+            .is_some_and(|at| at.elapsed() >= std::time::Duration::from_secs(2));
+        if confirmed || expired {
+            self.chats.optimistic_modes.remove(agent);
+            return true;
+        }
+        false
+    }
+
+    /// Whether the agent asks before it acts, flipped optimistically in UI and
+    /// reconciled with the core in strict per-agent click order.
+    pub fn switch_mode(&mut self, agent: &str, mode: PermissionMode, cx: &mut Context<Self>) {
+        self.chats.mode_generation = self.chats.mode_generation.wrapping_add(1);
+        let generation = self.chats.mode_generation;
+        self.chats.optimistic_modes.insert(
+            agent.to_owned(),
+            crate::chat::OptimisticMode {
+                mode,
+                generation,
+                in_flight: true,
+                settled_at: None,
+            },
+        );
+        self.redraw_composer(agent, cx);
+        self.parts.redraw_set(crate::workbench::PartSet::AGENTS, cx);
         self.ask_chat(ChatAsk::Mode {
             agent: agent.to_owned(),
             mode,
+            generation,
         });
     }
 }
