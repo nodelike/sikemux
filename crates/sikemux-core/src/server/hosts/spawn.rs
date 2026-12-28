@@ -1139,9 +1139,12 @@ fn account_here(core: &Core, cli: &str, model: Option<&str>) -> Result<Option<St
     };
     let is_unpaid = |launcher: &crate::server::workspace::Launcher| {
         let config_path = launcher.agent.config_path.as_deref();
+        let is_api_key =
+            crate::agent_accounts::is_api_key_account(cli, config_path, launcher.status.as_ref());
         crate::agent_accounts::unpaid::is_unpaid(cli, config_path)
-            || usage::last_reading(cli, config_path)
-                .is_some_and(|reading| reading.usage.is_subscription_inactive())
+            || (!is_api_key
+                && usage::last_reading(cli, config_path)
+                    .is_some_and(|reading| reading.usage.is_subscription_inactive()))
     };
     let startable: Vec<_> = (of_cli.iter())
         .filter(|launcher| {
@@ -1305,9 +1308,15 @@ fn can_start_here(core: &Core, cli: &str) -> String {
         .filter(|launcher| {
             let config_path = launcher.agent.config_path.as_deref();
             let provider = &launcher.agent.provider;
+            let is_api_key = crate::agent_accounts::is_api_key_account(
+                provider,
+                config_path,
+                launcher.status.as_ref(),
+            );
             !crate::agent_accounts::unpaid::is_unpaid(provider, config_path)
-                && !usage::last_reading(provider, config_path)
-                    .is_some_and(|reading| reading.usage.is_subscription_inactive())
+                && (is_api_key
+                    || !usage::last_reading(provider, config_path)
+                        .is_some_and(|reading| reading.usage.is_subscription_inactive()))
                 && !crate::agent_accounts::is_unpaid_free_plan(
                     provider,
                     config_path,

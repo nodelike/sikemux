@@ -23,6 +23,14 @@ pub const SUBSCRIPTION_EXPIRED: &str = "Subscription has ended";
 pub const ACCOUNT_NEEDS_VERIFICATION: &str = "Account needs Google verification";
 pub const LICENSE_REQUIRED: &str = "Account has no valid license";
 
+/// Whether an account auth method or kind represents direct API-key billing (`apiKey` / `api_key`).
+pub fn is_api_key_auth(kind: Option<&str>) -> bool {
+    let Some(kind) = kind.map(str::trim).filter(|kind| !kind.is_empty()) else {
+        return false;
+    };
+    kind.eq_ignore_ascii_case("apikey") || kind.eq_ignore_ascii_case("api_key")
+}
+
 /// Whether `plan` names an unpaid Free tier for a subscription-gated provider (`codex`, `claude`).
 pub fn is_unpaid_free_plan_tier(provider: &str, plan: Option<&str>) -> bool {
     if !matches!(provider, "codex" | "claude") {
@@ -454,7 +462,7 @@ impl AccountStatus {
 
     /// Whether this sign-in is on an unpaid Free tier rather than a paid subscription or API key.
     pub fn is_unpaid_free_plan(&self, provider: &str) -> bool {
-        self.method.as_deref() != Some("apiKey")
+        !is_api_key_auth(self.method.as_deref())
             && is_unpaid_free_plan_tier(provider, self.plan.as_deref())
     }
 }
@@ -689,10 +697,18 @@ impl Usage {
     /// Whether this reading is for a Free-tier subscription account with no paid plan
     /// (such as ChatGPT Free on Codex).
     pub fn is_unpaid_free_plan(&self) -> bool {
-        is_unpaid_free_plan_tier(
-            &self.provider,
-            self.plan.as_deref().or(self.tier.as_deref()),
-        )
+        let plan = self
+            .plan
+            .as_deref()
+            .map(str::trim)
+            .filter(|plan| !plan.is_empty())
+            .or_else(|| {
+                self.tier
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|tier| !tier.is_empty())
+            });
+        is_unpaid_free_plan_tier(&self.provider, plan)
     }
 
     /// Whether every deciding window in this reading has already passed its reset time.

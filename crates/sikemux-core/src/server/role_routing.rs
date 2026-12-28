@@ -838,15 +838,19 @@ fn launcher_for_profile<'a>(
         })
 }
 
-fn pick_launcher_for_role(core: &Core, cwd: &Path, resolved: &ResolvedRole) -> Option<String> {
+pub(crate) fn pick_launcher_for_role(
+    core: &Core,
+    cwd: &Path,
+    resolved: &ResolvedRole,
+) -> Option<String> {
     let cli = resolved.cli.as_str();
     let launchers = core.workspaces().chat_launchers();
     let startable: Vec<&Launcher> = launchers
         .iter()
         .filter(|launcher| {
             launcher.agent.provider == cli
-                && !launcher_unpaid(launcher)
-                && !launcher_free_plan(launcher)
+                && (resolved.provider.is_some()
+                    || (!launcher_unpaid(launcher) && !launcher_free_plan(launcher)))
                 && launcher.refusal().is_none()
                 && still_there(launcher).is_ok()
         })

@@ -99,6 +99,38 @@ pub fn profile_signed_in(provider: &str, profile: &Profile) -> bool {
     }
 }
 
+/// Whether an account is authenticated via direct API key (rather than a subscription plan).
+pub fn is_api_key_account(
+    provider: &str,
+    config_path: Option<&str>,
+    launcher_status: Option<&status::AgentStatus>,
+) -> bool {
+    if matches!(
+        launcher_status,
+        Some(status::AgentStatus::Ready { account })
+            if sikemux_view::agent_accounts::is_api_key_auth(account.as_deref())
+    ) {
+        return true;
+    }
+    let Some((checked, _)) = status::known(provider, config_path) else {
+        return false;
+    };
+    if matches!(
+        &checked.status,
+        status::AgentStatus::Ready { account }
+            if sikemux_view::agent_accounts::is_api_key_auth(account.as_deref())
+    ) {
+        return true;
+    }
+    checked
+        .account
+        .as_ref()
+        .and_then(|res| res.as_ref().ok())
+        .is_some_and(|account| {
+            sikemux_view::agent_accounts::is_api_key_auth(account.method.as_deref())
+        })
+}
+
 /// Whether an account is signed into an unpaid Free tier (no paid subscription and no API key),
 /// such as a ChatGPT Free account on Codex.
 pub fn is_unpaid_free_plan(
@@ -109,15 +141,7 @@ pub fn is_unpaid_free_plan(
     if !matches!(provider, "codex" | "claude") {
         return false;
     }
-    if matches!(
-        launcher_status,
-        Some(status::AgentStatus::Ready { account: Some(kind) }) if kind == "apiKey"
-    ) {
-        return false;
-    }
-    let known = status::known(provider, config_path)
-        .and_then(|(checked, _)| checked.account.and_then(Result::ok));
-    if known.as_ref().and_then(|account| account.method.as_deref()) == Some("apiKey") {
+    if is_api_key_account(provider, config_path, launcher_status) {
         return false;
     }
     if let Some(reading) = usage::last_reading(provider, config_path) {
@@ -125,13 +149,22 @@ pub fn is_unpaid_free_plan(
             .usage
             .plan
             .as_deref()
-            .or(reading.usage.tier.as_deref());
+            .map(str::trim)
+            .filter(|plan| !plan.is_empty())
+            .or_else(|| {
+                reading
+                    .usage
+                    .tier
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|tier| !tier.is_empty())
+            });
         if plan.is_some() {
             return sikemux_view::agent_accounts::is_unpaid_free_plan_tier(provider, plan);
         }
     }
-    known
-        .as_ref()
+    status::known(provider, config_path)
+        .and_then(|(checked, _)| checked.account.and_then(Result::ok))
         .is_some_and(|account| account.is_unpaid_free_plan(provider))
 }
 

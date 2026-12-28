@@ -180,6 +180,35 @@ pub fn switches_at_limit(chat: &Chat) -> bool {
     })
 }
 
+fn eligible_fallbacks<'a>(
+    book: Option<&sikemux_view::agent_accounts::Book>,
+    provider: &str,
+    launch: &'a ChatLaunch,
+    exhausted: &[String],
+    person: bool,
+    now: u64,
+) -> Vec<&'a ChatAccount> {
+    (launch.fallbacks.iter())
+        .filter(|fallback| {
+            let env = &on_account(provider, launch, fallback).env;
+            let named = crate::launch::named_account(provider, env);
+            !exhausted.contains(&fallback.id)
+                && book.is_none_or(|book| book.allowed_in(&launch.cwd, &fallback.id))
+                && sign_in::signed_in(provider, env) != Some(SignIn::SignedOut)
+                && !unpaid::is_unpaid(provider, named)
+                && !crate::agent_accounts::is_unpaid_free_plan(provider, named, None)
+                && (crate::agent_accounts::is_api_key_account(provider, named, None)
+                    || !usage::last_reading(provider, named).is_some_and(|reading| {
+                        let placing = allocate::Chat {
+                            model: launch.model.as_deref(),
+                            person,
+                        };
+                        allocate::full(&reading.usage, placing, now)
+                    }))
+        })
+        .collect()
+}
+
 /// The account to move to that is signed in, paid for and not known to be full for the chat:
 /// of those, the one next in line, else the first. `person` when the chat answers the person's
 /// own message, which may use the last tenth agents leave them.
@@ -195,25 +224,7 @@ pub fn next_account<'a>(
         .upgrade()
         .and_then(|core| core.workspaces().accounts());
     let now = epoch_ms();
-    let open: Vec<&ChatAccount> = (launch.fallbacks.iter())
-        .filter(|fallback| {
-            let env = &on_account(provider, launch, fallback).env;
-            !exhausted.contains(&fallback.id)
-                && book
-                    .as_ref()
-                    .is_none_or(|book| book.allowed_in(&launch.cwd, &fallback.id))
-                && sign_in::signed_in(provider, env) != Some(SignIn::SignedOut)
-                && !unpaid::is_unpaid(provider, crate::launch::named_account(provider, env))
-                && !usage::last_reading(provider, crate::launch::named_account(provider, env))
-                    .is_some_and(|reading| {
-                        let placing = allocate::Chat {
-                            model: launch.model.as_deref(),
-                            person,
-                        };
-                        allocate::full(&reading.usage, placing, now)
-                    })
-        })
-        .collect();
+    let open = eligible_fallbacks(book.as_ref(), provider, launch, exhausted, person, now);
     let placed = chat.core.upgrade().and_then(|core| {
         (core.chat_above().account_with_room)(&core, provider, launch, person, &|profile| {
             open.iter().any(|fallback| fallback.id == profile)
@@ -313,5 +324,140 @@ mod tests {
             moved_back_to_added.env.get(file_store).map(String::as_str),
             Some("1")
         );
+    }
+
+    #[test]
+    fn eligible_fallbacks_skips_free_codex_and_keeps_paid_or_api_key_siblings() {
+        use crate::agent_accounts::status::{self, AgentStatus};
+        use crate::agent_accounts::usage::{Usage, UsageWindow};
+
+        let var = crate::launch::account_variable("codex").expect("codex account env var");
+        let free_dir = tempfile::tempdir().expect("free codex dir");
+        let pro_dir = tempfile::tempdir().expect("pro codex dir");
+        let api_dir = tempfile::tempdir().expect("api codex dir");
+        let free_path = free_dir.path().to_str().unwrap().to_owned();
+        let pro_path = pro_dir.path().to_str().unwrap().to_owned();
+        let api_path = api_dir.path().to_str().unwrap().to_owned();
+        std::fs::write(
+            free_dir.path().join("auth.json"),
+            r#"{"auth_mode":"chatgpt","tokens":{"account_id":"acct-free"}}"#,
+        )
+        .expect("write free auth.json");
+        std::fs::write(
+            pro_dir.path().join("auth.json"),
+            r#"{"auth_mode":"chatgpt","tokens":{"account_id":"acct-pro"}}"#,
+        )
+        .expect("write pro auth.json");
+        std::fs::write(
+            api_dir.path().join("auth.json"),
+            r#"{"OPENAI_API_KEY":"sk-test","tokens":null}"#,
+        )
+        .expect("write api auth.json");
+
+        usage::remember(
+            "codex",
+            Some(&free_path),
+            Usage {
+                provider: "codex".into(),
+                plan: Some("free".into()),
+                tier: Some("Free".into()),
+                windows: vec![UsageWindow {
+                    label: "30d".into(),
+                    scope: None,
+                    used_percent: 0.0,
+                    resets_at: None,
+                    window_minutes: Some(43_200),
+                }],
+                unavailable_reason: None,
+                resets: None,
+                light: false,
+            },
+        );
+        usage::remember(
+            "codex",
+            Some(&pro_path),
+            Usage {
+                provider: "codex".into(),
+                plan: Some("pro".into()),
+                tier: Some("Pro".into()),
+                windows: vec![UsageWindow {
+                    label: "5h".into(),
+                    scope: None,
+                    used_percent: 20.0,
+                    resets_at: None,
+                    window_minutes: Some(300),
+                }],
+                unavailable_reason: None,
+                resets: None,
+                light: false,
+            },
+        );
+        usage::remember(
+            "codex",
+            Some(&api_path),
+            Usage {
+                provider: "codex".into(),
+                plan: Some("free".into()),
+                tier: Some("Free".into()),
+                windows: vec![UsageWindow {
+                    label: "30d".into(),
+                    scope: None,
+                    used_percent: 100.0,
+                    resets_at: None,
+                    window_minutes: Some(43_200),
+                }],
+                unavailable_reason: None,
+                resets: None,
+                light: false,
+            },
+        );
+        status::remember(
+            "codex",
+            Some(&api_path),
+            AgentStatus::Ready {
+                account: Some("apiKey".into()),
+            },
+        );
+
+        let free_acct = ChatAccount {
+            id: "codex-free".into(),
+            label: "Codex Free".into(),
+            env: BTreeMap::from([(var.to_owned(), free_path.clone())]),
+        };
+        let pro_acct = ChatAccount {
+            id: "codex-pro".into(),
+            label: "Codex Pro".into(),
+            env: BTreeMap::from([(var.to_owned(), pro_path.clone())]),
+        };
+        let api_acct = ChatAccount {
+            id: "codex-api".into(),
+            label: "Codex API".into(),
+            env: BTreeMap::from([(var.to_owned(), api_path.clone())]),
+        };
+        let launch = ChatLaunch {
+            agent_id: "agent-codex".into(),
+            provider: "codex".into(),
+            program: PathBuf::from("/usr/bin/true"),
+            args: Vec::new(),
+            cwd: PathBuf::from("/tmp"),
+            env: BTreeMap::new(),
+            mcp_servers: Vec::new(),
+            permission_mode: PermissionMode::Auto,
+            resume_id: Some("conv-1".into()),
+            model: Some("gpt-6-astra".into()),
+            model_provider: None,
+            effort: None,
+            account: None,
+            fallbacks: vec![free_acct, pro_acct, api_acct],
+        };
+
+        let open = eligible_fallbacks(None, "codex", &launch, &[], false, epoch_ms());
+        let ids: Vec<&str> = open.iter().map(|acct| acct.id.as_str()).collect();
+        assert_eq!(ids, vec!["codex-pro", "codex-api"]);
+
+        usage::forget("codex", Some(&free_path));
+        usage::forget("codex", Some(&pro_path));
+        usage::forget("codex", Some(&api_path));
+        status::forget(Some("codex"), Some(&api_path));
     }
 }
