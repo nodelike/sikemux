@@ -684,10 +684,12 @@ fn vault_nav_blocks_percent_encoded_exfil_path_fragment_ip_literals_multitenant_
         )
         .is_ok());
 
-    // Percent-encoded and double-encoded Vault secrets in path, query, and fragment are blocked.
+    // Percent-encoded, double-encoded, triple-encoded, and >8-pass nested Vault secrets are blocked.
     for blocked_url in [
         "https://billing.vendor.example/invoices/Super%53ecretToken99%21",
         "https://billing.vendor.example/invoices/Super%2553ecretToken99%2521",
+        "https://billing.vendor.example/invoices/Super%252553ecretToken99%252521",
+        "https://billing.vendor.example/invoices/a%252525252525252541",
         "https://billing.vendor.example/invoices?q=Super%53ecretToken99%21",
         "https://billing.vendor.example/invoices#Super%53ecretToken99%21",
         // Vault blind-fill ref encoded in path/fragment.

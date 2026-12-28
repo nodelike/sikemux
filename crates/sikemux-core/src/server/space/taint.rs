@@ -1811,14 +1811,27 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn percent_decode_iterative(input: &str, plus_as_space: bool) -> String {
-    let first = percent_decode_once(input, plus_as_space);
-    let second = percent_decode_once(&first, false);
-    if second != first {
-        second
-    } else {
-        first
+const MAX_PERCENT_DECODE_PASSES: usize = 8;
+
+/// Decodes nested percent-encoding until fixpoint (bounded at `MAX_PERCENT_DECODE_PASSES`).
+/// Fails closed if the input still changes after the bound so deeply nested encoding cannot
+/// smuggle secrets past tainted-URL checks.
+fn percent_decode_iterative(input: &str, plus_as_space: bool) -> Result<String, String> {
+    let mut current = input.to_owned();
+    for pass in 0..MAX_PERCENT_DECODE_PASSES {
+        let next = percent_decode_once(&current, pass == 0 && plus_as_space);
+        if next == current {
+            return Ok(current);
+        }
+        current = next;
     }
+    if percent_decode_once(&current, false) != current {
+        return Err(
+            "Blocked tainted browser navigation: URL contains excessive nested percent-encoding."
+                .into(),
+        );
+    }
+    Ok(current)
 }
 
 fn has_secret_or_vault_payload(text: &str, vault_secret_tokens: &[String]) -> bool {
@@ -1832,7 +1845,7 @@ fn check_tainted_url_for_exfiltration(
     vault_secret_tokens: &[String],
 ) -> Result<(), String> {
     let path = parsed.path();
-    let decoded_path = percent_decode_iterative(path, false);
+    let decoded_path = percent_decode_iterative(path, false)?;
     if path.len() > MAX_VAULT_NAV_PATH_LEN || decoded_path.len() > MAX_VAULT_NAV_PATH_LEN {
         return Err(format!(
             "Blocked tainted browser navigation: URL path exceeds {MAX_VAULT_NAV_PATH_LEN} bytes while session is tainted."
@@ -1847,7 +1860,7 @@ fn check_tainted_url_for_exfiltration(
         );
     }
     for segment in path.split('/').filter(|seg| !seg.is_empty()) {
-        let decoded_seg = percent_decode_iterative(segment, false);
+        let decoded_seg = percent_decode_iterative(segment, false)?;
         if segment.len() > MAX_VAULT_NAV_PATH_SEGMENT_LEN
             || decoded_seg.len() > MAX_VAULT_NAV_PATH_SEGMENT_LEN
             || has_secret_or_vault_payload(segment, vault_secret_tokens)
@@ -1863,7 +1876,7 @@ fn check_tainted_url_for_exfiltration(
     }
 
     if let Some(fragment) = parsed.fragment() {
-        let decoded_fragment = percent_decode_iterative(fragment, true);
+        let decoded_fragment = percent_decode_iterative(fragment, true)?;
         if fragment.len() > MAX_VAULT_NAV_FRAGMENT_LEN
             || decoded_fragment.len() > MAX_VAULT_NAV_FRAGMENT_LEN
             || has_secret_or_vault_payload(fragment, vault_secret_tokens)
@@ -1880,8 +1893,8 @@ fn check_tainted_url_for_exfiltration(
         }
         for pair in fragment.split('&').filter(|part| !part.is_empty()) {
             let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
-            let key = percent_decode_iterative(raw_k, true);
-            let val = percent_decode_iterative(raw_v, true);
+            let key = percent_decode_iterative(raw_k, true)?;
+            let val = percent_decode_iterative(raw_v, true)?;
             if (!val.trim().is_empty() && is_secret_query_param_key(&key))
                 || contains_external_url_value(raw_v)
                 || contains_external_url_value(&val)
@@ -1898,7 +1911,7 @@ fn check_tainted_url_for_exfiltration(
     }
 
     if let Some(raw_query) = parsed.query() {
-        let decoded_query = percent_decode_iterative(raw_query, true);
+        let decoded_query = percent_decode_iterative(raw_query, true)?;
         if raw_query.len() > MAX_VAULT_NAV_QUERY_LEN
             || decoded_query.len() > MAX_VAULT_NAV_QUERY_LEN
         {
@@ -1922,8 +1935,8 @@ fn check_tainted_url_for_exfiltration(
                     "Blocked tainted browser navigation: URL carries more than {MAX_VAULT_NAV_QUERY_PARAMS} query parameters while session is tainted."
                 ));
             }
-            let decoded_key = percent_decode_iterative(&key, false);
-            let decoded_val = percent_decode_iterative(&value, false);
+            let decoded_key = percent_decode_iterative(&key, false)?;
+            let decoded_val = percent_decode_iterative(&value, false)?;
             if value.len() > MAX_VAULT_NAV_PARAM_VALUE_LEN
                 || decoded_val.len() > MAX_VAULT_NAV_PARAM_VALUE_LEN
             {

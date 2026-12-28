@@ -138,6 +138,11 @@ fn tab_redirect_policy_blocks_cross_origin_downgrade_ssrf_and_exfil_redirects() 
         "https://billing.vendor.example:8443/alt-port",
         "https://user:pass@billing.vendor.example/creds",
         "http://169.254.169.254/latest/meta-data/",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "https://localhost/admin",
+        "https://api.localhost/",
+        "http://[::1]/",
+        "https://[::1]/",
         "https://10.0.0.1/internal",
         "https://billing.vendor.example/oauth?redirect_uri=https://evil.example/steal",
         &format!("https://billing.vendor.example/cb?data={}", "x".repeat(300)),
@@ -148,6 +153,48 @@ fn tab_redirect_policy_blocks_cross_origin_downgrade_ssrf_and_exfil_redirects() 
             "expected redirect target `{blocked}` to be blocked"
         );
     }
+
+    // IPv4-mapped IPv6 cloud metadata endpoints are blocked even on non-policy tabs.
+    for metadata_url in [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "http://[::ffff:169.254.170.2]/v2/credentials",
+        "http://[::ffff:100.100.100.200]/latest/meta-data/",
+        "http://[fd00:ec2::254]/latest/meta-data/",
+    ] {
+        assert!(
+            !tab_may_load(&Url::parse(metadata_url).unwrap()),
+            "expected cloud metadata `{metadata_url}` to be blocked on all tabs"
+        );
+    }
+
+    // Untainted Offline/AllowlistOnly dev policy (`httpsOnly: false`) still allows bracketed [::1].
+    let offline_dev = TabRedirectPolicy::from_internal_param(&serde_json::json!({
+        "httpsOnly": false,
+        "blockAllExternal": true,
+        "allowedHosts": [],
+        "blockPrivateIps": true,
+    }))
+    .expect("offline dev policy");
+    assert!(offline_dev.allows(&Url::parse("http://[::1]:3000/dev").unwrap()));
+    assert!(offline_dev.allows(&Url::parse("http://localhost:3000/dev").unwrap()));
+    assert!(!offline_dev.allows(&Url::parse("https://evil.example/").unwrap()));
+
+    // Combining policies never weakens an existing tainted tab policy.
+    let looser = TabRedirectPolicy::from_internal_param(&serde_json::json!({
+        "httpsOnly": false,
+        "blockAllExternal": false,
+        "allowedHosts": ["billing.vendor.example", "evil.example"],
+        "blockPrivateIps": false,
+    }))
+    .expect("looser policy");
+    let combined = policy.combine_strictest(&looser);
+    assert!(combined.https_only);
+    assert!(combined.block_private_ips);
+    assert_eq!(combined.max_query_or_fragment_len, Some(256));
+    assert!(combined.allows(&Url::parse("https://billing.vendor.example/ok").unwrap()));
+    assert!(!combined.allows(&Url::parse("https://evil.example/nope").unwrap()));
+    assert!(!combined.allows(&Url::parse("https://localhost/admin").unwrap()));
 }
 
 #[test]
