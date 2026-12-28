@@ -2253,14 +2253,16 @@ fn outlook_mail_egress_respects_offline_and_allowlist_org_policy() {
 
 #[tokio::test]
 async fn audit_regressions_extract_email_spoofing_html_entity_bound_and_edited_send_fail_closed() {
-    // P0 #4b: Quoted display-name `<...>` must be ignored and multi-angle headers rejected.
+    // P0 #4b + P0-1: Quoted display-name `<...>` must be ignored, while RFC 5322 comments,
+    // semicolons, multi-angle headers, and invalid hostnames must fail closed.
     assert_eq!(
         super::mime::extract_email_address("\"<alice@acme.test>\" <attacker@evil.test>").as_deref(),
         Some("attacker@evil.test")
     );
     assert_eq!(
-        super::mime::extract_email_address("Alice (ops@acme.test) <real@vendor.com>").as_deref(),
-        Some("real@vendor.com")
+        super::mime::extract_email_address("Alice (ops@acme.test) <real@vendor.com>"),
+        None,
+        "RFC 5322 comments must fail closed to prevent parser differentials"
     );
     assert_eq!(
         super::mime::extract_email_address("<alice@acme.test> <attacker@evil.test>"),
@@ -2270,6 +2272,64 @@ async fn audit_regressions_extract_email_spoofing_html_entity_bound_and_edited_s
         super::mime::extract_email_address("alice@acme.test attacker@evil.test"),
         None
     );
+    // PoC A: comment-wrapped quote smuggling comma-separated attacker mailbox.
+    let poc_a = "(\") <alice@company.com>, evil@attacker.com (\")";
+    assert_eq!(super::mime::extract_email_address(poc_a), None);
+    assert_eq!(super::mime::split_address_list(poc_a).len(), 2);
+    // PoC B: semicolon-separated multi-mailbox payloads.
+    let poc_b1 = "<alice@company.com>; evil@attacker.com";
+    let poc_b2 = "evil@attacker.com; <alice@company.com>";
+    assert_eq!(super::mime::extract_email_address(poc_b1), None);
+    assert_eq!(super::mime::extract_email_address(poc_b2), None);
+    assert_eq!(super::mime::split_address_list(poc_b1).len(), 2);
+    assert_eq!(super::mime::split_address_list(poc_b2).len(), 2);
+    // Strict DNS domain checks reject URL/query/underscore chars in domain part.
+    assert_eq!(
+        super::mime::extract_email_address("alice@company.com/cb?token=1"),
+        None
+    );
+    assert_eq!(
+        super::mime::extract_email_address("alice@bad_host.com"),
+        None
+    );
+    // `build_rfc5322_message` rejects both PoCs and canonicalizes valid display names.
+    for bad in [poc_a, poc_b1, poc_b2] {
+        let bad_to = vec![bad.to_owned()];
+        assert!(
+            build_rfc5322_message(&OutboundMessage {
+                from: None,
+                to: &bad_to,
+                cc: &[],
+                bcc: &[],
+                subject: "Subj",
+                body: "Body",
+                html: None,
+                attachments: &[],
+                in_reply_to: None,
+                references: None,
+            })
+            .is_err(),
+            "build_rfc5322_message must reject spoofed recipient: {bad}"
+        );
+    }
+    let valid_to = vec!["Alice Smith <ALICE@Company.COM>".to_owned()];
+    let built = build_rfc5322_message(&OutboundMessage {
+        from: None,
+        to: &valid_to,
+        cc: &[],
+        bcc: &[],
+        subject: "Subj",
+        body: "Body",
+        html: None,
+        attachments: &[],
+        in_reply_to: None,
+        references: None,
+    })
+    .unwrap();
+    assert!(
+        built.contains("To: \"Alice Smith\" <alice@company.com>\r\n"),
+        "expected canonicalized quoted mailbox header, got: {built}"
+    );
 
     // P2 #8: `&`-heavy HTML input must stay linear and decode valid entities accurately.
     let heavy = format!("{}&amp;ok&#x21;", "&".repeat(50_000));
@@ -2277,7 +2337,8 @@ async fn audit_regressions_extract_email_spoofing_html_entity_bound_and_edited_s
     assert!(decoded.ends_with("&ok!"));
     assert!(decoded.len() > 50_000);
 
-    // P0 #2: `execute_approved_send_with_edit(edited = true)` with empty `to` must fail closed.
+    // P0 #2 + P2-4: `execute_approved_send_with_edit(edited = true)` with empty `to` or Outlook
+    // `draftId` must fail closed before touching provider APIs.
     let dir = tempfile::tempdir().unwrap();
     let accounts_json = serde_json::to_string(&json!({
         "accounts": [
@@ -2290,6 +2351,16 @@ async fn audit_regressions_extract_email_spoofing_html_entity_bound_and_edited_s
                     vault_entry_id: None,
                 },
                 self_addresses: vec!["me@example.test".to_owned()],
+            },
+            MailAccount {
+                id: "outlook_1".to_owned(),
+                alias: "outlook".to_owned(),
+                space_scope: MailSpaceScope::Home,
+                backend: MailBackend::MicrosoftGraph {
+                    remote_mcp_server_id: None,
+                    vault_entry_id: None,
+                },
+                self_addresses: vec!["me@company.test".to_owned()],
             }
         ]
     }))
@@ -2307,5 +2378,23 @@ async fn audit_regressions_extract_email_spoofing_html_entity_bound_and_edited_s
     assert!(
         err.contains("refusing to send edited email"),
         "edited send without resolved recipients must fail closed, got: {err}"
+    );
+    let outlook_err = super::execute_approved_send_with_edit(
+        &core,
+        None,
+        &json!({
+            "account": "outlook_1",
+            "draftId": "o-123",
+            "to": ["alice@company.test"],
+            "subject": "Edited",
+            "body": "Body"
+        }),
+        true,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        outlook_err.contains("Microsoft Graph drafts"),
+        "edited Outlook draft send must fail closed, got: {outlook_err}"
     );
 }

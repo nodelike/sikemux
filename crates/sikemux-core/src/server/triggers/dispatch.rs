@@ -604,21 +604,81 @@ pub(crate) async fn check_now(core: &Arc<Core>, id: u64) -> bool {
     false
 }
 
+fn is_secret_filter_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    let last_segment = lower.rsplit('.').next().unwrap_or(lower.as_str());
+    matches!(
+        last_segment,
+        "token"
+            | "secret"
+            | "api_key"
+            | "apikey"
+            | "api-key"
+            | "password"
+            | "passwd"
+            | "passcode"
+            | "authorization"
+            | "auth"
+            | "bearer"
+            | "key"
+            | "sig"
+            | "signature"
+            | "cookie"
+            | "jwt"
+            | "credential"
+            | "credentials"
+            | "access_token"
+            | "refresh_token"
+            | "webhook_secret"
+            | "signing_secret"
+            | "client_secret"
+            | "private_key"
+            | "x-hub-signature"
+            | "x-hub-signature-256"
+            | "x-signature"
+    ) || last_segment.ends_with("_token")
+        || last_segment.ends_with("_secret")
+        || last_segment.ends_with("_key")
+        || last_segment.ends_with("_password")
+        || last_segment.ends_with("-token")
+        || last_segment.ends_with("-secret")
+        || last_segment.ends_with("-signature")
+}
+
+fn looks_like_jwt(raw: &str) -> bool {
+    let mut parts = raw.split('.');
+    let (Some(h), Some(p), Some(s), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    h.to_ascii_lowercase().starts_with("eyj") && h.len() >= 8 && p.len() >= 8 && s.len() >= 8
+}
+
 fn clean_domain_from_raw(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    let trimmed = raw.trim().trim_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';'
+        )
+    });
+    if trimmed.is_empty() || looks_like_jwt(trimmed) || looks_like_secret_token(trimmed) {
         return None;
     }
-    let candidate = if let Some(email) = super::super::mail::mime::extract_email_address(trimmed) {
+    // Check `://` BEFORE `@` so URLs with userinfo (`https://user:pass@host/path?token=x`)
+    // never split at `@` and leak path/query secrets into the domain.
+    let candidate = if let Some((_, rest)) = trimmed.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next()?;
+        let host_port = authority.rsplit('@').next()?;
+        host_port.split(':').next()?.to_owned()
+    } else if let Some(email) = super::super::mail::mime::extract_email_address(trimmed) {
         email
             .rsplit_once('@')
             .map(|(_, domain)| domain.to_owned())?
-    } else if let Some((_, domain)) = trimmed.rsplit_once('@') {
-        domain.to_owned()
-    } else if trimmed.contains("://") {
-        let rest = trimmed.split_once("://")?.1;
-        let host = rest.split(['/', '?', '#']).next()?;
-        host.split(':').next()?.to_owned()
+    } else if let Some(domain_only) = trimmed.strip_prefix('@') {
+        domain_only.to_owned()
+    } else if trimmed.contains('@') {
+        return None;
     } else {
         trimmed.to_owned()
     };
@@ -627,7 +687,10 @@ fn clean_domain_from_raw(raw: &str) -> Option<String> {
         .trim_start_matches("www.")
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    (domain.contains('.') && !domain.contains(' ') && !domain.contains('@')).then_some(domain)
+    if looks_like_jwt(&domain) || looks_like_secret_token(&domain) {
+        return None;
+    }
+    super::super::mail::mime::is_valid_dns_domain(&domain).then_some(domain)
 }
 
 fn brand_label_for_icon(icon: &str) -> Option<&'static str> {
@@ -736,20 +799,13 @@ pub(crate) fn sanitize_external_wait_text(text: &str) -> String {
             )
         });
         let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("http://")
-            || lower.starts_with("https://")
-            || lower.starts_with("ws://")
-            || lower.starts_with("wss://")
-        {
-            // Keep only a clean non-secret hostname if present, stripping userinfo/path/query/fragment.
-            let after_scheme = trimmed
-                .split_once("://")
-                .map(|(_, rest)| rest)
-                .unwrap_or("");
-            let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-            let host_only = authority.rsplit('@').next().unwrap_or("");
-            let host_only = host_only.split(':').next().unwrap_or("");
-            if let Some(domain) = clean_domain_from_raw(host_only) {
+        let embedded_url = ["https://", "http://", "wss://", "ws://"]
+            .iter()
+            .find_map(|scheme| lower.find(scheme).and_then(|idx| trimmed.get(idx..)));
+        if let Some(url_str) = embedded_url {
+            // Keep only a clean non-secret hostname if present, stripping userinfo/path/query/fragment
+            // and any key= prefix (e.g. `url=https://user:pass@host/cb?token=...`).
+            if let Some(domain) = clean_domain_from_raw(url_str) {
                 parts.push(domain_display_name(&domain));
             }
             continue;
@@ -760,31 +816,13 @@ pub(crate) fn sanitize_external_wait_text(text: &str) -> String {
             }
             continue;
         }
-        if looks_like_secret_token(trimmed) {
+        if looks_like_secret_token(trimmed) || looks_like_jwt(trimmed) {
             continue;
         }
         // Strip inline key=value secret query/parameter fragments (e.g. token=abc, secret=xyz).
         if let Some((k, _)) = trimmed.split_once('=').or_else(|| trimmed.split_once(':')) {
-            let kl = k.trim_start_matches(['?', '&']).to_ascii_lowercase();
-            if matches!(
-                kl.as_str(),
-                "token"
-                    | "secret"
-                    | "api_key"
-                    | "apikey"
-                    | "api-key"
-                    | "password"
-                    | "passwd"
-                    | "passcode"
-                    | "authorization"
-                    | "auth"
-                    | "key"
-                    | "sig"
-                    | "signature"
-                    | "access_token"
-                    | "refresh_token"
-                    | "webhook_secret"
-            ) {
+            let kl = k.trim_start_matches(['?', '&']);
+            if is_secret_filter_key(kl) {
                 continue;
             }
         }
@@ -794,7 +832,12 @@ pub(crate) fn sanitize_external_wait_text(text: &str) -> String {
     let scrubbed = crate::server::pii_scrub::scrub_pii(&joined).text;
     scrubbed
         .split_whitespace()
-        .filter(|tok| !matches!(*tok, "<email>" | "<secret>" | "<private-key>" | "<home>"))
+        .filter(|tok| {
+            !matches!(
+                *tok,
+                "<email>" | "<secret>" | "<token>" | "<private-key>" | "<home>"
+            )
+        })
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -887,6 +930,9 @@ fn collect_webhook_filter_hints(value: &Value, out: &mut Vec<String>) {
     match value {
         Value::Object(map) => {
             for (k, v) in map {
+                if is_secret_filter_key(k) {
+                    continue;
+                }
                 out.push(k.clone());
                 collect_webhook_filter_hints(v, out);
             }
@@ -896,7 +942,9 @@ fn collect_webhook_filter_hints(value: &Value, out: &mut Vec<String>) {
                 collect_webhook_filter_hints(item, out);
             }
         }
-        Value::String(s) => out.push(s.clone()),
+        Value::String(s) if !looks_like_secret_token(s) && !looks_like_jwt(s) => {
+            out.push(s.clone());
+        }
         _ => {}
     }
 }

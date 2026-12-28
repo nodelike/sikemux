@@ -157,17 +157,24 @@ pub(crate) fn normalize_message_id(raw: &str) -> String {
 }
 
 /// Returns the byte offset of the single unquoted `<...>` angle-addr pair outside RFC 5322
-/// quoted strings and comments. Returns `Err(())` if malformed (unclosed quote, multiple `<...>`
-/// pairs, nested `<`, or unclosed `<`).
+/// quoted strings. Fails closed (`Err(())`) on RFC 5322 comments `(...)`, unquoted list/group
+/// separators (`,`, `;`, `:`), multiple/nested/unclosed `<...>`, unquoted `@` outside `<...>`,
+/// unclosed quotes, or any non-whitespace tokens trailing `>`.
 fn find_unquoted_angle_addr(header_value: &str) -> Result<Option<(usize, usize)>, ()> {
     let bytes = header_value.as_bytes();
     let mut in_quotes = false;
     let mut escape = false;
-    let mut comment_depth = 0usize;
     let mut open_idx: Option<usize> = None;
     let mut found: Option<(usize, usize)> = None;
+    let mut saw_unquoted_at_outside_angle = false;
 
     for (idx, &b) in bytes.iter().enumerate() {
+        if found.is_some() {
+            if !b.is_ascii_whitespace() {
+                return Err(());
+            }
+            continue;
+        }
         if escape {
             escape = false;
             continue;
@@ -180,102 +187,175 @@ fn find_unquoted_angle_addr(header_value: &str) -> Result<Option<(usize, usize)>
             }
             continue;
         }
-        if comment_depth > 0 {
+        if open_idx.is_some() {
             match b {
-                b'\\' => escape = true,
-                b'(' => comment_depth += 1,
-                b')' => comment_depth -= 1,
+                b'<' | b'(' | b')' | b',' | b';' | b':' | b'"' => return Err(()),
+                b'>' => {
+                    let start = open_idx.take().ok_or(())?;
+                    found = Some((start, idx));
+                }
                 _ => {}
             }
             continue;
         }
         match b {
             b'"' => in_quotes = true,
-            b'(' => comment_depth += 1,
+            // Reject RFC 5322 comments and list/group delimiters so parsers cannot disagree on
+            // quoted/commented multi-mailbox payloads.
+            b'(' | b')' | b',' | b';' | b':' => return Err(()),
+            b'@' => saw_unquoted_at_outside_angle = true,
             b'<' => {
-                if open_idx.is_some() || found.is_some() {
+                if saw_unquoted_at_outside_angle {
                     return Err(());
                 }
                 open_idx = Some(idx);
             }
-            b'>' => {
-                let Some(start) = open_idx.take() else {
-                    return Err(());
-                };
-                found = Some((start, idx));
-            }
+            b'>' => return Err(()),
             _ => {}
         }
     }
-    if in_quotes || comment_depth > 0 || open_idx.is_some() {
+    if in_quotes || escape || open_idx.is_some() {
         return Err(());
     }
     Ok(found)
 }
 
+/// Strict DNS hostname check for email domains and external trigger hostnames.
+pub(crate) fn is_valid_dns_domain(domain: &str) -> bool {
+    if domain.is_empty() || domain.len() > 253 || !domain.contains('.') {
+        return false;
+    }
+    if domain.starts_with('.') || domain.ends_with('.') || domain.contains("..") {
+        return false;
+    }
+    let mut last_label = "";
+    for label in domain.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        let bytes = label.as_bytes();
+        let (Some(&first), Some(&last)) = (bytes.first(), bytes.last()) else {
+            return false;
+        };
+        if !first.is_ascii_alphanumeric() || !last.is_ascii_alphanumeric() {
+            return false;
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return false;
+        }
+        last_label = label;
+    }
+    if last_label.len() < 2 {
+        return false;
+    }
+    let tld_alpha = last_label.len() <= 24 && last_label.bytes().all(|b| b.is_ascii_alphabetic());
+    let tld_punycode = last_label.len() >= 5 && last_label.to_ascii_lowercase().starts_with("xn--");
+    tld_alpha || tld_punycode
+}
+
 fn is_valid_addr_spec(candidate: &str) -> bool {
-    if candidate.is_empty()
-        || candidate.bytes().any(|b| {
-            b.is_ascii_whitespace()
-                || b.is_ascii_control()
-                || matches!(b, b'<' | b'>' | b'"' | b',' | b';' | b'(' | b')')
-        })
-    {
+    if candidate.is_empty() || candidate.len() > 254 {
         return false;
     }
     let Some((local, domain)) = candidate.split_once('@') else {
         return false;
     };
-    !local.is_empty()
-        && !domain.is_empty()
-        && !domain.contains('@')
-        && domain.contains('.')
-        && !domain.starts_with('.')
-        && !domain.ends_with('.')
+    if local.is_empty()
+        || local.len() > 64
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || local.contains("..")
+    {
+        return false;
+    }
+    if local.bytes().any(|b| {
+        !b.is_ascii_graphic()
+            || matches!(
+                b,
+                b'<' | b'>' | b'"' | b',' | b';' | b':' | b'(' | b')' | b'[' | b']' | b'\\' | b'@'
+            )
+    }) {
+        return false;
+    }
+    is_valid_dns_domain(domain)
 }
 
-/// Extracts the bare lowercase email address from a header like `"Alice <alice@example.com>"`.
-/// Ignores `<...>` inside quoted display names and rejects malformed/spoofed multi-address headers.
+/// Extracts the bare lowercase email address from a single RFC 5322 mailbox like
+/// `"Alice <alice@example.com>"` or `alice@example.com`. Ignores `<...>` inside quoted display
+/// names and fails closed on comments, multi-address lists, semicolons, or trailing tokens.
 pub(crate) fn extract_email_address(header_value: &str) -> Option<String> {
     let trimmed = header_value.trim();
     if trimmed.is_empty() {
         return None;
     }
     match find_unquoted_angle_addr(trimmed) {
-        Err(()) => return None,
+        Err(()) => None,
         Ok(Some((open, close))) => {
             let inner = trimmed.get(open + 1..close)?.trim();
-            return is_valid_addr_spec(inner).then(|| inner.to_ascii_lowercase());
+            is_valid_addr_spec(inner).then(|| inner.to_ascii_lowercase())
         }
-        Ok(None) => {}
+        Ok(None) => is_valid_addr_spec(trimmed).then(|| trimmed.to_ascii_lowercase()),
     }
-
-    // No angle-bracket address: accept only a single valid bare addr-spec token.
-    let mut matches = trimmed
-        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | '(' | ')'))
-        .map(str::trim)
-        .filter(|tok| tok.contains('@'));
-    let first = matches.next()?;
-    if matches.next().is_some() {
-        return None;
-    }
-    is_valid_addr_spec(first).then(|| first.to_ascii_lowercase())
 }
 
-/// Extracts the optional display name preceding an unquoted `<addr>` in an RFC 5322 mailbox.
+/// Extracts the optional display name preceding an unquoted `<addr>` in a validated mailbox.
 pub(crate) fn extract_display_name(header_value: &str) -> Option<String> {
     let trimmed = header_value.trim();
     let (open, _) = find_unquoted_angle_addr(trimmed).ok()??;
     let before = trimmed.get(..open)?.trim();
-    let name = before.trim_matches('"').trim_matches('\'').trim();
-    (!name.is_empty()).then(|| name.to_owned())
+    if before.is_empty() {
+        return None;
+    }
+    let unquoted = if before.starts_with('"') && before.ends_with('"') && before.len() >= 2 {
+        let inner = before.get(1..before.len() - 1)?;
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                if let Some(escaped) = chars.next() {
+                    out.push(escaped);
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    } else {
+        before.to_owned()
+    };
+    let name = unquoted.trim();
+    (!name.is_empty() && !name.bytes().any(|b| b.is_ascii_control())).then(|| name.to_owned())
 }
 
-/// Splits a comma-separated RFC 5322 address list while ignoring commas inside quoted display names.
+/// Validates and canonicalizes a single outbound mailbox into either bare `addr@domain` or a
+/// safely quoted `"Display Name" <addr@domain>` form so downstream MTAs cannot re-parse comments,
+/// semicolons, or hidden multi-recipient syntax.
+pub(crate) fn canonicalize_mailbox(raw: &str) -> Result<String, String> {
+    validate_header_value("recipient", raw)?;
+    let addr = extract_email_address(raw)
+        .ok_or_else(|| format!("invalid or multi-address email recipient: `{raw}`"))?;
+    if let Some(display) = extract_display_name(raw) {
+        if !display.is_ascii() {
+            Ok(format!("{} <{addr}>", encode_header_if_non_ascii(&display)))
+        } else {
+            let escaped = display.replace('\\', "\\\\").replace('"', "\\\"");
+            Ok(format!("\"{escaped}\" <{addr}>"))
+        }
+    } else {
+        Ok(addr)
+    }
+}
+
+/// Splits a comma/semicolon-separated RFC 5322 address list while ignoring separators inside
+/// quoted display names or parenthesized comments (matching RFC 5322 comment/quote precedence).
 pub(crate) fn split_address_list(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
+    let mut comment_depth = 0usize;
     let mut escape = false;
     for ch in raw.chars() {
         if escape {
@@ -283,16 +363,48 @@ pub(crate) fn split_address_list(raw: &str) -> Vec<String> {
             escape = false;
             continue;
         }
+        if in_quotes {
+            match ch {
+                '\\' => {
+                    cur.push(ch);
+                    escape = true;
+                }
+                '"' => {
+                    in_quotes = false;
+                    cur.push(ch);
+                }
+                _ => cur.push(ch),
+            }
+            continue;
+        }
+        if comment_depth > 0 {
+            match ch {
+                '\\' => {
+                    cur.push(ch);
+                    escape = true;
+                }
+                '(' => {
+                    comment_depth += 1;
+                    cur.push(ch);
+                }
+                ')' => {
+                    comment_depth -= 1;
+                    cur.push(ch);
+                }
+                _ => cur.push(ch),
+            }
+            continue;
+        }
         match ch {
-            '\\' if in_quotes => {
-                cur.push(ch);
-                escape = true;
-            }
             '"' => {
-                in_quotes = !in_quotes;
+                in_quotes = true;
                 cur.push(ch);
             }
-            ',' if !in_quotes => {
+            '(' => {
+                comment_depth += 1;
+                cur.push(ch);
+            }
+            ',' | ';' => {
                 let item = cur.trim();
                 if !item.is_empty() {
                     out.push(item.to_owned());
@@ -847,12 +959,21 @@ fn build_rfc5322_message_with_options(
     if msg.to.is_empty() {
         return Err("at least one recipient in `to` is required".to_owned());
     }
-    for addr in msg.to.iter().chain(msg.cc.iter()).chain(msg.bcc.iter()) {
-        validate_header_value("recipient", addr)?;
-        if !addr.contains('@') {
-            return Err(format!("invalid email recipient: `{addr}`"));
-        }
-    }
+    let canonical_to = msg
+        .to
+        .iter()
+        .map(|addr| canonicalize_mailbox(addr))
+        .collect::<Result<Vec<_>, _>>()?;
+    let canonical_cc = msg
+        .cc
+        .iter()
+        .map(|addr| canonicalize_mailbox(addr))
+        .collect::<Result<Vec<_>, _>>()?;
+    let canonical_bcc = msg
+        .bcc
+        .iter()
+        .map(|addr| canonicalize_mailbox(addr))
+        .collect::<Result<Vec<_>, _>>()?;
     if let Some(from) = msg.from {
         validate_header_value("from", from)?;
     }
@@ -876,12 +997,12 @@ fn build_rfc5322_message_with_options(
     if let Some(from) = msg.from {
         raw.push_str(&format!("From: {from}\r\n"));
     }
-    raw.push_str(&format!("To: {}\r\n", msg.to.join(", ")));
-    if !msg.cc.is_empty() {
-        raw.push_str(&format!("Cc: {}\r\n", msg.cc.join(", ")));
+    raw.push_str(&format!("To: {}\r\n", canonical_to.join(", ")));
+    if !canonical_cc.is_empty() {
+        raw.push_str(&format!("Cc: {}\r\n", canonical_cc.join(", ")));
     }
-    if include_bcc_header && !msg.bcc.is_empty() {
-        raw.push_str(&format!("Bcc: {}\r\n", msg.bcc.join(", ")));
+    if include_bcc_header && !canonical_bcc.is_empty() {
+        raw.push_str(&format!("Bcc: {}\r\n", canonical_bcc.join(", ")));
     }
     raw.push_str(&format!(
         "Subject: {}\r\n",

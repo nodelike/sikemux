@@ -1707,8 +1707,9 @@ pub(crate) async fn execute_approved_send(
 }
 
 /// Executes an approved `mail_send` strictly after the person clicks **Approve** on the approval
-/// card. When `edited` is true and a Gmail `draftId` is present, atomically updates the draft first
-/// so the sent message matches the person's inline edits.
+/// card. When `edited` is true and a Gmail `draftId` is present, sends the exact edited payload
+/// directly via `messages.send` (without mutating the remote draft pre-send) and then best-effort
+/// deletes the superseded draft.
 pub(crate) async fn execute_approved_send_with_edit(
     core: &Arc<Core>,
     agent_id: Option<&str>,
@@ -1751,6 +1752,13 @@ pub(crate) async fn execute_approved_send_with_edit(
     if edited && to.is_empty() {
         return Err(
             "refusing to send edited email without a resolved recipient payload".to_owned(),
+        );
+    }
+    if edited && draft_id.is_some() && matches!(account.backend, MailBackend::MicrosoftGraph { .. })
+    {
+        return Err(
+            "refusing to send edited Outlook draft: inline edits on Microsoft Graph drafts are not supported"
+                .to_owned(),
         );
     }
     let project = str_param(arguments, "_project").unwrap_or("");
@@ -1884,6 +1892,12 @@ pub(crate) async fn execute_approved_send_with_edit(
             MailBackend::MicrosoftGraph { .. },
             ResolvedAuth::MicrosoftGraphBearer { access_token },
         ) => {
+            if edited && draft_id.is_some() {
+                return Err(
+                    "refusing to send edited Outlook draft: inline edits on Microsoft Graph drafts are not supported"
+                        .to_owned(),
+                );
+            }
             let outbound = (!to.is_empty()).then_some(OutboundMessage {
                 from: account.self_addresses.first().map(String::as_str),
                 to: &to,
@@ -1970,7 +1984,8 @@ pub(crate) async fn execute_approved_send_with_edit(
             let raw = build_rfc5322_message_for_smtp(&outbound)?;
             let mut recipients = Vec::with_capacity(to.len() + cc.len() + bcc.len());
             for raw_addr in to.iter().chain(cc.iter()).chain(bcc.iter()) {
-                let addr = extract_email_address(raw_addr).unwrap_or_else(|| raw_addr.clone());
+                let addr = extract_email_address(raw_addr)
+                    .ok_or_else(|| format!("invalid email recipient: `{raw_addr}`"))?;
                 recipients.push(addr);
             }
             smtp::send_message(
@@ -2829,12 +2844,7 @@ pub(crate) fn required_message_id_param(params: &Value) -> Result<&str, String> 
 fn string_list_param(params: &Value, key: &str) -> Result<Vec<String>, String> {
     match params.get(key) {
         None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::String(single)) => Ok(single
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect()),
+        Some(Value::String(single)) => Ok(mime::split_address_list(single)),
         Some(Value::Array(arr)) => {
             let mut out = Vec::with_capacity(arr.len());
             for item in arr {

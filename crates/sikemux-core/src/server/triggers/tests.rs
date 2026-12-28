@@ -2366,4 +2366,54 @@ async fn external_waits_strips_email_pii_urls_and_webhook_secret_tokens() {
     assert_eq!(req_wait.external_party.as_deref(), Some("vendor.com"));
     assert!(!req_wait.label.contains("alice@vendor.com"));
     assert!(!req_wait.label.contains("bob@client.example"));
+
+    // P1-1 PoC 1: URL with userinfo + path + query secret must extract only the clean host.
+    let mut userinfo_hook = trigger(
+        9203,
+        json!({ "kind": "webhook", "url": "https://hooks.internal/cb" }),
+        json!({
+            "agentId": "worker-pii",
+            "title": "Wait on https://user:pass@hooks.acme.com/cb?token=supersecret123",
+            "hookId": "h-userinfo"
+        }),
+    );
+    userinfo_hook.external_request = None;
+
+    // P1-1 PoC 2: Secret-named webhook filter keys, JWTs, and `secret=...` tokens must never
+    // leak into `domain`, `external_party`, or `label`.
+    let mut jwt_hook = trigger(
+        9204,
+        json!({ "kind": "webhook", "url": "https://hooks.internal/jwt" }),
+        json!({
+            "agentId": "worker-pii",
+            "title": "Callback url=https://user:pass@hooks.vendor.test/x?sig=abc123 <token> secret=my.secret.token",
+            "hookId": "h-jwt"
+        }),
+    );
+    jwt_hook.external_request = None;
+    jwt_hook.webhook_filter = webhook_filter::WebhookFilter::parse(&json!({
+        "auth": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdef1234567890",
+        "token": "my.secret.token",
+        "note": "secret=my.secret.token"
+    }))
+    .unwrap();
+
+    core.triggers().state.locked().triggers = vec![userinfo_hook, jwt_hook];
+    let waits2 = external_waits(&core, &folder);
+
+    let w_userinfo = waits2.iter().find(|w| w.id == 9203).unwrap();
+    assert_eq!(w_userinfo.domain.as_deref(), Some("hooks.acme.com"));
+    assert_eq!(w_userinfo.external_party.as_deref(), Some("hooks.acme.com"));
+    assert!(!w_userinfo.label.contains("supersecret123"));
+    assert!(!w_userinfo.label.contains("user:pass"));
+    assert!(!w_userinfo.label.contains("/cb"));
+
+    let w_jwt = waits2.iter().find(|w| w.id == 9204).unwrap();
+    assert_eq!(w_jwt.domain.as_deref(), Some("hooks.vendor.test"));
+    assert_eq!(w_jwt.external_party.as_deref(), Some("hooks.vendor.test"));
+    assert!(!w_jwt.label.contains("eyJ"));
+    assert!(!w_jwt.label.contains("my.secret.token"));
+    assert!(!w_jwt.label.contains("abc123"));
+    assert!(!w_jwt.label.contains("<token>"));
+    assert!(!w_jwt.label.contains("user:pass"));
 }
