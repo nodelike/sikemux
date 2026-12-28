@@ -179,6 +179,13 @@ impl Plugins for StandIn {
         Plugins::remote_mail_accounts(&self.host, space_scope)
     }
 
+    fn remote_m365_accounts(
+        &self,
+        space_scope: Option<&sikemux_view::plugins::RemoteSpaceScope>,
+    ) -> Vec<sikemux_core::server::plugins::ConnectedM365Account> {
+        Plugins::remote_m365_accounts(&self.host, space_scope)
+    }
+
     fn remote_fresh_access_token<'a>(&'a self, plugin_id: &'a str) -> Answer<'a, String> {
         Plugins::remote_fresh_access_token(&self.host, plugin_id)
     }

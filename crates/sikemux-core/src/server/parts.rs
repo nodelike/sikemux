@@ -20,10 +20,10 @@ use super::{streams, themes, ServerConfig};
 use super::{
     agent_vault, auto_classifier, batons, bug_reports, chief, device_view, egress_proxy,
     evidence_gate, finished, git, goal_summary, goals, harness, headless_browser, hooks, host_mode,
-    host_stats, hosts, inbox, intake, layout, lifecycle, line, mail, mcp_discovery, memory, mods,
-    now, org_catalog, org_ops, outside, pictures, pins, project_cards, project_mgmt, remote_image,
-    session_watch, settling, space, spare, stalls, swarm_safety, tailscale, tasks, tool_wal, tools,
-    triggers, updates, voice, work_graph, Core,
+    host_stats, hosts, inbox, intake, layout, lifecycle, line, m365, mail, mcp_discovery, memory,
+    mods, now, org_catalog, org_ops, outside, pictures, pins, project_cards, project_mgmt,
+    remote_image, session_watch, settling, space, spare, stalls, swarm_safety, tailscale, tasks,
+    tool_wal, tools, triggers, updates, voice, work_graph, Core,
 };
 
 pub(crate) struct Fields {
@@ -54,6 +54,7 @@ pub(crate) struct Fields {
     pub(super) goal_summaries: goal_summary::Summaries,
     pub(super) goals: goals::Goals,
     pub(super) mail: mail::Mail,
+    pub(super) m365: m365::M365,
     pub(super) memory: memory::Memory,
     pub(super) triggers: triggers::Triggers,
     pub(super) pictures: pictures::Pictures,
@@ -117,6 +118,7 @@ pub(crate) trait Parts {
     fn goal_summaries(&self) -> &goal_summary::Summaries;
     fn goals(&self) -> &goals::Goals;
     fn mail(&self) -> &mail::Mail;
+    fn m365(&self) -> &m365::M365;
     fn memory(&self) -> &memory::Memory;
     fn triggers(&self) -> &triggers::Triggers;
     fn pictures(&self) -> &pictures::Pictures;
@@ -243,6 +245,10 @@ impl Parts for Core {
 
     fn mail(&self) -> &mail::Mail {
         &self.kept::<Fields>().mail
+    }
+
+    fn m365(&self) -> &m365::M365 {
+        &self.kept::<Fields>().m365
     }
 
     fn memory(&self) -> &memory::Memory {

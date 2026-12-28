@@ -1696,10 +1696,51 @@ export interface OauthBrokerExchangeRequest {
   resource?: string;
 }
 
+/** Short-lived handoff coordinates allowing a mobile/web browser callback to complete without a local loopback listener. */
+export interface OauthBrokerHandoff {
+  handoffId: string;
+  state: string;
+  pollToken: string;
+  expiresIn: number;
+}
+
+/** Callback handoff mode for non-loopback OAuth flows. */
+export type OauthBrokerHandoffMode = "mobile" | "web" | "poll";
+export const oauthBrokerHandoffModeValues: readonly OauthBrokerHandoffMode[] = [
+  "mobile",
+  "web",
+  "poll",
+];
+
+/** Authenticates the initiator polling for a single-use OAuth authorization code. */
+export interface OauthBrokerHandoffPollRequest {
+  pollToken: string;
+}
+
+/** Current status of a mobile/web OAuth handoff. Once ready or errored, the entry is consumed and deleted. */
+export interface OauthBrokerHandoffPollResponse {
+  status: OauthBrokerHandoffStatus;
+  code?: string;
+  iss?: string;
+  error?: string;
+  errorDescription?: string;
+}
+
+/** Starts a short-lived non-loopback OAuth callback handoff for mobile or web clients. */
+export interface OauthBrokerHandoffRequest {
+  mode?: OauthBrokerHandoffMode;
+}
+
+/** Lifecycle state of a short-lived OAuth callback handoff. */
+export type OauthBrokerHandoffStatus = "pending" | "ready" | "error";
+export const oauthBrokerHandoffStatusValues: readonly OauthBrokerHandoffStatus[] =
+  ["pending", "ready", "error"];
+
 /** A refresh token the desktop sends to obtain a fresh access token without storing credentials on the server. */
 export interface OauthBrokerRefreshRequest {
   refreshToken: string;
   resource?: string;
+  scope?: string;
 }
 
 /** A token the desktop asks the broker to revoke at the upstream provider on sign-out. */
@@ -4102,6 +4143,12 @@ export interface Definitions {
   Network: Network;
   OauthBrokerConfig: OauthBrokerConfig;
   OauthBrokerExchangeRequest: OauthBrokerExchangeRequest;
+  OauthBrokerHandoff: OauthBrokerHandoff;
+  OauthBrokerHandoffMode: OauthBrokerHandoffMode;
+  OauthBrokerHandoffPollRequest: OauthBrokerHandoffPollRequest;
+  OauthBrokerHandoffPollResponse: OauthBrokerHandoffPollResponse;
+  OauthBrokerHandoffRequest: OauthBrokerHandoffRequest;
+  OauthBrokerHandoffStatus: OauthBrokerHandoffStatus;
   OauthBrokerRefreshRequest: OauthBrokerRefreshRequest;
   OauthBrokerRevokeRequest: OauthBrokerRevokeRequest;
   OauthBrokerTokens: OauthBrokerTokens;

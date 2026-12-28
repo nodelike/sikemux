@@ -1603,6 +1603,74 @@ pub struct OauthBrokerExchangeRequest {
     pub resource: Option<String>,
 }
 
+/// Short-lived handoff coordinates allowing a mobile/web browser callback to complete without a local loopback listener.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OauthBrokerHandoff {
+    pub handoff_id: String,
+    pub state: String,
+    pub poll_token: String,
+    pub expires_in: i64,
+}
+
+/// Callback handoff mode for non-loopback OAuth flows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OauthBrokerHandoffMode {
+    #[serde(rename = "mobile")]
+    Mobile,
+    #[serde(rename = "web")]
+    Web,
+    #[serde(rename = "poll")]
+    Poll,
+    /// A value added after this build, which it cannot act on.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Authenticates the initiator polling for a single-use OAuth authorization code.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OauthBrokerHandoffPollRequest {
+    pub poll_token: String,
+}
+
+/// Current status of a mobile/web OAuth handoff. Once ready or errored, the entry is consumed and deleted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OauthBrokerHandoffPollResponse {
+    pub status: OauthBrokerHandoffStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub iss: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_description: Option<String>,
+}
+
+/// Starts a short-lived non-loopback OAuth callback handoff for mobile or web clients.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OauthBrokerHandoffRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<OauthBrokerHandoffMode>,
+}
+
+/// Lifecycle state of a short-lived OAuth callback handoff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OauthBrokerHandoffStatus {
+    #[serde(rename = "pending")]
+    Pending,
+    #[serde(rename = "ready")]
+    Ready,
+    #[serde(rename = "error")]
+    Error,
+    /// A value added after this build, which it cannot act on.
+    #[serde(other)]
+    Unknown,
+}
+
 /// A refresh token the desktop sends to obtain a fresh access token without storing credentials on the server.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1610,6 +1678,8 @@ pub struct OauthBrokerRefreshRequest {
     pub refresh_token: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resource: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 
 /// A token the desktop asks the broker to revoke at the upstream provider on sign-out.
@@ -3310,6 +3380,12 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "Money" => through::<Money>(json),
         "OauthBrokerConfig" => through::<OauthBrokerConfig>(json),
         "OauthBrokerExchangeRequest" => through::<OauthBrokerExchangeRequest>(json),
+        "OauthBrokerHandoff" => through::<OauthBrokerHandoff>(json),
+        "OauthBrokerHandoffMode" => through::<OauthBrokerHandoffMode>(json),
+        "OauthBrokerHandoffPollRequest" => through::<OauthBrokerHandoffPollRequest>(json),
+        "OauthBrokerHandoffPollResponse" => through::<OauthBrokerHandoffPollResponse>(json),
+        "OauthBrokerHandoffRequest" => through::<OauthBrokerHandoffRequest>(json),
+        "OauthBrokerHandoffStatus" => through::<OauthBrokerHandoffStatus>(json),
         "OauthBrokerRefreshRequest" => through::<OauthBrokerRefreshRequest>(json),
         "OauthBrokerRevokeRequest" => through::<OauthBrokerRevokeRequest>(json),
         "OauthBrokerTokens" => through::<OauthBrokerTokens>(json),

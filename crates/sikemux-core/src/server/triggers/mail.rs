@@ -31,6 +31,7 @@ use crate::server::mail::imap::{IdleEvent, ImapAuth, ImapSession};
 use crate::server::mail::mime::{
     extract_email_address, normalize_message_id, parse_raw_message, ParsedHeaders,
 };
+use crate::server::mail::outlook;
 use crate::server::mail::sanitize::{wrap_untrusted_mail, EnvelopeMeta};
 use crate::server::parts::Parts;
 use crate::server::Core;
@@ -881,6 +882,9 @@ async fn run_account_worker(core: Arc<Core>, account_id: String) {
 
         let result = match &account.backend {
             MailBackend::Gmail { .. } => poll_gmail_once(&core, &account, &triggers, &claim).await,
+            MailBackend::MicrosoftGraph { .. } => {
+                poll_outlook_once(&core, &account, &triggers, &claim).await
+            }
             MailBackend::ImapSmtp { .. } => run_imap_idle_session(&core, &account, &claim).await,
         };
 
@@ -1021,6 +1025,59 @@ async fn poll_gmail_once(
     }
 }
 
+/// Microsoft Graph Outlook inbox poll step (uses two-level dedupe + shared `matches_spec`).
+async fn poll_outlook_once(
+    core: &Arc<Core>,
+    account: &MailAccount,
+    triggers: &[Trigger],
+    claim: &PollerLeaseClaim,
+) -> Result<Duration, String> {
+    if !mail_lease_valid(core, claim) {
+        return Ok(Duration::ZERO);
+    }
+    let ResolvedAuth::MicrosoftGraphBearer { mut access_token } =
+        resolve_auth(core, account).await?
+    else {
+        return Err("Outlook backend requires an OAuth bearer token".to_owned());
+    };
+    let http = core.mail().http();
+    let messages = match outlook::list_recent_inbox(http, &access_token, 15).await {
+        Ok(messages) => messages,
+        Err(err) if is_gmail_unauthorized(&err) => {
+            if let Some(refreshed) = force_refresh_gmail_token(core, account, &access_token).await {
+                access_token = refreshed;
+                outlook::list_recent_inbox(http, &access_token, 15).await?
+            } else {
+                return Err(err);
+            }
+        }
+        Err(err) => return Err(err),
+    };
+    if !mail_lease_valid(core, claim) {
+        return Ok(Duration::ZERO);
+    }
+    let self_addresses = account.self_addresses.clone();
+    for msg in messages {
+        if !mail_lease_valid(core, claim) {
+            return Ok(Duration::ZERO);
+        }
+        let event = InboundMailEvent {
+            provider_msg_id: msg.id,
+            thread_id: msg.thread_id,
+            message_id: msg.message_id,
+            from: msg.from,
+            to: msg.to,
+            subject: msg.subject,
+            date: msg.date,
+            body_text: msg.body_text,
+            labels: msg.labels,
+            headers: msg.headers,
+        };
+        dispatch_inbound_event(core, account, &self_addresses, &event);
+    }
+    Ok(min_poll_interval(triggers))
+}
+
 /// Persistent RFC 2177 IMAP IDLE worker loop over already-linked `tokio-rustls`.
 async fn run_imap_idle_session(
     core: &Arc<Core>,
@@ -1050,7 +1107,7 @@ async fn run_imap_idle_session(
             username,
             access_token,
         },
-        ResolvedAuth::GmailBearer { .. } => {
+        ResolvedAuth::GmailBearer { .. } | ResolvedAuth::MicrosoftGraphBearer { .. } => {
             return Err("IMAP backend requires IMAP credentials or XOAUTH2".to_owned());
         }
     };

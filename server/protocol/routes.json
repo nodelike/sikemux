@@ -3769,18 +3769,81 @@
       "method": "get",
       "path": "/v1/oauth/broker/{provider}/callback",
       "operationId": "oauthBrokerCallback",
-      "summary": "Stateless OAuth redirect relay back to the desktop's local loopback listener",
+      "summary": "OAuth redirect relay back to desktop loopback or completion page for mobile/web handoff",
       "auth": "none",
       "responses": {
+        "200": {
+          "description": "HTML completion page after recording a mobile/web handoff callback."
+        },
         "302": {
           "description": "Redirects the browser to the desktop's 127.0.0.1 loopback callback with the authorization code and unwrapped CSRF state."
         },
         "400": {
-          "description": "The OAuth state envelope is missing or invalid.",
+          "description": "The OAuth state envelope is missing, expired, or invalid.",
           "body": "ApiError"
         },
         "404": {
           "description": "Unknown broker provider.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "Too many requests from this address.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/oauth/broker/{provider}/handoff",
+      "operationId": "createOauthBrokerHandoff",
+      "summary": "Create a short-lived non-loopback OAuth handoff session for mobile or web clients",
+      "auth": "none",
+      "request": "OauthBrokerHandoffRequest",
+      "responses": {
+        "200": {
+          "description": "Short-lived handoff state and single-use poll token.",
+          "body": "OauthBrokerHandoff"
+        },
+        "400": {
+          "description": "The request body is invalid.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "Unknown broker provider.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "Too many requests from this address.",
+          "body": "ApiError"
+        },
+        "503": {
+          "description": "The provider is not configured on this server.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/oauth/broker/{provider}/handoff/{handoffId}/poll",
+      "operationId": "pollOauthBrokerHandoff",
+      "summary": "Poll and atomically consume a mobile/web OAuth handoff callback once the browser finishes",
+      "auth": "none",
+      "request": "OauthBrokerHandoffPollRequest",
+      "responses": {
+        "200": {
+          "description": "Pending status or single-use authorization code/error from the provider callback.",
+          "body": "OauthBrokerHandoffPollResponse"
+        },
+        "400": {
+          "description": "The request body is invalid.",
+          "body": "ApiError"
+        },
+        "401": {
+          "description": "The poll token does not match the handoff session.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "Unknown provider, or the handoff session expired or was already consumed.",
           "body": "ApiError"
         },
         "429": {

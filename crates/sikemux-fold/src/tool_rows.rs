@@ -1219,6 +1219,83 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
         },
     ),
     (
+        "microsoft_accounts",
+        Spec {
+            verb: "list",
+            kind: "read",
+            icon: "briefcase",
+            target: &["Microsoft 365 accounts"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "microsoft_calendar_events",
+        Spec {
+            verb: "read",
+            kind: "read",
+            icon: "clock",
+            target: &["{query}", "calendar events"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "microsoft_calendar_create",
+        Spec {
+            verb: "create",
+            kind: "edit",
+            icon: "clock",
+            target: &["{subject}", "calendar event"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "microsoft_files_list",
+        Spec {
+            verb: "list",
+            kind: "read",
+            icon: "folder",
+            target: &["{query}", "{path}", "OneDrive files"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "microsoft_files_read",
+        Spec {
+            verb: "read",
+            kind: "read",
+            icon: "file",
+            target: &["{path}", "{itemId}", "OneDrive file"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "web_search",
+        Spec {
+            verb: "search",
+            kind: "fetch",
+            icon: "search",
+            target: &["{query}", "the web"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "web_fetch",
+        Spec {
+            verb: "fetch",
+            kind: "fetch",
+            icon: "globe",
+            target: &["{url}"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
         "sikemux_drive",
         Spec {
             verb: "script",
@@ -2308,6 +2385,8 @@ pub(super) const FAMILIES: &[&str] = &[
     "research",
     "trigger",
     "mail",
+    "microsoft",
+    "web",
     "vault",
     "bug",
     "mod",

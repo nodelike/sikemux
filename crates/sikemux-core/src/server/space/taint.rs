@@ -488,6 +488,18 @@ impl TaintRegistry {
                     .into(),
             );
         }
+        if method.starts_with("microsoft.") || method.starts_with("m365.") {
+            return Err(
+                "Blocked by external A2A ChatTaint sandbox: Microsoft 365 access is hard-blocked during external peer turns."
+                    .into(),
+            );
+        }
+        if method.starts_with("web.") {
+            return Err(
+                "Blocked by external A2A ChatTaint sandbox: Web fetch/search access is hard-blocked during external peer turns."
+                    .into(),
+            );
+        }
         if matches!(method, "memory.add" | "memory.update" | "decision.keep") {
             return Err(format!(
                 "Blocked by external A2A ChatTaint sandbox: `{method}` (memory/rule writes) is hard-blocked during external peer turns."

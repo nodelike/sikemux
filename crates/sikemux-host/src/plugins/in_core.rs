@@ -138,6 +138,13 @@ impl Plugins for PluginHost {
         PluginHost::remote_mail_accounts(self, space_scope)
     }
 
+    fn remote_m365_accounts(
+        &self,
+        space_scope: Option<&sikemux_view::plugins::RemoteSpaceScope>,
+    ) -> Vec<sikemux_core::server::plugins::ConnectedM365Account> {
+        PluginHost::remote_m365_accounts(self, space_scope)
+    }
+
     fn remote_fresh_access_token<'a>(&'a self, plugin_id: &'a str) -> Answer<'a, String> {
         Box::pin(async move { PluginHost::remote_fresh_access_token(self, plugin_id).await })
     }

@@ -84,6 +84,10 @@ import type {
   Network,
   OauthBrokerConfig,
   OauthBrokerExchangeRequest,
+  OauthBrokerHandoff,
+  OauthBrokerHandoffPollRequest,
+  OauthBrokerHandoffPollResponse,
+  OauthBrokerHandoffRequest,
   OauthBrokerRefreshRequest,
   OauthBrokerRevokeRequest,
   OauthBrokerTokens,
@@ -896,11 +900,32 @@ export function apiClient(send: Send) {
         "GET",
         `/v1/oauth/broker/${encodeURIComponent(provider)}/config`,
       ),
-    /** Stateless OAuth redirect relay back to the desktop's local loopback listener. */
+    /** OAuth redirect relay back to desktop loopback or completion page for mobile/web handoff. */
     oauthBrokerCallback: (provider: string) =>
       send<void>(
         "GET",
         `/v1/oauth/broker/${encodeURIComponent(provider)}/callback`,
+      ),
+    /** Create a short-lived non-loopback OAuth handoff session for mobile or web clients. */
+    createOauthBrokerHandoff: (
+      provider: string,
+      body: OauthBrokerHandoffRequest,
+    ) =>
+      send<OauthBrokerHandoff>(
+        "POST",
+        `/v1/oauth/broker/${encodeURIComponent(provider)}/handoff`,
+        body,
+      ),
+    /** Poll and atomically consume a mobile/web OAuth handoff callback once the browser finishes. */
+    pollOauthBrokerHandoff: (
+      provider: string,
+      handoffId: string,
+      body: OauthBrokerHandoffPollRequest,
+    ) =>
+      send<OauthBrokerHandoffPollResponse>(
+        "POST",
+        `/v1/oauth/broker/${encodeURIComponent(provider)}/handoff/${encodeURIComponent(handoffId)}/poll`,
+        body,
       ),
     /** Statelessly exchange an OAuth authorization code and PKCE verifier for tokens using server-held client credentials. */
     exchangeOauthBrokerCode: (
