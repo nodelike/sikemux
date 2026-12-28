@@ -656,6 +656,7 @@ impl ServerCore for Core {
                     hosts,
                     tailscale: tailscale::Tailscale::new(data_dir),
                     mods: mods::Mods::new(data_dir),
+                    notch: notch::Notch::default(),
                     chiefs: chief::Chiefs::new(data_dir),
                     now: now::Now::new(data_dir),
                     finishing: finished::Finishing::default(),

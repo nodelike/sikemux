@@ -21,10 +21,10 @@ use super::{
     action_mandate, agent_vault, auto_classifier, batons, bug_reports, chief, device_view,
     egress_proxy, evidence_gate, finished, git, goal_summary, goals, harness, headless_browser,
     hooks, host_mode, host_stats, hosts, inbox, intake, layout, lifecycle, line, m365, mail,
-    mcp_discovery, mcp_export, memory, mods, now, org_catalog, org_ops, outside, pictures, pins,
-    project_cards, project_mgmt, remote_image, saas_ingest, session_watch, settling, space, spare,
-    stalls, swarm_safety, tailscale, tasks, tool_wal, tools, triggers, updates, voice, work_graph,
-    Core,
+    mcp_discovery, mcp_export, memory, mods, notch, now, org_catalog, org_ops, outside, pictures,
+    pins, project_cards, project_mgmt, remote_image, saas_ingest, session_watch, settling, space,
+    spare, stalls, swarm_safety, tailscale, tasks, tool_wal, tools, triggers, updates, voice,
+    work_graph, Core,
 };
 
 pub(crate) struct Fields {
@@ -70,6 +70,7 @@ pub(crate) struct Fields {
     pub(super) hosts: hosts::Hosts,
     pub(super) tailscale: tailscale::Tailscale,
     pub(super) mods: mods::Mods,
+    pub(super) notch: notch::Notch,
     pub(super) chiefs: chief::Chiefs,
     pub(super) now: now::Now,
     pub(super) finishing: finished::Finishing,
@@ -136,6 +137,7 @@ pub(crate) trait Parts {
     fn hosts(&self) -> &hosts::Hosts;
     fn tailscale(&self) -> &tailscale::Tailscale;
     fn mods(&self) -> &mods::Mods;
+    fn notch(&self) -> &notch::Notch;
     fn chiefs(&self) -> &chief::Chiefs;
     fn now(&self) -> &now::Now;
     fn finishing(&self) -> &finished::Finishing;
@@ -310,6 +312,10 @@ impl Parts for Core {
         &self.kept::<Fields>().mods
     }
 
+    fn notch(&self) -> &notch::Notch {
+        &self.kept::<Fields>().notch
+    }
+
     fn chiefs(&self) -> &chief::Chiefs {
         &self.kept::<Fields>().chiefs
     }
@@ -421,7 +427,7 @@ impl Parts for Core {
 
 /// Walking every part of the core.
 pub(crate) trait PartCore {
-    fn parts(&self) -> [&dyn Part; 62];
+    fn parts(&self) -> [&dyn Part; 63];
 
     /// Every feature's tasks, to end when the core stops.
     fn start_parts(self: &Arc<Self>) -> Vec<JoinHandle<()>>;
@@ -437,7 +443,7 @@ pub(crate) trait PartCore {
 }
 
 impl PartCore for Core {
-    fn parts(&self) -> [&dyn Part; 62] {
+    fn parts(&self) -> [&dyn Part; 63] {
         [
             self.harness(),
             self.action_mandates(),
@@ -486,6 +492,7 @@ impl PartCore for Core {
             self.settling(),
             self.open_files(),
             self.mods(),
+            self.notch(),
             self.diagrams(),
             self.preferences(),
             self.drafts(),

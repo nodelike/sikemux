@@ -232,7 +232,7 @@ pub(super) async fn run(
             Request::RegisterWindow => {
                 core.window().register(client.clone());
                 core.hosts().wake.now();
-                super::notch::follow(&core);
+                super::notch::window_registered(&core);
                 core.usage_wake().notify_one();
                 crate::waiting::wake(&core.config().socket);
                 core.changed(What::Agents);
@@ -609,6 +609,9 @@ pub(super) async fn run(
             }
             Request::PublishOnScreen(ask::PublishOnScreen { agent_ids, focused }) => {
                 core.seen().window_in_front(client.id, focused);
+                if focused {
+                    super::notch::poke(&core);
+                }
                 super::seen::on_screen(&core, client.id, agent_ids, focused, true);
                 client.answer::<ask::PublishOnScreen>(request_id, Ok(()));
             }
