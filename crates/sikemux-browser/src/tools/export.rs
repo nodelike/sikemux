@@ -116,20 +116,33 @@ impl BrowserManager {
         export_view_pdf(&view).await
     }
 
-    /// Renders `url` off-screen at `width` CSS px and exports it as a native vector PDF.
+    /// Renders a local loopback `url` off-screen at `width` CSS px and exports it as a native
+    /// vector PDF. Top-level navigations are pinned strictly to `url`'s loopback origin so local
+    /// HTML cannot escape via `<meta http-equiv="refresh">` or script redirects.
     pub async fn export_page_pdf(
         &self,
         agent_id: &str,
         url: &str,
         width: f64,
     ) -> Result<Vec<u8>, String> {
-        let mut preview = crate::preview::Preview::open(
+        let parsed =
+            url::Url::parse(url).map_err(|_| "invalid PDF export preview URL".to_owned())?;
+        let is_loopback = matches!(parsed.scheme(), "http" | "https")
+            && parsed
+                .host_str()
+                .is_some_and(crate::address::is_loopback_host);
+        if !is_loopback {
+            return Err("local PDF export only permits loopback preview URLs".into());
+        }
+        let policy = crate::preview::PreviewNavigationPolicy::SameLoopbackOrigin(parsed.origin());
+        let mut preview = crate::preview::Preview::open_with_policy(
             self.host(),
             agent_id,
             url,
             (width, 900.0),
             crate::user_agent(),
             true,
+            policy,
         )?;
         preview.loaded(LOAD_TIMEOUT).await?;
         let view = preview.view();

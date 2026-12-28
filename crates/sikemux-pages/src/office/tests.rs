@@ -431,6 +431,65 @@ fn xlsx_rejects_huge_row_index_duplicate_sheet_alias_and_oversized_zip_compresse
             || forged_err.contains("exceeds inspection limit"),
         "unexpected error: {forged_err}"
     );
+
+    // P0-B: Sparse high-column cells (1 cell at col 511 "SR" across 1,200 rows -> 614,400 dense
+    // cells > 500,000 per-sheet cap) must be rejected before dense allocation.
+    let mut sparse_sheet = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
+    );
+    for r in 1..=1_200 {
+        sparse_sheet.push_str(&format!(r#"<row r="{r}"><c r="SR{r}"><v>1</v></c></row>"#));
+    }
+    sparse_sheet.push_str("</sheetData></worksheet>");
+    let mut sparse_zip = ZipBuilder::new();
+    sparse_zip.add_entry(
+        "xl/workbook.xml",
+        br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sparse" sheetId="1" r:id="rId1"/></sheets></workbook>"#.to_vec(),
+    );
+    sparse_zip.add_entry(
+        "xl/_rels/workbook.xml.rels",
+        br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#.to_vec(),
+    );
+    sparse_zip.add_entry("xl/worksheets/sheet1.xml", sparse_sheet.into_bytes());
+    let sparse_bytes = sparse_zip.finish_bytes().expect("build sparse zip");
+    let sparse_err = read_xlsx_bytes(&sparse_bytes, &XlsxReadOptions::default())
+        .expect_err("sparse high-column sheet exceeding per-sheet cell cap must be rejected");
+    assert!(
+        sparse_err.contains("materialized cell limit"),
+        "unexpected error: {sparse_err}"
+    );
+
+    // P0-B: Multi-sheet workbook staying under per-sheet cap (700 rows * 512 cols = 358,400/sheet)
+    // but exceeding the 1,000,000 cumulative workbook cap on sheet 3 must be rejected.
+    let mut medium_sheet = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
+    );
+    for r in 1..=700 {
+        medium_sheet.push_str(&format!(r#"<row r="{r}"><c r="SR{r}"><v>1</v></c></row>"#));
+    }
+    medium_sheet.push_str("</sheetData></worksheet>");
+    let mut multi_zip = ZipBuilder::new();
+    multi_zip.add_entry(
+        "xl/workbook.xml",
+        br#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/><sheet name="S2" sheetId="2" r:id="rId2"/><sheet name="S3" sheetId="3" r:id="rId3"/></sheets></workbook>"#.to_vec(),
+    );
+    multi_zip.add_entry(
+        "xl/_rels/workbook.xml.rels",
+        br#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet3.xml"/></Relationships>"#.to_vec(),
+    );
+    for idx in 1..=3 {
+        multi_zip.add_entry(
+            format!("xl/worksheets/sheet{idx}.xml"),
+            medium_sheet.as_bytes().to_vec(),
+        );
+    }
+    let multi_bytes = multi_zip.finish_bytes().expect("build multi zip");
+    let multi_err = read_xlsx_bytes(&multi_bytes, &XlsxReadOptions::default())
+        .expect_err("multi-sheet workbook exceeding cumulative cell budget must be rejected");
+    assert!(
+        multi_err.contains("materialized cell limit"),
+        "unexpected error: {multi_err}"
+    );
 }
 
 #[test]

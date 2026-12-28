@@ -108,14 +108,11 @@ fn resolve_confined_read_path(
                 extra_untrusted_roots.push(temp_dir);
             }
         }
-        let caller_org = crate::server::shares::project_org(core, Path::new(&request.project))
-            .or_else(|| {
-                request
-                    .agent_id
-                    .as_deref()
-                    .and_then(|id| core.workspaces().agent(id))
-                    .and_then(|agent| crate::server::shares::project_org(core, &agent.cwd))
-            });
+        let caller_org = crate::server::shares::caller_boundary_org(
+            core,
+            request.agent_id.as_deref(),
+            &request.project,
+        );
         if caller_org.is_none() && !core.host_mode().is_org_shed() {
             if let Some(cache_dir) = sikemux_process::paths::cache_dir() {
                 let downloads = cache_dir.join("desk-downloads");

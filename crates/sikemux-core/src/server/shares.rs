@@ -352,6 +352,70 @@ pub(crate) fn boundary_org_id(core: &Core, folder: &str) -> Option<String> {
         .or_else(|| space_org_of_folder(core, folder))
 }
 
+/// Resolves the caller's isolation boundary Org ID across Space Chief, agent project/space,
+/// agent cwd, and project folder using `boundary_org_id` (so local unlinked repos inside an Org
+/// Space and temporarily offline/inactive org links never fail open to Personal scope).
+pub(crate) fn caller_boundary_org(
+    core: &Core,
+    agent_id: Option<&str>,
+    project: &str,
+) -> Option<String> {
+    if let Some(id) = agent_id.filter(|id| !id.is_empty()) {
+        if let Some(org) = core.workspaces().spaces().iter().find_map(|space| {
+            (space.chief.as_deref() == Some(id))
+                .then_some(space.org_id.as_deref())
+                .flatten()
+                .map(str::trim)
+                .filter(|org| !org.is_empty())
+                .map(str::to_owned)
+        }) {
+            return Some(org);
+        }
+        if let Some(agent) = core.workspaces().agent(id) {
+            if let Some(proj) = core
+                .workspaces()
+                .projects()
+                .into_iter()
+                .find(|p| p.id == agent.project)
+            {
+                if let Some(link) = proj.org_project.filter(OrgProjectLink::is_active) {
+                    return Some(link.org_id);
+                }
+                if let Some(org) = proj
+                    .space
+                    .as_deref()
+                    .and_then(|sid| core.workspaces().space_info(sid))
+                    .and_then(|s| s.org_id)
+                    .filter(|o| !o.trim().is_empty())
+                {
+                    return Some(org);
+                }
+            }
+            let cwd_resolved = core.workspaces().project_of(&agent.cwd);
+            let cwd_candidate = if cwd_resolved.is_empty() {
+                agent.cwd.to_string_lossy().into_owned()
+            } else {
+                cwd_resolved
+            };
+            if let Some(org) = boundary_org_id(core, &cwd_candidate) {
+                return Some(org);
+            }
+        }
+    }
+    if !project.is_empty() {
+        let resolved = core.workspaces().project_of(Path::new(project));
+        let candidate = if resolved.is_empty() {
+            project.to_owned()
+        } else {
+            resolved
+        };
+        if let Some(org) = boundary_org_id(core, &candidate) {
+            return Some(org);
+        }
+    }
+    None
+}
+
 /// Active org for a project folder (active `org_project` or folderless org space home).
 /// Local unlinked repos inside an org space return `None`.
 pub(crate) fn project_org(core: &Core, path: &Path) -> Option<String> {

@@ -271,7 +271,7 @@ pub(crate) fn validate_pdf_export_output(
     Ok(dest)
 }
 
-pub(crate) fn validate_pdf_export_source(source: &std::path::Path) -> Result<(), String> {
+pub(crate) fn validate_pdf_export_source(source: &std::path::Path) -> Result<PathBuf, String> {
     if !source.is_absolute() {
         return Err(format!("{} is not an absolute path", source.display()));
     }
@@ -281,7 +281,26 @@ pub(crate) fn validate_pdf_export_source(source: &std::path::Path) -> Result<(),
             source.display()
         ));
     }
-    Ok(())
+    let canonical = sikemux_process::files::real_path(source).map_err(|error| {
+        format!(
+            "PDF export source {} is unavailable: {error}",
+            source.display()
+        )
+    })?;
+    if !canonical.is_file() {
+        return Err(format!(
+            "PDF export source {} is not a regular file",
+            canonical.display()
+        ));
+    }
+    if !sikemux_pages::is_artifact_source(&canonical) {
+        return Err(format!(
+            "PDF export source {} resolves to {} which is not an .html, .htm, .md, or .markdown file",
+            source.display(),
+            canonical.display()
+        ));
+    }
+    Ok(canonical)
 }
 
 pub(crate) fn prepare_pdf_export_html(html: &str) -> String {
@@ -1900,8 +1919,7 @@ async fn run(
             let _ = validate_pdf_export_output(agent_id, project, &raw_output)?;
 
             if let Some(raw_source) = text("path").filter(|p| !p.trim().is_empty()) {
-                let source = std::path::PathBuf::from(&raw_source);
-                validate_pdf_export_source(&source)?;
+                let source = validate_pdf_export_source(std::path::Path::new(&raw_source))?;
                 let roots = allowed_page_roots(project, Some(agent_id), &source);
                 let width = params
                     .get("width")

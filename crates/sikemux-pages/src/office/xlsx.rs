@@ -17,6 +17,9 @@ const MAX_SHEET_XML_BYTES: usize = 32 * 1024 * 1024;
 const MAX_TOTAL_SHEET_XML_BYTES: usize = 48 * 1024 * 1024;
 const MAX_SHEETS_PER_WORKBOOK: usize = 128;
 const MAX_ROWS_PER_SHEET: usize = 100_000;
+const MAX_TOTAL_ROWS_PER_WORKBOOK: usize = 250_000;
+const MAX_MATERIALIZED_CELLS_PER_SHEET: usize = 500_000;
+const MAX_MATERIALIZED_CELLS_PER_WORKBOOK: usize = 1_000_000;
 const DEFAULT_ROW_LIMIT: usize = 200;
 const MAX_ROW_LIMIT: usize = 2_000;
 const MAX_COLS_PER_ROW: usize = 512;
@@ -383,6 +386,8 @@ fn parse_all_sheets<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<Vec<Parse
     let mut parsed = Vec::with_capacity(sheet_refs.len());
     let mut seen_targets = HashSet::with_capacity(sheet_refs.len());
     let mut total_sheet_bytes = 0usize;
+    let mut remaining_rows = MAX_TOTAL_ROWS_PER_WORKBOOK;
+    let mut remaining_cells = MAX_MATERIALIZED_CELLS_PER_WORKBOOK;
     for (idx, (name, rel_id)) in sheet_refs.into_iter().enumerate() {
         let target = rel_id
             .as_deref()
@@ -412,7 +417,12 @@ fn parse_all_sheets<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<Vec<Parse
         total_sheet_bytes = total_sheet_bytes.saturating_add(sheet_bytes.len());
         let sheet_xml = std::str::from_utf8(&sheet_bytes)
             .map_err(|_| format!("{target} is not valid UTF-8"))?;
-        let (rows, formulas, max_cols) = parse_worksheet(sheet_xml, &shared_strings)?;
+        let (rows, formulas, max_cols) = parse_worksheet(
+            sheet_xml,
+            &shared_strings,
+            &mut remaining_rows,
+            &mut remaining_cells,
+        )?;
         parsed.push(ParsedSheet {
             name,
             rows,
@@ -575,11 +585,17 @@ enum CellTag {
 
 type ParsedWorksheetData = (Vec<Vec<Value>>, BTreeMap<String, String>, usize);
 
-fn parse_worksheet(xml: &str, shared_strings: &[String]) -> Result<ParsedWorksheetData, String> {
+fn parse_worksheet(
+    xml: &str,
+    shared_strings: &[String],
+    remaining_workbook_rows: &mut usize,
+    remaining_workbook_cells: &mut usize,
+) -> Result<ParsedWorksheetData, String> {
     let mut reader = Reader::from_str(xml);
     let mut grid: BTreeMap<usize, BTreeMap<usize, Value>> = BTreeMap::new();
     let mut formulas = BTreeMap::new();
     let mut max_cols = 0usize;
+    let mut populated_cells = 0usize;
 
     let mut current_row: usize = 0;
     let mut next_col: usize = 0;
@@ -716,6 +732,14 @@ fn parse_worksheet(xml: &str, shared_strings: &[String]) -> Result<ParsedWorkshe
                         let parsed_val =
                             decode_cell_value(&cell_type, &val_buf, &inline_buf, shared_strings);
                         if !parsed_val.is_null() || !formula.is_empty() {
+                            populated_cells = populated_cells.saturating_add(1);
+                            if populated_cells > MAX_MATERIALIZED_CELLS_PER_SHEET
+                                || populated_cells > *remaining_workbook_cells
+                            {
+                                return Err(format!(
+                                    "XLSX workbook exceeds maximum materialized cell limit ({MAX_MATERIALIZED_CELLS_PER_WORKBOOK} cells)"
+                                ));
+                            }
                             let stored = if parsed_val.is_null() && !formula.is_empty() {
                                 Value::String(
                                     formulas
@@ -753,6 +777,31 @@ fn parse_worksheet(xml: &str, shared_strings: &[String]) -> Result<ParsedWorkshe
             "worksheet row count {row_count} exceeds maximum supported row limit ({MAX_ROWS_PER_SHEET})"
         ));
     }
+    if row_count > *remaining_workbook_rows {
+        return Err(format!(
+            "XLSX workbook exceeds maximum cumulative row limit ({MAX_TOTAL_ROWS_PER_WORKBOOK} rows)"
+        ));
+    }
+    let mut sheet_dense_cells = 0usize;
+    for cols in grid.values() {
+        let row_len = cols
+            .keys()
+            .next_back()
+            .map_or(0, |c| c.saturating_add(1))
+            .min(MAX_COLS_PER_ROW);
+        sheet_dense_cells = sheet_dense_cells
+            .checked_add(row_len)
+            .ok_or_else(|| "worksheet materialized cell count overflow".to_owned())?;
+        if sheet_dense_cells > MAX_MATERIALIZED_CELLS_PER_SHEET
+            || sheet_dense_cells > *remaining_workbook_cells
+        {
+            return Err(format!(
+                "XLSX workbook exceeds maximum materialized cell limit ({MAX_MATERIALIZED_CELLS_PER_WORKBOOK} cells)"
+            ));
+        }
+    }
+    *remaining_workbook_rows = remaining_workbook_rows.saturating_sub(row_count);
+    *remaining_workbook_cells = remaining_workbook_cells.saturating_sub(sheet_dense_cells);
     let mut rows = Vec::new();
     rows.try_reserve_exact(row_count)
         .map_err(|_| "worksheet allocation exceeded available memory".to_owned())?;
