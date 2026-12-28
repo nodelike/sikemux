@@ -280,6 +280,10 @@ pub struct MandateActionContext {
     pub scope: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<String>,
+    /// True when the caller's org group memberships could not be resolved locally; any rule with a
+    /// `group_pattern` fails closed (`Deny`/`RequireApproval` matches, `Allow` does not match).
+    #[serde(default)]
+    pub groups_unresolved: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub domains: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -381,10 +385,16 @@ struct StoredMandates {
     project_rules: BTreeMap<String, Vec<ActionMandateRule>>,
 }
 
+#[derive(Default)]
+struct MandatesState {
+    stored: StoredMandates,
+    fail_closed_reason: Option<String>,
+}
+
 /// Core-owned store for declarative org/project `ActionMandate` rules and the spend/action ledger.
 pub(crate) struct ActionMandates {
     file: Kept,
-    stored: Mutex<StoredMandates>,
+    state: Mutex<MandatesState>,
     has_any_rules: AtomicBool,
     ledger: MandateLedger,
 }
@@ -392,14 +402,20 @@ pub(crate) struct ActionMandates {
 impl ActionMandates {
     pub(crate) fn new(data_dir: Option<&Path>) -> Self {
         let file = Kept::new(data_dir, RULES_FILE);
-        let stored: StoredMandates = file.load();
-        let has_any = stored.org_rules.values().any(|v| !v.is_empty())
+        let (stored, fail_closed_reason) = load_strict_mandates(data_dir);
+        let ledger = MandateLedger::new(data_dir);
+        let has_any = fail_closed_reason.is_some()
+            || ledger.fail_closed_reason().is_some()
+            || stored.org_rules.values().any(|v| !v.is_empty())
             || stored.project_rules.values().any(|v| !v.is_empty());
         Self {
             file,
-            stored: Mutex::new(stored),
+            state: Mutex::new(MandatesState {
+                stored,
+                fail_closed_reason,
+            }),
             has_any_rules: AtomicBool::new(has_any),
-            ledger: MandateLedger::new(data_dir),
+            ledger,
         }
     }
 
@@ -407,13 +423,24 @@ impl ActionMandates {
         &self.ledger
     }
 
-    pub(crate) fn has_any_rules(&self) -> bool {
-        self.has_any_rules.load(Ordering::Relaxed)
+    #[cfg(test)]
+    pub(crate) fn fail_closed_reason(&self) -> Option<String> {
+        self.state
+            .locked()
+            .fail_closed_reason
+            .clone()
+            .or_else(|| self.ledger.fail_closed_reason())
     }
 
-    fn refresh_flag(&self, stored: &StoredMandates) {
-        let any = stored.org_rules.values().any(|v| !v.is_empty())
-            || stored.project_rules.values().any(|v| !v.is_empty());
+    pub(crate) fn has_any_rules(&self) -> bool {
+        self.has_any_rules.load(Ordering::Acquire)
+    }
+
+    fn refresh_flag(&self, state: &MandatesState) {
+        let any = state.fail_closed_reason.is_some()
+            || self.ledger.fail_closed_reason().is_some()
+            || state.stored.org_rules.values().any(|v| !v.is_empty())
+            || state.stored.project_rules.values().any(|v| !v.is_empty());
         self.has_any_rules.store(any, Ordering::Release);
     }
 
@@ -423,16 +450,16 @@ impl ActionMandates {
         org_id: Option<&str>,
         project: Option<&str>,
     ) -> (Vec<ActionMandateRule>, Vec<ActionMandateRule>) {
-        let stored = self.stored.locked();
+        let state = self.state.locked();
         let org_rules = org_id
             .map(canonical_org_key)
             .filter(|k| !k.is_empty())
-            .and_then(|k| stored.org_rules.get(&k).cloned())
+            .and_then(|k| state.stored.org_rules.get(&k).cloned())
             .unwrap_or_default();
         let project_rules = project
             .map(normalize_project_key)
             .filter(|k| !k.is_empty())
-            .and_then(|k| stored.project_rules.get(&k).cloned())
+            .and_then(|k| state.stored.project_rules.get(&k).cloned())
             .unwrap_or_default();
         (org_rules, project_rules)
     }
@@ -460,18 +487,19 @@ impl ActionMandates {
                 ));
             }
         }
-        let mut stored = self.stored.locked();
+        let mut state = self.state.locked();
         let map = match scope {
-            MandatePolicyScope::Org => &mut stored.org_rules,
-            MandatePolicyScope::Project => &mut stored.project_rules,
+            MandatePolicyScope::Org => &mut state.stored.org_rules,
+            MandatePolicyScope::Project => &mut state.stored.project_rules,
         };
         if rules.is_empty() {
             map.remove(&key);
         } else {
             map.insert(key, rules.clone());
         }
-        self.refresh_flag(&stored);
-        self.file.save_soon(&*stored);
+        state.fail_closed_reason = None;
+        self.refresh_flag(&state);
+        self.file.save_soon(&state.stored);
         Ok(rules)
     }
 
@@ -484,10 +512,10 @@ impl ActionMandates {
     ) -> Result<Vec<ActionMandateRule>, String> {
         let key = normalize_scope_key(scope, scope_id)?;
         rule.validate()?;
-        let mut stored = self.stored.locked();
+        let mut state = self.state.locked();
         let map = match scope {
-            MandatePolicyScope::Org => &mut stored.org_rules,
-            MandatePolicyScope::Project => &mut stored.project_rules,
+            MandatePolicyScope::Org => &mut state.stored.org_rules,
+            MandatePolicyScope::Project => &mut state.stored.project_rules,
         };
         let list = map.entry(key.clone()).or_default();
         if let Some(existing) = list.iter_mut().find(|r| r.id == rule.id) {
@@ -501,8 +529,9 @@ impl ActionMandates {
             list.push(rule);
         }
         let out = list.clone();
-        self.refresh_flag(&stored);
-        self.file.save_soon(&*stored);
+        state.fail_closed_reason = None;
+        self.refresh_flag(&state);
+        self.file.save_soon(&state.stored);
         Ok(out)
     }
 
@@ -514,10 +543,10 @@ impl ActionMandates {
         rule_id: &str,
     ) -> Result<Vec<ActionMandateRule>, String> {
         let key = normalize_scope_key(scope, scope_id)?;
-        let mut stored = self.stored.locked();
+        let mut state = self.state.locked();
         let map = match scope {
-            MandatePolicyScope::Org => &mut stored.org_rules,
-            MandatePolicyScope::Project => &mut stored.project_rules,
+            MandatePolicyScope::Org => &mut state.stored.org_rules,
+            MandatePolicyScope::Project => &mut state.stored.project_rules,
         };
         let out = if let Some(list) = map.get_mut(&key) {
             list.retain(|r| r.id != rule_id);
@@ -529,8 +558,8 @@ impl ActionMandates {
         } else {
             Vec::new()
         };
-        self.refresh_flag(&stored);
-        self.file.save_soon(&*stored);
+        self.refresh_flag(&state);
+        self.file.save_soon(&state.stored);
         Ok(out)
     }
 
@@ -549,6 +578,27 @@ impl ActionMandates {
         invariants: SecurityInvariants,
         now_ms: u64,
     ) -> MandateEvaluation {
+        self.evaluate_internal(ctx, invariants, now_ms, false).0
+    }
+
+    /// Atomically evaluates `ctx` and reserves in-flight spend under lock when an `Allow` decision
+    /// matches spend-capped rules, preventing concurrent TOCTOU double-spend races.
+    pub(crate) fn evaluate_and_reserve(
+        &self,
+        ctx: &MandateActionContext,
+        invariants: SecurityInvariants,
+        now_ms: u64,
+    ) -> (MandateEvaluation, Option<String>) {
+        self.evaluate_internal(ctx, invariants, now_ms, true)
+    }
+
+    fn evaluate_internal(
+        &self,
+        ctx: &MandateActionContext,
+        invariants: SecurityInvariants,
+        now_ms: u64,
+        reserve_spend: bool,
+    ) -> (MandateEvaluation, Option<String>) {
         // Malformed / negative / NaN / infinite amounts ALWAYS fail closed.
         if ctx.malformed_amount
             || ctx
@@ -556,27 +606,75 @@ impl ActionMandates {
                 .as_ref()
                 .is_some_and(|a| !a.value.is_finite() || a.value < 0.0)
         {
-            return MandateEvaluation {
-                effect: Some(MandateEffect::Deny),
-                primary_rule_id: Some("system.malformed_amount".to_owned()),
-                matched_rules: Vec::new(),
-                approvers: Vec::new(),
-                reason: "Blocked fail-closed: action supplied a negative, NaN, infinite, or unparseable monetary amount.".to_owned(),
-                bounded_amount_allow: false,
-                hard_block_preserved: true,
-            };
+            return (
+                MandateEvaluation {
+                    effect: Some(MandateEffect::Deny),
+                    primary_rule_id: Some("system.malformed_amount".to_owned()),
+                    matched_rules: Vec::new(),
+                    approvers: Vec::new(),
+                    reason: "Blocked fail-closed: action supplied a negative, NaN, infinite, conflicting-currency, or unparseable monetary amount.".to_owned(),
+                    bounded_amount_allow: false,
+                    hard_block_preserved: true,
+                },
+                None,
+            );
+        }
+
+        if let Some(reason) = self.ledger.fail_closed_reason() {
+            return (
+                MandateEvaluation {
+                    effect: Some(MandateEffect::Deny),
+                    primary_rule_id: Some("system.corrupt_ledger_store".to_owned()),
+                    matched_rules: Vec::new(),
+                    approvers: Vec::new(),
+                    reason,
+                    bounded_amount_allow: false,
+                    hard_block_preserved: true,
+                },
+                None,
+            );
         }
 
         if !self.has_any_rules() {
-            return MandateEvaluation::no_match();
+            return (MandateEvaluation::no_match(), None);
         }
 
-        let (org_rules, project_rules) = self.list_rules(
-            ctx.org_id.as_deref(),
-            (!ctx.project.trim().is_empty()).then_some(ctx.project.as_str()),
-        );
+        let state = self.state.locked();
+        if let Some(reason) = state.fail_closed_reason.clone() {
+            return (
+                MandateEvaluation {
+                    effect: Some(MandateEffect::Deny),
+                    primary_rule_id: Some("system.corrupt_policy_store".to_owned()),
+                    matched_rules: Vec::new(),
+                    approvers: Vec::new(),
+                    reason,
+                    bounded_amount_allow: false,
+                    hard_block_preserved: true,
+                },
+                None,
+            );
+        }
+
+        let org_key = ctx
+            .org_id
+            .as_deref()
+            .map(canonical_org_key)
+            .filter(|k| !k.is_empty());
+        let project_key = (!ctx.project.trim().is_empty())
+            .then(|| normalize_project_key(&ctx.project))
+            .filter(|k| !k.is_empty());
+        let org_rules = org_key
+            .as_deref()
+            .and_then(|k| state.stored.org_rules.get(k))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let project_rules = project_key
+            .as_deref()
+            .and_then(|k| state.stored.project_rules.get(k))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         if org_rules.is_empty() && project_rules.is_empty() {
-            return MandateEvaluation::no_match();
+            return (MandateEvaluation::no_match(), None);
         }
 
         let scoped_rules: Vec<(MandatePolicyScope, &ActionMandateRule)> = org_rules
@@ -589,7 +687,80 @@ impl ActionMandates {
             )
             .collect();
 
-        evaluate_rules_slice(ctx, &scoped_rules, invariants, Some(&self.ledger), now_ms)
+        let eval = evaluate_rules_slice(ctx, &scoped_rules, invariants, Some(&self.ledger), now_ms);
+        let reservation_id = if reserve_spend && eval.effect == Some(MandateEffect::Allow) {
+            if let Some(amount) = ctx.amount.as_ref() {
+                let rule_ids: Vec<String> = eval
+                    .matched_rules
+                    .iter()
+                    .map(|m| m.rule_id.clone())
+                    .collect();
+                self.ledger.reserve_in_flight(
+                    ctx.org_id.clone(),
+                    &ctx.project,
+                    rule_ids,
+                    amount.value,
+                    amount.currency.clone(),
+                    now_ms,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        (eval, reservation_id)
+    }
+}
+
+fn load_strict_mandates(data_dir: Option<&Path>) -> (StoredMandates, Option<String>) {
+    let Some(dir) = data_dir else {
+        return (StoredMandates::default(), None);
+    };
+    let path = dir.join(RULES_FILE);
+    match std::fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice::<StoredMandates>(&bytes) {
+            Ok(stored) => {
+                for (scope_id, rules) in stored
+                    .org_rules
+                    .iter()
+                    .chain(stored.project_rules.iter())
+                {
+                    if rules.len() > MAX_RULES_PER_SCOPE {
+                        return (
+                            StoredMandates::default(),
+                            Some(format!(
+                                "Fail-closed: ActionMandate scope `{scope_id}` exceeds max rules ({MAX_RULES_PER_SCOPE})."
+                            )),
+                        );
+                    }
+                    for rule in rules {
+                        if let Err(err) = rule.validate() {
+                            return (
+                                StoredMandates::default(),
+                                Some(format!(
+                                    "Fail-closed: invalid ActionMandate rule in `{RULES_FILE}` ({err})."
+                                )),
+                            );
+                        }
+                    }
+                }
+                (stored, None)
+            }
+            Err(err) => (
+                StoredMandates::default(),
+                Some(format!(
+                    "Fail-closed: corrupted ActionMandate policy file `{RULES_FILE}` could not be parsed ({err})."
+                )),
+            ),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (StoredMandates::default(), None),
+        Err(err) => (
+            StoredMandates::default(),
+            Some(format!(
+                "Fail-closed: ActionMandate policy file `{RULES_FILE}` could not be read ({err})."
+            )),
+        ),
     }
 }
 
@@ -736,7 +907,13 @@ fn match_single_rule(
         .as_deref()
         .filter(|s| !s.trim().is_empty())
     {
-        if !ctx.groups.iter().any(|g| glob_match_ci(pat.trim(), g)) {
+        if ctx.groups.is_empty() && ctx.groups_unresolved {
+            // Fail closed: cannot verify caller is outside a group-restricted Deny/RequireApproval
+            // rule, and cannot grant an Allow rule without verified group membership.
+            if rule.effect == MandateEffect::Allow {
+                return None;
+            }
+        } else if !ctx.groups.iter().any(|g| glob_match_ci(pat.trim(), g)) {
             return None;
         }
     }
@@ -971,6 +1148,40 @@ fn evaluate_amount_ceiling(
     }
 }
 
+/// Resolves the workspace scope (`space:<id>`) and caller org groups for a project.
+/// When org membership groups are not locally cached, sets `groups_unresolved = true` so
+/// `group_pattern` rules fail closed instead of silently failing open.
+pub(crate) fn resolve_scope_and_groups(
+    core: &Core,
+    project: &str,
+    org_id: Option<&str>,
+) -> (Option<String>, Vec<String>, bool) {
+    let space_scope = core
+        .workspaces()
+        .projects()
+        .into_iter()
+        .find(|p| p.path.to_string_lossy() == project)
+        .and_then(|p| p.space.map(|s| format!("space:{s}")));
+    let mut groups = Vec::new();
+    if let Some(space_id) = space_scope
+        .as_deref()
+        .and_then(|s| s.strip_prefix("space:"))
+    {
+        if let Some(space) = core
+            .workspaces()
+            .spaces()
+            .into_iter()
+            .find(|s| s.id == space_id)
+        {
+            if !space.name.trim().is_empty() {
+                groups.push(space.name);
+            }
+        }
+    }
+    let groups_unresolved = org_id.is_some() && groups.is_empty();
+    (space_scope, groups, groups_unresolved)
+}
+
 /// Builds a `MandateActionContext` from a live `HarnessRequest` for non-shell surfaces.
 /// Returns `None` for shell/process/local-file/metadata methods not governed by non-shell mandates.
 pub(crate) fn context_from_harness_request(
@@ -980,14 +1191,10 @@ pub(crate) fn context_from_harness_request(
     let method = request.method.as_str();
     let params = &request.params;
     let org_id = shares::project_org(core, Path::new(&request.project));
-    let space_scope = core
-        .workspaces()
-        .projects()
-        .into_iter()
-        .find(|p| p.path.to_string_lossy() == request.project)
-        .and_then(|p| p.space.map(|s| format!("space:{s}")));
+    let (space_scope, groups, groups_unresolved) =
+        resolve_scope_and_groups(core, &request.project, org_id.as_deref());
 
-    let (surface, trust_boundary, action, target, arg_root) = match method {
+    let (surface, trust_boundary, action, target, arg_root, extra_url) = match method {
         "mail.send" => {
             let recipients = extract_recipients(params);
             let boundary = TrustBoundary::External;
@@ -1001,6 +1208,7 @@ pub(crate) fn context_from_harness_request(
                 method.to_owned(),
                 target,
                 params,
+                None,
             )
         }
         "mail.draft" | "mail.label" | "mail.search" | "mail.thread" | "mail.message" => (
@@ -1012,24 +1220,37 @@ pub(crate) fn context_from_harness_request(
                 .cloned()
                 .unwrap_or_else(|| method.to_owned()),
             params,
+            None,
         ),
         m if m.starts_with("browser.") => {
-            let url = params
+            let explicit_url = params
                 .get("url")
                 .and_then(Value::as_str)
-                .unwrap_or_default();
-            let boundary = if (!url.is_empty() && is_local_url(url))
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .map(str::to_owned);
+            let tab_id = params
+                .get("tabId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty());
+            let resolved_url = explicit_url.or_else(|| {
+                core.hosts()
+                    .browser_routes
+                    .url_for(request.agent_id.as_deref(), tab_id)
+            });
+            let url_ref = resolved_url.as_deref().unwrap_or_default();
+            let boundary = if (!url_ref.is_empty() && is_local_url(url_ref))
                 || (matches!(
                     m,
                     "browser.state" | "browser.console" | "browser.network" | "browser.find"
-                ) && url.is_empty())
+                ) && url_ref.is_empty())
             {
                 TrustBoundary::Internal
             } else {
                 TrustBoundary::External
             };
-            let target = if !url.is_empty() {
-                url.to_owned()
+            let target = if !url_ref.is_empty() {
+                url_ref.to_owned()
             } else {
                 params
                     .get("selector")
@@ -1044,6 +1265,7 @@ pub(crate) fn context_from_harness_request(
                 m.to_owned(),
                 target,
                 params,
+                resolved_url,
             )
         }
         "plugins.call" => {
@@ -1062,7 +1284,14 @@ pub(crate) fn context_from_harness_request(
             } else {
                 TrustBoundary::External
             };
-            (surface, boundary, tool.to_owned(), tool.to_owned(), args)
+            (
+                surface,
+                boundary,
+                tool.to_owned(),
+                tool.to_owned(),
+                args,
+                None,
+            )
         }
         "vault.list" | "vault.request" | "vault.fill" => {
             let url = params
@@ -1086,6 +1315,7 @@ pub(crate) fn context_from_harness_request(
                 method.to_owned(),
                 target,
                 params,
+                None,
             )
         }
         "page.share" => {
@@ -1106,6 +1336,7 @@ pub(crate) fn context_from_harness_request(
                 method.to_owned(),
                 target,
                 params,
+                None,
             )
         }
         "agent.teammate" => {
@@ -1117,10 +1348,11 @@ pub(crate) fn context_from_harness_request(
                 .to_owned();
             (
                 MandateSurface::A2a,
-                TrustBoundary::Internal,
+                TrustBoundary::External,
                 method.to_owned(),
                 target,
                 params,
+                None,
             )
         }
         "agent.send"
@@ -1136,10 +1368,39 @@ pub(crate) fn context_from_harness_request(
                 .to_owned();
             (
                 MandateSurface::A2a,
-                TrustBoundary::Internal,
+                TrustBoundary::External,
                 method.to_owned(),
                 target,
                 params,
+                None,
+            )
+        }
+        "agent.read"
+            if params
+                .get("question")
+                .and_then(Value::as_str)
+                .is_some_and(|q| !q.trim().is_empty()) =>
+        {
+            let target_agent = params
+                .get("agent")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let project = crate::server::caller::project_of(core, request);
+            let is_peer_a2a = target_agent.contains('#')
+                || !matches!(
+                    crate::server::peer::resolve_teammate(core, &project, target_agent),
+                    crate::server::peer::TeammateLookup::NotFound
+                );
+            if !is_peer_a2a {
+                return None;
+            }
+            (
+                MandateSurface::A2a,
+                TrustBoundary::External,
+                method.to_owned(),
+                target_agent.to_owned(),
+                params,
+                None,
             )
         }
         "org.apply" | "project.apply" | "org.project.access" | "org.requests" => {
@@ -1160,6 +1421,7 @@ pub(crate) fn context_from_harness_request(
                 method.to_owned(),
                 target,
                 params,
+                None,
             )
         }
         _ => return None,
@@ -1167,6 +1429,16 @@ pub(crate) fn context_from_harness_request(
 
     let recipients = extract_recipients(arg_root);
     let mut domains = extract_domains(arg_root);
+    if let Some(url) = extra_url.as_deref() {
+        if let Some(d) = extract_domain_from_text(url) {
+            if !domains
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&d))
+            {
+                domains.push(d);
+            }
+        }
+    }
     for rec in &recipients {
         if let Some(d) = extract_domain_from_text(rec) {
             if !domains
@@ -1195,7 +1467,8 @@ pub(crate) fn context_from_harness_request(
         org_id,
         project: normalize_project_key(&request.project),
         scope: space_scope,
-        groups: Vec::new(),
+        groups,
+        groups_unresolved,
         domains,
         recipients,
         amount,
@@ -1208,6 +1481,9 @@ pub(crate) fn context_from_candidate(
     candidate: &ActionCandidate,
     org_id: Option<String>,
     project: &str,
+    scope: Option<String>,
+    groups: Vec<String>,
+    groups_unresolved: bool,
 ) -> Option<MandateActionContext> {
     let surface = match candidate.surface {
         ActionSurface::Mail => MandateSurface::Mail,
@@ -1268,8 +1544,9 @@ pub(crate) fn context_from_candidate(
         target: candidate.target.clone(),
         org_id,
         project: normalize_project_key(project),
-        scope: None,
-        groups: Vec::new(),
+        scope,
+        groups,
+        groups_unresolved,
         domains,
         recipients,
         amount,
@@ -1277,16 +1554,109 @@ pub(crate) fn context_from_candidate(
     })
 }
 
+/// Active mandate reservation held across async harness dispatch to prevent concurrent double-spend.
+#[derive(Debug)]
+pub(crate) struct MandateReservation {
+    pub(crate) ctx: MandateActionContext,
+    pub(crate) eval: MandateEvaluation,
+    reservation_id: Option<String>,
+    settled: bool,
+}
+
+/// RAII drop guard around `MandateReservation` so early returns, errors, or dropped futures
+/// never leak an in-flight spend reservation.
+pub(crate) struct MandateReservationGuard {
+    core: std::sync::Arc<Core>,
+    inner: Option<MandateReservation>,
+}
+
+impl MandateReservationGuard {
+    pub(crate) fn new(core: std::sync::Arc<Core>, inner: MandateReservation) -> Self {
+        Self {
+            core,
+            inner: Some(inner),
+        }
+    }
+
+    pub(crate) fn commit_auto(mut self, agent_id: Option<&str>) {
+        if let Some(res) = self.inner.take() {
+            res.commit_auto(&self.core, agent_id);
+        }
+    }
+
+    pub(crate) fn release(mut self) {
+        if let Some(res) = self.inner.take() {
+            res.release(&self.core);
+        }
+    }
+}
+
+impl Drop for MandateReservationGuard {
+    fn drop(&mut self) {
+        if let Some(res) = self.inner.take() {
+            res.release(&self.core);
+        }
+    }
+}
+
+impl MandateReservation {
+    pub(crate) fn commit_auto(mut self, core: &Core, agent_id: Option<&str>) {
+        self.settled = true;
+        if self.eval.effect != Some(MandateEffect::Allow) {
+            if let Some(res_id) = self.reservation_id.take() {
+                core.action_mandates().ledger().release_reservation(&res_id);
+            }
+            return;
+        }
+        let matched_rule_ids: Vec<String> = self
+            .eval
+            .matched_rules
+            .iter()
+            .map(|m| m.rule_id.clone())
+            .collect();
+        let res_id = self.reservation_id.take();
+        core.action_mandates().ledger().commit_reservation(
+            res_id.as_deref(),
+            NewLedgerEntry {
+                org_id: self.ctx.org_id.clone(),
+                project: self.ctx.project.clone(),
+                agent_id: agent_id.map(str::to_owned),
+                surface: self.ctx.surface,
+                trust_boundary: self.ctx.trust_boundary,
+                action: self.ctx.action.clone(),
+                target: self.ctx.target.clone(),
+                amount: self.ctx.amount.as_ref().map(|a| a.value),
+                currency: self.ctx.amount.as_ref().and_then(|a| a.currency.clone()),
+                mandate_rule_id: self.eval.primary_rule_id.clone(),
+                matched_rule_ids,
+                effect: MandateEffect::Allow,
+                disposition: MandateDisposition::ExecutedAuto,
+                actor: "auto".to_owned(),
+                reason: Some(self.eval.reason.clone()),
+            },
+            epoch_ms(),
+        );
+    }
+
+    pub(crate) fn release(mut self, core: &Core) {
+        self.settled = true;
+        if let Some(res_id) = self.reservation_id.take() {
+            core.action_mandates().ledger().release_reservation(&res_id);
+        }
+    }
+}
+
 /// Harness pre-execution enforcement hook compiled into `harness::dispatch`.
 ///
-/// Returns `Ok(Some((ctx, eval)))` if a mandate matched and execution may proceed (either allowed
-/// or routed to a built-in human approval card), `Ok(None)` if no mandate applies, or `Err(msg)`
-/// when `ActionMandate` blocks or requires approval for a tool without a built-in approval card.
+/// Atomically evaluates mandates and reserves any in-flight spend cap before execution.
+/// Returns `Ok(Some(reservation))` if a mandate matched and execution may proceed (either allowed
+/// or routed to a non-bypassable built-in human approval card), `Ok(None)` if no mandate applies,
+/// or `Err(msg)` when `ActionMandate` blocks or requires approval without a built-in card.
 pub(crate) fn check_harness_mandate(
     core: &Core,
     request: &HarnessRequest,
     has_builtin_approval: bool,
-) -> Result<Option<(MandateActionContext, MandateEvaluation)>, String> {
+) -> Result<Option<MandateReservation>, String> {
     if !core.action_mandates().has_any_rules() {
         return Ok(None);
     }
@@ -1298,11 +1668,31 @@ pub(crate) fn check_harness_mandate(
         .as_deref()
         .map(|id| SecurityInvariants::from_taint(&core.space().taint().state(id)))
         .unwrap_or_default();
-    let eval = core.action_mandates().evaluate(&ctx, invariants);
+    let (eval, reservation_id) =
+        core.action_mandates()
+            .evaluate_and_reserve(&ctx, invariants, epoch_ms());
+    let matched_rule_ids: Vec<String> = eval
+        .matched_rules
+        .iter()
+        .map(|m| m.rule_id.clone())
+        .collect();
     match eval.effect {
-        None => Ok(None),
-        Some(MandateEffect::Allow) => Ok(Some((ctx, eval))),
+        None => {
+            if let Some(res_id) = reservation_id {
+                core.action_mandates().ledger().release_reservation(&res_id);
+            }
+            Ok(None)
+        }
+        Some(MandateEffect::Allow) => Ok(Some(MandateReservation {
+            ctx,
+            eval,
+            reservation_id,
+            settled: false,
+        })),
         Some(MandateEffect::Deny) => {
+            if let Some(res_id) = reservation_id {
+                core.action_mandates().ledger().release_reservation(&res_id);
+            }
             core.action_mandates().ledger().record(NewLedgerEntry {
                 org_id: ctx.org_id.clone(),
                 project: ctx.project.clone(),
@@ -1314,6 +1704,7 @@ pub(crate) fn check_harness_mandate(
                 amount: ctx.amount.as_ref().map(|a| a.value),
                 currency: ctx.amount.as_ref().and_then(|a| a.currency.clone()),
                 mandate_rule_id: eval.primary_rule_id.clone(),
+                matched_rule_ids,
                 effect: MandateEffect::Deny,
                 disposition: MandateDisposition::Denied,
                 actor: "policy".to_owned(),
@@ -1326,6 +1717,9 @@ pub(crate) fn check_harness_mandate(
             ))
         }
         Some(MandateEffect::RequireApproval) => {
+            if let Some(res_id) = reservation_id {
+                core.action_mandates().ledger().release_reservation(&res_id);
+            }
             core.action_mandates().ledger().record(NewLedgerEntry {
                 org_id: ctx.org_id.clone(),
                 project: ctx.project.clone(),
@@ -1337,13 +1731,19 @@ pub(crate) fn check_harness_mandate(
                 amount: ctx.amount.as_ref().map(|a| a.value),
                 currency: ctx.amount.as_ref().and_then(|a| a.currency.clone()),
                 mandate_rule_id: eval.primary_rule_id.clone(),
+                matched_rule_ids,
                 effect: MandateEffect::RequireApproval,
                 disposition: MandateDisposition::EscalatedForApproval,
                 actor: "policy".to_owned(),
                 reason: Some(eval.reason.clone()),
             });
             if has_builtin_approval {
-                return Ok(Some((ctx, eval)));
+                return Ok(Some(MandateReservation {
+                    ctx,
+                    eval,
+                    reservation_id: None,
+                    settled: false,
+                }));
             }
             let approvers_note = if eval.approvers.is_empty() {
                 String::new()
@@ -1358,34 +1758,6 @@ pub(crate) fn check_harness_mandate(
             ))
         }
     }
-}
-
-/// Records a completed auto-allowed mandated execution in the ledger.
-pub(crate) fn record_auto_executed(
-    core: &Core,
-    agent_id: Option<&str>,
-    ctx: &MandateActionContext,
-    eval: &MandateEvaluation,
-) {
-    if eval.effect != Some(MandateEffect::Allow) {
-        return;
-    }
-    core.action_mandates().ledger().record(NewLedgerEntry {
-        org_id: ctx.org_id.clone(),
-        project: ctx.project.clone(),
-        agent_id: agent_id.map(str::to_owned),
-        surface: ctx.surface,
-        trust_boundary: ctx.trust_boundary,
-        action: ctx.action.clone(),
-        target: ctx.target.clone(),
-        amount: ctx.amount.as_ref().map(|a| a.value),
-        currency: ctx.amount.as_ref().and_then(|a| a.currency.clone()),
-        mandate_rule_id: eval.primary_rule_id.clone(),
-        effect: MandateEffect::Allow,
-        disposition: MandateDisposition::ExecutedAuto,
-        actor: "auto".to_owned(),
-        reason: Some(eval.reason.clone()),
-    });
 }
 
 /// Records an approved action settled via `approvals::settle` into the mandate ledger.
@@ -1408,8 +1780,22 @@ pub(crate) fn record_human_approved(
     } else {
         infer_connector_surface(action_name)
     };
+    let domains = extract_domains(arguments);
+    let read_only = crate::server::plugins::is_read_only_tool_call(core, action_name, arguments);
+    let has_external_domain = domains.iter().any(|d| !is_local_domain(d));
+    let trust_boundary = if matches!(
+        method,
+        "mail.draft" | "mail.label" | "mail.search" | "mail.thread" | "mail.message"
+    ) || (read_only && !has_external_domain)
+    {
+        TrustBoundary::Internal
+    } else {
+        TrustBoundary::External
+    };
     let (amount, _) = extract_amount_and_currency(arguments);
     let org_id = shares::project_org(core, Path::new(project));
+    let (space_scope, groups, groups_unresolved) =
+        resolve_scope_and_groups(core, project, org_id.as_deref());
     let recipients = extract_recipients(arguments);
     let target = recipients
         .first()
@@ -1418,22 +1804,28 @@ pub(crate) fn record_human_approved(
 
     let ctx = MandateActionContext {
         surface,
-        trust_boundary: TrustBoundary::External,
+        trust_boundary,
         action: action_name.to_owned(),
         target: target.clone(),
         org_id: org_id.clone(),
         project: normalize_project_key(project),
-        scope: None,
-        groups: Vec::new(),
-        domains: extract_domains(arguments),
+        scope: space_scope,
+        groups,
+        groups_unresolved,
+        domains,
         recipients,
         amount: amount.clone(),
         malformed_amount: false,
     };
-    let matched_rule_id = core
+    let eval = core
         .action_mandates()
-        .evaluate(&ctx, SecurityInvariants::default())
-        .primary_rule_id;
+        .evaluate(&ctx, SecurityInvariants::default());
+    let matched_rule_id = eval.primary_rule_id.clone();
+    let matched_rule_ids: Vec<String> = eval
+        .matched_rules
+        .iter()
+        .map(|m| m.rule_id.clone())
+        .collect();
 
     if matched_rule_id.is_none() && amount.is_none() {
         return;
@@ -1444,12 +1836,13 @@ pub(crate) fn record_human_approved(
         project: normalize_project_key(project),
         agent_id: agent_id.map(str::to_owned),
         surface,
-        trust_boundary: TrustBoundary::External,
+        trust_boundary,
         action: action_name.to_owned(),
         target,
         amount: amount.as_ref().map(|a| a.value),
         currency: amount.as_ref().and_then(|a| a.currency.clone()),
         mandate_rule_id: matched_rule_id,
+        matched_rule_ids,
         effect: MandateEffect::RequireApproval,
         disposition: MandateDisposition::ExecutedApproved,
         actor: "person".to_owned(),
@@ -1656,59 +2049,136 @@ fn collect_strings(value: &Value, out: &mut Vec<String>, max: usize) {
     }
 }
 
-/// Extracts `(Option<ActionAmount>, malformed_amount)` from JSON tool arguments.
+/// Recursively extracts `(Option<ActionAmount>, malformed_amount)` from JSON tool arguments.
+///
+/// Walks nested objects and arrays up to depth 12, taking the maximum (fail-closed) amount across
+/// all present amount fields. Any negative, NaN, infinite, unparseable, or conflicting-currency
+/// amount sets `malformed_amount = true` so evaluation fails closed.
 pub(crate) fn extract_amount_and_currency(value: &Value) -> (Option<ActionAmount>, bool) {
-    let Some(obj) = value.as_object() else {
-        return (None, false);
-    };
+    let mut best: Option<ActionAmount> = None;
+    let mut malformed = false;
+    extract_amount_recursive(value, None, 0, &mut best, &mut malformed);
+    if malformed {
+        (None, true)
+    } else {
+        (best, false)
+    }
+}
 
-    let explicit_currency = ["currency", "currencyCode", "currency_code", "ccy"]
-        .into_iter()
-        .find_map(|k| obj.get(k).and_then(Value::as_str))
-        .map(|s| s.trim().to_ascii_uppercase())
-        .filter(|s| !s.is_empty());
+fn extract_amount_recursive(
+    value: &Value,
+    inherited_currency: Option<&str>,
+    depth: usize,
+    best: &mut Option<ActionAmount>,
+    malformed: &mut bool,
+) {
+    if depth > 12 || *malformed {
+        return;
+    }
+    match value {
+        Value::Object(obj) => {
+            let local_currency = ["currency", "currencyCode", "currency_code", "ccy"]
+                .into_iter()
+                .find_map(|k| obj.get(k).and_then(Value::as_str))
+                .map(|s| s.trim().to_ascii_uppercase())
+                .filter(|s| !s.is_empty());
+            let effective_ccy = local_currency
+                .as_deref()
+                .or(inherited_currency)
+                .map(str::to_owned);
 
-    for cents_key in ["amountCents", "amount_cents"] {
-        if let Some(raw) = obj.get(cents_key) {
-            return match parse_numeric_value(raw) {
-                Some((v, sym_ccy)) if v.is_finite() && v >= 0.0 => (
-                    Some(ActionAmount {
-                        value: v / 100.0,
-                        currency: explicit_currency.or(sym_ccy),
-                    }),
-                    false,
-                ),
-                _ => (None, true),
-            };
+            for (key, raw) in obj {
+                let is_cents = matches!(
+                    key.as_str(),
+                    "amountCents" | "amount_cents" | "unitAmount" | "unit_amount"
+                );
+                let is_major = matches!(
+                    key.as_str(),
+                    "amount"
+                        | "total"
+                        | "totalAmount"
+                        | "total_amount"
+                        | "price"
+                        | "cost"
+                        | "maxUsd"
+                        | "spend"
+                        | "subtotal"
+                );
+                if is_cents || is_major {
+                    match raw {
+                        Value::Object(_) | Value::Array(_) => {
+                            extract_amount_recursive(
+                                raw,
+                                effective_ccy.as_deref(),
+                                depth + 1,
+                                best,
+                                malformed,
+                            );
+                        }
+                        _ => {
+                            let default_ccy = (key == "maxUsd").then(|| "USD".to_owned());
+                            match parse_numeric_value(raw) {
+                                Some((v, sym_ccy)) if v.is_finite() && v >= 0.0 => {
+                                    let scaled = if is_cents { v / 100.0 } else { v };
+                                    let ccy =
+                                        sym_ccy.or_else(|| effective_ccy.clone()).or(default_ccy);
+                                    record_candidate_amount(best, malformed, scaled, ccy);
+                                }
+                                _ => {
+                                    *malformed = true;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                } else if matches!(raw, Value::Object(_) | Value::Array(_)) {
+                    extract_amount_recursive(
+                        raw,
+                        effective_ccy.as_deref(),
+                        depth + 1,
+                        best,
+                        malformed,
+                    );
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter().take(64) {
+                extract_amount_recursive(item, inherited_currency, depth + 1, best, malformed);
+                if *malformed {
+                    break;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn record_candidate_amount(
+    best: &mut Option<ActionAmount>,
+    malformed: &mut bool,
+    value: f64,
+    currency: Option<String>,
+) {
+    match best {
+        None => {
+            *best = Some(ActionAmount { value, currency });
+        }
+        Some(existing) => {
+            if let (Some(a), Some(b)) = (existing.currency.as_deref(), currency.as_deref()) {
+                if !a.eq_ignore_ascii_case(b) {
+                    *malformed = true;
+                    return;
+                }
+            }
+            if value > existing.value {
+                existing.value = value;
+            }
+            if existing.currency.is_none() {
+                existing.currency = currency;
+            }
         }
     }
-
-    for key in [
-        "amount",
-        "total",
-        "totalAmount",
-        "total_amount",
-        "price",
-        "cost",
-        "maxUsd",
-        "spend",
-    ] {
-        if let Some(raw) = obj.get(key) {
-            let default_ccy = (key == "maxUsd").then(|| "USD".to_owned());
-            return match parse_numeric_value(raw) {
-                Some((v, sym_ccy)) if v.is_finite() && v >= 0.0 => (
-                    Some(ActionAmount {
-                        value: v,
-                        currency: explicit_currency.or(sym_ccy).or(default_ccy),
-                    }),
-                    false,
-                ),
-                _ => (None, true),
-            };
-        }
-    }
-
-    (None, false)
 }
 
 fn parse_numeric_value(raw: &Value) -> Option<(f64, Option<String>)> {

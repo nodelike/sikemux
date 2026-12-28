@@ -852,6 +852,29 @@ fn looks_irreversible_text(lower: &str) -> bool {
 }
 
 fn is_sensitive_system_path(path: &str) -> bool {
+    if is_sensitive_path_str(path) {
+        return true;
+    }
+    let p = Path::new(path);
+    if let Ok(canon) = sikemux_process::files::real_path(p) {
+        if is_sensitive_path_str(&canon.to_string_lossy()) {
+            return true;
+        }
+    } else if let Some(parent) = p.parent() {
+        if let Ok(canon_parent) = sikemux_process::files::real_path(parent) {
+            let joined = match p.file_name() {
+                Some(name) => canon_parent.join(name),
+                None => canon_parent,
+            };
+            if is_sensitive_path_str(&joined.to_string_lossy()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_sensitive_path_str(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.starts_with("/etc/")
         || lower.starts_with("/dev/")
@@ -864,6 +887,9 @@ fn is_sensitive_system_path(path: &str) -> bool {
         || lower.contains("~/.aws")
         || lower.contains("autonomy-policy")
         || lower.contains("org-policy")
+        || lower.contains("action-mandates")
+        || lower.contains("action-mandate-ledger")
+        || lower.contains("summary-egress-policies")
         || lower.contains("sikemux-ee")
 }
 

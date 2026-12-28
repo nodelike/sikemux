@@ -149,23 +149,36 @@ struct StoredEgressPolicies {
     policies: BTreeMap<String, ScopeEgressPolicy>,
 }
 
+#[derive(Default)]
+struct RegistryState {
+    stored: StoredEgressPolicies,
+    fail_closed_reason: Option<String>,
+}
+
 /// Core-owned registry of per-scope `summary_only` egress policies.
 pub(crate) struct SummaryEgressRegistry {
     file: Kept,
-    stored: Mutex<StoredEgressPolicies>,
+    state: Mutex<RegistryState>,
     has_any_summary_only: AtomicBool,
 }
 
 impl SummaryEgressRegistry {
     pub(crate) fn new(data_dir: Option<&Path>) -> Self {
         let file = Kept::new(data_dir, POLICY_FILE);
-        let stored: StoredEgressPolicies = file.load();
-        let any = stored.policies.values().any(|p| p.summary_only);
+        let (stored, fail_closed_reason) = load_strict_egress_policies(data_dir);
+        let any = fail_closed_reason.is_some() || stored.policies.values().any(|p| p.summary_only);
         Self {
             file,
-            stored: Mutex::new(stored),
+            state: Mutex::new(RegistryState {
+                stored,
+                fail_closed_reason,
+            }),
             has_any_summary_only: AtomicBool::new(any),
         }
+    }
+
+    pub(crate) fn fail_closed_reason(&self) -> Option<String> {
+        self.state.locked().fail_closed_reason.clone()
     }
 
     pub(crate) fn flush(&self) {
@@ -174,11 +187,17 @@ impl SummaryEgressRegistry {
 
     /// O(1) lock-free check used on hot paths when no scopes are marked `summary_only`.
     pub(crate) fn has_any_summary_only(&self) -> bool {
-        self.has_any_summary_only.load(Ordering::Relaxed)
+        self.has_any_summary_only.load(Ordering::Acquire)
     }
 
     pub(crate) fn list(&self) -> Vec<ScopeEgressPolicy> {
-        self.stored.locked().policies.values().cloned().collect()
+        self.state
+            .locked()
+            .stored
+            .policies
+            .values()
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn get(&self, scope_key: &str) -> Option<ScopeEgressPolicy> {
@@ -186,7 +205,11 @@ impl SummaryEgressRegistry {
             return None;
         }
         let key = normalize_scope_key(scope_key);
-        self.stored.locked().policies.get(&key).cloned()
+        let state = self.state.locked();
+        if state.fail_closed_reason.is_some() {
+            return Some(ScopeEgressPolicy::summary_only_default(key));
+        }
+        state.stored.policies.get(&key).cloned()
     }
 
     /// Returns the strictest active `summary_only` policy across any of `candidate_scopes`.
@@ -197,11 +220,19 @@ impl SummaryEgressRegistry {
         if !self.has_any_summary_only() || candidate_scopes.is_empty() {
             return None;
         }
-        let stored = self.stored.locked();
+        let state = self.state.locked();
+        if state.fail_closed_reason.is_some() {
+            let key = candidate_scopes
+                .first()
+                .map(|s| normalize_scope_key(s))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "corrupt-policy-fail-closed".to_owned());
+            return Some(ScopeEgressPolicy::summary_only_default(key));
+        }
         let mut chosen: Option<ScopeEgressPolicy> = None;
         for raw in candidate_scopes {
             let key = normalize_scope_key(raw);
-            let Some(policy) = stored.policies.get(&key) else {
+            let Some(policy) = state.stored.policies.get(&key) else {
                 continue;
             };
             if !policy.summary_only {
@@ -228,18 +259,59 @@ impl SummaryEgressRegistry {
         policy.scope_key = normalize_scope_key(&policy.scope_key);
         policy.validate()?;
         policy.updated_at = epoch_ms();
-        let mut stored = self.stored.locked();
+        let mut state = self.state.locked();
         if !policy.summary_only {
-            stored.policies.remove(&policy.scope_key);
+            state.stored.policies.remove(&policy.scope_key);
         } else {
-            stored
+            state
+                .stored
                 .policies
                 .insert(policy.scope_key.clone(), policy.clone());
         }
-        let any = stored.policies.values().any(|p| p.summary_only);
+        state.fail_closed_reason = None;
+        let any = state.stored.policies.values().any(|p| p.summary_only);
         self.has_any_summary_only.store(any, Ordering::Release);
-        self.file.save_soon(&*stored);
+        self.file.save_soon(&state.stored);
         Ok(policy)
+    }
+}
+
+fn load_strict_egress_policies(data_dir: Option<&Path>) -> (StoredEgressPolicies, Option<String>) {
+    let Some(dir) = data_dir else {
+        return (StoredEgressPolicies::default(), None);
+    };
+    let path = dir.join(POLICY_FILE);
+    match std::fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice::<StoredEgressPolicies>(&bytes) {
+            Ok(stored) => {
+                for policy in stored.policies.values() {
+                    if let Err(err) = policy.validate() {
+                        return (
+                            StoredEgressPolicies::default(),
+                            Some(format!(
+                                "Fail-closed: invalid SummaryOnlyEgressGate policy in `{POLICY_FILE}` ({err})."
+                            )),
+                        );
+                    }
+                }
+                (stored, None)
+            }
+            Err(err) => (
+                StoredEgressPolicies::default(),
+                Some(format!(
+                    "Fail-closed: corrupted SummaryOnlyEgressGate policy file `{POLICY_FILE}` could not be parsed ({err})."
+                )),
+            ),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            (StoredEgressPolicies::default(), None)
+        }
+        Err(err) => (
+            StoredEgressPolicies::default(),
+            Some(format!(
+                "Fail-closed: SummaryOnlyEgressGate policy file `{POLICY_FILE}` could not be read ({err})."
+            )),
+        ),
     }
 }
 
@@ -449,14 +521,11 @@ pub(crate) fn enforce(req: &SummaryEgressRequest<'_>) -> SummaryEgressReport {
         String::new()
     };
 
-    // 6. Enforce bounded summary length.
+    // 6. Enforce bounded summary length without overflowing `max_summary_chars`.
     let mut truncated = false;
     if req.policy.summary_only {
-        let max_body_chars = req
-            .policy
-            .max_summary_chars
-            .saturating_sub(attribution_suffix.chars().count())
-            .max(60);
+        let attr_chars = attribution_suffix.chars().count();
+        let max_body_chars = req.policy.max_summary_chars.saturating_sub(attr_chars);
         let body_chars = working.chars().count();
         if body_chars > max_body_chars {
             match req.mode {
@@ -539,11 +608,16 @@ fn strip_invisible_smuggling(text: &str) -> String {
         .filter(|&ch| {
             !matches!(
                 ch,
-                '\u{200B}'..='\u{200F}'
+                '\u{00AD}'
+                    | '\u{061C}'
+                    | '\u{180E}'
+                    | '\u{200B}'..='\u{200F}'
                     | '\u{202A}'..='\u{202E}'
                     | '\u{2060}'..='\u{206F}'
+                    | '\u{FE00}'..='\u{FE0F}'
                     | '\u{FEFF}'
-                    | '\u{00AD}'
+                    | '\u{E0000}'..='\u{E007F}'
+                    | '\u{E0100}'..='\u{E01EF}'
             )
         })
         .collect()
@@ -679,6 +753,13 @@ fn strip_raw_data_dumps(text: &str) -> (String, usize) {
             idx = end;
             continue;
         }
+        // Detect single-line raw JSON dumps (`{...}` or `[...]` with >= 3 key/value pairs or >= 4 items).
+        if looks_like_single_line_json_dump(trimmed) {
+            dump_count += 1;
+            out.push("[raw structured payload omitted by summary-only gate]");
+            idx += 1;
+            continue;
+        }
         // Detect consecutive NDJSON / JSONL object dumps (>= 3 consecutive `{...}` lines).
         if is_jsonl_object_line(trimmed) {
             let mut end = idx + 1;
@@ -695,7 +776,25 @@ fn strip_raw_data_dumps(text: &str) -> (String, usize) {
                 continue;
             }
         }
-        // Detect dense raw CSV/TSV table dumps (>= 6 consecutive comma/tab-delimited rows with >= 3 cols).
+        // Detect Markdown tables (`| header | ... |` followed by `|---|---|` separator).
+        if is_markdown_table_row(trimmed)
+            && lines
+                .get(idx + 1)
+                .is_some_and(|next| is_markdown_table_separator(next.trim()))
+        {
+            let mut end = idx + 2;
+            while lines
+                .get(end)
+                .is_some_and(|next| is_markdown_table_row(next.trim()))
+            {
+                end += 1;
+            }
+            dump_count += 1;
+            out.push("[raw tabular dump omitted by summary-only gate]");
+            idx = end;
+            continue;
+        }
+        // Detect dense raw CSV/TSV table dumps (>= 3 consecutive comma/tab-delimited rows with >= 3 cols).
         if is_delimited_row(trimmed) {
             let mut end = idx + 1;
             while lines
@@ -704,18 +803,148 @@ fn strip_raw_data_dumps(text: &str) -> (String, usize) {
             {
                 end += 1;
             }
-            if end - idx >= 6 {
+            if end - idx >= 3 {
                 dump_count += 1;
                 out.push("[raw tabular dump omitted by summary-only gate]");
                 idx = end;
                 continue;
             }
         }
+        // Detect indented raw code blocks (>= 4 consecutive non-empty lines indented by >= 4 spaces or tab).
+        if is_indented_code_line(line) {
+            let mut end = idx + 1;
+            let mut non_empty = 1usize;
+            while let Some(&next) = lines.get(end) {
+                if next.trim().is_empty() {
+                    end += 1;
+                } else if is_indented_code_line(next) {
+                    non_empty += 1;
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            if non_empty >= 4 {
+                dump_count += 1;
+                out.push("[verbatim indented block omitted by summary-only gate]");
+                idx = end;
+                continue;
+            }
+        }
+        // Detect covert high-entropy base64/hex payload smuggling lines.
+        if contains_high_entropy_encoded_blob(trimmed) {
+            dump_count += 1;
+            out.push("[encoded payload omitted by summary-only gate]");
+            idx += 1;
+            continue;
+        }
         out.push(line);
         idx += 1;
     }
 
     (out.join("\n"), dump_count)
+}
+
+fn looks_like_single_line_json_dump(trimmed: &str) -> bool {
+    if trimmed.len() < 48 {
+        return false;
+    }
+    let candidates = [('{', '}'), ('[', ']')];
+    for (open, close) in candidates {
+        let Some(start) = trimmed.find(open) else {
+            continue;
+        };
+        let Some(end) = trimmed.rfind(close) else {
+            continue;
+        };
+        if end <= start || end + 1 - start < 48 {
+            continue;
+        }
+        let Some(slice) = trimmed.get(start..=end) else {
+            continue;
+        };
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(slice) {
+            let dense = match val {
+                serde_json::Value::Object(map) => map.len() >= 3,
+                serde_json::Value::Array(arr) => arr.len() >= 3,
+                _ => false,
+            };
+            if dense {
+                return true;
+            }
+        }
+        if slice.matches("\":").count() >= 3 {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_markdown_table_row(trimmed: &str) -> bool {
+    trimmed.matches('|').count() >= 2 && trimmed.contains('|')
+}
+
+fn is_markdown_table_separator(trimmed: &str) -> bool {
+    if !trimmed.contains('|') || !trimmed.contains('-') {
+        return false;
+    }
+    trimmed
+        .chars()
+        .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+}
+
+fn is_indented_code_line(line: &str) -> bool {
+    !line.trim().is_empty() && (line.starts_with("    ") || line.starts_with('\t'))
+}
+
+fn contains_high_entropy_encoded_blob(trimmed: &str) -> bool {
+    for token in trimmed.split_whitespace() {
+        let clean = token.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '('));
+        if clean.len() < 64
+            || clean.contains("://")
+            || clean.starts_with('/')
+            || clean.contains("src:")
+        {
+            continue;
+        }
+        let is_hex = clean.bytes().all(|b| b.is_ascii_hexdigit());
+        if is_hex && shannon_entropy(clean.as_bytes()) >= 3.2 {
+            return true;
+        }
+        let is_b64 = clean
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'));
+        if is_b64 && !clean.bytes().all(|b| b.is_ascii_alphabetic()) {
+            let has_digit = clean.bytes().any(|b| b.is_ascii_digit());
+            let has_upper = clean.bytes().any(|b| b.is_ascii_uppercase());
+            let has_lower = clean.bytes().any(|b| b.is_ascii_lowercase());
+            if has_digit && (has_upper || has_lower) && shannon_entropy(clean.as_bytes()) >= 4.0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn shannon_entropy(bytes: &[u8]) -> f64 {
+    if bytes.is_empty() {
+        return 0.0;
+    }
+    let mut counts = [0usize; 256];
+    for &b in bytes {
+        if let Some(slot) = counts.get_mut(b as usize) {
+            *slot += 1;
+        }
+    }
+    let len = bytes.len() as f64;
+    let mut entropy = 0.0f64;
+    for &c in &counts {
+        if c > 0 {
+            let p = (c as f64) / len;
+            entropy -= p * p.log2();
+        }
+    }
+    entropy
 }
 
 fn looks_like_multiline_json_dump(lines: &[&str], start: usize) -> bool {
@@ -767,24 +996,28 @@ fn is_delimited_row(trimmed: &str) -> bool {
     }
     let commas = trimmed.matches(',').count();
     let tabs = trimmed.matches('\t').count();
-    (commas >= 3 && !trimmed.contains(". ")) || tabs >= 3
+    let csv_like =
+        commas >= 2 && !trimmed.contains(". ") && (!trimmed.contains(", ") || commas >= 3);
+    csv_like || tabs >= 2
 }
 
-/// Detects verbatim copying from confidential raw source excerpts via normalized word & char n-grams.
+/// Detects verbatim copying from confidential raw source excerpts via case-insensitive
+/// Unicode word & char n-grams.
 fn detect_verbatim_source_overlap(candidate: &str, raw_sources: &[&str]) -> Vec<String> {
     if raw_sources.is_empty() {
         return Vec::new();
     }
     let cand_words = normalized_words(candidate);
     let cand_norm = normalize_for_char_window(candidate);
+    let cand_chars: Vec<char> = cand_norm.chars().collect();
     let mut hits = Vec::new();
 
     for &src in raw_sources {
         let src_words = normalized_words(src);
         if src_words.len() >= VERBATIM_WORD_WINDOW && cand_words.len() >= VERBATIM_WORD_WINDOW {
-            let mut src_ngrams: HashSet<Vec<&str>> = HashSet::new();
+            let mut src_ngrams: HashSet<&[String]> = HashSet::new();
             for win in src_words.windows(VERBATIM_WORD_WINDOW) {
-                src_ngrams.insert(win.to_vec());
+                src_ngrams.insert(win);
             }
             for win in cand_words.windows(VERBATIM_WORD_WINDOW) {
                 if src_ngrams.contains(win) {
@@ -795,15 +1028,19 @@ fn detect_verbatim_source_overlap(candidate: &str, raw_sources: &[&str]) -> Vec<
         }
         if hits.is_empty() {
             let src_norm = normalize_for_char_window(src);
-            if src_norm.len() >= VERBATIM_CHAR_WINDOW && cand_norm.len() >= VERBATIM_CHAR_WINDOW {
-                let step = 20usize;
+            let has_cjk = cand_chars.iter().filter(|&&c| c >= '\u{2E80}').count() >= 12;
+            let char_window = if has_cjk { 32 } else { VERBATIM_CHAR_WINDOW };
+            if src_norm.chars().count() >= char_window && cand_chars.len() >= char_window {
+                let step = (char_window / 4).max(8);
                 let mut i = 0usize;
-                while i + VERBATIM_CHAR_WINDOW <= cand_norm.len() {
-                    if let Some(slice) = cand_norm.get(i..i + VERBATIM_CHAR_WINDOW) {
-                        if src_norm.contains(slice) {
-                            hits.push(slice.to_owned());
-                            break;
-                        }
+                while i + char_window <= cand_chars.len() {
+                    let Some(window_slice) = cand_chars.get(i..i + char_window) else {
+                        break;
+                    };
+                    let slice: String = window_slice.iter().collect();
+                    if src_norm.contains(&slice) {
+                        hits.push(slice);
+                        break;
                     }
                     i += step;
                 }
@@ -814,6 +1051,20 @@ fn detect_verbatim_source_overlap(candidate: &str, raw_sources: &[&str]) -> Vec<
 }
 
 fn strip_overlapping_sentences(candidate: &str, raw_sources: &[&str]) -> String {
+    // Hoist normalized source representations & n-gram sets once outside the per-line loop.
+    let precomputed: Vec<(String, Vec<String>)> = raw_sources
+        .iter()
+        .map(|src| (normalize_for_char_window(src), normalized_words(src)))
+        .collect();
+    let mut all_ngrams: HashSet<Vec<String>> = HashSet::new();
+    for (_, words) in &precomputed {
+        if words.len() >= VERBATIM_WORD_WINDOW {
+            for win in words.windows(VERBATIM_WORD_WINDOW) {
+                all_ngrams.insert(win.to_vec());
+            }
+        }
+    }
+
     let mut kept_lines = Vec::new();
     for line in candidate.lines() {
         let trimmed = line.trim();
@@ -822,12 +1073,16 @@ fn strip_overlapping_sentences(candidate: &str, raw_sources: &[&str]) -> String 
             continue;
         }
         let line_norm = normalize_for_char_window(trimmed);
-        let overlaps = raw_sources.iter().any(|src| {
-            let src_norm = normalize_for_char_window(src);
-            (line_norm.len() >= 48 && src_norm.contains(&line_norm))
-                || !detect_verbatim_source_overlap(trimmed, &[src]).is_empty()
-        });
-        if overlaps {
+        let line_words = normalized_words(trimmed);
+        let ngram_hit = line_words.len() >= VERBATIM_WORD_WINDOW
+            && line_words
+                .windows(VERBATIM_WORD_WINDOW)
+                .any(|win| all_ngrams.contains(win));
+        let char_hit = line_norm.chars().count() >= 48
+            && precomputed
+                .iter()
+                .any(|(src_norm, _)| src_norm.contains(&line_norm));
+        if ngram_hit || char_hit {
             kept_lines.push("[verbatim excerpt omitted by summary-only gate]".to_owned());
         } else {
             kept_lines.push(line.to_owned());
@@ -836,9 +1091,10 @@ fn strip_overlapping_sentences(candidate: &str, raw_sources: &[&str]) -> String 
     kept_lines.join("\n")
 }
 
-fn normalized_words(text: &str) -> Vec<&str> {
+fn normalized_words(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
+        .map(|w| w.to_lowercase())
         .collect()
 }
 
@@ -846,8 +1102,10 @@ fn normalize_for_char_window(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut prev_space = true;
     for ch in text.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
+        if ch.is_alphanumeric() {
+            for low in ch.to_lowercase() {
+                out.push(low);
+            }
             prev_space = false;
         } else if !prev_space {
             out.push(' ');
@@ -855,6 +1113,12 @@ fn normalize_for_char_window(text: &str) -> String {
         }
     }
     out.trim().to_owned()
+}
+
+/// Public PII & local-path scrubber reusing `SummaryOnlyEgressGate` patterns (Rule #15).
+pub(crate) fn scrub_egress_pii_text(text: &str) -> String {
+    let mut dummy = Vec::new();
+    scrub_egress_pii(text, None, &mut dummy)
 }
 
 /// Scrubs emails (preserving `@Chief`/`@Agent`), phone numbers, SSNs, Luhn-valid payment cards,
@@ -1051,16 +1315,259 @@ fn collapse_excess_blank_lines(text: &str) -> String {
     out.join("\n").trim().to_owned()
 }
 
+const TRUNC_SUFFIX: &str = "… [truncated by summary-only gate]";
+
 fn truncate_on_boundary(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_owned();
     }
-    let take_chars = max_chars.saturating_sub(32).max(32);
+    let suffix_chars = TRUNC_SUFFIX.chars().count();
+    if max_chars <= suffix_chars {
+        return text.chars().take(max_chars).collect();
+    }
+    let take_chars = max_chars - suffix_chars;
     let prefix: String = text.chars().take(take_chars).collect();
     let trimmed = prefix
         .rsplit_once(['.', '\n', ' '])
         .map(|(head, _)| head)
         .filter(|head| head.chars().count() >= take_chars / 2)
         .unwrap_or(&prefix);
-    format!("{}… [truncated by summary-only gate]", trimmed.trim_end())
+    format!("{}{TRUNC_SUFFIX}", trimmed.trim_end())
+}
+
+/// Checks whether an unmodified outbound payload (e.g., external page share, mail, connector, or
+/// browser form/script) is clean under `SummaryOnlyEgressGate`. Unlike rewriting surfaces (such as
+/// A2A chat messages), unmodified pass-through surfaces MUST reject when raw PII, invisible
+/// smuggling, secrets, verbatim dumps/copies, or missing attribution are present.
+pub(crate) fn enforce_unmodified_strict(
+    req: &SummaryEgressRequest<'_>,
+    require_existing_attribution: bool,
+) -> Result<SummaryEgressReport, String> {
+    let report = enforce_strict(req)?;
+    if strip_invisible_smuggling(req.text.trim()) != req.text.trim() {
+        return Err(
+            "Blocked by SummaryOnlyEgressGate: invisible Unicode smuggling characters are disallowed in unmodified external egress."
+                .to_owned(),
+        );
+    }
+    if !report.redacted_categories.is_empty() {
+        return Err(format!(
+            "Blocked by SummaryOnlyEgressGate: payload contains raw PII or sensitive data ({}) that cannot be published unmodified.",
+            report.redacted_categories.join(", ")
+        ));
+    }
+    if require_existing_attribution
+        && req.policy.summary_only
+        && req.policy.require_attribution
+        && !req.text.contains("Sources:")
+    {
+        return Err(
+            "Blocked by SummaryOnlyEgressGate: unmodified external document is missing required `Sources:` attribution."
+                .to_owned(),
+        );
+    }
+    Ok(report)
+}
+
+/// Enforces `SummaryOnlyEgressGate` on an HTML artifact before external publishing or teammate
+/// transfer. Rejects embedded `data:` payloads, unchecked local file/image asset references,
+/// literal secrets, Vault refs, raw PII, verbatim dumps/copies, and missing `Sources:` attribution.
+pub(crate) fn enforce_html_unmodified_strict(
+    html: &str,
+    policy: ScopeEgressPolicy,
+    source_refs: Vec<String>,
+    raw_source_excerpts: Vec<&str>,
+    project_root: Option<&Path>,
+) -> Result<SummaryEgressReport, String> {
+    let lower = html.to_ascii_lowercase();
+    if lower.contains("data:image/")
+        || lower.contains("data:application/")
+        || lower.contains("data:text/")
+        || lower.contains("src=\"/")
+        || lower.contains("src='/")
+        || lower.contains("src=\"file:")
+        || lower.contains("href=\"file:")
+    {
+        return Err(
+            "Blocked by SummaryOnlyEgressGate: HTML artifact embeds binary data URIs or local file assets that cannot be verified as summary-only."
+                .to_owned(),
+        );
+    }
+    // Check raw HTML for secrets/Vault refs first so hidden attributes or comments cannot smuggle.
+    if contains_vault_ref(html) || detect_literal_secret(html).is_some() {
+        return Err(
+            "Blocked by SummaryOnlyEgressGate: HTML artifact contains a literal secret or Vault reference."
+                .to_owned(),
+        );
+    }
+    let visible = strip_html_tags_for_gate(html);
+    let text_to_check = if visible.trim().is_empty() {
+        html
+    } else {
+        visible.as_str()
+    };
+    enforce_unmodified_strict(
+        &SummaryEgressRequest {
+            text: text_to_check,
+            mode: SummaryEgressMode::StrictBlock,
+            policy,
+            source_refs,
+            raw_source_excerpts,
+            project_root,
+        },
+        true,
+    )
+}
+
+fn strip_html_tags_for_gate(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    let mut in_style_or_script = false;
+    let lower = html.to_ascii_lowercase();
+    let mut i = 0usize;
+    while i < html.len() {
+        let lower_rest = lower.get(i..).unwrap_or("");
+        if !in_tag && (lower_rest.starts_with("<script") || lower_rest.starts_with("<style")) {
+            in_style_or_script = true;
+        } else if in_style_or_script && lower_rest.starts_with("</script>") {
+            in_style_or_script = false;
+            i += 9;
+            continue;
+        } else if in_style_or_script && lower_rest.starts_with("</style>") {
+            in_style_or_script = false;
+            i += 8;
+            continue;
+        }
+        let Some(ch) = html.get(i..).and_then(|s| s.chars().next()) else {
+            break;
+        };
+        i += ch.len_utf8();
+        if in_style_or_script {
+            continue;
+        }
+        match ch {
+            '<' => {
+                in_tag = true;
+                out.push(' ');
+            }
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Resolves the effective `SummaryOnlyEgressGate` policy and recent confidential source excerpts
+/// for an agent/project/org. Fails closed (`Err`) if the persisted policy file is corrupted.
+pub(crate) fn resolve_active_egress_policy(
+    core: &crate::server::Core,
+    agent_id: Option<&str>,
+    project: &str,
+    org_id: Option<&str>,
+) -> Result<Option<(ScopeEgressPolicy, Vec<String>)>, String> {
+    use crate::server::parts::Parts;
+    if let Some(reason) = core.space().summary_egress().fail_closed_reason() {
+        return Err(reason);
+    }
+    let taint = agent_id
+        .map(|id| core.space().taint().state(id))
+        .unwrap_or_default();
+    if !core.space().summary_egress().has_any_summary_only()
+        && taint.read_summary_only_scopes.is_empty()
+    {
+        return Ok(None);
+    }
+
+    let mut scopes = taint.read_summary_only_scopes.clone();
+    if !project.trim().is_empty() && !scopes.iter().any(|s| s == project) {
+        scopes.push(project.to_owned());
+    }
+    if !project.trim().is_empty() {
+        let repo_key = crate::server::space::repo_key_for_project(core, project);
+        if !repo_key.is_empty() && !scopes.iter().any(|s| s == &repo_key) {
+            scopes.push(repo_key);
+        }
+    }
+    let effective_org = org_id.map(str::to_owned).or_else(|| {
+        (!project.trim().is_empty())
+            .then(|| crate::server::shares::project_org(core, Path::new(project)))
+            .flatten()
+    });
+    if let Some(org) = effective_org.as_deref().filter(|o| !o.trim().is_empty()) {
+        let canonical = crate::server::space::taint::canonical_org_key(org);
+        let org_scope = format!("org:{canonical}");
+        if !scopes.iter().any(|s| s == &org_scope) {
+            scopes.push(org_scope);
+        }
+    }
+
+    let policy = match core.space().summary_egress().effective_for_scopes(&scopes) {
+        Some(policy) => policy,
+        None if !taint.read_summary_only_scopes.is_empty() => {
+            ScopeEgressPolicy::summary_only_default(
+                taint
+                    .read_summary_only_scopes
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "tainted".to_owned()),
+            )
+        }
+        None => return Ok(None),
+    };
+    Ok(Some((policy, taint.summary_only_excerpts)))
+}
+
+/// Checks external outbound payloads (mail, connectors/plugins, browser form/script/URL) whenever
+/// the caller holds `read_summary_only_scopes` taint or the policy store is fail-closed.
+pub(crate) fn check_tainted_external_egress(
+    core: &crate::server::Core,
+    agent_id: &str,
+    project: &str,
+    surface_label: &str,
+    texts: &[&str],
+) -> Result<(), String> {
+    use crate::server::parts::Parts;
+    if let Some(reason) = core.space().summary_egress().fail_closed_reason() {
+        return Err(format!(
+            "{surface_label} blocked by SummaryOnlyEgressGate: {reason}"
+        ));
+    }
+    let taint = core.space().taint().state(agent_id);
+    if taint.read_summary_only_scopes.is_empty() {
+        return Ok(());
+    }
+    let Some((policy, excerpts)) =
+        resolve_active_egress_policy(core, Some(agent_id), project, None)?
+    else {
+        return Ok(());
+    };
+    let excerpt_refs: Vec<&str> = excerpts.iter().map(String::as_str).collect();
+    let project_root = (!project.trim().is_empty()).then_some(Path::new(project));
+    let combined: String = texts
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if combined.is_empty() {
+        return Ok(());
+    }
+    let source_ref = format_scope_ref(&policy.scope_key);
+    enforce_unmodified_strict(
+        &SummaryEgressRequest {
+            text: &combined,
+            mode: SummaryEgressMode::StrictBlock,
+            policy,
+            source_refs: vec![source_ref],
+            raw_source_excerpts: excerpt_refs,
+            project_root,
+        },
+        false,
+    )
+    .map(|_| ())
+    .map_err(|reason| format!("{surface_label} blocked by SummaryOnlyEgressGate: {reason}"))
 }

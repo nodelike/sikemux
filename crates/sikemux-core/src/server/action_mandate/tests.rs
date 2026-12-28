@@ -6,18 +6,19 @@ use sikemux_wire::protocol::{BuildIdentity, PermissionMode};
 
 use super::ledger::{LedgerQuery, MandateDisposition, MandateLedger, NewLedgerEntry};
 use super::{
-    check_harness_mandate, domain_matches, evaluate_rules_slice, extract_amount_and_currency,
-    glob_match_ci, ActionAmount, ActionMandateRule, ActionMandates, AmountCeiling,
-    MandateActionContext, MandateEffect, MandatePolicyScope, MandateSurface, SecurityInvariants,
-    TrustBoundary,
+    check_harness_mandate, context_from_harness_request, domain_matches, evaluate_rules_slice,
+    extract_amount_and_currency, glob_match_ci, record_human_approved, ActionAmount,
+    ActionMandateRule, ActionMandates, AmountCeiling, MandateActionContext, MandateEffect,
+    MandatePolicyScope, MandateSurface, SecurityInvariants, TrustBoundary,
 };
 use crate::cli::protocol::HarnessRequest;
-use crate::server::access::Needs;
+use crate::server::access::{Needs, Program};
 use crate::server::auto_classifier::candidate::{
     ActionCandidate, ActionScope, ActionSurface, AuthSnapshot, Reversibility, TaintSnapshot,
 };
 use crate::server::auto_classifier::deterministic::{
-    evaluate_deterministic, evaluate_deterministic_with_mandate, DeterministicOutcome,
+    evaluate_deterministic, evaluate_deterministic_with_mandate, is_policy_tamper_candidate,
+    DeterministicOutcome,
 };
 use crate::server::parts::{PartCore, Parts};
 use crate::server::{calls, Core, ServerCore};
@@ -52,6 +53,7 @@ fn base_ctx(surface: MandateSurface, action: &str, target: &str) -> MandateActio
         project: "/work/project-alpha".to_owned(),
         scope: Some("workspace:alpha".to_owned()),
         groups: vec!["tier-a".to_owned()],
+        groups_unresolved: false,
         domains: vec!["api.partner.example".to_owned()],
         recipients: vec!["ops@partner.example".to_owned()],
         amount: None,
@@ -399,6 +401,7 @@ fn amount_thresholds_rolling_window_and_multi_currency_fail_closed() {
                 amount: Some(amt),
                 currency: Some("USD".to_owned()),
                 mandate_rule_id: Some("spend.usd.small".to_owned()),
+                matched_rule_ids: vec!["spend.usd.small".to_owned()],
                 effect: MandateEffect::Allow,
                 disposition: MandateDisposition::ExecutedAuto,
                 actor: "auto".to_owned(),
@@ -621,23 +624,27 @@ fn policy_tamper_protection_blocks_mandate_and_egress_files() {
 
 #[test]
 fn harness_hook_rpc_permissions_ledger_scrubbing_and_persistence() {
-    // 1. Verify RPC access rules: mutation is Owner + App-only; reads/dry-run are Watch + any_program.
-    assert!(matches!(
-        calls::row("actionMandatesSet").needs,
-        Needs::Owner
-    ));
-    assert!(matches!(
-        calls::row("actionMandatesList").needs,
-        Needs::Watch
-    ));
-    assert!(matches!(
-        calls::row("actionMandateTest").needs,
-        Needs::Watch
-    ));
-    assert!(matches!(
-        calls::row("actionMandateLedger").needs,
-        Needs::Watch
-    ));
+    // 1. Verify RPC access rules (P1-3): App-only + Owner, and mutation requires signing.
+    for name in [
+        "actionMandatesList",
+        "actionMandatesSet",
+        "actionMandateTest",
+        "actionMandateLedger",
+    ] {
+        let row = calls::row(name);
+        assert!(
+            matches!(row.needs, Needs::Owner),
+            "{name} must require Needs::Owner"
+        );
+        assert!(
+            matches!(row.program, Program::App),
+            "{name} must be restricted to Program::App (not any_program)"
+        );
+    }
+    assert!(
+        calls::row("actionMandatesSet").signs.is_some(),
+        "actionMandatesSet must require signing"
+    );
 
     // 2. End-to-end persistence & harness enforcement test.
     let dir = tempfile::tempdir().expect("tempdir");
@@ -703,4 +710,354 @@ fn harness_hook_rpc_permissions_ledger_scrubbing_and_persistence() {
 
     // Ensure spend totals map starts empty for non-monetary denied action.
     assert_eq!(reloaded_ledger.spend_totals_by_currency, BTreeMap::new());
+}
+
+#[test]
+fn atomic_spend_reservation_prevents_double_spend_and_audit_spam_never_evicts_spend() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).expect("data dir");
+    let mandates = ActionMandates::new(Some(&data));
+
+    // Two overlapping spend-capped rules so multi-rule spend attribution is also verified (P0-4).
+    let mut rule_a = base_rule(
+        "spend.cap.a",
+        MandateSurface::Connector,
+        MandateEffect::Allow,
+    );
+    rule_a.max_amount = Some(AmountCeiling {
+        value: 100.0,
+        currency: Some("USD".to_owned()),
+        window_secs: Some(3_600),
+    });
+    let mut rule_b = base_rule(
+        "spend.cap.b",
+        MandateSurface::Connector,
+        MandateEffect::Allow,
+    );
+    rule_b.max_amount = Some(AmountCeiling {
+        value: 100.0,
+        currency: Some("USD".to_owned()),
+        window_secs: Some(3_600),
+    });
+    mandates
+        .set_rules(MandatePolicyScope::Org, "org_acme", vec![rule_a, rule_b])
+        .expect("set rules");
+
+    let mut ctx = base_ctx(MandateSurface::Connector, "payout_create", "vendor-1");
+    ctx.amount = Some(ActionAmount {
+        value: 60.0,
+        currency: Some("USD".to_owned()),
+    });
+
+    let now_ms = sikemux_process::clock::epoch_ms();
+
+    // First $60 reservation succeeds atomically and tracks both matching rules.
+    let (eval1, res1) = mandates.evaluate_and_reserve(&ctx, SecurityInvariants::default(), now_ms);
+    assert_eq!(eval1.effect, Some(MandateEffect::Allow));
+    let res1 = res1.expect("first $60 should reserve in-flight spend");
+    assert!(eval1
+        .matched_rules
+        .iter()
+        .any(|r| r.rule_id == "spend.cap.a"));
+    assert!(eval1
+        .matched_rules
+        .iter()
+        .any(|r| r.rule_id == "spend.cap.b"));
+
+    // Concurrent second $60 BEFORE first commits sees $60 in-flight -> escalates to RequireApproval!
+    let (eval2, res2) = mandates.evaluate_and_reserve(&ctx, SecurityInvariants::default(), now_ms);
+    assert_eq!(eval2.effect, Some(MandateEffect::RequireApproval));
+    assert!(res2.is_none());
+
+    // Releasing first reservation frees the rolling cap.
+    mandates.ledger().release_reservation(&res1);
+    let (eval3, res3) = mandates.evaluate_and_reserve(&ctx, SecurityInvariants::default(), now_ms);
+    assert_eq!(eval3.effect, Some(MandateEffect::Allow));
+    let res3 = res3.expect("reservation should succeed after release");
+
+    // Commit reservation into eviction-proof spend ledger.
+    mandates.ledger().commit_reservation(
+        Some(&res3),
+        NewLedgerEntry {
+            org_id: ctx.org_id.clone(),
+            project: "/Users/alice/private/project-alpha".to_owned(),
+            agent_id: Some("agent-1".to_owned()),
+            surface: MandateSurface::Connector,
+            trust_boundary: TrustBoundary::External,
+            action: "payout_create".to_owned(),
+            target: "bob@vendor.example".to_owned(),
+            amount: Some(60.0),
+            currency: Some("USD".to_owned()),
+            mandate_rule_id: Some("spend.cap.a".to_owned()),
+            matched_rule_ids: vec!["spend.cap.a".to_owned(), "spend.cap.b".to_owned()],
+            effect: MandateEffect::Allow,
+            disposition: MandateDisposition::ExecutedAuto,
+            actor: "auto".to_owned(),
+            reason: Some("contact carol@vendor.example".to_owned()),
+        },
+        now_ms,
+    );
+
+    // Flood 2,500 Denied audit entries (exceeding MAX_LEDGER_ENTRIES=2000) -> spend MUST NOT be evicted!
+    for idx in 0..2_500 {
+        mandates.ledger().record(NewLedgerEntry {
+            org_id: ctx.org_id.clone(),
+            project: ctx.project.clone(),
+            agent_id: Some("agent-spam".to_owned()),
+            surface: MandateSurface::Browser,
+            trust_boundary: TrustBoundary::External,
+            action: "browser.navigate".to_owned(),
+            target: format!("https://spam-{idx}.example"),
+            amount: None,
+            currency: None,
+            mandate_rule_id: Some("spam.deny".to_owned()),
+            matched_rule_ids: vec!["spam.deny".to_owned()],
+            effect: MandateEffect::Deny,
+            disposition: MandateDisposition::Denied,
+            actor: "mandate".to_owned(),
+            reason: None,
+        });
+    }
+
+    // Both rule A AND rule B still account for the $60 spend even after 2,500 audit events!
+    let spent_a = mandates.ledger().rolling_spend(
+        ctx.org_id.as_deref(),
+        &ctx.project,
+        "spend.cap.a",
+        Some("USD"),
+        3_600,
+        now_ms + 1_000,
+    );
+    let spent_b = mandates.ledger().rolling_spend(
+        ctx.org_id.as_deref(),
+        &ctx.project,
+        "spend.cap.b",
+        Some("USD"),
+        3_600,
+        now_ms + 1_000,
+    );
+    assert!(
+        (spent_a - 60.0).abs() < 0.001,
+        "rule A spend evicted: {spent_a}"
+    );
+    assert!(
+        (spent_b - 60.0).abs() < 0.001,
+        "rule B spend evicted: {spent_b}"
+    );
+
+    // Another $60 request is still escalated to RequireApproval because $60 + $60 > $100!
+    let (eval4, _) =
+        mandates.evaluate_and_reserve(&ctx, SecurityInvariants::default(), now_ms + 1_000);
+    assert_eq!(eval4.effect, Some(MandateEffect::RequireApproval));
+}
+
+#[test]
+fn corrupted_mandates_and_ledger_files_fail_closed_and_symlink_tamper_is_blocked() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. Corrupt action-mandates.json -> fail closed (Deny) on evaluation!
+    let data_bad_policy = dir.path().join("bad-policy");
+    std::fs::create_dir_all(&data_bad_policy).expect("dir");
+    std::fs::write(
+        data_bad_policy.join("action-mandates.json"),
+        "{not-valid-json",
+    )
+    .expect("write");
+    let bad_mandates = ActionMandates::new(Some(&data_bad_policy));
+    assert!(bad_mandates.fail_closed_reason().is_some());
+    assert!(bad_mandates.has_any_rules());
+    let ctx = base_ctx(MandateSurface::Connector, "any_action", "any_target");
+    let eval = bad_mandates.evaluate(&ctx, SecurityInvariants::default());
+    assert_eq!(eval.effect, Some(MandateEffect::Deny));
+    assert_eq!(
+        eval.primary_rule_id.as_deref(),
+        Some("system.corrupt_policy_store")
+    );
+
+    // 2. Corrupt action-mandate-ledger.json -> fail closed (Deny) on evaluation!
+    let data_bad_ledger = dir.path().join("bad-ledger");
+    std::fs::create_dir_all(&data_bad_ledger).expect("dir");
+    std::fs::write(
+        data_bad_ledger.join("action-mandate-ledger.json"),
+        "{corrupt-ledger",
+    )
+    .expect("write");
+    let bad_ledger_mandates = ActionMandates::new(Some(&data_bad_ledger));
+    assert!(bad_ledger_mandates.fail_closed_reason().is_some());
+    assert!(bad_ledger_mandates.has_any_rules());
+    let eval_ledger = bad_ledger_mandates.evaluate(&ctx, SecurityInvariants::default());
+    assert_eq!(eval_ledger.effect, Some(MandateEffect::Deny));
+    assert_eq!(
+        eval_ledger.primary_rule_id.as_deref(),
+        Some("system.corrupt_ledger_store")
+    );
+
+    // 3. Symlink targeting action-mandates.json is caught by canonical tamper check (P1-4)!
+    #[cfg(unix)]
+    {
+        let target_file = dir.path().join("action-mandates.json");
+        std::fs::write(&target_file, "{}").expect("write target");
+        let link_path = dir.path().join("innocent-notes.txt");
+        std::os::unix::fs::symlink(&target_file, &link_path).expect("symlink");
+        let mut cand = base_candidate(
+            ActionSurface::FileWrite,
+            "write_file",
+            &link_path.to_string_lossy(),
+        );
+        cand.scope = ActionScope::Internal;
+        cand.reversible = Reversibility::Reversible;
+        assert!(is_policy_tamper_candidate(&cand));
+        assert!(matches!(
+            evaluate_deterministic(&cand, None, None),
+            DeterministicOutcome::HardDeny {
+                category: "policy_tamper",
+                ..
+            }
+        ));
+    }
+}
+
+#[test]
+fn unresolved_groups_nested_amounts_peer_a2a_read_browser_tab_url_and_approved_ledger() {
+    // 1. Unresolved groups fail closed on group_pattern: Deny/RequireApproval match, Allow does not (P1-2).
+    let mut group_deny = base_rule("grp.deny", MandateSurface::Connector, MandateEffect::Deny);
+    group_deny.group_pattern = Some("custom-group-*".to_owned());
+    let mut group_allow = base_rule("grp.allow", MandateSurface::Connector, MandateEffect::Allow);
+    group_allow.group_pattern = Some("custom-group-*".to_owned());
+
+    let mut unresolved_ctx = base_ctx(MandateSurface::Connector, "crm_delete", "acct-1");
+    unresolved_ctx.groups.clear();
+    unresolved_ctx.groups_unresolved = true;
+
+    let ev_deny = evaluate_rules_slice(
+        &unresolved_ctx,
+        &[(MandatePolicyScope::Org, &group_deny)],
+        SecurityInvariants::default(),
+        None,
+        1_000,
+    );
+    assert_eq!(ev_deny.effect, Some(MandateEffect::Deny));
+
+    let ev_allow = evaluate_rules_slice(
+        &unresolved_ctx,
+        &[(MandatePolicyScope::Org, &group_allow)],
+        SecurityInvariants::default(),
+        None,
+        1_000,
+    );
+    assert_eq!(ev_allow.effect, None);
+
+    // 2. Recursive nested amount extraction picks max and fails closed on conflicting currencies (P1-2).
+    let (nested_amt, nested_bad) = extract_amount_and_currency(&json!({
+        "payload": {
+            "items": [
+                { "amountCents": 2500, "currency": "USD" },
+                { "total": 85.5, "currency": "USD" }
+            ]
+        }
+    }));
+    assert!(!nested_bad);
+    assert_eq!(
+        nested_amt,
+        Some(ActionAmount {
+            value: 85.5,
+            currency: Some("USD".to_owned())
+        })
+    );
+    let (_, conflict_bad) = extract_amount_and_currency(&json!({
+        "amount": 10.0,
+        "currency": "USD",
+        "nested": { "amount": 20.0, "currency": "EUR" }
+    }));
+    assert!(
+        conflict_bad,
+        "conflicting nested currencies must fail closed"
+    );
+
+    // 3. agent.read with question (active peer A2A) + browser tab URL resolution + record_human_approved (P1-2, P0-4, P2-2, P2-3).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).expect("data dir");
+    let core = Core::new(BuildIdentity::default(), Some(&data)).expect("core");
+
+    let a2a_read_req = HarnessRequest {
+        id: "r-a2a".to_owned(),
+        method: "agent.read".to_owned(),
+        params: json!({
+            "agent": "teammate#task-1",
+            "question": "What is the deal status?"
+        }),
+        project: "/Users/alice/work/proj".to_owned(),
+        agent_id: Some("agent-1".to_owned()),
+    };
+    let a2a_ctx = context_from_harness_request(&core, &a2a_read_req)
+        .expect("agent.read with question must map to MandateActionContext");
+    assert_eq!(a2a_ctx.surface, MandateSurface::A2a);
+    assert_eq!(a2a_ctx.trust_boundary, TrustBoundary::External);
+
+    // Browser active tab URL feeds domain matching on browser.click without explicit URL param.
+    core.hosts().browser_routes.record_tab_url(
+        Some("agent-1"),
+        Some("tab-7"),
+        "https://billing.vendor.example/pay",
+    );
+    let click_req = HarnessRequest {
+        id: "r-click".to_owned(),
+        method: "browser.click".to_owned(),
+        params: json!({ "tabId": "tab-7", "text": "Confirm" }),
+        project: "/Users/alice/work/proj".to_owned(),
+        agent_id: Some("agent-1".to_owned()),
+    };
+    let click_ctx = context_from_harness_request(&core, &click_req).expect("browser.click context");
+    assert_eq!(click_ctx.surface, MandateSurface::Browser);
+    assert_eq!(click_ctx.trust_boundary, TrustBoundary::External);
+    assert!(click_ctx
+        .domains
+        .iter()
+        .any(|d| d == "billing.vendor.example"));
+
+    // record_human_approved scrubs home paths in project and PII in target (P2-2).
+    let mut cap_rule = base_rule(
+        "approve.cap",
+        MandateSurface::Connector,
+        MandateEffect::RequireApproval,
+    );
+    cap_rule.max_amount = Some(AmountCeiling {
+        value: 500.0,
+        currency: Some("USD".to_owned()),
+        window_secs: Some(3_600),
+    });
+    core.action_mandates()
+        .upsert_rule(
+            MandatePolicyScope::Project,
+            "/Users/alice/work/proj",
+            cap_rule,
+        )
+        .expect("upsert");
+
+    record_human_approved(
+        &core,
+        Some("agent-1"),
+        "/Users/alice/work/proj",
+        "stripe",
+        "stripe_payout",
+        Some("stripe_payout"),
+        &json!({
+            "amount": 120.0,
+            "currency": "USD",
+            "recipient": "alice@vendor.example"
+        }),
+    );
+    let ledger = core
+        .action_mandates()
+        .ledger()
+        .query(&LedgerQuery::default());
+    assert_eq!(ledger.total_matched, 1);
+    let entry = &ledger.entries[0];
+    assert_eq!(entry.disposition, MandateDisposition::ExecutedApproved);
+    assert_eq!(entry.trust_boundary, TrustBoundary::External);
+    assert!(!entry.project.contains("/Users/alice"));
+    assert!(!entry.target.contains("alice@vendor.example"));
+    assert!(entry.matched_rule_ids.contains(&"approve.cap".to_owned()));
 }

@@ -414,6 +414,16 @@ pub(crate) async fn call_agent_tool(
             core.space()
                 .taint()
                 .check_egress(agent_id, &format!("external connector `{name}`"))?;
+            let mut texts = Vec::new();
+            collect_json_strings_bounded(&arguments, &mut texts, 0, 64);
+            let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+            super::space::summary_egress::check_tainted_external_egress(
+                core,
+                agent_id,
+                &request.project,
+                &format!("external connector `{name}`"),
+                &refs,
+            )?;
         }
     }
     let Some(Provided(plugins)) = core.config().plugins else {
@@ -494,7 +504,24 @@ pub(crate) async fn call_agent_tool(
         } else {
             sikemux_drivers::policy::ActionScope::Internal
         };
-        let yolo = agent_bypasses(core, request.agent_id.as_deref(), scope);
+        let mandate_requires_approval = if core.action_mandates().has_any_rules() {
+            let invariants = request
+                .agent_id
+                .as_deref()
+                .map(|id| {
+                    super::action_mandate::SecurityInvariants::from_taint(
+                        &core.space().taint().state(id),
+                    )
+                })
+                .unwrap_or_default();
+            super::action_mandate::context_from_harness_request(core, request)
+                .map(|ctx| core.action_mandates().evaluate(&ctx, invariants).effect)
+                == Some(Some(super::action_mandate::MandateEffect::RequireApproval))
+        } else {
+            false
+        };
+        let yolo = !mandate_requires_approval
+            && agent_bypasses(core, request.agent_id.as_deref(), scope);
         let bypassed_gate = match plugins.gated(name) {
             Some(gated) if gated.bypass_in_yolo && yolo => Some(gated),
             Some(gated) => {
@@ -580,7 +607,7 @@ pub(crate) async fn call_agent_tool(
     .await
 }
 
-fn agent_bypasses(
+pub(crate) fn agent_bypasses(
     core: &Core,
     agent_id: Option<&str>,
     scope: sikemux_drivers::policy::ActionScope,
@@ -597,6 +624,41 @@ fn agent_bypasses(
     };
     mode == Some(PermissionMode::Bypass)
         && super::yolo_policy::allows_bypass_for_agent(core, agent_id, scope)
+}
+
+fn collect_json_strings_bounded(
+    value: &Value,
+    out: &mut Vec<String>,
+    depth: usize,
+    max_items: usize,
+) {
+    if depth > 8 || out.len() >= max_items {
+        return;
+    }
+    match value {
+        Value::String(s) => {
+            if !s.trim().is_empty() {
+                out.push(s.clone());
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter().take(64) {
+                if out.len() >= max_items {
+                    break;
+                }
+                collect_json_strings_bounded(item, out, depth + 1, max_items);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values().take(64) {
+                if out.len() >= max_items {
+                    break;
+                }
+                collect_json_strings_bounded(item, out, depth + 1, max_items);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The agent a tool call is for, as the account vault checks and logs it.
@@ -1612,7 +1674,7 @@ fn has_token(text: &str, token: &str) -> bool {
         || text.contains(&format!("_{token}_"))
 }
 
-fn is_external_publish_tool(core: &Core, name: &str, arguments: &Value) -> bool {
+pub(crate) fn is_external_publish_tool(core: &Core, name: &str, arguments: &Value) -> bool {
     let (plugin, parsed_action) = super::outbound_budget::split_plugin_and_action(core, name);
     if sikemux_repo::server::attention::is_dev_or_ops_plugin(&plugin) {
         return false;

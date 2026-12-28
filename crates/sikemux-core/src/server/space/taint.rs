@@ -73,6 +73,10 @@ pub(crate) struct TaintState {
     pub(crate) external_chat: Option<ExternalChatTaint>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) read_summary_only_scopes: Vec<String>,
+    /// Bounded recent confidential source excerpts read from `summary_only` scopes so
+    /// `SummaryOnlyEgressGate` can detect verbatim copy-paste across egress boundaries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) summary_only_excerpts: Vec<String>,
     #[serde(default)]
     pub(crate) updated_at: u64,
 }
@@ -158,6 +162,15 @@ impl TaintRegistry {
     }
 
     pub(crate) fn mark_summary_only(&self, agent_id: &str, scope_key: &str) {
+        self.mark_summary_only_with_excerpt(agent_id, scope_key, None);
+    }
+
+    pub(crate) fn mark_summary_only_with_excerpt(
+        &self,
+        agent_id: &str,
+        scope_key: &str,
+        excerpt: Option<&str>,
+    ) {
         let trimmed = scope_key.trim();
         if agent_id.is_empty() || trimmed.is_empty() {
             return;
@@ -165,6 +178,16 @@ impl TaintRegistry {
         let mut sessions = self.sessions.locked();
         let entry = sessions.entry(agent_id.to_owned()).or_default();
         push_unique(&mut entry.read_summary_only_scopes, trimmed);
+        if let Some(raw) = excerpt.map(str::trim).filter(|s| s.len() >= 32) {
+            let clipped: String = raw.chars().take(2_048).collect();
+            if !entry.summary_only_excerpts.iter().any(|e| e == &clipped) {
+                entry.summary_only_excerpts.push(clipped);
+                if entry.summary_only_excerpts.len() > 8 {
+                    let overflow = entry.summary_only_excerpts.len() - 8;
+                    entry.summary_only_excerpts.drain(..overflow);
+                }
+            }
+        }
         entry.updated_at = epoch_ms();
         self.bump_epoch();
     }
@@ -173,11 +196,17 @@ impl TaintRegistry {
         if from_agent.is_empty() || to_agent.is_empty() || from_agent == to_agent {
             return;
         }
-        let scopes = {
+        let (scopes, excerpts) = {
             let sessions = self.sessions.locked();
             match sessions.get(from_agent) {
-                Some(state) if !state.read_summary_only_scopes.is_empty() => {
-                    state.read_summary_only_scopes.clone()
+                Some(state)
+                    if !state.read_summary_only_scopes.is_empty()
+                        || !state.summary_only_excerpts.is_empty() =>
+                {
+                    (
+                        state.read_summary_only_scopes.clone(),
+                        state.summary_only_excerpts.clone(),
+                    )
                 }
                 _ => return,
             }
@@ -186,6 +215,15 @@ impl TaintRegistry {
         let entry = sessions.entry(to_agent.to_owned()).or_default();
         for scope in &scopes {
             push_unique(&mut entry.read_summary_only_scopes, scope);
+        }
+        for ex in excerpts {
+            if !entry.summary_only_excerpts.iter().any(|e| e == &ex) {
+                entry.summary_only_excerpts.push(ex);
+            }
+        }
+        if entry.summary_only_excerpts.len() > 8 {
+            let overflow = entry.summary_only_excerpts.len() - 8;
+            entry.summary_only_excerpts.drain(..overflow);
         }
         entry.updated_at = epoch_ms();
         self.bump_epoch();

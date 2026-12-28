@@ -857,11 +857,12 @@ async fn dispatch(
             }
         }
     }
-    let matched_mandate = super::action_mandate::check_harness_mandate(
+    let mut matched_mandate = super::action_mandate::check_harness_mandate(
         core,
         &request,
         super::auto_classifier::has_builtin_human_approval(core, &request),
-    )?;
+    )?
+    .map(|res| super::action_mandate::MandateReservationGuard::new(core.clone(), res));
     super::evidence_gate::check_harness_gate(
         core,
         request.agent_id.as_deref(),
@@ -899,6 +900,16 @@ async fn dispatch(
         None
     };
     if let Some(answered) = super::hosts::record::tool_write(core, &request).await {
+        if let Some(guard) = matched_mandate.take() {
+            match &answered {
+                Ok(val) if !is_pending_approval_envelope(val) => {
+                    guard.commit_auto(request.agent_id.as_deref());
+                }
+                _ => {
+                    guard.release();
+                }
+            }
+        }
         if let Some(call_id) = wal_call_id.as_deref() {
             core.tool_wal().settle(call_id, &answered);
         }
@@ -1422,17 +1433,28 @@ async fn dispatch(
                 map.remove("_driveTaint");
             }
         }
-        if let Some((ref mandate_ctx, ref mandate_eval)) = matched_mandate {
+        if let Some(nav_url) = nav_url_for_taint.as_deref() {
+            let tab_id = value.get("tabId").and_then(Value::as_str).or_else(|| {
+                params_for_receipt
+                    .as_ref()
+                    .and_then(|p| p.get("tabId"))
+                    .and_then(Value::as_str)
+            });
+            core.hosts()
+                .browser_routes
+                .record_tab_url(agent_for_taint.as_deref(), tab_id, nav_url);
+        }
+        if let Some(guard) = matched_mandate.take() {
             if !is_pending_approval_envelope(value) {
-                super::action_mandate::record_auto_executed(
-                    core,
-                    agent_for_taint.as_deref(),
-                    mandate_ctx,
-                    mandate_eval,
-                );
+                guard.commit_auto(agent_for_taint.as_deref());
+            } else {
+                guard.release();
             }
         }
     } else if let Err(error) = &mut outcome {
+        if let Some(guard) = matched_mandate.take() {
+            guard.release();
+        }
         core.bug_reports()
             .record_tool_failure(&method_for_taint, error);
         if let Some(agent_id) = agent_for_taint.as_deref() {
@@ -1813,6 +1835,7 @@ fn check_egress_taint_in_project(
     method: &str,
     params: &Value,
 ) -> Result<(), String> {
+    let project = project_hint.unwrap_or("");
     match method {
         "browser.navigate" => {
             if let Some(url) = params.get("url").and_then(Value::as_str) {
@@ -1835,6 +1858,55 @@ fn check_egress_taint_in_project(
                     &vault_domains,
                     &vault_secret_tokens,
                 )?;
+                if !super::space::taint::is_local_url(url) {
+                    super::space::summary_egress::check_tainted_external_egress(
+                        core,
+                        agent_id,
+                        project,
+                        "browser.navigate",
+                        &[url],
+                    )?;
+                }
+            }
+        }
+        "browser.type" => {
+            let tab_id = params.get("tabId").and_then(Value::as_str);
+            let active_url = core.hosts().browser_routes.url_for(Some(agent_id), tab_id);
+            let is_local = active_url
+                .as_deref()
+                .is_some_and(super::space::taint::is_local_url);
+            if !is_local {
+                if let Some(text) = params.get("text").and_then(Value::as_str) {
+                    super::space::summary_egress::check_tainted_external_egress(
+                        core,
+                        agent_id,
+                        project,
+                        "browser.type",
+                        &[text],
+                    )?;
+                }
+            }
+        }
+        "browser.upload" => {
+            if !core
+                .space()
+                .taint()
+                .state(agent_id)
+                .read_summary_only_scopes
+                .is_empty()
+                || core.space().summary_egress().fail_closed_reason().is_some()
+            {
+                let tab_id = params.get("tabId").and_then(Value::as_str);
+                let active_url = core.hosts().browser_routes.url_for(Some(agent_id), tab_id);
+                let is_local = active_url
+                    .as_deref()
+                    .is_some_and(super::space::taint::is_local_url);
+                if !is_local {
+                    return Err(
+                        "browser.upload blocked by SummaryOnlyEgressGate: uploading local files to an external site is disallowed after reading a summary-only scope."
+                            .to_owned(),
+                    );
+                }
             }
         }
         "browser.evaluate" | "browser.drive" => {
@@ -1843,6 +1915,20 @@ fn check_egress_taint_in_project(
                     super::yolo_policy::resolve_for_agent(core, agent_id).unwrap_or_default();
                 let taint = core.space().taint().state(agent_id);
                 super::egress_proxy::scan_browser_script_urls(script, &org_policy, &taint)?;
+                let tab_id = params.get("tabId").and_then(Value::as_str);
+                let active_url = core.hosts().browser_routes.url_for(Some(agent_id), tab_id);
+                let is_local = active_url
+                    .as_deref()
+                    .is_some_and(super::space::taint::is_local_url);
+                if !is_local {
+                    super::space::summary_egress::check_tainted_external_egress(
+                        core,
+                        agent_id,
+                        project,
+                        method,
+                        &[script],
+                    )?;
+                }
             }
         }
         "plugins.call" => {

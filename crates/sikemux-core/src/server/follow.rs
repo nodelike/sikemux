@@ -1119,6 +1119,21 @@ pub(crate) async fn read(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                 return Err("That agent is you".into());
             }
             mark_cross_space_read(&core, &caller, &project, &target.project);
+            core.space()
+                .taint()
+                .inherit_summary_only(&target.agent_id, &caller);
+            if let Ok(Some((policy, _))) =
+                crate::server::space::summary_egress::resolve_active_egress_policy(
+                    &core,
+                    Some(&target.agent_id),
+                    &target.project,
+                    None,
+                )
+            {
+                core.space()
+                    .taint()
+                    .mark_summary_only(&caller, &policy.scope_key);
+            }
             Ok(target)
         })
         .await

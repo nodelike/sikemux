@@ -544,11 +544,11 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
     if let Some(id) = text_param(params, "edit", 64)? {
         return edit(core, request, &agent_id, &id).await;
     }
-    let text = text_param(params, "question", MAX_QUESTION_BYTES)?
+    let mut text = text_param(params, "question", MAX_QUESTION_BYTES)?
         .ok_or("question must be what you want to know, as nonempty text")?;
     check_question_budget(&text)?;
     let mut choices = choices(params.get("choices"))?;
-    let header = (text_param(params, "title", MAX_QUESTION_BYTES)?)
+    let mut header = (text_param(params, "title", MAX_QUESTION_BYTES)?)
         .or(text_param(params, "header", MAX_QUESTION_BYTES)?)
         .map(|header| clipped_line(&header, MAX_HEADER_CHARS));
     let flag = |key: &str| match params.get(key) {
@@ -578,6 +578,32 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             scan_texts.push(choice.label.as_str());
         }
         super::peer_work::check_agent_egress_and_rate_limit(core, &agent_id, &scan_texts)?;
+        let project_root = (!project.is_empty()).then_some(std::path::Path::new(&project));
+        text = super::peer_a2a::enforce_a2a_summary_egress(
+            core,
+            Some(&agent_id),
+            project_root,
+            &resolved.org,
+            &text,
+        )?;
+        if let Some(h) = header.as_deref() {
+            header = Some(super::peer_a2a::enforce_a2a_field_summary_egress(
+                core,
+                Some(&agent_id),
+                project_root,
+                &resolved.org,
+                h,
+            )?);
+        }
+        for choice in &mut choices {
+            choice.label = super::peer_a2a::enforce_a2a_field_summary_egress(
+                core,
+                Some(&agent_id),
+                project_root,
+                &resolved.org,
+                &choice.label,
+            )?;
+        }
         Some(resolved)
     } else {
         None
@@ -731,6 +757,7 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             target.org,
             target.person.member,
             None,
+            Some(&agent_id),
         )
         .await
         {

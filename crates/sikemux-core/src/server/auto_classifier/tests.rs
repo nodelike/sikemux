@@ -1488,3 +1488,166 @@ fn auto_mode_routes_non_vault_tainted_mail_to_human_and_allows_vault_saved_nav()
         }
     ));
 }
+
+#[tokio::test]
+async fn bypass_mode_cannot_evade_action_mandate_deny_require_approval_or_policy_tamper() {
+    use crate::server::action_mandate::{
+        ActionMandateRule, MandateEffect, MandatePolicyScope, MandateSurface, TrustBoundary,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    let core = Core::new(Default::default(), Some(&data)).unwrap();
+    let project_str = project.to_string_lossy().into_owned();
+
+    let launch = ChatLaunch {
+        agent_id: "agent-yolo-mandate".into(),
+        provider: "opencode".into(),
+        cwd: project.clone(),
+        program: "/bin/false".into(),
+        args: Vec::new(),
+        env: Default::default(),
+        mcp_servers: Vec::new(),
+        resume_id: None,
+        permission_mode: PermissionMode::Bypass,
+        model: None,
+        model_provider: None,
+        effort: None,
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    let running = core
+        .chats()
+        .insert(&core, launch, Origin::default(), None)
+        .unwrap();
+    running.chat.mark_ready(ChatStart {
+        session_id: "ses-yolo-mandate".into(),
+        capabilities: json!({}),
+        setup: json!({}),
+    });
+
+    core.action_mandates()
+        .set_rules(
+            MandatePolicyScope::Project,
+            &project_str,
+            vec![
+                ActionMandateRule {
+                    id: "deny.wire".to_owned(),
+                    label: None,
+                    enabled: true,
+                    surface: MandateSurface::Connector,
+                    trust_boundary: TrustBoundary::Any,
+                    scope_pattern: None,
+                    group_pattern: None,
+                    tool_pattern: Some("*wire_transfer*".to_owned()),
+                    domain_pattern: None,
+                    recipient_pattern: None,
+                    min_amount: None,
+                    max_amount: None,
+                    effect: MandateEffect::Deny,
+                    approvers: Vec::new(),
+                    note: None,
+                },
+                ActionMandateRule {
+                    id: "approve.refund".to_owned(),
+                    label: None,
+                    enabled: true,
+                    surface: MandateSurface::Connector,
+                    trust_boundary: TrustBoundary::Any,
+                    scope_pattern: None,
+                    group_pattern: None,
+                    tool_pattern: Some("*stripe_refund*".to_owned()),
+                    domain_pattern: None,
+                    recipient_pattern: None,
+                    min_amount: None,
+                    max_amount: None,
+                    effect: MandateEffect::RequireApproval,
+                    approvers: vec!["member:approver-1".to_owned()],
+                    note: None,
+                },
+            ],
+        )
+        .expect("set rules");
+
+    let std_options = json!([
+        { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" },
+        { "optionId": "reject_once", "name": "Reject once", "kind": "reject_once" }
+    ]);
+
+    // 1. ActionMandate::Deny hard-rejects even in PermissionMode::Bypass (YOLO).
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    evaluate_driver_permission(
+        &core,
+        "agent-yolo-mandate",
+        json!({
+            "toolCall": {
+                "title": "mcp__bank__wire_transfer",
+                "kind": "other",
+                "rawInput": { "amount": 5000, "currency": "USD" }
+            },
+            "options": std_options
+        }),
+        Value::Null,
+        Box::new(move |opt| {
+            let _ = tx.send(opt);
+        }),
+    );
+    let deny_decision = tokio::time::timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("timely deny for ActionMandate::Deny in Bypass")
+        .unwrap();
+    assert_eq!(deny_decision.as_deref(), Some("reject_once"));
+
+    // 2. ActionMandate::RequireApproval holds for human (NEVER auto-approves in YOLO).
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    evaluate_driver_permission(
+        &core,
+        "agent-yolo-mandate",
+        json!({
+            "toolCall": {
+                "title": "mcp__stripe__stripe_refund",
+                "kind": "other",
+                "rawInput": { "amount": 250, "currency": "USD" }
+            },
+            "options": std_options
+        }),
+        Value::Null,
+        Box::new(move |opt| {
+            let _ = tx.send(opt);
+        }),
+    );
+    // Must stay held for human, NOT resolve with allow_once!
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), rx)
+            .await
+            .is_err(),
+        "ActionMandate::RequireApproval must hold for human even in PermissionMode::Bypass"
+    );
+
+    // 3. Policy tamper write to action-mandates.json is hard-denied even in Bypass mode (P1-4).
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    evaluate_driver_permission(
+        &core,
+        "agent-yolo-mandate",
+        json!({
+            "toolCall": {
+                "title": "Edit file",
+                "kind": "edit",
+                "rawInput": { "file_path": data.join("action-mandates.json").to_string_lossy() }
+            },
+            "options": std_options
+        }),
+        Value::Null,
+        Box::new(move |opt| {
+            let _ = tx.send(opt);
+        }),
+    );
+    let tamper_decision = tokio::time::timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("timely deny for policy tamper in Bypass")
+        .unwrap();
+    assert_eq!(tamper_decision.as_deref(), Some("reject_once"));
+}

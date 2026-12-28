@@ -1049,6 +1049,33 @@ async fn tool_draft(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value,
         &loaded_attachments,
         "mail_draft",
     )?;
+    if let Some(agent_id) = request.agent_id.as_deref() {
+        let mut fields = vec![subject, body];
+        if let Some(html_body) = html {
+            fields.push(html_body);
+        }
+        crate::server::space::summary_egress::check_tainted_external_egress(
+            core,
+            agent_id,
+            &request.project,
+            "mail_draft",
+            &fields,
+        )?;
+        if !loaded_attachments.items.is_empty()
+            && (!core
+                .space()
+                .taint()
+                .state(agent_id)
+                .read_summary_only_scopes
+                .is_empty()
+                || core.space().summary_egress().fail_closed_reason().is_some())
+        {
+            return Err(
+                "mail_draft blocked by SummaryOnlyEgressGate: attaching files is disallowed after reading a summary-only scope."
+                    .to_owned(),
+            );
+        }
+    }
     let draft_id = str_param(&request.params, "draftId");
     let thread_id = str_param(&request.params, "threadId");
     let in_reply_to = str_param(&request.params, "inReplyTo");
@@ -1327,6 +1354,17 @@ async fn tool_send(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
     let subject = str_param(&request.params, "subject").unwrap_or("");
     let body = str_param(&request.params, "body").unwrap_or("");
     let html = str_param(&request.params, "html");
+    let mut egress_fields = vec![subject, body];
+    if let Some(html_body) = html {
+        egress_fields.push(html_body);
+    }
+    crate::server::space::summary_egress::check_tainted_external_egress(
+        core,
+        &agent_id,
+        &request.project,
+        "mail_send",
+        &egress_fields,
+    )?;
     let has_content = !body.trim().is_empty() || html.is_some();
     if draft_id.is_some()
         && matches!(&account.backend, MailBackend::Gmail { .. })
@@ -1392,6 +1430,20 @@ async fn tool_send(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
         &loaded_attachments,
         "mail_send",
     )?;
+    if !loaded_attachments.items.is_empty()
+        && (!core
+            .space()
+            .taint()
+            .state(&agent_id)
+            .read_summary_only_scopes
+            .is_empty()
+            || core.space().summary_egress().fail_closed_reason().is_some())
+    {
+        return Err(
+            "mail_send blocked by SummaryOnlyEgressGate: attaching files is disallowed after reading a summary-only scope."
+                .to_owned(),
+        );
+    }
     if !to.is_empty() {
         let preview_msg = OutboundMessage {
             from: account.self_addresses.first().map(String::as_str),

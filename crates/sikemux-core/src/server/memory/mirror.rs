@@ -792,14 +792,57 @@ fn prune_stale_md_files(dir: &Path, expected: &HashSet<String>) -> Result<(), St
     Ok(())
 }
 
+fn scope_is_summary_only(
+    store: &crate::server::space::summary_egress::SummaryEgressRegistry,
+    store_key: &str,
+    org_id: Option<&str>,
+) -> bool {
+    if store.fail_closed_reason().is_some() {
+        return true;
+    }
+    if !store.has_any_summary_only() {
+        return false;
+    }
+    let mut keys = vec![store_key.to_owned()];
+    if let Some(org) = org_id {
+        let canonical = crate::server::space::taint::canonical_org_key(org);
+        if !canonical.is_empty() {
+            keys.push(format!("org:{canonical}"));
+            keys.push(org.to_owned());
+        }
+    }
+    if let Some(org_from_key) = org_id_from_store_key(store_key) {
+        let canonical = crate::server::space::taint::canonical_org_key(&org_from_key);
+        if !canonical.is_empty() {
+            keys.push(format!("org:{canonical}"));
+        }
+    }
+    store.effective_for_scopes(&keys).is_some()
+}
+
 /// Synchronizes one `(server_id, store_key, org_id)` scope into `<cache_base>/mirrors*/<server_hash>/<scope_hash>/`.
 /// Returns the materialized absolute scope directory path.
+#[cfg(test)]
 pub(crate) fn sync_scope_in(
     conn: &Connection,
     cache_base: &Path,
     server_id: &str,
     store_key: &str,
     org_id: Option<&str>,
+) -> Result<PathBuf, String> {
+    sync_scope_in_with_egress(conn, cache_base, server_id, store_key, org_id, false)
+}
+
+/// Synchronizes one scope with explicit `summary_only` egress enforcement: when `summary_only`
+/// is true, raw source bodies are NEVER materialized into `sources/trusted/*.md` and any stale
+/// files there are pruned.
+pub(crate) fn sync_scope_in_with_egress(
+    conn: &Connection,
+    cache_base: &Path,
+    server_id: &str,
+    store_key: &str,
+    org_id: Option<&str>,
+    summary_only: bool,
 ) -> Result<PathBuf, String> {
     let salt = load_or_create_host_salt(conn)?;
     let root = mirrors_root_in(cache_base);
@@ -850,33 +893,35 @@ pub(crate) fn sync_scope_in(
     prune_stale_md_files(&topics_dir, &expected_topics)?;
 
     let mut expected_trusted = HashSet::new();
-    for summary in &sources {
-        // Security invariant: NEVER materialize `external_untrusted` raw source bodies on disk.
-        if !matches!(
-            summary.trust_class,
-            TrustClass::InternalAuthored | TrustClass::HumanCurated
-        ) {
-            continue;
+    if !summary_only {
+        for summary in &sources {
+            // Security invariant: NEVER materialize `external_untrusted` raw source bodies on disk.
+            if !matches!(
+                summary.trust_class,
+                TrustClass::InternalAuthored | TrustClass::HumanCurated
+            ) {
+                continue;
+            }
+            let Some(record) = get_source_conn(conn, &summary.source_id, org_id)? else {
+                continue;
+            };
+            if record.raw_text.is_empty() && summary.raw_bytes > 0 {
+                continue;
+            }
+            let filename = format!(
+                "{}--{}.md",
+                slugify_filename(&summary.title, "source"),
+                short8(&summary.source_id),
+            );
+            let content = render_trusted_source_md(summary, &record.raw_text, redactor.as_ref());
+            write_mirror_file_atomic(
+                &root,
+                &trusted_dir.join(&filename),
+                content.as_bytes(),
+                true,
+            )?;
+            expected_trusted.insert(filename);
         }
-        let Some(record) = get_source_conn(conn, &summary.source_id, org_id)? else {
-            continue;
-        };
-        if record.raw_text.is_empty() && summary.raw_bytes > 0 {
-            continue;
-        }
-        let filename = format!(
-            "{}--{}.md",
-            slugify_filename(&summary.title, "source"),
-            short8(&summary.source_id),
-        );
-        let content = render_trusted_source_md(summary, &record.raw_text, redactor.as_ref());
-        write_mirror_file_atomic(
-            &root,
-            &trusted_dir.join(&filename),
-            content.as_bytes(),
-            true,
-        )?;
-        expected_trusted.insert(filename);
     }
     prune_stale_md_files(&trusted_dir, &expected_trusted)?;
     // Lock `sources/trusted/` directory to `0500` at rest.
@@ -995,8 +1040,16 @@ pub(crate) fn sync_scope_for_core(
     let server_id = server_id_for_scope(core, org_id);
     let cache_base = sikemux_process::paths::cache_dir()
         .unwrap_or_else(|| std::env::temp_dir().join("sikemux-cache"));
+    let summary_only = scope_is_summary_only(core.space().summary_egress(), store_key, org_id);
     let db = core.memory().db.locked();
-    match sync_scope_in(db.connection(), &cache_base, &server_id, store_key, org_id) {
+    match sync_scope_in_with_egress(
+        db.connection(),
+        &cache_base,
+        &server_id,
+        store_key,
+        org_id,
+        summary_only,
+    ) {
         Ok(path) => Some(path),
         Err(err) => {
             eprintln!("sikemux mirror: failed to sync scope {store_key}: {err}");
@@ -1078,12 +1131,15 @@ pub(crate) fn ensure_permitted_scope_dirs_for_project(core: &Core, project: &str
     let db = core.memory().db.locked();
     for (store_key, org_id) in scopes {
         let server_id = server_id_for_scope(core, org_id.as_deref());
-        match sync_scope_in(
+        let summary_only =
+            scope_is_summary_only(core.space().summary_egress(), &store_key, org_id.as_deref());
+        match sync_scope_in_with_egress(
             db.connection(),
             &cache_base,
             &server_id,
             &store_key,
             org_id.as_deref(),
+            summary_only,
         ) {
             Ok(dir) => {
                 if !dirs.contains(&dir) {
@@ -1140,26 +1196,6 @@ fn org_id_from_store_key(store_key: &str) -> Option<String> {
     (!org.is_empty()).then(|| org.to_owned())
 }
 
-/// Synchronizes only the specified dirty `(store_key, org_id)` scopes into `<cache_base>/mirrors*`.
-pub(crate) fn sync_dirty_scopes_in(
-    conn: &Connection,
-    cache_base: &Path,
-    server_id: &str,
-    dirty_scopes: &[(String, Option<String>)],
-) -> Vec<PathBuf> {
-    let mut seen = BTreeSet::new();
-    let mut synced = Vec::new();
-    for (store_key, org_id) in dirty_scopes {
-        if store_key == MIRROR_HOST_SALT_KEY || !seen.insert((store_key.clone(), org_id.clone())) {
-            continue;
-        }
-        if let Ok(path) = sync_scope_in(conn, cache_base, server_id, store_key, org_id.as_deref()) {
-            synced.push(path);
-        }
-    }
-    synced
-}
-
 /// Synchronizes only the specified dirty `(store_key, org_id)` scopes directly from
 /// `<data_dir>/memory.sqlite3` into `cache_base`.
 pub(crate) fn sync_dirty_scopes_from_db_in(
@@ -1178,7 +1214,27 @@ pub(crate) fn sync_dirty_scopes_from_db_in(
     let Ok(conn) = Connection::open(&db_path) else {
         return Vec::new();
     };
-    sync_dirty_scopes_in(&conn, cache_base, server_id, dirty_scopes)
+    let egress_store =
+        crate::server::space::summary_egress::SummaryEgressRegistry::new(Some(data_dir));
+    let mut seen = BTreeSet::new();
+    let mut synced = Vec::new();
+    for (store_key, org_id) in dirty_scopes {
+        if store_key == MIRROR_HOST_SALT_KEY || !seen.insert((store_key.clone(), org_id.clone())) {
+            continue;
+        }
+        let summary_only = scope_is_summary_only(&egress_store, store_key, org_id.as_deref());
+        if let Ok(path) = sync_scope_in_with_egress(
+            &conn,
+            cache_base,
+            server_id,
+            store_key,
+            org_id.as_deref(),
+            summary_only,
+        ) {
+            synced.push(path);
+        }
+    }
+    synced
 }
 
 /// Synchronizes only the specified dirty `(store_key, org_id)` scopes using `core`'s active
@@ -1200,12 +1256,15 @@ pub(crate) fn sync_dirty_scopes_for_core(
             continue;
         }
         let server_id = server_id_for_scope(core, org_id.as_deref());
-        if let Ok(path) = sync_scope_in(
+        let summary_only =
+            scope_is_summary_only(core.space().summary_egress(), store_key, org_id.as_deref());
+        if let Ok(path) = sync_scope_in_with_egress(
             db.connection(),
             &cache_base,
             &server_id,
             store_key,
             org_id.as_deref(),
+            summary_only,
         ) {
             synced.push(path);
         }
@@ -1227,11 +1286,20 @@ pub(crate) fn sync_all_scopes_from_db_in(
     let Ok(conn) = Connection::open(&db_path) else {
         return Vec::new();
     };
+    let egress_store =
+        crate::server::space::summary_egress::SummaryEgressRegistry::new(Some(data_dir));
     let scopes = discover_scopes_in_db(&conn);
     let mut synced = Vec::new();
     for (store_key, org_id) in scopes {
-        if let Ok(path) = sync_scope_in(&conn, cache_base, server_id, &store_key, org_id.as_deref())
-        {
+        let summary_only = scope_is_summary_only(&egress_store, &store_key, org_id.as_deref());
+        if let Ok(path) = sync_scope_in_with_egress(
+            &conn,
+            cache_base,
+            server_id,
+            &store_key,
+            org_id.as_deref(),
+            summary_only,
+        ) {
             synced.push(path);
         }
     }
@@ -1246,12 +1314,15 @@ pub(crate) fn sync_all_scopes_for_core(core: &Core) {
     let scopes = discover_scopes_in_db(db.connection());
     for (store_key, org_id) in scopes {
         let server_id = server_id_for_scope(core, org_id.as_deref());
-        let _ = sync_scope_in(
+        let summary_only =
+            scope_is_summary_only(core.space().summary_egress(), &store_key, org_id.as_deref());
+        let _ = sync_scope_in_with_egress(
             db.connection(),
             &cache_base,
             &server_id,
             &store_key,
             org_id.as_deref(),
+            summary_only,
         );
     }
 }

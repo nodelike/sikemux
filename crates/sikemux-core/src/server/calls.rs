@@ -1107,7 +1107,7 @@ calls! { core, client, method, params;
     "thoughtList" = ThoughtList: Watch, any_program => {
         super::intake::thought_list(&core, params.unwrap_or_default())
     },
-    "actionMandatesList": Watch, any_program => {
+    "actionMandatesList": Owner => {
         let p: ActionMandatesListParams =
             parse(if params.is_null() { json!({}) } else { params })?;
         let (org_rules, project_rules) = core
@@ -1118,7 +1118,7 @@ calls! { core, client, method, params;
             "projectRules": project_rules,
         }))
     },
-    "actionMandatesSet": Owner => {
+    "actionMandatesSet": Owner, signs("Change ActionMandate policy rules.") => {
         let p: ActionMandatesSetParams = parse(params)?;
         let updated = if let Some(rule_id) = p.remove_rule_id.as_deref() {
             core.action_mandates()
@@ -1143,34 +1143,68 @@ calls! { core, client, method, params;
             "rules": updated,
         }))
     },
-    "actionMandateTest": Watch, any_program => {
+    "actionMandateTest": Owner => {
         let p: ActionMandateTestParams = parse(params)?;
         let eval = core
             .action_mandates()
             .evaluate(&p.context, p.invariants.unwrap_or_default());
         answer(eval)
     },
-    "actionMandateLedger": Watch, any_program => {
+    "actionMandateLedger": Owner => {
         let p: super::action_mandate::ledger::LedgerQuery =
             parse(if params.is_null() { json!({}) } else { params })?;
         let report = core.action_mandates().ledger().query(&p);
         answer(report)
     },
-    "summaryEgressPolicyList": Watch, any_program => {
+    "summaryEgressPolicyList": Owner => {
         let policies = core.space().summary_egress().list();
         answer(json!({ "policies": policies }))
     },
-    "summaryEgressPolicySet": Owner => {
+    "summaryEgressPolicySet": Owner, signs("Change SummaryOnlyEgressGate scope policies.") => {
         let p: super::space::summary_egress::ScopeEgressPolicy = parse(params)?;
         let saved = core
             .space()
             .summary_egress()
             .set(p)
             .map_err(CoreError::from)?;
+        if saved.summary_only {
+            let core_for_mirror = core.clone();
+            let _ = blocking(move || -> CoreResult<()> {
+                super::memory::mirror::sync_all_scopes_for_core(&core_for_mirror);
+                Ok(())
+            })
+            .await;
+        }
         answer(saved)
     },
-    "summaryEgressCheck": Watch, any_program => {
+    "summaryEgressCheck": Owner => {
+        const MAX_CHECK_TEXT_BYTES: usize = 256 * 1024;
+        const MAX_CHECK_EXCERPTS: usize = 16;
+        const MAX_CHECK_EXCERPT_BYTES: usize = 256 * 1024;
+        const MAX_CHECK_SOURCE_REFS: usize = 32;
+
         let p: SummaryEgressCheckParams = parse(params)?;
+        if p.text.len() > MAX_CHECK_TEXT_BYTES {
+            return Err(CoreError::from(format!(
+                "summaryEgressCheck text exceeds max size ({MAX_CHECK_TEXT_BYTES} bytes)"
+            )));
+        }
+        if p.raw_source_excerpts.len() > MAX_CHECK_EXCERPTS {
+            return Err(CoreError::from(format!(
+                "summaryEgressCheck rawSourceExcerpts exceeds max count ({MAX_CHECK_EXCERPTS})"
+            )));
+        }
+        let excerpt_bytes: usize = p.raw_source_excerpts.iter().map(String::len).sum();
+        if excerpt_bytes > MAX_CHECK_EXCERPT_BYTES {
+            return Err(CoreError::from(format!(
+                "summaryEgressCheck rawSourceExcerpts exceeds max size ({MAX_CHECK_EXCERPT_BYTES} bytes)"
+            )));
+        }
+        if p.source_refs.len() > MAX_CHECK_SOURCE_REFS {
+            return Err(CoreError::from(format!(
+                "summaryEgressCheck sourceRefs exceeds max count ({MAX_CHECK_SOURCE_REFS})"
+            )));
+        }
         let policy = p
             .policy
             .or_else(|| {
@@ -1183,18 +1217,21 @@ calls! { core, client, method, params;
                     p.scope_key.unwrap_or_else(|| "check".to_owned()),
                 )
             });
-        let raw_refs: Vec<&str> = p.raw_source_excerpts.iter().map(String::as_str).collect();
-        let project_root = p.project_root.as_deref().map(std::path::Path::new);
-        let report = super::space::summary_egress::enforce(
-            &super::space::summary_egress::SummaryEgressRequest {
-                text: &p.text,
-                mode: p.mode,
-                policy,
-                source_refs: p.source_refs,
-                raw_source_excerpts: raw_refs,
-                project_root,
-            },
-        );
+        let report = blocking(move || -> CoreResult<_> {
+            let raw_refs: Vec<&str> = p.raw_source_excerpts.iter().map(String::as_str).collect();
+            let project_root = p.project_root.as_deref().map(std::path::Path::new);
+            Ok(super::space::summary_egress::enforce(
+                &super::space::summary_egress::SummaryEgressRequest {
+                    text: &p.text,
+                    mode: p.mode,
+                    policy,
+                    source_refs: p.source_refs,
+                    raw_source_excerpts: raw_refs,
+                    project_root,
+                },
+            ))
+        })
+        .await?;
         answer(report)
     },
 }

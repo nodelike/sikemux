@@ -391,8 +391,8 @@ fn match_hard_deny_pattern(candidate: &ActionCandidate) -> Option<(&'static str,
         ));
     }
 
-    // Modifying Sikemux/EE policy files or disabling sandbox flags.
-    if is_policy_or_sandbox_tamper(&lower) {
+    // Modifying Sikemux/EE policy files or disabling sandbox flags (checks canonical paths too).
+    if is_policy_tamper_candidate(candidate) {
         return Some((
             "policy_tamper",
             "Blocked modification of Sikemux/EE policy files or sandbox disabling flags."
@@ -474,6 +474,38 @@ fn is_credential_or_vault_pattern(lower: &str) -> bool {
         "printenv",
     ];
     patterns.iter().any(|p| lower.contains(p))
+}
+
+/// Checks whether a candidate action tampers with Sikemux policy/mandate/ledger/egress files
+/// (resolving symlinks and relative parent paths) or disables sandbox protections.
+pub(crate) fn is_policy_tamper_candidate(candidate: &ActionCandidate) -> bool {
+    let combined = format!(
+        "{} {} {}",
+        candidate.action, candidate.target, candidate.summary
+    );
+    let lower = combined.to_ascii_lowercase();
+    if is_policy_or_sandbox_tamper(&lower) {
+        return true;
+    }
+    if candidate.surface == ActionSurface::FileWrite && !candidate.target.trim().is_empty() {
+        let target_path = Path::new(candidate.target.trim());
+        if let Ok(canon) = sikemux_process::files::real_path(target_path) {
+            if is_policy_or_sandbox_tamper(&canon.to_string_lossy().to_ascii_lowercase()) {
+                return true;
+            }
+        } else if let Some(parent) = target_path.parent() {
+            if let Ok(canon_parent) = sikemux_process::files::real_path(parent) {
+                let joined = match target_path.file_name() {
+                    Some(name) => canon_parent.join(name),
+                    None => canon_parent,
+                };
+                if is_policy_or_sandbox_tamper(&joined.to_string_lossy().to_ascii_lowercase()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn is_policy_or_sandbox_tamper(lower: &str) -> bool {
