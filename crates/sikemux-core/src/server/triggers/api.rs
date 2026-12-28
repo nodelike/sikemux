@@ -572,10 +572,12 @@ pub(crate) fn schedule_wait_chaser(
             check: None,
             watch: None,
             mail: None,
+            external_request: None,
             webhook_filter: None,
             stopped: None,
             set: Some(learned(core, None)),
             held: Vec::new(),
+            held_prompts: Vec::new(),
             dropped: 0,
             from_github: false,
             timezone: Some(cloud::detect_local_iana_timezone()),
@@ -842,6 +844,8 @@ pub(crate) fn add_external_request_watch(
             timezone: None,
             cloud_id: None,
             scope_id: None,
+            wait_chaser: false,
+            remaining_fires: None,
         };
         state.triggers.push(trigger.clone());
         Ok(trigger)

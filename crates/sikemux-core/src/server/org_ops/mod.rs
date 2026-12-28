@@ -2960,6 +2960,7 @@ mod tests {
                 thread_id: "thread-1".into(),
                 peer_member: "member:peer_1".into(),
                 marked_at: 1,
+                permanent: false,
             },
         );
         assert!(core
