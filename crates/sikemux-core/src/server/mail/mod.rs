@@ -1360,11 +1360,15 @@ async fn tool_send(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
     let subject = str_param(&request.params, "subject").unwrap_or("");
     let body = str_param(&request.params, "body").unwrap_or("");
     let html = str_param(&request.params, "html");
+    let account_org = match &account.space_scope {
+        MailSpaceScope::Org { org_id } => Some(org_id.as_str()),
+        MailSpaceScope::Home => None,
+    };
     let summary_only_active = crate::server::space::summary_egress::is_summary_only_active(
         core,
         Some(&agent_id),
         &request.project,
-        None,
+        account_org,
     )
     .map_err(|reason| format!("mail_send blocked by SummaryOnlyEgressGate: {reason}"))?;
     if draft_id.is_some() && summary_only_active {
@@ -1373,18 +1377,20 @@ async fn tool_send(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
                 .to_owned(),
         );
     }
-    crate::server::space::summary_egress::check_tainted_external_egress(
+    crate::server::space::summary_egress::check_tainted_external_egress_with_org(
         core,
         &agent_id,
         &request.project,
+        account_org,
         "mail_send",
         &[subject, body],
     )?;
     if let Some(html_body) = html {
-        crate::server::space::summary_egress::check_html_external_egress(
+        crate::server::space::summary_egress::check_html_external_egress_with_org(
             core,
             &agent_id,
             &request.project,
+            account_org,
             "mail_send",
             html_body,
         )?;
@@ -1632,6 +1638,58 @@ pub(crate) async fn execute_approved_send(
         return Err(
             "refusing to send tainted mail attachment without a verified calling agent".to_owned(),
         );
+    }
+
+    // Re-check SummaryOnlyEgressGate at approval settlement time (TOCTOU guard if `summary_only`
+    // was enabled or the agent became summary-only tainted between proposal and human approval).
+    let effective_project = if !project.trim().is_empty() {
+        project.to_owned()
+    } else {
+        agent_id
+            .and_then(|aid| core.names().get(aid))
+            .map(|named| named.project)
+            .unwrap_or_default()
+    };
+    let account_org = match &account.space_scope {
+        MailSpaceScope::Org { org_id } => Some(org_id.as_str()),
+        MailSpaceScope::Home => None,
+    };
+    let summary_only_active = crate::server::space::summary_egress::is_summary_only_active(
+        core,
+        agent_id,
+        &effective_project,
+        account_org,
+    )
+    .map_err(|reason| format!("mail_send blocked by SummaryOnlyEgressGate: {reason}"))?;
+    if draft_id.is_some() && summary_only_active {
+        return Err(
+            "mail_send blocked by SummaryOnlyEgressGate: sending by opaque `draftId` is disallowed while a summary-only policy is active because remote draft contents and attachments cannot be verified locally; pass explicit `to`, `subject`, and `body` instead."
+                .to_owned(),
+        );
+    }
+    if !loaded_attachments.items.is_empty() && summary_only_active {
+        return Err(
+            "mail_send blocked by SummaryOnlyEgressGate: attaching files is disallowed while a summary-only policy is active."
+                .to_owned(),
+        );
+    }
+    crate::server::space::summary_egress::check_tainted_external_egress_with_org(
+        core,
+        agent_id.unwrap_or(""),
+        &effective_project,
+        account_org,
+        "mail_send",
+        &[subject, body],
+    )?;
+    if let Some(html_body) = html {
+        crate::server::space::summary_egress::check_html_external_egress_with_org(
+            core,
+            agent_id.unwrap_or(""),
+            &effective_project,
+            account_org,
+            "mail_send",
+            html_body,
+        )?;
     }
 
     let auth = resolve_auth(core, &account).await?;

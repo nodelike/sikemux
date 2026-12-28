@@ -645,7 +645,8 @@ fn strip_invisible_smuggling(text: &str) -> String {
         .filter(|&ch| {
             !matches!(
                 ch,
-                '\u{00AD}'
+                '\0'
+                    | '\u{00AD}'
                     | '\u{061C}'
                     | '\u{180E}'
                     | '\u{200B}'..='\u{200F}'
@@ -1500,12 +1501,12 @@ fn enforce_html_unmodified_strict_inner(
             .map_err(|reason| format!("HTML style/class smuggling detected: {reason}"))?;
     }
 
-    // 3. Enforce full summary-only policy + visible `Sources:` attribution on visible text.
-    let visible = parts.visible;
-    let text_to_check = if visible.trim().is_empty() {
+    // 3. Enforce full summary-only policy + visible `Sources:` attribution on entity-decoded visible text.
+    let decoded_visible = decode_html_entities(&parts.visible);
+    let text_to_check = if decoded_visible.trim().is_empty() {
         html
     } else {
-        visible.as_str()
+        decoded_visible.as_str()
     };
     enforce_unmodified_strict(
         &SummaryEgressRequest {
@@ -1869,12 +1870,34 @@ fn parse_tag_attributes(
     style_and_class_texts: &mut Vec<String>,
 ) -> Result<(), String> {
     let trimmed = tag_inner.trim();
-    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.starts_with('!') {
+    if trimmed.is_empty() {
+        return Err(
+            "Blocked by SummaryOnlyEgressGate: HTML artifact contains a malformed empty tag."
+                .to_owned(),
+        );
+    }
+    if let Some(close_rest) = trimmed.strip_prefix('/') {
+        if !is_valid_html_tag_name(close_rest) {
+            return Err(
+                "Blocked by SummaryOnlyEgressGate: HTML closing tag contains unexpected trailing content."
+                    .to_owned(),
+            );
+        }
         return Ok(());
     }
+    if trimmed.starts_with('!') || trimmed.starts_with('?') {
+        if is_exact_html5_doctype(trimmed) {
+            return Ok(());
+        }
+        return Err(
+            "Blocked by SummaryOnlyEgressGate: HTML artifact contains a disallowed declaration or processing instruction."
+                .to_owned(),
+        );
+    }
+
     let bytes = trimmed.as_bytes();
     let mut i = 0usize;
-    // Skip tag name.
+    // Validate opening tag name.
     while i < bytes.len()
         && bytes
             .get(i)
@@ -1882,6 +1905,17 @@ fn parse_tag_attributes(
     {
         i += 1;
     }
+    let open_tag_name = trimmed.get(..i).unwrap_or("");
+    if !is_valid_html_tag_name(open_tag_name) {
+        return Err(
+            "Blocked by SummaryOnlyEgressGate: HTML artifact contains a malformed tag name."
+                .to_owned(),
+        );
+    }
+
+    let mut valueless_attrs: Vec<String> = Vec::new();
+    let mut custom_attr_names: Vec<String> = Vec::new();
+
     while i < bytes.len() {
         while i < bytes.len()
             && bytes
@@ -1901,15 +1935,23 @@ fn parse_tag_attributes(
         {
             i += 1;
         }
-        let attr_name = trimmed
-            .get(name_start..i)
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let raw_attr_name = trimmed.get(name_start..i).unwrap_or("");
+        if !is_valid_html_attr_name(raw_attr_name) {
+            return Err(
+                "Blocked by SummaryOnlyEgressGate: HTML artifact contains a malformed or oversized attribute name."
+                    .to_owned(),
+            );
+        }
+        let attr_name = raw_attr_name.to_ascii_lowercase();
         while i < bytes.len() && bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
             i += 1;
         }
         if bytes.get(i) != Some(&b'=') {
+            valueless_attrs.push(raw_attr_name.to_owned());
             continue;
+        }
+        if !is_standard_html_attr_name(&attr_name) {
+            custom_attr_names.push(raw_attr_name.to_owned());
         }
         i += 1;
         while i < bytes.len() && bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
@@ -1939,16 +1981,17 @@ fn parse_tag_attributes(
                 trimmed.get(val_start..i).unwrap_or("")
             }
         };
-        let clean_val = value.trim();
+        let decoded_val = decode_html_entities(value);
+        let clean_val = decoded_val.trim();
         if clean_val.is_empty() {
             continue;
         }
-        // Reject local absolute paths on resource/link attributes (`src`, `href`, `poster`, `data`, `action`, `srcset`).
+        // Reject local absolute paths on resource/link attributes (`src`, `href`, `poster`, `data`,
+        // `action`, `srcset`) after HTML entity decoding and whitespace/control-char normalization.
         if matches!(
             attr_name.as_str(),
             "src" | "href" | "poster" | "data" | "action" | "srcset"
-        ) && clean_val.starts_with('/')
-            && !clean_val.starts_with("//")
+        ) && attr_references_local_path(&attr_name, clean_val)
         {
             return Err(
                 "Blocked by SummaryOnlyEgressGate: HTML artifact references a local filesystem asset path that cannot be verified as summary-only."
@@ -1962,7 +2005,285 @@ fn parse_tag_attributes(
             attr_values_bounded.push(clean_val.to_owned());
         }
     }
+    if !valueless_attrs.is_empty() {
+        attr_values_bounded.push(valueless_attrs.join(" "));
+    }
+    if !custom_attr_names.is_empty() {
+        attr_values_bounded.push(custom_attr_names.join(" "));
+    }
     Ok(())
+}
+
+fn is_exact_html5_doctype(trimmed: &str) -> bool {
+    let mut parts = trimmed.split_ascii_whitespace();
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(decl), Some(root), None)
+            if decl.eq_ignore_ascii_case("!doctype") && root.eq_ignore_ascii_case("html")
+    )
+}
+
+fn is_valid_html_tag_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.len() <= 64
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b':' | b'_'))
+}
+
+fn is_valid_html_attr_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.len() <= 48
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
+}
+
+fn is_standard_html_attr_name(lower: &str) -> bool {
+    matches!(
+        lower,
+        "id" | "class"
+            | "style"
+            | "href"
+            | "src"
+            | "srcset"
+            | "alt"
+            | "title"
+            | "type"
+            | "name"
+            | "value"
+            | "lang"
+            | "dir"
+            | "charset"
+            | "content"
+            | "rel"
+            | "target"
+            | "role"
+            | "width"
+            | "height"
+            | "colspan"
+            | "rowspan"
+            | "scope"
+            | "start"
+            | "align"
+            | "valign"
+            | "viewbox"
+            | "xmlns"
+            | "d"
+            | "fill"
+            | "stroke"
+            | "stroke-width"
+            | "stroke-linecap"
+            | "stroke-linejoin"
+            | "cx"
+            | "cy"
+            | "r"
+            | "x"
+            | "y"
+            | "x1"
+            | "y1"
+            | "x2"
+            | "y2"
+            | "rx"
+            | "ry"
+            | "points"
+            | "transform"
+            | "opacity"
+            | "http-equiv"
+            | "media"
+            | "tabindex"
+            | "datetime"
+            | "for"
+            | "placeholder"
+            | "rows"
+            | "cols"
+            | "min"
+            | "max"
+            | "step"
+            | "loading"
+            | "decoding"
+            | "poster"
+            | "action"
+            | "data"
+            | "aria-label"
+            | "aria-hidden"
+            | "aria-labelledby"
+            | "aria-describedby"
+            | "aria-current"
+            | "aria-expanded"
+            | "aria-controls"
+            | "aria-live"
+            | "data-theme"
+            | "data-kind"
+            | "data-lang"
+            | "data-language"
+            | "data-code"
+            | "data-callout"
+            | "data-callout-type"
+            | "data-footnote-ref"
+            | "data-footnote-backref"
+    )
+}
+
+fn attr_references_local_path(attr_name: &str, decoded_val: &str) -> bool {
+    let check_candidate = |raw: &str| {
+        let cleaned =
+            raw.trim_start_matches(|c: char| c.is_ascii_control() || c.is_ascii_whitespace());
+        cleaned.starts_with('/') && !cleaned.starts_with("//")
+    };
+    if attr_name == "srcset" {
+        decoded_val.split(',').any(|entry| {
+            let url_part = entry.split_ascii_whitespace().next().unwrap_or("");
+            check_candidate(url_part)
+        })
+    } else {
+        check_candidate(decoded_val)
+    }
+}
+
+/// Decodes HTML character references (named, decimal `&#...;`, and hex `&#x...;`) in a single
+/// $O(N)$ pass with bounded lookahead so entity-encoded URIs (`&#106;avascript:`, `&#100;ata:`,
+/// `&#102;ile:`, `&#47;etc/passwd`), PII (`alice&#64;corp.example`), and invisible smuggling
+/// (`&#x200B;`) cannot bypass HTML egress inspection.
+fn decode_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_owned();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes.get(i) == Some(&b'&') {
+            if let Some((decoded, consumed)) = try_decode_html_entity(input, i) {
+                out.push(decoded);
+                i += consumed;
+                continue;
+            }
+        }
+        let Some(ch) = input.get(i..).and_then(|s| s.chars().next()) else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn try_decode_html_entity(input: &str, amp_idx: usize) -> Option<(char, usize)> {
+    let rest = input.get(amp_idx + 1..)?;
+    let bytes = rest.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes.first() == Some(&b'#') {
+        // Numeric character reference: `&#[xX]<hex>[;]` or `&#<dec>[;]`.
+        let (is_hex, digits_start) = match bytes.get(1).copied() {
+            Some(b'x' | b'X') => (true, 2usize),
+            _ => (false, 1usize),
+        };
+        let max_digits = 16usize;
+        let mut end = digits_start;
+        while end - digits_start < max_digits {
+            let Some(b) = bytes.get(end).copied() else {
+                break;
+            };
+            let valid = if is_hex {
+                b.is_ascii_hexdigit()
+            } else {
+                b.is_ascii_digit()
+            };
+            if !valid {
+                break;
+            }
+            end += 1;
+        }
+        if end == digits_start {
+            return None;
+        }
+        let raw_digits = rest.get(digits_start..end)?;
+        let trimmed_digits = raw_digits.trim_start_matches('0');
+        let code = if trimmed_digits.is_empty() {
+            0u32
+        } else {
+            u32::from_str_radix(trimmed_digits, if is_hex { 16 } else { 10 }).ok()?
+        };
+        let has_semi = bytes.get(end) == Some(&b';');
+        let consumed = 1 + end + usize::from(has_semi);
+        let ch = if code == 0 {
+            '\0'
+        } else {
+            char::from_u32(code)?
+        };
+        return Some((ch, consumed));
+    }
+
+    // Named character reference: `&<ascii-alnum>{1,16};`
+    let max_name = 16usize;
+    let mut end = 0usize;
+    while end < max_name && bytes.get(end).is_some_and(u8::is_ascii_alphanumeric) {
+        end += 1;
+    }
+    if end == 0 || bytes.get(end) != Some(&b';') {
+        return None;
+    }
+    let name = rest.get(..end)?;
+    let ch = decode_named_html_entity(name)?;
+    Some((ch, 1 + end + 1))
+}
+
+fn decode_named_html_entity(name: &str) -> Option<char> {
+    // Match exact common HTML5 entities (plus case-insensitive fallback for ASCII punctuation/controls).
+    match name {
+        "amp" | "AMP" => Some('&'),
+        "lt" | "LT" => Some('<'),
+        "gt" | "GT" => Some('>'),
+        "quot" | "QUOT" => Some('"'),
+        "apos" => Some('\''),
+        "nbsp" => Some(' '),
+        "colon" => Some(':'),
+        "sol" => Some('/'),
+        "bsol" => Some('\\'),
+        "commat" => Some('@'),
+        "tab" | "Tab" => Some('\t'),
+        "newline" | "NewLine" => Some('\n'),
+        "lpar" => Some('('),
+        "rpar" => Some(')'),
+        "lsqb" => Some('['),
+        "rsqb" => Some(']'),
+        "lcub" => Some('{'),
+        "rcub" => Some('}'),
+        "period" => Some('.'),
+        "comma" => Some(','),
+        "semi" => Some(';'),
+        "num" => Some('#'),
+        "dollar" => Some('$'),
+        "percnt" => Some('%'),
+        "ast" => Some('*'),
+        "plus" => Some('+'),
+        "hyphen" | "dash" => Some('-'),
+        "lowbar" => Some('_'),
+        "equals" => Some('='),
+        "quest" => Some('?'),
+        "excl" => Some('!'),
+        "grave" => Some('`'),
+        "verbar" => Some('|'),
+        "tilde" => Some('~'),
+        "mdash" => Some('\u{2014}'),
+        "ndash" => Some('\u{2013}'),
+        "hellip" => Some('\u{2026}'),
+        "lsquo" => Some('\u{2018}'),
+        "rsquo" => Some('\u{2019}'),
+        "ldquo" => Some('\u{201C}'),
+        "rdquo" => Some('\u{201D}'),
+        "bull" => Some('\u{2022}'),
+        "middot" => Some('\u{00B7}'),
+        "copy" | "COPY" => Some('\u{00A9}'),
+        "reg" | "REG" => Some('\u{00AE}'),
+        "trade" | "TRADE" => Some('\u{2122}'),
+        _ => None,
+    }
 }
 
 /// Resolves the effective `SummaryOnlyEgressGate` policy and recent confidential source excerpts
@@ -2052,9 +2373,22 @@ pub(crate) fn check_tainted_external_egress(
     surface_label: &str,
     texts: &[&str],
 ) -> Result<(), String> {
+    check_tainted_external_egress_with_org(core, agent_id, project, None, surface_label, texts)
+}
+
+pub(crate) fn check_tainted_external_egress_with_org(
+    core: &crate::server::Core,
+    agent_id: &str,
+    project: &str,
+    org_id: Option<&str>,
+    surface_label: &str,
+    texts: &[&str],
+) -> Result<(), String> {
     let opt_agent = (!agent_id.trim().is_empty()).then_some(agent_id);
-    let Some((policy, excerpts)) = resolve_active_egress_policy(core, opt_agent, project, None)
-        .map_err(|reason| format!("{surface_label} blocked by SummaryOnlyEgressGate: {reason}"))?
+    let Some((policy, excerpts)) = resolve_active_egress_policy(core, opt_agent, project, org_id)
+        .map_err(|reason| {
+        format!("{surface_label} blocked by SummaryOnlyEgressGate: {reason}")
+    })?
     else {
         return Ok(());
     };
@@ -2094,9 +2428,22 @@ pub(crate) fn check_html_external_egress(
     surface_label: &str,
     html: &str,
 ) -> Result<(), String> {
+    check_html_external_egress_with_org(core, agent_id, project, None, surface_label, html)
+}
+
+pub(crate) fn check_html_external_egress_with_org(
+    core: &crate::server::Core,
+    agent_id: &str,
+    project: &str,
+    org_id: Option<&str>,
+    surface_label: &str,
+    html: &str,
+) -> Result<(), String> {
     let opt_agent = (!agent_id.trim().is_empty()).then_some(agent_id);
-    let Some((policy, excerpts)) = resolve_active_egress_policy(core, opt_agent, project, None)
-        .map_err(|reason| format!("{surface_label} blocked by SummaryOnlyEgressGate: {reason}"))?
+    let Some((policy, excerpts)) = resolve_active_egress_policy(core, opt_agent, project, org_id)
+        .map_err(|reason| {
+        format!("{surface_label} blocked by SummaryOnlyEgressGate: {reason}")
+    })?
     else {
         return Ok(());
     };
