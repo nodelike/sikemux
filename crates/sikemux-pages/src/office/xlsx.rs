@@ -1,6 +1,6 @@
 //! Pure-Rust XLSX workbook reader and writer built on `crate::ooxml` ZIP IO and `quick-xml`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek};
 use std::path::Path;
 
@@ -14,6 +14,9 @@ use crate::ooxml::{escape_xml, ZipArchive, ZipBuilder};
 const MAX_WORKBOOK_XML_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SHARED_STRINGS_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SHEET_XML_BYTES: usize = 32 * 1024 * 1024;
+const MAX_TOTAL_SHEET_XML_BYTES: usize = 48 * 1024 * 1024;
+const MAX_SHEETS_PER_WORKBOOK: usize = 128;
+const MAX_ROWS_PER_SHEET: usize = 100_000;
 const DEFAULT_ROW_LIMIT: usize = 200;
 const MAX_ROW_LIMIT: usize = 2_000;
 const MAX_COLS_PER_ROW: usize = 512;
@@ -371,14 +374,33 @@ fn parse_all_sheets<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<Vec<Parse
     };
 
     let sheet_refs = parse_workbook_sheets(workbook_xml)?;
+    if sheet_refs.len() > MAX_SHEETS_PER_WORKBOOK {
+        return Err(format!(
+            "XLSX workbook exceeds maximum sheet limit ({} > {MAX_SHEETS_PER_WORKBOOK})",
+            sheet_refs.len()
+        ));
+    }
     let mut parsed = Vec::with_capacity(sheet_refs.len());
+    let mut seen_targets = HashSet::with_capacity(sheet_refs.len());
+    let mut total_sheet_bytes = 0usize;
     for (idx, (name, rel_id)) in sheet_refs.into_iter().enumerate() {
         let target = rel_id
             .as_deref()
             .and_then(|id| rels.get(id))
             .map(|t| resolve_xl_target(t))
             .unwrap_or_else(|| format!("xl/worksheets/sheet{}.xml", idx + 1));
-        let Some(sheet_bytes) = zip.read_entry(&target, MAX_SHEET_XML_BYTES)? else {
+        if !seen_targets.insert(target.to_ascii_lowercase()) {
+            return Err(format!(
+                "XLSX workbook contains duplicate worksheet target '{target}'"
+            ));
+        }
+        let remaining_budget = MAX_TOTAL_SHEET_XML_BYTES.saturating_sub(total_sheet_bytes);
+        if remaining_budget == 0 {
+            return Err("XLSX workbook exceeds cumulative worksheet size limit".into());
+        }
+        let Some(sheet_bytes) =
+            zip.read_entry(&target, MAX_SHEET_XML_BYTES.min(remaining_budget))?
+        else {
             parsed.push(ParsedSheet {
                 name,
                 rows: Vec::new(),
@@ -387,6 +409,7 @@ fn parse_all_sheets<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<Vec<Parse
             });
             continue;
         };
+        total_sheet_bytes = total_sheet_bytes.saturating_add(sheet_bytes.len());
         let sheet_xml = std::str::from_utf8(&sheet_bytes)
             .map_err(|_| format!("{target} is not valid UTF-8"))?;
         let (rows, formulas, max_cols) = parse_worksheet(sheet_xml, &shared_strings)?;
@@ -606,15 +629,27 @@ fn parse_worksheet(xml: &str, shared_strings: &[String]) -> Result<ParsedWorkshe
                         }
                     }
                     if let Some((r, c)) = parse_cell_ref(&cell_ref) {
+                        if r >= MAX_ROWS_PER_SHEET {
+                            return Err(format!(
+                                "worksheet row {} exceeds maximum supported row limit ({MAX_ROWS_PER_SHEET})",
+                                r.saturating_add(1)
+                            ));
+                        }
                         cell_row = r;
                         cell_col = c;
                         current_row = r;
-                        next_col = c + 1;
+                        next_col = c.saturating_add(1);
                     } else {
+                        if current_row >= MAX_ROWS_PER_SHEET {
+                            return Err(format!(
+                                "worksheet row {} exceeds maximum supported row limit ({MAX_ROWS_PER_SHEET})",
+                                current_row.saturating_add(1)
+                            ));
+                        }
                         cell_row = current_row;
                         cell_col = next_col;
                         cell_ref = format_cell_ref(cell_row, cell_col);
-                        next_col += 1;
+                        next_col = next_col.saturating_add(1);
                     }
                 }
                 "v" if in_cell => active_tag = CellTag::Value,
@@ -710,11 +745,28 @@ fn parse_worksheet(xml: &str, shared_strings: &[String]) -> Result<ParsedWorkshe
     let Some((&last_row, _)) = grid.iter().next_back() else {
         return Ok((Vec::new(), formulas, 0));
     };
-    let mut rows = Vec::with_capacity(last_row + 1);
+    let row_count = last_row
+        .checked_add(1)
+        .ok_or_else(|| "worksheet row index overflow".to_owned())?;
+    if row_count > MAX_ROWS_PER_SHEET {
+        return Err(format!(
+            "worksheet row count {row_count} exceeds maximum supported row limit ({MAX_ROWS_PER_SHEET})"
+        ));
+    }
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(row_count)
+        .map_err(|_| "worksheet allocation exceeded available memory".to_owned())?;
     for row_idx in 0..=last_row {
         if let Some(cols) = grid.get(&row_idx) {
-            let row_len = cols.keys().next_back().map_or(0, |c| c + 1);
-            let mut row = vec![Value::Null; row_len];
+            let row_len = cols
+                .keys()
+                .next_back()
+                .map_or(0, |c| c.saturating_add(1))
+                .min(MAX_COLS_PER_ROW);
+            let mut row = Vec::new();
+            row.try_reserve_exact(row_len)
+                .map_err(|_| "worksheet row allocation exceeded available memory".to_owned())?;
+            row.resize(row_len, Value::Null);
             for (&col_idx, val) in cols {
                 if let Some(slot) = row.get_mut(col_idx) {
                     *slot = val.clone();

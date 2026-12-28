@@ -271,6 +271,46 @@ pub(crate) fn validate_pdf_export_output(
     Ok(dest)
 }
 
+pub(crate) fn validate_pdf_export_source(source: &std::path::Path) -> Result<(), String> {
+    if !source.is_absolute() {
+        return Err(format!("{} is not an absolute path", source.display()));
+    }
+    if !sikemux_pages::is_artifact_source(source) {
+        return Err(format!(
+            "PDF export source {} must be an .html, .htm, .md, or .markdown file",
+            source.display()
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn prepare_pdf_export_html(html: &str) -> String {
+    sikemux_pages::network_closed(&sikemux_pages::prepare(html), &[])
+}
+
+fn write_confined_pdf(
+    agent_id: &str,
+    project: &str,
+    raw_output: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    let dest = validate_pdf_export_output(agent_id, project, raw_output)?;
+    if let Some(parent) = dest.parent() {
+        if !parent.exists() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                format!(
+                    "could not create PDF output folder {}: {error}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+    let verified = validate_pdf_export_output(agent_id, project, raw_output)?;
+    sikemux_process::files::write_atomic(&verified, bytes, false)
+        .map_err(|error| format!("could not save PDF to {}: {error}", verified.display()))?;
+    Ok(verified)
+}
+
 fn requested_tab(params: &Value) -> Option<&str> {
     params
         .get("tabId")
@@ -1857,23 +1897,11 @@ async fn run(
             let raw_output = text("outputPath")
                 .or_else(|| text("output"))
                 .ok_or("outputPath is required")?;
-            let dest = validate_pdf_export_output(agent_id, project, &raw_output)?;
-            if let Some(parent) = dest.parent() {
-                if !parent.exists() {
-                    std::fs::create_dir_all(parent).map_err(|error| {
-                        format!(
-                            "could not create PDF output folder {}: {error}",
-                            parent.display()
-                        )
-                    })?;
-                }
-            }
+            let _ = validate_pdf_export_output(agent_id, project, &raw_output)?;
 
             if let Some(raw_source) = text("path").filter(|p| !p.trim().is_empty()) {
                 let source = std::path::PathBuf::from(&raw_source);
-                if !source.is_absolute() {
-                    return Err(format!("{} is not an absolute path", source.display()));
-                }
+                validate_pdf_export_source(&source)?;
                 let roots = allowed_page_roots(project, Some(agent_id), &source);
                 let width = params
                     .get("width")
@@ -1889,7 +1917,7 @@ async fn run(
                 })
                 .await
                 .map_err(|error| error.to_string())??;
-                let prepared = sikemux_pages::prepare(&built.html);
+                let prepared = prepare_pdf_export_html(&built.html);
                 let preview_page = manager.temporary_page(
                     &format!("pdf-{}.html", agent_id.replace(':', "-")),
                     prepared,
@@ -1898,9 +1926,7 @@ async fn run(
                 let bytes = manager
                     .export_page_pdf(agent_id, preview_page.url(), width as f64)
                     .await?;
-                sikemux_process::files::write_atomic(&dest, &bytes, false).map_err(|error| {
-                    format!("could not save PDF to {}: {error}", dest.display())
-                })?;
+                let dest = write_confined_pdf(agent_id, project, &raw_output, &bytes)?;
                 Ok(json!({
                     "path": dest.to_string_lossy(),
                     "source": source.to_string_lossy(),
@@ -1914,9 +1940,7 @@ async fn run(
                     .wait_until_loaded(agent_id, &tab_id, LOAD_TIMEOUT)
                     .await;
                 let bytes = manager.export_pdf(agent_id, &tab_id).await?;
-                sikemux_process::files::write_atomic(&dest, &bytes, false).map_err(|error| {
-                    format!("could not save PDF to {}: {error}", dest.display())
-                })?;
+                let dest = write_confined_pdf(agent_id, project, &raw_output, &bytes)?;
                 let page = manager.page(agent_id, &tab_id).unwrap_or_default();
                 Ok(json!({
                     "tabId": tab_id,

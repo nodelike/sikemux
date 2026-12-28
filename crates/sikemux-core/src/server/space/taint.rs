@@ -118,7 +118,10 @@ impl TaintRegistry {
         let mut sessions = self.sessions.locked();
         let entry = sessions.entry(agent_id.to_owned()).or_default();
         entry.read_private = true;
-        if source.starts_with("vault:") || source.starts_with("vault_") {
+        if (source.starts_with("vault:") || source.starts_with("vault_"))
+            && !source.starts_with("vault:org:")
+            && !source.starts_with("vault_org:")
+        {
             entry.read_personal_vault = true;
         }
         push_unique(&mut entry.private_sources, source);

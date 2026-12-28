@@ -162,7 +162,15 @@ fn read_docx_archive<R: Read + Seek>(
         }
     }
 
-    let blocks = parse_document_blocks(doc_xml)?;
+    let all_blocks = parse_document_blocks(doc_xml)?;
+    let full_text = render_blocks_to_text(&all_blocks);
+    let total_chars = full_text.chars().count();
+    let limit = options.limit.clamp(1, MAX_CHAR_LIMIT);
+    let offset = options.offset.min(total_chars);
+    let text: String = full_text.chars().skip(offset).take(limit).collect();
+    let truncated = offset.saturating_add(text.chars().count()) < total_chars;
+
+    let blocks = bound_docx_blocks(&all_blocks, offset, limit);
     let tables: Vec<Vec<Vec<String>>> = blocks
         .iter()
         .filter_map(|block| match block {
@@ -170,13 +178,6 @@ fn read_docx_archive<R: Read + Seek>(
             _ => None,
         })
         .collect();
-
-    let full_text = render_blocks_to_text(&blocks);
-    let total_chars = full_text.chars().count();
-    let limit = options.limit.clamp(1, MAX_CHAR_LIMIT);
-    let offset = options.offset.min(total_chars);
-    let text: String = full_text.chars().skip(offset).take(limit).collect();
-    let truncated = offset.saturating_add(text.chars().count()) < total_chars;
 
     Ok(DocxReadResult {
         format: "docx",
@@ -188,6 +189,98 @@ fn read_docx_archive<R: Read + Seek>(
         blocks,
         tables,
     })
+}
+
+fn bound_docx_blocks(blocks: &[DocxBlock], offset: usize, limit: usize) -> Vec<DocxBlock> {
+    if offset == 0 && blocks.iter().map(block_char_len).sum::<usize>() <= limit {
+        return blocks.to_vec();
+    }
+    let mut skip = offset;
+    let mut remaining = limit;
+    let mut out = Vec::new();
+    for block in blocks {
+        if remaining == 0 {
+            break;
+        }
+        let blen = block_char_len(block);
+        if skip >= blen {
+            skip = skip.saturating_sub(blen);
+            continue;
+        }
+        match block {
+            DocxBlock::Heading { level, text } => {
+                let slice: String = text.chars().skip(skip).take(remaining).collect();
+                skip = 0;
+                remaining = remaining.saturating_sub(slice.chars().count());
+                if !slice.is_empty() {
+                    out.push(DocxBlock::Heading {
+                        level: *level,
+                        text: slice,
+                    });
+                }
+            }
+            DocxBlock::Paragraph { text } => {
+                let slice: String = text.chars().skip(skip).take(remaining).collect();
+                skip = 0;
+                remaining = remaining.saturating_sub(slice.chars().count());
+                if !slice.is_empty() {
+                    out.push(DocxBlock::Paragraph { text: slice });
+                }
+            }
+            DocxBlock::ListItem { text } => {
+                let slice: String = text.chars().skip(skip).take(remaining).collect();
+                skip = 0;
+                remaining = remaining.saturating_sub(slice.chars().count());
+                if !slice.is_empty() {
+                    out.push(DocxBlock::ListItem { text: slice });
+                }
+            }
+            DocxBlock::Table { rows } => {
+                let mut bounded_rows = Vec::new();
+                for row in rows {
+                    if remaining == 0 {
+                        break;
+                    }
+                    let mut bounded_row = Vec::new();
+                    for cell in row {
+                        let clen = cell.chars().count().max(1);
+                        if skip >= clen {
+                            skip = skip.saturating_sub(clen);
+                            continue;
+                        }
+                        let slice: String = cell.chars().skip(skip).take(remaining).collect();
+                        skip = 0;
+                        let taken = slice.chars().count();
+                        remaining = remaining.saturating_sub(taken.max(1));
+                        bounded_row.push(slice);
+                        if remaining == 0 {
+                            break;
+                        }
+                    }
+                    if !bounded_row.is_empty() {
+                        bounded_rows.push(bounded_row);
+                    }
+                }
+                if !bounded_rows.is_empty() {
+                    out.push(DocxBlock::Table { rows: bounded_rows });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn block_char_len(block: &DocxBlock) -> usize {
+    match block {
+        DocxBlock::Heading { text, .. }
+        | DocxBlock::Paragraph { text }
+        | DocxBlock::ListItem { text } => text.chars().count(),
+        DocxBlock::Table { rows } => rows
+            .iter()
+            .flat_map(|row| row.iter())
+            .map(|cell| cell.chars().count().max(1))
+            .sum(),
+    }
 }
 
 fn local_name(raw: &str) -> &str {

@@ -542,6 +542,42 @@ pub(crate) async fn tool_fill_local(
     crate::server::harness::forward(core, browser_request).await
 }
 
+/// Applies local private/org taint for a successful `vault.read` response (both local and
+/// remote `vault_mesh` calls). Personal vault reads set `read_personal_vault`; org vault reads
+/// set `read_orgs` + `read_private` with a non-personal `org-vault:` source label.
+pub(crate) fn record_read_taint(core: &Core, agent_id: &str, response: &Value) {
+    if agent_id.is_empty() {
+        return;
+    }
+    let entry_id = response
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .unwrap_or("document");
+    let scope_kind = response
+        .get("scope")
+        .and_then(|s| s.get("kind"))
+        .and_then(Value::as_str);
+    let scope_org = response
+        .get("scope")
+        .and_then(|s| s.get("orgId"))
+        .and_then(Value::as_str)
+        .filter(|org| !org.trim().is_empty());
+    match (scope_kind, scope_org) {
+        (Some("org"), Some(org_id)) => {
+            core.space().taint().mark_org(agent_id, org_id);
+            core.space()
+                .taint()
+                .mark_private(agent_id, &format!("org-vault:{org_id}:{entry_id}"));
+        }
+        _ => {
+            core.space()
+                .taint()
+                .mark_private(agent_id, &format!("vault:{entry_id}"));
+        }
+    }
+}
+
 /// Reads non-secret fields and extracted text from a Vault `Documents` entry ONLY when
 /// explicitly opted in with `agentReadable: true`. Credentials, payments, details, 1Password
 /// entries, and private keys are strictly refused even if the storage flag was forged.
@@ -550,7 +586,12 @@ pub(crate) async fn tool_read(core: &Arc<Core>, request: &HarnessRequest) -> Res
         && crate::server::hosts::vault_mesh::remote_home_for(core, request.agent_id.as_deref())
             .is_some()
     {
-        return crate::server::hosts::vault_mesh::forward_vault(core, request.clone()).await;
+        let response =
+            crate::server::hosts::vault_mesh::forward_vault(core, request.clone()).await?;
+        if let Some(agent_id) = request.agent_id.as_deref() {
+            record_read_taint(core, agent_id, &response);
+        }
+        return Ok(response);
     }
     tool_read_local(core, request).await
 }
@@ -581,28 +622,68 @@ pub(crate) async fn tool_read_local(
         .entry(&parsed.entry_id)?
         .ok_or_else(|| format!("vault entry '{}' was not found", parsed.entry_id))?;
 
-    if core.host_mode().is_org_shed() && matches!(entry.scope, VaultScope::Personal) {
-        core.host_mode().forbid_personal_scope("vault")?;
-    }
-
     let actor = request
         .agent_id
         .clone()
         .unwrap_or_else(|| "agent".to_owned());
 
-    // Defense-in-depth: enforce non-secret Documents invariant even if storage was tampered with.
-    if entry.category != VaultCategory::Documents {
+    let record_denied = |core: &Core, entry: &StoredEntry, actor: &str| {
         core.agent_vault().store.locked().record_audit(
             &entry.id,
             &entry.title,
             entry.category,
             Vec::new(),
-            &actor,
+            actor,
             None,
             "vault.read",
             entry.delivery_mode,
             VaultAuditStatus::Denied,
         );
+    };
+
+    if core.host_mode().is_org_shed() && matches!(entry.scope, VaultScope::Personal) {
+        record_denied(core, &entry, &actor);
+        core.host_mode().forbid_personal_scope("vault")?;
+    }
+
+    // Strict Space/Org isolation: Personal agents can only read Personal vault docs; Org A agents
+    // can only read Org A vault docs (never Personal or Org B).
+    let caller_org = crate::server::shares::project_org(core, Path::new(&request.project))
+        .or_else(|| {
+            request
+                .agent_id
+                .as_deref()
+                .and_then(|id| core.workspaces().agent(id))
+                .and_then(|agent| crate::server::shares::project_org(core, &agent.cwd))
+        })
+        .map(|org| crate::server::space::taint::canonical_org_key(&org))
+        .filter(|org| !org.is_empty());
+
+    match &entry.scope {
+        VaultScope::Personal => {
+            if let Some(caller_org_id) = caller_org.as_deref() {
+                record_denied(core, &entry, &actor);
+                return Err(format!(
+                    "vault_read refused: personal vault document '{}' cannot be read from org-scoped project ({caller_org_id})",
+                    entry.title
+                ));
+            }
+        }
+        VaultScope::Org { org_id, .. } => {
+            let entry_org = crate::server::space::taint::canonical_org_key(org_id);
+            if entry_org.is_empty() || caller_org.as_deref() != Some(entry_org.as_str()) {
+                record_denied(core, &entry, &actor);
+                return Err(format!(
+                    "vault_read refused: org vault document '{}' does not match the calling project's org scope",
+                    entry.title
+                ));
+            }
+        }
+    }
+
+    // Defense-in-depth: enforce non-secret Documents invariant even if storage was tampered with.
+    if entry.category != VaultCategory::Documents {
+        record_denied(core, &entry, &actor);
         return Err(format!(
             "vault_read refused: '{}' ({}) is blind-fill-only. Only non-secret Documents entries opted in with agentReadable=true may be read by agents.",
             entry.title,
@@ -610,17 +691,7 @@ pub(crate) async fn tool_read_local(
         ));
     }
     if !entry.agent_readable {
-        core.agent_vault().store.locked().record_audit(
-            &entry.id,
-            &entry.title,
-            entry.category,
-            Vec::new(),
-            &actor,
-            None,
-            "vault.read",
-            entry.delivery_mode,
-            VaultAuditStatus::Denied,
-        );
+        record_denied(core, &entry, &actor);
         return Err(format!(
             "vault_read refused: document '{}' is blind-fill-only (agentReadable is false). Ask the person to opt this document into agentReadable, or use vault_fill / browser_upload.",
             entry.title
@@ -628,17 +699,7 @@ pub(crate) async fn tool_read_local(
     }
     if let Err(reason) = validate_agent_readable(entry.category, &entry.source, &entry.fields, None)
     {
-        core.agent_vault().store.locked().record_audit(
-            &entry.id,
-            &entry.title,
-            entry.category,
-            Vec::new(),
-            &actor,
-            None,
-            "vault.read",
-            entry.delivery_mode,
-            VaultAuditStatus::Denied,
-        );
+        record_denied(core, &entry, &actor);
         return Err(format!("vault_read refused: {reason}"));
     }
 
@@ -661,17 +722,7 @@ pub(crate) async fn tool_read_local(
             .locked()
             .read_entry_document_bytes(&entry.id)?;
         if looks_like_private_key(&bytes) {
-            core.agent_vault().store.locked().record_audit(
-                &entry.id,
-                &entry.title,
-                entry.category,
-                Vec::new(),
-                &actor,
-                None,
-                "vault.read",
-                entry.delivery_mode,
-                VaultAuditStatus::Denied,
-            );
+            record_denied(core, &entry, &actor);
             return Err(
                 "vault_read refused: document contains private key material and cannot be read by agents"
                     .into(),
@@ -680,12 +731,15 @@ pub(crate) async fn tool_read_local(
         let filename = doc.filename.clone();
         let mime_type = doc.mime_type.clone();
         let byte_len = bytes.len() as u64;
+        // Extract with a full scan window so a private key embedded inside compressed DOCX/PDF
+        // text is still caught even when the caller requested a small maxChars slice.
+        let scan_limit = MAX_READ_MAX_CHARS;
         let extracted = tokio::task::spawn_blocking(move || {
             sikemux_pages::office::extract_text_from_bytes(
                 &bytes,
                 Some(&filename),
                 Some(&mime_type),
-                max_chars,
+                scan_limit,
             )
         })
         .await
@@ -698,7 +752,20 @@ pub(crate) async fn tool_read_local(
         });
         if let Some(map) = doc_obj.as_object_mut() {
             match extracted {
-                Ok(Some((text, truncated, format))) => {
+                Ok(Some((full_text, was_truncated, format))) => {
+                    if looks_like_private_key(full_text.as_bytes()) {
+                        record_denied(core, &entry, &actor);
+                        return Err(
+                            "vault_read refused: extracted document text contains private key material and cannot be read by agents"
+                                .into(),
+                        );
+                    }
+                    let char_count = full_text.chars().count();
+                    let (text, truncated) = if char_count > max_chars {
+                        (full_text.chars().take(max_chars).collect::<String>(), true)
+                    } else {
+                        (full_text, was_truncated)
+                    };
                     map.insert("format".to_owned(), json!(format));
                     map.insert("text".to_owned(), json!(text));
                     map.insert("truncated".to_owned(), json!(truncated));
@@ -728,6 +795,13 @@ pub(crate) async fn tool_read_local(
             continue;
         }
         if let Some(ref value) = field.value {
+            if looks_like_private_key(value.as_bytes()) {
+                record_denied(core, &entry, &actor);
+                return Err(
+                    "vault_read refused: document field contains private key material and cannot be read by agents"
+                        .into(),
+                );
+            }
             returned_keys.push(field.key.clone());
             readable_fields.push(json!({
                 "key": field.key,
@@ -741,10 +815,29 @@ pub(crate) async fn tool_read_local(
         returned_keys.push("document".to_owned());
     }
 
+    let mut response = json!({
+        "id": entry.id,
+        "ref": format!("vault:{}", entry.id),
+        "title": entry.title,
+        "category": entry.category.as_str(),
+        "scope": entry.scope,
+        "agentReadable": true,
+        "fields": readable_fields,
+    });
+    if let Some(map) = response.as_object_mut() {
+        if !omitted_sensitive_fields.is_empty() {
+            map.insert(
+                "omittedSensitiveFields".to_owned(),
+                json!(omitted_sensitive_fields),
+            );
+        }
+        if let Some(doc_obj) = document_json {
+            map.insert("document".to_owned(), doc_obj);
+        }
+    }
+
     if let Some(agent_id) = request.agent_id.as_deref() {
-        core.space()
-            .taint()
-            .mark_private(agent_id, &format!("vault:{}", entry.id));
+        record_read_taint(core, agent_id, &response);
     }
 
     {
@@ -763,25 +856,6 @@ pub(crate) async fn tool_read_local(
         );
     }
 
-    let mut response = json!({
-        "id": entry.id,
-        "ref": format!("vault:{}", entry.id),
-        "title": entry.title,
-        "category": entry.category.as_str(),
-        "agentReadable": true,
-        "fields": readable_fields,
-    });
-    if let Some(map) = response.as_object_mut() {
-        if !omitted_sensitive_fields.is_empty() {
-            map.insert(
-                "omittedSensitiveFields".to_owned(),
-                json!(omitted_sensitive_fields),
-            );
-        }
-        if let Some(doc_obj) = document_json {
-            map.insert("document".to_owned(), doc_obj);
-        }
-    }
     Ok(response)
 }
 

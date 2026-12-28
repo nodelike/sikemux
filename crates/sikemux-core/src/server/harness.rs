@@ -1834,6 +1834,9 @@ fn check_egress_taint_in_project(
                     .check_egress(agent_id, &format!("external connector `{tool}`"))?;
             }
         }
+        "browser.pdf" => {
+            core.space().taint().check_egress(agent_id, "browser.pdf")?;
+        }
         "mail.send" => {
             let vault_secrets = core.agent_vault().sensitive_secret_tokens();
             core.space().taint().check_mail_egress(
@@ -2002,13 +2005,17 @@ fn record_taint_with_tool(
             core.space().taint().mark_untrusted(agent_id, method);
         }
         "browser.pdf" => {
-            if outcome.is_some_and(|val| {
-                (val.get("source").is_some() && val.get("url").is_none())
-                    || is_local_browser_outcome(val)
-            }) {
+            if outcome.is_some_and(is_local_browser_outcome) {
                 return;
             }
             core.space().taint().mark_untrusted(agent_id, method);
+        }
+        "vault.read" => {
+            if let Some(val) = outcome {
+                super::agent_vault::record_read_taint(core, agent_id, val);
+            } else {
+                core.space().taint().mark_private(agent_id, "vault:read");
+            }
         }
         "browser.drive" => {
             if let Some(drive_taint) = outcome.and_then(|val| val.get("_driveTaint")) {

@@ -995,11 +995,11 @@
       "method": "doc.read",
       "description": "Read XLSX, DOCX, or PDF text/metadata.",
       "properties": {
-        "path": {"description": "Path to .xlsx, .docx, or .pdf inside project, temp, or downloads", "type": "string", "minLength": 1, "maxLength": 4096},
+        "path": {"description": "Path to .xlsx, .docx, or .pdf inside project, agent temp, or desk downloads", "type": "string", "minLength": 1, "maxLength": 4096},
         "format": {"type": "string", "enum": ["xlsx", "docx", "pdf"]},
         "sheet": {"description": "XLSX sheet name filter", "type": "string", "maxLength": 128},
-        "offset": {"description": "Row/paragraph/page offset", "type": "integer", "minimum": 0},
-        "limit": {"description": "Max rows/paragraphs/pages to return", "type": "integer", "minimum": 1, "maximum": 5000},
+        "offset": {"description": "XLSX row offset or DOCX/PDF char offset", "type": "integer", "minimum": 0},
+        "limit": {"description": "Max XLSX rows (<=2000) or DOCX/PDF chars (<=200000)", "type": "integer", "minimum": 1, "maximum": 200000},
         "formulas": {"description": "Include XLSX formulas (default true)", "type": "boolean"},
         "startPage": {"description": "1-based first PDF page", "type": "integer", "minimum": 1},
         "endPage": {"description": "1-based last PDF page (inclusive)", "type": "integer", "minimum": 1}
@@ -1020,8 +1020,8 @@
         "subtitle": {"type": "string", "maxLength": 400},
         "author": {"type": "string", "maxLength": 120},
         "markdown": {"description": "DOCX markdown content", "type": "string", "maxLength": 200000},
-        "sections": {"description": "Structured DOCX blocks (heading, paragraph, bullets, numbered, table, divider)", "type": "array", "maxItems": 2000, "items": {"type": "object"}},
-        "sheets": {"description": "XLSX sheets ({name, headers, rows, widths, freezeHeader, style})", "type": "array", "maxItems": 64, "items": {"type": "object"}}
+        "sections": {"description": "Structured DOCX sections ({type: heading|paragraph|list|table|quote|pageBreak, level, text, bold, italic, ordered, items, headers, rows})", "type": "array", "maxItems": 2000, "items": {"type": "object"}},
+        "sheets": {"description": "XLSX sheets ({name, headers, rows, columnWidths, freezeHeader})", "type": "array", "maxItems": 64, "items": {"type": "object"}}
       },
       "required": ["path"],
       "gatewayOnly": true
