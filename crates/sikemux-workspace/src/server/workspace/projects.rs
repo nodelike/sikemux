@@ -1176,19 +1176,27 @@ impl Workspaces {
     /// Every open project's workspace path plus every locally attached repository path,
     /// deduplicated by canonical path.
     pub fn project_and_repo_paths(&self) -> Vec<PathBuf> {
-        let published = self.published.locked();
-        let mut seen = HashSet::new();
-        let mut paths = Vec::new();
-        for project in &published.saved.projects {
-            let key = canonical_path(&project.path);
-            if seen.insert(key) {
-                paths.push(project.path.clone());
-            }
-            for (_, repo_path) in project.local_repos() {
-                let key = canonical_path(repo_path);
-                if seen.insert(key) {
-                    paths.push(repo_path.to_path_buf());
-                }
+        let raw: Vec<PathBuf> = {
+            let published = self.published.locked();
+            published
+                .saved
+                .projects
+                .iter()
+                .flat_map(|project| {
+                    std::iter::once(project.path.clone()).chain(
+                        project
+                            .local_repos()
+                            .map(|(_, repo_path)| repo_path.to_path_buf()),
+                    )
+                })
+                .collect()
+        };
+        let mut seen = HashSet::with_capacity(raw.len());
+        let mut paths = Vec::with_capacity(raw.len());
+        for path in raw {
+            let canonical = self.canonical_path(&path);
+            if seen.insert(canonical.clone()) {
+                paths.push(canonical);
             }
         }
         paths
