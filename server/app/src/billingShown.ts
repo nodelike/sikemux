@@ -1,6 +1,7 @@
 import { ApiProblem } from "./shared/account/api";
 import { useEffect, useState } from "react";
 
+import { useAuthConfig } from "./auth/context.tsx";
 import { useClient } from "./client.ts";
 
 const keptKey = (userId: string) => `sikemux.billing:${userId}`;
@@ -28,10 +29,11 @@ export function useBillingShown(
   ready: boolean,
   version: number,
 ): boolean | undefined {
+  const selfHosted = useAuthConfig().provider === "oidc";
   const client = useClient();
   const [answer, setAnswer] = useState<{ userId: string; shown: boolean }>();
   useEffect(() => {
-    if (!userId || !ready) return;
+    if (selfHosted || !userId || !ready) return;
     let current = true;
     const settle = (shown: boolean) => {
       if (!current) return;
@@ -56,7 +58,8 @@ export function useBillingShown(
     return () => {
       current = false;
     };
-  }, [userId, ready, client, version]);
+  }, [selfHosted, userId, ready, client, version]);
+  if (selfHosted) return false;
   if (!userId) return undefined;
   return answer?.userId === userId ? answer.shown : kept(userId);
 }
