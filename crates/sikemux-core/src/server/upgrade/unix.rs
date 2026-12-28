@@ -311,24 +311,30 @@ async fn hand_over(core: &Arc<Core>, binary: PathBuf) -> String {
         super::super::rollback::watch_the_handover(&replacing);
         let error = handover::replace_process(&replacing, &binary, &mut chats);
         #[cfg(target_os = "macos")]
-        let failed_outcome =
-            super::super::rollback::abort_failed_handover(&replacing, &error.to_string());
+        let out = {
+            let failed_outcome =
+                super::super::rollback::abort_failed_handover(&replacing, &error.to_string());
+            (error, chats, failed_outcome)
+        };
         #[cfg(not(target_os = "macos"))]
-        let failed_outcome = ();
-        Ok((error, chats, failed_outcome))
+        let out = (error, chats);
+        Ok(out)
     })
     .await;
     match replaced {
+        #[cfg(target_os = "macos")]
         Ok((error, chats, failed_outcome)) => {
             restart_chats(core, chats);
             let message = error.to_string();
-            #[cfg(target_os = "macos")]
             if let Some(outcome) = failed_outcome {
                 core.updates().handover_failed(core, outcome, &message);
             }
-            #[cfg(not(target_os = "macos"))]
-            let _ = failed_outcome;
             message
+        }
+        #[cfg(not(target_os = "macos"))]
+        Ok((error, chats)) => {
+            restart_chats(core, chats);
+            error.to_string()
         }
         Err(error) => error.to_string(),
     }
