@@ -239,6 +239,12 @@ fn turn_failure_classifies_usage_limit_and_auth_required() {
     let auth = turn_failure("Authentication required".into());
     assert_eq!(auth.kind, FailureKind::SignIn);
     assert_eq!(auth.title, "Authentication required");
+
+    let http_401 = turn_failure("HTTP 401 Unauthorized: token expired".into());
+    assert_eq!(http_401.kind, FailureKind::SignIn);
+
+    let sign_in_required = turn_failure("Error 401: SignInRequired".into());
+    assert_eq!(sign_in_required.kind, FailureKind::SignIn);
 }
 
 #[test]
