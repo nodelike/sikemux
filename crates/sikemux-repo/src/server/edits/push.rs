@@ -1117,12 +1117,19 @@ fn carry_note<Holds: DeserializeOwned>(
         return;
     };
     let notes = format!("--ref={notes}");
-    let _ = run(
-        top,
-        &["notes", &notes, "add", "-f", "-F", "-", to],
-        None,
-        Some(signed.as_bytes()),
-    );
+    for _ in 0..3 {
+        if run(
+            top,
+            &["notes", &notes, "add", "-f", "-F", "-", to],
+            None,
+            Some(signed.as_bytes()),
+        )
+        .is_ok()
+        {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// `from`'s note under `notes`, when it checks out, signed for `made_of`.
