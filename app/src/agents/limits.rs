@@ -22,10 +22,9 @@ use sikemux_calls::agent_accounts::UsedReset;
 use sikemux_calls::agent_accounts::UsingReset;
 use sikemux_calls::call;
 use sikemux_calls::params::NoParams;
-use sikemux_view::agent_accounts::Identity;
 use sikemux_view::agent_accounts::{
-    Profile, ResetKind, ResetOutcome, Usage, UsageWindow, ACCOUNT_NEEDS_VERIFICATION,
-    LICENSE_REQUIRED, SUBSCRIPTION_EXPIRED, SUBSCRIPTION_PAST_DUE,
+    masked_within, Identity, Profile, ResetKind, ResetOutcome, Usage, UsageWindow,
+    ACCOUNT_NEEDS_VERIFICATION, LICENSE_REQUIRED, SUBSCRIPTION_EXPIRED, SUBSCRIPTION_PAST_DUE,
 };
 use sikemux_view::workspace::LauncherInfo;
 
@@ -50,12 +49,12 @@ const READING_AT_MOST: Duration = Duration::from_secs(60);
 /// How old a reading may be when limits come into view, as claude.ai reads its own on every look.
 const FRESH_FOR: Duration = Duration::from_secs(20);
 
-const WIDTH: f32 = 368.;
+const WIDTH: f32 = 396.;
 const HEAD: f32 = 38.;
 const FOOT: f32 = 34.;
 /// The columns every meter in the list shares, so all of them start and end together.
-const LABEL: f32 = 112.;
-const PERCENT: f32 = 34.;
+const LABEL: f32 = 152.;
+const PERCENT: f32 = 32.;
 const WHEN: f32 = 48.;
 const METER: f32 = 8.;
 /// How far a page slides as the popover turns to it.
@@ -63,8 +62,17 @@ const TURN: f32 = 14.;
 const MARK: f32 = 16.;
 /// The rail section's key among the rail's folds, and its columns and rows.
 const SECTION: &str = "limits";
-const RAIL_PERCENT: f32 = 30.;
+const RAIL_PERCENT: f32 = 28.;
 const RAIL_WEEK: f32 = 3.;
+/// Narrower than this, the rail leaves the week's percent to its thin meter.
+const RAIL_BOTH: f32 = 270.;
+/// The space between a rail row's meter and its percents, where a model's used-up limit shows.
+const RAIL_GAP: f32 = 12.;
+/// How wide a rail row's meter may be, and how much of the row its email keeps from it.
+const RAIL_METER: std::ops::RangeInclusive<f32> = 24.0..=72.;
+const RAIL_EMAIL: f32 = 106.;
+/// The fewest letters a long email is cut to.
+const SHORTEST_EMAIL: usize = 10;
 /// How much of the rail the section's rows may take before they scroll, and never less than this.
 const RAIL_SHARE: f32 = 0.4;
 const RAIL_LEAST: f32 = 160.;
@@ -114,7 +122,6 @@ struct Pending {
 struct Resetting {
     key: String,
     account: String,
-    doing: String,
     done: String,
 }
 
@@ -304,6 +311,15 @@ impl Reading {
             Self::Old(age) => t!("{limit}: last read {age}", limit = name, age = age),
         }
     }
+
+    /// `says`, with the hour `window` refills by the person's clock.
+    fn says_when(&self, name: &str, window: &UsageWindow) -> String {
+        let says = self.says(name);
+        match (self, reset_at(window)) {
+            (Self::Used(..), Some(at)) => format!("{says} · {}", refills_at(at)),
+            _ => says,
+        }
+    }
 }
 
 /// An agent that reports plan limits, with its accounts in the order they were added.
@@ -321,10 +337,9 @@ impl<'a> Agent<'a> {
         let accounts: Vec<Shown<'a>> = if profiles.is_empty() {
             let usage = bench.usage_of(&launcher.id);
             let signed_out = launcher.status.as_deref() == Some("signedOut");
-            let read = usage.filter(|_| !signed_out);
             let mut who = Identity::new(name.to_owned(), None);
-            who.name = read.and_then(|usage| usage.name.clone());
-            who.email = read.and_then(|usage| usage.email.clone());
+            who.name = usage.and_then(|usage| usage.name.clone());
+            who.email = usage.and_then(|usage| usage.email.clone());
             vec![Shown {
                 profile: None,
                 who,
@@ -494,71 +509,39 @@ fn opened_or_closed(bench: &mut Workbench, open: bool, cx: &mut Context<Workbenc
     redraw(bench, cx);
 }
 
-/// The rail's own section: the accounts of the agents it lists, folding under one heading.
-pub(crate) fn section(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement> {
+/// The agents the rail's own section lists.
+fn listed(bench: &Workbench) -> Vec<Agent<'_>> {
     let picked = bench.launcher().map(|launcher| &launcher.provider);
-    let agents: Vec<Agent> = (agents(bench).into_iter())
+    (agents(bench).into_iter())
         .filter(|agent| {
             bench.rails.all_harnesses || picked.is_some_and(|picked| picked == agent.provider)
         })
-        .collect();
+        .collect()
+}
+
+/// The rail's own section: the accounts of the agents it lists, folding under one heading.
+pub(crate) fn section(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement> {
+    let agents = listed(bench);
     if agents.is_empty() {
         return None;
     }
-    let t = Tokens::get(cx);
-    let view = View {
-        this: cx.weak_entity(),
-        now: ui::time::now_ms(),
-        reveal: &bench.accounts.limits,
-        smart: bench.accounts.smart(),
-        // A press on the rail has already closed the popover.
-        dismiss: Rc::new(|_, _| ()),
-    };
+    let this = cx.weak_entity();
+    let view = rail_view(bench, this.clone());
     let folded = bench.rails.folded(SECTION);
-    let accounts: Vec<_> = (agents.iter())
-        .flat_map(|agent| agent.accounts.iter().map(move |shown| (agent, shown)))
-        .collect();
-    let resets = accounts.iter().map(|(_, shown)| shown.resets_left()).sum();
-    // Open, each row says its own.
-    let resets = count_resets(resets).filter(|_| folded).map(|count| {
-        ui::text(count, TEXT_3XS_H, FontWeight::MEDIUM)
-            .flex_none()
-            .text_color(t.text_secondary)
-    });
-    let actions = div()
-        .flex()
-        .items_center()
-        .gap(SPACE_2)
-        .children(resets)
-        .child(refresh_button("refresh-rail-limits", &view, &agents, cx));
-    let compact = bench.rail_compact();
-    let rows: Vec<AnyElement> = (accounts.iter())
-        .map(|(agent, shown)| match shown.has_limits() {
-            true => rail_row(&view, agent, shown, compact, cx),
-            false => other(&view, agent, shown, true, cx).into_any_element(),
-        })
-        .collect();
-    let room = (bench.rails.frame.get()[3] * RAIL_SHARE).max(RAIL_LEAST);
     let heading = super::folding(ui::Group::new(t!("Limits"), ""), SECTION, bench, cx)
         .first()
         .heading_only()
-        .total(Some(accounts.len()))
-        .actions(actions);
-    let rows = div()
-        .id("rail-limits-rows")
-        .max_h(px(room))
-        .overflow_y_scroll()
-        .flex()
-        .flex_col()
-        .font_features(theme::tabular())
-        .whitespace_nowrap()
-        .children(rows);
+        .total(Some(agents.iter().map(|agent| agent.accounts.len()).sum()))
+        .actions(refresh_button("refresh-rail-limits", &view, &agents, cx));
+    // The rows' columns are measured from their words, which takes the window.
     let body = motion::with_window(move |window, cx| {
         let shown = motion::fold_share("rail-limits-fold", !folded, window, cx);
-        match folded && shown <= 0. {
-            true => div().into_any_element(),
-            false => motion::folded("rail-limits-folding", shown, rows, window, cx),
-        }
+        let bench = this.upgrade().filter(|_| !folded || shown > 0.);
+        let Some(bench) = bench else {
+            return div().into_any_element();
+        };
+        let rows = rail_rows(bench.read(cx), this, window, cx);
+        motion::folded("rail-limits-folding", shown, rows, window, cx)
     });
     Some(
         div()
@@ -572,73 +555,232 @@ pub(crate) fn section(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<
     )
 }
 
-/// An account in the rail: whose it is and the resets it holds, over its session's meter and,
-/// thinner, its week's. A model's own limits are left to the tooltip and the popover.
-fn rail_row(view: &View, agent: &Agent, shown: &Shown, compact: bool, cx: &App) -> AnyElement {
-    let t = Tokens::get(cx);
-    let key = shown.key(agent.provider);
-    let plan = [shown.session(), shown.week()].into_iter().flatten();
-    let used: Vec<Option<f64>> = plan
-        .map(|window| shown.reading(window, view.now).used())
+fn rail_view(bench: &Workbench, this: WeakEntity<Workbench>) -> View<'_> {
+    View {
+        this,
+        now: ui::time::now_ms(),
+        reveal: &bench.accounts.limits,
+        smart: bench.accounts.smart(),
+        // A press on the rail has already closed the popover.
+        dismiss: Rc::new(|_, _| ()),
+    }
+}
+
+/// What a metered account's rail row draws beside its email.
+struct RailMeter<'a> {
+    /// The limit its meter shows: its session, else its week, else its fullest model's.
+    main: &'a UsageWindow,
+    /// The week, under a session's meter.
+    week: Option<&'a UsageWindow>,
+    /// The fullest limit the row leaves to its tooltip, once nearly or wholly used.
+    hidden: Option<(String, &'a UsageWindow)>,
+}
+
+impl<'a> RailMeter<'a> {
+    fn of(shown: &Shown<'a>, now: u64) -> Option<Self> {
+        let used = |window: &'a UsageWindow| shown.reading(window, now).used().unwrap_or(0.);
+        let limits = shown.limits();
+        let fullest = |limits: Vec<(String, &'a UsageWindow)>| {
+            (limits.into_iter()).max_by(|(_, a), (_, b)| used(a).total_cmp(&used(b)))
+        };
+        let main = (shown.session())
+            .or_else(|| shown.week())
+            .or_else(|| fullest(limits.clone()).map(|(_, window)| window))?;
+        let week = shown.week().filter(|week| !std::ptr::eq(*week, main));
+        let rest = limits.into_iter().filter(|(_, window)| {
+            !std::ptr::eq(*window, main) && week.is_none_or(|week| !std::ptr::eq(*window, week))
+        });
+        Some(Self {
+            main,
+            week,
+            hidden: fullest(rest.collect()).filter(|(_, window)| used(window) >= 90.),
+        })
+    }
+}
+
+/// How the rail's rows share their width, so every meter starts and ends on the same line.
+struct RailColumns {
+    meter: f32,
+    both: bool,
+}
+
+/// The section's rows, one line an account.
+fn rail_rows(
+    bench: &Workbench,
+    this: WeakEntity<Workbench>,
+    window: &mut Window,
+    cx: &App,
+) -> Stateful<Div> {
+    let agents = listed(bench);
+    let view = rail_view(bench, this);
+    let width = bench.rail_width(Rail::Agents);
+    let both = width >= RAIL_BOTH;
+    let gap = f32::from(SPACE_2);
+    let border = 2. * f32::from(theme::border());
+    let room = width - border - 2. * f32::from(SPACE_2H) - 2. * gap - MARK - gap;
+    let percents = scaled(RAIL_PERCENT, cx) * if both { 2. } else { 1. };
+    let left = room - gap - RAIL_GAP - percents;
+    let email_room = (left - 40.).max(scaled(RAIL_EMAIL, cx));
+    let accounts: Vec<_> = (agents.iter())
+        .flat_map(|agent| agent.accounts.iter().map(move |shown| (agent, shown)))
+        .map(|(agent, shown)| {
+            let state = (!shown.has_limits()).then(|| rail_state(shown, cx));
+            let email_room = match &state {
+                Some(state) => room - gap - state.width(window, cx),
+                None => email_room,
+            };
+            let email = rail_email(shown, email_room, window, cx);
+            (agent, shown, state, email)
+        })
         .collect();
+    let longest = (accounts.iter())
+        .filter(|(_, _, state, _)| state.is_none())
+        .map(|(.., email)| email_width(email, window, cx).min(email_room))
+        .fold(0., f32::max);
+    let meter = ((left - longest) / 4.).floor() * 4.;
+    let columns = RailColumns {
+        meter: meter.clamp(*RAIL_METER.start(), *RAIL_METER.end()),
+        both,
+    };
+    let rows = accounts.into_iter().map(|(agent, shown, state, email)| {
+        let row = rail_line(agent, shown, email, bench.rail_compact(), cx);
+        match state {
+            Some(state) => rail_other(row, &view, agent, shown, state, cx),
+            None => rail_metered(row, &view, agent, shown, &columns, cx),
+        }
+    });
+    let tallest = (bench.rails.frame.get()[3] * RAIL_SHARE).max(RAIL_LEAST);
+    div()
+        .id("rail-limits-rows")
+        .max_h(px(tallest))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap(px(1.))
+        .font_features(theme::tabular())
+        .whitespace_nowrap()
+        .children(rows)
+}
+
+fn email_width(email: &SharedString, window: &mut Window, cx: &App) -> f32 {
+    f32::from(ui::text_width(
+        email,
+        TEXT_XS_H,
+        FontWeight::NORMAL,
+        window,
+        cx,
+    ))
+    .ceil()
+}
+
+/// The account's masked email, cut in the middle to fit `room`; what else it goes by when it has
+/// none.
+fn rail_email(shown: &Shown, room: f32, window: &mut Window, cx: &App) -> SharedString {
+    let Some(mail) = shown.who.email.as_deref() else {
+        return shown.who.label().into();
+    };
+    let whole = masked_within(mail, usize::MAX);
+    (SHORTEST_EMAIL..=whole.chars().count())
+        .rev()
+        .map(|letters| SharedString::from(masked_within(mail, letters)))
+        .find(|email| email_width(email, window, cx) <= room)
+        .unwrap_or_else(|| masked_within(mail, SHORTEST_EMAIL).into())
+}
+
+/// The start of a rail row: whose account it is, and which agent's.
+fn rail_line(
+    agent: &Agent,
+    shown: &Shown,
+    email: SharedString,
+    compact: bool,
+    cx: &App,
+) -> Stateful<Div> {
+    let t = Tokens::get(cx);
+    div()
+        .id(SharedString::from(format!(
+            "rail-limits-{}",
+            shown.key(agent.provider)
+        )))
+        .test_support()
+        .flex_none()
+        .h(px(scaled(if compact { 26. } else { 29. }, cx)))
+        .px(SPACE_2)
+        .flex()
+        .items_center()
+        .gap(SPACE_2)
+        .rounded(radius_2())
+        .hover(|row| row.bg(t.surface_hover))
+        .child(ui::mark(agent.provider, MARK, cx))
+        .child(
+            ui::text(email, TEXT_XS_H, FontWeight::NORMAL)
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(t.text_primary),
+        )
+}
+
+/// An account's session as a meter with its week's, thinner, under it. Its other limits and its
+/// resets are left to the tooltip and the popover.
+fn rail_metered(
+    row: Stateful<Div>,
+    view: &View,
+    agent: &Agent,
+    shown: &Shown,
+    columns: &RailColumns,
+    cx: &App,
+) -> AnyElement {
+    let t = Tokens::get(cx);
+    let Some(meter) = RailMeter::of(shown, view.now) else {
+        return row.into_any_element();
+    };
+    let key = shown.key(agent.provider);
+    let used = |window: &UsageWindow| shown.reading(window, view.now).used();
     let says: Vec<String> = std::iter::once(shown.who.label())
         .chain(
             (shown.limits().into_iter())
                 .map(|(name, window)| shown.reading(window, view.now).says(&name)),
         )
+        .chain(count_resets(shown.resets_left()).map(|count| {
+            let kinds = reset_kinds(shown);
+            match kinds.is_empty() {
+                true => count,
+                false => format!("{count}: {kinds}"),
+            }
+        }))
         .collect();
-    let head = div()
-        .flex()
-        .items_center()
-        .gap(SPACE_2)
-        .child(ui::mark(agent.provider, MARK, cx))
-        .child(div().flex_1().min_w_0().child(who(shown, cx)))
-        .children(count_resets(shown.resets_left()).map(|count| {
-            ui::text(count, TEXT_3XS_H, FontWeight::NORMAL)
-                .flex_none()
-                .text_color(t.text_secondary)
-        }));
     let rulers = div()
-        .flex_1()
-        .min_w_0()
+        .flex_none()
+        .w(px(columns.meter))
         .flex()
         .flex_col()
         .gap(px(2.))
-        .children(used.iter().enumerate().map(|(at, used)| {
-            ticks(*used, t)
-                .w_full()
-                .h(px(if at == 0 { METER } else { RAIL_WEEK }))
-        }));
-    let figures = used.iter().enumerate().map(|(at, used)| {
-        let figure = match at {
-            0 => percent(*used, TEXT_2XS, FontWeight::MEDIUM, cx),
-            _ => percent(*used, TEXT_2XS, FontWeight::NORMAL, cx)
-                .when(used.is_some_and(|used| used < 70.), |figure| {
-                    figure.text_color(t.text_tertiary)
-                }),
-        };
-        column(RAIL_PERCENT, figure, cx)
-    });
-    let meters = div()
-        .pl(px(MARK) + SPACE_2)
-        .flex()
-        .items_center()
-        .child(rulers)
-        .children(figures);
-    let open_here = view.reveal.shown && view.reveal.opened.as_ref() == Some(&key);
-    div()
-        .id(SharedString::from(format!("rail-limits-{key}")))
-        .role(Role::Button)
-        .aria_label(says.join(", "))
-        .test_support()
+        .child(ticks(used(meter.main), t).w_full().h(px(METER)))
+        .children((meter.week).map(|week| ticks(used(week), t).w_full().h(px(RAIL_WEEK))));
+    let dot = div()
         .flex_none()
+        .w(px(RAIL_GAP))
         .flex()
-        .flex_col()
-        .gap(px(if compact { 1. } else { 3. }))
-        .px(SPACE_2)
-        .py(px(if compact { 3. } else { 5. }))
-        .rounded(radius_2())
-        .hover(|row| row.bg(t.surface_hover))
+        .justify_center()
+        .children((meter.hidden.is_some()).then(|| div().size(px(5.)).rounded_full().bg(t.danger)));
+    let main = percent(used(meter.main), TEXT_2XS, FontWeight::MEDIUM, cx);
+    let week = meter.week.map(|week| {
+        let used = used(week);
+        percent(used, TEXT_2XS, FontWeight::NORMAL, cx)
+            .when(used.is_some_and(|used| used < 70.), |figure| {
+                figure.text_color(t.text_tertiary)
+            })
+    });
+    let figures = match (columns.both, week) {
+        (true, Some(week)) => vec![main, week],
+        // A lone limit's percent keeps to the row's end, under the others' last.
+        (true, None) => vec![div(), main],
+        (false, _) => vec![main],
+    };
+    let figures = (figures.into_iter()).map(|figure| column(RAIL_PERCENT, figure, cx));
+    let open_here = view.reveal.shown && view.reveal.opened.as_ref() == Some(&key);
+    row.role(Role::Button)
+        .aria_label(says.join(", "))
         .tooltip(ui::tooltip(says.join("\n")))
         .on_mouse_down(gpui_kit::MouseButton::Left, {
             let this = view.this.clone();
@@ -652,8 +794,81 @@ fn rail_row(view: &View, agent: &Agent, shown: &Shown, compact: bool, cx: &App) 
                 bench.accounts.limits.opened = Some(key.clone());
             }
         }))
-        .child(head)
-        .child(meters)
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .child(rulers)
+                .child(dot)
+                .children(figures),
+        )
+        .into_any_element()
+}
+
+/// Why an account has no meter, in a word or two at the end of its row.
+struct RailState {
+    words: SharedString,
+    weight: FontWeight,
+    ink: Hsla,
+}
+
+impl RailState {
+    fn width(&self, window: &mut Window, cx: &App) -> f32 {
+        f32::from(ui::text_width(
+            &self.words,
+            TEXT_2XS,
+            self.weight,
+            window,
+            cx,
+        ))
+        .ceil()
+    }
+}
+
+fn rail_state(shown: &Shown, cx: &App) -> RailState {
+    let t = Tokens::get(cx);
+    if shown.signed_out {
+        return RailState {
+            words: t!("Sign in").into(),
+            weight: FontWeight::NORMAL,
+            ink: t.text_secondary,
+        };
+    }
+    let (weight, ink) = nothing_ink(shown, t);
+    RailState {
+        words: shown.nothing().into(),
+        weight,
+        ink,
+    }
+}
+
+/// A rail row with no meter: whose account it is and why, and the way to sign in when that is it.
+fn rail_other(
+    row: Stateful<Div>,
+    view: &View,
+    agent: &Agent,
+    shown: &Shown,
+    state: RailState,
+    cx: &App,
+) -> AnyElement {
+    let why = match shown.signed_out {
+        true => t!("Signed out").to_owned(),
+        false => (shown.no_limits_reason()).unwrap_or_else(|| state.words.to_string()),
+    };
+    let label = shown.who.label();
+    row.aria_label(format!("{label}, {why}"))
+        .tooltip(ui::tooltip(format!("{label}\n{why}")))
+        .child(
+            ui::text(state.words, TEXT_2XS, state.weight)
+                .flex_none()
+                .text_color(state.ink)
+                .when(shown.signed_out, |words| words.underline()),
+        )
+        .when(shown.signed_out, |row| {
+            row.role(Role::Button)
+                .clicks(sign_in(view, agent.provider, shown))
+        })
         .into_any_element()
 }
 
@@ -739,7 +954,7 @@ fn header(cx: &App) -> Div {
                 .text_color(t.text_primary),
         )
         .child(column(PERCENT, caps(t!("USED"), cx), cx))
-        .child(column(WHEN, caps(t!("REFILLS"), cx), cx))
+        .child(column(WHEN, div(), cx))
 }
 
 /// Every account, and the way into each.
@@ -777,7 +992,7 @@ fn list(view: &View, agents: &[Agent], room: gpui_kit::Pixels, cx: &App) -> Div 
             })
             .children(
                 rest.iter()
-                    .map(|(agent, shown)| other(view, agent, shown, false, cx)),
+                    .map(|(agent, shown)| other(view, agent, shown, cx)),
             )
             .child(add_row(view, cx))
         });
@@ -885,25 +1100,42 @@ fn limit_name(name: &str, size: f32, ink: Hsla) -> Div {
         })
 }
 
-/// One limit on an account's row: its name, its meter, how much is used, and the time to its
-/// refill.
+/// Where a limit's line is drawn, which sets how tall it stands and how wide its name runs.
+#[derive(Clone, Copy)]
+enum LimitLine {
+    /// Under an account in the list.
+    Listed,
+    /// On the account's own page, which starts further left.
+    Page,
+}
+
+/// One limit on one line: its name, its meter, how much is used, and the time to its refill.
 fn metered(
     id: String,
     name: String,
     window: &UsageWindow,
     shown: &Shown,
     now: u64,
+    line: LimitLine,
     cx: &App,
 ) -> impl IntoElement {
     let t = Tokens::get(cx);
     let reading = shown.reading(window, now);
     let used = reading.used();
+    let (height, label, size, ink) = match line {
+        LimitLine::Listed => (20., scaled(LABEL, cx), TEXT_3XS_H, t.text_secondary),
+        // The page has no mark to stand clear of, so its names take that room.
+        LimitLine::Page => {
+            let label = scaled(LABEL, cx) + MARK + f32::from(SPACE_2);
+            (29., label, TEXT_2XS_H, t.text_primary)
+        }
+    };
     let quiet = |text: String| {
-        ui::text(text, TEXT_3XS_H, FontWeight::NORMAL)
+        ui::text(text, size, FontWeight::NORMAL)
             .text_color(t.text_tertiary)
             .into_any_element()
     };
-    let says = reading.says(&name);
+    let says = reading.says_when(&name, window);
     let when = match reading {
         Reading::Used(_, time) => quiet(time.unwrap_or_default()),
         Reading::Refilling => ui::working(10., t.text_tertiary).into_any_element(),
@@ -911,31 +1143,24 @@ fn metered(
     };
     div()
         .id(SharedString::from(id))
-        .h(px(scaled(18., cx)))
+        .h(px(scaled(height, cx)))
         .flex()
         .items_center()
         .gap(SPACE_2)
         .tooltip(ui::tooltip(says))
-        .child(
-            limit_name(&name, TEXT_3XS_H, t.text_secondary)
-                .flex_none()
-                .w(px(scaled(LABEL, cx))),
-        )
+        .child(limit_name(&name, size, ink).flex_none().w(px(label)))
         .child(meter(used, t))
         .child(column(
             PERCENT,
-            percent(used, TEXT_2XS, FontWeight::MEDIUM, cx),
+            percent(used, size.max(TEXT_2XS), FontWeight::MEDIUM, cx),
             cx,
         ))
         .child(column(WHEN, when, cx))
 }
 
-/// How many resets the account holds, of which kinds, and the last day of the first to run out.
-fn resets_left(id: String, shown: &Shown, now: u64, cx: &App) -> Option<Div> {
-    let t = Tokens::get(cx);
+/// The kinds of reset the account holds, as "Weekly ×1 · Fable ×1".
+fn reset_kinds(shown: &Shown) -> String {
     let resets = shown.resets();
-    let left = shown.resets_left();
-    let count = count_resets(left)?;
     let kinds: Vec<String> = (resets.iter())
         .filter_map(|kind| {
             let name = short_kind(kind)?;
@@ -945,6 +1170,15 @@ fn resets_left(id: String, shown: &Shown, now: u64, cx: &App) -> Option<Div> {
             })
         })
         .collect();
+    kinds.join(" · ")
+}
+
+/// How many resets the account holds, of which kinds, and the last day of the first to run out.
+fn resets_left(id: String, shown: &Shown, now: u64, cx: &App) -> Option<Div> {
+    let t = Tokens::get(cx);
+    let resets = shown.resets();
+    let left = shown.resets_left();
+    let count = count_resets(left)?;
     let first = resets.iter().filter_map(|kind| kind.use_by).min();
     let until = first.zip(day(first)).map(|(use_by, day)| {
         ui::text(t!("until {day}", day = day), TEXT_3XS_H, FontWeight::NORMAL)
@@ -958,7 +1192,7 @@ fn resets_left(id: String, shown: &Shown, now: u64, cx: &App) -> Option<Div> {
     });
     Some(
         div()
-            .h(px(scaled(18., cx)))
+            .h(px(scaled(20., cx)))
             .flex()
             .items_center()
             .gap(SPACE_2)
@@ -969,7 +1203,7 @@ fn resets_left(id: String, shown: &Shown, now: u64, cx: &App) -> Option<Div> {
                     .text_color(t.text_primary),
             )
             .child(
-                ui::text(kinds.join(" · "), TEXT_3XS_H, FontWeight::NORMAL)
+                ui::text(reset_kinds(shown), TEXT_3XS_H, FontWeight::NORMAL)
                     .flex_1()
                     .min_w_0()
                     .truncate()
@@ -1026,6 +1260,7 @@ fn account(view: &View, agent: &Agent, shown: &Shown, cx: &App) -> AnyElement {
                 window,
                 shown,
                 view.now,
+                LimitLine::Listed,
                 cx,
             )
         });
@@ -1080,7 +1315,7 @@ fn tier_pill(shown: &Shown, cx: &App) -> Option<Div> {
     })
 }
 
-/// One account's own page: every limit it has with the hour it refills, over its resets.
+/// One account's own page: every limit it has, over its resets.
 fn sheet(
     view: &View,
     agents: &[Agent],
@@ -1171,7 +1406,7 @@ fn identity(view: &View, agent: &Agent, shown: &Shown, cx: &App) -> Div {
         )
         .children(under.map(|tier| div().flex().child(tier)))
         .children(mail.map(|mail| {
-            crate::accounts::masked_email(mail, TEXT_2XS_H, cx)
+            crate::accounts::masked_email(mail, TEXT_2XS_H)
                 .line_height(px(scaled(15., cx)))
                 .text_color(t.text_secondary)
         }))
@@ -1229,65 +1464,24 @@ fn new_chats(view: &View, agent: &Agent, shown: &Shown, cx: &App) -> Div {
     }))
 }
 
-/// Every limit the account has, each over its meter.
+/// Every limit the account has, a line each.
 fn limits(view: &View, shown: &Shown, cx: &App) -> Div {
     div()
         .flex_none()
         .px(px(14.))
         .pt(px(12.))
-        .pb(px(14.))
+        .pb(px(8.))
         .flex()
         .flex_col()
-        .gap(px(10.))
-        .child(
-            div()
-                .flex()
-                .justify_between()
-                .child(caps(t!("LIMITS"), cx))
-                .child(caps(t!("REFILLS"), cx)),
-        )
+        .child(div().pb(px(3.)).child(caps(t!("LIMITS"), cx)))
         .children(
             (shown.limits().into_iter())
-                .map(|(name, window)| limit(name, window, shown, view.now, cx)),
+                .enumerate()
+                .map(|(at, (name, window))| {
+                    let id = format!("plan-limit-{at}");
+                    metered(id, name, window, shown, view.now, LimitLine::Page, cx)
+                }),
         )
-}
-
-fn limit(name: String, window: &UsageWindow, shown: &Shown, now: u64, cx: &App) -> Div {
-    let t = Tokens::get(cx);
-    let reading = shown.reading(window, now);
-    let used = reading.used();
-    let quiet =
-        |text: String| ui::text(text, TEXT_2XS, FontWeight::NORMAL).text_color(t.text_tertiary);
-    let refills = div().flex_none().flex().items_center().gap(px(10.));
-    let refills = match reading {
-        Reading::Used(_, left) => {
-            let at = reset_at(window);
-            // A week or more off, the countdown is a date the hour already says.
-            let soon = at.is_none_or(|at| at.timestamp_millis() < now as i64 + 7 * 86_400_000);
-            refills
-                .children(left.filter(|_| soon).map(|left| {
-                    ui::text(left, TEXT_2XS_H, FontWeight::NORMAL).text_color(t.text_secondary)
-                }))
-                .child(quiet(at.map(refills_at).unwrap_or_default()))
-        }
-        Reading::Refilling => refills.child(ui::working(10., t.text_tertiary)),
-        Reading::Old(age) => refills.child(quiet(t!("last read {age}", age = age))),
-    };
-    let line = || div().flex().items_center().gap(px(10.));
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(3.))
-        .child(
-            line()
-                .child(limit_name(&name, TEXT_XS_H, t.text_primary).flex_1())
-                .child(refills),
-        )
-        .child(line().child(meter(used, t)).child(column(
-            PERCENT,
-            percent(used, TEXT_SM, FontWeight::SEMIBOLD, cx),
-            cx,
-        )))
 }
 
 fn footer(view: &View, agents: &[Agent], others: usize, bare: bool, cx: &App) -> Div {
@@ -1408,9 +1602,16 @@ fn one_line(id: String) -> Stateful<Div> {
         .rounded(radius_2())
 }
 
-/// An account with no limits to draw: why, and the way to sign in when that is it. In the `rail`,
-/// the way in alone says it is signed out.
-fn other(view: &View, agent: &Agent, shown: &Shown, rail: bool, cx: &App) -> Stateful<Div> {
+/// How the reason an account has no limits to draw is set.
+fn nothing_ink(shown: &Shown, t: &Tokens) -> (FontWeight, Hsla) {
+    match shown.is_subscription_inactive() {
+        true => (FontWeight::MEDIUM, t.warn),
+        false => (FontWeight::NORMAL, t.text_tertiary),
+    }
+}
+
+/// An account with no limits to draw: why, and the way to sign in when that is it.
+fn other(view: &View, agent: &Agent, shown: &Shown, cx: &App) -> Stateful<Div> {
     let t = Tokens::get(cx);
     let row = one_line(format!("plan-limits-other-{}", shown.key(agent.provider)))
         .child(mark(agent, shown, MARK, None, cx))
@@ -1424,21 +1625,14 @@ fn other(view: &View, agent: &Agent, shown: &Shown, rail: bool, cx: &App) -> Sta
         return row
             .hover(|row| row.bg(t.surface_hover))
             .clicks(sign_in(view, agent.provider, shown))
-            .children(
-                (!rail)
-                    .then(|| state(t!("Signed out").into(), FontWeight::NORMAL, t.text_tertiary)),
-            )
-            .child(
-                ui::text(t!("Sign in"), TEXT_3XS_H, FontWeight::NORMAL)
-                    .flex_none()
-                    .underline()
-                    .text_color(t.text_secondary),
-            );
+            .child(state(
+                t!("Signed out").into(),
+                FontWeight::NORMAL,
+                t.text_tertiary,
+            ))
+            .child(state(t!("Sign in").into(), FontWeight::NORMAL, t.text_secondary).underline());
     }
-    let (weight, ink) = match shown.is_subscription_inactive() {
-        true => (FontWeight::MEDIUM, t.warn),
-        false => (FontWeight::NORMAL, t.text_tertiary),
-    };
+    let (weight, ink) = nothing_ink(shown, t);
     row.when_some(shown.no_limits_reason(), |row, reason| {
         row.tooltip(ui::tooltip(reason))
     })
@@ -1484,7 +1678,7 @@ fn scaled(width: f32, cx: &App) -> f32 {
     (width * theme::text_scale(cx)).round()
 }
 
-/// The hour a limit refills by the person's clock, short enough for its column.
+/// The hour a limit refills by the person's clock.
 fn refills_at(at: chrono::DateTime<chrono::Utc>) -> String {
     let at = at.with_timezone(&chrono::Local);
     let days = (at.date_naive() - chrono::Local::now().date_naive()).num_days();
@@ -1637,8 +1831,12 @@ fn capitalized(text: &str) -> String {
     }
 }
 
-fn reset_frame() -> Div {
-    div().flex().items_center()
+fn reset_frame(cx: &App) -> Div {
+    div()
+        .h(px(scaled(32., cx)))
+        .flex()
+        .items_center()
+        .gap(SPACE_2)
 }
 
 fn reset_row(view: &View, agent: &Agent, shown: &Shown, kind: &ResetKind, cx: &App) -> Div {
@@ -1648,17 +1846,13 @@ fn reset_row(view: &View, agent: &Agent, shown: &Shown, kind: &ResetKind, cx: &A
     let pending = (reveal.pending.as_ref()).filter(|pending| pending.reset.key == key);
     let busy = (reveal.resetting.as_ref()).filter(|reset| reset.key == key);
     let taken = reveal.pending.is_some() || reveal.resetting.is_some();
-    let title = match pending.map(|pending| &pending.reset).or(busy) {
-        Some(reset) => reset.doing.clone(),
-        None => match short_kind(kind) {
-            Some(kind) => t!("{kind} reset", kind = kind),
-            None => t!("Limit reset").to_owned(),
-        },
+    let title = match short_kind(kind) {
+        Some(kind) => t!("{kind} reset", kind = kind),
+        None => t!("Limit reset").to_owned(),
     };
     let quiet = |text: String| {
         ui::text(text, TEXT_3XS_H, FontWeight::NORMAL)
             .flex_none()
-            .line_height(px(scaled(14., cx)))
             .text_color(t.text_tertiary)
     };
     let about = match (pending, busy) {
@@ -1707,10 +1901,6 @@ fn reset_row(view: &View, agent: &Agent, shown: &Shown, kind: &ResetKind, cx: &A
             let reset = Resetting {
                 key: key.clone(),
                 account: shown.key(agent.provider),
-                doing: match &what {
-                    Some(what) => t!("Resetting {what} to 0%", what = what),
-                    None => t!("Resetting every used-up limit").to_owned(),
-                },
                 done: match &what {
                     Some(what) => t!("{what} is back to 0%", what = capitalized(what)),
                     None => t!("Every used-up limit is back to 0%").to_owned(),
@@ -1731,28 +1921,19 @@ fn reset_row(view: &View, agent: &Agent, shown: &Shown, kind: &ResetKind, cx: &A
                 .into_any_element()
         }
     };
-    reset_frame()
-        .gap(px(12.))
-        .py(px(5.))
+    reset_frame(cx)
         .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(
-                    ui::text(title, TEXT_XS_H, FontWeight::MEDIUM)
-                        .line_height(px(scaled(16., cx)))
-                        .text_color(t.text_primary),
-                )
-                .child(about),
+            ui::text(title, TEXT_2XS_H, FontWeight::MEDIUM)
+                .flex_none()
+                .text_color(t.text_primary),
         )
+        .child(about.flex_1().min_w_0().overflow_hidden())
         .child(div().flex_none().child(action))
 }
 
 fn done_row(done: &Resetting, cx: &App) -> Div {
     let t = Tokens::get(cx);
-    reset_frame()
-        .gap(px(7.))
-        .min_h(px(34.))
+    reset_frame(cx)
         .child(ui::icon(Icon::Check, 12.).text_color(t.live))
         .child(
             ui::text(done.done.clone(), TEXT_2XS_H, FontWeight::NORMAL)

@@ -46,7 +46,7 @@ use sikemux_view::agent_catalog::AgentKind;
 use crate::core::{typed_call, Asks, Target};
 use crate::hosts::Place;
 use crate::theme;
-use crate::theme::{Tokens, SPACE_2, TEXT_3XS, TEXT_3XS_H};
+use crate::theme::{Tokens, SPACE_2, TEXT_3XS_H};
 use crate::workbench::Workbench;
 use sikemux_view::agent_accounts::BUILT_IN;
 
@@ -252,8 +252,7 @@ const CHECK_ON_RETURN_AT_MOST_EVERY: Duration = Duration::from_secs(30);
 pub fn who(bench: &Workbench, place: &Place, profile: &Profile) -> Identity {
     let status = status_on(bench, place, profile).and_then(|status| status.as_ref().ok());
     let mut who = profile.identity(status);
-    let signed_out = status.is_some_and(|status| !status.signed_in);
-    let read = (*place == Place::This && !signed_out)
+    let read = (*place == Place::This)
         .then(|| usage(bench, profile))
         .flatten();
     if let Some(read) = read {
@@ -283,7 +282,7 @@ pub fn who_line(who: &Identity, size: f32, cx: &App) -> Div {
         .items_baseline()
         .overflow_hidden()
         .text_color(t.text_secondary);
-    let mail = |mail: &String| masked_email(mail, size, cx);
+    let mail = |mail: &String| masked_email(mail, size);
     match (&who.name, &who.email) {
         (Some(name), Some(email)) => line
             .child(named(name.clone()))
@@ -300,22 +299,11 @@ pub fn who_line(who: &Identity, size: f32, cx: &App) -> Div {
 }
 
 /// An email with most of it hidden.
-pub fn masked_email(mail: &str, size: f32, cx: &App) -> Div {
-    let part = |text: String| crate::ui::text(text, size, FontWeight::NORMAL);
-    let (start, end) = sikemux_view::agent_accounts::masked(mail);
-    div()
+pub fn masked_email(mail: &str, size: f32) -> Div {
+    let mail = sikemux_view::agent_accounts::masked_email(mail);
+    crate::ui::text(mail, size, FontWeight::NORMAL)
         .min_w_0()
-        .flex()
-        .items_baseline()
-        .overflow_hidden()
-        .child(part(start).flex_none())
-        .child(
-            crate::ui::text("•••", TEXT_3XS, FontWeight::NORMAL)
-                .flex_none()
-                .mx(px(1.))
-                .text_color(Tokens::get(cx).text_tertiary),
-        )
-        .child(part(end).min_w_0().truncate())
+        .truncate()
 }
 
 /// An account as a row of a menu, as the Mac draws one: its agent's mark, its name with a tick on the

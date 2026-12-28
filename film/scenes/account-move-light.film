@@ -32,7 +32,7 @@ snap account-ask-light
 key escape
 settle 1
 slow 6
-click "Carry on with stu•••e@gmail.com · 67% left"
+click "Carry on with stu…e@gmail.com · 67% left"
 move 500,300
 wait 1.5
 snap account-moving-light

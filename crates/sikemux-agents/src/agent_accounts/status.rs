@@ -19,6 +19,7 @@ pub use sikemux_view::agent_accounts::{
 
 use super::antigravity;
 use super::folders::{claude_config_file, link_shared, sessions_root};
+use super::last_known;
 use super::usage::codex_app_server;
 use super::{cli, key};
 use crate::agent_catalog::{self, AgentKind};
@@ -91,6 +92,9 @@ pub fn keep(provider: &str, config_path: Option<&str>, checked: &Checked, genera
             holds: true,
         },
     );
+    if let Some(Ok(account)) = &checked.account {
+        last_known::heard(provider, config_path, account);
+    }
     previous.is_none_or(|previous| previous.checked != *checked)
 }
 
@@ -136,7 +140,13 @@ pub async fn ask(
 ) -> Checked {
     let _turn = status_turn().await;
     if agent_catalog::agent(provider).is_some_and(|agent| agent.accounts) {
-        return ask_account(provider, program, config_path, providers).await;
+        let mut checked = ask_account(provider, program, config_path, providers).await;
+        if let Some(Ok(account)) = &mut checked.account {
+            if !account.signed_in {
+                last_known::fill(provider, config_path, account);
+            }
+        }
+        return checked;
     }
     Checked {
         status: check_sign_in(provider, program, config_path, providers).await,

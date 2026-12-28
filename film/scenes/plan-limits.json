@@ -14,7 +14,10 @@
       ]
     },
     { "provider": "claude", "name": "Claude Studio", "advertised": "Acme Studio", "email": "studio@acme.dev", "reason": "Subscription payment is past due" },
-    { "provider": "claude", "name": "Claude Side" },
+    { "provider": "claude", "name": "Claude Side",
+      "advertised": "Edon",
+      "email": "edon.berisha@gmail.com",
+      "signedOut": true },
     {
       "provider": "antigravity", "name": "Antigravity", "email": "edon.berisha@gmail.com", "picked": true, "tier": "AI Ultra 20x",
       "windows": [
