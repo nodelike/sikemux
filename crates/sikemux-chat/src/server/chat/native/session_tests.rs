@@ -3231,3 +3231,308 @@ async fn rapid_permission_mode_switches_coalesce_and_sync_before_prompt() {
     runner.abort();
     let _ = runner.await;
 }
+
+struct CompactingSteerBackend {
+    sink: Sink,
+    dispatched: Arc<std::sync::Mutex<Vec<Prompt>>>,
+    compact_started: Arc<tokio::sync::Notify>,
+    compact_release: Arc<tokio::sync::Notify>,
+    compacting: Arc<AtomicBool>,
+}
+
+type CompactingSteerHarness = (
+    Arc<std::sync::Mutex<Vec<Prompt>>>,
+    Arc<tokio::sync::Notify>,
+    Arc<tokio::sync::Notify>,
+);
+
+static COMPACTING_STEER_HARNESS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, CompactingSteerHarness>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+impl Backend for CompactingSteerBackend {
+    type Reply = ();
+
+    async fn start(
+        launch: &ChatLaunch,
+        _instructions: Option<&str>,
+        sink: Sink,
+    ) -> Result<(Self, Opened), String> {
+        let (dispatched, compact_started, compact_release) = COMPACTING_STEER_HARNESS
+            .lock()
+            .unwrap()
+            .get(&launch.agent_id)
+            .cloned()
+            .expect("compacting steer harness installed");
+        Ok((
+            Self {
+                sink,
+                dispatched,
+                compact_started,
+                compact_release,
+                compacting: Arc::new(AtomicBool::new(false)),
+            },
+            Opened {
+                session_id: "ses-compact-steer".to_owned(),
+                capabilities: json!({ "steering": true }),
+                setup: json!({}),
+            },
+        ))
+    }
+
+    async fn prompt(&mut self, turn: u64, prompt: Prompt) -> Result<(), String> {
+        assert!(
+            !self.compacting.load(Ordering::Acquire),
+            "backend.prompt() must wait until in-flight compaction completes"
+        );
+        self.dispatched.lock().unwrap().push(prompt);
+        self.sink.end_turn(
+            turn,
+            TurnEnd::Completed(json!({ "stopReason": "end_turn" })),
+        );
+        Ok(())
+    }
+
+    fn supports_compact(&self) -> bool {
+        true
+    }
+
+    async fn compact(&mut self) -> Result<(), String> {
+        self.compacting.store(true, Ordering::Release);
+        self.compact_started.notify_waiters();
+        let sink = self.sink.clone();
+        let release = self.compact_release.clone();
+        let compacting = self.compacting.clone();
+        tokio::spawn(async move {
+            release.notified().await;
+            compacting.store(false, Ordering::Release);
+            sink.compacted(25_000);
+            sink.compaction_over();
+        });
+        Ok(())
+    }
+
+    fn steer(
+        &mut self,
+        _prompt: Prompt,
+    ) -> impl std::future::Future<Output = Result<Steered, String>> + Send + 'static {
+        std::future::ready(Ok(Steered::Injected))
+    }
+
+    async fn cancel(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_permission_mode(&mut self, _mode: PermissionMode) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_config(&mut self, _config_id: &str, _value: &str) -> Result<Value, String> {
+        Ok(Value::Null)
+    }
+
+    async fn stop_task(&mut self, _task_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn rewind(&mut self, _message_id: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    async fn closed(&self) -> String {
+        std::future::pending().await
+    }
+
+    fn pid(&self) -> u32 {
+        1
+    }
+
+    async fn release(self) -> Result<(Value, Released), String> {
+        Err("unused".into())
+    }
+
+    fn adopt(
+        _launch: &ChatLaunch,
+        _sink: Sink,
+        _state: Value,
+        _agent: (Process, Writer, Lines),
+    ) -> Result<Self, String> {
+        Err("unused".into())
+    }
+
+    fn responder(&self, _reply: Self::Reply) -> Respond {
+        Box::new(|_| {})
+    }
+}
+
+#[tokio::test]
+async fn steers_during_compaction_wait_render_immediately_and_preserve_order() {
+    let dispatched = Arc::new(std::sync::Mutex::new(Vec::<Prompt>::new()));
+    let compact_started = Arc::new(tokio::sync::Notify::new());
+    let compact_release = Arc::new(tokio::sync::Notify::new());
+    let mut launch = antigravity_launch();
+    launch.agent_id = "agent-compact-steer-order".to_owned();
+    COMPACTING_STEER_HARNESS.lock().unwrap().insert(
+        launch.agent_id.clone(),
+        (
+            dispatched.clone(),
+            compact_started.clone(),
+            compact_release.clone(),
+        ),
+    );
+
+    let (chat, mut rx) = Chat::for_test(launch.clone(), true);
+    let chat_run = chat.clone();
+    let handle = tokio::spawn(async move {
+        run::<CompactingSteerBackend>(
+            chat_run,
+            launch,
+            &mut rx,
+            Begin::Start {
+                rebind: None,
+                notice: None,
+            },
+        )
+        .await
+    });
+
+    // 1. Background over-cap compaction starts while the chat is idle.
+    let started = compact_started.notified();
+    tokio::pin!(started);
+    started.as_mut().enable();
+    cap::summarising(&chat);
+    let _ = chat.send(ChatCommand::Compact);
+    tokio::time::timeout(std::time::Duration::from_secs(2), started)
+        .await
+        .expect("background compaction started");
+
+    let person_prompts = |chat: &Chat| -> Vec<String> { chat.feed.persons_words(10_000, 1_000) };
+    let all_prompts = |chat: &Chat| -> Vec<String> {
+        chat.feed
+            .all_exchanges(10, 1_000)
+            .into_iter()
+            .map(|exchange| exchange.asked)
+            .collect()
+    };
+
+    // 2. Trigger arrives and starts a turn, then waits in `wait_for_compaction`.
+    let trigger_text = "Watch nightly.yml dispatch 52312590025";
+    let (letter_tx, letter_rx) = tokio::sync::oneshot::channel();
+    let _ = chat.send(ChatCommand::Letter {
+        text: trigger_text.to_owned(),
+        paths: Vec::new(),
+        person: false,
+        reply: letter_tx,
+    });
+    let delivered = tokio::time::timeout(std::time::Duration::from_secs(2), letter_rx)
+        .await
+        .expect("trigger letter replied")
+        .expect("letter oneshot ok");
+    assert_eq!(delivered, Delivery::NewTurn);
+    assert!(chat.prompted());
+    assert!(chat.meter.compacting());
+    assert_eq!(all_prompts(&chat), vec![trigger_text]);
+
+    // 3. While compaction is STILL running, person steers two messages with screenshots.
+    //    Both must resolve immediately and render in the transcript right away (never swallowed).
+    let msg1 = "why is this showing up as queued even though your turn ended";
+    let msg2 = "and the message i sent just now also got swallowed";
+    let (steer1_tx, steer1_rx) = tokio::sync::oneshot::channel();
+    let _ = chat.send(ChatCommand::Steer {
+        text: msg1.to_owned(),
+        paths: vec!["/tmp/pasted-1.png".to_owned()],
+        context: Vec::new(),
+        shown: false,
+        whose: Whose::PERSON,
+        reply: steer1_tx,
+    });
+    let steer1 = tokio::time::timeout(std::time::Duration::from_secs(2), steer1_rx)
+        .await
+        .expect("first steer replied while still compacting")
+        .expect("steer1 oneshot ok")
+        .expect("steer1 ok");
+    assert_eq!(steer1, Steered::Injected);
+    assert_eq!(person_prompts(&chat), vec![msg1]);
+    assert_eq!(all_prompts(&chat), vec![trigger_text, msg1]);
+
+    let (steer2_tx, steer2_rx) = tokio::sync::oneshot::channel();
+    let _ = chat.send(ChatCommand::Steer {
+        text: msg2.to_owned(),
+        paths: vec!["/tmp/pasted-2.png".to_owned()],
+        context: Vec::new(),
+        shown: false,
+        whose: Whose::PERSON,
+        reply: steer2_tx,
+    });
+    let steer2 = tokio::time::timeout(std::time::Duration::from_secs(2), steer2_rx)
+        .await
+        .expect("second steer replied while still compacting")
+        .expect("steer2 oneshot ok")
+        .expect("steer2 ok");
+    assert_eq!(steer2, Steered::Injected);
+    assert_eq!(person_prompts(&chat), vec![msg1, msg2]);
+    assert_eq!(all_prompts(&chat), vec![trigger_text, msg1, msg2]);
+
+    // 4. Queued prompts and subsequent mailbox letters must also be serviced without stalling.
+    let _ = chat.send(ChatCommand::Prompt {
+        message_id: Some("m-queued".to_owned()),
+        text: "queued behind compaction".to_owned(),
+        paths: Vec::new(),
+        context: Vec::new(),
+        shown: false,
+        whose: Whose::PERSON,
+    });
+    let (letter2_tx, letter2_rx) = tokio::sync::oneshot::channel();
+    let _ = chat.send(ChatCommand::Letter {
+        text: "another trigger".to_owned(),
+        paths: Vec::new(),
+        person: false,
+        reply: letter2_tx,
+    });
+    let delivered2 = tokio::time::timeout(std::time::Duration::from_secs(2), letter2_rx)
+        .await
+        .expect("second letter replied while compacting")
+        .expect("letter2 oneshot ok");
+    assert_eq!(delivered2, Delivery::Refused);
+    let queued = chat.feed.take_queued(None);
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].text, "queued behind compaction");
+
+    // Backend must still NOT have received the turn while compaction is running.
+    assert!(
+        dispatched.lock().unwrap().is_empty(),
+        "backend.prompt() must still wait for compaction to finish"
+    );
+
+    // 5. Compaction finishes: backend receives trigger + steer1 + steer2 in exact send order,
+    //    and the transcript keeps the 3 rows with zero duplicates.
+    compact_release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if !dispatched.lock().unwrap().is_empty() && !chat.working() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("turn dispatched after compaction finished");
+
+    let sent = dispatched.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].text, format!("{trigger_text}\n\n{msg1}\n\n{msg2}"));
+    assert_eq!(
+        sent[0].paths,
+        vec![
+            "/tmp/pasted-1.png".to_owned(),
+            "/tmp/pasted-2.png".to_owned()
+        ]
+    );
+    assert_eq!(
+        all_prompts(&chat),
+        vec![trigger_text, msg1, msg2],
+        "steered messages must appear once in exact send order with zero duplicates"
+    );
+
+    handle.abort();
+}

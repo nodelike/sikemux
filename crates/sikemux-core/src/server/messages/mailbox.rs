@@ -52,6 +52,8 @@ pub(super) struct Origin {
     pub(super) kind: MessageKind,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) awaited: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) prompt_wake: bool,
     /// When a calm report may start the agent's turn; until then it rides on the next one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) calm: Option<CalmWait>,
@@ -133,6 +135,7 @@ pub(super) fn prompt_wake<'a>(
     queued.into_iter().any(|queued| {
         queued.origin.as_ref().is_none_or(|origin| {
             origin.awaited
+                || origin.prompt_wake
                 || origin.from == person
                 || origin.kind == MessageKind::Answer
                 || origin.kind == MessageKind::Question
@@ -696,6 +699,7 @@ impl Mailbox {
                     from: worker.to_owned(),
                     kind: MessageKind::Report,
                     awaited: false,
+                    prompt_wake: false,
                     calm: None,
                     group: None,
                 }),

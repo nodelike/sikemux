@@ -53,6 +53,7 @@ pub(super) async fn deliver_as(
             from: letter.from_id.clone(),
             kind: letter.kind,
             awaited: letter.awaited,
+            prompt_wake: letter.prompt_wake,
             calm: letter.calm,
             group: letter.group.clone(),
         }),

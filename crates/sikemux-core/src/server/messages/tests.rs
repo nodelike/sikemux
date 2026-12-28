@@ -252,6 +252,7 @@ fn persons_work_mark_survives_follow_up_restart_and_resume() {
                     from: from.to_owned(),
                     kind: MessageKind::Report,
                     awaited: false,
+                    prompt_wake: false,
                     calm: Some(CalmWait::At { at: 13 }),
                     group: None,
                 }),
@@ -583,6 +584,7 @@ async fn a_report_from_a_worker_a_call_is_open_about_still_reads_as_its_letter()
         paths: Vec::new(),
         waits: false,
         awaited: false,
+        prompt_wake: false,
         calm: None,
         consult_hop: None,
         group: None,
@@ -619,6 +621,7 @@ async fn a_report_still_waiting_is_kept_when_the_workers_next_turn_ends() {
             from: "agent-otter".to_owned(),
             kind: MessageKind::Report,
             awaited: false,
+            prompt_wake: false,
             calm: None,
             group: None,
         }),
@@ -908,6 +911,7 @@ async fn sleeping_timer_and_done_workers_do_not_block_calm_report_wake() {
                 from: "dongsoo".to_owned(),
                 kind: MessageKind::Report,
                 awaited: false,
+                prompt_wake: false,
                 calm: Some(CalmWait::UntilWorkerIdle {
                     capped_at: now + CALM_CEILING_MS,
                 }),
@@ -965,6 +969,7 @@ async fn sleeping_timer_and_done_workers_do_not_block_calm_report_wake() {
                 from: "dongsoo".to_owned(),
                 kind: MessageKind::Report,
                 awaited: false,
+                prompt_wake: false,
                 calm: Some(CalmWait::UntilWorkerIdle {
                     capped_at: now + CALM_CEILING_MS,
                 }),
@@ -993,6 +998,7 @@ async fn sleeping_timer_and_done_workers_do_not_block_calm_report_wake() {
                 from: "dongsoo".to_owned(),
                 kind: MessageKind::Report,
                 awaited: false,
+                prompt_wake: false,
                 calm: Some(CalmWait::UntilWorkerIdle {
                     capped_at: now + CALM_CEILING_MS,
                 }),
@@ -1020,6 +1026,7 @@ fn pasted_for(core: &Core, agent_id: &str, texts: &[&str]) {
                 from: "agent-chief".to_owned(),
                 kind: MessageKind::Message,
                 awaited: false,
+                prompt_wake: false,
                 calm: None,
                 group: None,
             }),
@@ -1098,6 +1105,7 @@ async fn stopping_an_agent_between_turns_drops_what_waits_for_it() {
                 from: "agent-chief".to_owned(),
                 kind: MessageKind::Message,
                 awaited: false,
+                prompt_wake: false,
                 calm: None,
                 group: None,
             }),
@@ -1251,6 +1259,7 @@ async fn mid_turn_land_waits_until_worker_finishes_before_waking_lead() {
                 from: "kei".to_owned(),
                 kind: MessageKind::Report,
                 awaited: false,
+                prompt_wake: false,
                 calm: Some(CalmWait::UntilWorkerIdle {
                     capped_at: now + CALM_CEILING_MS,
                 }),
@@ -1341,6 +1350,7 @@ fn worker_reports_person_work_and_lead_messages_wake_in_settle_ms_not_30s() {
             from: from.to_owned(),
             kind,
             awaited: false,
+            prompt_wake: false,
             calm,
             group: None,
         }),
@@ -1471,6 +1481,7 @@ async fn agent_stop_allows_stopping_worker_after_person_answers_its_ask() {
                 from: Sender::Person.id().to_owned(),
                 kind: MessageKind::Answer,
                 awaited: true,
+                prompt_wake: false,
                 calm: None,
                 group: None,
             }),
@@ -2504,6 +2515,7 @@ async fn more_than_20_automatic_turns_keep_running_while_loop_and_pair_guards_ho
             from: Sender::Trigger.id().into(),
             kind: MessageKind::Message,
             awaited: false,
+            prompt_wake: false,
             calm: None,
             group: None,
         }),
@@ -2532,6 +2544,7 @@ async fn more_than_20_automatic_turns_keep_running_while_loop_and_pair_guards_ho
         paths: Vec::new(),
         waits: false,
         awaited: false,
+        prompt_wake: false,
         calm: None,
         consult_hop: None,
         group: None,
@@ -2649,6 +2662,7 @@ async fn waiting_background_triggers_do_not_hijack_or_steer_into_person_prompt()
                 from: Sender::Trigger.id().into(),
                 kind: MessageKind::Message,
                 awaited: false,
+                prompt_wake: false,
                 calm: None,
                 group: None,
             }),
@@ -2668,6 +2682,7 @@ async fn waiting_background_triggers_do_not_hijack_or_steer_into_person_prompt()
                 from: Sender::Trigger.id().into(),
                 kind: MessageKind::Message,
                 awaited: false,
+                prompt_wake: false,
                 calm: None,
                 group: None,
             }),
@@ -2778,6 +2793,7 @@ async fn waiting_background_triggers_do_not_hijack_or_steer_into_person_prompt()
                 from: "bisky".into(),
                 kind: MessageKind::Answer,
                 awaited: true,
+                prompt_wake: false,
                 calm: None,
                 group: None,
             }),
@@ -3072,4 +3088,144 @@ async fn asleep_chat_trigger_under_critical_pressure_is_held_coalesced_and_deliv
         webhook_trigger.request.is_some(),
         "delayed note must be injected before <webhook-request> so payload stays intact"
     );
+}
+
+#[tokio::test]
+async fn one_shot_and_ci_triggers_wake_in_settle_ms_while_recurring_triggers_coalesce() {
+    use sikemux_chat::server::chat::{ChatCommand, Origin as ChatOrigin};
+    use sikemux_chat::server::chat_state::ChatParts;
+    use sikemux_wire::protocol::{ChatLaunch, ChatStart, PermissionMode};
+
+    use crate::server::names::Starting;
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let project = add_project(&core, AddProjectParams::at(repo.clone()))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+    let open =
+        |ids: &[&str]| -> HashSet<String> { ids.iter().map(|id| (*id).to_owned()).collect() };
+    core.names().give(
+        Starting {
+            agent_id: "chief",
+            project: folder,
+            provider: Some("antigravity"),
+            resume_id: None,
+        },
+        open(&["chief"]),
+    );
+    core.names().settle(open(&["chief"]));
+
+    let launch = ChatLaunch {
+        agent_id: "chief".into(),
+        provider: "antigravity".into(),
+        cwd: repo,
+        program: "/bin/false".into(),
+        args: Vec::new(),
+        env: Default::default(),
+        mcp_servers: Vec::new(),
+        resume_id: None,
+        permission_mode: PermissionMode::Auto,
+        model: None,
+        model_provider: None,
+        effort: None,
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    let mut running = core
+        .chats()
+        .insert(&core, launch, ChatOrigin::default(), None)
+        .unwrap();
+    running.chat.mark_ready(ChatStart {
+        session_id: "ses-chief-trigger".into(),
+        capabilities: json!({ "steering": true }),
+        setup: json!({}),
+    });
+
+    let driver = tokio::spawn(async move {
+        let mut received = Vec::new();
+        while let Some(cmd) = running.queue.recv().await {
+            if let ChatCommand::Letter { text, reply, .. } = cmd {
+                received.push(text);
+                let _ = reply.send(Delivery::NewTurn);
+                break;
+            }
+        }
+        received
+    });
+
+    let mailbox = &core.harness().mailbox;
+
+    // 1. Right after a turn ends (0 ms elapsed), a one-shot CI trigger queues briefly with
+    //    SETTLE_MS (1.5 s), and a fresh person prompt still defers it via `after_turn` (Decision #1083).
+    core.seen().turn_ended("chief");
+    let immediate = from_trigger_delivery(
+        &core,
+        "chief".to_owned(),
+        "Watch build run".to_owned(),
+        "Sent by trigger 11218. It will not fire again.".to_owned(),
+        None,
+        true,
+    )
+    .await
+    .expect("immediate CI trigger queues briefly");
+    assert_eq!(immediate["delivery"], json!("waiting"));
+    assert_eq!(mailbox.rest_for(&core, "chief"), SETTLE_MS);
+
+    delivery::person_wrote(&core, "chief");
+    {
+        let state = mailbox.state.locked();
+        let waiting = state.waiting.get("chief").expect("trigger still waiting");
+        assert_eq!(waiting.len(), 1);
+        assert!(
+            waiting[0].after_turn,
+            "fresh person prompt must still run ahead of a waiting prompt-wake trigger"
+        );
+    }
+    let _ = mailbox.take("chief");
+
+    // 2. Once SETTLE_MS (1.5 s) has elapsed after turn end (still well inside 30 s AUTO_SETTLE_MS),
+    //    a recurring background trigger still coalesces in `waiting`, while a one-shot CI trigger
+    //    delivers immediately (`newTurn`) instead of sitting stuck in `↑ 1 queued`.
+    tokio::time::sleep(std::time::Duration::from_millis(SETTLE_MS + 100)).await;
+
+    let recurring = from_trigger_delivery(
+        &core,
+        "chief".to_owned(),
+        "Hourly poll".to_owned(),
+        "Sent by trigger 200. It fires again in 1h.".to_owned(),
+        Some("trigger:200".to_owned()),
+        false,
+    )
+    .await
+    .expect("recurring trigger queues");
+    assert_eq!(recurring["delivery"], json!("waiting"));
+    assert_eq!(mailbox.rest_for(&core, "chief"), AUTO_SETTLE_MS);
+    let _ = mailbox.take("chief");
+
+    let ci = from_trigger_delivery(
+        &core,
+        "chief".to_owned(),
+        "Watch nightly.yml dispatch 52312590025".to_owned(),
+        "Sent by trigger 11217. It will not fire again.".to_owned(),
+        None,
+        true,
+    )
+    .await
+    .expect("one-shot CI trigger delivers");
+    assert_eq!(
+        ci["delivery"],
+        json!("newTurn"),
+        "one-shot CI trigger must wake an idle chat past SETTLE_MS immediately: {ci}"
+    );
+    let received = tokio::time::timeout(std::time::Duration::from_secs(2), driver)
+        .await
+        .expect("chief chat received CI trigger")
+        .unwrap();
+    assert_eq!(received.len(), 1);
+    assert!(received[0].contains("Watch nightly.yml dispatch 52312590025"));
 }
