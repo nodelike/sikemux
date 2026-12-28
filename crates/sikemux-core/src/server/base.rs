@@ -829,6 +829,7 @@ pub(super) fn board_above() -> BoardAbove {
         work_triggers: |core, project, work_id| core.triggers().for_work(project, work_id),
         work_pause_triggers: |core, project, work_id| {
             let paused = core.triggers().pause_for_work(
+                core,
                 project,
                 work_id,
                 sikemux_process::clock::epoch_ms(),

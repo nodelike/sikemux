@@ -1,0 +1,9 @@
+{
+  "triggerId": "trg_0123456789abcdef01234567",
+  "title": "Daily standup",
+  "body": "Review open blockers and send summary",
+  "fireAt": "2026-12-29T04:00:00.000Z",
+  "cronExpr": "30 9 * * 1,2,3,4,5",
+  "timezone": "Asia/Kolkata",
+  "dedupKey": "rem:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:trg_0123456789abcdef01234567:1798516800000"
+}

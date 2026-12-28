@@ -20,7 +20,8 @@ use super::super::workspace::HeldChat;
 use super::super::Core;
 use super::api::unhook;
 use super::{
-    check, ci, on_mod, rundeck, Due, Firing, Late, ReplicatedTrigger, Trigger, MAX_HELD_REQUESTS,
+    check, ci, on_mod, push_reminders, rundeck, Due, Firing, Late, ReplicatedTrigger, Trigger,
+    MAX_HELD_REQUESTS,
 };
 
 /// Computes the next fire timestamp after `now` for a trigger due at `due`.
@@ -152,6 +153,9 @@ pub(crate) fn resume(core: &Arc<Core>) {
         }
     }
     for firing in missed {
+        if let Some(Late::ChatClosed(due)) = firing.late {
+            push_reminders::sync_ack_async(core, &firing.trigger, due, None);
+        }
         tokio::spawn(fire(core.clone(), firing));
     }
     if !held.is_empty() {
@@ -184,9 +188,13 @@ pub(crate) fn settle(core: &Arc<Core>) {
         looking,
         moved,
         next,
+        acked_reminders,
     } = core.triggers().take_due(Some(core), epoch_ms());
     if let Some(next) = next {
         core.triggers().wake.at(next);
+    }
+    for (trigger, due, next_fire) in acked_reminders {
+        push_reminders::sync_ack_async(core, &trigger, due, next_fire);
     }
     for id in looking {
         tokio::spawn(look(core.clone(), id));

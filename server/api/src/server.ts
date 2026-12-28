@@ -40,6 +40,10 @@ import { attachShares } from "./share/server.ts";
 import { StashFiles } from "./stash/files.ts";
 import { R2Client } from "./storage/r2.ts";
 import {
+  dispatchDuePushReminders,
+  purgePushReminders,
+} from "./triggers/reminders.ts";
+import {
   purgeTriggerDeliveries,
   reclaimExpiredTriggerLeases,
   tickScopeTriggers,
@@ -356,6 +360,9 @@ export async function startServer(
       purgeTriggerDeliveries(database.db, log).catch((error: unknown) =>
         log.error({ err: error }, "purging expired trigger deliveries failed"),
       ),
+      purgePushReminders(database.db, log).catch((error: unknown) =>
+        log.error({ err: error }, "purging expired push reminders failed"),
+      ),
     ]).finally(() => {
       sweeping = false;
     });
@@ -372,6 +379,10 @@ export async function startServer(
       reclaimExpiredTriggerLeases(database.db, hookHosts, log).catch(
         (error: unknown) =>
           log.error({ err: error }, "reclaiming expired trigger leases failed"),
+      ),
+      dispatchDuePushReminders(database.db, pusher, log).catch(
+        (error: unknown) =>
+          log.error({ err: error }, "push reminder dispatcher failed"),
       ),
     ]).finally(() => {
       tickingTriggers = false;

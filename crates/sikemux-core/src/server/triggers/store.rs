@@ -12,8 +12,8 @@ use super::super::workspace::{Held, HeldChat};
 use super::super::Core;
 use super::dispatch::next_after;
 use super::{
-    check, cloud, dedupe, on_mod, park, rundeck, Due, Firing, FiringGuard, Late, ReplicatedTrigger,
-    Saved, Trigger, Triggers, FILE, LATE_GRACE_MS, MIRRORED_FILE,
+    check, cloud, dedupe, on_mod, park, push_reminders, rundeck, Due, Firing, FiringGuard, Late,
+    ReplicatedTrigger, Saved, Trigger, Triggers, FILE, LATE_GRACE_MS, MIRRORED_FILE,
 };
 
 impl Triggers {
@@ -267,9 +267,9 @@ impl Triggers {
         })
     }
 
-    pub(crate) fn pause_for_work(&self, project: &str, work_id: u64, now: u64) -> u32 {
-        self.change(|state| {
-            let mut paused: u32 = 0;
+    pub(crate) fn pause_for_work(&self, core: &Core, project: &str, work_id: u64, now: u64) -> u32 {
+        let paused = self.change(|state| {
+            let mut paused = Vec::new();
             for trigger in &mut state.triggers {
                 if !trigger.wait_chaser
                     && trigger.work_project.as_deref() == Some(project)
@@ -277,11 +277,15 @@ impl Triggers {
                     && trigger.stopped.is_none()
                 {
                     trigger.stopped = Some(now);
-                    paused = paused.saturating_add(1);
+                    paused.push(trigger.clone());
                 }
             }
             paused
-        })
+        });
+        for trigger in &paused {
+            push_reminders::sync_cancel_async(core, trigger);
+        }
+        paused.len() as u32
     }
 
     fn shown_where(&self, keep: impl Fn(&Trigger) -> bool) -> Vec<ChatTrigger> {
@@ -553,6 +557,7 @@ impl Triggers {
         let mut firing = Vec::new();
         let mut looking = Vec::new();
         let mut moved = Vec::new();
+        let mut acked_reminders = Vec::new();
         let mut changed = false;
         state.triggers.retain_mut(|trigger| {
             let Some(due) = trigger.next_at.filter(|due| *due <= now) else {
@@ -615,6 +620,9 @@ impl Triggers {
                 next_after(&trigger.when, due, now)
             };
             let last = next.is_none();
+            if push_reminders::is_candidate(trigger) {
+                acked_reminders.push((trigger.clone(), due, next));
+            }
             if trigger.check.is_some() {
                 looking.push(trigger.id);
                 moved.push(trigger.clone());
@@ -664,6 +672,7 @@ impl Triggers {
             looking,
             moved,
             next,
+            acked_reminders,
         }
     }
 

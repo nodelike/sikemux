@@ -4629,6 +4629,102 @@
       }
     },
     {
+      "method": "put",
+      "path": "/v1/triggers/reminders",
+      "operationId": "upsertPushReminder",
+      "summary": "Mirror or update a user-facing timed trigger as a server-side push reminder",
+      "auth": "sessionOrHost",
+      "request": "PushReminderUpsert",
+      "responses": {
+        "200": {
+          "description": "The mirrored push reminder was updated or already recorded.",
+          "body": "PushReminder"
+        },
+        "201": {
+          "description": "The mirrored push reminder was created.",
+          "body": "PushReminder"
+        },
+        "400": {
+          "description": "Invalid fire time, cron expression, timezone, or payload.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Caller does not own the target host.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "Per-user pending push reminder limit reached.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/triggers/reminders/{triggerId}/ack",
+      "operationId": "ackPushReminder",
+      "summary": "Acknowledge that a host fired a mirrored reminder locally, suppressing server push fallback",
+      "auth": "sessionOrHost",
+      "request": "PushReminderAck",
+      "requestOptional": true,
+      "responses": {
+        "200": {
+          "description": "Acknowledgement outcome and optional next recurring reminder.",
+          "body": "PushReminderAckResult"
+        },
+        "400": {
+          "description": "Invalid trigger id or acknowledgement payload.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Caller does not own the target host.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/triggers/reminders/{triggerId}/cancel",
+      "operationId": "cancelPushReminder",
+      "summary": "Cancel pending server-side push reminders for a trigger",
+      "auth": "sessionOrHost",
+      "request": "PushReminderCancel",
+      "requestOptional": true,
+      "responses": {
+        "200": {
+          "description": "Count of pending push reminders cancelled.",
+          "body": "PushReminderCancelResult"
+        },
+        "400": {
+          "description": "Invalid trigger id or cancel payload.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Caller does not own the target host.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "delete",
+      "path": "/v1/triggers/reminders/{triggerId}",
+      "operationId": "deletePushReminder",
+      "summary": "Cancel all pending server-side push reminders for a trigger",
+      "auth": "sessionOrHost",
+      "responses": {
+        "204": {
+          "description": "Pending push reminders for the trigger were cancelled."
+        },
+        "400": {
+          "description": "Invalid trigger id or missing hostId for session caller.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Caller does not own the target host.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
       "method": "post",
       "path": "/v1/requests",
       "operationId": "createExternalRequest",

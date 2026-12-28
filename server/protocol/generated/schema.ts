@@ -5234,6 +5234,102 @@ export const schema = {
       minimum: 0,
       maximum: 2147483647,
     },
+    PushReminder: {
+      description:
+        "A server-mirrored push reminder fired to the user's mobile devices when their host is asleep or unreachable.",
+      type: "object",
+      properties: {
+        id: { type: "string", minLength: 1, maxLength: 64 },
+        hostId: { $ref: "#/$defs/DeviceKey" },
+        triggerId: { $ref: "#/$defs/TriggerId" },
+        title: { type: "string", minLength: 1, maxLength: 160 },
+        body: { type: "string", minLength: 1, maxLength: 512 },
+        fireAt: { type: "string", format: "date-time" },
+        cronExpr: { type: ["string", "null"], minLength: 1, maxLength: 128 },
+        timezone: { type: "string", minLength: 1, maxLength: 128 },
+        status: { $ref: "#/$defs/PushReminderStatus" },
+        dedupKey: { type: "string", pattern: "^[A-Za-z0-9_.:/@-]{1,256}$" },
+        createdAt: { type: "string", format: "date-time" },
+        updatedAt: { type: "string", format: "date-time" },
+      },
+      required: [
+        "id",
+        "hostId",
+        "triggerId",
+        "title",
+        "body",
+        "fireAt",
+        "cronExpr",
+        "timezone",
+        "status",
+        "dedupKey",
+        "createdAt",
+        "updatedAt",
+      ],
+      additionalProperties: false,
+    },
+    PushReminderAck: {
+      description:
+        "Host acknowledgement that a mirrored trigger fired locally, suppressing server push fallback and optionally arming the next recurring slot.",
+      type: "object",
+      properties: {
+        hostId: { $ref: "#/$defs/DeviceKey" },
+        dedupKey: { type: "string", pattern: "^[A-Za-z0-9_.:/@-]{1,256}$" },
+        nextFireAt: { type: "string", format: "date-time" },
+        nextDedupKey: { type: "string", pattern: "^[A-Za-z0-9_.:/@-]{1,256}$" },
+      },
+      additionalProperties: false,
+    },
+    PushReminderAckResult: {
+      description: "Outcome of a host push reminder acknowledgement.",
+      type: "object",
+      properties: {
+        acked: { type: "boolean" },
+        reminder: { $ref: "#/$defs/PushReminder" },
+        nextReminder: { $ref: "#/$defs/PushReminder" },
+      },
+      required: ["acked"],
+      additionalProperties: false,
+    },
+    PushReminderCancel: {
+      description:
+        "Cancel one or all pending server-side push reminders for a trigger.",
+      type: "object",
+      properties: {
+        hostId: { $ref: "#/$defs/DeviceKey" },
+        dedupKey: { type: "string", pattern: "^[A-Za-z0-9_.:/@-]{1,256}$" },
+      },
+      additionalProperties: false,
+    },
+    PushReminderCancelResult: {
+      description: "Number of pending push reminders cancelled.",
+      type: "object",
+      properties: { cancelled: { type: "integer", minimum: 0 } },
+      required: ["cancelled"],
+      additionalProperties: false,
+    },
+    PushReminderStatus: {
+      description: "Lifecycle status of a server-mirrored push reminder.",
+      type: "string",
+      enum: ["pending", "fired", "cancelled", "acked_by_host"],
+    },
+    PushReminderUpsert: {
+      description:
+        "Mirror or update a user-facing timed trigger as a server-side push reminder.",
+      type: "object",
+      properties: {
+        hostId: { $ref: "#/$defs/DeviceKey" },
+        triggerId: { $ref: "#/$defs/TriggerId" },
+        title: { type: "string", minLength: 1, maxLength: 160 },
+        body: { type: "string", minLength: 1, maxLength: 512 },
+        fireAt: { type: "string", format: "date-time" },
+        cronExpr: { type: "string", minLength: 1, maxLength: 128 },
+        timezone: { type: "string", minLength: 1, maxLength: 128 },
+        dedupKey: { type: "string", pattern: "^[A-Za-z0-9_.:/@-]{1,256}$" },
+      },
+      required: ["triggerId", "title", "body", "fireAt"],
+      additionalProperties: false,
+    },
     PushResult: {
       description:
         "What became of a push. sent: the platform accepted it. no_token: the phone has notifications off. not_allowed: the target is not a phone on the sender's account. throttled: over a limit, dropped. expired: its expiresAt had passed. not_set_up: this server cannot reach the phone's platform. failed: the platform refused it or could not be reached.",
