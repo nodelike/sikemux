@@ -540,3 +540,29 @@ fn enrich_verify_url_routes_bare_authuser_through_account_chooser_for_account_em
         Some("king.ruby1423@gmail.com")
     );
 }
+
+#[tokio::test]
+async fn google_names_only_the_account_it_was_asked_about() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1/userinfo", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut asked = [0u8; 2048];
+            let _ = socket.read(&mut asked).await;
+            let body = r#"{"email":"sam@example.com","name":"Sam Park"}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+    let named = userinfo_name_at(&endpoint, "token", "sam@example.com").await;
+    assert_eq!(named.as_deref(), Some("Sam Park"));
+    let other = userinfo_name_at(&endpoint, "token", "someone@example.com").await;
+    assert_eq!(other, None);
+    server.await.unwrap();
+}

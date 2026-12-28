@@ -22,6 +22,7 @@ use sikemux_calls::agent_accounts::UsedReset;
 use sikemux_calls::agent_accounts::UsingReset;
 use sikemux_calls::call;
 use sikemux_calls::params::NoParams;
+use sikemux_view::agent_accounts::Identity;
 use sikemux_view::agent_accounts::{
     Profile, ResetKind, ResetOutcome, Usage, UsageWindow, ACCOUNT_NEEDS_VERIFICATION,
     LICENSE_REQUIRED, SUBSCRIPTION_EXPIRED, SUBSCRIPTION_PAST_DUE,
@@ -29,6 +30,7 @@ use sikemux_view::agent_accounts::{
 use sikemux_view::workspace::LauncherInfo;
 
 use crate::core::Target;
+use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::rail::Rail;
 use crate::theme::{
@@ -115,8 +117,7 @@ struct Done {
 struct Shown<'a> {
     /// The account, or none for an agent the person never added an account to.
     profile: Option<&'a Profile>,
-    name: String,
-    email: Option<&'a str>,
+    who: Identity,
     usage: Option<&'a AccountUsage>,
     signed_out: bool,
     /// Its agent has not yet said whether it is signed in.
@@ -178,11 +179,6 @@ impl<'a> Shown<'a> {
             }
         }
         found
-    }
-
-    /// Whether its sign-in carries the person's own name, which tells two alike sign-ins apart.
-    fn is_named(&self, agent: &Agent) -> bool {
-        !self.name.contains('@') && self.name != agent.name
     }
 
     fn tier(&self) -> Option<&str> {
@@ -273,7 +269,6 @@ enum Reading {
 /// An agent that reports plan limits, with its accounts in the order they were added.
 struct Agent<'a> {
     provider: &'a str,
-    name: &'a str,
     accounts: Vec<Shown<'a>>,
     in_use: usize,
 }
@@ -285,12 +280,16 @@ impl<'a> Agent<'a> {
         let profiles = bench.accounts.of(provider);
         let accounts: Vec<Shown<'a>> = if profiles.is_empty() {
             let usage = bench.usage_of(&launcher.id);
+            let signed_out = launcher.status.as_deref() == Some("signedOut");
+            let read = usage.filter(|_| !signed_out);
+            let mut who = Identity::new(name.to_owned(), None);
+            who.name = read.and_then(|usage| usage.name.clone());
+            who.email = read.and_then(|usage| usage.email.clone());
             vec![Shown {
                 profile: None,
-                name: name.to_owned(),
-                email: usage.and_then(|usage| usage.email.as_deref()),
+                who,
                 usage,
-                signed_out: launcher.status.as_deref() == Some("signedOut"),
+                signed_out,
                 checking: launcher.status.is_none(),
             }]
         } else {
@@ -300,8 +299,7 @@ impl<'a> Agent<'a> {
                     let status = asked.and_then(|status| status.as_ref().ok());
                     Shown {
                         profile: Some(profile),
-                        name: profile.shown_name(status),
-                        email: status.and_then(|status| status.email.as_deref()),
+                        who: crate::accounts::who(bench, &Place::This, profile),
                         usage: crate::accounts::usage(bench, profile),
                         signed_out: status.is_some_and(|status| !status.signed_in),
                         checking: asked.is_none(),
@@ -321,7 +319,6 @@ impl<'a> Agent<'a> {
             .unwrap_or(0);
         Self {
             provider,
-            name,
             accounts,
             in_use,
         }
@@ -623,40 +620,9 @@ fn list(view: &View, agents: &[Agent], room: gpui_kit::Pixels, cx: &App) -> Div 
         .child(footer(view, agents, rest.len(), bare, cx))
 }
 
-/// Whose account it is: the agent, then the sign-in with most of it hidden.
-fn who(agent: &Agent, shown: &Shown, cx: &App) -> Div {
-    let t = Tokens::get(cx);
-    let part = |text: String| ui::text(text, TEXT_XS_H, FontWeight::NORMAL).flex_none();
-    let named = signed_in_as(agent, shown, TEXT_XS_H, cx);
-    div()
-        .min_w_0()
-        .flex()
-        .items_baseline()
-        .overflow_hidden()
-        .line_height(px(scaled(16., cx)))
-        .text_color(t.text_secondary)
-        .child(
-            ui::text(agent.name.to_owned(), TEXT_XS_H, FontWeight::MEDIUM)
-                .flex_none()
-                .text_color(t.text_primary),
-        )
-        .when_some(named, |who, named| {
-            who.child(part("·".into()).mx(px(4.)).text_color(t.icon_quiet))
-                .child(named)
-        })
-}
-
-/// The account's sign-in with most of it hidden, or the person's own name on it.
-fn signed_in_as(agent: &Agent, shown: &Shown, size: f32, cx: &App) -> Option<Div> {
-    let mail = (shown.email).or_else(|| shown.name.contains('@').then_some(shown.name.as_str()));
-    if let Some(mail) = mail {
-        return Some(crate::accounts::masked_email(mail, size, cx));
-    }
-    (shown.profile.is_some() && shown.name != agent.name).then(|| {
-        ui::text(shown.name.clone(), size, FontWeight::NORMAL)
-            .min_w_0()
-            .truncate()
-    })
+/// Whose account it is, beside the mark that says which agent's.
+fn who(shown: &Shown, cx: &App) -> Div {
+    crate::accounts::who_line(&shown.who, TEXT_XS_H, cx).line_height(px(scaled(16., cx)))
 }
 
 /// The agent's mark, with a dot on it when new chats start on this account.
@@ -855,7 +821,7 @@ fn account(view: &View, agent: &Agent, shown: &Shown, cx: &App) -> AnyElement {
         .min_w_0()
         .flex()
         .flex_col()
-        .child(who(agent, shown, cx))
+        .child(who(shown, cx))
         .when_some(stand_in.as_ref(), |name, scope| {
             name.child(
                 ui::text(scope.name.clone(), TEXT_3XS_H, FontWeight::NORMAL)
@@ -864,9 +830,7 @@ fn account(view: &View, agent: &Agent, shown: &Shown, cx: &App) -> AnyElement {
                     .text_color(t.text_tertiary),
             )
         })
-        .when(shown.is_named(agent), |name| {
-            name.tooltip(ui::tooltip(shown.name.clone()))
-        });
+        .tooltip(ui::tooltip(shown.who.label()));
     let open = view.set(move |reveal: &mut Reveal| {
         reveal.opened = Some(key.clone());
         reveal.turned = Some(TURN);
@@ -880,7 +844,7 @@ fn account(view: &View, agent: &Agent, shown: &Shown, cx: &App) -> AnyElement {
     )
     .id(group.clone())
     .role(Role::Button)
-    .aria_label(said_as(agent, shown))
+    .aria_label(shown.who.label())
     .test_support()
     .group(group.clone())
     .flex_none()
@@ -949,7 +913,11 @@ fn sheet(
 /// Whose page it is, on which plan, and whether new chats start there.
 fn identity(view: &View, agent: &Agent, shown: &Shown, cx: &App) -> Div {
     let t = Tokens::get(cx);
-    let tier = shown.tier().map(|tier| {
+    let title = (shown.who.name.clone())
+        .or_else(|| shown.who.masked_email())
+        .unwrap_or_else(|| shown.who.label());
+    let mail = (shown.who.email.as_deref()).filter(|_| shown.who.name.is_some());
+    let tier = shown.tier().filter(|tier| *tier != title).map(|tier| {
         ui::text(tier.to_owned(), TEXT_3XS, FontWeight::MEDIUM)
             .min_w_0()
             .truncate()
@@ -975,20 +943,20 @@ fn identity(view: &View, agent: &Agent, shown: &Shown, cx: &App) -> Div {
                 .items_center()
                 .gap(px(7.))
                 .child(
-                    ui::text(agent.name.to_owned(), TEXT_SM, FontWeight::SEMIBOLD)
-                        .flex_none()
+                    ui::text(title, TEXT_SM, FontWeight::SEMIBOLD)
+                        .min_w_0()
+                        .truncate()
                         .line_height(px(scaled(18., cx)))
                         .text_color(t.text_primary),
                 )
                 .children(tier),
         )
-        .children(signed_in_as(agent, shown, TEXT_2XS_H, cx).map(|mail| {
-            mail.line_height(px(scaled(15., cx)))
+        .children(mail.map(|mail| {
+            crate::accounts::masked_email(mail, TEXT_2XS_H, cx)
+                .line_height(px(scaled(15., cx)))
                 .text_color(t.text_secondary)
         }))
-        .when(shown.is_named(agent), |who| {
-            who.tooltip(ui::tooltip(shown.name.clone()))
-        });
+        .tooltip(ui::tooltip(shown.who.label()));
     div()
         .flex_none()
         .flex()
@@ -1269,7 +1237,7 @@ fn other(view: &View, agent: &Agent, shown: &Shown, cx: &App) -> Stateful<Div> {
     let t = Tokens::get(cx);
     let row = one_line(format!("plan-limits-other-{}", shown.key(agent.provider)))
         .child(mark(agent, shown, MARK, None, cx))
-        .child(who(agent, shown, cx).flex_1());
+        .child(who(shown, cx).flex_1());
     let state = |text: String, weight, ink| {
         ui::text(text, TEXT_3XS_H, weight)
             .flex_none()
@@ -1574,7 +1542,7 @@ fn reset_row(view: &View, agent: &Agent, shown: &Shown, kind: &ResetKind, cx: &A
             let spend = Spend {
                 launcher: (shown.usage).map_or_else(String::new, |usage| usage.launcher.clone()),
                 kind: kind.id.clone(),
-                account: said_as(agent, shown),
+                account: shown.who.label(),
                 what: kind.label.clone(),
             };
             button("use", t!("Use"))
@@ -1613,17 +1581,6 @@ fn done_row(done: &Resetting, cx: &App) -> Div {
             ui::text(done.done.clone(), TEXT_2XS_H, FontWeight::NORMAL)
                 .text_color(t.text_secondary),
         )
-}
-
-/// The account in words, for toasts and screen readers, with its email masked.
-fn said_as(agent: &Agent, shown: &Shown) -> String {
-    match shown.name.contains('@') {
-        true => {
-            let (start, end) = crate::accounts::masked(&shown.name);
-            format!("{} {start}•••{end}", agent.name)
-        }
-        false => shown.name.clone(),
-    }
 }
 
 /// A reset to spend, and the names a toast says it by.

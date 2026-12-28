@@ -888,16 +888,10 @@ impl Workbench {
         (self.reads.usage.iter()).find(|account| account.launcher == launcher)
     }
 
-    /// The most of any window of its plan the launcher's account has used.
-    pub fn usage_peak(&self, launcher: &str) -> Option<f64> {
-        let account = self.usage_of(launcher)?;
-        let usage = account.usage.as_ref()?;
-        let now = crate::ui::time::now_ms();
-        let stale = account.is_stale(now);
-        (usage.deciding())
-            .filter(|window| !(stale && window.is_past_reset(now)))
-            .map(|window| window.used_at(now))
-            .reduce(f64::max)
+    /// The most the launcher's account has used of any limit `model` counts against.
+    pub fn usage_peak(&self, launcher: &str, model: Option<&str>) -> Option<f64> {
+        self.usage_of(launcher)?
+            .used_for(model, crate::ui::time::now_ms())
     }
 
     /// Opens settings on `page`, as a link to one of them does.

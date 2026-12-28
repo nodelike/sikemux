@@ -110,6 +110,24 @@ pub fn saved_key(integration: &str) -> Option<String> {
     })
 }
 
+/// The email of the OpenCode account it is signed in to, when it has one.
+pub fn account_email() -> Option<String> {
+    opencode_db_paths().iter().find_map(|db| {
+        let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+        account_email_in(&conn)
+    })
+}
+
+fn account_email_in(conn: &Connection) -> Option<String> {
+    conn.query_row(
+        "SELECT account.email FROM account_state \
+         JOIN account ON account.id = account_state.active_account_id LIMIT 1",
+        [],
+        |row| row.get(0),
+    )
+    .ok()
+}
+
 fn normalize_unix_secs(raw: u64) -> u64 {
     if raw > 10_000_000_000 {
         raw / 1000
@@ -581,4 +599,24 @@ fn model_entry(id: &str, input: &[&str], about: Option<&Model>, cost: Option<Cos
         );
     }
     Value::Object(entry)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_account_in_use_says_its_email() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE account (id TEXT, email TEXT);
+             CREATE TABLE account_state (id INTEGER, active_account_id TEXT);
+             INSERT INTO account VALUES ('a', 'old@example.com'), ('b', 'now@example.com');
+             INSERT INTO account_state VALUES (1, 'b');",
+        )
+        .unwrap();
+        assert_eq!(account_email_in(&conn).as_deref(), Some("now@example.com"));
+        conn.execute_batch("DELETE FROM account_state").unwrap();
+        assert_eq!(account_email_in(&conn), None);
+    }
 }

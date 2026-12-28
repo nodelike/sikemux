@@ -769,6 +769,16 @@ pub async fn run<B: Backend>(
             } = Carried::from(rebind);
             let sink = sink(quiet_load || chat.saved_shown.load(Ordering::Acquire));
             chat.emit(ChatEventKind::Status, json!({ "state": "initializing" }));
+            // The move shows at once, not once the agent has started, which can take seconds.
+            let (moved, carried): (Vec<Value>, Vec<Value>) = (carried.into_iter())
+                .partition(|update| UpdateKind::of(update) == Some(UpdateKind::AccountSwitched));
+            for update in moved {
+                let session = launch.resume_id.as_deref().unwrap_or(chat.agent_id());
+                chat.emit(
+                    ChatEventKind::SessionUpdate,
+                    json!({ "sessionId": session, "update": update }),
+                );
+            }
             chat.feed.hold();
             // With no history to come, a message sent while the agent starts shows at once.
             if first && chat.history_in_place() {

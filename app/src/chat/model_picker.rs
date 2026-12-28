@@ -1653,14 +1653,17 @@ impl Menu {
                 .cursor_pointer()
                 .text_size(crate::theme::ui_text(TEXT_2XS_H))
         };
+        let model = (self.picked.model.as_ref()).map(|model| model.current.as_str());
         let chips = profiles.into_iter().map(|profile| {
             let status = accounts::status(bench, profile).and_then(|status| status.as_ref().ok());
             let signed_out = status.is_some_and(|status| !status.signed_in);
             let chosen = on.as_deref() == Some(profile.id.as_str());
             let meta = match signed_out {
                 true => Some(t!("Signed out").to_owned()),
-                false => accounts::used(bench, profile).map(|used| format!("{}%", used.round())),
+                false => accounts::used(bench, profile, model)
+                    .map(|used| t!("{percent}% used", percent = used.round())),
             };
+            let name = accounts::label(bench, profile);
             let (menu, pick, chosen_profile) = (this.clone(), pick.clone(), profile.clone());
             chip(SharedString::from(format!("model-account-{}", profile.id)))
                 .map(|chip| match chosen {
@@ -1672,8 +1675,8 @@ impl Menu {
                 } else {
                     t.text_primary
                 })
-                .child(accounts::avatar(bench.accounts.avatar(profile), 14.))
-                .child(profile.shown_name(status))
+                .child(ui::mark(&profile.provider, 14., cx))
+                .child(name.clone())
                 .children(meta.map(|meta| div().text_color(t.text_tertiary).child(meta)))
                 .clicks(move |_, window, cx| {
                     if chosen {
@@ -1687,7 +1690,6 @@ impl Menu {
                         }),
                         false => {
                             pick(&profile, cx);
-                            let name = profile.shown_name(None);
                             menu.update(cx, |menu, cx| {
                                 menu.say(t!("On {name}", name = name).into(), cx)
                             });

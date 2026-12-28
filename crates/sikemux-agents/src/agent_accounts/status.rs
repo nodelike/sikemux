@@ -634,7 +634,7 @@ fn parse_codex_status(result: &Value) -> AccountStatus {
     });
     AccountStatus {
         signed_in: account.is_some(),
-        name: None,
+        name: text_of("workspaceName"),
         email: text_of("email"),
         plan: text_of("planType"),
         organization: None,
@@ -675,9 +675,31 @@ pub(crate) async fn codex_account(
     program: &Path,
     config_path: Option<&str>,
 ) -> Result<AccountStatus, String> {
-    Ok(parse_codex_status(
+    let mut status = parse_codex_status(
         &codex_app_server(program, config_path, "account/read", "account").await?,
-    ))
+    );
+    if let (None, Some(email)) = (&status.name, &status.email) {
+        let home = match config_path {
+            Some(folder) => Some(sikemux_process::paths::account_dir(folder)),
+            None => AgentKind::Codex.home_root(),
+        };
+        status.name = home.and_then(|home| codex_person_in(&home, email));
+    }
+    Ok(status)
+}
+
+/// The person's name in the identity token Codex saved, when it is still about `email`.
+fn codex_person_in(home: &Path, email: &str) -> Option<String> {
+    use base64::Engine as _;
+
+    let saved: Value = serde_json::from_slice(&std::fs::read(home.join("auth.json")).ok()?).ok()?;
+    let token = saved.pointer("/tokens/id_token")?.as_str()?;
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(token.split('.').nth(1)?)
+        .ok()?;
+    let claims: Value = serde_json::from_slice(&claims).ok()?;
+    let name = claims.get("name")?.as_str()?.trim();
+    (claims.get("email")?.as_str() == Some(email) && !name.is_empty()).then(|| name.to_owned())
 }
 
 #[derive(serde::Deserialize)]
@@ -824,6 +846,15 @@ async fn antigravity_email(config_path: Option<&str>) -> Option<String> {
         .flatten()
 }
 
+/// The name and email an agent keeps in its own files, for those that tell no one else.
+pub fn person(provider: &str, config_path: Option<&str>) -> (Option<String>, Option<String>) {
+    match AgentKind::from_name(provider) {
+        Some(AgentKind::Grok) => super::plan_limits::grok_person(config_path),
+        Some(AgentKind::Opencode) => (None, crate::sessions::opencode::account_email()),
+        _ => (None, None),
+    }
+}
+
 async fn ask_account(
     provider: &str,
     program: &Path,
@@ -852,13 +883,24 @@ async fn ask_account(
     let status = check_sign_in(provider, program, config_path, providers).await;
     let account = match &status {
         AgentStatus::Ready { account } => {
-            let email = if kind == AgentKind::Antigravity && account.as_deref() != Some("apiKey") {
-                antigravity_email(config_path).await
-            } else {
-                None
+            let keyed = account.as_deref() == Some("apiKey");
+            let (name, email) = match kind {
+                AgentKind::Antigravity if !keyed => {
+                    let email = antigravity_email(config_path).await;
+                    let name = match &email {
+                        Some(email) => {
+                            crate::sessions::antigravity::account_name(config_path, email).await
+                        }
+                        None => None,
+                    };
+                    (name, email)
+                }
+                _ if !keyed => person(provider, config_path),
+                _ => (None, None),
             };
             Ok(AccountStatus {
                 signed_in: true,
+                name,
                 email,
                 method: account.clone(),
                 sessions,

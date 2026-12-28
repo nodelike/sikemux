@@ -395,8 +395,7 @@ fn has_room(core: &Core, agent_id: &str, since: u64, now: u64) -> bool {
     let roomy = |env: &BTreeMap<String, String>| {
         let folder = crate::launch::named_account(&agent.provider, env);
         usage::last_reading(&agent.provider, folder).is_some_and(|reading| {
-            reading.read_at > since
-                && allocate::has_room(&reading.usage, agent.model.as_deref(), now)
+            reading.read_at > since && reading.usage.has_room(agent.model.as_deref(), now)
         })
     };
     let own = takers

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags};
 use sikemux_process::paths::home;
+use sikemux_process::sync::Locked as _;
 
 use super::grok::percent_decode;
 use super::recent::{Found, Hit, Listed, PageScan};
@@ -731,6 +732,45 @@ async fn oauth_access_token(config_path: Option<&str>) -> Option<String> {
 /// used to target `Verify account` URLs at the right Google session.
 pub async fn oauth_account_email(config_path: Option<&str>) -> Option<String> {
     oauth_field(config_path, email_from_json).await
+}
+
+const USERINFO_URL: &str = "https://openidconnect.googleapis.com/v1/userinfo";
+
+/// The name Google gives for the account signed in as `email`, asked once with the sign-in agy
+/// saved in its folder. A sign-in kept in the Keychain is left alone, so it has no name here.
+pub(crate) async fn account_name(config_path: Option<&str>, email: &str) -> Option<String> {
+    static NAMES: std::sync::Mutex<BTreeMap<String, String>> =
+        std::sync::Mutex::new(BTreeMap::new());
+    if let Some(name) = NAMES.locked().get(email) {
+        return Some(name.clone());
+    }
+    let base = match config_path.map(str::trim).filter(|path| !path.is_empty()) {
+        Some(folder) => sikemux_process::paths::account_dir(folder),
+        None => home()?.join(".gemini"),
+    };
+    let token = tokio::task::spawn_blocking(move || oauth_field_in(&base, token_from_json))
+        .await
+        .ok()
+        .flatten()?;
+    let name = userinfo_name_at(USERINFO_URL, &token, email).await?;
+    NAMES.locked().insert(email.to_owned(), name.clone());
+    Some(name)
+}
+
+async fn userinfo_name_at(endpoint: &str, token: &str, email: &str) -> Option<String> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let client = crate::http::shared(&CLIENT, || {
+        crate::http::builder().timeout(LOAD_CODE_ASSIST_TIMEOUT)
+    })
+    .ok()?;
+    let response = client.get(endpoint).bearer_auth(token).send().await.ok()?;
+    let reply: serde_json::Value = response.error_for_status().ok()?.json().await.ok()?;
+    (reply.get("email")?.as_str()?)
+        .eq_ignore_ascii_case(email)
+        .then_some(())?;
+    let name = reply.get("name")?.as_str()?.trim();
+    (!name.is_empty() && name.len() <= 100 && !name.contains(char::is_control))
+        .then(|| name.to_owned())
 }
 
 fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {

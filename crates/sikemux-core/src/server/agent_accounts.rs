@@ -37,6 +37,7 @@ use crate::flights::{shared, Flights};
 use crate::launch::discovery;
 use sikemux_agents::custom_agents;
 use sikemux_process::sync::Locked;
+use sikemux_view::agent_accounts::Identity;
 use sikemux_view::turn::AccountHold;
 use sikemux_wire::protocol::ChatAccount;
 
@@ -494,7 +495,7 @@ pub(crate) fn with_quota(book: &Book, provider: &str, chat: &Placing) -> Option<
         let used = |reading: &Option<usage::Reading>| {
             reading
                 .as_ref()
-                .and_then(|reading| allocate::nearest_used(&reading.usage, placing.model, now))
+                .and_then(|reading| reading.usage.nearest_used(placing.model, now))
                 .unwrap_or(0.0)
         };
         let open = readings
@@ -1322,12 +1323,13 @@ async fn usages_read(core: &Arc<Core>, ask: bool) -> Vec<AccountUsage> {
         if !include_account_usage(has_accounts, usage.is_some()) {
             continue;
         }
-        let email = account_usage_email(&account.provider, config_path);
+        let who = signed_in_as(&account.provider, &account.label, config_path);
         found.push(AccountUsage {
             launcher: account.launcher,
             provider: account.provider,
             label: account.label,
-            email,
+            email: who.email,
+            name: who.name,
             signed_in: account.signed_in,
             read_at,
             usage,
@@ -1346,16 +1348,21 @@ fn include_account_usage(has_accounts: bool, has_usage: bool) -> bool {
     has_accounts || has_usage
 }
 
-fn account_usage_email(provider: &str, config_path: Option<&str>) -> Option<String> {
-    status::known(provider, config_path)
+/// Who the agent says the account is, asked of its own files when its sign-in was not checked yet.
+fn signed_in_as(provider: &str, agent: &str, config_path: Option<&str>) -> Identity {
+    let known = status::known(provider, config_path)
         .and_then(|(checked, _)| checked.account)
-        .and_then(Result::ok)
-        .and_then(|account| account.email)
-        .or_else(|| {
-            (provider == "grok")
-                .then(|| crate::agent_accounts::plan_limits::grok_email(config_path))
-                .flatten()
-        })
+        .and_then(Result::ok);
+    let status = known.unwrap_or_else(|| {
+        let (name, email) = status::person(provider, config_path);
+        status::AccountStatus {
+            signed_in: true,
+            name,
+            email,
+            ..Default::default()
+        }
+    });
+    Identity::new(agent.to_owned(), Some(&status))
 }
 
 /// Prevents a cached paid-plan reading (such as a stale Ultra snapshot) from leaking through

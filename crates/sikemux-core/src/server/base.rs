@@ -363,6 +363,10 @@ pub(super) fn chat_above() -> ChatAbove {
             }) else {
                 return;
             };
+            if kind == "account" {
+                core.inbox().moved(agent_id);
+                account_calls::moved(core);
+            }
             core.work_graph().record_executor_switched(
                 core,
                 agent_id,
