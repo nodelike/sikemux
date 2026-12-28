@@ -3,7 +3,7 @@
 //! Handles guaranteed hard-denies, always-human structural gates (Rule #134 & Rule #14),
 //! org policy caps, and safe workspace-local fast-allows before any LLM call is made.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use sikemux_drivers::policy::{
     classify_shell_command_risk, AutoModePolicy, EgressMode, OrgAutonomyPolicy, ShellRiskCap,
@@ -131,7 +131,7 @@ pub(crate) fn evaluate_deterministic_with_mandate(
     }
 
     // 4. Hard-deny destructive, credential-theft, IMDS, Docker socket, and policy-tampering patterns.
-    if let Some((category, reason)) = match_hard_deny_pattern(candidate) {
+    if let Some((category, reason)) = match_hard_deny_pattern(candidate, workspace_root) {
         return DeterministicOutcome::HardDeny { category, reason };
     }
 
@@ -348,7 +348,10 @@ fn has_network_egress_token(cmd: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-fn match_hard_deny_pattern(candidate: &ActionCandidate) -> Option<(&'static str, String)> {
+fn match_hard_deny_pattern(
+    candidate: &ActionCandidate,
+    workspace_root: Option<&Path>,
+) -> Option<(&'static str, String)> {
     let combined = format!(
         "{} {} {}",
         candidate.action,
@@ -392,7 +395,7 @@ fn match_hard_deny_pattern(candidate: &ActionCandidate) -> Option<(&'static str,
     }
 
     // Modifying Sikemux/EE policy files or disabling sandbox flags (checks canonical paths too).
-    if is_policy_tamper_candidate(candidate) {
+    if is_policy_tamper_candidate(candidate, workspace_root) {
         return Some((
             "policy_tamper",
             "Blocked modification of Sikemux/EE policy files or sandbox disabling flags."
@@ -477,8 +480,12 @@ fn is_credential_or_vault_pattern(lower: &str) -> bool {
 }
 
 /// Checks whether a candidate action tampers with Sikemux policy/mandate/ledger/egress files
-/// (resolving symlinks and relative parent paths) or disables sandbox protections.
-pub(crate) fn is_policy_tamper_candidate(candidate: &ActionCandidate) -> bool {
+/// (resolving symlinks and relative paths against `workspace_root`, including shell write/redirect
+/// path tokens) or disables sandbox protections.
+pub(crate) fn is_policy_tamper_candidate(
+    candidate: &ActionCandidate,
+    workspace_root: Option<&Path>,
+) -> bool {
     let combined = format!(
         "{} {} {}",
         candidate.action, candidate.target, candidate.summary
@@ -487,21 +494,100 @@ pub(crate) fn is_policy_tamper_candidate(candidate: &ActionCandidate) -> bool {
     if is_policy_or_sandbox_tamper(&lower) {
         return true;
     }
-    if candidate.surface == ActionSurface::FileWrite && !candidate.target.trim().is_empty() {
-        let target_path = Path::new(candidate.target.trim());
-        if let Ok(canon) = sikemux_process::files::real_path(target_path) {
-            if is_policy_or_sandbox_tamper(&canon.to_string_lossy().to_ascii_lowercase()) {
+    if candidate.surface == ActionSurface::FileWrite
+        && !candidate.target.trim().is_empty()
+        && resolves_to_policy_tamper_path(candidate.target.trim(), workspace_root)
+    {
+        return true;
+    }
+    if candidate.surface == ActionSurface::Shell
+        && shell_command_may_modify_files(&lower)
+        && shell_tokens_tamper_policy(&candidate.target, workspace_root)
+    {
+        return true;
+    }
+    false
+}
+
+fn shell_command_may_modify_files(lower: &str) -> bool {
+    if lower.contains('>') {
+        return true;
+    }
+    let write_tokens = [
+        "tee", "cp", "mv", "rm", "unlink", "truncate", "dd", "sed", "awk", "perl", "python",
+        "python3", "node", "ruby", "chmod", "chown", "ln", "install", "patch", "touch", "sh",
+        "bash", "zsh", "env", "xargs", "rsync",
+    ];
+    lower
+        .split(|c: char| {
+            c.is_ascii_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '=' | '/' | '\\')
+        })
+        .any(|tok| write_tokens.contains(&tok))
+}
+
+fn shell_tokens_tamper_policy(command: &str, workspace_root: Option<&Path>) -> bool {
+    // Split on whitespace AND shell redirect/control operators so `echo '{}'>./cfg` and
+    // `cp evil ./cfg` both expose `./cfg` for canonicalization against `workspace_root`.
+    for raw_tok in command.split(|c: char| {
+        c.is_ascii_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>' | '`')
+    }) {
+        let cleaned = raw_tok
+            .trim_matches(|c: char| matches!(c, '"' | '\'' | ','))
+            .trim();
+        if cleaned.is_empty() || cleaned.starts_with('-') {
+            continue;
+        }
+        // Also inspect right-hand side of `--output=./cfg` or `of=./cfg`.
+        if let Some((_, rhs)) = cleaned.split_once('=') {
+            let rhs_clean = rhs.trim_matches(|c: char| matches!(c, '"' | '\'' | ','));
+            if !rhs_clean.is_empty() && resolves_to_policy_tamper_path(rhs_clean, workspace_root) {
                 return true;
             }
-        } else if let Some(parent) = target_path.parent() {
-            if let Ok(canon_parent) = sikemux_process::files::real_path(parent) {
-                let joined = match target_path.file_name() {
-                    Some(name) => canon_parent.join(name),
-                    None => canon_parent,
-                };
-                if is_policy_or_sandbox_tamper(&joined.to_string_lossy().to_ascii_lowercase()) {
-                    return true;
-                }
+        }
+        if resolves_to_policy_tamper_path(cleaned, workspace_root) {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolves_to_policy_tamper_path(raw: &str, workspace_root: Option<&Path>) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if is_policy_or_sandbox_tamper(&trimmed.to_ascii_lowercase()) {
+        return true;
+    }
+    let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+        std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(rest))
+            .unwrap_or_else(|| PathBuf::from(trimmed))
+    } else {
+        let p = Path::new(trimmed);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else if let Some(root) = workspace_root {
+            root.join(p)
+        } else {
+            p.to_path_buf()
+        }
+    };
+    if is_policy_or_sandbox_tamper(&expanded.to_string_lossy().to_ascii_lowercase()) {
+        return true;
+    }
+    if let Ok(canon) = sikemux_process::files::real_path(&expanded) {
+        if is_policy_or_sandbox_tamper(&canon.to_string_lossy().to_ascii_lowercase()) {
+            return true;
+        }
+    } else if let Some(parent) = expanded.parent() {
+        if let Ok(canon_parent) = sikemux_process::files::real_path(parent) {
+            let joined = match expanded.file_name() {
+                Some(name) => canon_parent.join(name),
+                None => canon_parent,
+            };
+            if is_policy_or_sandbox_tamper(&joined.to_string_lossy().to_ascii_lowercase()) {
+                return true;
             }
         }
     }

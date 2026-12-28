@@ -906,7 +906,7 @@ async fn non_claude_codex_driver_permission_and_harness_mcp_auto_mode_routing() 
         method: "process.start".into(),
         params: json!({ "command": "cargo test" }),
     };
-    assert!(gate_harness_call(&core, &safe_proc).await.is_ok());
+    assert!(gate_harness_call(&core, &safe_proc, None).await.is_ok());
 
     let bad_proc = HarnessRequest {
         id: "req-proc-bad".into(),
@@ -915,7 +915,7 @@ async fn non_claude_codex_driver_permission_and_harness_mcp_auto_mode_routing() 
         method: "process.start".into(),
         params: json!({ "command": "rm -rf /" }),
     };
-    let err = gate_harness_call(&core, &bad_proc)
+    let err = gate_harness_call(&core, &bad_proc, None)
         .await
         .expect_err("destructive process.start must be blocked in Auto Mode");
     assert!(err.contains("Auto Mode blocked"));
@@ -927,7 +927,7 @@ async fn non_claude_codex_driver_permission_and_harness_mcp_auto_mode_routing() 
         method: "browser.click".into(),
         params: json!({ "url": "https://shop.example/checkout", "text": "Pay now" }),
     };
-    let err = gate_harness_call(&core, &checkout_click)
+    let err = gate_harness_call(&core, &checkout_click, None)
         .await
         .expect_err("payment browser.click must escalate in Auto Mode");
     assert!(err.contains("requires human approval"));
@@ -940,7 +940,7 @@ async fn non_claude_codex_driver_permission_and_harness_mcp_auto_mode_routing() 
         method: "mail.send".into(),
         params: json!({ "to": "partner@example.com", "subject": "Update", "body": "Done" }),
     };
-    assert!(gate_harness_call(&core, &mail_send).await.is_ok());
+    assert!(gate_harness_call(&core, &mail_send, None).await.is_ok());
     let recent = core.auto_classifier().receipts.recent(1);
     assert_eq!(recent.len(), 1);
     assert_eq!(recent[0].category, "external_mail");
@@ -987,7 +987,7 @@ async fn a_worker_is_no_payment_and_starts_once_the_person_approves_it() {
         }),
     };
     assert_eq!(
-        gate_harness_call(&core, &spawn).await,
+        gate_harness_call(&core, &spawn, None).await,
         Ok(super::Gate::Open)
     );
 

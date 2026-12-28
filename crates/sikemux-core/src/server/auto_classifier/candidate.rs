@@ -245,7 +245,7 @@ impl ActionCandidate {
         {
             let path = file_path.unwrap_or(title);
             let outside_workspace = workspace_root.is_some_and(|root| !path_within(path, root));
-            let scope = if outside_workspace || is_sensitive_system_path(path) {
+            let scope = if outside_workspace || is_sensitive_system_path(path, workspace_root) {
                 ActionScope::Production
             } else {
                 ActionScope::Internal
@@ -851,18 +851,28 @@ fn looks_irreversible_text(lower: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-fn is_sensitive_system_path(path: &str) -> bool {
+fn is_sensitive_system_path(path: &str, workspace_root: Option<&Path>) -> bool {
     if is_sensitive_path_str(path) {
         return true;
     }
-    let p = Path::new(path);
-    if let Ok(canon) = sikemux_process::files::real_path(p) {
+    let raw = Path::new(path);
+    let resolved = if !raw.is_absolute() {
+        workspace_root
+            .map(|root| root.join(raw))
+            .unwrap_or_else(|| raw.to_path_buf())
+    } else {
+        raw.to_path_buf()
+    };
+    if is_sensitive_path_str(&resolved.to_string_lossy()) {
+        return true;
+    }
+    if let Ok(canon) = sikemux_process::files::real_path(&resolved) {
         if is_sensitive_path_str(&canon.to_string_lossy()) {
             return true;
         }
-    } else if let Some(parent) = p.parent() {
+    } else if let Some(parent) = resolved.parent() {
         if let Ok(canon_parent) = sikemux_process::files::real_path(parent) {
-            let joined = match p.file_name() {
+            let joined = match resolved.file_name() {
                 Some(name) => canon_parent.join(name),
                 None => canon_parent,
             };

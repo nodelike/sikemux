@@ -875,7 +875,14 @@ async fn dispatch(
         &request.method,
         &request.params,
     )?;
-    if let Gate::AskPerson(why) = super::auto_classifier::gate_harness_call(core, &request).await? {
+    let pre_evaluated_mandate = matched_mandate
+        .as_ref()
+        .and_then(|g| g.evaluation())
+        .cloned();
+    if let Gate::AskPerson(why) =
+        super::auto_classifier::gate_harness_call(core, &request, pre_evaluated_mandate.as_ref())
+            .await?
+    {
         return match request.method.as_str() {
             "agent.spawn" => super::approvals::propose_spawn(core, &request, &why),
             _ => super::approvals::propose_push(core, request, &why).await,
@@ -1234,9 +1241,13 @@ async fn dispatch(
             core,
             &request.params,
         )),
-        "plugins.call" => DispatchOutcome::Pending(Box::pin(async move {
-            super::plugins::call_agent_tool(core, &request).await
-        })),
+        "plugins.call" => {
+            let pre_mandate = pre_evaluated_mandate.clone();
+            DispatchOutcome::Pending(Box::pin(async move {
+                super::plugins::call_agent_tool_with_mandate(core, &request, pre_mandate.as_ref())
+                    .await
+            }))
+        }
         "plugins.signin" => DispatchOutcome::Pending(Box::pin(async move {
             super::sign_in_asks::tool(core, &request).await
         })),
@@ -1894,14 +1905,15 @@ fn check_egress_taint_in_project(
             }
         }
         "browser.upload" => {
-            if !core
-                .space()
-                .taint()
-                .state(agent_id)
-                .read_summary_only_scopes
-                .is_empty()
-                || core.space().summary_egress().fail_closed_reason().is_some()
-            {
+            if super::space::summary_egress::is_summary_only_active(
+                core,
+                Some(agent_id),
+                project,
+                None,
+            )
+            .map_err(|reason| {
+                format!("browser.upload blocked by SummaryOnlyEgressGate: {reason}")
+            })? {
                 let tab_id = params.get("tabId").and_then(Value::as_str);
                 let active_url = core.hosts().browser_routes.url_for(Some(agent_id), tab_id);
                 let is_local = active_url
@@ -1909,7 +1921,7 @@ fn check_egress_taint_in_project(
                     .is_some_and(super::space::taint::is_local_url);
                 if !is_local {
                     return Err(
-                        "browser.upload blocked by SummaryOnlyEgressGate: uploading local files to an external site is disallowed after reading a summary-only scope."
+                        "browser.upload blocked by SummaryOnlyEgressGate: uploading local files to an external site is disallowed while a summary-only policy is active."
                             .to_owned(),
                     );
                 }

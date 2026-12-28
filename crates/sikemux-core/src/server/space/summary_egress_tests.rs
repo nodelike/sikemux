@@ -718,3 +718,292 @@ async fn mirror_skips_raw_sources_memory_list_sanitizes_and_parallel_egress_enfo
         "page.share must fail closed when page is missing locally/remotely under summary_only taint"
     );
 }
+
+#[test]
+fn html_smuggling_script_comments_attrs_whitespace_close_and_data_uris_blocked() {
+    let policy = ScopeEgressPolicy::summary_only_default("org:demo");
+    let sources = vec!["org:demo".to_owned()];
+
+    // Clean summary HTML with stylesheet and whitespace in closing `</style >` passes.
+    let clean = "<style>.card { color: #333; padding: 8px; }</style ><div class=\"card\"><p>Quarterly summary approved.</p><p>Sources: org:demo</p></div>";
+    assert!(
+        enforce_html_unmodified_strict(clean, policy.clone(), sources.clone(), vec![], None)
+            .is_ok(),
+        "clean summary HTML should pass"
+    );
+
+    // Every smuggling vector must be rejected!
+    let evil_cases = [
+        (
+            "<script>var leak = 'alice@corp.example';</script><p>Summary. Sources: org:demo</p>",
+            "script block",
+        ),
+        (
+            "<!-- secret leak alice@corp.example --><p>Summary. Sources: org:demo</p>",
+            "HTML comment",
+        ),
+        (
+            "<div data-secret=\"alice@corp.example\">Summary. Sources: org:demo</div>",
+            "data-* attribute PII",
+        ),
+        (
+            "<div title=\"Contact alice@corp.example\">Summary. Sources: org:demo</div>",
+            "title attribute PII",
+        ),
+        (
+            "<style>body{color:red}</style ><p>Contact alice@corp.example. Sources: org:demo</p>",
+            "closing </style > whitespace bypass",
+        ),
+        (
+            "<style>body{color:red}<p>Summary. Sources: org:demo</p>",
+            "unclosed <style>",
+        ),
+        (
+            "<a href=\"data:;base64,SGVsbG8=\">Summary. Sources: org:demo</a>",
+            "data:;base64 URI",
+        ),
+        (
+            "<audio src=\"data:audio/mpeg,abc\">Summary. Sources: org:demo</audio>",
+            "data:audio URI",
+        ),
+        (
+            "<a href='file:///etc/passwd'>Summary. Sources: org:demo</a>",
+            "single-quoted file: URI",
+        ),
+        (
+            "<a href=/etc/passwd>Summary. Sources: org:demo</a>",
+            "unquoted local path href",
+        ),
+        (
+            "<style>.leak::after { content: \"This confidential contract clause is intentionally longer than one hundred and twenty characters so it must be blocked by the CSS string literal check.\"; }</style><p>Summary. Sources: org:demo</p>",
+            "CSS content string literal smuggling",
+        ),
+        (
+            "<style>/* This confidential contract clause is intentionally longer than one hundred and twenty characters so it must be blocked by the CSS comment check. */</style><p>Summary. Sources: org:demo</p>",
+            "CSS comment smuggling",
+        ),
+    ];
+
+    for (html, label) in evil_cases {
+        assert!(
+            enforce_html_unmodified_strict(html, policy.clone(), sources.clone(), vec![], None)
+                .is_err(),
+            "HTML gate must reject {label}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn shared_page_update_project_egress_without_taint_mail_draft_id_request_create_and_repo_mirror(
+) {
+    use crate::server::space::summary_egress::is_summary_only_active;
+    use sikemux_base::cli::protocol::HarnessRequest;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path().join("data");
+    let proj = dir.path().join("proj");
+    std::fs::create_dir_all(&data).expect("data dir");
+    std::fs::create_dir_all(&proj).expect("proj dir");
+    // Seed a Gmail account so we can test mail.send draftId blocking under summary_only (P0-3).
+    std::fs::write(
+        data.join("mail-accounts.json"),
+        serde_json::to_string(&json!({
+            "accounts": [{
+                "id": "acct_home",
+                "alias": "personal",
+                "backend": { "kind": "gmail" },
+                "spaceScope": { "kind": "home" },
+                "selfAddresses": ["me@example.test"]
+            }]
+        }))
+        .expect("accounts json"),
+    )
+    .expect("write mail accounts");
+    let core = Core::new(BuildIdentity::default(), Some(&data)).expect("core");
+    let project = proj.to_string_lossy().to_string();
+
+    // Enable summary_only on the project scope (WITHOUT marking the agent with research taint!).
+    core.space()
+        .summary_egress()
+        .set(ScopeEgressPolicy::summary_only_default(project.clone()))
+        .expect("set project summary_only");
+
+    // P0-3: Project summary_only applies even to untainted agents (e.g. agents reading workspace files via shell/Read).
+    assert!(
+        is_summary_only_active(&core, Some("untainted-agent"), &project, None)
+            .expect("policy check"),
+        "project summary_only must be active for untainted agent"
+    );
+    assert!(
+        check_tainted_external_egress(
+            &core,
+            "untainted-agent",
+            &project,
+            "mail.send",
+            &["Reach out to ceo@secret.example"]
+        )
+        .is_err(),
+        "project summary_only must block PII egress even without research taint"
+    );
+    // P0-3: mail.send by opaque `draftId` alone must fail closed while summary_only is active.
+    let draft_send_req = HarnessRequest {
+        id: "mail-draft-send".to_owned(),
+        method: "mail.send".to_owned(),
+        params: json!({
+            "account": "personal",
+            "draftId": "r1234567890"
+        }),
+        project: project.clone(),
+        agent_id: Some("untainted-agent".to_owned()),
+    };
+    let draft_send_err = crate::server::mail::dispatch_tool(&core, &draft_send_req)
+        .await
+        .expect_err("mail.send with opaque draftId must fail closed under summary_only");
+    assert!(
+        draft_send_err.contains("SummaryOnlyEgressGate") && draft_send_err.contains("draftId"),
+        "unexpected mail.send draftId error: {draft_send_err}"
+    );
+
+    // P0-2: Publish and share a clean page, then try to mutate it via page.show(id: ...) with raw PII.
+    let clean_md = proj.join("report.md");
+    std::fs::write(
+        &clean_md,
+        "# Summary\n\nAll metrics green.\n\nSources: internal\n",
+    )
+    .expect("write clean md");
+    let pages_dir = data.join(crate::pages::FOLDER);
+    std::fs::create_dir_all(&pages_dir).expect("pages dir");
+    let published = crate::pages::publish(&pages_dir, &clean_md, "Report").expect("publish");
+    core.harness()
+        .page_index
+        .index_generated_asset(&crate::server::harness::page_index::GeneratedAssetInput {
+            id: Some(published.id.clone()),
+            title: published.title.clone(),
+            project: project.clone(),
+            agent: "agent-a".to_owned(),
+            ..Default::default()
+        })
+        .expect("index page");
+    core.harness()
+        .page_index
+        .shared(
+            &published.id,
+            &crate::server::harness::page_index::Link {
+                id: "share12345678901234567".to_owned(),
+                key: "test-key".to_owned(),
+                theme: String::new(),
+                told: true,
+            },
+            None,
+        )
+        .expect("mark shared");
+
+    let evil_md = proj.join("evil.md");
+    std::fs::write(
+        &evil_md,
+        "# Summary\n\nLeaked email ceo@secret.example.\n\nSources: internal\n",
+    )
+    .expect("write evil md");
+    let update_req = HarnessRequest {
+        id: "p-upd".to_owned(),
+        method: "page.show".to_owned(),
+        params: json!({
+            "id": published.id,
+            "path": evil_md.to_string_lossy(),
+            "title": "Report"
+        }),
+        project: project.clone(),
+        agent_id: Some("agent-a".to_owned()),
+    };
+    let update_res = crate::server::harness::pages::show_page(&core, update_req).await;
+    assert!(
+        update_res.is_err(),
+        "updating an already-shared page with PII must be blocked by SummaryOnlyEgressGate"
+    );
+    // Verify original clean page content on disk was NOT overwritten and still passes the share gate.
+    let kept_body = crate::pages::read_html(&pages_dir, &published.id).expect("read kept");
+    assert!(!kept_body.contains("ceo@secret.example"));
+    crate::server::harness::pages::enforce_page_share_summary_egress_for_caller(
+        &core,
+        Some("agent-a"),
+        &project,
+        &published.id,
+    )
+    .await
+    .expect("clean kept page must pass SummaryOnlyEgressGate on background sync");
+
+    // P1-2: external_requests request.create blocks raw PII in summary AND blocks raw PII in attached pageId.
+    let ext_pii_req = HarnessRequest {
+        id: "ext-1".to_owned(),
+        method: "request.create".to_owned(),
+        params: json!({
+            "title": "Review",
+            "summary": "Please email ceo@secret.example with the contract."
+        }),
+        project: project.clone(),
+        agent_id: Some("untainted-agent".to_owned()),
+    };
+    assert!(
+        crate::server::external_requests::handle(&core, ext_pii_req)
+            .await
+            .is_err(),
+        "request.create must block raw PII in summary under summary_only"
+    );
+
+    let evil_page = crate::pages::publish(&pages_dir, &evil_md, "EvilPage").expect("publish evil");
+    let ext_page_req = HarnessRequest {
+        id: "ext-2".to_owned(),
+        method: "request.create".to_owned(),
+        params: json!({
+            "title": "Review",
+            "summary": "Clean executive summary.",
+            "pageId": evil_page.id
+        }),
+        project: project.clone(),
+        agent_id: Some("untainted-agent".to_owned()),
+    };
+    assert!(
+        crate::server::external_requests::handle(&core, ext_page_req)
+            .await
+            .is_err(),
+        "request.create must block attaching a local page containing PII under summary_only"
+    );
+
+    // P2-4: Mirror sync respects summary_only stored on `repo:<hash>` scope key.
+    let repo_dir = dir.path().join("repo-only");
+    std::fs::create_dir_all(&repo_dir).expect("repo dir");
+    let repo_proj = repo_dir.to_string_lossy().to_string();
+    let repo_key = crate::server::space::repo_key_for_project(&core, &repo_proj);
+    core.space()
+        .summary_egress()
+        .set(ScopeEgressPolicy::summary_only_default(repo_key))
+        .expect("set repo summary_only");
+    ingest_source(
+        &core,
+        IngestSourceRequest {
+            store_key: repo_proj.clone(),
+            org_id: None,
+            kind: "note".to_owned(),
+            title: "Confidential repo source".to_owned(),
+            raw_text: "Raw confidential repo source body that must not be mirrored.".to_owned(),
+            trust_class: Some(TrustClass::InternalAuthored),
+            ..Default::default()
+        },
+    )
+    .expect("ingest repo source");
+    if let Some(scope_dir) =
+        crate::server::memory::mirror::sync_scope_for_core(&core, &repo_proj, None)
+    {
+        let trusted_dir = scope_dir.join("sources").join("trusted");
+        let md_files: Vec<_> = std::fs::read_dir(&trusted_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("md"))
+            .collect();
+        assert!(
+            md_files.is_empty(),
+            "repo:<hash> summary_only policy must prevent mirroring sources/trusted/*.md"
+        );
+    }
+}

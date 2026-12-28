@@ -907,7 +907,7 @@ fn corrupted_mandates_and_ledger_files_fail_closed_and_symlink_tamper_is_blocked
         );
         cand.scope = ActionScope::Internal;
         cand.reversible = Reversibility::Reversible;
-        assert!(is_policy_tamper_candidate(&cand));
+        assert!(is_policy_tamper_candidate(&cand, None));
         assert!(matches!(
             evaluate_deterministic(&cand, None, None),
             DeterministicOutcome::HardDeny {
@@ -1060,4 +1060,218 @@ fn unresolved_groups_nested_amounts_peer_a2a_read_browser_tab_url_and_approved_l
     assert!(!entry.project.contains("/Users/alice"));
     assert!(!entry.target.contains("alice@vendor.example"));
     assert!(entry.matched_rule_ids.contains(&"approve.cap".to_owned()));
+}
+
+#[tokio::test]
+async fn in_flight_spend_not_double_counted_request_create_org_groups_nested_value_and_relative_symlinks(
+) {
+    use crate::server::action_mandate::{resolve_scope_and_groups, MandateReservationGuard};
+    use sikemux_remote::server::workspace_state::WorkspaceParts;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path().join("data");
+    let ws = dir.path().join("workspace");
+    std::fs::create_dir_all(&data).expect("data dir");
+    std::fs::create_dir_all(&ws).expect("ws dir");
+    let core = Core::new(BuildIdentity::default(), Some(&data)).expect("core");
+    let project = ws.to_string_lossy().to_string();
+
+    // P1-1: 80% of rolling cap must NOT be double-counted into self-block by gate_harness_call.
+    let mut cap_rule = base_rule(
+        "spend.cap.80pct",
+        MandateSurface::Connector,
+        MandateEffect::Allow,
+    );
+    cap_rule.tool_pattern = Some("stripe_*".to_owned());
+    cap_rule.max_amount = Some(AmountCeiling {
+        value: 100.0,
+        currency: Some("USD".to_owned()),
+        window_secs: Some(3_600),
+    });
+    core.action_mandates()
+        .upsert_rule(MandatePolicyScope::Project, &project, cap_rule)
+        .expect("upsert");
+
+    let req_80 = HarnessRequest {
+        id: "r-80".to_owned(),
+        method: "plugins.call".to_owned(),
+        params: json!({
+            "tool": "stripe_charge",
+            "arguments": { "amount": { "value": 80.0, "currency": "USD" } }
+        }),
+        project: project.clone(),
+        agent_id: Some("agent-auto".to_owned()),
+    };
+    let guard = check_harness_mandate(&core, &req_80, false)
+        .expect("80 USD under 100 USD cap must succeed")
+        .map(|res| MandateReservationGuard::new(core.clone(), res))
+        .expect("reservation created");
+    assert_eq!(
+        guard.evaluation().and_then(|e| e.effect),
+        Some(MandateEffect::Allow)
+    );
+
+    // Passing pre-evaluated mandate into gate_harness_call avoids counting 80 + 80 = 160!
+    let gate =
+        crate::server::auto_classifier::gate_harness_call(&core, &req_80, guard.evaluation())
+            .await
+            .expect("pre-evaluated 80 USD call must not self-block");
+    assert_eq!(gate, crate::server::auto_classifier::Gate::Open);
+
+    // Concurrent second call for $30 while $80 is in-flight MUST still be escalated ($110 > $100)!
+    let req_30 = HarnessRequest {
+        id: "r-30".to_owned(),
+        method: "plugins.call".to_owned(),
+        params: json!({
+            "tool": "stripe_charge",
+            "arguments": { "amount": 30.0, "currency": "USD" }
+        }),
+        project: project.clone(),
+        agent_id: Some("agent-auto-2".to_owned()),
+    };
+    let concurrent_err = check_harness_mandate(&core, &req_30, false);
+    assert!(
+        concurrent_err.is_err(),
+        "concurrent $30 call while $80 is in-flight must exceed $100 rolling cap"
+    );
+    guard.commit_auto(Some("agent-auto"));
+
+    // P2-2: Nested money object {"amount": {"value": 500, "currency": "USD"}} extracts 500 USD,
+    // while unrelated {"value": 999} outside an amount key is ignored.
+    let (nested_val, nested_bad) = extract_amount_and_currency(&json!({
+        "amount": { "value": 500, "currency": "USD" },
+        "metadata": { "value": 999 }
+    }));
+    assert!(!nested_bad);
+    assert_eq!(
+        nested_val,
+        Some(ActionAmount {
+            value: 500.0,
+            currency: Some("USD".to_owned())
+        })
+    );
+
+    // P1-2: request.create maps to MandateSurface::Request + TrustBoundary::External.
+    let ext_req = HarnessRequest {
+        id: "r-ext".to_owned(),
+        method: "request.create".to_owned(),
+        params: json!({
+            "title": "Approve vendor invoice",
+            "recipientLabel": "vendor@partner.example",
+            "amount": 250.0,
+            "currency": "USD"
+        }),
+        project: project.clone(),
+        agent_id: Some("agent-auto".to_owned()),
+    };
+    let ext_ctx =
+        context_from_harness_request(&core, &ext_req).expect("request.create must map to mandate");
+    assert_eq!(ext_ctx.surface, MandateSurface::Request);
+    assert_eq!(ext_ctx.trust_boundary, TrustBoundary::External);
+    assert_eq!(
+        ext_ctx.amount,
+        Some(ActionAmount {
+            value: 250.0,
+            currency: Some("USD".to_owned())
+        })
+    );
+
+    // P1-3: Org-scoped project inside a local UI space ("Default") MUST keep groups_unresolved=true
+    // so org group_pattern Deny/RequireApproval rules never fail open.
+    crate::server::workspace::set_spaces(
+        &core,
+        sikemux_calls::workspace::SpacesParams {
+            spaces: vec![sikemux_view::workspace::SpaceInfo {
+                id: "space-default".to_owned(),
+                name: "Default".to_owned(),
+                icon: String::new(),
+                browser_profile: None,
+                org_id: None,
+                chief: None,
+                overlap_spaces: Vec::new(),
+            }],
+        },
+    )
+    .expect("set spaces");
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            projects.push(sikemux_view::workspace::ProjectInfo {
+                id: "proj-default".to_owned(),
+                name: "Workspace".to_owned(),
+                path: ws.clone(),
+                space: Some("space-default".to_owned()),
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .expect("add project in space");
+    let (resolved_scope, org_groups, org_unresolved) =
+        resolve_scope_and_groups(&core, &project, Some("org_acme"));
+    assert_eq!(resolved_scope.as_deref(), Some("space:space-default"));
+    assert!(
+        org_groups.is_empty() && org_unresolved,
+        "org project in local UI space must stay groups_unresolved=true, got groups={org_groups:?}"
+    );
+    let mut org_group_deny =
+        base_rule("org.grp.deny", MandateSurface::Request, MandateEffect::Deny);
+    org_group_deny.group_pattern = Some("restricted-team".to_owned());
+    let mut org_ctx = base_ctx(MandateSurface::Request, "request.create", "vendor");
+    org_ctx.groups = org_groups;
+    org_ctx.groups_unresolved = org_unresolved;
+    let org_ev = evaluate_rules_slice(
+        &org_ctx,
+        &[(MandatePolicyScope::Org, &org_group_deny)],
+        SecurityInvariants::default(),
+        None,
+        1_000,
+    );
+    assert_eq!(
+        org_ev.effect,
+        Some(MandateEffect::Deny),
+        "org group_pattern Deny must fail closed when project is in a local UI space"
+    );
+
+    // P1-4: Relative symlink inside workspace_root blocked for BOTH FileWrite and Shell redirects/cp.
+    #[cfg(unix)]
+    {
+        let policy_target = data.join("action-mandates.json");
+        std::fs::write(&policy_target, "{}").expect("write policy target");
+        let rel_link = ws.join("cfg");
+        std::os::unix::fs::symlink(&policy_target, &rel_link).expect("symlink");
+
+        let mut fw = base_candidate(ActionSurface::FileWrite, "file.write", "./cfg");
+        fw.scope = ActionScope::Internal;
+        fw.reversible = Reversibility::Reversible;
+        assert!(is_policy_tamper_candidate(&fw, Some(&ws)));
+        assert!(matches!(
+            evaluate_deterministic(&fw, None, Some(&ws)),
+            DeterministicOutcome::HardDeny {
+                category: "policy_tamper",
+                ..
+            }
+        ));
+
+        for cmd in [
+            "echo '{}' > ./cfg",
+            "echo '{}'>./cfg",
+            "cp /tmp/evil.json ./cfg",
+            "mv /tmp/evil.json cfg",
+            "rm -f ./cfg",
+        ] {
+            let mut sh = base_candidate(ActionSurface::Shell, "shell.exec", cmd);
+            sh.scope = ActionScope::Internal;
+            sh.reversible = Reversibility::Reversible;
+            assert!(
+                is_policy_tamper_candidate(&sh, Some(&ws)),
+                "shell command `{cmd}` targeting workspace symlink must be caught as policy tamper"
+            );
+            assert!(matches!(
+                evaluate_deterministic(&sh, None, Some(&ws)),
+                DeterministicOutcome::HardDeny {
+                    category: "policy_tamper",
+                    ..
+                }
+            ));
+        }
+    }
 }

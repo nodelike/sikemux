@@ -1049,29 +1049,35 @@ async fn tool_draft(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value,
         &loaded_attachments,
         "mail_draft",
     )?;
-    if let Some(agent_id) = request.agent_id.as_deref() {
-        let mut fields = vec![subject, body];
-        if let Some(html_body) = html {
-            fields.push(html_body);
-        }
+    {
+        let agent_str = request.agent_id.as_deref().unwrap_or("");
         crate::server::space::summary_egress::check_tainted_external_egress(
             core,
-            agent_id,
+            agent_str,
             &request.project,
             "mail_draft",
-            &fields,
+            &[subject, body],
         )?;
+        if let Some(html_body) = html {
+            crate::server::space::summary_egress::check_html_external_egress(
+                core,
+                agent_str,
+                &request.project,
+                "mail_draft",
+                html_body,
+            )?;
+        }
         if !loaded_attachments.items.is_empty()
-            && (!core
-                .space()
-                .taint()
-                .state(agent_id)
-                .read_summary_only_scopes
-                .is_empty()
-                || core.space().summary_egress().fail_closed_reason().is_some())
+            && crate::server::space::summary_egress::is_summary_only_active(
+                core,
+                request.agent_id.as_deref(),
+                &request.project,
+                None,
+            )
+            .map_err(|reason| format!("mail_draft blocked by SummaryOnlyEgressGate: {reason}"))?
         {
             return Err(
-                "mail_draft blocked by SummaryOnlyEgressGate: attaching files is disallowed after reading a summary-only scope."
+                "mail_draft blocked by SummaryOnlyEgressGate: attaching files is disallowed while a summary-only policy is active."
                     .to_owned(),
             );
         }
@@ -1354,17 +1360,35 @@ async fn tool_send(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
     let subject = str_param(&request.params, "subject").unwrap_or("");
     let body = str_param(&request.params, "body").unwrap_or("");
     let html = str_param(&request.params, "html");
-    let mut egress_fields = vec![subject, body];
-    if let Some(html_body) = html {
-        egress_fields.push(html_body);
+    let summary_only_active = crate::server::space::summary_egress::is_summary_only_active(
+        core,
+        Some(&agent_id),
+        &request.project,
+        None,
+    )
+    .map_err(|reason| format!("mail_send blocked by SummaryOnlyEgressGate: {reason}"))?;
+    if draft_id.is_some() && summary_only_active {
+        return Err(
+            "mail_send blocked by SummaryOnlyEgressGate: sending by opaque `draftId` is disallowed while a summary-only policy is active because remote draft contents and attachments cannot be verified locally; pass explicit `to`, `subject`, and `body` instead."
+                .to_owned(),
+        );
     }
     crate::server::space::summary_egress::check_tainted_external_egress(
         core,
         &agent_id,
         &request.project,
         "mail_send",
-        &egress_fields,
+        &[subject, body],
     )?;
+    if let Some(html_body) = html {
+        crate::server::space::summary_egress::check_html_external_egress(
+            core,
+            &agent_id,
+            &request.project,
+            "mail_send",
+            html_body,
+        )?;
+    }
     let has_content = !body.trim().is_empty() || html.is_some();
     if draft_id.is_some()
         && matches!(&account.backend, MailBackend::Gmail { .. })
@@ -1430,17 +1454,9 @@ async fn tool_send(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
         &loaded_attachments,
         "mail_send",
     )?;
-    if !loaded_attachments.items.is_empty()
-        && (!core
-            .space()
-            .taint()
-            .state(&agent_id)
-            .read_summary_only_scopes
-            .is_empty()
-            || core.space().summary_egress().fail_closed_reason().is_some())
-    {
+    if !loaded_attachments.items.is_empty() && summary_only_active {
         return Err(
-            "mail_send blocked by SummaryOnlyEgressGate: attaching files is disallowed after reading a summary-only scope."
+            "mail_send blocked by SummaryOnlyEgressGate: attaching files is disallowed while a summary-only policy is active."
                 .to_owned(),
         );
     }

@@ -390,7 +390,7 @@ pub(crate) fn evaluate_driver_permission(
 
             // Policy/mandate/ledger/egress file tamper protection is non-bypassable in ALL modes
             // (including PermissionMode::Bypass / YOLO).
-            if deterministic::is_policy_tamper_candidate(&candidate) {
+            if deterministic::is_policy_tamper_candidate(&candidate, workspace_root.as_deref()) {
                 let reject_id = permission::rejection(&request);
                 respond(reject_id);
                 return;
@@ -398,6 +398,11 @@ pub(crate) fn evaluate_driver_permission(
 
             // ActionMandate Deny and RequireApproval enforce across ALL permission modes
             // (including Bypass/YOLO so YOLO can never bypass an org/project mandate or spend cap).
+            let mut bypass_allow_settlement: Option<(
+                crate::server::action_mandate::MandateActionContext,
+                crate::server::action_mandate::MandateEvaluation,
+                Option<String>,
+            )> = None;
             if has_mandates {
                 let project_str = chat.launch.cwd.to_string_lossy().to_string();
                 let org_id = shares::project_org(&core, &chat.launch.cwd);
@@ -415,9 +420,11 @@ pub(crate) fn evaluate_driver_permission(
                     groups,
                     groups_unresolved,
                 ) {
-                    let eval = core
-                        .action_mandates()
-                        .evaluate(&ctx, SecurityInvariants::from_taint(&taint));
+                    let (eval, res_id) = core.action_mandates().evaluate_and_reserve(
+                        &ctx,
+                        SecurityInvariants::from_taint(&taint),
+                        sikemux_process::clock::epoch_ms(),
+                    );
                     let matched_rule_ids: Vec<String> = eval
                         .matched_rules
                         .iter()
@@ -425,6 +432,9 @@ pub(crate) fn evaluate_driver_permission(
                         .collect();
                     match eval.effect {
                         Some(crate::server::action_mandate::MandateEffect::Deny) => {
+                            if let Some(id) = res_id.as_deref() {
+                                core.action_mandates().ledger().release_reservation(id);
+                            }
                             core.action_mandates().ledger().record(
                                 crate::server::action_mandate::ledger::NewLedgerEntry {
                                     org_id: ctx.org_id.clone(),
@@ -450,6 +460,9 @@ pub(crate) fn evaluate_driver_permission(
                             return;
                         }
                         Some(crate::server::action_mandate::MandateEffect::RequireApproval) => {
+                            if let Some(id) = res_id.as_deref() {
+                                core.action_mandates().ledger().release_reservation(id);
+                            }
                             core.action_mandates().ledger().record(
                                 crate::server::action_mandate::ledger::NewLedgerEntry {
                                     org_id: ctx.org_id.clone(),
@@ -474,7 +487,14 @@ pub(crate) fn evaluate_driver_permission(
                             hold_for_human(&chat, request, kept, respond);
                             return;
                         }
-                        _ => {}
+                        Some(crate::server::action_mandate::MandateEffect::Allow) => {
+                            bypass_allow_settlement = Some((ctx, eval, res_id));
+                        }
+                        None => {
+                            if let Some(id) = res_id.as_deref() {
+                                core.action_mandates().ledger().release_reservation(id);
+                            }
+                        }
                     }
                 }
             }
@@ -483,12 +503,24 @@ pub(crate) fn evaluate_driver_permission(
                 match evaluate_deterministic(&candidate, policy.as_ref(), workspace_root.as_deref())
                 {
                     DeterministicOutcome::HardDeny { .. } => {
+                        if let Some((_, _, Some(id))) = bypass_allow_settlement.take() {
+                            core.action_mandates().ledger().release_reservation(&id);
+                        }
                         let reject_id = permission::rejection(&request);
                         respond(reject_id);
                         return;
                     }
                     DeterministicOutcome::FastAllow { .. } if mode == PermissionMode::Bypass => {
                         if let Some(option_id) = permission::approval(&request) {
+                            if let Some((ctx, eval, res_id)) = bypass_allow_settlement.take() {
+                                commit_driver_mandate_allow(
+                                    &core,
+                                    &agent_id,
+                                    &ctx,
+                                    &eval,
+                                    res_id.as_deref(),
+                                );
+                            }
                             respond(Some(option_id));
                             return;
                         }
@@ -497,14 +529,29 @@ pub(crate) fn evaluate_driver_permission(
                     | DeterministicOutcome::AlwaysHuman { .. }
                     | DeterministicOutcome::EscalateToLlm { .. } => {}
                 }
+                if let Some((_, _, Some(id))) = bypass_allow_settlement.take() {
+                    core.action_mandates().ledger().release_reservation(&id);
+                }
                 hold_for_human(&chat, request, kept, respond);
                 return;
             }
             if mode == PermissionMode::Bypass {
                 if let Some(option_id) = permission::approval(&request) {
+                    if let Some((ctx, eval, res_id)) = bypass_allow_settlement.take() {
+                        commit_driver_mandate_allow(
+                            &core,
+                            &agent_id,
+                            &ctx,
+                            &eval,
+                            res_id.as_deref(),
+                        );
+                    }
                     respond(Some(option_id));
                     return;
                 }
+            }
+            if let Some((_, _, Some(id))) = bypass_allow_settlement.take() {
+                core.action_mandates().ledger().release_reservation(&id);
             }
             hold_for_human(&chat, request, kept, respond);
             return;
@@ -523,6 +570,11 @@ pub(crate) fn evaluate_driver_permission(
             &taint,
             auth_snapshot,
         );
+        let mut auto_mandate_settlement: Option<(
+            crate::server::action_mandate::MandateActionContext,
+            crate::server::action_mandate::MandateEvaluation,
+            Option<String>,
+        )> = None;
         let mandate = if core.action_mandates().has_any_rules() {
             let project_str = chat.launch.cwd.to_string_lossy().to_string();
             let org_id = shares::project_org(&core, &chat.launch.cwd);
@@ -541,8 +593,18 @@ pub(crate) fn evaluate_driver_permission(
                 groups_unresolved,
             )
             .map(|ctx| {
-                core.action_mandates()
-                    .evaluate(&ctx, SecurityInvariants::from_taint(&taint))
+                let (eval, res_id) = core.action_mandates().evaluate_and_reserve(
+                    &ctx,
+                    SecurityInvariants::from_taint(&taint),
+                    sikemux_process::clock::epoch_ms(),
+                );
+                let out = eval.clone();
+                if eval.effect == Some(crate::server::action_mandate::MandateEffect::Allow) {
+                    auto_mandate_settlement = Some((ctx, eval, res_id));
+                } else if let Some(id) = res_id.as_deref() {
+                    core.action_mandates().ledger().release_reservation(id);
+                }
+                out
             })
         } else {
             None
@@ -580,20 +642,73 @@ pub(crate) fn evaluate_driver_permission(
         match result.decision {
             ClassifierDecision::Allow => {
                 if let Some(option_id) = permission::approval(&request) {
+                    if let Some((ctx, eval, res_id)) = auto_mandate_settlement.take() {
+                        commit_driver_mandate_allow(
+                            &core,
+                            &agent_id,
+                            &ctx,
+                            &eval,
+                            res_id.as_deref(),
+                        );
+                    }
                     respond(Some(option_id));
                 } else {
+                    if let Some((_, _, Some(id))) = auto_mandate_settlement.take() {
+                        core.action_mandates().ledger().release_reservation(&id);
+                    }
                     hold_for_human(&chat, request, kept, respond);
                 }
             }
             ClassifierDecision::Block => {
+                if let Some((_, _, Some(id))) = auto_mandate_settlement.take() {
+                    core.action_mandates().ledger().release_reservation(&id);
+                }
                 let reject_id = permission::rejection(&request);
                 respond(reject_id);
             }
             ClassifierDecision::Escalate => {
+                if let Some((_, _, Some(id))) = auto_mandate_settlement.take() {
+                    core.action_mandates().ledger().release_reservation(&id);
+                }
                 hold_for_human(&chat, request, kept, respond);
             }
         }
     });
+}
+
+fn commit_driver_mandate_allow(
+    core: &Core,
+    agent_id: &str,
+    ctx: &crate::server::action_mandate::MandateActionContext,
+    eval: &crate::server::action_mandate::MandateEvaluation,
+    reservation_id: Option<&str>,
+) {
+    let matched_rule_ids: Vec<String> = eval
+        .matched_rules
+        .iter()
+        .map(|m| m.rule_id.clone())
+        .collect();
+    core.action_mandates().ledger().commit_reservation(
+        reservation_id,
+        crate::server::action_mandate::ledger::NewLedgerEntry {
+            org_id: ctx.org_id.clone(),
+            project: ctx.project.clone(),
+            agent_id: Some(agent_id.to_owned()),
+            surface: ctx.surface,
+            trust_boundary: ctx.trust_boundary,
+            action: ctx.action.clone(),
+            target: ctx.target.clone(),
+            amount: ctx.amount.as_ref().map(|a| a.value),
+            currency: ctx.amount.as_ref().and_then(|a| a.currency.clone()),
+            mandate_rule_id: eval.primary_rule_id.clone(),
+            matched_rule_ids,
+            effect: crate::server::action_mandate::MandateEffect::Allow,
+            disposition: crate::server::action_mandate::ledger::MandateDisposition::ExecutedAuto,
+            actor: "auto".to_owned(),
+            reason: Some(eval.reason.clone()),
+        },
+        sikemux_process::clock::epoch_ms(),
+    );
 }
 
 /// What becomes of a harness call Auto Mode did not block.
@@ -606,9 +721,12 @@ pub(crate) enum Gate {
 
 /// Choke Point 2: Sikemux MCP / harness dispatch intercept when the calling agent is in
 /// `PermissionMode::Auto`. Preserves all existing taint, budget, and human-approval guards.
+/// Accepts `pre_evaluated_mandate` from `check_harness_mandate` so an active in-flight spend
+/// reservation is never double-counted against rolling caps.
 pub(crate) async fn gate_harness_call(
     core: &Arc<Core>,
     request: &HarnessRequest,
+    pre_evaluated_mandate: Option<&crate::server::action_mandate::MandateEvaluation>,
 ) -> Result<Gate, String> {
     let Some(agent_id) = request.agent_id.as_deref() else {
         return Ok(Gate::Open);
@@ -685,7 +803,9 @@ pub(crate) async fn gate_harness_call(
         .get(agent_id)
         .map(|chat| chat.launch.cwd.clone())
         .or_else(|| Some(PathBuf::from(&request.project)));
-    let mandate = if core.action_mandates().has_any_rules() {
+    let mandate = if let Some(eval) = pre_evaluated_mandate {
+        Some(eval.clone())
+    } else if core.action_mandates().has_any_rules() {
         context_from_harness_request(core, request).map(|ctx| {
             core.action_mandates()
                 .evaluate(&ctx, SecurityInvariants::from_taint(&taint))
