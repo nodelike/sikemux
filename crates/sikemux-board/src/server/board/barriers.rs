@@ -83,13 +83,35 @@ fn build_optional_chaser(
     }
 }
 
+fn contains_raw_email(text: &str) -> bool {
+    text.split_whitespace().any(|word| {
+        let cleaned = word.trim_matches(|c: char| {
+            matches!(
+                c,
+                '<' | '>' | '(' | ')' | '[' | ']' | ',' | ';' | '"' | '\''
+            )
+        });
+        if let Some((local, domain)) = cleaned.split_once('@') {
+            !local.is_empty() && domain.contains('.') && !domain.ends_with('.')
+        } else {
+            false
+        }
+    })
+}
+
+fn canonical_participant_ref(raw: &str) -> Result<(WaitParticipantKind, String, String), String> {
+    let (kind, bare) = WaitParticipantKind::parse_ref(raw)?;
+    let canonical = format!("{}{bare}", kind.prefix());
+    Ok((kind, bare.to_owned(), canonical))
+}
+
 fn clean_display_label(label: Option<String>, fallback_ref: &str) -> Result<String, String> {
     let resolved = label
         .as_deref()
         .map(one_line)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| fallback_ref.to_owned());
-    if resolved.contains('@') && resolved.contains('.') {
+    if contains_raw_email(&resolved) {
         return Err(
             "display_label must not contain a raw email address (use a name or masked label)"
                 .to_owned(),
@@ -139,6 +161,19 @@ fn collect_all_chaser_triggers(barrier: &mut WorkWaitBarrier) -> Vec<u64> {
     ids
 }
 
+/// Clears and returns every chaser trigger ID attached to any barrier on `card`.
+pub(super) fn collect_card_chaser_triggers(card: &mut Card) -> Vec<u64> {
+    let mut ids = Vec::new();
+    for barrier in &mut card.wait_barriers {
+        for tid in collect_all_chaser_triggers(barrier) {
+            if !ids.contains(&tid) {
+                ids.push(tid);
+            }
+        }
+    }
+    ids
+}
+
 /// Adds a multi-party [`WorkWaitBarrier`] (`AllOf`, `AnyOf`, `Quorum(n)`) to a board card.
 pub fn add_wait_barrier(
     core: &Core,
@@ -149,6 +184,12 @@ pub fn add_wait_barrier(
     let label = clipped(&one_line(&input.label), 140);
     if label.is_empty() {
         return Err("wait barrier `label` must not be empty".to_owned());
+    }
+    if contains_raw_email(&label) {
+        return Err(
+            "wait barrier `label` must not contain a raw email address (use a name or masked label)"
+                .to_owned(),
+        );
     }
     if input.participants.is_empty() {
         return Err("wait barrier must have at least one participant".to_owned());
@@ -174,23 +215,22 @@ pub fn add_wait_barrier(
     let mut linked_ask_ids = Vec::new();
 
     for raw in input.participants {
-        let normalized_ref = raw.participant_ref.trim().to_owned();
-        let (kind, bare) = WaitParticipantKind::parse_ref(&normalized_ref)?;
-        if !seen_refs.insert(normalized_ref.clone()) {
+        let (kind, bare, canonical_ref) = canonical_participant_ref(&raw.participant_ref)?;
+        if !seen_refs.insert(canonical_ref.clone()) {
             return Err(format!(
-                "duplicate participant `{normalized_ref}` in wait barrier"
+                "duplicate participant `{canonical_ref}` in wait barrier"
             ));
         }
-        let display_label = clean_display_label(raw.display_label, &normalized_ref)?;
+        let display_label = clean_display_label(raw.display_label, &canonical_ref)?;
         let chaser = build_optional_chaser(raw.remind_after_secs, raw.max_reminders, now)?;
         let external = raw
             .external
             .unwrap_or_else(|| kind.is_external_by_default());
         if kind == WaitParticipantKind::Ask {
-            linked_ask_ids.push(bare.to_owned());
+            linked_ask_ids.push(bare);
         }
         participants.push(WorkWaitParticipant {
-            participant_ref: normalized_ref,
+            participant_ref: canonical_ref,
             kind,
             display_label,
             external,
@@ -302,7 +342,19 @@ pub fn settle_wait_participant(
     ) {
         return Err("status must be settled, declined, or cancelled".to_owned());
     }
-    let target_ref = participant_ref.trim();
+    let (_, _, target_ref) = canonical_participant_ref(participant_ref)?;
+    let actor_clean = match actor.map(one_line).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            if contains_raw_email(&raw) {
+                return Err(
+                    "`actor` must not contain a raw email address (use a name or masked label)"
+                        .to_owned(),
+                );
+            }
+            Some(clipped(&raw, 120))
+        }
+        None => None,
+    };
     let now = epoch_ms();
     let note_clean = note
         .map(one_line)
@@ -323,6 +375,12 @@ pub fn settle_wait_participant(
         .ok_or_else(|| format!("Wait barrier `{barrier_id}` not found on task #{card_id}"))?;
 
     let was_settled = barrier.is_settled();
+    let was_impossible = barrier.is_impossible();
+    if was_settled {
+        return Err(format!(
+            "Wait barrier `{barrier_id}` on task #{card_id} is already settled"
+        ));
+    }
     let mut cancelled_trigger_ids = Vec::new();
     let (participant_label, ask_id_to_clear) = {
         let participant = barrier
@@ -332,6 +390,12 @@ pub fn settle_wait_participant(
             .ok_or_else(|| {
                 format!("Participant `{target_ref}` not found in barrier `{barrier_id}`")
             })?;
+        if participant.status != WaitParticipantStatus::Pending {
+            return Err(format!(
+                "Participant `{target_ref}` in barrier `{barrier_id}` is already {:?}",
+                participant.status
+            ));
+        }
         participant.status = status;
         participant.settled_at = Some(now);
         if note_clean.is_some() {
@@ -356,6 +420,7 @@ pub fn settle_wait_participant(
 
     let newly_settled = !was_settled && barrier.is_settled();
     let impossible = barrier.is_impossible();
+    let newly_impossible = !was_impossible && impossible;
     if newly_settled {
         barrier.settled_at = Some(now);
         for tid in collect_all_chaser_triggers(barrier) {
@@ -363,7 +428,7 @@ pub fn settle_wait_participant(
                 cancelled_trigger_ids.push(tid);
             }
         }
-    } else if impossible {
+    } else if newly_impossible {
         for tid in collect_all_chaser_triggers(barrier) {
             if !cancelled_trigger_ids.contains(&tid) {
                 cancelled_trigger_ids.push(tid);
@@ -380,10 +445,7 @@ pub fn settle_wait_participant(
         card.active_asks.retain(|existing| existing != &ask_id);
     }
 
-    let hop_actor = actor
-        .map(one_line)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(participant_label);
+    let hop_actor = actor_clean.unwrap_or(participant_label);
     if newly_settled {
         card.baton_history.push(BatonHop {
             actor: hop_actor,
@@ -395,7 +457,7 @@ pub fn settle_wait_participant(
             from_group: card.group.clone(),
             to_group: card.group.clone(),
         });
-    } else if impossible {
+    } else if newly_impossible {
         card.baton_history.push(BatonHop {
             actor: hop_actor,
             agent: false,
@@ -411,7 +473,7 @@ pub fn settle_wait_participant(
     boards.save(&mut state, project);
     drop(state);
 
-    if newly_settled || impossible {
+    if newly_settled || newly_impossible {
         let outcome = if newly_settled { "settled" } else { "blocked" };
         let _ = boards.working_state.record_barrier_watermark(
             &key,
@@ -450,13 +512,12 @@ pub fn delegate_wait(
     delegated_by: &str,
     reason: Option<&str>,
 ) -> Result<DelegationResult, String> {
-    let from_norm = from_ref.trim();
-    let to_norm = to_ref.trim();
+    let (_, _, from_norm) = canonical_participant_ref(from_ref)?;
+    let (to_kind, to_bare, to_norm) = canonical_participant_ref(to_ref)?;
     if from_norm == to_norm {
         return Err("Cannot delegate a wait participant to itself".to_owned());
     }
-    let (to_kind, to_bare) = WaitParticipantKind::parse_ref(to_norm)?;
-    let resolved_to_label = clean_display_label(to_label, to_norm)?;
+    let resolved_to_label = clean_display_label(to_label, &to_norm)?;
     let delegated_by_clean = clean_display_label(Some(delegated_by.to_owned()), "You")?;
     let reason_clean = reason
         .map(one_line)
@@ -543,9 +604,9 @@ pub fn delegate_wait(
         card.active_asks.retain(|existing| existing != &old_ask);
     }
     if to_kind == WaitParticipantKind::Ask
-        && !card.active_asks.iter().any(|existing| existing == to_bare)
+        && !card.active_asks.iter().any(|existing| existing == &to_bare)
     {
-        card.active_asks.push(to_bare.to_owned());
+        card.active_asks.push(to_bare);
     }
 
     card.baton_history.push(BatonHop {
@@ -596,12 +657,13 @@ pub fn link_chaser_trigger(
         .ok_or_else(|| format!("Wait barrier `{barrier_id}` not found on task #{card_id}"))?;
 
     if let Some(target_ref) = participant_ref {
+        let (_, _, target_norm) = canonical_participant_ref(target_ref)?;
         let participant = barrier
             .participants
             .iter_mut()
-            .find(|p| p.participant_ref == target_ref)
+            .find(|p| p.participant_ref == target_norm)
             .ok_or_else(|| {
-                format!("Participant `{target_ref}` not found in barrier `{barrier_id}`")
+                format!("Participant `{target_norm}` not found in barrier `{barrier_id}`")
             })?;
         if let Some(chaser) = participant.chaser.as_mut() {
             chaser.trigger_id = Some(trigger_id);
@@ -662,16 +724,17 @@ pub fn record_chaser_fired(
         pending_labels,
         cancelled_trigger_ids,
     ) = if let Some(target_ref) = participant_ref {
+        let (_, _, target_norm) = canonical_participant_ref(target_ref)?;
         let participant = barrier
             .participants
             .iter_mut()
-            .find(|p| p.participant_ref == target_ref)
+            .find(|p| p.participant_ref == target_norm)
             .ok_or_else(|| {
-                format!("Participant `{target_ref}` not found in barrier `{barrier_id}`")
+                format!("Participant `{target_norm}` not found in barrier `{barrier_id}`")
             })?;
         let Some(chaser) = participant.chaser.as_mut() else {
             return Err(format!(
-                "Participant `{target_ref}` in barrier `{barrier_id}` has no chaser policy"
+                "Participant `{target_norm}` in barrier `{barrier_id}` has no chaser policy"
             ));
         };
         if participant.status != WaitParticipantStatus::Pending {
@@ -905,6 +968,38 @@ pub fn settle_trigger_in_barriers(
         core.changed(What::ReadIn(Topic::Boards, Some(project), None));
     }
     settlements
+}
+
+/// Snapshots `trigger_id -> first open card_id` for all open cards on `project` whose non-settled
+/// wait barriers have a pending `trigger:<id>` participant. Calling this *before* locking
+/// `core.triggers().state` prevents AB-BA lock inversion with `boards().state`.
+pub fn trigger_cards_waiting(core: &Core, project: &str) -> HashMap<u64, u64> {
+    let state = core.boards().state.locked();
+    let Some(board) = state.of(project) else {
+        return HashMap::new();
+    };
+    let mut map = HashMap::new();
+    for card in &board.cards {
+        if card.status == CardStatus::Done || card.dropped.is_some() {
+            continue;
+        }
+        for barrier in &card.wait_barriers {
+            if barrier.is_settled() {
+                continue;
+            }
+            for participant in &barrier.participants {
+                if participant.status != WaitParticipantStatus::Pending {
+                    continue;
+                }
+                if let Some(id_str) = participant.participant_ref.strip_prefix("trigger:") {
+                    if let Ok(tid) = id_str.trim().parse::<u64>() {
+                        map.entry(tid).or_insert(card.id);
+                    }
+                }
+            }
+        }
+    }
+    map
 }
 
 /// Returns the first open card ID on `project` whose pending wait barriers reference `trigger:<id>`.

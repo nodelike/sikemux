@@ -825,10 +825,11 @@ fn baton_signals(core: &Core, folder: &str) -> Vec<WorkBatonSignal> {
     signals
 }
 
-fn stakeholder_label_for(core: &Core, participant_ref: &str) -> Option<String> {
+fn stakeholder_label_for(core: &Core, folder: &str, participant_ref: &str) -> Option<String> {
+    let (org_id, scopes) = super::org_ops::scopes_for_folder(core, folder);
     core.org_ops()
         .stakeholders()
-        .display_label_for_ref(participant_ref)
+        .display_label_for_ref(org_id.as_deref(), &scopes, participant_ref)
 }
 
 fn chaser_agent_for_project(core: &Core, folder: &str, preferred: Option<&str>) -> Option<String> {
@@ -854,17 +855,24 @@ fn arm_chaser_triggers_for_barrier(
     };
     if let Some(chaser) = barrier.chaser.as_mut() {
         if chaser.trigger_id.is_none() && !chaser.is_exhausted() {
+            let remaining = chaser
+                .max_reminders
+                .saturating_sub(chaser.reminders_sent)
+                .max(1);
             let title = format!("Chase #{work_id}: {}", barrier.label);
             let prompt = format!(
-                "Wait barrier `{}` ({}) on task #{work_id} is due for a reminder check. Call `task_wait` with op `chase`, task {work_id}, barrierId `{}` before sending any follow-up.",
+                "Wait barrier `{}` ({}) on task #{work_id} is due for a reminder check. Call `work_wait` with op `chase`, task {work_id}, barrierId `{}` before sending any follow-up.",
                 barrier.id, barrier.label, barrier.id
             );
             if let Ok(tid) = super::triggers::schedule_wait_chaser(
                 core,
                 &agent_id,
+                folder,
+                work_id,
                 title,
                 prompt,
                 chaser.remind_after_secs,
+                remaining,
             ) {
                 chaser.trigger_id = Some(tid);
                 let _ = board_barriers::link_chaser_trigger(
@@ -884,9 +892,13 @@ fn arm_chaser_triggers_for_barrier(
                 && !chaser.is_exhausted()
                 && participant.status == WaitParticipantStatus::Pending
             {
+                let remaining = chaser
+                    .max_reminders
+                    .saturating_sub(chaser.reminders_sent)
+                    .max(1);
                 let title = format!("Chase #{work_id}: {}", participant.display_label);
                 let prompt = format!(
-                    "Wait participant `{}` ({}) in barrier `{}` on task #{work_id} is due for a reminder check. Call `task_wait` with op `chase`, task {work_id}, barrierId `{}`, participantRef `{}` before sending any follow-up.",
+                    "Wait participant `{}` ({}) in barrier `{}` on task #{work_id} is due for a reminder check. Call `work_wait` with op `chase`, task {work_id}, barrierId `{}`, participantRef `{}` before sending any follow-up.",
                     participant.participant_ref,
                     participant.display_label,
                     barrier.id,
@@ -896,9 +908,12 @@ fn arm_chaser_triggers_for_barrier(
                 if let Ok(tid) = super::triggers::schedule_wait_chaser(
                     core,
                     &agent_id,
+                    folder,
+                    work_id,
                     title,
                     prompt,
                     chaser.remind_after_secs,
+                    remaining,
                 ) {
                     chaser.trigger_id = Some(tid);
                     let _ = board_barriers::link_chaser_trigger(
@@ -985,10 +1000,12 @@ pub(crate) async fn wait_add(
             .participants
             .into_iter()
             .map(|p| {
-                let display_label = p
-                    .display_label
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| stakeholder_label_for(&core_bg, &p.participant_ref));
+                let display_label =
+                    p.display_label
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            stakeholder_label_for(&core_bg, &params.folder, &p.participant_ref)
+                        });
                 WaitParticipantInput {
                     participant_ref: p.participant_ref,
                     display_label,
@@ -1064,7 +1081,7 @@ pub(crate) async fn wait_delegate(
         let to_label = params
             .to_label
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| stakeholder_label_for(&core_bg, &params.to_ref));
+            .or_else(|| stakeholder_label_for(&core_bg, &params.folder, &params.to_ref));
         let delegated_by = params
             .delegated_by
             .filter(|s| !s.trim().is_empty())
@@ -1146,7 +1163,7 @@ pub(crate) async fn tool_task_wait(
     core: &Arc<Core>,
     request: &HarnessRequest,
 ) -> Result<Value, String> {
-    let agent_id = super::caller::agent_of(request, "task_wait")?;
+    let agent_id = super::caller::agent_of(request, "work_wait")?;
     let folder = super::caller::project_of(core, request);
     let op = request
         .params
@@ -1154,6 +1171,13 @@ pub(crate) async fn tool_task_wait(
         .and_then(Value::as_str)
         .unwrap_or("list")
         .trim();
+    if matches!(op, "add" | "settle" | "delegate" | "chase")
+        && core.space().taint().state(&agent_id).read_untrusted
+    {
+        return Err(format!(
+            "Blocked by untrusted-taint guard: this session read untrusted content and cannot run `task.wait.{op}`."
+        ));
+    }
     let work_id = request
         .params
         .get("task")
@@ -1177,7 +1201,7 @@ pub(crate) async fn tool_task_wait(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| "`label` is required for `task_wait` op `add`.".to_owned())?
+                .ok_or_else(|| "`label` is required for `work_wait` op `add`.".to_owned())?
                 .to_owned();
             let kind = parse_barrier_kind(&request.params)?;
             let raw_participants = request
@@ -1185,7 +1209,7 @@ pub(crate) async fn tool_task_wait(
                 .get("participants")
                 .and_then(Value::as_array)
                 .ok_or_else(|| {
-                    "`participants` array is required for `task_wait` op `add`.".to_owned()
+                    "`participants` array is required for `work_wait` op `add`.".to_owned()
                 })?;
             let mut participants = Vec::with_capacity(raw_participants.len());
             for item in raw_participants {
@@ -1423,7 +1447,7 @@ pub(crate) async fn tool_task_wait(
             }))
         }
         other => Err(format!(
-            "Unknown `task_wait` op `{other}`. Use one of: list, add, settle, delegate, chase."
+            "Unknown `work_wait` op `{other}`. Use one of: list, add, settle, delegate, chase."
         )),
     }
 }

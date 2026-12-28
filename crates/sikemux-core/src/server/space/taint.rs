@@ -538,6 +538,7 @@ impl TaintRegistry {
             || method.starts_with("mod.")
             || method.starts_with("project.")
             || method.starts_with("org.")
+            || method.starts_with("stakeholder.")
             || method.starts_with("research.")
             || matches!(
                 method,
@@ -551,6 +552,7 @@ impl TaintRegistry {
                     | "agent.stop"
                     | "trigger.add"
                     | "trigger.remove"
+                    | "task.wait"
                     | "process.stop"
                     | "theme.set"
                     | "line.hold"

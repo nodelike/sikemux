@@ -1854,9 +1854,35 @@ fn check_egress_taint_in_project(
         }
         "org.project.access"
             if core.space().taint().state(agent_id).read_untrusted
+                && (matches!(
+                    params.get("op").and_then(Value::as_str),
+                    Some("request_access" | "request_repo" | "apply" | "set_metadata")
+                ) || (params.get("op").and_then(Value::as_str) == Some("contacts")
+                    && matches!(
+                        params.get("contactOp").and_then(Value::as_str),
+                        Some("upsert" | "delete")
+                    ))) =>
+        {
+            return Err(format!(
+                "Blocked by untrusted-taint guard: this session read untrusted content and cannot run `{method}`."
+            ));
+        }
+        "stakeholder.contacts"
+            if core.space().taint().state(agent_id).read_untrusted
                 && matches!(
                     params.get("op").and_then(Value::as_str),
-                    Some("request_access" | "request_repo" | "apply")
+                    Some("upsert" | "delete")
+                ) =>
+        {
+            return Err(format!(
+                "Blocked by untrusted-taint guard: this session read untrusted content and cannot run `{method}`."
+            ));
+        }
+        "task.wait"
+            if core.space().taint().state(agent_id).read_untrusted
+                && matches!(
+                    params.get("op").and_then(Value::as_str),
+                    Some("add" | "settle" | "delegate" | "chase")
                 ) =>
         {
             return Err(format!(

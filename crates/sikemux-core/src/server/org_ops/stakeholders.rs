@@ -18,6 +18,8 @@ use super::http::mask_email;
 
 const FILE: &str = "stakeholders.json";
 const MAX_CONTACTS_PER_SCOPE: usize = 500;
+const MAX_META_ENTRIES_PER_ORG: usize = MAX_CONTACTS_PER_SCOPE;
+const MAX_ENTITY_ID_CHARS: usize = 128;
 const MAX_FOCUS_CHARS: usize = 200;
 const MAX_OWNS_ITEMS: usize = 32;
 const MAX_OWNS_ITEM_CHARS: usize = 120;
@@ -89,15 +91,66 @@ pub(crate) fn mask_handle(raw: &str) -> String {
     format!("{prefix}***{suffix}")
 }
 
+/// Validates a group or member identifier (`groupId` / `memberId`) after stripping any
+/// `group:` / `member:` prefix.
+pub(crate) fn validate_entity_id(field: &str, raw: &str) -> Result<String, String> {
+    let bare = bare_id(raw);
+    if bare.is_empty() {
+        return Err(format!("`{field}` must not be empty."));
+    }
+    if bare.chars().count() > MAX_ENTITY_ID_CHARS {
+        return Err(format!(
+            "`{field}` must be at most {MAX_ENTITY_ID_CHARS} characters."
+        ));
+    }
+    if !bare
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return Err(format!(
+            "`{field}` may only contain ASCII letters, digits, `.`, `_`, or `-`."
+        ));
+    }
+    Ok(bare.to_owned())
+}
+
 fn contains_raw_email(text: &str) -> bool {
     text.split_whitespace().any(|word| {
-        let cleaned = word.trim_matches(|c: char| matches!(c, '<' | '>' | '(' | ')' | ',' | ';'));
+        let cleaned = word.trim_matches(|c: char| {
+            matches!(
+                c,
+                '<' | '>' | '(' | ')' | '[' | ']' | ',' | ';' | '"' | '\''
+            )
+        });
         if let Some((local, domain)) = cleaned.split_once('@') {
             !local.is_empty() && domain.contains('.') && !domain.ends_with('.')
         } else {
             false
         }
     })
+}
+
+fn sanitize_member_display_text(raw: &str, fallback: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return fallback.to_owned();
+    }
+    if !contains_raw_email(trimmed) {
+        return trimmed.to_owned();
+    }
+    let kept: Vec<&str> = trimmed
+        .split_whitespace()
+        .filter(|word| !contains_raw_email(word))
+        .collect();
+    let joined = kept.join(" ");
+    let cleaned = joined
+        .trim_matches(|c: char| matches!(c, '-' | ':' | ',' | '(' | ')' | '<' | '>' | ' '))
+        .trim();
+    if cleaned.is_empty() {
+        fallback.to_owned()
+    } else {
+        cleaned.to_owned()
+    }
 }
 
 fn clean_single_line(field: &str, raw: &str, max_chars: usize) -> Result<Option<String>, String> {
@@ -521,12 +574,17 @@ impl StakeholderIndex {
         org_id: &str,
         group_id: &str,
         patch: StakeholderMetaPatch,
-    ) -> StakeholderMeta {
-        let key = bare_id(group_id).to_owned();
+    ) -> Result<StakeholderMeta, String> {
+        let key = validate_entity_id("groupId", group_id)?;
         let now = epoch_ms();
         let (result, save) = {
             let mut guard = self.stored.locked();
             let org = guard.org_meta.entry(org_id.to_owned()).or_default();
+            if !org.groups.contains_key(&key) && org.groups.len() >= MAX_META_ENTRIES_PER_ORG {
+                return Err(format!(
+                    "Reached limit of {MAX_META_ENTRIES_PER_ORG} group metadata entries for this org."
+                ));
+            }
             let entry = org.groups.entry(key.clone()).or_default();
             apply_meta_patch(entry, patch, now);
             let out = entry.clone();
@@ -539,7 +597,7 @@ impl StakeholderIndex {
         if let Some(save) = save {
             save.write_blocking();
         }
-        result
+        Ok(result)
     }
 
     /// Sets or updates optional freeform `focus` / `owns` / `delegateTo` on an org member.
@@ -548,12 +606,17 @@ impl StakeholderIndex {
         org_id: &str,
         member_id: &str,
         patch: StakeholderMetaPatch,
-    ) -> StakeholderMeta {
-        let key = bare_id(member_id).to_owned();
+    ) -> Result<StakeholderMeta, String> {
+        let key = validate_entity_id("memberId", member_id)?;
         let now = epoch_ms();
         let (result, save) = {
             let mut guard = self.stored.locked();
             let org = guard.org_meta.entry(org_id.to_owned()).or_default();
+            if !org.members.contains_key(&key) && org.members.len() >= MAX_META_ENTRIES_PER_ORG {
+                return Err(format!(
+                    "Reached limit of {MAX_META_ENTRIES_PER_ORG} member metadata entries for this org."
+                ));
+            }
             let entry = org.members.entry(key.clone()).or_default();
             apply_meta_patch(entry, patch, now);
             let out = entry.clone();
@@ -566,7 +629,7 @@ impl StakeholderIndex {
         if let Some(save) = save {
             save.write_blocking();
         }
-        result
+        Ok(result)
     }
 
     pub(crate) fn group_meta(&self, org_id: &str, group_id: &str) -> Option<StakeholderMeta> {
@@ -646,6 +709,20 @@ impl StakeholderIndex {
             obj.insert("hasEmail".to_owned(), json!(true));
         } else {
             obj.entry("hasEmail".to_owned()).or_insert(json!(false));
+        }
+
+        let fallback = if id.is_empty() {
+            "Member".to_owned()
+        } else {
+            fallback_member_label(&id)
+        };
+        for field in ["name", "displayName"] {
+            if let Some(val) = obj.get(field).and_then(Value::as_str).map(str::to_owned) {
+                if contains_raw_email(&val) {
+                    let sanitized = sanitize_member_display_text(&val, &fallback);
+                    obj.insert(field.to_owned(), json!(sanitized));
+                }
+            }
         }
 
         if !id.is_empty() {
@@ -1009,15 +1086,24 @@ impl StakeholderIndex {
         }))
     }
 
-    /// Best-effort PII-safe display label lookup for `contact:<id>` or `member:<id>` across all
-    /// known scopes/cache (used to auto-label `WorkWaitBarrier` participants).
-    pub(crate) fn display_label_for_ref(&self, opaque_ref: &str) -> Option<String> {
+    /// Scoped PII-safe display label lookup for `contact:<id>` or `member:<id>` strictly bounded
+    /// to the caller's `org_id` and `scopes` (never scans across unrelated orgs or projects).
+    pub(crate) fn display_label_for_ref(
+        &self,
+        org_id: Option<&str>,
+        scopes: &[String],
+        opaque_ref: &str,
+    ) -> Option<String> {
         let trimmed = opaque_ref.trim();
         if let Some(rest) = trimmed.strip_prefix("contact:") {
             let id = opaque_contact_id(rest);
             let guard = self.stored.locked();
-            for list in guard.contacts.values() {
-                if let Some(contact) = list.iter().find(|c| c.id == id) {
+            for scope in scopes {
+                if let Some(contact) = guard
+                    .contacts
+                    .get(scope)
+                    .and_then(|list| list.iter().find(|c| c.id == id))
+                {
                     return Some(contact.display_label.clone());
                 }
             }
@@ -1025,13 +1111,11 @@ impl StakeholderIndex {
         }
         if let Some(rest) = trimmed.strip_prefix("member:") {
             let mid = rest.trim();
+            let oid = org_id?;
             let cache = self.member_cache.locked();
-            for ((_, cached_mid), entry) in cache.iter() {
-                if cached_mid == mid {
-                    return Some(entry.display_label.clone());
-                }
-            }
-            return None;
+            return cache
+                .get(&(oid.to_owned(), mid.to_owned()))
+                .map(|entry| entry.display_label.clone());
         }
         None
     }
@@ -1095,16 +1179,17 @@ fn fallback_member_label(id: &str) -> String {
 }
 
 fn safe_member_display_label(raw_member: &Value, bare_id: &str) -> String {
+    let fallback = fallback_member_label(bare_id);
     if let Some(name) = raw_member
         .get("name")
         .or_else(|| raw_member.get("displayName"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty() && !contains_raw_email(s))
+        .filter(|s| !s.is_empty())
     {
-        return name.to_owned();
+        return sanitize_member_display_text(name, &fallback);
     }
-    fallback_member_label(bare_id)
+    fallback
 }
 
 fn compact_group_member_summary(member: &Value, bare_id: &str, opaque_id: &str) -> Value {

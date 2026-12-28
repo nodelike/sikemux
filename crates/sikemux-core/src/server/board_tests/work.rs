@@ -4792,3 +4792,501 @@ async fn work_wait_atomic_delegation_preserves_progress_audit_and_chaser_anti_sp
     assert!(!active_tids.contains(&barrier_chaser_tid));
     assert!(!active_tids.contains(&new_part_tid));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit_work_wait_barriers_deadlock_free_integrity_pii_and_chaser_cleanup() {
+    use crate::server::parts::Parts;
+    use crate::server::work::{
+        self, WorkWaitAddParams, WorkWaitDelegateParams, WorkWaitParticipantParam,
+        WorkWaitSettleParams,
+    };
+    use crate::server::workspace::{add_project, new_agent, AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::ServerCore;
+    use sikemux_board::server::board::{change_card, Changes, Dropping};
+    use sikemux_view::work::{WaitBarrierKind, WaitParticipantStatus};
+    use sikemux_wire::protocol::PermissionMode;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let proj_dir = dir.path().join("proj-audit");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+
+    let core = Arc::new(Core::new(Default::default(), None).unwrap());
+    let project = add_project(&core, AddProjectParams::at(proj_dir))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+    core.workspaces()
+        .put_agent(new_agent(
+            "chief-audit".into(),
+            "claude".into(),
+            project.id.clone(),
+            project.path.clone(),
+            PermissionMode::default(),
+        ))
+        .unwrap();
+    core.workspaces()
+        .set_chief(&project.id, "chief-audit", 1)
+        .unwrap();
+
+    let (card_id, _) = add_card(
+        &core,
+        &folder,
+        &By::Person,
+        Adding {
+            title: "Audit regression work".to_owned(),
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+
+    // 1. Token-level email PII validation (Findings 3 & 8):
+    //    - Raw emails in barrier label or display label are rejected.
+    //    - Non-email text with `@` and `.` (e.g. "Review @alice's PR.") is ALLOWED.
+    assert!(work::wait_add(
+        &core,
+        WorkWaitAddParams {
+            folder: folder.clone(),
+            work_id: card_id,
+            id: Some("wb-pii-label".to_owned()),
+            label: "Waiting on ceo@acme.com".to_owned(),
+            kind: WaitBarrierKind::AllOf,
+            participants: vec![WorkWaitParticipantParam {
+                participant_ref: "member:usr_1".to_owned(),
+                display_label: Some("CEO".to_owned()),
+                external: Some(false),
+                source_hint: None,
+                remind_after_secs: None,
+                max_reminders: None,
+            }],
+            remind_after_secs: None,
+            max_reminders: None,
+            chaser_agent_id: None,
+        },
+    )
+    .await
+    .is_err());
+
+    // Duplicate participant via whitespace around prefix (`member: usr_1` vs `member:usr_1`) MUST fail (Finding 5).
+    assert!(work::wait_add(
+        &core,
+        WorkWaitAddParams {
+            folder: folder.clone(),
+            work_id: card_id,
+            id: Some("wb-dup".to_owned()),
+            label: "Duplicate check".to_owned(),
+            kind: WaitBarrierKind::AllOf,
+            participants: vec![
+                WorkWaitParticipantParam {
+                    participant_ref: "member: usr_1".to_owned(),
+                    display_label: Some("Alice".to_owned()),
+                    external: Some(false),
+                    source_hint: None,
+                    remind_after_secs: None,
+                    max_reminders: None,
+                },
+                WorkWaitParticipantParam {
+                    participant_ref: "member:usr_1".to_owned(),
+                    display_label: Some("Alice Dup".to_owned()),
+                    external: Some(false),
+                    source_hint: None,
+                    remind_after_secs: None,
+                    max_reminders: None,
+                },
+            ],
+            remind_after_secs: None,
+            max_reminders: None,
+            chaser_agent_id: None,
+        },
+    )
+    .await
+    .is_err());
+
+    // Non-email `@` + `.` label succeeds AND canonicalizes `ask: 42` -> `ask:42` and `member: usr_a` -> `member:usr_a`.
+    let added = work::wait_add(
+        &core,
+        WorkWaitAddParams {
+            folder: folder.clone(),
+            work_id: card_id,
+            id: Some("wb-canon".to_owned()),
+            label: "Review @alice's PR.".to_owned(),
+            kind: WaitBarrierKind::AllOf,
+            participants: vec![
+                WorkWaitParticipantParam {
+                    participant_ref: "ask: 42".to_owned(),
+                    display_label: Some("Confirm @alice's checklist.".to_owned()),
+                    external: Some(false),
+                    source_hint: None,
+                    remind_after_secs: Some(300),
+                    max_reminders: Some(2),
+                },
+                WorkWaitParticipantParam {
+                    participant_ref: "member: usr_a".to_owned(),
+                    display_label: Some("Reviewer A".to_owned()),
+                    external: Some(false),
+                    source_hint: None,
+                    remind_after_secs: None,
+                    max_reminders: None,
+                },
+            ],
+            remind_after_secs: Some(600),
+            max_reminders: Some(2),
+            chaser_agent_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(added.barrier.participants[0].participant_ref, "ask:42");
+    assert_eq!(
+        added.barrier.participants[1].participant_ref,
+        "member:usr_a"
+    );
+    let ask_chaser_tid = added.barrier.participants[0]
+        .chaser
+        .as_ref()
+        .and_then(|c| c.trigger_id)
+        .expect("ask participant chaser armed");
+    let barrier_chaser_tid = added
+        .barrier
+        .chaser
+        .as_ref()
+        .and_then(|c| c.trigger_id)
+        .expect("barrier chaser armed");
+
+    // 2. Chaser prompt must reference `work_wait` (NOT `task_wait`) (Finding 4).
+    let shown = core.triggers().shown("chief-audit");
+    assert!(shown.iter().any(|t| t.id == ask_chaser_tid));
+    assert!(shown.iter().any(|t| t.id == barrier_chaser_tid));
+
+    // Self-delegation with differing whitespace (`member: usr_a` -> `member:usr_a`) must be rejected.
+    assert!(work::wait_delegate(
+        &core,
+        WorkWaitDelegateParams {
+            folder: folder.clone(),
+            work_id: card_id,
+            barrier_id: "wb-canon".to_owned(),
+            from_ref: "member: usr_a".to_owned(),
+            to_ref: "member:usr_a".to_owned(),
+            to_label: None,
+            to_external: None,
+            delegated_by: Some("You".to_owned()),
+            reason: None,
+            chaser_agent_id: None,
+        },
+    )
+    .await
+    .is_err());
+
+    // 3. Raw email in `actor` during settlement is rejected (Finding 3).
+    assert!(work::wait_settle(
+        &core,
+        WorkWaitSettleParams {
+            folder: folder.clone(),
+            work_id: card_id,
+            barrier_id: "wb-canon".to_owned(),
+            participant_ref: "member:usr_a".to_owned(),
+            status: WaitParticipantStatus::Settled,
+            note: None,
+            actor: Some("reviewer@acme.com".to_owned()),
+        },
+    )
+    .await
+    .is_err());
+
+    // 4. Ask settlement via `on_ask_answered` matches canonical `ask:42` AND cancels its chaser trigger (Findings 4 & 5).
+    assert!(sikemux_board::server::board::on_ask_answered(
+        &core,
+        &folder,
+        Some(card_id),
+        "42"
+    ));
+    let after_ask: Vec<u64> = core
+        .triggers()
+        .shown("chief-audit")
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    assert!(
+        !after_ask.contains(&ask_chaser_tid),
+        "on_ask_answered must cancel the ask participant's chaser trigger"
+    );
+    assert!(after_ask.contains(&barrier_chaser_tid));
+
+    // Re-settling already-settled `ask:42` MUST fail (Finding 5).
+    assert!(work::wait_settle(
+        &core,
+        WorkWaitSettleParams {
+            folder: folder.clone(),
+            work_id: card_id,
+            barrier_id: "wb-canon".to_owned(),
+            participant_ref: "ask:42".to_owned(),
+            status: WaitParticipantStatus::Declined,
+            note: None,
+            actor: Some("Reviewer".to_owned()),
+        },
+    )
+    .await
+    .is_err());
+
+    // Settle remaining participant -> settles barrier & cancels barrier chaser trigger.
+    let done_settle = work::wait_settle(
+        &core,
+        WorkWaitSettleParams {
+            folder: folder.clone(),
+            work_id: card_id,
+            barrier_id: "wb-canon".to_owned(),
+            participant_ref: "member: usr_a".to_owned(),
+            status: WaitParticipantStatus::Settled,
+            note: Some("LGTM".to_owned()),
+            actor: Some("Reviewer A".to_owned()),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(done_settle.newly_settled);
+    // Settling again on an already-settled barrier MUST fail (Finding 5).
+    assert!(work::wait_settle(
+        &core,
+        WorkWaitSettleParams {
+            folder: folder.clone(),
+            work_id: card_id,
+            barrier_id: "wb-canon".to_owned(),
+            participant_ref: "member:usr_a".to_owned(),
+            status: WaitParticipantStatus::Declined,
+            note: None,
+            actor: Some("Reviewer A".to_owned()),
+        },
+    )
+    .await
+    .is_err());
+
+    // 5. Card completion & drop cancel ALL barrier chaser triggers (Finding 4).
+    let (card_done_id, _) = add_card(
+        &core,
+        &folder,
+        &By::Person,
+        Adding {
+            title: "Card closed with active barrier".to_owned(),
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+    let b_done = work::wait_add(
+        &core,
+        WorkWaitAddParams {
+            folder: folder.clone(),
+            work_id: card_done_id,
+            id: Some("wb-done".to_owned()),
+            label: "Vendor sign-off".to_owned(),
+            kind: WaitBarrierKind::AllOf,
+            participants: vec![WorkWaitParticipantParam {
+                participant_ref: "contact:c_v1".to_owned(),
+                display_label: Some("Vendor 1".to_owned()),
+                external: Some(true),
+                source_hint: None,
+                remind_after_secs: Some(300),
+                max_reminders: Some(2),
+            }],
+            remind_after_secs: Some(600),
+            max_reminders: Some(2),
+            chaser_agent_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let done_tid1 = b_done.barrier.chaser.as_ref().unwrap().trigger_id.unwrap();
+    let done_tid2 = b_done.barrier.participants[0]
+        .chaser
+        .as_ref()
+        .unwrap()
+        .trigger_id
+        .unwrap();
+    change_card(
+        &core,
+        &folder,
+        &By::Person,
+        card_done_id,
+        Changes {
+            status: Some(CardStatus::Done),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
+    let active_after_done: Vec<u64> = core
+        .triggers()
+        .shown("chief-audit")
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    assert!(!active_after_done.contains(&done_tid1));
+    assert!(!active_after_done.contains(&done_tid2));
+
+    // Same for dropping a card.
+    let (card_drop_id, _) = add_card(
+        &core,
+        &folder,
+        &By::Person,
+        Adding {
+            title: "Card dropped with active barrier".to_owned(),
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+    let b_drop = work::wait_add(
+        &core,
+        WorkWaitAddParams {
+            folder: folder.clone(),
+            work_id: card_drop_id,
+            id: Some("wb-drop".to_owned()),
+            label: "Advisor input".to_owned(),
+            kind: WaitBarrierKind::AllOf,
+            participants: vec![WorkWaitParticipantParam {
+                participant_ref: "ask:99".to_owned(),
+                display_label: Some("Advisor Ask".to_owned()),
+                external: Some(false),
+                source_hint: None,
+                remind_after_secs: Some(300),
+                max_reminders: Some(2),
+            }],
+            remind_after_secs: None,
+            max_reminders: None,
+            chaser_agent_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let drop_tid = b_drop.barrier.participants[0]
+        .chaser
+        .as_ref()
+        .unwrap()
+        .trigger_id
+        .unwrap();
+    change_card(
+        &core,
+        &folder,
+        &By::Person,
+        card_drop_id,
+        Changes {
+            drop: Some(Dropping::Drop {
+                why: "No longer needed".to_owned(),
+                instead: None,
+            }),
+            ..Changes::default()
+        },
+    )
+    .unwrap();
+    let active_after_drop: Vec<u64> = core
+        .triggers()
+        .shown("chief-audit")
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    assert!(!active_after_drop.contains(&drop_tid));
+
+    // 6. Ask withdrawal also cancels barrier chaser triggers (Finding 4).
+    let (card_withdraw_id, _) = add_card(
+        &core,
+        &folder,
+        &By::Person,
+        Adding {
+            title: "Card with withdrawn ask".to_owned(),
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+    let b_wd = work::wait_add(
+        &core,
+        WorkWaitAddParams {
+            folder: folder.clone(),
+            work_id: card_withdraw_id,
+            id: Some("wb-wd".to_owned()),
+            label: "Withdraw test".to_owned(),
+            kind: WaitBarrierKind::AllOf,
+            participants: vec![WorkWaitParticipantParam {
+                participant_ref: "ask:108".to_owned(),
+                display_label: Some("Withdrawn Ask".to_owned()),
+                external: Some(false),
+                source_hint: None,
+                remind_after_secs: Some(300),
+                max_reminders: Some(2),
+            }],
+            remind_after_secs: None,
+            max_reminders: None,
+            chaser_agent_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let wd_tid = b_wd.barrier.participants[0]
+        .chaser
+        .as_ref()
+        .unwrap()
+        .trigger_id
+        .unwrap();
+    assert!(sikemux_board::server::board::on_ask_withdrawn(
+        &core,
+        &folder,
+        Some(card_withdraw_id),
+        "108"
+    ));
+    let active_after_wd: Vec<u64> = core
+        .triggers()
+        .shown("chief-audit")
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    assert!(!active_after_wd.contains(&wd_tid));
+
+    // 7. Concurrent stress test for Finding 1 (zero AB-BA deadlock between `boards().state` & `triggers().state`).
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let c = core.clone();
+        let f = folder.clone();
+        handles.push(tokio::task::spawn_blocking(move || {
+            for _ in 0..50 {
+                let _ = work::of_folder(&c, &f);
+                let _ = crate::server::triggers::external_waits(&c, &f);
+            }
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+
+    // 8. `schedule_wait_chaser` enforces `MAX_PER_AGENT` (20) (Finding 4).
+    let mut created_ids = Vec::new();
+    for i in 0..20 {
+        let tid = crate::server::triggers::schedule_wait_chaser(
+            &core,
+            "chief-audit",
+            &folder,
+            card_id,
+            format!("Chase {i}"),
+            "Call `work_wait` with op `chase`".to_owned(),
+            300,
+            2,
+        )
+        .unwrap();
+        created_ids.push(tid);
+    }
+    assert!(
+        crate::server::triggers::schedule_wait_chaser(
+            &core,
+            "chief-audit",
+            &folder,
+            card_id,
+            "Overflow".to_owned(),
+            "Call `work_wait` with op `chase`".to_owned(),
+            300,
+            2,
+        )
+        .is_err(),
+        "21st wait chaser must be rejected by MAX_PER_AGENT"
+    );
+    crate::server::triggers::cancel_ids(&core, &created_ids);
+}

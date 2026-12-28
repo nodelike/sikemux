@@ -445,16 +445,18 @@ pub(super) async fn fire(core: Arc<Core>, mut firing: Firing) {
             super::api::cancel_ids(&core, &settlement.cancelled_trigger_ids);
         }
     }
-    if let (Some(project), Some(work_id)) = (&trigger.work_project, trigger.work_id) {
-        on_work(
-            core.clone(),
-            trigger,
-            project,
-            work_id,
-            firing.request.as_ref(),
-        )
-        .await;
-        return;
+    if !trigger.wait_chaser {
+        if let (Some(project), Some(work_id)) = (&trigger.work_project, trigger.work_id) {
+            on_work(
+                core.clone(),
+                trigger,
+                project,
+                work_id,
+                firing.request.as_ref(),
+            )
+            .await;
+            return;
+        }
     }
     if let Some(project) = &trigger.board {
         on_board(
@@ -609,6 +611,9 @@ pub(crate) fn external_waits(
         .map(|agent| agent.id)
         .collect();
     let now = epoch_ms();
+    // Snapshot trigger -> open barrier card BEFORE locking `core.triggers().state` so we never
+    // invert lock order (`boards -> triggers`) against `work_stream` / `board_view` / `work_triggers`.
+    let barrier_trigger_cards = super::super::board::barriers::trigger_cards_waiting(core, folder);
     let state = core.triggers().state.locked();
     state
         .triggers
@@ -617,9 +622,9 @@ pub(crate) fn external_waits(
             if trigger.rests() {
                 return None;
             }
-            let barrier_card =
-                super::super::board::barriers::card_waiting_on_trigger(core, folder, trigger.id);
+            let barrier_card = barrier_trigger_cards.get(&trigger.id).copied();
             let is_owned_one_shot = !trigger.is_project_scoped()
+                && !trigger.wait_chaser
                 && trigger.work_id.is_none()
                 && !trigger.after_push()
                 && project_agents.contains(&trigger.agent_id);
@@ -885,6 +890,8 @@ pub(crate) fn kept_here(core: &Core, identity: &str, project_folder: &str, chief
                 timezone: None,
                 cloud_id: None,
                 scope_id: None,
+                wait_chaser: false,
+                remaining_fires: None,
             });
         }
     });
@@ -1010,6 +1017,8 @@ mod tests {
             timezone: None,
             cloud_id: None,
             scope_id: None,
+            wait_chaser: false,
+            remaining_fires: None,
         }
     }
 

@@ -1348,6 +1348,8 @@ fn synthetic_trigger(delivery: &TriggerDelivery, spec: &SealedTriggerSpec) -> Tr
         timezone: None,
         cloud_id: Some(delivery.trigger_id.clone()),
         scope_id: Some(delivery.scope_id.clone()),
+        wait_chaser: false,
+        remaining_fires: None,
     }
 }
 

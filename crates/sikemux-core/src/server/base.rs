@@ -842,6 +842,7 @@ pub(super) fn board_above() -> BoardAbove {
             }
             paused
         },
+        triggers_cancel_ids: |core, ids| triggers::cancel_ids(core, ids),
         work_rule_suggestion_count: |_core, _project, _work_id| 0,
         chief_decided: chief::decided,
         chief_overruled: chief::overruled,

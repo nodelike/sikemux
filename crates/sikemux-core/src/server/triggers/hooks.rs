@@ -60,6 +60,8 @@ pub(crate) fn park_in_line(
             timezone: None,
             cloud_id: None,
             scope_id: None,
+            wait_chaser: false,
+            remaining_fires: None,
         };
         state.triggers.push(trigger.clone());
         trigger
@@ -112,6 +114,8 @@ pub(crate) fn park_for_thing(
             timezone: None,
             cloud_id: None,
             scope_id: None,
+            wait_chaser: false,
+            remaining_fires: None,
         };
         state.triggers.push(trigger.clone());
         trigger
@@ -273,6 +277,8 @@ fn watch_after_push(core: &Arc<Core>, watch: ci::CiWatch) {
                     timezone: None,
                     cloud_id: None,
                     scope_id: None,
+                    wait_chaser: false,
+                    remaining_fires: None,
                 });
             }
             (None, _) => {}

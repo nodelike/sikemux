@@ -240,6 +240,8 @@ async fn webhook_where_filter_skips_non_matching_deliveries_before_creating_boar
             timezone: None,
             cloud_id: None,
             scope_id: None,
+            wait_chaser: false,
+            remaining_fires: None,
         });
     });
 
@@ -634,6 +636,8 @@ async fn mirrored_webhook_delivery_returns_unhandled_without_deleting_remote_hoo
             timezone: None,
             cloud_id: None,
             scope_id: None,
+            wait_chaser: false,
+            remaining_fires: None,
         });
     });
 
@@ -764,6 +768,8 @@ async fn standby_or_unleased_webhook_delivery_defers_for_retry_while_filtered_an
             timezone: None,
             cloud_id: None,
             scope_id: None,
+            wait_chaser: false,
+            remaining_fires: None,
         });
     });
 
@@ -984,6 +990,8 @@ async fn scope_sealed_webhook_unseals_filters_dedupes_and_never_deletes_unowned_
             timezone: None,
             cloud_id: None,
             scope_id: None,
+            wait_chaser: false,
+            remaining_fires: None,
         });
     });
 
@@ -1930,5 +1938,60 @@ async fn cloud_triggers_enforce_revocation_epochs_and_inactive_org_projects() {
             .cards
             .is_empty(),
         "trigger targeting a revoked org project must be dropped"
+    );
+}
+
+#[test]
+fn wait_chaser_trigger_caps_repeating_fires_and_binds_work_metadata() {
+    use crate::server::ServerCore;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let tid = super::api::schedule_wait_chaser(
+        &core,
+        "chief-cap",
+        "/tmp/proj-cap",
+        77,
+        "Chase #77".to_owned(),
+        "Call `work_wait` with op `chase`".to_owned(),
+        60,
+        2,
+    )
+    .unwrap();
+
+    // Verify work binding and initial budget on the stored trigger.
+    let first_due = {
+        let state = core.triggers().state.locked();
+        let tr = state.triggers.iter().find(|t| t.id == tid).unwrap();
+        assert_eq!(tr.work_project.as_deref(), Some("/tmp/proj-cap"));
+        assert_eq!(tr.work_id, Some(77));
+        assert!(tr.wait_chaser);
+        assert_eq!(tr.remaining_fires, Some(2));
+        assert!(tr.prompt.contains("`work_wait`"));
+        tr.next_at.unwrap()
+    };
+
+    // Fire #1: decrements remaining_fires to 1 and reschedules.
+    let due1 = core.triggers().take_due(None, first_due);
+    assert_eq!(due1.firing.len(), 1);
+    assert!(!due1.firing[0].last);
+    let second_due = {
+        let state = core.triggers().state.locked();
+        let tr = state.triggers.iter().find(|t| t.id == tid).unwrap();
+        assert_eq!(tr.remaining_fires, Some(1));
+        tr.next_at.unwrap()
+    };
+
+    // Fire #2: hits budget ceiling (`last = true`) and removes the trigger automatically.
+    let due2 = core.triggers().take_due(None, second_due);
+    assert_eq!(due2.firing.len(), 1);
+    assert!(due2.firing[0].last);
+    assert!(
+        core.triggers()
+            .state
+            .locked()
+            .triggers
+            .iter()
+            .all(|t| t.id != tid),
+        "chaser trigger must self-terminate after max_reminders fires"
     );
 }
