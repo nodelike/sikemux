@@ -1197,8 +1197,8 @@ pub(crate) fn propose_mail_send(
                 .iter()
                 .map(|att| ApprovalAttachment {
                     filename: att.filename.clone(),
-                    content_type: (!att.content_type.is_empty()).then(|| att.content_type.clone()),
-                    size_bytes: Some(att.size_bytes as u64),
+                    content_type: (!att.mime_type.is_empty()).then(|| att.mime_type.clone()),
+                    size_bytes: Some(att.size as u64),
                 })
                 .collect()
         })
@@ -2695,6 +2695,8 @@ fn apply_approval_edits(
             bcc: &edited_bcc,
             subject: edited_subject,
             body: edited_body,
+            html: effective.get("html").and_then(Value::as_str),
+            attachments: &[],
             in_reply_to: effective.get("inReplyTo").and_then(Value::as_str),
             references: effective.get("references").and_then(Value::as_str),
         };
@@ -3773,14 +3775,16 @@ mod tests {
             body: long_body.clone(),
             attachments: vec![
                 super::super::mail::mime::AttachmentMeta {
+                    id: "att-1".to_owned(),
                     filename: "renewal-order.pdf".to_owned(),
-                    content_type: "application/pdf".to_owned(),
-                    size_bytes: 24_576,
+                    mime_type: "application/pdf".to_owned(),
+                    size: 24_576,
                 },
                 super::super::mail::mime::AttachmentMeta {
+                    id: "att-2".to_owned(),
                     filename: "pricing.csv".to_owned(),
-                    content_type: "text/csv".to_owned(),
-                    size_bytes: 512,
+                    mime_type: "text/csv".to_owned(),
+                    size: 512,
                 },
             ],
             thread_id: Some("thr-99".to_owned()),
