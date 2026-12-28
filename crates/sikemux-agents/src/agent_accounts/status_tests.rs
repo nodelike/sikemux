@@ -264,6 +264,11 @@ fn claude_says_who_is_signed_in() {
     assert_eq!(status.email.as_deref(), Some("me@x.com"));
     assert_eq!(status.plan.as_deref(), Some("max"));
     assert_eq!(status.method.as_deref(), Some("subscription"));
+    assert_eq!(status.organization.as_deref(), Some("Me"));
+    let personal = parse_claude_status(
+        r#"{"loggedIn":true,"email":"me@x.com","orgName":"me@x.com's Organization"}"#,
+    );
+    assert_eq!(personal.unwrap().organization, None);
     let out = parse_claude_status(r#"{"loggedIn":false,"authMethod":"none"}"#).unwrap();
     assert!(!out.signed_in);
     assert_eq!(out.method, None);

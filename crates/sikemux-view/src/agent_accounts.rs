@@ -106,7 +106,12 @@ impl Identity {
             (!text.contains('@') && !text.eq_ignore_ascii_case(&agent)).then_some(text)
         };
         let name = given(&status.name).and_then(names);
-        let organization = || given(&status.organization).and_then(names);
+        let organization = || {
+            status
+                .organization_name()
+                .map(str::to_owned)
+                .and_then(names)
+        };
         let plan = || {
             given(&status.plan)
                 .filter(|plan| plan != "unknown")
@@ -120,9 +125,12 @@ impl Identity {
                 .filter_map(given)
                 .find(|text| text.contains('@') && !text.contains(char::is_whitespace))
         };
+        let email = given(&status.email).or_else(named_by_email);
+        // A plan tells no two accounts apart, so it stands in only when there is no email either.
+        let plan = || email.is_none().then(plan).flatten();
         Self {
             name: name.or_else(organization).or_else(plan),
-            email: given(&status.email).or_else(named_by_email),
+            email,
             agent,
         }
     }
@@ -423,6 +431,14 @@ pub struct AccountStatus {
     pub sessions: Option<String>,
 }
 
+impl AccountStatus {
+    /// The organisation as it may be shown: Claude names a personal one after the whole email.
+    pub fn organization_name(&self) -> Option<&str> {
+        let name = self.organization.as_deref()?.trim();
+        (!name.is_empty() && !name.contains('@')).then_some(name)
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(untagged)]
 pub enum UsageResetAt {
@@ -716,7 +732,7 @@ mod identity_tests {
                 Some("team"),
                 "Acme · som•••e@example.com",
             ),
-            ("codex", None, Some("pro"), "Pro · som•••e@example.com"),
+            ("codex", None, Some("pro"), "som•••e@example.com"),
             ("grok", Some("Sam"), None, "Sam · som•••e@example.com"),
             ("antigravity", None, None, "som•••e@example.com"),
             (
@@ -729,6 +745,7 @@ mod identity_tests {
         ] {
             assert_eq!(label(provider, account(name, mail, plan)), shown);
         }
+        assert_eq!(label("codex", account(None, None, Some("pro"))), "Pro");
         assert_eq!(label("opencode", account(None, None, None)), "OpenCode");
         assert_eq!(profile("grok").shown_name(None), "Grok");
     }
@@ -743,6 +760,7 @@ mod identity_tests {
             organization: Some("someone@example.com's Organization".into()),
             ..account(None, None, None)
         };
+        assert_eq!(status.organization_name(), None);
         assert_eq!(label("claude", status), "Claude");
     }
 

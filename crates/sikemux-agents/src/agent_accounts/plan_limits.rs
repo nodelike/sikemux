@@ -163,10 +163,7 @@ fn grok_email_in(home: &Path) -> Option<String> {
 }
 
 fn grok_name_in(home: &Path) -> Option<String> {
-    let sign_in = grok_sign_in(home)?;
-    let name = sign_in.get("first_name")?.as_str()?.trim();
-    (!name.is_empty() && name.len() <= 100 && !name.contains(char::is_control))
-        .then(|| name.to_owned())
+    super::status::advertised_name(grok_sign_in(home)?.get("first_name")?.as_str()?)
 }
 
 /// The name and email Grok recorded alongside its grok.com sign-in, if any.

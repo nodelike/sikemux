@@ -856,7 +856,8 @@ fn signed_in(
         None => t!("Checking who signed in…").to_owned(),
         Some(status) if !status.signed_in => t!("It is not signed in yet.").to_owned(),
         Some(status) => [
-            (status.organization.clone()).filter(|it| Some(it) != who.name.as_ref()),
+            (status.organization_name().map(str::to_owned))
+                .filter(|it| Some(it) != who.name.as_ref()),
             status.plan.as_deref().map(plan_words),
         ]
         .into_iter()

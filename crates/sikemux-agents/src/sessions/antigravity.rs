@@ -11,7 +11,7 @@ use super::recent::{Found, Hit, Listed, PageScan};
 use super::{condense, AgentSession, FileStamp};
 use crate::agent_accounts::antigravity;
 use crate::agent_accounts::sign_in::SignIn;
-use crate::agent_accounts::status::AgentStatus;
+use crate::agent_accounts::status::{advertised_name, AgentStatus};
 use crate::agent_ops::{AgentOps, Pending, SessionPlaces};
 use crate::launch::named_account;
 use crate::launch::tools::TerminalSetup;
@@ -736,14 +736,12 @@ pub async fn oauth_account_email(config_path: Option<&str>) -> Option<String> {
 
 const USERINFO_URL: &str = "https://openidconnect.googleapis.com/v1/userinfo";
 
+/// How long a sign-in Google gave no name for is not asked about again.
+const NAMELESS_FOR: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
 /// The name Google gives for the account signed in as `email`, asked once with the sign-in agy
 /// saved in its folder. A sign-in kept in the Keychain is left alone, so it has no name here.
 pub(crate) async fn account_name(config_path: Option<&str>, email: &str) -> Option<String> {
-    static NAMES: std::sync::Mutex<BTreeMap<String, String>> =
-        std::sync::Mutex::new(BTreeMap::new());
-    if let Some(name) = NAMES.locked().get(email) {
-        return Some(name.clone());
-    }
     let base = match config_path.map(str::trim).filter(|path| !path.is_empty()) {
         Some(folder) => sikemux_process::paths::account_dir(folder),
         None => home()?.join(".gemini"),
@@ -752,9 +750,35 @@ pub(crate) async fn account_name(config_path: Option<&str>, email: &str) -> Opti
         .await
         .ok()
         .flatten()?;
-    let name = userinfo_name_at(USERINFO_URL, &token, email).await?;
-    NAMES.locked().insert(email.to_owned(), name.clone());
-    Some(name)
+    kept_name_at(USERINFO_URL, &token, email).await
+}
+
+/// `userinfo_name_at`, asked once for a name, and again for a missing one only after a while or
+/// with a new token.
+async fn kept_name_at(endpoint: &str, token: &str, email: &str) -> Option<String> {
+    use sha2::{Digest as _, Sha256};
+
+    enum Kept {
+        Name(String),
+        Nameless([u8; 32], std::time::Instant),
+    }
+    static NAMES: std::sync::Mutex<BTreeMap<String, Kept>> = std::sync::Mutex::new(BTreeMap::new());
+
+    let asked_with: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+    match NAMES.locked().get(email) {
+        Some(Kept::Name(name)) => return Some(name.clone()),
+        Some(Kept::Nameless(token, at)) if *token == asked_with && at.elapsed() < NAMELESS_FOR => {
+            return None;
+        }
+        _ => {}
+    }
+    let name = userinfo_name_at(endpoint, token, email).await;
+    let kept = match &name {
+        Some(name) => Kept::Name(name.clone()),
+        None => Kept::Nameless(asked_with, std::time::Instant::now()),
+    };
+    NAMES.locked().insert(email.to_owned(), kept);
+    name
 }
 
 async fn userinfo_name_at(endpoint: &str, token: &str, email: &str) -> Option<String> {
@@ -768,9 +792,7 @@ async fn userinfo_name_at(endpoint: &str, token: &str, email: &str) -> Option<St
     (reply.get("email")?.as_str()?)
         .eq_ignore_ascii_case(email)
         .then_some(())?;
-    let name = reply.get("name")?.as_str()?.trim();
-    (!name.is_empty() && name.len() <= 100 && !name.contains(char::is_control))
-        .then(|| name.to_owned())
+    advertised_name(reply.get("name")?.as_str()?)
 }
 
 fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
