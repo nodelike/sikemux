@@ -374,6 +374,7 @@ pub(crate) fn resolve_for_agent(core: &Core, agent_id: &str) -> Option<OrgAutono
 /// Clamps `mode` on agent launch when the project's org policy forbids autonomous bypass,
 /// disables Auto Mode, caps `maxAutonomousShellRisk`, fails closed, or the org project link is
 /// read-only (Viewer) / inactive.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn enforce_launch(
     core: &Core,
     cwd: &Path,
