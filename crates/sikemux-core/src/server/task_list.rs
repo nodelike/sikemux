@@ -31,7 +31,7 @@ pub(crate) fn of_folder(core: &Core, folder: &str) -> ProjectTasks {
         .collect();
     let mut rows: Vec<TaskRow> = open_calls
         .iter()
-        .filter(|call| !call.snoozed())
+        .filter(|call| call.waits_on_person())
         .map(call_row)
         .collect();
     let peer = super::peer::folder_snapshot(core, folder);

@@ -21,7 +21,7 @@ use tokio::sync::Notify;
 
 use super::connection::{ClientConn, ClientId};
 use super::{access, display, host_stats, inbox, layout, updates, workspace, Core};
-use sikemux_view::calls::{CallState, PersonCall};
+use sikemux_view::calls::PersonCall;
 use sikemux_view::device::{ChiefTarget, DeviceView};
 use sikemux_view::turn::{TurnPhase, TurnState};
 use sikemux_view::workspace::{ProjectInfo, ProjectStanding};
@@ -263,7 +263,7 @@ impl DeviceViewCore for Core {
             .harness()
             .questions
             .blocks_on_person_active(agent_id, |id| {
-                self.person_calls().question_snoozed_until(id).is_none()
+                self.person_calls().question_waits_on_person(id)
             });
         active_question
             || super::sign_in_asks::waiting(self, agent_id).is_some()
@@ -795,12 +795,7 @@ fn stand_projects(
     }
     for project in projects {
         let path = project.path.to_string_lossy();
-        let open = (calls.iter()).filter(|call| {
-            call.project == path
-                && call.state == CallState::Open
-                && !call.snoozed()
-                && !call.is_forwarded()
-        });
+        let open = (calls.iter()).filter(|call| call.project == path && call.waits_on_person());
         project.calls = open.clone().count() as u32;
         project.shared = super::shares::shared_org(core, &path);
         if let Some(link) = project.org_project.as_mut() {

@@ -479,6 +479,16 @@ pub(super) fn chat_above() -> ChatAbove {
             memory::rules_missing(core, agent, feed);
         },
         chief_person_wrote: chief::person_wrote,
+        person_calls_replied: |core, agent_id, context| {
+            for item in context {
+                if let Some(call_id) = item.uri.strip_prefix(sikemux_view::chat::CALL_URI) {
+                    let call_id = call_id.trim();
+                    if !call_id.is_empty() {
+                        questions::note_replied(core, call_id, agent_id);
+                    }
+                }
+            }
+        },
         hosts_rows_moved: hosts::route::rows_moved,
         launching_own_tools: launching::own_tools,
         messages_from_person: messages::from_person,
@@ -815,25 +825,24 @@ pub(super) fn board_above() -> BoardAbove {
             core.harness()
                 .questions
                 .blocks_on_person_unlinked_active(agent, |id| {
-                    core.person_calls().question_snoozed_until(id).is_none()
+                    core.person_calls().question_waits_on_person(id)
                 })
                 || super::sign_in_asks::waiting(core, agent).is_some()
                 || core.agent_vault().has_open_for(agent)
                 || core.bug_reports().has_open_for(agent)
         },
         questions_blocking: |core, agent| {
-            core.harness().questions.blocking_unlinked(agent, |id| {
-                core.person_calls().question_snoozed_until(id).is_none()
-            })
+            core.harness()
+                .questions
+                .blocking_unlinked(agent, |id| core.person_calls().question_waits_on_person(id))
         },
         ask_waits_on_person: |core, id| {
             if core.harness().questions.is_open(id) {
-                core.harness().questions.waits_on_person_id(id, |qid| {
-                    core.person_calls().question_snoozed_until(qid).is_none()
-                })
+                core.harness()
+                    .questions
+                    .waits_on_person_id(id, |qid| core.person_calls().question_waits_on_person(qid))
             } else {
-                super::person_calls::open_call(core, id)
-                    .is_some_and(|call| !call.snoozed() && !call.is_forwarded())
+                super::person_calls::open_call(core, id).is_some_and(|call| call.waits_on_person())
             }
         },
         questions_boards_changed: |core| core.harness().questions.boards_changed(),

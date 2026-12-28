@@ -783,6 +783,7 @@ pub(crate) async fn show_page(
         }
     };
     let roster_names = super::project_roster_names(core, &project);
+    let is_revision = requested_id.is_some();
     let (page, owner_agent, content_changed, should_sync, archived_id, lint_warnings) =
         match requested_id {
             Some(id) => {
@@ -1120,6 +1121,20 @@ pub(crate) async fn show_page(
             None,
             Some(vec![page.id.clone()]),
         ));
+        if is_revision {
+            let version = core
+                .harness()
+                .page_index
+                .version_info(&page.id)
+                .map(|info| info.versions);
+            crate::server::questions::note_page_updated(
+                core,
+                &page.id,
+                &page.title,
+                version,
+                asker.as_deref(),
+            );
+        }
     } else {
         core.changed(What::Read(Topic::Pages));
     }

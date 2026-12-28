@@ -586,6 +586,9 @@ fn sample_device_view() -> DeviceView {
         work_id: None,
         org_project_request: None,
         approval_preview: None,
+        updating: None,
+        replied_version: None,
+        updated_at: None,
     };
 
     DeviceView {

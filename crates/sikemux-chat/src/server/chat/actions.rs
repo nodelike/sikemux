@@ -289,6 +289,7 @@ pub fn prompt(
     (core.chat_above().messages_worked)(core, agent_id);
     if whose.person {
         (core.chat_above().messages_person_wrote)(core, agent_id);
+        (core.chat_above().person_calls_replied)(core, agent_id, &context);
         let words = context.first().map(|context| context.title.as_str());
         let title = feed::title(if text.trim().is_empty() {
             words.unwrap_or_default()
@@ -341,6 +342,7 @@ pub async fn edit(
 ) -> CoreResult<()> {
     bounded_text("message id", &message_id, 256)?;
     mentions::fill(core, agent_id, &mut context);
+    (core.chat_above().person_calls_replied)(core, agent_id, &context);
     let (reply, answer) = oneshot::channel();
     core.chats().running(agent_id)?.send(ChatCommand::Edit {
         message_id,
@@ -369,6 +371,7 @@ pub async fn steer(
     context.extend(mentions::quoted_terminals(core, &text));
     if whose.person {
         (core.chat_above().messages_person_wrote)(core, agent_id);
+        (core.chat_above().person_calls_replied)(core, agent_id, &context);
     }
     let (reply, answer) = oneshot::channel();
     core.chats().running(agent_id)?.send(ChatCommand::Steer {

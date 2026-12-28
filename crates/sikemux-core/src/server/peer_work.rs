@@ -669,6 +669,8 @@ pub(crate) async fn handle_a2a_work_request(
                         out.push(CallPage {
                             id: blob.id,
                             title: blob.title,
+                            version: None,
+                            updated_at: None,
                         });
                     }
                 }

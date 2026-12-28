@@ -89,6 +89,9 @@ fn sample_call(id: &str, agent_id: &str, title: &str, raised_at: u64) -> PersonC
         work_id: None,
         org_project_request: None,
         approval_preview: None,
+        updating: None,
+        replied_version: None,
+        updated_at: None,
     }
 }
 
@@ -126,10 +129,14 @@ fn folds_all_five_work_states_baton_order_and_quiet_radar_counts() {
     needs_you_call.page = Some(CallPage {
         id: "art-contract-diff".to_owned(),
         title: "Redline summary".to_owned(),
+        version: None,
+        updated_at: None,
     });
     needs_you_call.more_pages.push(CallPage {
         id: "art-pricing-sheet".to_owned(),
         title: "Pricing sheet".to_owned(),
+        version: None,
+        updated_at: None,
     });
     needs_you_call.proof = Some(ProofBadge {
         state: ProofState::Verified,

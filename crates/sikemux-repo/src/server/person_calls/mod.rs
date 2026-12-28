@@ -30,8 +30,8 @@ use sikemux_process::sync::Locked;
 use sikemux_view::attention::AttentionLane;
 use sikemux_view::calls::{
     CallAnswer, CallAsker, CallBrief, CallClient, CallEvidence, CallForwarded, CallOption,
-    CallOutcome, CallPage, CallPlace, CallResult, CallState, CallWhy, CallWork, PersonCall,
-    SnoozeCallParams,
+    CallOutcome, CallPage, CallPlace, CallResult, CallState, CallUpdateState, CallUpdating,
+    CallWhy, CallWork, PersonCall, SnoozeCallParams,
 };
 use sikemux_view::playbook::GraduationCandidate;
 use sikemux_view::teammates::Teammate;
@@ -114,6 +114,8 @@ pub(super) struct AfterStart {
     pub(super) interrupted: Vec<String>,
     /// Other calls whose answer may not have reached their askers.
     pub(super) undelivered: Vec<String>,
+    /// Open calls saved in `Updating` or `Replied` state before restart.
+    pub(super) updating: Vec<String>,
 }
 
 /// Every call open, and those settled lately, as their entries left them.
@@ -223,6 +225,9 @@ impl Raise {
             work_id: None,
             org_project_request: None,
             approval_preview: None,
+            updating: None,
+            replied_version: None,
+            updated_at: None,
         };
         Entry::Raised {
             call: Box::new(call),
@@ -408,7 +413,25 @@ fn apply_with(book: &mut Book, entry: Entry, prune: bool) {
             }
         }
         Entry::Started { at, .. } => kept.started = Some(at),
-        Entry::Edited { call: edited, .. } => {
+        Entry::Edited {
+            call: mut edited,
+            at,
+            ..
+        } => {
+            let kept_pages: HashMap<String, (Option<u64>, Option<u64>)> = call
+                .pages()
+                .map(|page| (page.id.clone(), (page.version, page.updated_at)))
+                .collect();
+            for page in edited.page.iter_mut().chain(&mut edited.more_pages) {
+                if let Some((version, updated_at)) = kept_pages.get(&page.id) {
+                    if page.version.is_none() {
+                        page.version = *version;
+                    }
+                    if page.updated_at.is_none() {
+                        page.updated_at = *updated_at;
+                    }
+                }
+            }
             call.title = edited.title;
             call.question = edited.question;
             call.context = edited.context;
@@ -426,6 +449,88 @@ fn apply_with(book: &mut Book, entry: Entry, prune: bool) {
                 call.work_id = edited.work_id;
             }
             call.snoozed_until = None;
+            if call.state == CallState::Open {
+                let updated_at = at.unwrap_or_else(epoch_ms);
+                let agent = call
+                    .updating
+                    .as_ref()
+                    .map(|updating| updating.agent.clone())
+                    .unwrap_or_else(|| call.asker.clone());
+                call.updated_at = Some(updated_at);
+                call.updating = Some(CallUpdating {
+                    state: CallUpdateState::Updated,
+                    agent,
+                    at: updated_at,
+                    page_id: call.page.as_ref().map(|page| page.id.clone()),
+                    page_title: call.page.as_ref().map(|page| page.title.clone()),
+                });
+            }
+        }
+        Entry::Updating {
+            updating,
+            replied_version,
+            updated_at,
+            wake_snooze,
+            ..
+        } => {
+            if call.state == CallState::Open {
+                if updating.is_none() && replied_version.is_none() && call.updated_at.is_none() {
+                    call.replied_version = None;
+                }
+                call.updating = updating;
+                if replied_version.is_some() {
+                    call.replied_version = replied_version;
+                }
+                if updated_at.is_some() {
+                    call.updated_at = updated_at;
+                }
+                if wake_snooze {
+                    call.snoozed_until = None;
+                }
+            }
+        }
+        Entry::PageUpdated {
+            page_id,
+            title,
+            version,
+            by,
+            at,
+            ..
+        } => {
+            if call.state == CallState::Open {
+                for page in call.page.iter_mut().chain(&mut call.more_pages) {
+                    if page.id == page_id {
+                        if !title.trim().is_empty() {
+                            page.title = title.clone();
+                        }
+                        if version.is_some() {
+                            page.version = version;
+                        }
+                        page.updated_at = Some(at);
+                    }
+                }
+                let agent = by
+                    .or_else(|| {
+                        call.updating
+                            .as_ref()
+                            .map(|updating| updating.agent.clone())
+                    })
+                    .unwrap_or_else(|| call.asker.clone());
+                let page_title = (!title.trim().is_empty()).then_some(title).or_else(|| {
+                    call.pages()
+                        .find(|page| page.id == page_id)
+                        .map(|page| page.title.clone())
+                });
+                call.updated_at = Some(at);
+                call.snoozed_until = None;
+                call.updating = Some(CallUpdating {
+                    state: CallUpdateState::Updated,
+                    agent,
+                    at,
+                    page_id: Some(page_id),
+                    page_title,
+                });
+            }
         }
         Entry::Snoozed { until, .. } => {
             if call.state == CallState::Open {
@@ -455,11 +560,13 @@ fn apply_with(book: &mut Book, entry: Entry, prune: bool) {
             call.state = CallState::Answered;
             call.snoozed_until = None;
             call.forwarded = None;
+            call.updating = None;
             call.answer = Some(answer);
         }
         Entry::Reopened { .. } => {
             call.state = CallState::Open;
             call.snoozed_until = None;
+            call.updating = None;
             call.answer = None;
             call.outcome = None;
             kept.started = None;
@@ -470,13 +577,27 @@ fn apply_with(book: &mut Book, entry: Entry, prune: bool) {
             }
             call.snoozed_until = None;
             call.forwarded = None;
+            call.updating = None;
             call.outcome = Some(outcome);
         }
     }
 }
 
+fn page_identity(page: &CallPage) -> (&str, &str) {
+    (&page.id, &page.title)
+}
+
+fn waits_on_person_at(call: &PersonCall, now: u64) -> bool {
+    call.state == CallState::Open
+        && !is_snoozed(call, now)
+        && !call.is_forwarded()
+        && !call.is_updating()
+}
+
 /// Whether `now` asks something other than what the open `call` shows.
 fn edited(call: &PersonCall, now: &PersonCall) -> bool {
+    let call_pages: Vec<(&str, &str)> = call.pages().map(page_identity).collect();
+    let now_pages: Vec<(&str, &str)> = now.pages().map(page_identity).collect();
     (
         &call.title,
         &call.question,
@@ -484,8 +605,7 @@ fn edited(call: &PersonCall, now: &PersonCall) -> bool {
         &call.against,
         &call.options,
         &call.pick,
-        &call.page,
-        &call.more_pages,
+        call_pages,
         &call.link,
         &call.front,
     ) != (
@@ -495,8 +615,7 @@ fn edited(call: &PersonCall, now: &PersonCall) -> bool {
         &now.against,
         &now.options,
         &now.pick,
-        &now.page,
-        &now.more_pages,
+        now_pages,
         &now.link,
         &now.front,
     )
@@ -606,12 +725,20 @@ impl PersonCalls {
             if dead {
                 let outcome = outcome(CallResult::Withdrawn);
                 closing.push(Entry::Came { id, outcome });
-            } else if kept.call.snoozed_until.is_some_and(|until| until <= now) {
-                closing.push(Entry::Snoozed {
-                    id,
-                    until: None,
-                    at: now,
-                });
+            } else {
+                if kept.call.snoozed_until.is_some_and(|until| until <= now) {
+                    closing.push(Entry::Snoozed {
+                        id: id.clone(),
+                        until: None,
+                        at: now,
+                    });
+                }
+                if matches!(
+                    kept.call.updating.as_ref().map(|u| u.state),
+                    Some(CallUpdateState::Updating | CallUpdateState::Replied)
+                ) {
+                    after_start.updating.push(id);
+                }
             }
         }
         for kept in book.iter() {
@@ -846,9 +973,7 @@ impl PersonCalls {
         let book = self.book.locked();
         let open: Vec<&PersonCall> = (book.iter())
             .map(|kept| &kept.call)
-            .filter(|call| {
-                call.state == CallState::Open && !is_snoozed(call, now) && waits_on(call, agent_id)
-            })
+            .filter(|call| waits_on_person_at(call, now) && waits_on(call, agent_id))
             .collect();
         let top = open.iter().min_by_key(|call| call.raised_at)?;
         Some(AgentCall {
@@ -869,6 +994,253 @@ impl PersonCalls {
 
     pub fn question_snoozed_until(&self, id: &str) -> Option<u64> {
         self.source_snoozed_until(&Source::Question(id.to_owned()))
+    }
+
+    /// Whether the open call for `question_id` currently waits on the person
+    /// (open, not snoozed, not forwarded, and not held by an updating agent).
+    pub fn question_waits_on_person(&self, id: &str) -> bool {
+        let now = epoch_ms();
+        let source = Source::Question(id.to_owned());
+        match (self.book.locked().iter())
+            .find(|kept| kept.call.state == CallState::Open && raised_by(kept, &source))
+        {
+            Some(kept) => waits_on_person_at(&kept.call, now),
+            None => true,
+        }
+    }
+
+    /// Records that the person replied to open ask `call_id` in chat.
+    /// Never holds the ask; if already `Updating`, preserves `Updating`.
+    pub fn note_replied(
+        &self,
+        core: &Core,
+        call_id: &str,
+        agent: CallAsker,
+        page_version: Option<u64>,
+    ) -> bool {
+        let at = epoch_ms();
+        let mut book = self.book.locked();
+        let Some(kept) = book
+            .get(call_id)
+            .filter(|kept| kept.call.state == CallState::Open)
+        else {
+            return false;
+        };
+        if kept.call.is_updating() {
+            return false;
+        }
+        let page_id = kept.call.page.as_ref().map(|page| page.id.clone());
+        let page_title = kept.call.page.as_ref().map(|page| page.title.clone());
+        let entry = Entry::Updating {
+            id: call_id.to_owned(),
+            updating: Some(CallUpdating {
+                state: CallUpdateState::Replied,
+                agent,
+                at,
+                page_id,
+                page_title,
+            }),
+            replied_version: page_version,
+            updated_at: None,
+            wake_snooze: false,
+            at,
+        };
+        self.write(&mut book, entry);
+        drop(book);
+        self.changed(core);
+        true
+    }
+
+    /// Marks open ask `call_id` as actively being updated by `agent`, holding it off the bell.
+    pub fn note_updating(
+        &self,
+        core: &Core,
+        call_id: &str,
+        agent: CallAsker,
+        page_version: Option<u64>,
+    ) -> Result<PersonCall, String> {
+        let at = epoch_ms();
+        let mut book = self.book.locked();
+        let Some(kept) = book
+            .get(call_id)
+            .filter(|kept| kept.call.state == CallState::Open)
+        else {
+            return Err(format!("no open ask {call_id}"));
+        };
+        let page_id = kept.call.page.as_ref().map(|page| page.id.clone());
+        let page_title = kept.call.page.as_ref().map(|page| page.title.clone());
+        let replied_version = kept.call.replied_version.or(page_version);
+        let entry = Entry::Updating {
+            id: call_id.to_owned(),
+            updating: Some(CallUpdating {
+                state: CallUpdateState::Updating,
+                agent,
+                at,
+                page_id,
+                page_title,
+            }),
+            replied_version,
+            updated_at: None,
+            wake_snooze: false,
+            at,
+        };
+        self.write(&mut book, entry);
+        let updated = book
+            .get(call_id)
+            .map(|kept| kept.call.clone())
+            .ok_or_else(|| format!("no open ask {call_id}"))?;
+        drop(book);
+        self.changed_now(core);
+        Ok(updated)
+    }
+
+    /// Marks every open ask linked to `page_id` as updated with the new artifact version.
+    pub fn note_page_updated(
+        &self,
+        core: &Core,
+        page_id: &str,
+        title: &str,
+        version: Option<u64>,
+        by: Option<CallAsker>,
+    ) -> Vec<PersonCall> {
+        let at = epoch_ms();
+        let mut book = self.book.locked();
+        let ids: Vec<String> = book
+            .iter()
+            .filter(|kept| {
+                kept.call.state == CallState::Open
+                    && kept.call.pages().any(|page| page.id == page_id)
+            })
+            .map(|kept| kept.call.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let mut updated = Vec::with_capacity(ids.len());
+        for id in ids {
+            let entry = Entry::PageUpdated {
+                id: id.clone(),
+                page_id: page_id.to_owned(),
+                title: title.to_owned(),
+                version,
+                by: by.clone(),
+                at,
+            };
+            self.write(&mut book, entry);
+            if let Some(kept) = book.get(&id) {
+                updated.push(kept.call.clone());
+            }
+        }
+        drop(book);
+        self.changed_now(core);
+        updated
+    }
+
+    /// Transitions open asks tracked by `agent_id` when that agent finishes its turn or stops:
+    /// `Replied` clears silently; `Updating` becomes `StoppedWithoutUpdate` (without waking snooze).
+    /// Returns `(any_changed, any_stopped_from_updating)`.
+    pub fn note_updater_stopped(&self, core: &Core, agent_id: &str) -> (bool, bool) {
+        let at = epoch_ms();
+        let mut book = self.book.locked();
+        let pending: Vec<(String, CallUpdating)> = book
+            .iter()
+            .filter(|kept| kept.call.state == CallState::Open)
+            .filter_map(|kept| {
+                let updating = kept.call.updating.as_ref()?;
+                if updating.agent.agent_id != agent_id {
+                    return None;
+                }
+                matches!(
+                    updating.state,
+                    CallUpdateState::Replied | CallUpdateState::Updating
+                )
+                .then(|| (kept.call.id.clone(), updating.clone()))
+            })
+            .collect();
+        if pending.is_empty() {
+            return (false, false);
+        }
+        let mut stopped_from_updating = false;
+        for (id, updating) in pending {
+            let next = match updating.state {
+                CallUpdateState::Replied => None,
+                CallUpdateState::Updating => {
+                    stopped_from_updating = true;
+                    Some(CallUpdating {
+                        state: CallUpdateState::StoppedWithoutUpdate,
+                        agent: updating.agent,
+                        at,
+                        page_id: updating.page_id,
+                        page_title: updating.page_title,
+                    })
+                }
+                _ => continue,
+            };
+            let entry = Entry::Updating {
+                id,
+                updating: next,
+                replied_version: None,
+                updated_at: None,
+                wake_snooze: false,
+                at,
+            };
+            self.write(&mut book, entry);
+        }
+        drop(book);
+        if stopped_from_updating {
+            self.changed_now(core);
+        } else {
+            self.changed(core);
+        }
+        (true, stopped_from_updating)
+    }
+
+    /// On core restart, transitions persisted `Updating` calls whose agent is no longer running
+    /// to `StoppedWithoutUpdate` (preserving snooze), and clears stale `Replied` markers.
+    pub fn recover_updating_after_restart(&self, is_running: impl Fn(&str) -> bool) -> bool {
+        let at = epoch_ms();
+        let mut book = self.book.locked();
+        let stale: Vec<(String, CallUpdating)> = book
+            .iter()
+            .filter(|kept| kept.call.state == CallState::Open)
+            .filter_map(|kept| {
+                let updating = kept.call.updating.as_ref()?;
+                if !matches!(
+                    updating.state,
+                    CallUpdateState::Updating | CallUpdateState::Replied
+                ) || is_running(&updating.agent.agent_id)
+                {
+                    return None;
+                }
+                Some((kept.call.id.clone(), updating.clone()))
+            })
+            .collect();
+        if stale.is_empty() {
+            return false;
+        }
+        for (id, updating) in stale {
+            let next = match updating.state {
+                CallUpdateState::Updating => Some(CallUpdating {
+                    state: CallUpdateState::StoppedWithoutUpdate,
+                    agent: updating.agent,
+                    at,
+                    page_id: updating.page_id,
+                    page_title: updating.page_title,
+                }),
+                CallUpdateState::Replied => None,
+                _ => continue,
+            };
+            let entry = Entry::Updating {
+                id,
+                updating: next,
+                replied_version: None,
+                updated_at: None,
+                wake_snooze: false,
+                at,
+            };
+            self.write(&mut book, entry);
+        }
+        true
     }
 
     pub fn known_ids(&self) -> HashSet<String> {
@@ -936,6 +1308,7 @@ impl PersonCalls {
                     entries.push(Entry::Edited {
                         id: kept.call.id.clone(),
                         call: Box::new(call),
+                        at: Some(epoch_ms()),
                     });
                 }
                 Some(_) => {}
@@ -1134,12 +1507,13 @@ fn same_decision(one: &PersonCall, other: &PersonCall) -> bool {
             .map(|option| (plain(&option.label), option.detail.as_deref().map(plain)))
             .collect()
     };
+    let one_pages: Vec<(&str, &str)> = one.pages().map(page_identity).collect();
+    let other_pages: Vec<(&str, &str)> = other.pages().map(page_identity).collect();
     one.project == other.project
         && plain(&one.question) == plain(&other.question)
         && options(one) == options(other)
         && one.assumption.is_some() == other.assumption.is_some()
-        && one.page == other.page
-        && one.more_pages == other.more_pages
+        && one_pages == other_pages
         && one.link == other.link
         && one.context.as_deref().map(plain) == other.context.as_deref().map(plain)
         && one.against.as_deref().map(plain) == other.against.as_deref().map(plain)
@@ -1427,11 +1801,7 @@ pub fn asked_by(core: &Core, id: &str) -> Option<PersonCall> {
 pub fn raised_open(core: &Core) -> Vec<PersonCall> {
     let now = epoch_ms();
     (core.person_calls().book.locked().iter())
-        .filter(|kept| {
-            kept.source == Source::Raised
-                && kept.call.state == CallState::Open
-                && !is_snoozed(&kept.call, now)
-        })
+        .filter(|kept| kept.source == Source::Raised && waits_on_person_at(&kept.call, now))
         .map(|kept| kept.call.clone())
         .collect()
 }
@@ -1439,8 +1809,10 @@ pub fn raised_open(core: &Core) -> Vec<PersonCall> {
 impl super::part::Part for PersonCalls {
     fn start(&self, core: &Arc<Core>) -> Vec<tokio::task::JoinHandle<()>> {
         let left = std::mem::take(&mut *self.after_start.locked());
-        let nothing =
-            left.lapsed.is_empty() && left.interrupted.is_empty() && left.undelivered.is_empty();
+        let nothing = left.lapsed.is_empty()
+            && left.interrupted.is_empty()
+            && left.undelivered.is_empty()
+            && left.updating.is_empty();
         if nothing {
             return Vec::new();
         }
@@ -1902,6 +2274,8 @@ pub fn raise_teammate_share(core: &Core, share: TeammateShare) -> String {
             page: share.work.is_none().then_some(CallPage {
                 id: share.item_id,
                 title: share.title,
+                version: None,
+                updated_at: None,
             }),
             more_pages: Vec::new(),
             shown_in: Vec::new(),
@@ -1940,6 +2314,9 @@ pub fn raise_teammate_share(core: &Core, share: TeammateShare) -> String {
             work_id: None,
             org_project_request: None,
             approval_preview: None,
+            updating: None,
+            replied_version: None,
+            updated_at: None,
         };
         let raised = Entry::Raised {
             call: Box::new(call.clone()),
@@ -2088,6 +2465,9 @@ pub fn raise_teammate_work_request(core: &Core, req: TeammateWorkRequest) -> Str
             work_id: None,
             org_project_request: None,
             approval_preview: None,
+            updating: None,
+            replied_version: None,
+            updated_at: None,
         };
         let raised = Entry::Raised {
             call: Box::new(call.clone()),
@@ -2194,6 +2574,9 @@ pub fn raise_org_project_request(core: &Core, ask: OrgProjectRequestAsk) -> Stri
             work_id: None,
             org_project_request: Some(ask.metadata),
             approval_preview: None,
+            updating: None,
+            replied_version: None,
+            updated_at: None,
         };
         let raised = Entry::Raised {
             call: Box::new(call.clone()),
@@ -2490,6 +2873,9 @@ mod tests {
             work_id: None,
             org_project_request: None,
             approval_preview: None,
+            updating: None,
+            replied_version: None,
+            updated_at: None,
         }
     }
 
@@ -2515,6 +2901,8 @@ mod tests {
         diff_page.page = Some(CallPage {
             id: "p1".into(),
             title: "Mockup A".into(),
+            version: None,
+            updated_at: None,
         });
         assert!(!same_decision(&base, &diff_page));
 

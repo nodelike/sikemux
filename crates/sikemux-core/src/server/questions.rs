@@ -545,6 +545,9 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
     if let Some(id) = text_param(params, "edit", 64)? {
         return edit(core, request, &agent_id, &id).await;
     }
+    if matches!(params.get("updating"), Some(Value::Bool(true))) {
+        return Err("updating requires edit with the open ask's id".into());
+    }
     let mut text = text_param(params, "question", MAX_QUESTION_BYTES)?
         .ok_or("question must be what you want to know, as nonempty text")?;
     check_question_budget(&text)?;
@@ -864,6 +867,14 @@ async fn edit(
 ) -> Result<Value, String> {
     let params = &request.params;
     let withdraw = matches!(params.get("withdraw"), Some(Value::Bool(true)));
+    let updating = match params.get("updating") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(on)) => *on,
+        Some(_) => return Err("updating must be a boolean".into()),
+    };
+    if updating && withdraw {
+        return Err("cannot withdraw and mark updating at the same time".into());
+    }
     let text = text_param(params, "question", MAX_QUESTION_BYTES)?;
     if !withdraw {
         if let Some(text) = text.as_deref() {
@@ -881,8 +892,34 @@ async fn edit(
     }
     let pick = params.get("pick").and_then(Value::as_str);
     let link = link_param(params.get("link"))?;
+    let page_ids = pages_param(params)?;
+    if updating {
+        let has_edits = text.is_some()
+            || header.is_some()
+            || choices.is_some()
+            || pick.is_some()
+            || link.is_some()
+            || !page_ids.is_empty();
+        if has_edits {
+            return Err(
+                "pass updating: true on its own before revising, or omit updating when submitting the revised ask"
+                    .into(),
+            );
+        }
+        let question_id = {
+            let state = core.harness().questions.state.locked();
+            let at = own_call(&state.open, agent_id, id)?;
+            state
+                .open
+                .get(at)
+                .map(|question| question.id.clone())
+                .ok_or("that call just closed")?
+        };
+        mark_updating(core, &question_id, asker_for_agent(core, agent_id))?;
+        return Ok(json!({ "updating": question_id }));
+    }
     let mut pages = Vec::new();
-    for id in &pages_param(params)? {
+    for id in &page_ids {
         match resolve_page(core, id).await {
             Some(page) => pages.push(page),
             None => return Err(format!("no page {id} to show")),
@@ -1238,6 +1275,8 @@ fn page_of(core: &Core, id: &str) -> Option<CallPage> {
     Some(CallPage {
         title: crate::pages::title(&dir, id)?,
         id: id.to_owned(),
+        version: None,
+        updated_at: None,
     })
 }
 
@@ -1937,5 +1976,125 @@ fn browser_tab_context(url: &str, title: &str, profile: Option<&str>) -> String 
         (true, false) => format!(" ({})", meta.join(", ")),
         (false, true) => format!(" at {url}"),
         (false, false) => format!(" at {url} ({})", meta.join(", ")),
+    }
+}
+
+pub(crate) fn asker_for_agent(core: &Core, agent_id: &str) -> CallAsker {
+    CallAsker {
+        agent_id: agent_id.to_owned(),
+        name: core.names().name_or_id(agent_id),
+        cli: cli_of(core, agent_id),
+        chief: core.workspaces().is_chief(agent_id),
+    }
+}
+
+fn primary_page_version(core: &Core, call: &PersonCall) -> Option<u64> {
+    let page = call.page.as_ref()?;
+    core.harness()
+        .page_index
+        .version_info(&page.id)
+        .map(|info| info.versions)
+}
+
+/// Validates that `id` refers to a currently open ask before starting an update.
+pub(crate) fn check_open_ask_for_update(core: &Core, id: &str) -> Result<String, String> {
+    let id = id.trim();
+    if id.is_empty() {
+        return Err("ask must be an open ask id".into());
+    }
+    if super::person_calls::open_call(core, id).is_some() {
+        return Ok(id.to_owned());
+    }
+    if core.harness().questions.is_open(id) {
+        return Ok(id.to_owned());
+    }
+    Err(format!("no open ask {id}"))
+}
+
+/// Records that the person replied in chat about open ask `call_id`.
+/// Never holds the ask or silences the bell.
+pub(crate) fn note_replied(core: &Core, call_id: &str, agent_id: &str) {
+    let Some(call) = super::person_calls::open_call(core, call_id) else {
+        return;
+    };
+    let version = primary_page_version(core, &call);
+    core.person_calls()
+        .note_replied(core, call_id, asker_for_agent(core, agent_id), version);
+}
+
+/// Marks open ask `ask_id` as actively being updated by `agent`, holding it off the bell
+/// until a new artifact version or ask edit lands (or the agent stops without one).
+pub(crate) fn mark_updating(
+    core: &Core,
+    ask_id: &str,
+    agent: CallAsker,
+) -> Result<PersonCall, String> {
+    if super::person_calls::open_call(core, ask_id).is_none()
+        && core.harness().questions.is_open(ask_id)
+    {
+        escalation::tell_calls(core);
+    }
+    let version = super::person_calls::open_call(core, ask_id)
+        .and_then(|call| primary_page_version(core, &call));
+    let call = core
+        .person_calls()
+        .note_updating(core, ask_id, agent, version)?;
+    escalation::tell_phones(core);
+    core.harness().questions.boards_changed();
+    Ok(call)
+}
+
+/// Records that artifact `page_id` got a new version, updating any open asks linked to it,
+/// waking snoozed asks, and re-alerting the bell.
+pub(crate) fn note_page_updated(
+    core: &Core,
+    page_id: &str,
+    title: &str,
+    version: Option<u64>,
+    by_agent: Option<&str>,
+) {
+    if !title.trim().is_empty() {
+        let mut state = core.harness().questions.state.locked();
+        for question in &mut state.open {
+            for page in question.page.iter_mut().chain(&mut question.more_pages) {
+                if page.id == page_id {
+                    page.title = title.to_owned();
+                }
+            }
+        }
+    }
+    let by = by_agent
+        .filter(|agent| !agent.is_empty())
+        .map(|agent| asker_for_agent(core, agent));
+    let updated = core
+        .person_calls()
+        .note_page_updated(core, page_id, title, version, by);
+    if !updated.is_empty() {
+        escalation::tell_phones(core);
+        core.harness().questions.boards_changed();
+    }
+}
+
+/// Called when an agent finishes a turn, fails, goes asleep, or closes.
+/// Clears `Replied` silently; transitions `Updating` to `StoppedWithoutUpdate` (without waking
+/// snoozed asks) and re-alerts the bell unless queued messages remain for this agent.
+pub(crate) fn updating_turn_ended(core: &Core, agent_id: &str, gone_or_asleep: bool) {
+    if !gone_or_asleep {
+        let has_queued = core
+            .chats()
+            .get(agent_id)
+            .is_some_and(|chat| chat.feed.has_queued())
+            || core.harness().mailbox.has_waiting(agent_id);
+        if has_queued {
+            return;
+        }
+    }
+    let (any_changed, stopped_from_updating) =
+        core.person_calls().note_updater_stopped(core, agent_id);
+    if stopped_from_updating {
+        escalation::tell_phones(core);
+        core.harness().questions.boards_changed();
+    } else if any_changed {
+        core.harness().questions.boards_changed();
     }
 }

@@ -12,7 +12,7 @@ use sikemux_view::attention::{
     InboundFirewallSummary, OutboundBudgetRule, OutboundBudgetSummary, OutboundHold, OutboundScope,
     OverflowMode,
 };
-use sikemux_view::calls::{CallState, PersonCall};
+use sikemux_view::calls::PersonCall;
 use sikemux_view::proof::ProofState;
 
 const FILE: &str = "attention-kernel.json";
@@ -590,9 +590,7 @@ impl AttentionKernel {
             .iter()
             .filter(|&&at| at >= week_ago)
             .count() as u32;
-        let open_calls = calls
-            .iter()
-            .filter(|call| call.state == CallState::Open && call.snoozed_until.is_none());
+        let open_calls = calls.iter().filter(|call| call.waits_on_person());
         let mut deck_queued: u32 = 0;
         let mut immediate_open: u32 = 0;
         for call in open_calls {
