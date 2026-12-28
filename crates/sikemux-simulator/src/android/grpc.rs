@@ -17,6 +17,44 @@ pub(crate) struct Image {
     pub pixels: bytes::Bytes,
 }
 
+impl Image {
+    /// The picture without its black bars. A panel given another shape with `wm size` draws a
+    /// display of `size` as large as it fits, in its middle, and the emulator streams the panel.
+    pub(crate) fn without_bars(self, panel: (f64, f64), size: (f64, f64)) -> Self {
+        let (width, height) = (f64::from(self.width), f64::from(self.height));
+        let turned = (width > height) != (panel.0 > panel.1);
+        let as_shown = |(w, h): (f64, f64)| if turned { (h, w) } else { (w, h) };
+        let (panel, size) = (as_shown(panel), as_shown(size));
+        // A foldable's panel changes as it opens: bars measured for another panel cut nothing.
+        if (width * panel.1 - height * panel.0).abs() > panel.0.max(panel.1) * 2. {
+            return self;
+        }
+        let fit = (width / size.0).min(height / size.1);
+        let shown = |side: f64, whole: u32| ((side * fit).round() as u32).clamp(1, whole);
+        let (shown_width, shown_height) = (shown(size.0, self.width), shown(size.1, self.height));
+        if self.width - shown_width < 2 && self.height - shown_height < 2 {
+            return self;
+        }
+        let left = (self.width - shown_width) as usize / 2 * 3;
+        let top = (self.height - shown_height) as usize / 2;
+        let row = shown_width as usize * 3;
+        let pixels: Vec<u8> = self
+            .pixels
+            .chunks_exact(self.width as usize * 3)
+            .skip(top)
+            .take(shown_height as usize)
+            .filter_map(|whole| whole.get(left..left + row))
+            .flatten()
+            .copied()
+            .collect();
+        Self {
+            width: shown_width,
+            height: shown_height,
+            pixels: pixels.into(),
+        }
+    }
+}
+
 /// Streams the screen, scaled to fit `width` by `height` pixels, to `on_image`
 /// until it answers false or the emulator stops.
 pub(crate) async fn stream_screenshot(

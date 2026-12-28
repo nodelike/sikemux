@@ -94,6 +94,8 @@ pub struct Android {
     running_override: Option<Vec<sdk::Running>>,
     sessions: Mutex<HashMap<String, SimManager>>,
     displays: Mutex<HashMap<String, Display>>,
+    /// Each screen's own size in pixels, whatever `wm size` says it is.
+    panels: Mutex<HashMap<String, (f64, f64)>>,
     launchers: Mutex<HashMap<String, Option<String>>>,
     rotations: Mutex<HashMap<String, u8>>,
     pids: Mutex<HashMap<(String, String), i64>>,
@@ -491,6 +493,7 @@ impl Android {
 
     fn reset_session_caches(&self, serial: &str) {
         self.displays.locked().remove(serial);
+        self.panels.locked().remove(serial);
         self.rotations.locked().remove(serial);
         self.launchers.locked().remove(serial);
         self.pids.locked().retain(|(s, _), _| s != serial);
