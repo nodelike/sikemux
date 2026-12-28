@@ -94,6 +94,7 @@ async fn project(core: &Arc<Core>, root: &Path, name: &str, org: Option<&str>) -
                         last_synced_at: Some(1),
                         paused: false,
                         discoverable: false,
+                        pending_server_move: None,
                     });
                 }
                 Ok(())
@@ -394,6 +395,7 @@ async fn unshared_polyrepo_with_teammate_child_share_connects_presence_and_org_s
                     last_synced_at: Some(1),
                     paused: false,
                     discoverable: false,
+                    pending_server_move: None,
                 });
             }
             Ok(())

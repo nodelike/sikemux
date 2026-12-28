@@ -408,6 +408,10 @@ impl DeviceViewCore for Core {
             project.code_host = code_host;
             project.git = git;
             project.cloning = self.clones().of(&project.id);
+            if let Some(link) = project.org_project.as_mut() {
+                link.pending_server_move =
+                    super::org_catalog::sync::pending_server_move_for_link(self, link);
+            }
         }
         super::yolo_policy::apply_permission_policy_locks(
             self,

@@ -1168,6 +1168,7 @@ fn org_link_for_test(
         last_synced_at: None,
         discoverable: false,
         paused: false,
+        pending_server_move: None,
     }
 }
 

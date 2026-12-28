@@ -3418,6 +3418,7 @@ async fn vault_read_enforces_org_scope_isolation_org_taint_and_extracted_private
         last_synced_at: Some(100),
         paused: false,
         discoverable: false,
+        pending_server_move: None,
     };
     core.workspaces()
         .mutate_projects(|projects, _, _| {

@@ -2388,6 +2388,7 @@ async fn share_page_defaults_to_org_on_org_project_and_self_hosted_and_strips_pr
                     last_synced_at: Some(1),
                     paused: false,
                     discoverable: false,
+                    pending_server_move: None,
                 });
             }
             Ok(())

@@ -1351,6 +1351,7 @@ mod tests {
                         last_synced_at: Some(1),
                         paused: false,
                         discoverable: false,
+                        pending_server_move: None,
                     },
                 )
             };

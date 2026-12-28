@@ -212,6 +212,7 @@ fn org_link(slug: &str, org_sync_state: OrgSyncState) -> OrgProjectLink {
         last_synced_at: None,
         discoverable: false,
         paused: false,
+        pending_server_move: None,
     }
 }
 

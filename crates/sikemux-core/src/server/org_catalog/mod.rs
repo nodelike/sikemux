@@ -411,21 +411,7 @@ pub async fn sync_catalog(
     core: &Arc<Core>,
     params: OrgCatalogSyncParams,
 ) -> CoreResult<OrgCatalogSyncResult> {
-    if params.org_id.is_some() {
-        return sync::sync_all(core, params.org_id.as_deref(), false).await;
-    }
-    // A server that never said which organizations there are has none to sync, so it is asked first.
-    let mut unread = 0;
-    for server in core.servers().list() {
-        let none = (server.account.shown()).is_some_and(|account| account.orgs.is_empty());
-        if none || (server.account.shown().is_some() && !server.account.orgs_policy_reachable()) {
-            super::account::refresh_orgs_on(core, &server).await;
-            unread += usize::from(!server.account.orgs_policy_reachable());
-        }
-    }
-    let mut synced = sync::sync_all(core, None, false).await?;
-    synced.unread += unread;
-    Ok(synced)
+    sync::sync_all(core, params.org_id.as_deref(), false).await
 }
 
 /// Mints a short-lived repo-scoped Git credential via `POST /ee/v1/orgs/:orgId/projects/:projectId/git-token`.
@@ -1018,7 +1004,7 @@ pub async fn clone_repo(
         .into_iter()
         .find(|p| p.id == org_project_id);
     let now_ms = sikemux_process::clock::epoch_ms();
-    let cloned_link = cached_project
+    let mut cloned_link = cached_project
         .as_ref()
         .map(|cproj| sync::build_org_link(&canonical_org, cproj, now_ms))
         .unwrap_or_else(|| OrgProjectLink {
@@ -1044,7 +1030,11 @@ pub async fn clone_repo(
             last_synced_at: Some(now_ms),
             discoverable: false,
             paused: false,
+            pending_server_move: None,
         });
+    if let Some(org) = super::shares::known_org(core, &canonical_org) {
+        super::shares::name_link(&mut cloned_link, &org);
+    }
 
     let attached = core.workspaces().mutate_projects(|projects, _, _| {
         let target_idx = params
@@ -3145,6 +3135,7 @@ mod tests {
                     last_synced_at: None,
                     paused: false,
                     discoverable: false,
+                    pending_server_move: None,
                 }
             };
 

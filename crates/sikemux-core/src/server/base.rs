@@ -534,6 +534,7 @@ pub(super) fn remote_above() -> RemoteAbove {
         account_changed: |core| {
             super::org_spaces::link(core);
             super::org_catalog::sync::wake(core);
+            core.changed(What::View);
         },
         catalog_changed: |core| super::org_catalog::sync::wake(core),
         autonomy_policies_changed: super::yolo_policy::reconcile_live_chats,

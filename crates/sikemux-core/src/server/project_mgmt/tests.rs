@@ -238,6 +238,7 @@ async fn list_enforces_space_isolation_and_exact_rbac_capabilities() {
                     last_synced_at: Some(epoch_ms()),
                     paused: false,
                     discoverable: false,
+                    pending_server_move: None,
                 });
             } else if p.id == "proj-b" {
                 p.org_project = Some(OrgProjectLink {
@@ -259,6 +260,7 @@ async fn list_enforces_space_isolation_and_exact_rbac_capabilities() {
                     last_synced_at: Some(epoch_ms()),
                     paused: false,
                     discoverable: false,
+                    pending_server_move: None,
                 });
             }
         }
@@ -390,6 +392,7 @@ async fn plan_enforces_rbac_ceilings_canonical_ordering_and_active_org_merge_blo
                 last_synced_at: Some(epoch_ms()),
                 paused: false,
                 discoverable: false,
+                pending_server_move: None,
             });
         }
         Ok(())
@@ -1203,6 +1206,7 @@ async fn list_and_plan_include_inherited_and_legacy_shared_space_projects_withou
                     last_synced_at: Some(1),
                     paused: false,
                     discoverable: false,
+                    pending_server_move: None,
                 });
             }
             Ok(())
@@ -2937,6 +2941,7 @@ async fn keep_local_plan_and_apply_detaches_org_project_and_exits_org_space() {
                 last_synced_at: Some(1),
                 discoverable: true,
                 paused: false,
+                pending_server_move: None,
             });
             Ok(())
         })
@@ -3091,6 +3096,7 @@ async fn space_chief_roster_and_spawn_resolve_by_org_slug_and_id_and_surface_org
                 last_synced_at: Some(1),
                 discoverable: true,
                 paused: false,
+                pending_server_move: None,
             });
             Ok(())
         })
@@ -3415,6 +3421,7 @@ async fn org_space_chief_discovers_and_adopts_personal_projects_with_approval_an
                     last_synced_at: Some(epoch_ms()),
                     paused: false,
                     discoverable: false,
+                    pending_server_move: None,
                 });
             }
             Ok(())

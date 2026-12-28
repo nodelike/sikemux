@@ -843,6 +843,7 @@ fn vault_saved_domain_auto_allows_harness_navigation_with_org_isolation_and_secr
                     last_synced_at: None,
                     paused: false,
                     discoverable: true,
+                    pending_server_move: None,
                 }),
                 ..ProjectInfo::default()
             });
