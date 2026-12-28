@@ -109,7 +109,13 @@ impl Workbench {
     /// Whether the project in front runs terminals and processes of its own on this host.
     pub(crate) fn runs_processes(&self) -> bool {
         self.project()
-            .is_none_or(|project| has_files(project) && self.runs_there(&self.place(), &project.id))
+            .is_none_or(|project| self.runs_processes_of(&self.place(), project))
+    }
+
+    /// Whether `project`, held on the host at `place`, runs terminals and processes of its own
+    /// there.
+    pub(crate) fn runs_processes_of(&self, place: &Place, project: &ProjectInfo) -> bool {
+        has_files(project) && self.runs_there(place, &project.id)
     }
 
     /// Why no chat can start in the project in front, when none can.

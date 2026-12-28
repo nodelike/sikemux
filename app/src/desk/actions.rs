@@ -905,21 +905,36 @@ impl Workbench {
                 let title = bench
                     .session_at(&place, session)
                     .map_or_else(|| t!("Terminal").to_owned(), crate::terminal::desk_name_of);
-                bench.put_on_desk(
-                    &agent,
-                    DeskItem::Terminal {
-                        place,
-                        session,
-                        title,
-                    },
-                    true,
-                    cx,
-                );
+                let item = DeskItem::Terminal {
+                    place,
+                    session,
+                    title,
+                };
+                bench
+                    .desks
+                    .update(cx, |desks, cx| desks.put(&agent, item, true, cx));
+                bench.bring_out_desk(&agent, cx);
                 bench.parts.redraw_stage(cx);
                 bench.parts.redraw(&bench.parts.agents, cx);
             });
         })
         .detach();
+    }
+
+    /// Brings `agent`'s desk out for what the person just put on it. In a split of two it takes
+    /// the other pane's place, as the desk's own button does.
+    fn bring_out_desk(&mut self, agent: &str, cx: &mut Context<Self>) {
+        let beside = self.tab().and_then(|tab| {
+            if view_of(&tab.pane, PaneKind::Desk, agent).is_some() {
+                return None;
+            }
+            let view = view_of(&tab.pane, PaneKind::Agent, agent)?;
+            Some((self.pane_beside(&tab.id, &view)?, view))
+        });
+        match beside {
+            Some((other, view)) => self.desk_for_pane(&other, &view, agent, false, cx),
+            None => self.ensure_desk_open(agent, cx),
+        }
     }
 
     /// Brings the chat `agent` of the host at `place` to the front, its desk out with the
@@ -1372,7 +1387,7 @@ impl Workbench {
         };
         let Some(desk) = self.desk_of(tab, agent) else {
             if let Some(other) = self.pane_beside(tab, view) {
-                return self.desk_for_pane(&other, view, agent, cx);
+                return self.desk_for_pane(&other, view, agent, true, cx);
             }
             self.split_desk(&self.target(), &strip, tab, view, agent, false);
             return self.open_first_page(agent, cx);
@@ -1399,8 +1414,15 @@ impl Workbench {
     }
 
     /// Puts `agent`'s desk where `other` is in a split, which has no room for a third pane, and
-    /// `other` back on Undo.
-    fn desk_for_pane(&mut self, other: &str, view: &str, agent: &str, cx: &mut Context<Self>) {
+    /// `other` back on Undo. With `first_page` a desk that has no pages starts on a blank one.
+    fn desk_for_pane(
+        &mut self,
+        other: &str,
+        view: &str,
+        agent: &str,
+        first_page: bool,
+        cx: &mut Context<Self>,
+    ) {
         let (Some(strip), Some(tab)) = (self.strip(), self.tab()) else {
             return;
         };
@@ -1408,7 +1430,9 @@ impl Workbench {
         let target = self.target();
         self.take_out(other, cx, move |bench, undo, cx| {
             bench.split_desk(&target, &strip, &tab, &view, &agent, false);
-            bench.open_first_page(&agent, cx);
+            if first_page {
+                bench.open_first_page(&agent, cx);
+            }
             let title = bench.agent_by_id(&agent).map(|row| row.title);
             let words = match title {
                 Some(title) => t!("Opened the desk for {title}.", title = title),

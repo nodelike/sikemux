@@ -43,7 +43,7 @@ pub(crate) use engine::PageFiles;
 pub use engine::{run, spawn};
 use engine::{runtime, DeskHost};
 pub use render::pane;
-pub(crate) use render::{call_page, page_focus};
+pub(crate) use render::{call_page, page_focus, terminal_button};
 use render::{idle_blank, shown_address};
 #[cfg(test)]
 use {
