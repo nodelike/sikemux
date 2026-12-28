@@ -3,7 +3,8 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
-    App, AppContext, Context, KeyDownEvent, MouseDownEvent, PathPromptOptions, ScrollHandle, Window,
+    App, AppContext, Context, Focusable, KeyDownEvent, MouseDownEvent, PathPromptOptions,
+    ScrollHandle, Task, Window,
 };
 use sikemux_calls::call;
 use sikemux_calls::params::NoParams;
@@ -15,18 +16,23 @@ use sikemux_view::prefs::PreferenceChange;
 use tokio::sync::oneshot;
 
 use super::layout::{APPEAR_MILLIS, RESOLVE_MILLIS, TILES_ACROSS};
+use super::naming::unnamed;
 use super::poster::can_continue_projects;
+use super::running::{self, Going};
 use super::start::{LOCAL, TEAM};
 use super::team::{self, chosen_project, needs_agent, settled, team_projects};
 use super::{redraw, welcome_in, welcome_of, Beat, Candidate, Stage, Stop, Welcome};
 use crate::agents::setup::{self, Found};
 use crate::core::Target;
+use crate::hosts::Place;
+use crate::new_project::{Making, Start};
+use crate::pickers::picker::ThenPicked;
 use crate::screens::experience;
+use crate::toast;
 use crate::ui::path::this_home;
 use crate::workbench::Workbench;
 
 pub fn opened(bench: &mut Workbench, cx: &mut Context<Workbench>) {
-    bench.agent_setup.ended = false;
     setup::read(bench, cx);
     let asks = bench.asks.clone();
     cx.spawn(async move |bench, cx| {
@@ -108,16 +114,20 @@ pub fn take_keys(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Wo
     if welcome_in(bench).is_none() {
         return;
     }
-    let busy = bench.agent_setup.busy();
-    let elsewhere = bench.agent_setup.shown() || bench.overlays.adding_server.is_some();
+    running::follow(bench, window, cx);
+    let busy = running::busy(bench);
+    let elsewhere = bench.overlays.adding_server.is_some()
+        || running::holds_keys(bench, window, cx)
+        || types_a_name(bench, window, cx);
     let tile = welcome_in(bench).and_then(|welcome| pill_row(bench, welcome));
+    let space = bench.shown_space();
     let Some(welcome) = welcome_of(bench) else {
         return;
     };
     if welcome._activation.is_none() {
         welcome._activation = Some(cx.observe_window_activation(window, |bench, window, cx| {
             let on_agents = welcome_in(bench).is_some_and(|welcome| welcome.stage == Stage::Agents);
-            if window.is_window_active() && on_agents && !bench.agent_setup.busy() {
+            if window.is_window_active() && on_agents && !running::busy(bench) {
                 setup::recheck(bench, cx);
             }
         }));
@@ -150,6 +160,31 @@ pub fn take_keys(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Wo
         welcome.path = Some(path);
         welcome._typing = Some(typing);
     }
+    if welcome.making.is_none() {
+        let making = Making::new("", Place::This, space, ThenPicked::StartChat, window, cx);
+        welcome._naming = Some(cx.subscribe_in(
+            &making.name,
+            window,
+            |bench, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Focus => {
+                    if let Some(welcome) = welcome_of(bench) {
+                        welcome.at = Some(Stop::Name);
+                    }
+                    redraw(bench, cx);
+                }
+                InputEvent::PressEnter { .. } => primary(bench, window, cx),
+                _ => {}
+            },
+        ));
+        welcome.making = Some(making);
+    }
+    // The folders were still being looked for when the page opened, and there are none.
+    let list_went = welcome.stage == Stage::Projects
+        && welcome.names()
+        && matches!(
+            welcome.at,
+            None | Some(Stop::Field | Stop::Browse | Stop::Row(_))
+        );
     if let Beat::Resolving(since) = welcome.beat {
         let opening = Duration::from_millis(RESOLVE_MILLIS + APPEAR_MILLIS);
         if cx.reduce_motion() || since.elapsed() >= opening {
@@ -161,12 +196,23 @@ pub fn take_keys(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Wo
         welcome.at = tile.map(Stop::Row);
         welcome.root.focus(window, cx);
     }
+    if list_went {
+        return go(bench, Stop::Name, window, cx);
+    }
     if !elsewhere && !welcome.root.contains_focused(window, cx) {
         welcome.root.focus(window, cx);
     }
     if team::is_next(bench) {
         show_team(bench, window, cx);
     }
+}
+
+/// Whether the keys are in the new project's name, which may not have been drawn yet.
+fn types_a_name(bench: &Workbench, window: &Window, cx: &App) -> bool {
+    welcome_in(bench)
+        .filter(|welcome| welcome.stage == Stage::Projects && welcome.names())
+        .and_then(|welcome| welcome.making.as_ref())
+        .is_some_and(|making| making.name.read(cx).focus_handle(cx).is_focused(window))
 }
 
 /// On to the projects of the teams already signed in to.
@@ -195,23 +241,11 @@ pub(super) fn usable_agents(bench: &Workbench) -> usize {
 }
 
 pub(super) fn recheck_offered(bench: &Workbench) -> bool {
-    !bench.agent_setup.busy() && bench.agent_setup.found.is_some() && usable_agents(bench) == 0
+    !running::busy(bench) && bench.agent_setup.found.is_some() && usable_agents(bench) == 0
 }
 
-pub(super) fn anyway_offered(bench: &Workbench) -> bool {
-    let progress = &bench.agent_setup;
-    let Some(found) = &progress.found else {
-        return false;
-    };
-    let nothing_to_try = !found
-        .iter()
-        .any(|agent| setup::next_step(bench, agent).is_some());
-    usable_agents(bench) == 0
-        && !progress.busy()
-        && (progress.ended
-            || bench.preferences().onboarding_tried
-            || found.is_empty()
-            || nothing_to_try)
+pub(super) fn found_agent<'a>(bench: &'a Workbench, kind: &str) -> Option<&'a Found> {
+    found_agents(bench).iter().find(|agent| agent.kind == kind)
 }
 
 pub(super) fn listed_agents(bench: &Workbench) -> Vec<&Found> {
@@ -219,13 +253,17 @@ pub(super) fn listed_agents(bench: &Workbench) -> Vec<&Found> {
     let ready = found.iter().filter(|agent| is_ready(agent));
     let with_step = found
         .iter()
-        .filter(|agent| !is_ready(agent) && setup::next_step(bench, agent).is_some());
+        .filter(|agent| !is_ready(agent) && running::next(bench, agent).is_some());
     let mut listed: Vec<&Found> = ready.chain(with_step).collect();
     let rest: Vec<&Found> = found
         .iter()
         .filter(|agent| !listed.iter().any(|shown| shown.kind == agent.kind))
         .collect();
-    listed.extend(rest);
+    let more = !listed.is_empty();
+    listed.extend(rest.into_iter().filter(|agent| {
+        // One Sikemux cannot install is worth a tile only once it is here.
+        !more || !matches!(agent.status, AgentStatus::Missing)
+    }));
     listed
 }
 
@@ -254,7 +292,8 @@ pub(super) fn keyed_tile<'a>(
     }
 }
 
-fn start_agent(bench: &Workbench) -> Option<&Found> {
+/// The agent that starts the first chat.
+pub(super) fn start_agent(bench: &Workbench) -> Option<&Found> {
     let startable = startable_agents(bench);
     let chosen = welcome_in(bench).and_then(|welcome| welcome.chosen.as_deref());
     startable
@@ -280,13 +319,28 @@ fn stops(bench: &Workbench, welcome: &Welcome) -> Vec<Stop> {
         Stage::Agents => (0..listed_agents(bench).len())
             .map(Stop::Row)
             .chain(recheck_offered(bench).then_some(Stop::Recheck))
-            .chain(anyway_offered(bench).then_some(Stop::Anyway))
             .chain(back)
             .chain([Stop::Share])
             .collect(),
+        Stage::Projects if welcome.names() => {
+            let making = welcome.making.as_ref();
+            let open = making.is_some_and(|making| making.open);
+            let repos = making.is_some_and(|making| making.start == Start::Existing);
+            (!welcome.rows.is_empty())
+                .then_some(Stop::List)
+                .into_iter()
+                .chain([Stop::Name, Stop::Attach])
+                .chain(open.then_some(Stop::Code))
+                .chain((open && repos).then_some(Stop::Repos))
+                .chain(open.then_some(Stop::Folder))
+                .chain(back)
+                .chain([Stop::Share])
+                .collect()
+        }
         Stage::Projects => [Stop::Field, Stop::Browse]
             .into_iter()
             .chain(visible_rows(welcome).into_iter().map(Stop::Row))
+            .chain([Stop::Fresh])
             .chain(back)
             .chain([Stop::Share])
             .collect(),
@@ -312,11 +366,17 @@ pub(super) fn go(
     welcome.joined = pointed.or(welcome.joined.take());
     match (stop, &welcome.path) {
         (Stop::Field, Some(path)) => path.update(cx, |path, cx| path.focus(window, cx)),
+        (Stop::Name, _) => {
+            if let Some(making) = &welcome.making {
+                making.name.update(cx, |name, cx| name.focus(window, cx));
+            }
+        }
         _ => welcome.root.focus(window, cx),
     }
     if let Stop::Row(row) = stop {
         let showing = match welcome.stage {
             Stage::Projects => visible_rows(welcome).iter().position(|&at| at == row),
+            Stage::Agents => Some(row / TILES_ACROSS),
             _ => Some(row),
         };
         if let Some(at) = showing {
@@ -401,6 +461,7 @@ fn show_stage(
         Stage::Agents => None,
         Stage::Start => Some(Stop::Row(TEAM)),
         Stage::Team => Some(Stop::Row(joined)),
+        Stage::Projects if welcome.names() => Some(Stop::Name),
         Stage::Projects => Some(
             visible_rows(welcome)
                 .first()
@@ -443,6 +504,19 @@ fn start_locally(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Wo
     show_stage(bench, Stage::Agents, window, cx);
 }
 
+/// Turns the last page between the folders found and naming a new project.
+fn show_naming(
+    bench: &mut Workbench,
+    fresh: bool,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
+    if let Some(welcome) = welcome_of(bench) {
+        welcome.fresh = fresh;
+    }
+    show_stage(bench, Stage::Projects, window, cx);
+}
+
 /// Past the agents: the folders to bring, or the team project already chosen.
 fn after_agents(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>) {
     match welcome_in(bench).is_some_and(|welcome| welcome.team) {
@@ -452,18 +526,21 @@ fn after_agents(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Wor
 }
 
 pub(super) fn run_step(bench: &mut Workbench, row: usize, cx: &mut Context<Workbench>) {
-    if bench.agent_setup.busy() {
-        return;
+    let kind = (listed_agents(bench).get(row)).map(|agent| agent.kind.clone());
+    if let Some(kind) = kind {
+        running::begin(bench, &kind, cx);
     }
-    let next = listed_agents(bench)
-        .get(row)
-        .and_then(|agent| Some((agent.kind.clone(), setup::next_step(bench, agent)?)));
-    if let Some((kind, (_, sheet))) = next {
-        if let Some(welcome) = welcome_of(bench) {
-            welcome.agent = Some(kind);
-        }
-        setup::run(bench, sheet, cx);
+}
+
+/// Makes the ready agent at `row` the one that starts the first chat.
+pub(super) fn choose(bench: &mut Workbench, row: usize, cx: &mut Context<Workbench>) {
+    let ready = (listed_agents(bench).get(row))
+        .filter(|agent| setup::usable(&agent.status))
+        .map(|agent| agent.kind.clone());
+    if let (Some(kind), Some(welcome)) = (ready, welcome_of(bench)) {
+        welcome.chosen = Some(kind);
     }
+    redraw(bench, cx);
 }
 
 pub(super) fn toggle(bench: &mut Workbench, row: usize, cx: &mut Context<Workbench>) {
@@ -489,13 +566,7 @@ pub(super) fn primary(bench: &mut Workbench, window: &mut Window, cx: &mut Conte
                 false => team::finish(bench, cx),
             }
         }
-        Stage::Agents if usable_agents(bench) > 0 => {
-            let chosen = keyed_tile(bench, welcome)
-                .map(|(_, agent)| agent.kind.clone())
-                .or_else(|| welcome.agent.clone());
-            if let Some(welcome) = welcome_of(bench) {
-                welcome.chosen = chosen;
-            }
+        Stage::Agents if usable_agents(bench) > 0 && !running::busy(bench) => {
             after_agents(bench, window, cx)
         }
         Stage::Agents => {}
@@ -529,19 +600,40 @@ pub(super) fn activate(
             team::read(bench, cx);
             redraw(bench, cx);
         }
-        (_, Some(Stop::Anyway)) => after_agents(bench, window, cx),
         (_, Some(Stop::Recheck)) => setup::recheck(bench, cx),
         (_, Some(Stop::Browse)) => browse(window, cx),
+        (_, Some(Stop::Fresh)) => show_naming(bench, true, window, cx),
+        (_, Some(Stop::List)) => show_naming(bench, false, window, cx),
+        (_, Some(Stop::Attach)) => bench.change_making(cx, Making::toggle_choices),
+        (_, Some(Stop::Code)) => {
+            bench.change_making(cx, |making| making.start = making.start.next())
+        }
+        (_, Some(Stop::Repos)) => bench.add_making_repos(window, cx),
+        (_, Some(Stop::Folder)) => bench.choose_making_folder(window, cx),
         (_, Some(Stop::Back)) => back(bench, window, cx),
         (_, Some(Stop::Share)) => share(bench, !bench.preferences().share_usage_data),
         (Stage::Agents, Some(Stop::Row(row))) => {
-            let pill = listed_agents(bench)
-                .get(row)
-                .is_some_and(|agent| setup::next_step(bench, agent).is_some());
-            match (pill, space) {
-                (true, _) => run_step(bench, row, cx),
-                (false, false) => primary(bench, window, cx),
-                (false, true) => {}
+            let next = (listed_agents(bench).get(row).copied()).map(|agent| {
+                let going = running::going(bench).filter(|(kind, _)| *kind == agent.kind);
+                (
+                    agent.kind.clone(),
+                    going.map(|(_, going)| going),
+                    running::next(bench, agent).is_some(),
+                )
+            });
+            match next {
+                Some((_, Some(Going::OnPage), _)) => running::paste(bench, window, cx),
+                Some((kind, Some(Going::Installing), _)) => {
+                    running::toggle_details(bench, &kind, cx)
+                }
+                Some((_, Some(Going::Asking), _)) | None => {}
+                Some((_, None, true)) => run_step(bench, row, cx),
+                Some((_, None, false)) => {
+                    choose(bench, row, cx);
+                    if !space {
+                        primary(bench, window, cx);
+                    }
+                }
             }
         }
         (Stage::Projects, Some(Stop::Row(row))) if space => toggle(bench, row, cx),
@@ -569,7 +661,9 @@ pub(super) fn key_down(
     match event.keystroke.key.as_str() {
         "escape" => {
             cx.stop_propagation();
-            if !welcome.required {
+            if running::busy(bench) {
+                running::cancel(bench, cx);
+            } else if !welcome.required {
                 leave(bench, cx);
             }
         }
@@ -686,8 +780,42 @@ fn failed(bench: &mut Workbench, why: String, cx: &mut Context<Workbench>) {
     if let Some(welcome) = welcome_of(bench) {
         welcome.opening = false;
         welcome.open_error = Some(why);
+        if let Some(making) = welcome.making.as_mut() {
+            making.working = false;
+        }
     }
     redraw(bench, cx);
+}
+
+/// Makes the project named on the last page, or takes the one already made for it.
+fn make_named(
+    bench: &mut Workbench,
+    cx: &mut Context<Workbench>,
+) -> Option<(String, Task<Option<String>>)> {
+    let welcome = welcome_of(bench)?;
+    let making = welcome.making.as_mut()?;
+    let name = Some(making.typed(cx))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(unnamed);
+    if let Some(made) = welcome.made.clone() {
+        return Some((name, Task::ready(Some(made))));
+    }
+    making.working = true;
+    let params = making.params(name.clone());
+    let asked = Target::here(&bench.asks).request_typed::<call::NewProject>(params);
+    let task = cx.spawn(async move |bench, cx| {
+        let made = asked.await;
+        let _ = bench.update(cx, |bench, cx| match (&made, welcome_of(bench)) {
+            (Ok(project), Some(welcome)) => welcome.made = Some(project.id.clone()),
+            (Ok(_), None) => {}
+            (Err(error), _) => {
+                let note = toast::error(t!("No project made: {error}", error = error));
+                bench.notify(note, cx);
+            }
+        });
+        made.ok().map(|project| project.id)
+    });
+    Some((name, task))
 }
 
 fn finish(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>) {
@@ -699,17 +827,24 @@ fn finish(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench
     let launcher = agent
         .and_then(|agent| bench.launcher_of_kind(&agent.kind))
         .map(|launcher| launcher.id.clone());
+    let names = welcome.names();
     let ticked: Vec<(String, String)> = welcome
         .ticked()
         .map(|row| (row.path.clone(), row.name.clone()))
         .collect();
-    if welcome.opening || ticked.is_empty() {
+    if welcome.opening {
         return;
     }
-    let adding: Vec<_> = ticked
-        .into_iter()
-        .map(|(path, name)| (name, bench.add_project(&path, cx)))
-        .collect();
+    let adding: Vec<_> = match names {
+        true => make_named(bench, cx).into_iter().collect(),
+        false => ticked
+            .into_iter()
+            .map(|(path, name)| (name, bench.add_project(&path, cx)))
+            .collect(),
+    };
+    if adding.is_empty() {
+        return;
+    }
     if let Some(welcome) = welcome_of(bench) {
         welcome.opening = true;
         welcome.open_error = None;

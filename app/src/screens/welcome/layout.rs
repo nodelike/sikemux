@@ -10,6 +10,7 @@ pub(super) const ROW_HEIGHT: f32 = 46.;
 pub(super) const ROW_HEIGHT_COMPACT: f32 = 32.;
 pub(super) const TILES_ACROSS: usize = 2;
 pub(super) const STEPS: usize = 2;
+pub(super) const HEAD_LINE: f32 = 1.25;
 pub(super) const LABEL_LINE: f32 = 1.4;
 pub(super) const LEAST_DENSITY_FIT: f32 = 0.85;
 pub(super) const STEP_MILLIS: u64 = 200;
@@ -191,7 +192,38 @@ impl Room {
     }
 
     pub(super) fn list_top(self) -> f32 {
-        self.fit(108., 54.)
+        self.head_top()
+            + self.head_size() * HEAD_LINE
+            + self.head_gap()
+            + self.sub_size() * LABEL_LINE
+            + self.fit(18., 8.)
+            + self.fit(48., 32.)
+            + self.head_bottom()
+    }
+
+    pub(super) fn head_top(self) -> f32 {
+        self.fit(40., 12.)
+    }
+
+    pub(super) fn head_bottom(self) -> f32 {
+        self.fit(16., 6.)
+    }
+
+    pub(super) fn head_size(self) -> f32 {
+        self.fit(26., 16.)
+    }
+
+    pub(super) fn head_gap(self) -> f32 {
+        self.fit(6., 2.)
+    }
+
+    pub(super) fn sub_size(self) -> f32 {
+        self.fit(16., 12.5)
+    }
+
+    /// The row pinned under the last page.
+    pub(super) fn pinned_height(self) -> f32 {
+        self.fit(84., 50.)
     }
 }
 
@@ -253,6 +285,17 @@ pub(super) fn luminance_fit(colour: Hsla) -> f32 {
     (lum(reference) / lum(colour.to_rgb()).max(0.001)).sqrt()
 }
 
+/// An agent's brand colour, or the ink where a white one would vanish on a light theme.
+pub(super) fn tile_brand(kind: &str, cx: &App) -> Hsla {
+    let t = theme::Tokens::get(cx);
+    let brand = theme::brand(kind, cx);
+    if brand.l > 0.95 && t.surface_sunken.l > 0.5 {
+        t.text_primary
+    } else {
+        brand
+    }
+}
+
 pub(super) fn sized_mark(kind: &str, target: f32, cx: &App) -> (Div, f32, f32) {
     let [left, top, right, bottom, area] = mark_ink(kind);
     let (ink_width, ink_height) = (right - left, bottom - top);
@@ -271,7 +314,7 @@ pub(super) fn sized_mark(kind: &str, target: f32, cx: &App) -> (Div, f32, f32) {
                 .absolute()
                 .left(px(-left * size))
                 .top(px(box_height / 2. - (top + bottom) / 2. * size))
-                .child(ui::mark(kind, size, cx)),
+                .child(ui::mark_tinted(kind, size, tile_brand(kind, cx))),
         );
     (slot, box_width, box_height)
 }

@@ -75,6 +75,7 @@ pub struct Preferences {
     pub update_when_idle: Option<bool>,
     pub share_usage_data: bool,
     pub onboarding_complete: bool,
+    // phone-compat: 0.2.0, phone-compat: 0.2.4
     pub onboarding_tried: bool,
     pub last_seen_version: String,
     pub notifications_introduced: bool,

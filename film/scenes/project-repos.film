@@ -51,7 +51,7 @@ settle 2
 type "Hiring"
 settle 1
 snap project-repos-new
-click "None"
+click "Attach a folder or code"
 settle 1
 snap project-repos-new-none
 click "Existing"
