@@ -5,10 +5,11 @@ use std::cmp::Reverse;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     div, px, AnyElement, App, AppContext, Context, Entity, FontWeight, Hsla, InteractiveElement,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, StyleRefinement, Styled,
-    Subscription, WeakEntity, Window,
+    IntoElement, ParentElement, Role, SharedString, StatefulInteractiveElement, StyleRefinement,
+    Styled, Subscription, WeakEntity, Window,
 };
 use sikemux_calls::call;
 use sikemux_calls::peer_a2a::{A2AThreadControlParams, A2AThreadReplyParams, A2AThreadStopParams};
@@ -163,6 +164,8 @@ pub(super) fn pill(
     Some(
         div()
             .id(SharedString::from(format!("composer-team-{}", agent.id)))
+            .role(Role::Button)
+            .aria_label(SharedString::from(label.clone()))
             .flex_none()
             .h(px(24.))
             .flex()
@@ -195,13 +198,16 @@ pub(crate) fn row(
 ) -> AnyElement {
     let t = Tokens::get(cx).clone();
     let now = standing(bench, thread);
-    let first = first_name(&name(thread)).to_owned();
+    let title = t!("{name}'s agent", name = first_name(&name(thread)));
     let (handle, desk, id) = (handle.clone(), desk.to_owned(), thread.thread_id.clone());
     div()
         .id(SharedString::from(format!(
             "team-thread-row-{}",
             thread.thread_id
         )))
+        .role(Role::Button)
+        .aria_label(SharedString::from(title.clone()))
+        .test_support()
         .h(px(34.))
         .px(px(6.))
         .flex()
@@ -224,7 +230,7 @@ pub(crate) fn row(
                 .flex_none()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.text_primary)
-                .child(t!("{name}'s agent", name = first)),
+                .child(title),
         )
         .child(
             div()
