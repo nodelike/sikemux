@@ -1,0 +1,30 @@
+# The rail's own Limits section with every harness: at rest, a row's tooltip, the popover a
+# row opens, and the section folded away. On a light theme.
+stage 1440 900
+window 1440 900
+prefer themeId aura-day
+prefer tabRailAllAgents true
+project storefront line-shop
+core setFaceStyle {"on":false,"pack":"glow","shape":"mixed","motion":false}
+settle 6
+key cmd-w
+wait 1
+chat Vega claude claude-opus-5-5
+title "Move checkout onto payment intents"
+say "hold 600000"
+limits plan-limits.json
+settle 15
+snap rail-limits-light
+move 1274,725
+settle 2
+snap rail-limits-hover-light
+click 1274,725
+move 700,300
+settle 2
+snap rail-limits-opened-light
+key escape
+settle 1
+click "Limits"
+move 700,300
+settle 2
+snap rail-limits-folded-light
