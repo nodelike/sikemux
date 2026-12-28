@@ -102,8 +102,8 @@ impl Profile {
     }
 }
 
-/// Who an account is, or was when it was last signed in, in its agent's own words. Its email is whole here, so draw only
-/// what `label`, `short` or [`masked`] make of it.
+/// Who an account is, or was when it was last signed in, in its agent's own words. Its email is
+/// whole here, so draw only what `label`, `short` or [`masked`] make of it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Identity {
     agent: String,
@@ -223,8 +223,8 @@ pub fn masked_within(mail: &str, letters: usize) -> String {
     }
     let (start, end) = masked(mail);
     let room = letters.saturating_sub(start.chars().count() + 1);
-    let end: Vec<char> = end.chars().collect();
-    let tail: String = end[end.len().saturating_sub(room)..].iter().collect();
+    let over = end.chars().count().saturating_sub(room);
+    let tail: String = end.chars().skip(over).collect();
     format!("{start}…{}", tail.trim_start_matches(['.', '-', '@']))
 }
 
