@@ -1663,11 +1663,11 @@ pub(crate) mod tests {
             }
         }
         assert!(
-            rpc_methods.iter().any(|m| *m == "activateTab"),
+            rpc_methods.contains(&"activateTab"),
             "expected activateTab RPC, got {rpc_methods:?}"
         );
         assert!(
-            !rpc_methods.iter().any(|m| *m == "activateProject"),
+            !rpc_methods.contains(&"activateProject"),
             "must not send redundant activateProject RPC before activateTab: {rpc_methods:?}"
         );
         window.update(|_, cx| {
