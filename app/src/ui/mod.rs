@@ -613,13 +613,17 @@ pub fn working(size: f32, tint: Hsla) -> AnyElement {
         .into_any_element()
 }
 
-/// Ticks `tick` wide across, lit in `ink` as far as `share` of the way.
+/// Ticks `tick` wide across, lit in `ink` as far as `share` of the way; the last one lights only
+/// when it is full.
 pub fn ruler(share: f32, tick: f32, ink: Hsla, faint: Hsla) -> gpui_kit::Canvas<()> {
     canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
             let ticks = (f32::from(bounds.size.width) / 4.).floor() as usize;
-            let lit = (ticks as f32 * share).ceil() as usize;
+            let lit = match share < 1. {
+                true => ((ticks as f32 * share).ceil() as usize).min(ticks.saturating_sub(1)),
+                false => ticks,
+            };
             for at in 0..ticks {
                 let left = bounds.origin.x + px(at as f32 * 4.);
                 let mark = Bounds::new(
