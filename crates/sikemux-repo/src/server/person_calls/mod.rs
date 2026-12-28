@@ -6,7 +6,11 @@ mod delivery;
 mod log;
 mod writer;
 
-pub use delivery::{answer, HOLD_ALLOW, HOLD_REFUSE};
+pub use delivery::{answer, answer_and_await, HOLD_ALLOW, HOLD_REFUSE};
+
+pub fn is_client_peer(peer: &Peer) -> bool {
+    client_of(peer).is_some()
+}
 
 use delivery::{after_restart, call_of};
 use writer::LogWriter;
@@ -218,6 +222,7 @@ impl Raise {
             task_id: None,
             work_id: None,
             org_project_request: None,
+            approval_preview: None,
         };
         Entry::Raised {
             call: Box::new(call),
@@ -1934,6 +1939,7 @@ pub fn raise_teammate_share(core: &Core, share: TeammateShare) -> String {
             task_id: None,
             work_id: None,
             org_project_request: None,
+            approval_preview: None,
         };
         let raised = Entry::Raised {
             call: Box::new(call.clone()),
@@ -2081,6 +2087,7 @@ pub fn raise_teammate_work_request(core: &Core, req: TeammateWorkRequest) -> Str
             task_id: None,
             work_id: None,
             org_project_request: None,
+            approval_preview: None,
         };
         let raised = Entry::Raised {
             call: Box::new(call.clone()),
@@ -2186,6 +2193,7 @@ pub fn raise_org_project_request(core: &Core, ask: OrgProjectRequestAsk) -> Stri
             task_id: None,
             work_id: None,
             org_project_request: Some(ask.metadata),
+            approval_preview: None,
         };
         let raised = Entry::Raised {
             call: Box::new(call.clone()),
@@ -2392,6 +2400,7 @@ pub async fn answer_from_teammate(
         options,
         note,
         words,
+        edited_fields: Vec::new(),
         by: CallClient::Teammate {
             member: member.to_owned(),
             name: teammate_name.to_owned(),
@@ -2401,7 +2410,15 @@ pub async fn answer_from_teammate(
     };
     let (call, source) = core.person_calls().take_answer(&call.id, answer)?;
     core.person_calls().changed(core);
-    let reached = Box::pin(delivery::deliver(core, &call, &source, typed, Vec::new())).await;
+    let reached = Box::pin(delivery::deliver(
+        core,
+        &call,
+        &source,
+        typed,
+        Vec::new(),
+        None,
+    ))
+    .await;
     if let Err(ref error) = reached {
         core.person_calls().reopen(&call.id);
         if error.kind == Some(ErrorKind::NotPending) {
@@ -2472,6 +2489,7 @@ mod tests {
             task_id: None,
             work_id: None,
             org_project_request: None,
+            approval_preview: None,
         }
     }
 

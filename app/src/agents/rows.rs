@@ -826,6 +826,7 @@ mod tests {
                 task_id: None,
                 work_id: None,
                 org_project_request: None,
+                approval_preview: None,
             },
             sikemux_view::calls::PersonCall {
                 id: "call-2".into(),
@@ -876,6 +877,7 @@ mod tests {
                 task_id: None,
                 work_id: None,
                 org_project_request: None,
+                approval_preview: None,
             },
         ];
 

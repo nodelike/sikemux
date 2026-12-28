@@ -721,6 +721,7 @@ calls! { core, client, method, params;
     "takeoverTabClosed" = TakeoverTabClosed: Owner => questions::takeover_tab_closed(&core, params.agent_id, params.tab_id).await,
     "handBrowserTab" = HandBrowserTab: Owner => questions::hand_browser_tab(&core, &client.peer, params).await?,
     "answerCall" = AnswerCall: Full, counted => person_calls::answer(&core, &client.peer, params).await?,
+    "answerCallsBatch" = AnswerCallsBatch: Full, counted => super::approvals::answer_batch(&core, &client.peer, params).await?,
     "snoozeCall" = SnoozeCall: Full, counted => {
         person_calls::snooze(&core, &client.peer, params)?;
         core.settling().notify();

@@ -1337,6 +1337,92 @@ async fn tool_label(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value,
     }
 }
 
+/// Resolved contents of a server-side draft fetched before building a rich approval card.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ResolvedMailDraft {
+    pub(crate) to: Vec<String>,
+    pub(crate) cc: Vec<String>,
+    pub(crate) bcc: Vec<String>,
+    pub(crate) subject: String,
+    pub(crate) body: String,
+    pub(crate) attachments: Vec<mime::AttachmentMeta>,
+    pub(crate) thread_id: Option<String>,
+    pub(crate) in_reply_to: Option<String>,
+    pub(crate) references: Option<String>,
+}
+
+/// Fetches a draft's full recipients, subject, body, and attachment metadata so approval cards
+/// show the real message rather than an opaque `Draft ID`.
+pub(crate) async fn resolve_draft_for_approval(
+    core: &Arc<Core>,
+    account: &MailAccount,
+    draft_id: &str,
+) -> Result<ResolvedMailDraft, String> {
+    let auth = resolve_auth(core, account).await?;
+    match (&account.backend, auth) {
+        (MailBackend::Gmail { .. }, ResolvedAuth::GmailBearer { access_token }) => {
+            let msg = match gmail::get_draft(core.mail().http(), &access_token, draft_id).await {
+                Ok(msg) => msg,
+                Err(err) if is_gmail_unauthorized(&err) => {
+                    if let Some(refreshed) =
+                        force_refresh_gmail_token(core, account, &access_token).await
+                    {
+                        gmail::get_draft(core.mail().http(), &refreshed, draft_id).await?
+                    } else {
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            };
+            Ok(ResolvedMailDraft {
+                to: mime::split_address_list(&msg.to),
+                cc: mime::split_address_list(&msg.cc),
+                bcc: mime::split_address_list(&msg.bcc),
+                subject: msg.subject,
+                body: msg.body_text,
+                attachments: msg.attachments,
+                thread_id: (!msg.thread_id.trim().is_empty()).then_some(msg.thread_id),
+                in_reply_to: msg.headers.first("In-Reply-To").map(str::to_owned),
+                references: msg.headers.first("References").map(str::to_owned),
+            })
+        }
+        (
+            MailBackend::ImapSmtp {
+                imap_host,
+                imap_port,
+                drafts_mailbox,
+                ..
+            },
+            auth_kind,
+        ) => {
+            let uid: u32 = draft_id
+                .parse()
+                .map_err(|_| format!("IMAP draft id `{draft_id}` must be a numeric UID"))?;
+            let imap_auth = to_imap_auth(auth_kind)?;
+            let mut session = imap::ImapSession::connect(imap_host, *imap_port, &imap_auth).await?;
+            let _ = session.select(drafts_mailbox).await?;
+            let fetched = session
+                .uid_fetch_raw(uid)
+                .await?
+                .ok_or_else(|| format!("IMAP draft `{draft_id}` not found"))?;
+            session.logout().await;
+            let parsed = parse_raw_message(&fetched.raw);
+            Ok(ResolvedMailDraft {
+                to: mime::split_address_list(&parsed.to),
+                cc: mime::split_address_list(&parsed.cc),
+                bcc: mime::split_address_list(&parsed.bcc),
+                subject: parsed.subject,
+                body: parsed.body_text,
+                attachments: parsed.attachments,
+                thread_id: None,
+                in_reply_to: parsed.headers.first("In-Reply-To").map(str::to_owned),
+                references: parsed.headers.first("References").map(str::to_owned),
+            })
+        }
+        _ => Err("mail backend and credential type mismatch".to_owned()),
+    }
+}
+
 /// Validates egress taint, Space boundaries, OutboundBudget, and ALWAYS holds `mail_send` behind
 /// non-bypassable person confirmation (even in YOLO mode).
 async fn tool_send(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
@@ -1488,6 +1574,20 @@ async fn tool_send(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
         let _ = build_rfc5322_message(&preview_msg)?;
     }
 
+    // Resolve draft details (subject, full recipients, body, attachments) for rich approval cards.
+    let resolved_draft = match draft_id {
+        Some(id) => match resolve_draft_for_approval(core, &account, id).await {
+            Ok(draft) => Some(draft),
+            Err(error) => {
+                eprintln!(
+                    "sikemux core: mail_send could not resolve draft `{id}` for approval preview: {error}"
+                );
+                None
+            }
+        },
+        None => None,
+    };
+
     // 4. OutboundBudget rate/digest check.
     let caller = super::plugins::caller_of(core, request);
     let candidate = super::outbound_budget::classify_tool_call(
@@ -1590,14 +1690,30 @@ async fn tool_send(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
         normalized_args,
         caller,
         candidate.as_ref(),
+        Some(&account),
+        resolved_draft.as_ref(),
     )
 }
 
-/// Executes a `mail_send` call strictly after the person clicks **Approve** on the approval card.
+/// Executes an approved `mail_send` strictly after the person clicks **Approve** on the approval
+/// card.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn execute_approved_send(
     core: &Arc<Core>,
     agent_id: Option<&str>,
     arguments: &Value,
+) -> Result<Value, String> {
+    execute_approved_send_with_edit(core, agent_id, arguments, false).await
+}
+
+/// Executes an approved `mail_send` strictly after the person clicks **Approve** on the approval
+/// card. When `edited` is true and a Gmail `draftId` is present, atomically updates the draft first
+/// so the sent message matches the person's inline edits.
+pub(crate) async fn execute_approved_send_with_edit(
+    core: &Arc<Core>,
+    agent_id: Option<&str>,
+    arguments: &Value,
+    edited: bool,
 ) -> Result<Value, String> {
     let account = resolve_account(core, str_param(arguments, "account"))?;
 
@@ -1714,9 +1830,43 @@ pub(crate) async fn execute_approved_send(
                 in_reply_to,
                 references,
             });
+            let mut active_token = access_token;
+            if edited {
+                if let (Some(did), Some(msg)) = (draft_id, outbound.as_ref()) {
+                    match gmail::create_or_update_draft(
+                        core.mail().http(),
+                        &active_token,
+                        Some(did),
+                        thread_id,
+                        msg,
+                    )
+                    .await
+                    {
+                        Ok(_) => {}
+                        Err(err) if is_gmail_unauthorized(&err) => {
+                            if let Some(refreshed) =
+                                force_refresh_gmail_token(core, &account, &active_token).await
+                            {
+                                active_token = refreshed;
+                                gmail::create_or_update_draft(
+                                    core.mail().http(),
+                                    &active_token,
+                                    Some(did),
+                                    thread_id,
+                                    msg,
+                                )
+                                .await?;
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
             match gmail::send_message(
                 core.mail().http(),
-                &access_token,
+                &active_token,
                 draft_id,
                 thread_id,
                 outbound.as_ref(),
@@ -1726,7 +1876,7 @@ pub(crate) async fn execute_approved_send(
                 Ok(res) => Ok(res),
                 Err(err) if is_gmail_unauthorized(&err) => {
                     if let Some(refreshed) =
-                        force_refresh_gmail_token(core, &account, &access_token).await
+                        force_refresh_gmail_token(core, &account, &active_token).await
                     {
                         gmail::send_message(
                             core.mail().http(),
@@ -1817,6 +1967,7 @@ pub(crate) async fn execute_approved_send(
                 ),
                 _ => return Err("IMAP/SMTP credential mismatch".to_owned()),
             };
+            // On SMTP, keep Bcc out of RFC 5322 message headers and deliver via SMTP envelope RCPT TO.
             let outbound = OutboundMessage {
                 from: Some(&envelope_from),
                 to: &to,

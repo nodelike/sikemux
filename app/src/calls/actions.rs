@@ -699,6 +699,11 @@ fn optimistic_answered(call: &PersonCall, params: &AnswerCallParams, at: u64) ->
         options: Vec::new(),
         note: text(&params.note),
         words: text(&params.words),
+        edited_fields: params
+            .edited_fields
+            .as_ref()
+            .map(sikemux_view::calls::ApprovalEdits::edited_field_names)
+            .unwrap_or_default(),
         by: CallClient::App,
         at,
         waited_ms: at.saturating_sub(call.raised_at),

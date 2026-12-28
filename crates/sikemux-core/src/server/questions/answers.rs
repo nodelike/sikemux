@@ -99,6 +99,7 @@ pub(crate) async fn answer_from_client(
                 note: option.as_ref().and(given.answer.clone()),
                 words: if option.is_none() { given.answer } else { None },
                 paths: given.paths,
+                edited_fields: given.edited_fields,
                 ..sikemux_view::calls::AnswerCallParams::default()
             };
             super::person_calls::answer(core, peer, answer_params).await?;
@@ -312,9 +313,14 @@ async fn deliver_taken(core: &Arc<Core>, taken: Vec<TakenAnswer>) -> Result<(), 
             continue;
         }
         let told = match &question.approval {
-            Some(approval) => crate::server::approvals::settle(core, approval, given.choice)
-                .await
-                .map(|done| (text, Some(done))),
+            Some(approval) => crate::server::approvals::settle_with_edits(
+                core,
+                approval,
+                given.choice,
+                given.edited_fields.as_ref(),
+            )
+            .await
+            .map(|done| (text, Some(done))),
             None => Ok((text, None)),
         };
         let (mut text, done) = match told {

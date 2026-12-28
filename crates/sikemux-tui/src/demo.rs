@@ -582,6 +582,7 @@ fn sample_device_view() -> DeviceView {
         task_id: None,
         work_id: None,
         org_project_request: None,
+        approval_preview: None,
     };
 
     DeviceView {

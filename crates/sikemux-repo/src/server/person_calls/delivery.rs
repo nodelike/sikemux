@@ -45,12 +45,18 @@ fn answer_of(
     if !picked && words.is_none() {
         return Err("pick an option or answer in your own words".into());
     }
+    let edited_fields = params
+        .edited_fields
+        .as_ref()
+        .map(sikemux_view::calls::ApprovalEdits::edited_field_names)
+        .unwrap_or_default();
     let typed = note.clone().or(words.clone());
     let answer = CallAnswer {
         option: params.option.clone(),
         options: Vec::new(),
         note,
         words,
+        edited_fields,
         by: client,
         at: epoch_ms(),
         waited_ms: epoch_ms().saturating_sub(call.raised_at),
@@ -64,6 +70,24 @@ pub(super) fn call_of(core: &Core, id: &str) -> CoreResult<PersonCall> {
 
 /// The person answers a call from the app, the notch or a phone.
 pub async fn answer(core: &Arc<Core>, peer: &Peer, params: AnswerCallParams) -> CoreResult<()> {
+    answer_inner(core, peer, params, false).await
+}
+
+/// Answers a call and awaits full downstream delivery before returning (used by batch approvals).
+pub async fn answer_and_await(
+    core: &Arc<Core>,
+    peer: &Peer,
+    params: AnswerCallParams,
+) -> CoreResult<()> {
+    answer_inner(core, peer, params, true).await
+}
+
+async fn answer_inner(
+    core: &Arc<Core>,
+    peer: &Peer,
+    params: AnswerCallParams,
+    await_delivery: bool,
+) -> CoreResult<()> {
     let client = client_of(peer).ok_or(NOT_A_CLIENT)?;
     let call = call_of(core, &params.id)?;
     let (answer, typed) = answer_of(&call, client, &params)?;
@@ -80,6 +104,7 @@ pub async fn answer(core: &Arc<Core>, peer: &Peer, params: AnswerCallParams) -> 
         None
     };
     let evidence_expanded = params.evidence_expanded;
+    let edited_fields = params.edited_fields;
     crate::server::chat::prompt::check_attachments(&params.paths)?;
     if core.person_calls().all_questions_closed(core, &call.id) {
         core.person_calls().settle(&call.id, CallResult::Withdrawn);
@@ -129,8 +154,16 @@ pub async fn answer(core: &Arc<Core>, peer: &Peer, params: AnswerCallParams) -> 
     }
     core.person_calls().changed_now(core);
     let core = core.clone();
-    let mut delivering = tokio::spawn(async move {
-        let reached = Box::pin(deliver(&core, &call, &source, typed, params.paths)).await;
+    let deliver_call = async move {
+        let reached = Box::pin(deliver(
+            &core,
+            &call,
+            &source,
+            typed,
+            params.paths,
+            edited_fields,
+        ))
+        .await;
         if let Err(ref error) = reached {
             core.person_calls().reopen(&call.id);
             if error.kind == Some(ErrorKind::NotPending) {
@@ -159,7 +192,11 @@ pub async fn answer(core: &Arc<Core>, peer: &Peer, params: AnswerCallParams) -> 
             core.person_calls().changed(&core);
         }
         reached
-    });
+    };
+    if await_delivery {
+        return deliver_call.await;
+    }
+    let mut delivering = tokio::spawn(deliver_call);
     match tokio::time::timeout(REPLY_WAITS_FOR_DELIVERY, &mut delivering).await {
         Ok(reached) => reached.unwrap_or(Ok(())),
         Err(_) => {
@@ -186,6 +223,7 @@ pub(super) async fn deliver(
     source: &Source,
     typed: Option<String>,
     paths: Vec<String>,
+    edited_fields: Option<sikemux_view::calls::ApprovalEdits>,
 ) -> CoreResult<()> {
     let answer = call.answer.as_ref().ok_or(GONE)?;
     let listed = || match (&typed, paths.is_empty()) {
@@ -218,6 +256,7 @@ pub(super) async fn deliver(
                     paths: paths.clone(),
                     choice: answer.option.as_ref().and_then(index),
                     answered_by: answered_by.clone(),
+                    edited_fields: edited_fields.clone(),
                     ..AnswerParams::default()
                 };
                 match (core.repo_above().questions_answer)(core, params).await {
@@ -405,7 +444,7 @@ async fn redeliver(core: &Arc<Core>, id: &str) {
             return;
         }
     }
-    if let Err(error) = deliver(core, &call, &source, typed, Vec::new()).await {
+    if let Err(error) = deliver(core, &call, &source, typed, Vec::new(), None).await {
         core.person_calls().reopen(id);
         if error.kind == Some(ErrorKind::NotPending) {
             core.person_calls().settle(id, CallResult::Withdrawn);

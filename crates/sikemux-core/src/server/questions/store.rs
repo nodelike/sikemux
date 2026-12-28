@@ -200,6 +200,10 @@ impl Question {
             task_id: self.task_id,
             work_id: self.work_id.clone(),
             org_project_request: None,
+            approval_preview: self
+                .approval
+                .as_ref()
+                .and_then(|approval| approval.preview().cloned()),
         }
     }
 
@@ -920,6 +924,16 @@ impl Questions {
             state.unpicked.extend(notes);
             self.changed(&mut state);
         }
+    }
+
+    /// Returns the pending approval attached to an open question, if any.
+    pub(crate) fn approval_of(&self, id: &str) -> Option<Approval> {
+        let state = self.state.locked();
+        state
+            .open
+            .iter()
+            .find(|question| question.id == id && question.asks_person())
+            .and_then(|question| question.approval.clone())
     }
 
     /// The person typed into the terminal of an agent that asked them

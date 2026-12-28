@@ -18,16 +18,31 @@ use super::questions;
 use super::Core;
 use crate::server::changed::{ChangedCore, What};
 use crate::server::parts::Parts;
+use crate::server::remote_state::RemoteParts;
 use crate::server::repo_state::RepoParts;
 use crate::server::workspace_state::WorkspaceParts;
+use crate::server::{CoreError, CoreResult};
 use sikemux_plugin_api::vault::{as_caller, Caller};
 use sikemux_process::sync::Locked;
 use sikemux_repo::server::attention::{OutboundCandidate, OutboundSendRecord};
 use sikemux_trust::{canonical_json_digest, ExactCallToken};
 use sikemux_view::attention::{OutboundHold, OutboundScope};
+use sikemux_view::calls::{
+    AnswerCallParams, ApprovalAttachment, ApprovalEdits, ApprovalPreview, ApprovalRecipient,
+    ApprovalRecipientRole, ApprovalRecipientScope, ApprovalTaintedEgress,
+    BatchAnswerCallItemResult, BatchAnswerCallsParams, BatchAnswerCallsResult,
+    BatchApprovalDecision,
+};
 use sikemux_view::questions::QuestionChoice;
 
 const MAX_SETTLE_RESULT_BYTES: usize = 4_096;
+/// Maximum body bytes included in a structured approval preview (kept inside question card budget).
+const MAX_APPROVAL_BODY_PREVIEW_BYTES: usize = 6 * 1024;
+/// Maximum number of approvals that may be resolved in one atomic batch call.
+const MAX_BATCH_APPROVAL_IDS: usize = 50;
+/// Allowlisted text fields that can be edited inline on external publish approvals.
+const EXTERNAL_PUBLISH_EDITABLE_KEYS: &[&str] =
+    &["subject", "title", "body", "text", "content", "message"];
 /// Commits a push's card lists; the rest are counted.
 const MAX_PUSH_COMMITS: usize = 10;
 /// Human approval asks can wait for the person to review before expiring.
@@ -74,6 +89,10 @@ struct Proposal {
 pub(crate) struct Held {
     arguments: Value,
     caller: Caller,
+    /// Optional resolved server-side fields (e.g. a fetched mail draft) merged under `arguments`
+    /// when applying partial inline edits during Edit & Approve.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolved_base: Option<Value>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -232,6 +251,10 @@ pub(crate) struct Approval {
     tainted_egress: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     taint_sources: Vec<String>,
+    /// Rich structured preview rendered by clients (full resolved mail/draft preview, recipient
+    /// classification, attachments, tainted-egress badge, editable fields, and batch key).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preview: Option<ApprovalPreview>,
     /// What each of the question's choices does, in their order.
     does: Vec<Does>,
     #[serde(skip)]
@@ -242,6 +265,22 @@ impl Approval {
     /// The choice that runs the call, by its place among the question's choices.
     pub(crate) fn approving(&self) -> Option<usize> {
         (self.does.iter()).position(|does| matches!(does, Does::Approve))
+    }
+
+    /// The choice that turns the call down, by its place among the question's choices.
+    pub(crate) fn declining(&self) -> Option<usize> {
+        (self.does.iter()).position(|does| matches!(does, Does::Decline))
+    }
+
+    pub(crate) fn preview(&self) -> Option<&ApprovalPreview> {
+        self.preview.as_ref()
+    }
+
+    pub(crate) fn batch_group_key(&self) -> String {
+        self.preview
+            .as_ref()
+            .and_then(|p| p.batch_group_key.clone())
+            .unwrap_or_else(|| format!("{}:{}", self.plugin, self.method))
     }
 
     pub(crate) fn is_budget_hold(&self) -> bool {
@@ -555,8 +594,13 @@ pub(crate) async fn propose(
         exact_call_token: Some(exact_call_token),
         tainted_egress: false,
         taint_sources: Vec::new(),
+        preview: None,
         does,
-        held: Some(Arc::new(Held { arguments, caller })),
+        held: Some(Arc::new(Held {
+            arguments,
+            caller,
+            resolved_base: None,
+        })),
     };
     questions::put_to_person(
         core,
@@ -670,8 +714,13 @@ pub(crate) fn propose_budget_hold(
         exact_call_token: Some(exact_call_token),
         tainted_egress: false,
         taint_sources: Vec::new(),
+        preview: None,
         does: vec![Does::Approve, Does::Decline],
-        held: Some(Arc::new(Held { arguments, caller })),
+        held: Some(Arc::new(Held {
+            arguments,
+            caller,
+            resolved_base: None,
+        })),
     };
     questions::put_to_person(
         core,
@@ -687,6 +736,202 @@ pub(crate) fn propose_budget_hold(
     Ok(json!(
         "Held by OutboundBudget and sent to the person to approve. Stop here and end your turn without retrying: their decision comes to you as a message."
     ))
+}
+
+fn extract_domain_from_email(addr: &str) -> Option<String> {
+    let (_, domain) = addr.trim().rsplit_once('@')?;
+    let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    (!domain.is_empty()).then_some(domain)
+}
+
+fn collect_internal_mail_scope(
+    core: &Core,
+    account: Option<&super::mail::auth::MailAccount>,
+) -> (HashSet<String>, HashSet<String>) {
+    let mut domains = HashSet::new();
+    let mut addresses = HashSet::new();
+    for server in core.servers().list() {
+        let entry = server.entry();
+        for raw_domain in &entry.allowed_domains {
+            let domain = raw_domain
+                .trim()
+                .trim_start_matches('@')
+                .to_ascii_lowercase();
+            if !domain.is_empty() && !sikemux_accounts::discovery::is_consumer_email_domain(&domain)
+            {
+                domains.insert(domain);
+            }
+        }
+        if let Some(acct) = server.account.shown() {
+            if let Some(raw_email) = acct.email.as_deref() {
+                let email = raw_email.trim().to_ascii_lowercase();
+                if !email.is_empty() {
+                    if let Some(domain) = extract_domain_from_email(&email) {
+                        if !sikemux_accounts::discovery::is_consumer_email_domain(&domain) {
+                            domains.insert(domain);
+                        }
+                    }
+                    addresses.insert(email);
+                }
+            }
+        }
+    }
+    if let Some(acct) = account {
+        let is_org_account = matches!(
+            acct.space_scope,
+            super::mail::auth::MailSpaceScope::Org { .. }
+        );
+        for raw_addr in &acct.self_addresses {
+            let addr = super::mail::mime::extract_email_address(raw_addr)
+                .unwrap_or_else(|| raw_addr.trim().to_ascii_lowercase());
+            if !addr.is_empty() {
+                if is_org_account {
+                    if let Some(domain) = extract_domain_from_email(&addr) {
+                        if !sikemux_accounts::discovery::is_consumer_email_domain(&domain) {
+                            domains.insert(domain);
+                        }
+                    }
+                }
+                addresses.insert(addr);
+            }
+        }
+    }
+    (domains, addresses)
+}
+
+pub(crate) fn classify_recipients(
+    to: &[String],
+    cc: &[String],
+    bcc: &[String],
+    internal_domains: &HashSet<String>,
+    internal_addresses: &HashSet<String>,
+) -> Vec<ApprovalRecipient> {
+    let mut out = Vec::with_capacity(to.len() + cc.len() + bcc.len());
+    let groups = [
+        (ApprovalRecipientRole::To, to),
+        (ApprovalRecipientRole::Cc, cc),
+        (ApprovalRecipientRole::Bcc, bcc),
+    ];
+    for (role, list) in groups {
+        for raw in list {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let address = super::mail::mime::extract_email_address(trimmed)
+                .unwrap_or_else(|| trimmed.to_ascii_lowercase());
+            let display = trimmed.find('<').and_then(|idx| {
+                let name = trimmed[..idx].trim().trim_matches('"').trim_matches('\'');
+                (!name.is_empty()).then(|| name.to_owned())
+            });
+            let domain = extract_domain_from_email(&address);
+            let scope = if internal_addresses.contains(&address)
+                || domain
+                    .as_deref()
+                    .is_some_and(|d| internal_domains.contains(d))
+            {
+                ApprovalRecipientScope::Internal
+            } else if address.contains('@') {
+                ApprovalRecipientScope::External
+            } else {
+                ApprovalRecipientScope::Unknown
+            };
+            out.push(ApprovalRecipient {
+                address,
+                display,
+                domain,
+                role,
+                scope,
+                member_name: None,
+            });
+        }
+    }
+    out
+}
+
+fn tainted_egress_warning(core: &Core, agent_id: &str) -> Option<ApprovalTaintedEgress> {
+    let state = core.space().taint().state(agent_id);
+    if !state.is_lethal_trifecta() && state.external_chat.is_none() && !state.read_untrusted {
+        return None;
+    }
+    let reason = if state.is_lethal_trifecta() {
+        "Session read both private data and untrusted external content.".to_owned()
+    } else if let Some(ext) = &state.external_chat {
+        format!(
+            "Session received an external peer message from {}.",
+            ext.peer_member
+        )
+    } else {
+        "Session read untrusted external content before proposing this outbound action.".to_owned()
+    };
+    Some(ApprovalTaintedEgress {
+        badge: "Tainted Egress: Verify Recipient & Body".to_owned(),
+        reason,
+        private_sources: state.private_sources,
+        untrusted_sources: state.untrusted_sources,
+    })
+}
+
+fn format_byte_size(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * 1024;
+    if bytes >= MB {
+        format!("{:.1} MB", bytes as f64 / MB as f64)
+    } else if bytes >= KB {
+        format!("{:.1} KB", bytes as f64 / KB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn clip_body_preview(raw: &str, max_bytes: usize) -> (String, bool) {
+    let normalized = raw.replace("\r\n", "\n");
+    let trimmed = normalized.trim();
+    if trimmed.len() <= max_bytes {
+        return (trimmed.to_owned(), false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut clipped = trimmed[..end].trim_end().to_owned();
+    clipped.push_str("\n...");
+    (clipped, true)
+}
+
+fn extract_recipient_list(arguments: &Value, key: &str) -> Vec<String> {
+    match arguments.get(key) {
+        Some(Value::String(s)) => super::mail::mime::split_address_list(s),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .flat_map(super::mail::mime::split_address_list)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn format_classified_recipients_line(
+    label: &str,
+    recipients: &[ApprovalRecipient],
+    role: ApprovalRecipientRole,
+) -> Option<String> {
+    let entries: Vec<String> = recipients
+        .iter()
+        .filter(|r| r.role == role)
+        .map(|r| {
+            let tag = match r.scope {
+                ApprovalRecipientScope::Internal => "internal",
+                ApprovalRecipientScope::External => "external",
+                ApprovalRecipientScope::Unknown => "unknown",
+            };
+            match &r.display {
+                Some(name) => format!("{name} <{}> [{tag}]", r.address),
+                None => format!("{} [{tag}]", r.address),
+            }
+        })
+        .collect();
+    (!entries.is_empty()).then(|| format!("{label}: {}", entries.join(", ")))
 }
 
 pub(crate) fn propose_external_publish(
@@ -725,11 +970,80 @@ pub(crate) fn propose_external_publish(
         ));
     }
     let header = format!("Confirm external publish: {tool_name}");
-    let summary = serde_json::to_string(&arguments).unwrap_or_default();
-    let preview = crate::text::clipped(&crate::text::one_line(&summary), 240);
-    let text = format!(
-        "Agent wants to post, reply, or publish externally via `{tool_name}`.\n\nArguments: {preview}"
+    let str_arg = |keys: &[&str]| -> Option<String> {
+        keys.iter().find_map(|key| {
+            arguments
+                .get(*key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+    };
+    let target = str_arg(&["channel", "target", "url", "repo", "recipient"]);
+    let subject = str_arg(&["subject", "title"]);
+    let raw_body = str_arg(&["body", "text", "content", "message"]);
+    let (body, body_truncated) = match raw_body.as_deref() {
+        Some(raw) => {
+            let (preview, truncated) = clip_body_preview(raw, MAX_APPROVAL_BODY_PREVIEW_BYTES);
+            (Some(preview), truncated)
+        }
+        None => (None, false),
+    };
+    let (internal_domains, internal_addresses) = collect_internal_mail_scope(core, None);
+    let recipients = classify_recipients(
+        &extract_recipient_list(&arguments, "to"),
+        &extract_recipient_list(&arguments, "cc"),
+        &extract_recipient_list(&arguments, "bcc"),
+        &internal_domains,
+        &internal_addresses,
     );
+    let tainted_egress = tainted_egress_warning(core, &agent_id);
+    let editable_fields: Vec<String> = EXTERNAL_PUBLISH_EDITABLE_KEYS
+        .iter()
+        .filter(|key| arguments.get(**key).is_some_and(Value::is_string))
+        .map(|key| (*key).to_owned())
+        .collect();
+    let preview = ApprovalPreview {
+        kind: "external_publish".to_owned(),
+        account: None,
+        space_badge: None,
+        target: target.clone(),
+        subject: subject.clone(),
+        body: body.clone(),
+        body_truncated,
+        recipients: recipients.clone(),
+        attachments: Vec::new(),
+        tainted_egress: tainted_egress.clone(),
+        editable_fields,
+        batch_group_key: Some(format!("external:{tool_name}")),
+    };
+
+    let mut lines = vec![format!(
+        "Agent wants to post, reply, or publish externally via `{tool_name}`."
+    )];
+    if let Some(taint) = &tainted_egress {
+        lines.push(format!("Warning: {} — {}", taint.badge, taint.reason));
+    }
+    if let Some(t) = &target {
+        lines.push(format!("Target: {t}"));
+    }
+    if let Some(line) =
+        format_classified_recipients_line("To", &recipients, ApprovalRecipientRole::To)
+    {
+        lines.push(line);
+    }
+    if let Some(s) = &subject {
+        lines.push(format!("Subject: {}", crate::text::one_line(s)));
+    }
+    if let Some(b) = &body {
+        lines.push(format!("\n{b}"));
+    } else {
+        let pretty = serde_json::to_string_pretty(&arguments).unwrap_or_default();
+        let (fallback, _) = clip_body_preview(&pretty, MAX_APPROVAL_BODY_PREVIEW_BYTES);
+        lines.push(format!("\n{fallback}"));
+    }
+    let text = lines.join("\n");
     let choices = vec![
         QuestionChoice {
             label: "Approve".into(),
@@ -764,8 +1078,13 @@ pub(crate) fn propose_external_publish(
         exact_call_token: Some(exact_call_token),
         tainted_egress: false,
         taint_sources: Vec::new(),
+        preview: Some(preview),
         does: vec![Does::Approve, Does::Decline],
-        held: Some(Arc::new(Held { arguments, caller })),
+        held: Some(Arc::new(Held {
+            arguments,
+            caller,
+            resolved_base: None,
+        })),
     };
     questions::put_to_person(
         core,
@@ -783,7 +1102,10 @@ pub(crate) fn propose_external_publish(
 }
 
 /// Non-bypassable draft-first confirmation for `mail_send` (always asked even in YOLO mode).
-/// Displays the opaque account alias and Space scope badge instead of exposing raw account email PII.
+/// Displays the opaque account alias and Space scope badge instead of exposing raw account email
+/// PII, and surfaces full resolved draft recipients (internal vs external), subject, body, and
+/// attachment metadata.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn propose_mail_send(
     core: &Arc<Core>,
     request: &HarnessRequest,
@@ -792,6 +1114,8 @@ pub(crate) fn propose_mail_send(
     arguments: Value,
     caller: Caller,
     candidate: Option<&OutboundCandidate>,
+    account: Option<&super::mail::auth::MailAccount>,
+    resolved_draft: Option<&super::mail::ResolvedMailDraft>,
 ) -> Result<Value, String> {
     let agent_id = request
         .agent_id
@@ -815,54 +1139,167 @@ pub(crate) fn propose_mail_send(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let subject = arguments
+
+    let inline_to = extract_recipient_list(&arguments, "to");
+    let inline_cc = extract_recipient_list(&arguments, "cc");
+    let inline_bcc = extract_recipient_list(&arguments, "bcc");
+    let inline_subject = arguments
         .get("subject")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let body = arguments
+    let inline_body = arguments
         .get("body")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let html = arguments
+        .filter(|s| !s.trim().is_empty());
+    let inline_html = arguments
         .get("html")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let format_list = |key: &str| -> Option<String> {
-        match arguments.get(key) {
-            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
-            Some(Value::Array(arr)) => {
-                let items: Vec<&str> = arr
-                    .iter()
-                    .filter_map(Value::as_str)
+
+    let to = if !inline_to.is_empty() {
+        inline_to
+    } else {
+        resolved_draft.map(|d| d.to.clone()).unwrap_or_default()
+    };
+    let cc = if !inline_cc.is_empty() {
+        inline_cc
+    } else {
+        resolved_draft.map(|d| d.cc.clone()).unwrap_or_default()
+    };
+    let bcc = if !inline_bcc.is_empty() {
+        inline_bcc
+    } else {
+        resolved_draft.map(|d| d.bcc.clone()).unwrap_or_default()
+    };
+    let subject = inline_subject
+        .map(str::to_owned)
+        .or_else(|| {
+            resolved_draft
+                .map(|d| d.subject.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
+    let full_body = inline_body
+        .map(str::to_owned)
+        .or_else(|| inline_html.map(super::mail::sanitize::sanitize_html_to_text))
+        .or_else(|| {
+            resolved_draft
+                .map(|d| d.body.clone())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_default();
+
+    let mut attachments: Vec<ApprovalAttachment> = resolved_draft
+        .map(|d| {
+            d.attachments
+                .iter()
+                .map(|att| ApprovalAttachment {
+                    filename: att.filename.clone(),
+                    content_type: (!att.content_type.is_empty()).then(|| att.content_type.clone()),
+                    size_bytes: Some(att.size_bytes as u64),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if attachments.is_empty() {
+        if let Some(arr) = arguments.get("attachments").and_then(Value::as_array) {
+            for item in arr {
+                let raw_name = item
+                    .as_str()
+                    .or_else(|| item.get("filename").and_then(Value::as_str))
+                    .or_else(|| item.get("name").and_then(Value::as_str))
+                    .or_else(|| item.get("path").and_then(Value::as_str))
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                (!items.is_empty()).then(|| items.join(", "))
+                    .filter(|s| !s.is_empty());
+                let Some(raw) = raw_name else {
+                    continue;
+                };
+                let base = std::path::Path::new(raw)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(raw);
+                if base.is_empty() {
+                    continue;
+                }
+                let obj = item.as_object();
+                attachments.push(ApprovalAttachment {
+                    filename: base.to_owned(),
+                    content_type: obj
+                        .and_then(|o| {
+                            o.get("mimeType")
+                                .or_else(|| o.get("contentType"))
+                                .or_else(|| o.get("content_type"))
+                        })
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    size_bytes: obj
+                        .and_then(|o| {
+                            o.get("sizeBytes")
+                                .or_else(|| o.get("size_bytes"))
+                                .or_else(|| o.get("size"))
+                        })
+                        .and_then(Value::as_u64),
+                });
             }
-            _ => None,
         }
+    }
+
+    let (internal_domains, internal_addresses) = collect_internal_mail_scope(core, account);
+    let recipients = classify_recipients(&to, &cc, &bcc, &internal_domains, &internal_addresses);
+    let tainted_egress = tainted_egress_warning(core, &agent_id);
+    let (body_preview, body_truncated) = if full_body.trim().is_empty() {
+        (None, false)
+    } else {
+        let (preview_str, truncated) =
+            clip_body_preview(&full_body, MAX_APPROVAL_BODY_PREVIEW_BYTES);
+        (Some(preview_str), truncated)
     };
 
-    let taint_state = core.space().taint().state(&agent_id);
-    let tainted_egress = taint_state.read_untrusted;
+    let resolved_base = resolved_draft.map(|d| {
+        let mut base = serde_json::Map::new();
+        if !d.to.is_empty() {
+            base.insert("to".to_owned(), json!(d.to));
+        }
+        if !d.cc.is_empty() {
+            base.insert("cc".to_owned(), json!(d.cc));
+        }
+        if !d.bcc.is_empty() {
+            base.insert("bcc".to_owned(), json!(d.bcc));
+        }
+        if !d.subject.trim().is_empty() {
+            base.insert("subject".to_owned(), json!(d.subject));
+        }
+        if !d.body.trim().is_empty() {
+            base.insert("body".to_owned(), json!(d.body));
+        }
+        if let Some(tid) = &d.thread_id {
+            base.insert("threadId".to_owned(), json!(tid));
+        }
+        if let Some(reply) = &d.in_reply_to {
+            base.insert("inReplyTo".to_owned(), json!(reply));
+        }
+        if let Some(refs) = &d.references {
+            base.insert("references".to_owned(), json!(refs));
+        }
+        Value::Object(base)
+    });
+
+    let is_tainted_egress = tainted_egress.is_some();
     let mut taint_sources = Vec::new();
-    if tainted_egress {
-        taint_sources.extend(taint_state.untrusted_sources.iter().cloned());
-        if taint_state.read_private {
-            for src in &taint_state.private_sources {
-                if !taint_sources.contains(src) {
-                    taint_sources.push(src.clone());
-                }
+    if let Some(taint) = &tainted_egress {
+        taint_sources.extend(taint.untrusted_sources.iter().cloned());
+        for src in &taint.private_sources {
+            if !taint_sources.contains(src) {
+                taint_sources.push(src.clone());
             }
         }
     }
 
     let mut lines = Vec::new();
-    if tainted_egress {
-        lines.push("Warning: Tainted Egress: Verify Recipient & Body".to_owned());
+    if let Some(taint) = &tainted_egress {
+        lines.push(format!("Warning: {} — {}", taint.badge, taint.reason));
         if !taint_sources.is_empty() {
             lines.push(format!(
                 "Taint sources: {}",
@@ -871,77 +1308,92 @@ pub(crate) fn propose_mail_send(
         }
     }
     lines.push(format!("Account: {account_alias} [{space_badge}]"));
-    if let Some(id) = draft_id {
-        lines.push(format!("Draft ID: {id}"));
+    if let Some(line) =
+        format_classified_recipients_line("To", &recipients, ApprovalRecipientRole::To)
+    {
+        lines.push(line);
     }
-    if let Some(to) = format_list("to") {
-        lines.push(format!("To: {}", crate::text::clipped(&to, 160)));
+    if let Some(line) =
+        format_classified_recipients_line("Cc", &recipients, ApprovalRecipientRole::Cc)
+    {
+        lines.push(line);
     }
-    if let Some(cc) = format_list("cc") {
-        lines.push(format!("Cc: {}", crate::text::clipped(&cc, 160)));
+    if let Some(line) =
+        format_classified_recipients_line("Bcc", &recipients, ApprovalRecipientRole::Bcc)
+    {
+        lines.push(line);
     }
-    if let Some(bcc) = format_list("bcc") {
-        lines.push(format!("Bcc: {}", crate::text::clipped(&bcc, 160)));
+    if !subject.is_empty() {
+        lines.push(format!("Subject: {}", crate::text::one_line(&subject)));
     }
-    if let Some(subj) = subject {
-        lines.push(format!(
-            "Subject: {}",
-            crate::text::clipped(&crate::text::one_line(subj), 160)
-        ));
-    }
-    if let Some(Value::Array(atts)) = arguments.get("attachments") {
-        let descriptions: Vec<String> = atts
+    if !attachments.is_empty() {
+        let arg_hashes: Vec<Option<String>> = arguments
+            .get("attachments")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|item| {
+                        item.get("sha256")
+                            .and_then(Value::as_str)
+                            .and_then(|h| h.get(..8))
+                            .filter(|h| !h.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let formatted: Vec<String> = attachments
             .iter()
-            .filter_map(|item| {
-                let raw = item
-                    .as_str()
-                    .or_else(|| item.get("filename").and_then(Value::as_str))
-                    .or_else(|| item.get("path").and_then(Value::as_str))?;
-                let base = std::path::Path::new(raw)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(raw);
-                if base.is_empty() {
-                    return None;
-                }
-                let size = item.get("size").and_then(Value::as_u64);
-                let short_hash = item
-                    .get("sha256")
-                    .and_then(Value::as_str)
-                    .and_then(|h| h.get(..8))
-                    .filter(|h| !h.is_empty());
-                Some(match (size, short_hash) {
-                    (Some(sz), Some(hash)) => {
-                        format!("{base} ({}, sha256:{hash})", format_attachment_size(sz))
+            .enumerate()
+            .map(|(idx, att)| {
+                let hash = arg_hashes.get(idx).and_then(Option::as_deref);
+                match (att.size_bytes, hash) {
+                    (Some(sz), Some(h)) => {
+                        format!("{} ({}, sha256:{h})", att.filename, format_byte_size(sz))
                     }
-                    (Some(sz), None) => format!("{base} ({})", format_attachment_size(sz)),
-                    (None, Some(hash)) => format!("{base} (sha256:{hash})"),
-                    (None, None) => base.to_owned(),
-                })
+                    (Some(sz), None) => format!("{} ({})", att.filename, format_byte_size(sz)),
+                    (None, Some(h)) => format!("{} (sha256:{h})", att.filename),
+                    (None, None) => att.filename.clone(),
+                }
             })
             .collect();
-        if !descriptions.is_empty() {
-            lines.push(format!(
-                "Attachments ({}): {}",
-                descriptions.len(),
-                crate::text::clipped(&descriptions.join(", "), 220)
-            ));
-        }
+        lines.push(format!("Attachments: {}", formatted.join(", ")));
     }
-    if let Some(text) = body {
-        lines.push(format!(
-            "\n{}",
-            crate::text::clipped(&crate::text::one_line(text), 260)
-        ));
-    } else if let Some(html_body) = html {
-        let fallback = super::mail::sanitize::sanitize_html_to_text(html_body);
-        lines.push(format!(
-            "\n[HTML] {}",
-            crate::text::clipped(&crate::text::one_line(&fallback), 250)
-        ));
+    if let Some(preview_body) = &body_preview {
+        lines.push(format!("\n{preview_body}"));
+    } else if draft_id.is_some() && resolved_draft.is_none() {
+        lines.push(
+            "Saved draft contents could not be fetched from the mail provider; review before sending."
+                .to_owned(),
+        );
     }
 
-    let header = if tainted_egress {
+    let account_batch_key = account
+        .map(|a| a.id.as_str())
+        .or_else(|| arguments.get("account").and_then(Value::as_str))
+        .unwrap_or(account_alias);
+    let preview = ApprovalPreview {
+        kind: "mail".to_owned(),
+        account: Some(account_alias.to_owned()),
+        space_badge: Some(space_badge.to_owned()),
+        target: None,
+        subject: (!subject.is_empty()).then_some(subject),
+        body: body_preview,
+        body_truncated,
+        recipients,
+        attachments,
+        tainted_egress,
+        editable_fields: vec![
+            "subject".to_owned(),
+            "body".to_owned(),
+            "to".to_owned(),
+            "cc".to_owned(),
+            "bcc".to_owned(),
+        ],
+        batch_group_key: Some(format!("mail:mail.send:{account_batch_key}")),
+    };
+
+    let header = if is_tainted_egress {
         "Tainted Egress: Verify Recipient & Body".to_owned()
     } else {
         format!("Confirm send email ({account_alias})")
@@ -979,10 +1431,15 @@ pub(crate) fn propose_mail_send(
         args_hash: Some(args_hash),
         budget,
         exact_call_token: Some(exact_call_token),
-        tainted_egress,
+        tainted_egress: is_tainted_egress,
         taint_sources,
+        preview: Some(preview),
         does: vec![Does::Approve, Does::Decline],
-        held: Some(Arc::new(Held { arguments, caller })),
+        held: Some(Arc::new(Held {
+            arguments,
+            caller,
+            resolved_base,
+        })),
     };
     questions::put_to_person(
         core,
@@ -1140,6 +1597,7 @@ pub(crate) fn propose_microsoft_calendar_create(
         args_hash: Some(args_hash),
         budget,
         exact_call_token: Some(exact_call_token),
+        preview: None,
         tainted_egress: false,
         taint_sources: Vec::new(),
         does: vec![Does::Approve, Does::Decline],
@@ -1160,6 +1618,7 @@ pub(crate) fn propose_microsoft_calendar_create(
     ))
 }
 
+#[allow(dead_code)]
 fn format_attachment_size(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
@@ -1169,6 +1628,7 @@ fn format_attachment_size(bytes: u64) -> String {
         format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
     }
 }
+
 
 /// Non-bypassable confirmation for `external_request_create` (always asked even in YOLO mode).
 /// Redacts any passcode value so secrets never appear in the approval card or chat feed.
@@ -1423,6 +1883,27 @@ pub(crate) fn propose_project_apply(
         },
     ];
 
+    let (body, body_truncated) = if diff_lines.is_empty() {
+        (None, false)
+    } else {
+        let (preview_str, truncated) =
+            clip_body_preview(&diff_lines.join("\n"), MAX_APPROVAL_BODY_PREVIEW_BYTES);
+        (Some(preview_str), truncated)
+    };
+    let preview = ApprovalPreview {
+        kind: "project_apply".to_owned(),
+        account: None,
+        space_badge: Some(space_badge.to_owned()),
+        target: None,
+        subject: (!summary.trim().is_empty()).then(|| summary.trim().to_owned()),
+        body,
+        body_truncated,
+        recipients: Vec::new(),
+        attachments: Vec::new(),
+        tainted_egress: tainted_egress_warning(core, &agent_id),
+        editable_fields: Vec::new(),
+        batch_group_key: Some(format!("project:project.apply:t{tier}:{space_badge}")),
+    };
     let exact_call_token = issue_exact_call_token(
         core,
         &agent_id,
@@ -1442,8 +1923,13 @@ pub(crate) fn propose_project_apply(
         exact_call_token: Some(exact_call_token),
         tainted_egress: false,
         taint_sources: Vec::new(),
+        preview: Some(preview),
         does: vec![Does::Approve, Does::Decline],
-        held: Some(Arc::new(Held { arguments, caller })),
+        held: Some(Arc::new(Held {
+            arguments,
+            caller,
+            resolved_base: None,
+        })),
     };
     questions::put_to_person(
         core,
@@ -1541,6 +2027,27 @@ pub(crate) fn propose_org_apply(
         },
     ];
 
+    let (body, body_truncated) = if diff_lines.is_empty() {
+        (None, false)
+    } else {
+        let (preview_str, truncated) =
+            clip_body_preview(&diff_lines.join("\n"), MAX_APPROVAL_BODY_PREVIEW_BYTES);
+        (Some(preview_str), truncated)
+    };
+    let preview = ApprovalPreview {
+        kind: "org_apply".to_owned(),
+        account: None,
+        space_badge: Some(scope_badge.to_owned()),
+        target: None,
+        subject: (!summary.trim().is_empty()).then(|| summary.trim().to_owned()),
+        body,
+        body_truncated,
+        recipients: Vec::new(),
+        attachments: Vec::new(),
+        tainted_egress: tainted_egress_warning(core, &agent_id),
+        editable_fields: Vec::new(),
+        batch_group_key: Some(format!("org:{method}:{scope_badge}")),
+    };
     let exact_call_token =
         issue_exact_call_token(core, &agent_id, "org", method, Some(agent_tool), &arguments)?;
     let approval = Approval {
@@ -1554,8 +2061,13 @@ pub(crate) fn propose_org_apply(
         exact_call_token: Some(exact_call_token),
         tainted_egress: false,
         taint_sources: Vec::new(),
+        preview: Some(preview),
         does: vec![Does::Approve, Does::Decline],
-        held: Some(Arc::new(Held { arguments, caller })),
+        held: Some(Arc::new(Held {
+            arguments,
+            caller,
+            resolved_base: None,
+        })),
     };
     questions::put_to_person(
         core,
@@ -1701,10 +2213,12 @@ pub(crate) async fn propose_push(
         exact_call_token: Some(exact_call_token),
         tainted_egress: false,
         taint_sources: Vec::new(),
+        preview: None,
         does: vec![Does::Approve, Does::Decline],
         held: Some(Arc::new(Held {
             arguments,
             caller: plugins::caller_of(core, &request),
+            resolved_base: None,
         })),
     };
     questions::put_to_person(
@@ -1836,10 +2350,12 @@ pub(crate) fn propose_spawn(
         exact_call_token: Some(exact_call_token),
         tainted_egress: false,
         taint_sources: Vec::new(),
+        preview: None,
         does: vec![Does::Approve, Does::Decline],
         held: Some(Arc::new(Held {
             arguments,
             caller: plugins::caller_of(core, request),
+            resolved_base: None,
         })),
     };
     questions::put_to_person(
@@ -2021,12 +2537,238 @@ fn format_approved_result(done: &Value) -> String {
     }
 }
 
-/// Does what the person picked, answering what the agent is told was done. A free-text reply
-/// without clicking a choice leaves the approval open instead of silently declining it.
+fn format_approved_result_with_edits(done: &Value, edited_fields: &[String]) -> String {
+    let base = format_approved_result(done);
+    if edited_fields.is_empty() {
+        return base;
+    }
+    let summary = edited_fields.join(", ");
+    if let Some(rest) = base.strip_prefix("The person approved it") {
+        format!("The person edited ({summary}) and approved it{rest}")
+    } else {
+        format!("The person edited ({summary}) and approved it. {base}")
+    }
+}
+
+/// Validates and merges inline human edits onto the held arguments before executing an approval.
+/// Enforces an explicit allowlist of editable fields and blocks unauthorized scope escalation
+/// (such as silently adding a brand-new external email domain without explicit confirmation).
+fn apply_approval_edits(
+    core: &Core,
+    approval: &Approval,
+    held: &Held,
+    edits: &ApprovalEdits,
+) -> Result<(Value, Vec<String>), String> {
+    let edited_names = edits.edited_field_names();
+    if edited_names.is_empty() {
+        return Ok((held.arguments.clone(), Vec::new()));
+    }
+    let preview = approval.preview.as_ref().ok_or_else(|| {
+        "This approval does not support inline editing; approve as proposed or decline.".to_owned()
+    })?;
+    if preview.editable_fields.is_empty() {
+        return Err(
+            "This approval does not support inline editing; approve as proposed or decline."
+                .to_owned(),
+        );
+    }
+    for name in &edited_names {
+        if !preview
+            .editable_fields
+            .iter()
+            .any(|allowed| allowed == name)
+        {
+            return Err(format!(
+                "Field `{name}` cannot be edited inline on this approval (editable: {}).",
+                preview.editable_fields.join(", ")
+            ));
+        }
+    }
+
+    if approval.plugin == "mail" && approval.method == "mail.send" {
+        let mut merged = match &held.resolved_base {
+            Some(Value::Object(base)) => base.clone(),
+            _ => serde_json::Map::new(),
+        };
+        if let Value::Object(orig) = &held.arguments {
+            for (k, v) in orig {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        let original_to = extract_recipient_list(&Value::Object(merged.clone()), "to");
+        let original_cc = extract_recipient_list(&Value::Object(merged.clone()), "cc");
+        let original_bcc = extract_recipient_list(&Value::Object(merged.clone()), "bcc");
+
+        if let Some(subj) = edits
+            .subject
+            .as_deref()
+            .or_else(|| edits.fields.get("subject").map(String::as_str))
+        {
+            if subj.trim().is_empty() {
+                return Err("Edited email subject cannot be empty.".to_owned());
+            }
+            merged.insert("subject".to_owned(), Value::String(subj.to_owned()));
+        }
+        if let Some(body) = edits
+            .body
+            .as_deref()
+            .or_else(|| edits.fields.get("body").map(String::as_str))
+        {
+            if body.trim().is_empty() {
+                return Err("Edited email body cannot be empty.".to_owned());
+            }
+            merged.insert("body".to_owned(), Value::String(body.to_owned()));
+        }
+        if let Some(to) = &edits.to {
+            if to.is_empty() {
+                return Err("Edited email must keep at least one `to` recipient.".to_owned());
+            }
+            merged.insert("to".to_owned(), json!(to));
+        }
+        if let Some(cc) = &edits.cc {
+            merged.insert("cc".to_owned(), json!(cc));
+        }
+        if let Some(bcc) = &edits.bcc {
+            merged.insert("bcc".to_owned(), json!(bcc));
+        }
+        for key in edits.fields.keys() {
+            if key != "subject" && key != "body" {
+                return Err(format!(
+                    "Mail field `{key}` must be edited via its structured recipient list."
+                ));
+            }
+        }
+
+        let effective = Value::Object(merged);
+        let edited_to = extract_recipient_list(&effective, "to");
+        let edited_cc = extract_recipient_list(&effective, "cc");
+        let edited_bcc = extract_recipient_list(&effective, "bcc");
+        let edited_subject = effective
+            .get("subject")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let edited_body = effective.get("body").and_then(Value::as_str).unwrap_or("");
+        let outbound_check = super::mail::mime::OutboundMessage {
+            from: None,
+            to: &edited_to,
+            cc: &edited_cc,
+            bcc: &edited_bcc,
+            subject: edited_subject,
+            body: edited_body,
+            in_reply_to: effective.get("inReplyTo").and_then(Value::as_str),
+            references: effective.get("references").and_then(Value::as_str),
+        };
+        let _ = super::mail::mime::build_rfc5322_message(&outbound_check)?;
+
+        // Escalation guard: reject introducing a brand-new external recipient domain on edit
+        // unless the human explicitly confirmed `allowExternalRecipients: true`.
+        let account_ref = effective
+            .get("account")
+            .and_then(Value::as_str)
+            .and_then(|id| {
+                core.mail()
+                    .list_accounts_internal(core)
+                    .into_iter()
+                    .find(|acct| acct.id == id || acct.alias.eq_ignore_ascii_case(id))
+            });
+        let (mut internal_domains, internal_addresses) =
+            collect_internal_mail_scope(core, account_ref.as_ref());
+        let mut original_allowed_domains: HashSet<String> = HashSet::new();
+        if !preview.recipients.is_empty() {
+            for r in &preview.recipients {
+                if let Some(domain) = r.domain.as_ref() {
+                    original_allowed_domains.insert(domain.clone());
+                    if r.scope == ApprovalRecipientScope::Internal {
+                        internal_domains.insert(domain.clone());
+                    }
+                }
+            }
+        } else {
+            for r in classify_recipients(
+                &original_to,
+                &original_cc,
+                &original_bcc,
+                &internal_domains,
+                &internal_addresses,
+            ) {
+                if let Some(domain) = r.domain {
+                    original_allowed_domains.insert(domain);
+                }
+            }
+        }
+        let edited_recipients = classify_recipients(
+            &edited_to,
+            &edited_cc,
+            &edited_bcc,
+            &internal_domains,
+            &internal_addresses,
+        );
+        let mut escalated_domains: Vec<String> = edited_recipients
+            .iter()
+            .filter(|r| r.scope == ApprovalRecipientScope::External)
+            .filter_map(|r| r.domain.as_ref())
+            .filter(|domain| !original_allowed_domains.contains(*domain))
+            .cloned()
+            .collect();
+        escalated_domains.sort();
+        escalated_domains.dedup();
+        if !escalated_domains.is_empty() && !edits.allow_external_recipients {
+            return Err(format!(
+                "Inline edit introduces new external recipient domain(s) ({}) not in the original proposal; confirm external recipients explicitly (`allowExternalRecipients: true`) before sending.",
+                escalated_domains.join(", ")
+            ));
+        }
+
+        return Ok((effective, edited_names));
+    }
+
+    // Generic allowlisted text-field editing (e.g., external publish content/subject/title).
+    if edits.to.is_some() || edits.cc.is_some() || edits.bcc.is_some() {
+        return Err("Recipient list edits are only supported on mail approvals.".to_owned());
+    }
+    let mut effective = held.arguments.clone();
+    let obj = effective
+        .as_object_mut()
+        .ok_or_else(|| "Approval arguments are not an editable object.".to_owned())?;
+    let mut apply_text = |key: &str, value: &str| -> Result<(), String> {
+        if value.contains('\0') {
+            return Err(format!("Edited field `{key}` contains invalid null byte."));
+        }
+        if value.trim().is_empty() {
+            return Err(format!("Edited field `{key}` cannot be empty."));
+        }
+        obj.insert(key.to_owned(), Value::String(value.to_owned()));
+        Ok(())
+    };
+    if let Some(subj) = &edits.subject {
+        apply_text("subject", subj)?;
+    }
+    if let Some(body) = &edits.body {
+        apply_text("body", body)?;
+    }
+    for (key, value) in &edits.fields {
+        apply_text(key, value)?;
+    }
+    Ok((effective, edited_names))
+}
+
+#[cfg(test)]
 pub(crate) async fn settle(
     core: &Arc<Core>,
     approval: &Approval,
     choice: Option<usize>,
+) -> Result<String, String> {
+    settle_with_edits(core, approval, choice, None).await
+}
+
+/// Does what the person picked, answering what the agent is told was done, optionally applying
+/// validated inline human edits (Edit & Approve) before executing the approved action. A free-text
+/// reply without clicking a choice leaves the approval open instead of silently declining it.
+pub(crate) async fn settle_with_edits(
+    core: &Arc<Core>,
+    approval: &Approval,
+    choice: Option<usize>,
+    edited_fields: Option<&ApprovalEdits>,
 ) -> Result<String, String> {
     let Approval {
         plugin,
@@ -2045,6 +2787,10 @@ pub(crate) async fn settle(
     let Some(action) = approval.does.get(picked_idx) else {
         return Err("Invalid approval choice; click one of the offered choices.".to_owned());
     };
+    let has_edits = edited_fields.is_some_and(|edits| !edits.is_empty());
+    if has_edits && !matches!(action, Does::Approve) {
+        return Err("Inline edits can only be submitted when approving an action.".to_owned());
+    }
     let hold_id = budget.as_ref().and_then(|record| record.hold_id.as_deref());
     let _settling = SettlingHoldGuard::enter(hold_id);
     let held = || {
@@ -2056,6 +2802,11 @@ pub(crate) async fn settle(
     match action {
         Does::Approve => {
             let held = held()?;
+            let (effective_arguments, edited_names) = match edited_fields.filter(|e| !e.is_empty())
+            {
+                Some(edits) => apply_approval_edits(core, approval, &held, edits)?,
+                None => (held.arguments.clone(), Vec::new()),
+            };
             let token = approval.exact_call_token.as_ref().ok_or_else(|| {
                 "Approval is missing a host-signed exact-call authorization token; ask the agent to propose the call again.".to_owned()
             })?;
@@ -2070,13 +2821,15 @@ pub(crate) async fn settle(
             core.exact_call_auth()
                 .consume(token, &live_binding)
                 .map_err(|error| format!("Exact-call authorization rejected: {error}"))?;
+            let was_edited = !edited_names.is_empty();
             let done = if plugin == "mail" && method == "mail.send" {
                 as_caller(
                     held.caller.clone(),
-                    super::mail::execute_approved_send(
+                    super::mail::execute_approved_send_with_edit(
                         core,
                         approval.agent_id.as_deref(),
-                        &held.arguments,
+                        &effective_arguments,
+                        was_edited,
                     ),
                 )
                 .await?
@@ -2105,21 +2858,25 @@ pub(crate) async fn settle(
                 let agent_id = approval.agent_id.as_deref().unwrap_or_default();
                 as_caller(
                     held.caller.clone(),
-                    push_approved(core, agent_id, &held.arguments),
+                    push_approved(core, agent_id, &effective_arguments),
                 )
                 .await?
             } else if plugin == "project" && method == "project.apply" {
                 let agent_id = approval.agent_id.as_deref().unwrap_or_default();
                 as_caller(
                     held.caller.clone(),
-                    super::project_mgmt::execute_approved_apply(core, agent_id, &held.arguments),
+                    super::project_mgmt::execute_approved_apply(
+                        core,
+                        agent_id,
+                        &effective_arguments,
+                    ),
                 )
                 .await?
             } else if plugin == "org" && method == "org.apply" {
                 let agent_id = approval.agent_id.as_deref().unwrap_or_default();
                 as_caller(
                     held.caller.clone(),
-                    super::org_ops::execute_approved_apply(core, agent_id, &held.arguments),
+                    super::org_ops::execute_approved_apply(core, agent_id, &effective_arguments),
                 )
                 .await?
             } else if plugin == "org" && method == "org.project.access" {
@@ -2129,20 +2886,20 @@ pub(crate) async fn settle(
                     super::org_ops::execute_approved_project_access_apply(
                         core,
                         agent_id,
-                        &held.arguments,
+                        &effective_arguments,
                     ),
                 )
                 .await?
             } else if plugin == "agent" && method == "agent.spawn" {
                 as_caller(
                     held.caller.clone(),
-                    Box::pin(spawn_approved(core, &held.arguments)),
+                    Box::pin(spawn_approved(core, &effective_arguments)),
                 )
                 .await?
             } else if *direct || agent_tool.is_none() {
                 let done = as_caller(
                     held.caller.clone(),
-                    plugins::call(core, plugin, method, held.arguments.clone()),
+                    plugins::call(core, plugin, method, effective_arguments.clone()),
                 )
                 .await
                 .map_err(|failure| failure.message)?;
@@ -2153,7 +2910,7 @@ pub(crate) async fn settle(
                 let tool_name = agent_tool.as_deref().unwrap_or(method.as_str());
                 as_caller(
                     held.caller.clone(),
-                    plugins::run_agent_tool(core, tool_name, held.arguments.clone()),
+                    plugins::run_agent_tool(core, tool_name, effective_arguments.clone()),
                 )
                 .await?
             };
@@ -2189,9 +2946,9 @@ pub(crate) async fn settle(
                 plugin,
                 method,
                 agent_tool.as_deref(),
-                &held.arguments,
+                &effective_arguments,
             );
-            Ok(format_approved_result(&done))
+            Ok(format_approved_result_with_edits(&done, &edited_names))
         }
         Does::Decline => {
             if let Some(token) = &approval.exact_call_token {
@@ -2204,6 +2961,149 @@ pub(crate) async fn settle(
             Ok("The person turned it down; nothing was done.".to_owned())
         }
     }
+}
+
+/// Atomically pre-validates and resolves a homogeneous set of pending approvals by call IDs.
+/// Every item preserves its own `PersonCall` audit log entry, telemetry, and exact-call token.
+pub(crate) async fn answer_batch(
+    core: &Arc<Core>,
+    peer: &crate::server::access::Peer,
+    params: BatchAnswerCallsParams,
+) -> CoreResult<BatchAnswerCallsResult> {
+    if !super::person_calls::is_client_peer(peer) {
+        return Err(CoreError::from("only a Sikemux client can answer calls"));
+    }
+    if params.ids.is_empty() {
+        return Err(CoreError::from("batch approval needs at least one call id"));
+    }
+    if params.ids.len() > MAX_BATCH_APPROVAL_IDS {
+        return Err(CoreError::from(format!(
+            "batch approval accepts at most {MAX_BATCH_APPROVAL_IDS} calls at once"
+        )));
+    }
+    let mut seen = HashSet::with_capacity(params.ids.len());
+    for id in &params.ids {
+        if id.trim().is_empty() {
+            return Err(CoreError::from("batch approval ids must be non-empty"));
+        }
+        if !seen.insert(id.as_str()) {
+            return Err(CoreError::from(format!(
+                "duplicate call id `{id}` in batch approval"
+            )));
+        }
+    }
+
+    // Pre-flight atomic validation across ALL ids before settling any item.
+    struct ValidatedItem {
+        call_id: String,
+        option_id: String,
+    }
+    let mut expected_group_key: Option<String> = None;
+    let mut validated: Vec<ValidatedItem> = Vec::with_capacity(params.ids.len());
+    for id in &params.ids {
+        let call = super::person_calls::open_call(core, id).ok_or_else(|| {
+            CoreError::from(format!(
+                "batch approval rejected: call `{id}` is not open or no longer exists"
+            ))
+        })?;
+        let question_ids = core.person_calls().questions_of(&call.id);
+        let approval = question_ids
+            .iter()
+            .find_map(|qid| core.harness().questions.approval_of(qid))
+            .ok_or_else(|| {
+                CoreError::from(format!(
+                    "batch approval rejected: call `{id}` is not a pending approval"
+                ))
+            })?;
+        let group_key = approval.batch_group_key();
+        match &expected_group_key {
+            None => expected_group_key = Some(group_key),
+            Some(expected) if expected != &group_key => {
+                return Err(CoreError::from(format!(
+                    "batch approval rejected: calls are not homogeneous (`{expected}` vs `{group_key}`)"
+                )));
+            }
+            Some(_) => {}
+        }
+        if params.decision == BatchApprovalDecision::Approve
+            && approval
+                .preview()
+                .and_then(|p| p.tainted_egress.as_ref())
+                .is_some()
+        {
+            return Err(CoreError::from(format!(
+                "batch approval rejected: call `{id}` carries a tainted-egress warning and must be reviewed individually"
+            )));
+        }
+        let choice_idx = match params.decision {
+            BatchApprovalDecision::Approve => approval.approving(),
+            BatchApprovalDecision::Decline => approval.declining(),
+        }
+        .ok_or_else(|| {
+            CoreError::from(format!(
+                "batch approval rejected: call `{id}` has no matching option for {:?}",
+                params.decision
+            ))
+        })?;
+        let option_id = call
+            .options
+            .get(choice_idx)
+            .map(|opt| opt.id.clone())
+            .ok_or_else(|| {
+                CoreError::from(format!(
+                    "batch approval rejected: call `{id}` option index {choice_idx} is out of bounds"
+                ))
+            })?;
+        validated.push(ValidatedItem {
+            call_id: call.id,
+            option_id,
+        });
+    }
+
+    let mut items = Vec::with_capacity(validated.len());
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    for item in validated {
+        let answer_params = AnswerCallParams {
+            id: item.call_id.clone(),
+            option: Some(item.option_id),
+            note: params.note.clone(),
+            from_push: params.from_push,
+            ..AnswerCallParams::default()
+        };
+        match super::person_calls::answer_and_await(core, peer, answer_params).await {
+            Ok(()) => {
+                succeeded += 1;
+                items.push(BatchAnswerCallItemResult {
+                    id: item.call_id,
+                    ok: true,
+                    error: None,
+                    result: Some(match params.decision {
+                        BatchApprovalDecision::Approve => "approved".to_owned(),
+                        BatchApprovalDecision::Decline => "declined".to_owned(),
+                    }),
+                });
+            }
+            Err(error) => {
+                failed += 1;
+                items.push(BatchAnswerCallItemResult {
+                    id: item.call_id,
+                    ok: false,
+                    error: Some(error.to_string()),
+                    result: None,
+                });
+            }
+        }
+    }
+
+    Ok(BatchAnswerCallsResult {
+        decision: params.decision,
+        batch_group_key: expected_group_key,
+        total: items.len(),
+        succeeded,
+        failed,
+        items,
+    })
 }
 
 #[cfg(test)]
@@ -2259,10 +3159,12 @@ mod tests {
             exact_call_token: None,
             tainted_egress: false,
             taint_sources: Vec::new(),
+            preview: None,
             does: vec![Does::Approve, Does::Decline],
             held: Some(Arc::new(Held {
                 arguments: json!({ "to": "alice@example.com" }),
                 caller: Caller::default(),
+                resolved_base: None,
             })),
         };
         let err = settle(&core, &approval, None).await.unwrap_err();
@@ -2410,10 +3312,12 @@ mod tests {
                 exact_call_token,
                 tainted_egress: false,
                 taint_sources: Vec::new(),
+                preview: None,
                 does: vec![Does::Approve, Does::Decline],
                 held: Some(Arc::new(Held {
                     arguments,
                     caller: Caller::default(),
+                    resolved_base: None,
                 })),
             };
 
@@ -2659,6 +3563,8 @@ mod tests {
             }),
             Caller::default(),
             None,
+            None,
+            None,
         )
         .unwrap();
 
@@ -2785,5 +3691,550 @@ mod tests {
         assert_eq!(parsed["batchUndoToken"], "undo-batch-999");
         assert_eq!(parsed["failed"]["step"], 19);
         assert_eq!(parsed["skipped"][0]["step"], 20);
+    }
+
+    #[test]
+    fn mail_send_approval_resolves_draft_preview_classifies_recipients_and_preserves_full_body() {
+        let core = Core::new(Default::default(), None).unwrap();
+        // Configure an org mail account with company domain `acme.test` and mark the agent
+        // untrusted so we also verify the tainted_egress slot.
+        let account = super::super::mail::auth::MailAccount {
+            id: "acct_org_acme".to_owned(),
+            alias: "acme-ops".to_owned(),
+            space_scope: super::super::mail::auth::MailSpaceScope::Org {
+                org_id: "org_acme".to_owned(),
+            },
+            backend: super::super::mail::auth::MailBackend::Gmail {
+                remote_mcp_server_id: None,
+                vault_entry_id: None,
+            },
+            self_addresses: vec!["ops@acme.test".to_owned()],
+        };
+        core.space()
+            .taint()
+            .mark_untrusted("worker-mail-rich", "mail.read:acme-ops");
+
+        let long_body = format!(
+            "Hi team,\n\n{}\n\nParagraph two with full pricing breakdown and zero truncation.\n\nBest,\nOps",
+            "Detailed clause analysis sentence. ".repeat(14)
+        );
+        assert!(
+            long_body.len() > 400,
+            "test body must exceed legacy 260-char clip"
+        );
+        let resolved = super::super::mail::ResolvedMailDraft {
+            to: vec![
+                "Alice Internal <alice@acme.test>".to_owned(),
+                "Partner Billing <billing@stripe.com>".to_owned(),
+            ],
+            cc: vec!["founder@gmail.com".to_owned()],
+            bcc: vec!["audit@acme.test".to_owned()],
+            subject: "Q4 Renewal & Pricing Addendum".to_owned(),
+            body: long_body.clone(),
+            attachments: vec![
+                super::super::mail::mime::AttachmentMeta {
+                    filename: "renewal-order.pdf".to_owned(),
+                    content_type: "application/pdf".to_owned(),
+                    size_bytes: 24_576,
+                },
+                super::super::mail::mime::AttachmentMeta {
+                    filename: "pricing.csv".to_owned(),
+                    content_type: "text/csv".to_owned(),
+                    size_bytes: 512,
+                },
+            ],
+            thread_id: Some("thr-99".to_owned()),
+            in_reply_to: None,
+            references: None,
+        };
+
+        let req = HarnessRequest {
+            id: "mail-rich-1".into(),
+            project: "/workspace/acme".into(),
+            agent_id: Some("worker-mail-rich".into()),
+            method: "mail.send".into(),
+            params: json!({
+                "account": "acct_org_acme",
+                "draftId": "draft_opaque_999"
+            }),
+        };
+        propose_mail_send(
+            &core,
+            &req,
+            &account.alias,
+            "Org:org_acme",
+            req.params.clone(),
+            Caller::default(),
+            None,
+            Some(&account),
+            Some(&resolved),
+        )
+        .unwrap();
+
+        let calls = core.harness().questions.open_calls_for_test();
+        assert_eq!(calls.len(), 1);
+        let call = &calls[0];
+        assert!(
+            !call.question.contains("Draft ID:"),
+            "approval text must not show opaque Draft ID when draft resolved:\n{}",
+            call.question
+        );
+        assert!(
+            call.question
+                .contains("Paragraph two with full pricing breakdown"),
+            "approval text must not clip body at 260 chars:\n{}",
+            call.question
+        );
+        assert!(call.question.contains("renewal-order.pdf (24.0 KB)"));
+        assert!(call.question.contains("pricing.csv (512 B)"));
+
+        let preview = call
+            .approval_preview
+            .as_ref()
+            .expect("approval_preview must be populated");
+        assert_eq!(preview.kind, "mail");
+        assert_eq!(preview.account.as_deref(), Some("acme-ops"));
+        assert_eq!(
+            preview.subject.as_deref(),
+            Some("Q4 Renewal & Pricing Addendum")
+        );
+        assert_eq!(preview.body.as_deref(), Some(long_body.trim()));
+        assert!(!preview.body_truncated);
+        assert_eq!(preview.attachments.len(), 2);
+        assert_eq!(preview.attachments[0].filename, "renewal-order.pdf");
+        assert_eq!(preview.attachments[0].size_bytes, Some(24_576));
+        assert_eq!(preview.attachments[1].filename, "pricing.csv");
+        assert_eq!(preview.attachments[1].size_bytes, Some(512));
+
+        // Verify internal vs external recipient classification (consumer gmail.com stays External).
+        assert_eq!(preview.recipients.len(), 4);
+        assert_eq!(preview.recipients[0].address, "alice@acme.test");
+        assert_eq!(preview.recipients[0].role, ApprovalRecipientRole::To);
+        assert_eq!(
+            preview.recipients[0].scope,
+            ApprovalRecipientScope::Internal
+        );
+        assert_eq!(preview.recipients[1].address, "billing@stripe.com");
+        assert_eq!(preview.recipients[1].role, ApprovalRecipientRole::To);
+        assert_eq!(
+            preview.recipients[1].scope,
+            ApprovalRecipientScope::External
+        );
+        assert_eq!(preview.recipients[2].address, "founder@gmail.com");
+        assert_eq!(preview.recipients[2].role, ApprovalRecipientRole::Cc);
+        assert_eq!(
+            preview.recipients[2].scope,
+            ApprovalRecipientScope::External
+        );
+        assert_eq!(preview.recipients[3].address, "audit@acme.test");
+        assert_eq!(preview.recipients[3].role, ApprovalRecipientRole::Bcc);
+        assert_eq!(
+            preview.recipients[3].scope,
+            ApprovalRecipientScope::Internal
+        );
+
+        assert!(
+            preview.tainted_egress.is_some(),
+            "tainted session must populate tainted_egress warning slot"
+        );
+        assert_eq!(
+            preview.editable_fields,
+            vec!["subject", "body", "to", "cc", "bcc"]
+        );
+        assert_eq!(
+            preview.batch_group_key.as_deref(),
+            Some("mail:mail.send:acct_org_acme")
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_and_approve_validates_fields_blocks_escalation_and_consumes_exact_token() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let account = super::super::mail::auth::MailAccount {
+            id: "acct_internal".to_owned(),
+            alias: "team".to_owned(),
+            space_scope: super::super::mail::auth::MailSpaceScope::Org {
+                org_id: "org_acme".to_owned(),
+            },
+            backend: super::super::mail::auth::MailBackend::Gmail {
+                remote_mcp_server_id: None,
+                vault_entry_id: None,
+            },
+            self_addresses: vec!["ops@acme.test".to_owned()],
+        };
+        let resolved = super::super::mail::ResolvedMailDraft {
+            to: vec!["teammate@acme.test".to_owned()],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: "Internal draft".to_owned(),
+            body: "Original body".to_owned(),
+            attachments: Vec::new(),
+            thread_id: Some("thr-1".to_owned()),
+            in_reply_to: None,
+            references: None,
+        };
+        let req = HarnessRequest {
+            id: "mail-edit-1".into(),
+            project: "/workspace/acme".into(),
+            agent_id: Some("worker-edit".into()),
+            method: "mail.send".into(),
+            params: json!({
+                "account": "acct_internal",
+                "draftId": "draft_edit_1"
+            }),
+        };
+        propose_mail_send(
+            &core,
+            &req,
+            "team",
+            "Org:org_acme",
+            req.params.clone(),
+            Caller::default(),
+            None,
+            Some(&account),
+            Some(&resolved),
+        )
+        .unwrap();
+
+        let qid = core
+            .harness()
+            .questions
+            .open_ids()
+            .into_iter()
+            .next()
+            .unwrap();
+        let approval = core.harness().questions.approval_of(&qid).unwrap();
+        let held = approval.held.as_ref().unwrap();
+
+        // 1. Valid inline edit of subject + body preserves draft `to` and `draftId`.
+        let valid_edits = ApprovalEdits {
+            subject: Some("Updated subject".to_owned()),
+            body: Some("Updated body copy.".to_owned()),
+            ..ApprovalEdits::default()
+        };
+        let (effective, edited_names) =
+            apply_approval_edits(&core, &approval, held, &valid_edits).unwrap();
+        assert_eq!(edited_names, vec!["subject", "body"]);
+        assert_eq!(effective["subject"], "Updated subject");
+        assert_eq!(effective["body"], "Updated body copy.");
+        assert_eq!(effective["to"], json!(["teammate@acme.test"]));
+        assert_eq!(effective["draftId"], "draft_edit_1");
+        assert_eq!(effective["account"], "acct_internal");
+
+        // 2. Disallowed field edit (e.g. trying to overwrite `draftId` or `account`) is rejected.
+        let mut forbidden_fields = std::collections::BTreeMap::new();
+        forbidden_fields.insert("draftId".to_owned(), "evil_draft".to_owned());
+        let bad_field = ApprovalEdits {
+            fields: forbidden_fields,
+            ..ApprovalEdits::default()
+        };
+        let err = apply_approval_edits(&core, &approval, held, &bad_field).unwrap_err();
+        assert!(err.contains("cannot be edited inline"));
+
+        // 3. CRLF header injection on edited subject is rejected.
+        let crlf_edit = ApprovalEdits {
+            subject: Some("Hi\r\nBcc: attacker@evil.test".to_owned()),
+            ..ApprovalEdits::default()
+        };
+        assert!(apply_approval_edits(&core, &approval, held, &crlf_edit).is_err());
+
+        // 4. Unauthorized escalation: adding an external recipient domain without confirmation fails.
+        let escalate_edit = ApprovalEdits {
+            to: Some(vec![
+                "teammate@acme.test".to_owned(),
+                "outsider@evil.test".to_owned(),
+            ]),
+            allow_external_recipients: false,
+            ..ApprovalEdits::default()
+        };
+        let err = apply_approval_edits(&core, &approval, held, &escalate_edit).unwrap_err();
+        assert!(err.contains("evil.test"));
+        assert!(err.contains("allowExternalRecipients"));
+
+        // Explicit external-recipient confirmation allows the edited external address.
+        let confirmed_external = ApprovalEdits {
+            allow_external_recipients: true,
+            ..escalate_edit
+        };
+        let (effective_ext, _) =
+            apply_approval_edits(&core, &approval, held, &confirmed_external).unwrap();
+        assert_eq!(
+            effective_ext["to"],
+            json!(["teammate@acme.test", "outsider@evil.test"])
+        );
+
+        // 5. Submitting edits together with Decline is rejected without consuming the token.
+        let decline_with_edit = settle_with_edits(&core, &approval, Some(1), Some(&valid_edits))
+            .await
+            .unwrap_err();
+        assert!(decline_with_edit.contains("only be submitted when approving"));
+        assert_eq!(core.exact_call_auth().active_grant_count(), 1);
+
+        // 6. Editable external_publish approval supports text edits, blocks non-editable target.
+        let pub_req = HarnessRequest {
+            id: "pub-edit-1".into(),
+            project: "/workspace/acme".into(),
+            agent_id: Some("worker-pub-edit".into()),
+            method: "plugins.call".into(),
+            params: json!({}),
+        };
+        propose_external_publish(
+            &core,
+            &pub_req,
+            "slack_post",
+            json!({ "channel": "#announcements", "text": "Draft post" }),
+            Caller::default(),
+            None,
+        )
+        .unwrap();
+        let pub_qid = core
+            .harness()
+            .questions
+            .open_ids()
+            .into_iter()
+            .find(|id| id != &qid)
+            .unwrap();
+        let pub_approval = core.harness().questions.approval_of(&pub_qid).unwrap();
+        let pub_held = pub_approval.held.as_ref().unwrap();
+        let mut text_edit = std::collections::BTreeMap::new();
+        text_edit.insert("text".to_owned(), "Edited final post".to_owned());
+        let (pub_effective, pub_names) = apply_approval_edits(
+            &core,
+            &pub_approval,
+            pub_held,
+            &ApprovalEdits {
+                fields: text_edit,
+                ..ApprovalEdits::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(pub_names, vec!["text"]);
+        assert_eq!(pub_effective["text"], "Edited final post");
+        assert_eq!(pub_effective["channel"], "#announcements");
+
+        let mut target_edit = std::collections::BTreeMap::new();
+        target_edit.insert("channel".to_owned(), "#other".to_owned());
+        assert!(apply_approval_edits(
+            &core,
+            &pub_approval,
+            pub_held,
+            &ApprovalEdits {
+                fields: target_edit,
+                ..ApprovalEdits::default()
+            },
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn batch_approval_resolves_homogeneous_set_atomically_and_rejects_heterogeneous_or_tainted(
+    ) {
+        use crate::server::workspace::{
+            add_project, new_agent, AddProjectParams, AddProjectParamsExt,
+        };
+        use crate::server::workspace_state::WorkspaceParts;
+        use sikemux_wire::protocol::PermissionMode;
+
+        let core = Core::new(Default::default(), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let project = add_project(&core, AddProjectParams::at(dir.path().to_owned()))
+            .await
+            .unwrap();
+        let folder = project.path.to_string_lossy().into_owned();
+        for agent_id in [
+            "worker-hr-1",
+            "worker-hr-2",
+            "worker-hr-3",
+            "worker-hr-4",
+            "worker-hr-5",
+            "worker-mail-other",
+            "worker-hr-tainted",
+        ] {
+            core.workspaces()
+                .put_agent(new_agent(
+                    agent_id.to_owned(),
+                    "claude".to_owned(),
+                    project.id.clone(),
+                    project.path.clone(),
+                    PermissionMode::default(),
+                ))
+                .unwrap();
+        }
+        let peer = crate::server::access::Peer::App;
+
+        // Propose 5 homogeneous hire-invite org.apply approvals.
+        let mut hire_call_ids = Vec::new();
+        for idx in 1..=5 {
+            let req = HarnessRequest {
+                id: format!("hire-{idx}"),
+                project: folder.clone(),
+                agent_id: Some(format!("worker-hr-{idx}")),
+                method: "org.apply".into(),
+                params: json!({ "invite": format!("hire{idx}@acme.test") }),
+            };
+            propose_org_apply(
+                &core,
+                &req,
+                "org.apply",
+                "org_apply",
+                "Org: NODELIKE",
+                &format!("Invite hire #{idx}"),
+                1,
+                &[format!("+ invite hire{idx}@acme.test as member")],
+                &[],
+                json!({ "planId": format!("plan-hire-{idx}") }),
+                Caller::default(),
+            )
+            .unwrap();
+        }
+        super::questions::settle(&core);
+        let open_calls = |core: &Core| -> Vec<sikemux_view::calls::PersonCall> {
+            core.person_calls()
+                .shown()
+                .into_iter()
+                .filter(|c| c.state == sikemux_view::calls::CallState::Open)
+                .collect()
+        };
+        for call in open_calls(&core) {
+            hire_call_ids.push(call.id);
+        }
+        assert_eq!(hire_call_ids.len(), 5);
+
+        // Also propose 1 mail approval (different batch_group_key) and 1 tainted org approval.
+        let mail_req = HarnessRequest {
+            id: "mail-other".into(),
+            project: folder.clone(),
+            agent_id: Some("worker-mail-other".into()),
+            method: "mail.send".into(),
+            params: json!({
+                "account": "acct_1",
+                "to": ["partner@example.com"],
+                "subject": "Hi",
+                "body": "Hello"
+            }),
+        };
+        propose_mail_send(
+            &core,
+            &mail_req,
+            "work",
+            "Org: NODELIKE",
+            mail_req.params.clone(),
+            Caller::default(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        super::questions::settle(&core);
+        let mail_call_id = open_calls(&core)
+            .into_iter()
+            .find(|c| !hire_call_ids.contains(&c.id))
+            .unwrap()
+            .id;
+
+        // 1. Heterogeneous batch (org.apply + mail.send) must fail atomically BEFORE settling any item.
+        let mixed = answer_batch(
+            &core,
+            &peer,
+            BatchAnswerCallsParams {
+                ids: vec![hire_call_ids[0].clone(), mail_call_id.clone()],
+                decision: BatchApprovalDecision::Decline,
+                note: None,
+                from_push: false,
+            },
+        )
+        .await;
+        assert!(
+            mixed
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.to_string().contains("not homogeneous")),
+            "expected homogeneity error, got {mixed:?}"
+        );
+        assert_eq!(open_calls(&core).len(), 6);
+
+        // 2. Tainted item in a homogeneous batch must block BatchApprovalDecision::Approve atomically.
+        core.space()
+            .taint()
+            .mark_untrusted("worker-hr-tainted", "mail.read:inbox");
+        let tainted_req = HarnessRequest {
+            id: "hire-tainted".into(),
+            project: folder.clone(),
+            agent_id: Some("worker-hr-tainted".into()),
+            method: "org.apply".into(),
+            params: json!({ "invite": "tainted@acme.test" }),
+        };
+        propose_org_apply(
+            &core,
+            &tainted_req,
+            "org.apply",
+            "org_apply",
+            "Org: NODELIKE",
+            "Invite tainted",
+            1,
+            &["+ invite tainted@acme.test".into()],
+            &[],
+            json!({ "planId": "plan-tainted" }),
+            Caller::default(),
+        )
+        .unwrap();
+        super::questions::settle(&core);
+        let tainted_call_id = open_calls(&core)
+            .into_iter()
+            .find(|c| !hire_call_ids.contains(&c.id) && c.id != mail_call_id)
+            .unwrap()
+            .id;
+        let tainted_batch = answer_batch(
+            &core,
+            &peer,
+            BatchAnswerCallsParams {
+                ids: vec![hire_call_ids[0].clone(), tainted_call_id.clone()],
+                decision: BatchApprovalDecision::Approve,
+                note: None,
+                from_push: false,
+            },
+        )
+        .await;
+        assert!(
+            tainted_batch
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.to_string().contains("tainted-egress")),
+            "expected tainted-egress rejection, got {tainted_batch:?}"
+        );
+        assert_eq!(open_calls(&core).len(), 7);
+
+        // 3. Homogeneous batch of 5 hire approvals resolves all 5 atomically with per-item results
+        // and preserves individual audit logs.
+        let batch_result = answer_batch(
+            &core,
+            &peer,
+            BatchAnswerCallsParams {
+                ids: hire_call_ids.clone(),
+                decision: BatchApprovalDecision::Decline,
+                note: Some("Batch reviewed".to_owned()),
+                from_push: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(batch_result.decision, BatchApprovalDecision::Decline);
+        assert_eq!(
+            batch_result.batch_group_key.as_deref(),
+            Some("org:org.apply:Org: NODELIKE")
+        );
+        assert_eq!(batch_result.total, 5);
+        assert_eq!(batch_result.succeeded, 5);
+        assert_eq!(batch_result.failed, 0);
+        assert!(batch_result.items.iter().all(|item| item.ok));
+
+        // Only mail_call_id and tainted_call_id remain open; all 5 hire calls are recorded as answered.
+        let remaining_open: HashSet<String> = open_calls(&core).into_iter().map(|c| c.id).collect();
+        assert_eq!(remaining_open.len(), 2);
+        assert!(remaining_open.contains(&mail_call_id));
+        assert!(remaining_open.contains(&tainted_call_id));
+        for id in &hire_call_ids {
+            assert!(!remaining_open.contains(id));
+        }
     }
 }

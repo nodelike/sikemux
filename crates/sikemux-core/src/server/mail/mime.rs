@@ -68,6 +68,8 @@ pub(crate) struct ParsedMessage {
     pub(crate) message_id: Option<String>,
     pub(crate) from: String,
     pub(crate) to: String,
+    pub(crate) cc: String,
+    pub(crate) bcc: String,
     pub(crate) subject: String,
     pub(crate) date: Option<String>,
     pub(crate) body_text: String,
@@ -135,6 +137,8 @@ pub(crate) fn parse_raw_message(raw: &[u8]) -> ParsedMessage {
         message_id: headers.first("Message-ID").map(normalize_message_id),
         from: strip_invisible_unicode(headers.first("From").unwrap_or("")),
         to: strip_invisible_unicode(headers.first("To").unwrap_or("")),
+        cc: strip_invisible_unicode(headers.first("Cc").unwrap_or("")),
+        bcc: strip_invisible_unicode(headers.first("Bcc").unwrap_or("")),
         subject: strip_invisible_unicode(headers.first("Subject").unwrap_or("")),
         date: headers.first("Date").map(str::to_owned),
         headers,
@@ -173,6 +177,44 @@ pub(crate) fn extract_email_address(header_value: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Splits a comma-separated RFC 5322 address list while ignoring commas inside quoted display names.
+pub(crate) fn split_address_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut escape = false;
+    for ch in raw.chars() {
+        if escape {
+            cur.push(ch);
+            escape = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => {
+                cur.push(ch);
+                escape = true;
+            }
+            '"' => {
+                in_quotes = !in_quotes;
+                cur.push(ch);
+            }
+            ',' if !in_quotes => {
+                let item = cur.trim();
+                if !item.is_empty() {
+                    out.push(item.to_owned());
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let item = cur.trim();
+    if !item.is_empty() {
+        out.push(item.to_owned());
+    }
+    out
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {

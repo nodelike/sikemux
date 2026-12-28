@@ -2088,3 +2088,194 @@ async fn wait_chaser_is_host_local_not_replicable_and_excluded_from_board_trigge
         "dispatch::record must not serialize HostLocal wait_chaser triggers"
     );
 }
+
+#[tokio::test]
+async fn external_waits_projects_mail_and_webhook_triggers_into_work_with_and_clean_state() {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    use crate::server::workspace::{add_project, new_agent, AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::ServerCore;
+    use sikemux_board::server::board::work::{work_stream, WorkFoldContext};
+    use sikemux_board::server::board::{add_card, Adding, By};
+    use sikemux_view::work::{WorkLifecycle, WorkState, WorkWithKind};
+    use sikemux_wire::protocol::PermissionMode;
+
+    let core = Arc::new(Core::new(Default::default(), None).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let project = add_project(&core, AddProjectParams::at(dir.path().to_owned()))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+
+    for agent_id in ["agent-chief", "worker-mail", "worker-hook"] {
+        core.workspaces()
+            .put_agent(new_agent(
+                agent_id.to_owned(),
+                "claude".to_owned(),
+                project.id.clone(),
+                project.path.clone(),
+                PermissionMode::default(),
+            ))
+            .unwrap();
+    }
+    core.workspaces()
+        .set_chief(&project.id, "agent-chief", 1)
+        .unwrap();
+    core.names().pin(HashSet::from([
+        "agent-chief".to_owned(),
+        "worker-mail".to_owned(),
+        "worker-hook".to_owned(),
+    ]));
+
+    let (mail_card_id, _) = add_card(
+        &core,
+        &folder,
+        &By::Person,
+        Adding {
+            title: "Follow up on Stripe invoice dispute".to_owned(),
+            ..Adding::default()
+        },
+        Some("worker-mail"),
+    )
+    .unwrap();
+    let (hook_card_id, _) = add_card(
+        &core,
+        &folder,
+        &By::Person,
+        Adding {
+            title: "Sync Linear milestone approval".to_owned(),
+            ..Adding::default()
+        },
+        Some("worker-hook"),
+    )
+    .unwrap();
+    let (standing_card_id, _) = add_card(
+        &core,
+        &folder,
+        &By::Person,
+        Adding {
+            title: "Standing inbox monitor".to_owned(),
+            lifecycle: WorkLifecycle::Standing,
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+
+    core.triggers().state.locked().triggers = vec![
+        // Active Mail wait on worker-mail watching stripe.com + alice@stripe.com -> projected with
+        // clean brand party/icon and ZERO raw email PII.
+        trigger(
+            9101,
+            json!({ "kind": "mail", "account": "work", "summary": "from:alice@stripe.com" }),
+            json!({
+                "agentId": "worker-mail",
+                "title": "Reply from alice@stripe.com",
+                "mail": {
+                    "spec": {
+                        "account": "acct_work",
+                        "from": ["alice@stripe.com"],
+                        "domains": ["stripe.com"]
+                    },
+                    "accountAlias": "work"
+                }
+            }),
+        ),
+        // Active Webhook wait attached to finite card hook_card_id with Linear header filter.
+        trigger(
+            9102,
+            json!({ "kind": "webhook", "url": "https://hooks.internal/linear" }),
+            json!({
+                "agentId": "worker-hook",
+                "workId": hook_card_id,
+                "workProject": folder,
+                "title": "Linear approval webhook",
+                "hookId": "h-linear",
+                "webhookFilter": { "header.x-linear-event": "Issue" }
+            }),
+        ),
+        // Standing-card webhook -> MUST remain excluded.
+        trigger(
+            9103,
+            json!({ "kind": "webhook", "url": "https://hooks.internal/standing" }),
+            json!({
+                "agentId": "",
+                "workId": standing_card_id,
+                "workProject": folder,
+                "title": "Standing webhook",
+                "hookId": "h-standing"
+            }),
+        ),
+        // Standing @Chief mail trigger -> MUST remain excluded.
+        trigger(
+            9104,
+            json!({ "kind": "mail", "account": "work", "summary": "all mail" }),
+            json!({
+                "agentId": "agent-chief",
+                "title": "Chief inbox triage",
+                "mail": {
+                    "spec": { "account": "acct_work" },
+                    "accountAlias": "work"
+                }
+            }),
+        ),
+    ];
+
+    let waits = external_waits(&core, &folder);
+    let ids: Vec<u64> = waits.iter().map(|w| w.id).collect();
+    assert_eq!(ids, vec![9101, 9102]);
+
+    let mail_wait = waits.iter().find(|w| w.id == 9101).unwrap();
+    assert!(mail_wait.can_check_now);
+    assert_eq!(mail_wait.external_party.as_deref(), Some("Stripe"));
+    assert_eq!(mail_wait.domain.as_deref(), Some("stripe.com"));
+    assert_eq!(mail_wait.icon_key.as_deref(), Some("stripe"));
+    assert!(
+        !mail_wait.label.contains("alice@stripe.com"),
+        "Work external wait label must never expose raw email PII: {}",
+        mail_wait.label
+    );
+
+    let hook_wait = waits.iter().find(|w| w.id == 9102).unwrap();
+    assert!(!hook_wait.can_check_now);
+    assert_eq!(hook_wait.card_id, Some(hook_card_id));
+    assert_eq!(hook_wait.external_party.as_deref(), Some("Linear"));
+    assert_eq!(hook_wait.icon_key.as_deref(), Some("linear"));
+
+    // Fold into WorkStreamView and verify Work `With` + icon and clean STATE label (Decision #1031 / #1032).
+    let view = work_stream(
+        &core,
+        &folder,
+        WorkFoldContext {
+            now_ms: 1_700_000_000_000,
+            external_triggers: waits,
+            ..WorkFoldContext::default()
+        },
+    );
+
+    let mail_item = view.find(&format!("task:{mail_card_id}")).unwrap();
+    assert_eq!(mail_item.state, WorkState::WithOthers);
+    assert_eq!(mail_item.state.clean_label(), "Waiting");
+    let mail_with = mail_item.with.as_ref().expect("mail Work `With` populated");
+    assert_eq!(mail_with.kind, WorkWithKind::External);
+    assert_eq!(mail_with.label, "Stripe");
+    assert_eq!(mail_with.icon_key.as_deref(), Some("stripe"));
+    assert_eq!(mail_with.domain.as_deref(), Some("stripe.com"));
+
+    let hook_item = view.find(&format!("task:{hook_card_id}")).unwrap();
+    assert_eq!(hook_item.state, WorkState::WithOthers);
+    assert_eq!(hook_item.state.clean_label(), "Waiting");
+    let hook_with = hook_item
+        .with
+        .as_ref()
+        .expect("webhook Work `With` populated");
+    assert_eq!(hook_with.kind, WorkWithKind::External);
+    assert_eq!(hook_with.label, "Linear");
+    assert_eq!(hook_with.icon_key.as_deref(), Some("linear"));
+
+    // `check_now` wakes active mail triggers and returns false for passive webhooks.
+    assert!(check_now(&core, 9101).await);
+    assert!(!check_now(&core, 9102).await);
+}
