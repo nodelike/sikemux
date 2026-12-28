@@ -642,7 +642,8 @@ impl Teammates {
             from: from.clone(),
             to: status.core_id,
             caps: vec![CAP_A2A.into()],
-            revocation_epoch: 0,
+            // The epoch the recorded catalogs are on; an older ticket reads as revoked.
+            revocation_epoch: 1,
             issued_at: now,
             expires_at: now + 300,
             signature: String::new(),

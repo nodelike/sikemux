@@ -13,6 +13,8 @@ chat Rimuru
 title "Checkout layout"
 say "Build the new checkout form."
 settle 3
+org-catalog org-projects.json
+settle 4
 core shareProject {"project":"$project","org":"org_acme"}
 settle 4
 trust Maya active
