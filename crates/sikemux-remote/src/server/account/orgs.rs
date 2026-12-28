@@ -990,6 +990,7 @@ pub async fn read_on(core: &Core, server: &ServerContext) -> Option<FreshOrgs> {
     };
     let Ok(answer) = host_send_any_on(server, Method::GET, PATH, None).await else {
         server.account.set_orgs_policy_reachable(false);
+        (core.remote_above().autonomy_policies_changed)(core);
         core.vault().orgs().wake();
         return None;
     };
@@ -1004,21 +1005,25 @@ pub async fn read_on(core: &Core, server: &ServerContext) -> Option<FreshOrgs> {
             server.account.set_autonomy_policies(HashMap::new());
             server.account.set_orgs_policy_reachable(true);
             server.account.set_orgs_policy_corrupt(false);
+            (core.remote_above().autonomy_policies_changed)(core);
             None
         }
         status if status.is_success() => {
             let Ok(bytes) = answer.bytes().await else {
                 server.account.set_orgs_policy_reachable(false);
+                (core.remote_above().autonomy_policies_changed)(core);
                 core.vault().orgs().wake();
                 return None;
             };
             let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
                 server.account.set_orgs_policy_reachable(false);
+                (core.remote_above().autonomy_policies_changed)(core);
                 core.vault().orgs().wake();
                 return None;
             };
             let Ok(parsed) = serde_json::from_value::<OrgMemberships>(raw.clone()) else {
                 server.account.set_orgs_policy_reachable(false);
+                (core.remote_above().autonomy_policies_changed)(core);
                 core.vault().orgs().wake();
                 return None;
             };
@@ -1033,6 +1038,7 @@ pub async fn read_on(core: &Core, server: &ServerContext) -> Option<FreshOrgs> {
             server.account.set_autonomy_policies(policy_map);
             server.account.set_orgs_policy_reachable(true);
             server.account.set_orgs_policy_corrupt(false);
+            (core.remote_above().autonomy_policies_changed)(core);
 
             let orgs_bytes = serde_json::to_vec(&KeptOrgsFile {
                 user_id: user_id.clone(),
@@ -1069,6 +1075,7 @@ pub async fn read_on(core: &Core, server: &ServerContext) -> Option<FreshOrgs> {
                 super::show_on(core, server).await;
             }
             server.account.set_orgs_policy_reachable(false);
+            (core.remote_above().autonomy_policies_changed)(core);
             core.vault().orgs().wake();
             return None;
         }

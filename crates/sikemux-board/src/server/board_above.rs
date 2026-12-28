@@ -19,7 +19,7 @@ pub type RecordAct = fn(&Arc<Core>, &str, &str, Value) -> Option<Result<Value, S
 /// Clamps a board-launched agent's permission mode under the project's org policy and
 /// Viewer/inactive link guard, returning `(clamped_mode, optional_notice)`.
 pub type EnforceLaunchMode =
-    fn(&Core, Option<&str>, &Path, PermissionMode) -> (PermissionMode, Option<Value>);
+    fn(&Core, Option<&str>, &Path, PermissionMode, &str) -> (PermissionMode, Option<Value>);
 
 type Doing<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// A note on its way to an agent: what the agent's side answered, or why it could not be given.

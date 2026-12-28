@@ -778,6 +778,10 @@ pub fn update_agent(core: &Core, params: UpdateAgentParams) -> CoreResult<Worksp
     if own_look && core.workspaces().is_chief(&params.agent_id) {
         return Err("@Chief keeps its title and mark".into());
     }
+    if let Some(mode) = params.patch.permission_mode {
+        (core.workspace_above().enforce_permission_mode_switch)(core, &params.agent_id, mode)
+            .map_err(crate::server::CoreError::from)?;
+    }
     core.workspaces()
         .edit_agent(&params.agent_id, |agent| params.patch.apply(agent))
 }

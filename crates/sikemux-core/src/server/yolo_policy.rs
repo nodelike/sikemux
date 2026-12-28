@@ -3,14 +3,18 @@
 
 use std::path::{Path, PathBuf};
 
+use serde_json::json;
+use sikemux_chat::server::chat::ChatCommand;
 use sikemux_drivers::policy::{
     self, A2ATrustCeiling, ActionScope, AutoModePolicy, EgressMode, InsightSharingLevel,
     OrgAutonomyPolicy, PolicyIntegrityFailure, ShellRiskCap, YoloDecision, YoloMode,
 };
-use sikemux_view::org_catalog::{OrgSyncState, ProjectExecutionPolicy};
+use sikemux_fold::ChatEventKind;
+use sikemux_view::org_catalog::{OrgSyncState, PermissionPolicyLock, ProjectExecutionPolicy};
 use sikemux_wire::protocol::PermissionMode;
 
 use super::account::PolicyVerification;
+use super::changed::{ChangedCore, What};
 use super::chat_state::ChatParts;
 use super::parts::Parts;
 use super::remote_state::RemoteParts;
@@ -379,8 +383,9 @@ pub(crate) fn enforce_launch(
     core: &Core,
     cwd: &Path,
     mode: PermissionMode,
+    provider: &str,
 ) -> (PermissionMode, Option<String>) {
-    enforce_launch_for_project(core, None, cwd, mode)
+    enforce_launch_for_project(core, None, cwd, mode, provider)
 }
 
 /// Like [`enforce_launch`], also checking `project_key` (path or canonical project ID) first
@@ -390,9 +395,13 @@ pub(crate) fn enforce_launch_for_project(
     project_key: Option<&str>,
     cwd: &Path,
     mode: PermissionMode,
+    provider: &str,
 ) -> (PermissionMode, Option<String>) {
     let active = resolve_for_project_or_cwd(core, project_key, cwd);
-    let (mut clamped, mut reason) = policy::evaluate_launch_mode(active.as_ref(), mode);
+    let supports_auto =
+        sikemux_agents::agent_catalog::agent(provider).is_some_and(|agent| agent.auto);
+    let (mut clamped, mut reason) =
+        policy::evaluate_launch_mode(active.as_ref(), mode, supports_auto);
     if clamped > PermissionMode::WorkspaceWrite {
         if let Some(org_reason) = org_project_clamp_reason(core, project_key, cwd) {
             eprintln!(
@@ -405,6 +414,183 @@ pub(crate) fn enforce_launch_for_project(
         }
     }
     (clamped, reason)
+}
+
+/// Computes the additive org/project permission policy lock state broadcast on `ChatHead` and
+/// `ProjectInfo`, or `None` when no autonomous modes are locked and policy is verified.
+pub(crate) fn permission_policy_lock(
+    core: &Core,
+    project_key: Option<&str>,
+    cwd: &Path,
+) -> Option<PermissionPolicyLock> {
+    let active = resolve_for_project_or_cwd(core, project_key, cwd);
+    let org_clamp = org_project_clamp_reason(core, project_key, cwd);
+    let org_name = active
+        .as_ref()
+        .and_then(|p| p.org_name.clone())
+        .or_else(|| {
+            project_key
+                .and_then(|key| core.workspaces().project_by_path_or_id(key))
+                .or_else(|| {
+                    let from_cwd = core.workspaces().project_of(cwd);
+                    core.workspaces().project_by_path_or_id(&from_cwd)
+                })
+                .and_then(|project| project.org_project)
+                .and_then(|link| org_display_name(core, &link.org_id))
+        })
+        .or_else(|| {
+            resolve_org_id_for_project_or_cwd(core, project_key, cwd)
+                .and_then(|org_id| org_display_name(core, &org_id))
+        });
+
+    let fail_closed_reason = active
+        .as_ref()
+        .and_then(OrgAutonomyPolicy::fail_closed_reason);
+    let unchecked = fail_closed_reason.is_some();
+    if unchecked || org_clamp.is_some() {
+        return Some(PermissionPolicyLock {
+            max_mode: PermissionMode::WorkspaceWrite,
+            locked_modes: vec![PermissionMode::Auto, PermissionMode::Bypass],
+            reason: fail_closed_reason.or(org_clamp),
+            org_name,
+            unchecked,
+        });
+    }
+
+    let policy = active.as_ref()?;
+    let auto_decision = policy::evaluate_mode_switch(Some(policy), PermissionMode::Auto);
+    let bypass_decision = policy::evaluate_mode_switch(Some(policy), PermissionMode::Bypass);
+    let mut locked_modes = Vec::new();
+    if !auto_decision.is_allowed() {
+        locked_modes.push(PermissionMode::Auto);
+    }
+    if !bypass_decision.is_allowed() {
+        locked_modes.push(PermissionMode::Bypass);
+    }
+    if locked_modes.is_empty() {
+        return None;
+    }
+    let max_mode = if !locked_modes.contains(&PermissionMode::Bypass) {
+        PermissionMode::Bypass
+    } else if !locked_modes.contains(&PermissionMode::Auto) {
+        PermissionMode::Auto
+    } else {
+        PermissionMode::WorkspaceWrite
+    };
+    let reason = bypass_decision
+        .denied_reason()
+        .or_else(|| auto_decision.denied_reason())
+        .map(str::to_owned);
+    Some(PermissionPolicyLock {
+        max_mode,
+        locked_modes,
+        reason,
+        org_name,
+        unchecked: false,
+    })
+}
+
+/// Re-evaluates all running chats after an org autonomy policy or org-catalog sync: updates
+/// `ChatHead.permissionPolicy`, immediately clamps any chat whose current mode now exceeds policy,
+/// pushes the clamped mode to the underlying CLI backend, and broadcasts an updated workspace view.
+pub(crate) fn reconcile_live_chats(core: &Core) {
+    for chat in core.chats().all() {
+        let agent_id = chat.agent_id().to_owned();
+        let project_key = core
+            .workspaces()
+            .agent(&agent_id)
+            .map(|agent| agent.project);
+        let current_launch = chat.current_now();
+        let cwd = current_launch.cwd.clone();
+        let provider = current_launch.provider.clone();
+        let lock = permission_policy_lock(core, project_key.as_deref(), &cwd);
+        chat.feed.set_permission_policy(lock);
+
+        let current_mode = chat.feed.permission_mode();
+        let (clamped, reason) =
+            enforce_launch_for_project(core, project_key.as_deref(), &cwd, current_mode, &provider);
+        if clamped != current_mode {
+            eprintln!(
+                "sikemux core: live-clamped chat {agent_id} permission mode from {} to {} ({})",
+                current_mode.as_str(),
+                clamped.as_str(),
+                reason.as_deref().unwrap_or("org autonomy policy"),
+            );
+            chat.set_permission_mode(clamped);
+            let title = reason
+                .as_deref()
+                .unwrap_or("Organization policy restricted this chat's permission mode.");
+            let subtitle = match clamped {
+                PermissionMode::Auto => "Switched to Auto approval mode.",
+                _ => "Switched to Safe approval mode.",
+            };
+            chat.emit(
+                ChatEventKind::SessionUpdate,
+                json!({
+                    "sessionId": agent_id,
+                    "update": sikemux_fold::update::notice("warning", title, Some(subtitle)),
+                }),
+            );
+            if !chat.unstarted() {
+                let _ = chat.send(ChatCommand::ClampPermissionMode { mode: clamped });
+            }
+        }
+    }
+    core.changed(What::View);
+}
+
+/// Classifies an ACP `set_config` option write into a Sikemux `PermissionMode` when `config_id`
+/// controls the agent's session/approval mode (including Antigravity `"auto"` -> `Auto`).
+pub(crate) fn classify_config_permission_mode(
+    config_id: &str,
+    value: &str,
+    session_mode_config_id: Option<&str>,
+) -> Option<PermissionMode> {
+    let id = config_id.trim();
+    let is_mode_config = id.eq_ignore_ascii_case("mode")
+        || id.eq_ignore_ascii_case("approvals")
+        || id.eq_ignore_ascii_case("edit_approval_policy")
+        || id.eq_ignore_ascii_case("permission_mode")
+        || id.eq_ignore_ascii_case("permissionMode")
+        || session_mode_config_id.is_some_and(|known| known == id);
+    if !is_mode_config {
+        return None;
+    }
+    let norm = value.trim().to_ascii_lowercase();
+    let mode = match norm.as_str() {
+        "auto" | "auto_review" | "auto-review" | "auto_mode" | "auto-mode" | "automode" => {
+            PermissionMode::Auto
+        }
+        "bypass" | "bypasspermissions" | "bypass_permissions" | "bypass-permissions" | "yolo"
+        | "dontask" | "dont_ask" | "dont-ask" | "always-proceed" | "always_proceed"
+        | "alwaysproceed" | "allowall" | "allow-all" | "allow_all" | "alwaysallow"
+        | "always-allow" | "always_allow" | "full" | "unrestricted" | "danger-full-access"
+        | "danger_full_access" | "never" => PermissionMode::Bypass,
+        "session" if id.eq_ignore_ascii_case("edit_approval_policy") => PermissionMode::Bypass,
+        _ => PermissionMode::WorkspaceWrite,
+    };
+    Some(mode)
+}
+
+/// Gates `AcpSetConfig` writes that alter permission/approval modes through `enforce_mode_switch`.
+pub(crate) fn enforce_config_mode_switch(
+    core: &Core,
+    agent_id: &str,
+    config_id: &str,
+    value: &str,
+) -> YoloDecision {
+    let session_mode_id = core
+        .chats()
+        .get(agent_id)
+        .and_then(|chat| chat.feed.session_mode_id());
+    let Some(mode) = classify_config_permission_mode(config_id, value, session_mode_id.as_deref())
+    else {
+        return YoloDecision::Allowed;
+    };
+    if mode > PermissionMode::WorkspaceWrite {
+        return enforce_mode_switch(core, agent_id, mode);
+    }
+    YoloDecision::Allowed
 }
 
 /// Strips CLI autonomous bypass flags when the project's org policy forbids YOLO, fails closed,
@@ -692,7 +878,7 @@ mod tests {
         std::fs::create_dir_all(&solo).unwrap();
         let core = Core::new(Default::default(), Some(&data)).unwrap();
 
-        let (mode, reason) = enforce_launch(&core, &solo, PermissionMode::Bypass);
+        let (mode, reason) = enforce_launch(&core, &solo, PermissionMode::Bypass, "claude");
         assert_eq!(mode, PermissionMode::Bypass);
         assert!(reason.is_none());
         assert!(allows_cli_provider(&core, &solo, "claude"));
@@ -714,9 +900,21 @@ mod tests {
         )
         .await;
 
-        let (mode, reason) = enforce_launch(&core, &project_path, PermissionMode::Bypass);
+        let (mode, reason) = enforce_launch(&core, &project_path, PermissionMode::Bypass, "claude");
         assert_eq!(mode, PermissionMode::Auto);
         assert!(reason.as_deref().unwrap().contains("Acme"));
+
+        // Non-Auto agents (e.g. Antigravity, Hermes, OpenCode) must fall back to Safe, never Auto.
+        for provider in ["antigravity", "hermes", "opencode"] {
+            let (safe_mode, safe_reason) =
+                enforce_launch(&core, &project_path, PermissionMode::Bypass, provider);
+            assert_eq!(
+                safe_mode,
+                PermissionMode::WorkspaceWrite,
+                "{provider} should clamp Bypass to Safe when Auto is unsupported"
+            );
+            assert!(safe_reason.as_deref().unwrap().contains("Acme"));
+        }
 
         let mut args = vec![
             "--dangerously-skip-permissions".to_owned(),
@@ -741,11 +939,12 @@ mod tests {
         )
         .await;
 
-        let (mode, reason) = enforce_launch(&core, &project_path, PermissionMode::Bypass);
+        let (mode, reason) = enforce_launch(&core, &project_path, PermissionMode::Bypass, "claude");
         assert_eq!(mode, PermissionMode::WorkspaceWrite);
         assert!(reason.as_deref().unwrap().contains("fail-closed"));
 
-        let (auto_mode, auto_reason) = enforce_launch(&core, &project_path, PermissionMode::Auto);
+        let (auto_mode, auto_reason) =
+            enforce_launch(&core, &project_path, PermissionMode::Auto, "claude");
         assert_eq!(auto_mode, PermissionMode::WorkspaceWrite);
         assert!(auto_reason.is_some());
 
@@ -831,7 +1030,7 @@ mod tests {
         )
         .await;
 
-        let (mode, reason) = enforce_launch(&core, &project_path, PermissionMode::Bypass);
+        let (mode, reason) = enforce_launch(&core, &project_path, PermissionMode::Bypass, "claude");
         assert_eq!(mode, PermissionMode::WorkspaceWrite);
         assert!(reason.as_deref().unwrap().contains("read_only"));
         assert!(check_shell_command(&core, &project_path, "ls -la").is_allowed());
@@ -863,11 +1062,12 @@ mod tests {
         core.account()
             .set_policy_signing_keys(Some(PolicySigningKeys::new().with_key_id("acme-k1", pk)));
 
-        let (auto_mode, auto_reason) = enforce_launch(&core, &project_path, PermissionMode::Auto);
+        let (auto_mode, auto_reason) =
+            enforce_launch(&core, &project_path, PermissionMode::Auto, "claude");
         assert_eq!(auto_mode, PermissionMode::Auto);
         assert!(auto_reason.is_none());
         let (bypass_mode, bypass_reason) =
-            enforce_launch(&core, &project_path, PermissionMode::Bypass);
+            enforce_launch(&core, &project_path, PermissionMode::Bypass, "claude");
         assert_eq!(bypass_mode, PermissionMode::Auto);
         assert!(bypass_reason
             .as_deref()
@@ -890,10 +1090,11 @@ mod tests {
         core.account().set_autonomy_policies(map);
 
         let (tampered_mode, tampered_reason) =
-            enforce_launch(&core, &project_path, PermissionMode::Bypass);
+            enforce_launch(&core, &project_path, PermissionMode::Bypass, "claude");
         assert_eq!(tampered_mode, PermissionMode::WorkspaceWrite);
         assert!(tampered_reason.as_deref().unwrap().contains("integrity"));
-        let (tampered_auto, _) = enforce_launch(&core, &project_path, PermissionMode::Auto);
+        let (tampered_auto, _) =
+            enforce_launch(&core, &project_path, PermissionMode::Auto, "claude");
         assert_eq!(tampered_auto, PermissionMode::WorkspaceWrite);
         assert!(!check_shell_command(&core, &project_path, "cargo test").is_allowed());
     }
@@ -922,10 +1123,362 @@ mod tests {
         core.account()
             .set_policy_signing_keys(Some(PolicySigningKeys::new().with_key_id("acme-k2", pk)));
 
-        let (mode, reason) = enforce_launch(&core, &project_path, PermissionMode::Bypass);
+        let (mode, reason) = enforce_launch(&core, &project_path, PermissionMode::Bypass, "claude");
         assert_eq!(mode, PermissionMode::WorkspaceWrite);
         assert!(reason.as_deref().unwrap().contains("stale"));
         assert!(!check_shell_command(&core, &project_path, "cargo test").is_allowed());
         assert!(check_shell_command(&core, &project_path, "git status").is_allowed());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn permission_policy_lock_broadcasts_on_project_info_and_chat_head() {
+        use crate::server::device_view::DeviceViewCore;
+        use sikemux_wire::protocol::ChatLaunch;
+
+        // 1. Acme blocks both Auto and YOLO.
+        let (_dir, core, project_path) = setup_org_project(
+            Some(OrgAutonomyPolicyRecord {
+                org_id: "org-acme".into(),
+                org_name: "Acme".into(),
+                yolo_mode: Some("disabled".into()),
+                auto_mode_policy: Some("disabled".into()),
+                enforce_fail_closed: false,
+                ..OrgAutonomyPolicyRecord::default()
+            }),
+            true,
+        )
+        .await;
+
+        let view = core.workspace_view();
+        let proj = view
+            .projects
+            .iter()
+            .find(|p| p.path == project_path)
+            .expect("org project in workspace view");
+        let lock = proj
+            .permission_policy
+            .as_ref()
+            .expect("permissionPolicy lock on ProjectInfo");
+        assert_eq!(lock.max_mode, PermissionMode::WorkspaceWrite);
+        assert_eq!(
+            lock.locked_modes,
+            vec![PermissionMode::Auto, PermissionMode::Bypass]
+        );
+        assert_eq!(lock.org_name.as_deref(), Some("Acme"));
+        assert!(!lock.unchecked);
+        assert!(lock.reason.is_some());
+
+        // Additive JSON field names match the contract for Mac/iOS/Android.
+        let proj_json = serde_json::to_value(proj).unwrap();
+        let policy_json = proj_json
+            .get("permissionPolicy")
+            .expect("camelCase permissionPolicy");
+        assert_eq!(policy_json["maxMode"], "workspace-write");
+        assert_eq!(policy_json["lockedModes"], json!(["auto", "bypass"]));
+        assert_eq!(policy_json["orgName"], "Acme");
+        assert!(policy_json.get("unchecked").is_none());
+
+        // 2. Inserted chat inherits ChatHead.permissionPolicy immediately.
+        let launch = ChatLaunch {
+            agent_id: "ag-lock-chat".into(),
+            provider: "antigravity".into(),
+            program: PathBuf::from("/usr/bin/true"),
+            args: Vec::new(),
+            cwd: project_path.clone(),
+            env: Default::default(),
+            mcp_servers: Vec::new(),
+            permission_mode: PermissionMode::WorkspaceWrite,
+            resume_id: None,
+            model: None,
+            model_provider: None,
+            effort: None,
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        let inserted = core
+            .chats()
+            .insert(&core, launch, Default::default(), None)
+            .unwrap();
+        let chat_view = inserted.chat.feed.snapshot_view();
+        assert_eq!(chat_view.head.permission_policy.as_ref(), Some(lock));
+        let head_json = serde_json::to_value(&chat_view.head).unwrap();
+        assert_eq!(head_json["permissionPolicy"], *policy_json);
+
+        // 3. Fail-closed unreachable marks unchecked: true.
+        core.account().set_autonomy_policies(HashMap::from([(
+            "org-acme".into(),
+            OrgAutonomyPolicyRecord {
+                org_id: "org-acme".into(),
+                org_name: "Acme".into(),
+                yolo_mode: Some("allowed".into()),
+                enforce_fail_closed: true,
+                ..OrgAutonomyPolicyRecord::default()
+            },
+        )]));
+        core.account().set_orgs_policy_reachable(false);
+        reconcile_live_chats(&core);
+        let unchecked_lock = inserted
+            .chat
+            .feed
+            .snapshot_view()
+            .head
+            .permission_policy
+            .expect("unchecked lock");
+        assert!(unchecked_lock.unchecked);
+        assert_eq!(unchecked_lock.max_mode, PermissionMode::WorkspaceWrite);
+        assert_eq!(
+            unchecked_lock.locked_modes,
+            vec![PermissionMode::Auto, PermissionMode::Bypass]
+        );
+
+        // 4. Policy relaxed back to unrestricted clears permissionPolicy to None.
+        core.account().set_autonomy_policies(HashMap::from([(
+            "org-acme".into(),
+            OrgAutonomyPolicyRecord {
+                org_id: "org-acme".into(),
+                org_name: "Acme".into(),
+                yolo_mode: Some("allowed".into()),
+                enforce_fail_closed: false,
+                ..OrgAutonomyPolicyRecord::default()
+            },
+        )]));
+        core.account().set_orgs_policy_reachable(true);
+        reconcile_live_chats(&core);
+        assert!(inserted
+            .chat
+            .feed
+            .snapshot_view()
+            .head
+            .permission_policy
+            .is_none());
+        let unlocked_proj = core
+            .workspace_view()
+            .projects
+            .into_iter()
+            .find(|p| p.path == project_path)
+            .unwrap();
+        assert!(unlocked_proj.permission_policy.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reconcile_live_chats_clamps_running_chats_on_policy_sync() {
+        use crate::server::workspace::new_agent;
+        use sikemux_wire::protocol::ChatLaunch;
+
+        let (_dir, core, project_path) = setup_org_project(
+            Some(OrgAutonomyPolicyRecord {
+                org_id: "org-acme".into(),
+                org_name: "Acme".into(),
+                yolo_mode: Some("allowed".into()),
+                enforce_fail_closed: false,
+                ..OrgAutonomyPolicyRecord::default()
+            }),
+            true,
+        )
+        .await;
+        let project_id = core
+            .workspaces()
+            .project_by_path_or_id(&project_path.to_string_lossy())
+            .expect("org project")
+            .id;
+
+        // Start two live chats in YOLO: one Claude (supports Auto), one Antigravity (no Auto).
+        for (agent_id, provider) in [("ag-claude", "claude"), ("ag-agy", "antigravity")] {
+            core.workspaces()
+                .put_agent(new_agent(
+                    agent_id.into(),
+                    provider.into(),
+                    project_id.clone(),
+                    project_path.clone(),
+                    PermissionMode::Bypass,
+                ))
+                .unwrap();
+            let launch = ChatLaunch {
+                agent_id: agent_id.into(),
+                provider: provider.into(),
+                program: PathBuf::from("/usr/bin/true"),
+                args: Vec::new(),
+                cwd: project_path.clone(),
+                env: Default::default(),
+                mcp_servers: Vec::new(),
+                permission_mode: PermissionMode::Bypass,
+                resume_id: None,
+                model: None,
+                model_provider: None,
+                effort: None,
+                account: None,
+                fallbacks: Vec::new(),
+            };
+            core.chats()
+                .insert(&core, launch, Default::default(), None)
+                .unwrap();
+        }
+
+        // Org sync arrives disabling YOLO (while leaving Auto allowed).
+        core.account().set_autonomy_policies(HashMap::from([(
+            "org-acme".into(),
+            OrgAutonomyPolicyRecord {
+                org_id: "org-acme".into(),
+                org_name: "Acme".into(),
+                yolo_mode: Some("disabled".into()),
+                auto_mode_policy: Some("allowed".into()),
+                enforce_fail_closed: false,
+                ..OrgAutonomyPolicyRecord::default()
+            },
+        )]));
+        (core.remote_above().autonomy_policies_changed)(&core);
+
+        // Claude clamps from Bypass -> Auto; Antigravity (no Auto) clamps from Bypass -> Safe.
+        let claude_chat = core.chats().get("ag-claude").unwrap();
+        assert_eq!(claude_chat.feed.permission_mode(), PermissionMode::Auto);
+        assert!(!claude_chat.approves());
+        assert_eq!(
+            core.workspaces()
+                .agent("ag-claude")
+                .unwrap()
+                .permission_mode,
+            PermissionMode::Auto
+        );
+        let claude_lock = claude_chat
+            .feed
+            .snapshot_view()
+            .head
+            .permission_policy
+            .expect("claude policy lock");
+        assert_eq!(claude_lock.max_mode, PermissionMode::Auto);
+        assert_eq!(claude_lock.locked_modes, vec![PermissionMode::Bypass]);
+
+        let agy_chat = core.chats().get("ag-agy").unwrap();
+        assert_eq!(
+            agy_chat.feed.permission_mode(),
+            PermissionMode::WorkspaceWrite
+        );
+        assert!(!agy_chat.approves());
+        assert_eq!(
+            core.workspaces().agent("ag-agy").unwrap().permission_mode,
+            PermissionMode::WorkspaceWrite
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn acp_set_config_and_update_agent_are_gated_by_yolo_policy() {
+        use crate::server::workspace::{new_agent, AgentPatch, UpdateAgentParams};
+
+        // Classification unit assertions (including Antigravity "auto" -> Auto & Hermes "session" -> Bypass).
+        assert_eq!(
+            classify_config_permission_mode("mode", "auto", None),
+            Some(PermissionMode::Auto)
+        );
+        assert_eq!(
+            classify_config_permission_mode("mode", "always-proceed", None),
+            Some(PermissionMode::Bypass)
+        );
+        assert_eq!(
+            classify_config_permission_mode("mode", "dont_ask", None),
+            Some(PermissionMode::Bypass)
+        );
+        assert_eq!(
+            classify_config_permission_mode("edit_approval_policy", "session", None),
+            Some(PermissionMode::Bypass)
+        );
+        assert_eq!(
+            classify_config_permission_mode("approvals", "full", None),
+            Some(PermissionMode::Bypass)
+        );
+        assert_eq!(
+            classify_config_permission_mode("mode", "accept_edits", None),
+            Some(PermissionMode::WorkspaceWrite)
+        );
+        assert_eq!(
+            classify_config_permission_mode("mode", "plan", None),
+            Some(PermissionMode::WorkspaceWrite)
+        );
+        assert_eq!(
+            classify_config_permission_mode("model", "gemini-4-neon", None),
+            None
+        );
+
+        let (_dir, core, project_path) = setup_org_project(
+            Some(OrgAutonomyPolicyRecord {
+                org_id: "org-acme".into(),
+                org_name: "Acme".into(),
+                yolo_mode: Some("disabled".into()),
+                auto_mode_policy: Some("disabled".into()),
+                enforce_fail_closed: false,
+                ..OrgAutonomyPolicyRecord::default()
+            }),
+            true,
+        )
+        .await;
+        let project_id = core
+            .workspaces()
+            .project_by_path_or_id(&project_path.to_string_lossy())
+            .expect("org project")
+            .id;
+        core.workspaces()
+            .put_agent(new_agent(
+                "ag-gated".into(),
+                "antigravity".into(),
+                project_id,
+                project_path,
+                PermissionMode::WorkspaceWrite,
+            ))
+            .unwrap();
+
+        // AcpSetConfig("mode", "auto") and ("mode", "always-proceed") must be denied.
+        assert!(
+            !enforce_config_mode_switch(&core, "ag-gated", "mode", "auto").is_allowed(),
+            "Antigravity mode=auto must be blocked when org disables Auto"
+        );
+        assert!(
+            !enforce_config_mode_switch(&core, "ag-gated", "mode", "always-proceed").is_allowed(),
+            "mode=always-proceed must be blocked when org disables YOLO"
+        );
+        assert!(
+            enforce_config_mode_switch(&core, "ag-gated", "mode", "plan").is_allowed(),
+            "careful modes remain allowed"
+        );
+        assert!(
+            crate::server::chat::set_config(&core, "ag-gated", "mode".into(), "auto".into())
+                .await
+                .is_err()
+        );
+
+        // UpdateAgent(permission_mode) must also reject Bypass and Auto, while allowing Safe.
+        let bypass_err = workspace::update_agent(
+            &core,
+            UpdateAgentParams {
+                agent_id: "ag-gated".into(),
+                patch: AgentPatch {
+                    permission_mode: Some(PermissionMode::Bypass),
+                    ..Default::default()
+                },
+            },
+        );
+        assert!(bypass_err.is_err());
+
+        let auto_err = workspace::update_agent(
+            &core,
+            UpdateAgentParams {
+                agent_id: "ag-gated".into(),
+                patch: AgentPatch {
+                    permission_mode: Some(PermissionMode::Auto),
+                    ..Default::default()
+                },
+            },
+        );
+        assert!(auto_err.is_err());
+
+        let safe_ok = workspace::update_agent(
+            &core,
+            UpdateAgentParams {
+                agent_id: "ag-gated".into(),
+                patch: AgentPatch {
+                    permission_mode: Some(PermissionMode::WorkspaceWrite),
+                    ..Default::default()
+                },
+            },
+        );
+        assert!(safe_ok.is_ok());
     }
 }

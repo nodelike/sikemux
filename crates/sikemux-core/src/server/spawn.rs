@@ -1503,7 +1503,7 @@ mod tests {
             assert_eq!(mode, PermissionMode::Bypass);
 
             let (launched, reason) =
-                yolo_policy::enforce_launch(&core, &proj.path, PermissionMode::Bypass);
+                yolo_policy::enforce_launch(&core, &proj.path, PermissionMode::Bypass, "claude");
             assert_eq!(launched, PermissionMode::Bypass);
             assert!(reason.is_none());
 
@@ -1526,7 +1526,7 @@ mod tests {
             assert!(clamp_reason.is_some());
 
             let (launched, reason) =
-                yolo_policy::enforce_launch(&core, &proj.path, PermissionMode::Bypass);
+                yolo_policy::enforce_launch(&core, &proj.path, PermissionMode::Bypass, "claude");
             assert_eq!(launched, PermissionMode::WorkspaceWrite);
             assert!(reason.is_some());
 
@@ -1717,6 +1717,18 @@ mod tests {
             auto_chat.current_launch().permission_mode,
             PermissionMode::WorkspaceWrite
         );
+
+        // Cross-CLI Bypass mode from a Claude lead targeting Antigravity must preserve Bypass.
+        start_for_host(&core, make_plan("ag-bypass-cross-cli", Some("bypass")))
+            .expect("bypass cross-cli start_for_host");
+        let bypass_chat = core
+            .chats()
+            .get("ag-bypass-cross-cli")
+            .expect("bypass cross-cli chat started");
+        assert_eq!(
+            bypass_chat.current_launch().permission_mode,
+            PermissionMode::Bypass
+        );
     }
 
     #[tokio::test]
@@ -1777,6 +1789,7 @@ mod tests {
             Some(&viewer.id),
             &worktree_dir,
             PermissionMode::Bypass,
+            "claude",
         );
         assert_eq!(clamped, PermissionMode::WorkspaceWrite);
         assert!(reason.is_some());
@@ -1808,6 +1821,7 @@ mod tests {
             Some(&viewer.id),
             &worktree_dir,
             PermissionMode::Bypass,
+            "claude",
         );
         assert_eq!(board_mode, PermissionMode::WorkspaceWrite);
         assert!(board_notice.is_some());
@@ -2032,5 +2046,70 @@ mod tests {
             None,
         );
         assert!(git_task.contains("waiting on a trigger, land, or worker"));
+    }
+
+    #[tokio::test]
+    async fn remote_cross_cli_spawn_and_resumed_worker_inherit_lead_mode() {
+        use sikemux_wire::protocol::PermissionMode;
+
+        use crate::server::workspace::{
+            add_project, clamp_for_provider, AddProjectParams, AddProjectParamsExt, Lead,
+        };
+        use crate::server::ServerCore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let project_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+        let _project = add_project(&core, AddProjectParams::at(project_dir.clone()))
+            .await
+            .unwrap();
+
+        // 1. Cross-CLI remote spawn: Claude lead in Bypass spawning an Antigravity worker
+        //    preserves Bypass across providers.
+        let claude_bypass = Lead {
+            provider: "claude".into(),
+            launch: None,
+            launcher: None,
+            permission_mode: Some(PermissionMode::Bypass),
+        };
+        let wanted = core
+            .workspaces()
+            .worker_permission_mode(&claude_bypass, "antigravity");
+        assert_eq!(wanted, PermissionMode::Bypass);
+        assert_eq!(
+            clamp_for_provider("antigravity", wanted),
+            PermissionMode::Bypass
+        );
+
+        // 2. Cross-CLI remote spawn: Claude lead in Auto spawning a non-Auto Antigravity worker
+        //    clamps cleanly to Safe (WorkspaceWrite).
+        let claude_auto = Lead {
+            provider: "claude".into(),
+            launch: None,
+            launcher: None,
+            permission_mode: Some(PermissionMode::Auto),
+        };
+        assert_eq!(
+            core.workspaces()
+                .worker_permission_mode(&claude_auto, "antigravity"),
+            PermissionMode::WorkspaceWrite
+        );
+
+        // 3. Resumed worker inherits current lead mode (no downward ratchet from an older Safe
+        //    session, and no upward escalation when a Safe lead resumes an older YOLO worker).
+        let safe_lead = Lead {
+            provider: "claude".into(),
+            launch: None,
+            launcher: None,
+            permission_mode: Some(PermissionMode::WorkspaceWrite),
+        };
+        assert_eq!(
+            core.workspaces()
+                .worker_permission_mode(&safe_lead, "antigravity"),
+            PermissionMode::WorkspaceWrite
+        );
     }
 }

@@ -100,6 +100,7 @@ fn plan_terminal(core: &Core, request: &HarnessRequest) -> Result<Opening, Strin
         Some(&project),
         &cwd,
         wanted_mode,
+        &provider,
     );
     let model = model.or_else(|| {
         lead.launch

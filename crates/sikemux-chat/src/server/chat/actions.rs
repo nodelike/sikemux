@@ -743,6 +743,8 @@ pub async fn set_config(
 ) -> CoreResult<Value> {
     bounded_text("config id", &config_id, 256)?;
     bounded_text("config value", &value, 4096)?;
+    (core.chat_above().enforce_config_mode_switch)(core, agent_id, &config_id, &value)
+        .map_err(CoreError::from)?;
     let prev_agent = core.workspaces().agent(agent_id);
     let prev_provider = prev_agent.as_ref().map(|a| a.provider.clone());
     let prev_model = prev_agent.as_ref().and_then(|a| a.model.clone());

@@ -126,8 +126,9 @@ fn within(rows: &mut Vec<ChatMessage>, budget: usize, newest: bool) -> bool {
 
 /// The head's fields a client drops when they are absent, so a catch-up
 /// names each one.
-const OPTIONAL_HEAD: [&str; 22] = [
+const OPTIONAL_HEAD: [&str; 23] = [
     "sessionId",
+    "permissionPolicy",
     "changingMode",
     "turnOpening",
     "retrying",
@@ -318,6 +319,7 @@ fn head_field(head: &ChatHead, name: &str) -> Value {
         running,
         turned,
         permission_mode,
+        permission_policy,
         changing_mode,
         turn_opening,
         retrying,
@@ -366,6 +368,7 @@ fn head_field(head: &ChatHead, name: &str) -> Value {
         "running" => serde_json::to_value(running),
         "turned" => serde_json::to_value(turned),
         "permissionMode" => serde_json::to_value(permission_mode),
+        "permissionPolicy" => serde_json::to_value(permission_policy),
         "changingMode" => serde_json::to_value(changing_mode),
         "turnOpening" => serde_json::to_value(turn_opening),
         "retrying" => serde_json::to_value(retrying),

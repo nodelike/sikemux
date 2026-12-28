@@ -8111,3 +8111,32 @@ fn catch_up_after_status_stop_settles_earlier_live_segments() {
     assert_eq!(resumed_rebuilt.rows[4].meta, resumed_live.rows[4].meta);
     assert_no_leaked_unfolded_work(&resumed_rebuilt);
 }
+
+#[test]
+fn permission_policy_head_delta_sets_and_clears() {
+    use sikemux_view::org_catalog::PermissionPolicyLock;
+
+    let mut chat = Chat::new();
+    let lock = PermissionPolicyLock {
+        max_mode: PermissionMode::WorkspaceWrite,
+        locked_modes: vec![PermissionMode::Auto, PermissionMode::Bypass],
+        reason: Some("Disabled by Acme policy".into()),
+        org_name: Some("Acme".into()),
+        unchecked: false,
+    };
+    chat.fold.set_permission_policy(Some(lock.clone()));
+    let set_changes = chat.fold.flush();
+    assert_eq!(chat.head().permission_policy.as_ref(), Some(&lock));
+    assert!(set_changes.iter().any(|change| matches!(
+        change,
+        ChatChange::Head { set, .. } if set.get("permissionPolicy").is_some_and(|v| !v.is_null())
+    )));
+
+    chat.fold.set_permission_policy(None);
+    let clear_changes = chat.fold.flush();
+    assert!(chat.head().permission_policy.is_none());
+    assert!(clear_changes.iter().any(|change| matches!(
+        change,
+        ChatChange::Head { set, .. } if set.get("permissionPolicy") == Some(&Value::Null)
+    )));
+}

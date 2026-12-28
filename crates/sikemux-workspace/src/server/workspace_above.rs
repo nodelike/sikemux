@@ -74,4 +74,8 @@ pub struct WorkspaceAbove {
     pub org_keys_changed: fn(&Arc<Core>),
     /// A non-empty draft was cleared without sending or evicted after `dwell_ms`.
     pub draft_abandoned: fn(&Core, &str, u64),
+    /// Checks whether `agent_id` may switch to `mode` under its active org autonomy policy
+    /// and org-project Viewer/inactive role guard.
+    pub enforce_permission_mode_switch:
+        fn(&Core, &str, sikemux_wire::protocol::PermissionMode) -> Result<(), String>,
 }

@@ -678,6 +678,7 @@ pub async fn sign_out_on(
     server.account.set_orgs_policy_reachable(true);
     server.account.set_orgs_policy_corrupt(false);
     server.account.max_policy_versions.locked().clear();
+    (core.remote_above().autonomy_policies_changed)(core);
     remote::set_owner_on(core, server, None, peer).await?;
     forget_on(core, server).await?;
     show_on(core, server).await;

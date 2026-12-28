@@ -79,6 +79,9 @@ pub struct ProjectInfo {
     /// advertised VCS boundaries. Never persisted; never sets `org_project`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org_affinity: Option<crate::org_catalog::OrgAffinity>,
+    /// In-memory org/project autonomy policy lock state for permission menus. Never persisted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_policy: Option<crate::org_catalog::PermissionPolicyLock>,
     /// Projects the person chose not to merge into this one, by id.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept_separate: Vec<String>,

@@ -292,6 +292,7 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
         Some(&project),
         &launch.cwd,
         launch.permission_mode,
+        &launch.provider,
     );
     launch.permission_mode = clamped_mode;
     let clamp_notice = clamp_notice(clamped_mode, clamp_reason.as_deref());
@@ -494,13 +495,13 @@ pub(super) fn start(
     }
     if let Some(was) = &was {
         launch.effort = was.effort.clone();
-        launch.permission_mode = was.permission_mode.min(launch.permission_mode);
     }
     let (clamped_mode, clamp_reason) = crate::server::yolo_policy::enforce_launch_for_project(
         core,
         Some(&target_project),
         &launch.cwd,
         launch.permission_mode,
+        &launch.provider,
     );
     launch.permission_mode = clamped_mode;
     let clamp_notice = clamp_notice(clamped_mode, clamp_reason.as_deref());

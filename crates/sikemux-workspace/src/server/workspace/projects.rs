@@ -88,6 +88,7 @@ impl Workspaces {
                 org_project: None,
                 org_match_hint: None,
                 org_affinity: None,
+                permission_policy: None,
                 kept_separate: Vec::new(),
             };
             check_project(&project, saved)?;
@@ -261,6 +262,7 @@ impl Workspaces {
                 org_project: None,
                 org_match_hint: None,
                 org_affinity: None,
+                permission_policy: None,
                 kept_separate: Vec::new(),
             };
             saved.projects.push(project.clone());
