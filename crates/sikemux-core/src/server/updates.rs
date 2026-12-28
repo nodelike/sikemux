@@ -254,7 +254,9 @@ fn is_host() -> bool {
 pub(super) fn channel(core: &Core) -> UpdateChannel {
     let chosen = core.preferences().get().update_channel;
     let staff_feed = core
-        .account()
+        .servers()
+        .primary()
+        .account
         .shown()
         .is_some_and(|account| account.flags.contains(&Flag::StaffFeed));
     match chosen {

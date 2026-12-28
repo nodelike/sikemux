@@ -494,7 +494,7 @@ impl DeviceViewCore for Core {
             now,
             pins: super::pins::shown(self),
             layout: Box::default(),
-            account: self.account().shown().map(Box::new),
+            account: self.servers().primary().account.shown().map(Box::new),
             face_style: Box::new(self.faces().style()),
             load: self.shows_load().then(|| {
                 let load = host_stats::load(self);

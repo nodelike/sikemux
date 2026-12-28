@@ -624,6 +624,18 @@ pub async fn policy(core: &Core, org_id: &str) -> OrgPolicy {
     policy
 }
 
+async fn has_missing_logos(dir: &Path, orgs: &[OrgMembership]) -> bool {
+    for org in orgs {
+        let Some(logo) = org.logo.as_deref().filter(|id| is_logo_id(id)) else {
+            continue;
+        };
+        if tokio::fs::metadata(logo_path(dir, logo)).await.is_err() {
+            return true;
+        }
+    }
+    false
+}
+
 async fn sync_logos_on(server: &ServerContext, dir: &Path, orgs: &[OrgMembership]) -> bool {
     let mut keep = HashSet::new();
     let mut changed = false;
@@ -636,23 +648,44 @@ async fn sync_logos_on(server: &ServerContext, dir: &Path, orgs: &[OrgMembership
         if tokio::fs::metadata(&path).await.is_ok() {
             continue;
         }
-        let Ok(response) = host_send_any_on(
+        let response = match host_send_any_on(
             server,
             Method::GET,
             &format!("/v1/orgs/{}/logo", org.id),
             None,
         )
         .await
-        else {
-            continue;
+        {
+            Ok(response) => response,
+            Err(error) => {
+                eprintln!(
+                    "sikemux core: could not fetch org logo {} on {}: {error}",
+                    org.id, server.server_id
+                );
+                continue;
+            }
         };
         if !response.status().is_success() {
+            eprintln!(
+                "sikemux core: org logo {} on {} answered {}",
+                org.id,
+                server.server_id,
+                response.status()
+            );
             continue;
         }
         let Ok(bytes) = response.bytes().await else {
+            eprintln!(
+                "sikemux core: could not read org logo {} body on {}",
+                org.id, server.server_id
+            );
             continue;
         };
         if profile::image_type(&bytes).is_none() {
+            eprintln!(
+                "sikemux core: org logo {} on {} had unrecognized image bytes",
+                org.id, server.server_id
+            );
             continue;
         }
         let bytes = bytes.to_vec();
@@ -1023,9 +1056,32 @@ pub struct FreshOrgs {
     orgs: Vec<OrgMembership>,
 }
 
-/// Fetches the logos of `fresh` that this host lacks.
+/// Fetches the logos of `fresh` that this host lacks, retrying once after a short pause if a
+/// transient error left any logo missing.
 pub async fn fetch_logos_on(core: &Core, server: &ServerContext, fresh: FreshOrgs) {
     if sync_logos_on(server, &fresh.dir, &fresh.orgs).await {
+        super::show_on(core, server).await;
+    }
+    if has_missing_logos(&fresh.dir, &fresh.orgs).await {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        if sync_logos_on(server, &fresh.dir, &fresh.orgs).await {
+            super::show_on(core, server).await;
+        }
+    }
+}
+
+/// Fetches any org logos named in cached `orgs.json` whose files are still missing from disk.
+pub(super) async fn ensure_logos_on(core: &Core, server: &ServerContext) {
+    let (Some(owner), Some(dir)) = (server.remote.owner(), folder_for(core, server)) else {
+        return;
+    };
+    let Some(kept) = kept::read::<OrgMemberships>(&dir, FILE, &owner).await else {
+        return;
+    };
+    if !has_missing_logos(&dir, &kept.orgs).await {
+        return;
+    }
+    if sync_logos_on(server, &dir, &kept.orgs).await {
         super::show_on(core, server).await;
     }
 }
@@ -1440,5 +1496,28 @@ mod tests {
             }
         }
         writer.join().expect("writer thread");
+    }
+
+    #[tokio::test]
+    async fn has_missing_logos_detects_uncached_logo_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let logo_id = "8ca15963-d1ba-4590-892e-db18bce7fac1";
+        let orgs = vec![OrgMembership {
+            id: "org_swishx".into(),
+            name: "SwishX".into(),
+            role: protocol::OrgRole::Member,
+            plan: OrgPlan::Active,
+            policy: protocol::OrgPolicy {
+                rule_adding: OrgRuleAdding::EveryMember,
+                asking: true,
+                daily_questions: 30,
+            },
+            preview: None,
+            hidden: None,
+            logo: Some(logo_id.into()),
+        }];
+        assert!(has_missing_logos(dir.path(), &orgs).await);
+        std::fs::write(logo_path(dir.path(), logo_id), b"\x89PNG\r\n\x1a\n").expect("write logo");
+        assert!(!has_missing_logos(dir.path(), &orgs).await);
     }
 }

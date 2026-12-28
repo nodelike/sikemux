@@ -505,6 +505,7 @@ pub fn start(core: &Arc<Core>) {
             };
             for server in alive.servers().list() {
                 refresh_profile_on(&alive, &server).await;
+                orgs::ensure_logos_on(&alive, &server).await;
                 devices::keep_name_current_on(&alive, &server).await;
             }
             drop(alive);

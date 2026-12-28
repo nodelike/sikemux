@@ -506,4 +506,55 @@ mod tests {
         assert!(crate::server::shares::server_for_project(&core, &ee_nested_via_link).is_err());
         assert!(crate::server::shares::server_for_project(&core, &ee_shared_via_link).is_err());
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn device_view_account_tracks_newly_promoted_primary_server() {
+        use crate::server::device_view::DeviceViewCore;
+        use sikemux_view::device::{AccountInfo, AccountOrg, OrgRole};
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+        // Fresh install starts with signed-out Cloud as primary.
+        assert!(core.build_device_view().0.account.is_none());
+
+        // New member signs into self-hosted EE server and promotes it to primary (make_server_default).
+        let ee_entry =
+            ServerEntry::from_origin("https://api.sikemux.swishx.com", None, None, true).unwrap();
+        let ee = core.servers().add_or_update(ee_entry, true).unwrap();
+        let swishx_org = ee.canonical_org_id("org_swishx");
+        ee.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            orgs: vec![AccountOrg {
+                id: swishx_org.clone(),
+                name: "SwishX".into(),
+                role: OrgRole::Member,
+                active: true,
+                preview: false,
+                hidden: false,
+                logo: Some("8ca15963-d1ba-4590-892e-db18bce7fac1".into()),
+            }],
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+        });
+
+        let (view, _) = core.build_device_view();
+        let account = view
+            .account
+            .expect("DeviceView.account must reflect the newly promoted primary server");
+        assert_eq!(account.orgs.len(), 1);
+        assert_eq!(account.orgs[0].id, swishx_org);
+        assert_eq!(
+            account.orgs[0].logo.as_deref(),
+            Some("8ca15963-d1ba-4590-892e-db18bce7fac1")
+        );
+    }
 }

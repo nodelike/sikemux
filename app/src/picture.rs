@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use gpui_kit::component::WindowExt;
@@ -509,9 +510,17 @@ impl AccountPicture {
     }
 }
 
+const LOGO_RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_secs(2),
+    Duration::from_secs(8),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+];
+
 enum LogoState {
-    Loading,
+    Loading { attempts: u8 },
     Ready(Option<OrgLogo>),
+    Retry { at: Instant, attempts: u8 },
 }
 
 /// An org's logo as it is drawn.
@@ -563,11 +572,23 @@ impl OrgLogos {
     }
 
     pub fn follow(&mut self, orgs: &[sikemux_view::device::AccountOrg]) -> Vec<String> {
+        self.follow_at(orgs, Instant::now())
+    }
+
+    fn follow_at(
+        &mut self,
+        orgs: &[sikemux_view::device::AccountOrg],
+        now: Instant,
+    ) -> Vec<String> {
         let wanted: HashMap<String, String> = orgs
             .iter()
             .filter_map(|org| Some((org.id.clone(), org.logo.clone()?)))
             .collect();
-        if wanted == self.wanted {
+        let has_due_retry = self
+            .logos
+            .values()
+            .any(|state| matches!(state, LogoState::Retry { at, .. } if now >= *at));
+        if wanted == self.wanted && !has_due_retry {
             return Vec::new();
         }
         self.wanted = wanted;
@@ -575,9 +596,19 @@ impl OrgLogos {
             .retain(|logo, _| self.wanted.values().any(|wanted| wanted == logo));
         let mut fetch = Vec::new();
         for logo in self.wanted.values() {
-            if !self.logos.contains_key(logo) {
-                self.logos.insert(logo.clone(), LogoState::Loading);
-                fetch.push(logo.clone());
+            match self.logos.get(logo) {
+                None => {
+                    self.logos
+                        .insert(logo.clone(), LogoState::Loading { attempts: 0 });
+                    fetch.push(logo.clone());
+                }
+                Some(LogoState::Retry { at, attempts }) if now >= *at => {
+                    let attempts = *attempts;
+                    self.logos
+                        .insert(logo.clone(), LogoState::Loading { attempts });
+                    fetch.push(logo.clone());
+                }
+                Some(_) => {}
             }
         }
         fetch
@@ -590,6 +621,48 @@ impl OrgLogos {
         let loaded = read.is_some();
         self.logos.insert(logo.to_owned(), LogoState::Ready(read));
         loaded
+    }
+
+    /// Marks a transient fetch miss (RPC error or core not yet ready) for bounded retry instead
+    /// of permanently caching a missing logo, returning the delay until the next attempt.
+    pub fn retry_later(&mut self, logo: &str) -> Option<Duration> {
+        self.retry_later_at(logo, Instant::now())
+    }
+
+    fn retry_later_at(&mut self, logo: &str, now: Instant) -> Option<Duration> {
+        if !self.wanted.values().any(|wanted| wanted == logo) {
+            return None;
+        }
+        let attempts = match self.logos.get(logo) {
+            Some(LogoState::Loading { attempts }) => *attempts,
+            Some(LogoState::Retry { attempts, .. }) => *attempts,
+            Some(LogoState::Ready(Some(_))) => return None,
+            _ => 0,
+        };
+        if let Some(&delay) = LOGO_RETRY_DELAYS.get(usize::from(attempts)) {
+            self.logos.insert(
+                logo.to_owned(),
+                LogoState::Retry {
+                    at: now + delay,
+                    attempts: attempts.saturating_add(1),
+                },
+            );
+            Some(delay)
+        } else {
+            self.logos.insert(logo.to_owned(), LogoState::Ready(None));
+            None
+        }
+    }
+
+    /// Lets pending transient logo retries run immediately on the next `follow`, e.g. after an
+    /// account or servers update arrives from the core.
+    pub fn clear_retry_backoff(&mut self) {
+        let now = Instant::now();
+        for state in self.logos.values_mut() {
+            if let LogoState::Retry { at, .. } = state {
+                *at = now;
+            }
+        }
     }
 
     /// Puts a scene's own picture in for `logo`, which its throwaway core does not hold.
