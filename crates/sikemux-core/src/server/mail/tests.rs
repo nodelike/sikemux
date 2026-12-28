@@ -1896,6 +1896,7 @@ async fn tainted_mail_send_routes_to_approval_card_with_taint_badge_while_secret
                 }],
                 document: None,
                 subtitle: None,
+                agent_readable: None,
             },
             "person",
         )
