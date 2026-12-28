@@ -357,6 +357,21 @@
   cursor: pointer;
 }
 
+/* Room for the corner button, so no cell, slide or picture ends up under it. */
+.rd-view:has(> .rd-float) .ld-scroll {
+  padding: 0 60px 56px 0;
+}
+
+.rd-view:has(> .rd-float) .rd-image,
+.dk-stage:has(> .rd-float) {
+  border-right: 44px solid var(--surface-sunken);
+}
+
+.dk-stage > .rd-float {
+  right: -28px;
+  bottom: 16px;
+}
+
 .rd-toast {
   position: fixed;
   bottom: 22px;
@@ -840,6 +855,16 @@
 
   .dk-body {
     flex-direction: column-reverse;
+  }
+
+  .dk-stage:has(> .rd-float) {
+    border-right: 0;
+    border-bottom: 44px solid var(--surface-sunken);
+  }
+
+  .dk-stage > .rd-float {
+    right: 12px;
+    bottom: -32px;
   }
 
   .dk-film {

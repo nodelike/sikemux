@@ -59,15 +59,16 @@ function Grid({ sheet }: { sheet: Sheet }) {
     setChosen(next);
     const el = scroller.current;
     if (!el) return;
+    const pad = getComputedStyle(el);
+    const bottom = el.clientHeight - parseFloat(pad.paddingBottom);
+    const right = el.clientWidth - parseFloat(pad.paddingRight);
     const y = HEAD + next[0] * ROW;
     if (y < el.scrollTop + HEAD) el.scrollTop = y - HEAD;
-    else if (y + ROW > el.scrollTop + el.clientHeight)
-      el.scrollTop = y + ROW - el.clientHeight;
+    else if (y + ROW > el.scrollTop + bottom) el.scrollTop = y + ROW - bottom;
     const x = NUMBERS + widths.slice(0, next[1]).reduce((a, b) => a + b, 0);
     const w = widths[next[1]] ?? 0;
     if (x < el.scrollLeft + NUMBERS) el.scrollLeft = x - NUMBERS;
-    else if (x + w > el.scrollLeft + el.clientWidth)
-      el.scrollLeft = x + w - el.clientWidth;
+    else if (x + w > el.scrollLeft + right) el.scrollLeft = x + w - right;
   }
 
   const capped = sheet.rowCount > rows || sheet.columns > columns;
