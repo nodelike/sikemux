@@ -571,6 +571,13 @@ pub(crate) async fn send_a2a_message(
     enqueue_on_offline: bool,
 ) -> Result<A2ASendResult, String> {
     message.body = crate::server::peer_a2a::scrub_outbound_a2a_body(&message.body, project_root)?;
+    message.body = crate::server::peer_a2a::enforce_a2a_summary_egress(
+        core,
+        None,
+        project_root,
+        &target.org,
+        &message.body,
+    )?;
     if let Some(work) = message.work.as_mut() {
         if !work.title.trim().is_empty() {
             work.title =
@@ -579,11 +586,22 @@ pub(crate) async fn send_a2a_message(
         if !work.details.trim().is_empty() {
             work.details =
                 crate::server::peer_a2a::scrub_outbound_a2a_body(&work.details, project_root)?;
+            work.details = crate::server::peer_a2a::enforce_a2a_summary_egress(
+                core,
+                None,
+                project_root,
+                &target.org,
+                &work.details,
+            )?;
         }
         if let Some(note) = work.note.as_deref().filter(|s| !s.trim().is_empty()) {
-            work.note = Some(crate::server::peer_a2a::scrub_outbound_a2a_body(
-                note,
+            let scrubbed = crate::server::peer_a2a::scrub_outbound_a2a_body(note, project_root)?;
+            work.note = Some(crate::server::peer_a2a::enforce_a2a_summary_egress(
+                core,
+                None,
                 project_root,
+                &target.org,
+                &scrubbed,
             )?);
         }
     }

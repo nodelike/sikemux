@@ -1,5 +1,6 @@
 pub(crate) mod blobs;
 pub(crate) mod leases;
+pub(crate) mod summary_egress;
 pub(crate) mod taint;
 
 use std::collections::BTreeMap;
@@ -23,6 +24,7 @@ use crate::server::Core;
 
 use self::blobs::{BlobPool, MAX_INLINE_BYTES};
 use self::leases::LeaseStore;
+use self::summary_egress::SummaryEgressRegistry;
 use self::taint::{TaintRegistry, WriteTarget};
 
 pub(crate) const PERSONAL_NAMESPACE: &str = "space-personal";
@@ -85,6 +87,7 @@ pub(crate) struct SharedSpace {
     blobs: BlobPool,
     leases: LeaseStore,
     taint: TaintRegistry,
+    summary_egress: SummaryEgressRegistry,
 }
 
 impl SharedSpace {
@@ -93,6 +96,7 @@ impl SharedSpace {
             blobs: BlobPool::new(data_dir),
             leases: LeaseStore::new(data_dir),
             taint: TaintRegistry::default(),
+            summary_egress: SummaryEgressRegistry::new(data_dir),
         }
     }
 
@@ -107,9 +111,17 @@ impl SharedSpace {
     pub(crate) fn taint(&self) -> &TaintRegistry {
         &self.taint
     }
+
+    pub(crate) fn summary_egress(&self) -> &SummaryEgressRegistry {
+        &self.summary_egress
+    }
 }
 
-impl super::part::Part for SharedSpace {}
+impl super::part::Part for SharedSpace {
+    fn flush(&self) {
+        self.summary_egress.flush();
+    }
+}
 
 pub(crate) fn is_space_namespace(id: &str) -> bool {
     id.starts_with("space-")

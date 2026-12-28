@@ -19,6 +19,7 @@ use super::Core;
 use crate::server::changed::{ChangedCore, What};
 use crate::server::parts::Parts;
 use crate::server::repo_state::RepoParts;
+use crate::server::workspace_state::WorkspaceParts;
 use sikemux_plugin_api::vault::{as_caller, Caller};
 use sikemux_process::sync::Locked;
 use sikemux_repo::server::attention::{OutboundCandidate, OutboundSendRecord};
@@ -2171,6 +2172,25 @@ pub(crate) async fn settle(
                 });
                 core.changed(What::View);
             }
+            let ledger_project = budget
+                .as_ref()
+                .map(|record| record.project.clone())
+                .or_else(|| {
+                    approval
+                        .agent_id
+                        .as_deref()
+                        .and_then(|id| core.workspaces().agent(id).map(|agent| agent.project))
+                })
+                .unwrap_or_default();
+            super::action_mandate::record_human_approved(
+                core,
+                approval.agent_id.as_deref(),
+                &ledger_project,
+                plugin,
+                method,
+                agent_tool.as_deref(),
+                &held.arguments,
+            );
             Ok(format_approved_result(&done))
         }
         Does::Decline => {

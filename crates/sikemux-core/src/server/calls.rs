@@ -1107,6 +1107,148 @@ calls! { core, client, method, params;
     "thoughtList" = ThoughtList: Watch, any_program => {
         super::intake::thought_list(&core, params.unwrap_or_default())
     },
+    "actionMandatesList": Watch, any_program => {
+        let p: ActionMandatesListParams =
+            parse(if params.is_null() { json!({}) } else { params })?;
+        let (org_rules, project_rules) = core
+            .action_mandates()
+            .list_rules(p.org_id.as_deref(), p.project.as_deref());
+        answer(json!({
+            "orgRules": org_rules,
+            "projectRules": project_rules,
+        }))
+    },
+    "actionMandatesSet": Owner => {
+        let p: ActionMandatesSetParams = parse(params)?;
+        let updated = if let Some(rule_id) = p.remove_rule_id.as_deref() {
+            core.action_mandates()
+                .remove_rule(p.scope, &p.scope_id, rule_id)
+                .map_err(CoreError::from)?
+        } else if let Some(rule) = p.upsert {
+            core.action_mandates()
+                .upsert_rule(p.scope, &p.scope_id, rule)
+                .map_err(CoreError::from)?
+        } else if let Some(rules) = p.rules {
+            core.action_mandates()
+                .set_rules(p.scope, &p.scope_id, rules)
+                .map_err(CoreError::from)?
+        } else {
+            return Err(CoreError::from(
+                "actionMandatesSet requires `rules`, `upsert`, or `removeRuleId`",
+            ));
+        };
+        answer(json!({
+            "scope": p.scope,
+            "scopeId": p.scope_id,
+            "rules": updated,
+        }))
+    },
+    "actionMandateTest": Watch, any_program => {
+        let p: ActionMandateTestParams = parse(params)?;
+        let eval = core
+            .action_mandates()
+            .evaluate(&p.context, p.invariants.unwrap_or_default());
+        answer(eval)
+    },
+    "actionMandateLedger": Watch, any_program => {
+        let p: super::action_mandate::ledger::LedgerQuery =
+            parse(if params.is_null() { json!({}) } else { params })?;
+        let report = core.action_mandates().ledger().query(&p);
+        answer(report)
+    },
+    "summaryEgressPolicyList": Watch, any_program => {
+        let policies = core.space().summary_egress().list();
+        answer(json!({ "policies": policies }))
+    },
+    "summaryEgressPolicySet": Owner => {
+        let p: super::space::summary_egress::ScopeEgressPolicy = parse(params)?;
+        let saved = core
+            .space()
+            .summary_egress()
+            .set(p)
+            .map_err(CoreError::from)?;
+        answer(saved)
+    },
+    "summaryEgressCheck": Watch, any_program => {
+        let p: SummaryEgressCheckParams = parse(params)?;
+        let policy = p
+            .policy
+            .or_else(|| {
+                p.scope_key
+                    .as_deref()
+                    .and_then(|k| core.space().summary_egress().get(k))
+            })
+            .unwrap_or_else(|| {
+                super::space::summary_egress::ScopeEgressPolicy::summary_only_default(
+                    p.scope_key.unwrap_or_else(|| "check".to_owned()),
+                )
+            });
+        let raw_refs: Vec<&str> = p.raw_source_excerpts.iter().map(String::as_str).collect();
+        let project_root = p.project_root.as_deref().map(std::path::Path::new);
+        let report = super::space::summary_egress::enforce(
+            &super::space::summary_egress::SummaryEgressRequest {
+                text: &p.text,
+                mode: p.mode,
+                policy,
+                source_refs: p.source_refs,
+                raw_source_excerpts: raw_refs,
+                project_root,
+            },
+        );
+        answer(report)
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ActionMandatesListParams {
+    #[serde(default)]
+    org_id: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ActionMandatesSetParams {
+    scope: super::action_mandate::MandatePolicyScope,
+    scope_id: String,
+    #[serde(default)]
+    rules: Option<Vec<super::action_mandate::ActionMandateRule>>,
+    #[serde(default)]
+    upsert: Option<super::action_mandate::ActionMandateRule>,
+    #[serde(default)]
+    remove_rule_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ActionMandateTestParams {
+    context: super::action_mandate::MandateActionContext,
+    #[serde(default)]
+    invariants: Option<super::action_mandate::SecurityInvariants>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SummaryEgressCheckParams {
+    text: String,
+    #[serde(default = "default_summary_egress_check_mode")]
+    mode: super::space::summary_egress::SummaryEgressMode,
+    #[serde(default)]
+    scope_key: Option<String>,
+    #[serde(default)]
+    policy: Option<super::space::summary_egress::ScopeEgressPolicy>,
+    #[serde(default)]
+    source_refs: Vec<String>,
+    #[serde(default)]
+    raw_source_excerpts: Vec<String>,
+    #[serde(default)]
+    project_root: Option<String>,
+}
+
+fn default_summary_egress_check_mode() -> super::space::summary_egress::SummaryEgressMode {
+    super::space::summary_egress::SummaryEgressMode::StrictBlock
 }
 
 #[derive(Deserialize)]

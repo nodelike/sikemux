@@ -863,6 +863,11 @@ async fn dispatch(
             }
         }
     }
+    let matched_mandate = super::action_mandate::check_harness_mandate(
+        core,
+        &request,
+        super::auto_classifier::has_builtin_human_approval(core, &request),
+    )?;
     super::evidence_gate::check_harness_gate(
         core,
         request.agent_id.as_deref(),
@@ -1421,6 +1426,16 @@ async fn dispatch(
         if method_for_taint == "browser.drive" {
             if let Some(map) = value.as_object_mut() {
                 map.remove("_driveTaint");
+            }
+        }
+        if let Some((ref mandate_ctx, ref mandate_eval)) = matched_mandate {
+            if !is_pending_approval_envelope(value) {
+                super::action_mandate::record_auto_executed(
+                    core,
+                    agent_for_taint.as_deref(),
+                    mandate_ctx,
+                    mandate_eval,
+                );
             }
         }
     } else if let Err(error) = &mut outcome {
@@ -2164,6 +2179,7 @@ pub(super) fn handing(
     for agent in &reached {
         core.space().taint().inherit_untrusted(from, agent);
         core.space().taint().inherit_external_chat(from, agent);
+        core.space().taint().inherit_summary_only(from, agent);
     }
     answer
 }

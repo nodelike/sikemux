@@ -811,6 +811,23 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
             if !matches_scope(held.store) {
                 continue;
             }
+            if core.space().summary_egress().has_any_summary_only() {
+                let mut check_scopes = vec![held.key.clone()];
+                if held.store == Store::Org {
+                    if let Some(shared) = state.org_shared_for_key(&project, &held.key) {
+                        let canonical = crate::server::space::taint::canonical_org_key(&shared.org);
+                        check_scopes.push(format!("org:{canonical}"));
+                    }
+                }
+                if core
+                    .space()
+                    .summary_egress()
+                    .effective_for_scopes(&check_scopes)
+                    .is_some()
+                {
+                    core.space().taint().mark_summary_only(&agent, &held.key);
+                }
+            }
             let scope_name = match held.store {
                 Store::Project => "project",
                 Store::Space => "space",

@@ -226,6 +226,8 @@ pub(crate) struct SourceChunkHit {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SourceWindow {
     pub(crate) source_id: String,
+    #[serde(default)]
+    pub(crate) store_key: String,
     pub(crate) title: String,
     pub(crate) trust_class: TrustClass,
     pub(crate) anchor: String,
@@ -1098,6 +1100,7 @@ pub(crate) fn read_source_window_conn(
 
     Ok(Some(SourceWindow {
         source_id: record.summary.source_id,
+        store_key: record.summary.store_key,
         title: record.summary.title,
         trust_class: record.summary.trust_class,
         anchor: resolved_anchor,
