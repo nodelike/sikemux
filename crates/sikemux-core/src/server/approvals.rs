@@ -1772,6 +1772,41 @@ pub(crate) fn propose_external_request(
         Some("external_request_create"),
         &arguments,
     )?;
+    let preview_body = arguments
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| clip_body_preview(s, MAX_APPROVAL_BODY_PREVIEW_BYTES));
+    let (body, body_truncated) = match preview_body {
+        Some((clipped, truncated)) => (Some(clipped), truncated),
+        None => (None, false),
+    };
+    let preview = ApprovalPreview {
+        kind: "external_request".to_owned(),
+        account: sender.map(str::to_owned),
+        space_badge: None,
+        target: Some("External magic approval link".to_owned()),
+        subject: Some(title.to_owned()),
+        body,
+        body_truncated,
+        recipients: recipient
+            .map(|label| {
+                vec![ApprovalRecipient {
+                    address: label.to_owned(),
+                    display: Some(label.to_owned()),
+                    domain: None,
+                    role: ApprovalRecipientRole::To,
+                    scope: ApprovalRecipientScope::External,
+                    member_name: None,
+                }]
+            })
+            .unwrap_or_default(),
+        attachments: Vec::new(),
+        tainted_egress: tainted_egress_warning(core, &agent_id),
+        editable_fields: Vec::new(),
+        batch_group_key: None,
+    };
     let approval = Approval {
         plugin: "external_request".to_owned(),
         method: "request.create".to_owned(),
@@ -1782,9 +1817,14 @@ pub(crate) fn propose_external_request(
         budget,
         exact_call_token: Some(exact_call_token),
         does: vec![Does::Approve, Does::Decline],
-        held: Some(Arc::new(Held { arguments, caller })),
+        held: Some(Arc::new(Held {
+            arguments,
+            caller,
+            resolved_base: None,
+        })),
         tainted_egress: false,
         taint_sources: Vec::new(),
+        preview: Some(preview),
     };
     questions::put_to_person(
         core,
