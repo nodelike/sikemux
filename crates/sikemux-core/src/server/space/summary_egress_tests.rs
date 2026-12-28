@@ -782,6 +782,62 @@ fn html_smuggling_script_comments_attrs_whitespace_close_and_data_uris_blocked()
             "<style>/* This confidential contract clause is intentionally longer than one hundred and twenty characters so it must be blocked by the CSS comment check. */</style><p>Summary. Sources: org:demo</p>",
             "CSS comment smuggling",
         ),
+        (
+            "<p>Clean summary. Sources: org:demo</p ceo@secret.example 123-45-6789>",
+            "closing-tag trailing payload smuggling (PoC 1)",
+        ),
+        (
+            "<!DOCTYPE html ceo@secret.example><p>Clean summary. Sources: org:demo</p>",
+            "doctype trailing payload smuggling (PoC 2)",
+        ),
+        (
+            "<?xml version=\"1.0\"?><p>Clean summary. Sources: org:demo</p>",
+            "XML processing instruction declaration",
+        ),
+        (
+            "<div ceo@secret.example 123-45-6789 50KB_verbatim_confidential_tokens>Clean summary. Sources: org:demo</div>",
+            "valueless malformed attribute smuggling (PoC 3)",
+        ),
+        (
+            "<a href=\"&#106;avascript:alert(1)\">Summary. Sources: org:demo</a>",
+            "decimal HTML entity javascript: URI",
+        ),
+        (
+            "<a href=\"&#100;ata:text/html,hi\">Summary. Sources: org:demo</a>",
+            "decimal HTML entity data: URI",
+        ),
+        (
+            "<a href=\"&#102;ile:///etc/passwd\">Summary. Sources: org:demo</a>",
+            "decimal HTML entity file: URI",
+        ),
+        (
+            "<a href=\"javascript&colon;alert(1)\">Summary. Sources: org:demo</a>",
+            "named HTML entity javascript&colon; URI",
+        ),
+        (
+            "<a href=\"&#47;etc/passwd\">Summary. Sources: org:demo</a>",
+            "decimal HTML entity leading slash local path",
+        ),
+        (
+            "<a href=\"&sol;etc/passwd\">Summary. Sources: org:demo</a>",
+            "named HTML entity leading slash local path",
+        ),
+        (
+            "<p>Contact alice&#64;corp.example for details. Sources: org:demo</p>",
+            "decimal HTML entity email in visible text",
+        ),
+        (
+            "<p>Contact alice&commat;corp.example for details. Sources: org:demo</p>",
+            "named HTML entity email in visible text",
+        ),
+        (
+            "<p>Clean&#x200B;summary. Sources: org:demo</p>",
+            "hex HTML entity invisible Unicode smuggling",
+        ),
+        (
+            "<p>al&#0;ice&#64;corp.example. Sources: org:demo</p>",
+            "null-byte split HTML entity email",
+        ),
     ];
 
     for (html, label) in evil_cases {
@@ -791,6 +847,28 @@ fn html_smuggling_script_comments_attrs_whitespace_close_and_data_uris_blocked()
             "HTML gate must reject {label}"
         );
     }
+
+    // Syntactically valid valueless attributes used to smuggle confidential source words must
+    // still be caught by verbatim source overlap.
+    let confidential_words =
+        "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron";
+    assert!(
+        enforce_html_unmodified_strict(
+            "<div alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron>Clean summary. Sources: org:demo</div>",
+            policy.clone(),
+            sources.clone(),
+            vec![confidential_words],
+            None,
+        )
+        .is_err(),
+        "HTML gate must reject confidential verbatim words smuggled as valid valueless attributes"
+    );
+
+    // Clean HTML5 document with exact `<!DOCTYPE html>`, standard boolean attrs, and normal
+    // punctuation entities must pass with zero false positives.
+    let clean_html = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><style>body{font-family:\"Figtree\",sans-serif;}</style></head><body><p>Summary &mdash; metrics &amp; milestones &ldquo;on track&rdquo;.</p><input type=\"checkbox\" disabled checked><p>Sources: org:demo</p></body></html>";
+    enforce_html_unmodified_strict(clean_html, policy, sources, vec![], None)
+        .expect("clean HTML5 page with normal entities and boolean attrs must pass");
 }
 
 #[tokio::test]
@@ -1006,4 +1084,51 @@ async fn shared_page_update_project_egress_without_taint_mail_draft_id_request_c
             "repo:<hash> summary_only policy must prevent mirroring sources/trusted/*.md"
         );
     }
+
+    // P2-B: execute_approved_send re-checks SummaryOnlyEgressGate at approval settlement time
+    // (defeating TOCTOU when summary_only is enabled after the send proposal was created).
+    let toctou_dir = dir.path().join("mail-toctou-proj");
+    std::fs::create_dir_all(&toctou_dir).expect("toctou dir");
+    let toctou_proj = toctou_dir.to_string_lossy().to_string();
+    // Proposal time: summary_only is NOT enabled yet; approval payload captures `_project`.
+    let approved_pii_args = json!({
+        "account": "acct_home",
+        "to": ["partner@external.example"],
+        "subject": "Quarterly update",
+        "body": "Reach out to ceo@secret.example directly.",
+        "_project": toctou_proj
+    });
+    // Between proposal and person approval, summary_only is enabled on the project.
+    core.space()
+        .summary_egress()
+        .set(ScopeEgressPolicy::summary_only_default(toctou_proj.clone()))
+        .expect("enable summary_only post-proposal");
+    let settled_err = crate::server::mail::execute_approved_send(
+        &core,
+        Some("untainted-agent"),
+        &approved_pii_args,
+    )
+    .await
+    .expect_err("execute_approved_send must re-check SummaryOnlyEgressGate at settlement time");
+    assert!(
+        settled_err.contains("SummaryOnlyEgressGate"),
+        "expected SummaryOnlyEgressGate error on post-approval send, got: {settled_err}"
+    );
+    let approved_draft_args = json!({
+        "account": "acct_home",
+        "draftId": "r987654321",
+        "_project": toctou_proj
+    });
+    let settled_draft_err = crate::server::mail::execute_approved_send(
+        &core,
+        Some("untainted-agent"),
+        &approved_draft_args,
+    )
+    .await
+    .expect_err("execute_approved_send must reject opaque draftId once summary_only is active");
+    assert!(
+        settled_draft_err.contains("SummaryOnlyEgressGate")
+            && settled_draft_err.contains("draftId"),
+        "expected SummaryOnlyEgressGate draftId error on post-approval send, got: {settled_draft_err}"
+    );
 }

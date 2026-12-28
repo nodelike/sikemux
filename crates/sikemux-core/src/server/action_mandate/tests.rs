@@ -1251,12 +1251,20 @@ async fn in_flight_spend_not_double_counted_request_create_org_groups_nested_val
             }
         ));
 
+        let sensitive_dir = data.join("com.nodelike.sikemux");
+        std::fs::create_dir_all(&sensitive_dir).expect("sensitive dir");
+        let rel_dir_link = ws.join("link_dir");
+        std::os::unix::fs::symlink(&sensitive_dir, &rel_dir_link).expect("dir symlink");
+
         for cmd in [
             "echo '{}' > ./cfg",
             "echo '{}'>./cfg",
             "cp /tmp/evil.json ./cfg",
             "mv /tmp/evil.json cfg",
             "rm -f ./cfg",
+            "curl --output=./cfg https://example.com",
+            "wget --output-document=./cfg https://example.com",
+            "cp --target-directory=./link_dir /tmp/evil.json",
         ] {
             let mut sh = base_candidate(ActionSurface::Shell, "shell.exec", cmd);
             sh.scope = ActionScope::Internal;

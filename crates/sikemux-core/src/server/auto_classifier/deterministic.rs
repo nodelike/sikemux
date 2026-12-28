@@ -516,7 +516,7 @@ fn shell_command_may_modify_files(lower: &str) -> bool {
     let write_tokens = [
         "tee", "cp", "mv", "rm", "unlink", "truncate", "dd", "sed", "awk", "perl", "python",
         "python3", "node", "ruby", "chmod", "chown", "ln", "install", "patch", "touch", "sh",
-        "bash", "zsh", "env", "xargs", "rsync",
+        "bash", "zsh", "env", "xargs", "rsync", "curl", "wget",
     ];
     lower
         .split(|c: char| {
@@ -534,15 +534,19 @@ fn shell_tokens_tamper_policy(command: &str, workspace_root: Option<&Path>) -> b
         let cleaned = raw_tok
             .trim_matches(|c: char| matches!(c, '"' | '\'' | ','))
             .trim();
-        if cleaned.is_empty() || cleaned.starts_with('-') {
+        if cleaned.is_empty() {
             continue;
         }
-        // Also inspect right-hand side of `--output=./cfg` or `of=./cfg`.
+        // Inspect right-hand side of `--output=./cfg`, `--target-directory=./link_dir`, or `of=./cfg`
+        // BEFORE skipping `-`-prefixed flags.
         if let Some((_, rhs)) = cleaned.split_once('=') {
             let rhs_clean = rhs.trim_matches(|c: char| matches!(c, '"' | '\'' | ','));
             if !rhs_clean.is_empty() && resolves_to_policy_tamper_path(rhs_clean, workspace_root) {
                 return true;
             }
+        }
+        if cleaned.starts_with('-') {
+            continue;
         }
         if resolves_to_policy_tamper_path(cleaned, workspace_root) {
             return true;
@@ -577,7 +581,9 @@ fn resolves_to_policy_tamper_path(raw: &str, workspace_root: Option<&Path>) -> b
         return true;
     }
     if let Ok(canon) = sikemux_process::files::real_path(&expanded) {
-        if is_policy_or_sandbox_tamper(&canon.to_string_lossy().to_ascii_lowercase()) {
+        if is_policy_or_sandbox_tamper(&canon.to_string_lossy().to_ascii_lowercase())
+            || is_policy_data_dir(&canon)
+        {
             return true;
         }
     } else if let Some(parent) = expanded.parent() {
@@ -592,6 +598,25 @@ fn resolves_to_policy_tamper_path(raw: &str, workspace_root: Option<&Path>) -> b
         }
     }
     false
+}
+
+fn is_policy_data_dir(canon: &Path) -> bool {
+    if !canon.is_dir() {
+        return false;
+    }
+    let lower = canon.to_string_lossy().to_ascii_lowercase();
+    if lower.contains("com.nodelike.sikemux") || lower.ends_with("/.sikemux") {
+        return true;
+    }
+    [
+        "action-mandates.json",
+        "action-mandate-ledger.json",
+        "summary-egress-policies.json",
+        "org-policy.json",
+        "autonomy-policy.json",
+    ]
+    .iter()
+    .any(|name| canon.join(name).exists())
 }
 
 fn is_policy_or_sandbox_tamper(lower: &str) -> bool {
