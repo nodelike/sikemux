@@ -2279,3 +2279,91 @@ async fn external_waits_projects_mail_and_webhook_triggers_into_work_with_and_cl
     assert!(check_now(&core, 9101).await);
     assert!(!check_now(&core, 9102).await);
 }
+
+#[tokio::test]
+async fn external_waits_strips_email_pii_urls_and_webhook_secret_tokens() {
+    use crate::server::external_requests::ExternalRequestWatch;
+    use crate::server::workspace::{add_project, new_agent, AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::ServerCore;
+    use sikemux_wire::protocol::PermissionMode;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let project = add_project(&core, AddProjectParams::at(dir.path().to_owned()))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+    core.workspaces()
+        .put_agent(new_agent(
+            "worker-pii".to_owned(),
+            "claude".to_owned(),
+            project.id.clone(),
+            project.path.clone(),
+            PermissionMode::default(),
+        ))
+        .unwrap();
+
+    // 1. ExternalRequestWatch with raw email recipient_label must strip email PII (Rule #15).
+    let watch = ExternalRequestWatch {
+        request_id: "req-pii-1".to_owned(),
+        root_request_id: "req-pii-1".to_owned(),
+        title: "Approve invoice for bob@client.example".to_owned(),
+        recipient_label: Some("alice@vendor.com".to_owned()),
+        sender_label: None,
+        url: "https://link.sikemux.com/r/req-pii-1".to_owned(),
+        page_id: None,
+        work_id: None,
+        work_project: Some(folder.clone()),
+        response_policy: "single_use".to_owned(),
+        expires_at: None,
+        passcode_required: false,
+        delegation_depth: 0,
+        status: "pending".to_owned(),
+    };
+    assert_eq!(watch.sanitized_party().as_deref(), Some("vendor.com"));
+    assert!(
+        !watch.wait_label().contains("alice@vendor.com")
+            && !watch.wait_label().contains("bob@client.example"),
+        "ExternalRequestWatch wait_label leaked email PII: {}",
+        watch.wait_label()
+    );
+
+    // 2. Webhook trigger title with secret URL/query/tokens must scrub all secrets before projection.
+    let mut hook_trigger = trigger(
+        9201,
+        json!({ "kind": "webhook", "url": "https://hooks.internal/cb" }),
+        json!({
+            "agentId": "worker-pii",
+            "title": "Stripe callback https://hooks.stripe.com/v1/cb?secret=whsec_supersecret999888777666&token=abc sk-ant-api03-1234567890abcdef1234567890",
+            "hookId": "h-secret"
+        }),
+    );
+    hook_trigger.external_request = None;
+
+    let mut req_trigger = trigger(
+        9202,
+        json!({ "kind": "webhook", "url": "https://hooks.internal/ext" }),
+        json!({
+            "agentId": "worker-pii",
+            "title": "Vendor sign-off",
+            "hookId": "h-ext"
+        }),
+    );
+    req_trigger.external_request = Some(watch);
+
+    core.triggers().state.locked().triggers = vec![hook_trigger, req_trigger];
+
+    let waits = external_waits(&core, &folder);
+    let hook_wait = waits.iter().find(|w| w.id == 9201).unwrap();
+    assert!(!hook_wait.label.contains("whsec_"));
+    assert!(!hook_wait.label.contains("supersecret"));
+    assert!(!hook_wait.label.contains("sk-ant-api03"));
+    assert!(!hook_wait.label.contains("?secret="));
+    assert_eq!(hook_wait.external_party.as_deref(), Some("Stripe"));
+
+    let req_wait = waits.iter().find(|w| w.id == 9202).unwrap();
+    assert_eq!(req_wait.external_party.as_deref(), Some("vendor.com"));
+    assert!(!req_wait.label.contains("alice@vendor.com"));
+    assert!(!req_wait.label.contains("bob@client.example"));
+}

@@ -366,6 +366,22 @@ pub(crate) fn validate_gmail_path_segment<'a>(
     Ok(trimmed)
 }
 
+pub(crate) async fn delete_draft(
+    client: &reqwest::Client,
+    token: &str,
+    draft_id: &str,
+) -> Result<(), String> {
+    let draft_id = validate_gmail_path_segment("draftId", draft_id)?;
+    let resp = client
+        .delete(format!("{GMAIL_API_BASE}/drafts/{draft_id}"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|error| format!("Gmail drafts.delete failed: {error}"))?;
+    let _ = check_status(resp, "Gmail drafts.delete").await?;
+    Ok(())
+}
+
 pub(crate) async fn get_draft(
     client: &reqwest::Client,
     token: &str,

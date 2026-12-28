@@ -470,62 +470,58 @@ pub struct WorkWith {
     pub external: bool,
 }
 
-/// Maps a domain, brand hint, or connector slug to a canonical built-in icon key without
-/// downloading external logos (Decision #1031).
-pub fn canonical_external_icon_key(hint_or_domain: &str) -> Option<&'static str> {
-    let raw = hint_or_domain.trim().to_ascii_lowercase();
+/// Maps an exact hostname or registrable domain suffix to a canonical built-in icon key without
+/// loose token splitting (prevents `my-stripe-partner.example` -> `stripe` or `mail.vendor.com`
+/// -> `inbox`).
+pub fn canonical_external_icon_key_for_domain(domain: &str) -> Option<&'static str> {
+    let raw = domain.trim().to_ascii_lowercase();
     let trimmed = raw
         .trim_start_matches("https://")
         .trim_start_matches("http://")
         .split(['/', '?', '#'])
         .next()
         .unwrap_or_default()
+        .split(':')
+        .next()
+        .unwrap_or_default()
         .trim_start_matches("www.")
         .trim_end_matches('.');
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
         return None;
     }
     match trimmed {
-        "github" | "github.com" => Some("github"),
-        "gitlab" | "gitlab.com" => Some("gitlab"),
-        "bitbucket" | "bitbucket.org" => Some("bitbucket"),
-        "forgejo" => Some("forgejo"),
-        "gitea" => Some("gitea"),
-        "rundeck" => Some("rundeck"),
-        "stripe" | "stripe.com" => Some("stripe"),
-        "slack" | "slack.com" => Some("slack"),
-        "linear" | "linear.app" => Some("linear"),
-        "jira" => Some("jira"),
-        "atlassian" | "atlassian.com" | "atlassian.net" => Some("atlassian"),
-        "sentry" | "sentry.io" => Some("sentry"),
-        "notion" | "notion.so" => Some("notion"),
-        "vercel" | "vercel.com" => Some("vercel"),
-        "cloudflare" | "cloudflare.com" => Some("cloudflare"),
-        "discord" | "discord.com" => Some("discord"),
-        "aws" | "amazonaws.com" | "aws.amazon.com" => Some("aws"),
-        "signoz" | "signoz.io" => Some("signoz"),
-        "apple" | "apple.com" | "appstoreconnect.apple.com" => Some("apple"),
-        "google-play" | "googleplay" | "play.google.com" => Some("googleplay"),
-        "gmail" | "mail.google.com" => Some("gmail"),
-        "mail" | "email" | "inbox" => Some("inbox"),
-        "webhook" | "hook" => Some("bolt"),
-        "external_request" | "external-request" | "link" => Some("link"),
-        "supabase" | "supabase.com" | "supabase.co" => Some("supabase"),
-        "posthog" | "posthog.com" => Some("posthog"),
-        "datadog" | "datadoghq.com" => Some("datadog"),
-        "intercom" | "intercom.io" | "intercom.com" => Some("intercom"),
-        "figma" | "figma.com" => Some("figma"),
-        "asana" | "asana.com" => Some("asana"),
-        "hubspot" | "hubspot.com" => Some("hubspot"),
-        "paypal" | "paypal.com" => Some("paypal"),
-        "outlook" | "office.com" | "office365.com" | "microsoft365" | "microsoft.com" => {
-            Some("microsoft365")
-        }
-        "netlify" | "netlify.com" => Some("netlify"),
-        "railway" | "railway.app" => Some("railway"),
-        "workos" | "workos.com" => Some("workos"),
-        "webflow" | "webflow.com" => Some("webflow"),
-        "canva" | "canva.com" => Some("canva"),
+        "github.com" => Some("github"),
+        "gitlab.com" => Some("gitlab"),
+        "bitbucket.org" => Some("bitbucket"),
+        "stripe.com" => Some("stripe"),
+        "slack.com" => Some("slack"),
+        "linear.app" => Some("linear"),
+        "atlassian.net" => Some("jira"),
+        "atlassian.com" => Some("atlassian"),
+        "sentry.io" => Some("sentry"),
+        "notion.so" => Some("notion"),
+        "vercel.com" => Some("vercel"),
+        "cloudflare.com" => Some("cloudflare"),
+        "discord.com" => Some("discord"),
+        "amazonaws.com" | "aws.amazon.com" => Some("aws"),
+        "signoz.io" => Some("signoz"),
+        "apple.com" | "appstoreconnect.apple.com" => Some("apple"),
+        "play.google.com" => Some("googleplay"),
+        "mail.google.com" | "gmail.com" => Some("gmail"),
+        "supabase.com" | "supabase.co" => Some("supabase"),
+        "posthog.com" => Some("posthog"),
+        "datadoghq.com" => Some("datadog"),
+        "intercom.io" | "intercom.com" => Some("intercom"),
+        "figma.com" => Some("figma"),
+        "asana.com" => Some("asana"),
+        "hubspot.com" => Some("hubspot"),
+        "paypal.com" => Some("paypal"),
+        "outlook.com" | "office.com" | "office365.com" | "microsoft.com" => Some("microsoft365"),
+        "netlify.com" => Some("netlify"),
+        "railway.app" => Some("railway"),
+        "workos.com" => Some("workos"),
+        "webflow.com" => Some("webflow"),
+        "canva.com" => Some("canva"),
         _ => {
             for (suffix, key) in [
                 (".github.com", "github"),
@@ -545,55 +541,156 @@ pub fn canonical_external_icon_key(hint_or_domain: &str) -> Option<&'static str>
                 (".signoz.io", "signoz"),
                 (".apple.com", "apple"),
                 (".supabase.co", "supabase"),
+                (".supabase.com", "supabase"),
                 (".posthog.com", "posthog"),
                 (".datadoghq.com", "datadog"),
                 (".intercom.io", "intercom"),
+                (".intercom.com", "intercom"),
                 (".figma.com", "figma"),
                 (".asana.com", "asana"),
                 (".hubspot.com", "hubspot"),
                 (".paypal.com", "paypal"),
                 (".microsoft.com", "microsoft365"),
                 (".office.com", "microsoft365"),
+                (".outlook.com", "microsoft365"),
+                (".netlify.com", "netlify"),
+                (".railway.app", "railway"),
+                (".workos.com", "workos"),
+                (".webflow.com", "webflow"),
+                (".canva.com", "canva"),
             ] {
                 if trimmed.ends_with(suffix) {
                     return Some(key);
                 }
             }
-            for (token, key) in [
-                ("github", "github"),
-                ("gitlab", "gitlab"),
-                ("bitbucket", "bitbucket"),
-                ("stripe", "stripe"),
-                ("slack", "slack"),
-                ("linear", "linear"),
-                ("jira", "jira"),
-                ("atlassian", "atlassian"),
-                ("sentry", "sentry"),
-                ("notion", "notion"),
-                ("vercel", "vercel"),
-                ("cloudflare", "cloudflare"),
-                ("discord", "discord"),
-                ("signoz", "signoz"),
-                ("rundeck", "rundeck"),
-                ("supabase", "supabase"),
-                ("posthog", "posthog"),
-                ("datadog", "datadog"),
-                ("intercom", "intercom"),
-                ("figma", "figma"),
-                ("asana", "asana"),
-                ("hubspot", "hubspot"),
-                ("paypal", "paypal"),
-                ("netlify", "netlify"),
-                ("railway", "railway"),
-                ("workos", "workos"),
-                ("webflow", "webflow"),
-                ("canva", "canva"),
-            ] {
-                if trimmed
-                    .split(|c: char| !c.is_ascii_alphanumeric())
-                    .any(|part| part == token)
-                {
-                    return Some(key);
+            None
+        }
+    }
+}
+
+/// Maps a domain, brand hint, or connector slug to a canonical built-in icon key without
+/// downloading external logos (Decision #1031).
+pub fn canonical_external_icon_key(hint_or_domain: &str) -> Option<&'static str> {
+    let raw = hint_or_domain.trim().to_ascii_lowercase();
+    if raw.is_empty() {
+        return None;
+    }
+    let looks_like_url = raw.starts_with("https://") || raw.starts_with("http://");
+    let stripped = raw
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .trim_start_matches("www.")
+        .trim_end_matches('.');
+    if stripped.is_empty() {
+        return None;
+    }
+    if let Some(key) = canonical_external_icon_key_for_domain(stripped) {
+        return Some(key);
+    }
+    // Hostnames/domains must only match exact or registrable domain suffixes (never loose tokens).
+    // Webhook filter paths (e.g. `header.x-linear-event`, `body.event`) are not hostnames.
+    let is_webhook_filter_path = stripped.starts_with("header.")
+        || stripped.starts_with("body.")
+        || stripped.starts_with("query.")
+        || stripped.starts_with("payload.");
+    if looks_like_url
+        || (stripped.contains('.') && !is_webhook_filter_path && !raw.contains(char::is_whitespace))
+    {
+        return None;
+    }
+    match stripped {
+        "github" => Some("github"),
+        "gitlab" => Some("gitlab"),
+        "bitbucket" => Some("bitbucket"),
+        "forgejo" => Some("forgejo"),
+        "gitea" => Some("gitea"),
+        "rundeck" => Some("rundeck"),
+        "stripe" => Some("stripe"),
+        "slack" => Some("slack"),
+        "linear" => Some("linear"),
+        "jira" => Some("jira"),
+        "atlassian" => Some("atlassian"),
+        "sentry" => Some("sentry"),
+        "notion" => Some("notion"),
+        "vercel" => Some("vercel"),
+        "cloudflare" => Some("cloudflare"),
+        "discord" => Some("discord"),
+        "aws" => Some("aws"),
+        "signoz" => Some("signoz"),
+        "apple" => Some("apple"),
+        "google-play" | "googleplay" => Some("googleplay"),
+        "gmail" => Some("gmail"),
+        "mail" | "email" | "inbox" => Some("inbox"),
+        "webhook" | "hook" => Some("bolt"),
+        "external_request" | "external-request" | "link" => Some("link"),
+        "supabase" => Some("supabase"),
+        "posthog" => Some("posthog"),
+        "datadog" => Some("datadog"),
+        "intercom" => Some("intercom"),
+        "figma" => Some("figma"),
+        "asana" => Some("asana"),
+        "hubspot" => Some("hubspot"),
+        "paypal" => Some("paypal"),
+        "outlook" | "microsoft365" => Some("microsoft365"),
+        "netlify" => Some("netlify"),
+        "railway" => Some("railway"),
+        "workos" => Some("workos"),
+        "webflow" => Some("webflow"),
+        "canva" => Some("canva"),
+        _ => {
+            // Free-text title/hint fallback: match only standalone word tokens (never inside hostnames).
+            for word in raw.split_whitespace() {
+                let clean =
+                    word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-');
+                let word_is_filter = clean.starts_with("header.")
+                    || clean.starts_with("body.")
+                    || clean.starts_with("query.")
+                    || clean.starts_with("payload.");
+                if clean.contains('.') && !word_is_filter {
+                    if let Some(key) = canonical_external_icon_key_for_domain(clean) {
+                        return Some(key);
+                    }
+                    continue;
+                }
+                let subtokens = clean.split(|c: char| !c.is_ascii_alphanumeric());
+                for part in subtokens {
+                    for (token, key) in [
+                        ("github", "github"),
+                        ("gitlab", "gitlab"),
+                        ("bitbucket", "bitbucket"),
+                        ("stripe", "stripe"),
+                        ("slack", "slack"),
+                        ("linear", "linear"),
+                        ("jira", "jira"),
+                        ("atlassian", "atlassian"),
+                        ("sentry", "sentry"),
+                        ("notion", "notion"),
+                        ("vercel", "vercel"),
+                        ("cloudflare", "cloudflare"),
+                        ("discord", "discord"),
+                        ("signoz", "signoz"),
+                        ("rundeck", "rundeck"),
+                        ("supabase", "supabase"),
+                        ("posthog", "posthog"),
+                        ("datadog", "datadog"),
+                        ("intercom", "intercom"),
+                        ("figma", "figma"),
+                        ("asana", "asana"),
+                        ("hubspot", "hubspot"),
+                        ("paypal", "paypal"),
+                        ("netlify", "netlify"),
+                        ("railway", "railway"),
+                        ("workos", "workos"),
+                        ("webflow", "webflow"),
+                        ("canva", "canva"),
+                    ] {
+                        if part == token {
+                            return Some(key);
+                        }
+                    }
                 }
             }
             None
@@ -1437,5 +1534,27 @@ mod tests {
             Some("gmail")
         );
         assert_eq!(canonical_external_icon_key("unknown-vendor.example"), None);
+        // P2 #9: Hostnames must match exact/registrable suffix only (never loose substring tokens).
+        assert_eq!(
+            canonical_external_icon_key("my-stripe-partner.example"),
+            None
+        );
+        assert_eq!(
+            canonical_external_icon_key_for_domain("my-stripe-partner.example"),
+            None
+        );
+        assert_eq!(canonical_external_icon_key("mail.vendor.com"), None);
+        assert_eq!(
+            canonical_external_icon_key_for_domain("mail.vendor.com"),
+            None
+        );
+        assert_eq!(
+            canonical_external_icon_key_for_domain("api.stripe.com"),
+            Some("stripe")
+        );
+        assert_eq!(
+            canonical_external_icon_key("Stripe payment webhook"),
+            Some("stripe")
+        );
     }
 }

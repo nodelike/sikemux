@@ -1748,6 +1748,11 @@ pub(crate) async fn execute_approved_send_with_edit(
     let html = str_param(arguments, "html");
     let in_reply_to = str_param(arguments, "inReplyTo");
     let references = str_param(arguments, "references");
+    if edited && to.is_empty() {
+        return Err(
+            "refusing to send edited email without a resolved recipient payload".to_owned(),
+        );
+    }
     let project = str_param(arguments, "_project").unwrap_or("");
     let loaded_attachments = load_outbound_attachments(core, agent_id, project, arguments)?;
 
@@ -1830,68 +1835,50 @@ pub(crate) async fn execute_approved_send_with_edit(
                 in_reply_to,
                 references,
             });
-            let mut active_token = access_token;
-            if edited {
-                if let (Some(did), Some(msg)) = (draft_id, outbound.as_ref()) {
-                    match gmail::create_or_update_draft(
-                        core.mail().http(),
-                        &active_token,
-                        Some(did),
-                        thread_id,
-                        msg,
-                    )
-                    .await
-                    {
-                        Ok(_) => {}
-                        Err(err) if is_gmail_unauthorized(&err) => {
-                            if let Some(refreshed) =
-                                force_refresh_gmail_token(core, &account, &active_token).await
-                            {
-                                active_token = refreshed;
-                                gmail::create_or_update_draft(
-                                    core.mail().http(),
-                                    &active_token,
-                                    Some(did),
-                                    thread_id,
-                                    msg,
-                                )
-                                .await?;
-                            } else {
-                                return Err(err);
-                            }
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
+            if edited && outbound.is_none() {
+                return Err(
+                    "refusing to send edited email without a resolved message payload".to_owned(),
+                );
             }
-            match gmail::send_message(
+            // When edited, send the exact edited payload directly via messages.send so we never
+            // mutate or wipe a remote draft on send failure, then best-effort delete the old draft.
+            let send_draft_id = if edited { None } else { draft_id };
+            let mut active_token = access_token;
+            let sent = match gmail::send_message(
                 core.mail().http(),
                 &active_token,
-                draft_id,
+                send_draft_id,
                 thread_id,
                 outbound.as_ref(),
             )
             .await
             {
-                Ok(res) => Ok(res),
+                Ok(res) => res,
                 Err(err) if is_gmail_unauthorized(&err) => {
                     if let Some(refreshed) =
                         force_refresh_gmail_token(core, &account, &active_token).await
                     {
+                        active_token = refreshed;
                         gmail::send_message(
                             core.mail().http(),
-                            &refreshed,
-                            draft_id,
+                            &active_token,
+                            send_draft_id,
                             thread_id,
                             outbound.as_ref(),
                         )
-                        .await
+                        .await?
                     } else {
-                        Err(err)
+                        return Err(err);
                     }
                 }
-                Err(err) => Err(err),
+                Err(err) => return Err(err),
+            };
+            if edited {
+                if let Some(did) = draft_id {
+                    let _ = gmail::delete_draft(core.mail().http(), &active_token, did).await;
+                }
             }
+            Ok(sent)
         }
         (
             MailBackend::MicrosoftGraph { .. },
