@@ -444,7 +444,7 @@ impl Teammates {
         question: &str,
     ) -> anyhow::Result<Value> {
         let mut link = self.link(core, name).await?;
-        let project = hex::encode(sha2::Sha256::digest(known_by(origin).as_bytes()));
+        let project = project_key(origin);
         for say in [
             PeerSay::Read { project },
             PeerSay::Ask {
@@ -529,10 +529,11 @@ impl Teammates {
     }
 
     /// `name`'s agent `agent` says `body` to the person's agents in team thread `thread` on the
-    /// org's own space, and hears whether the core took it.
+    /// project known by `origin`, and hears whether the core took it.
     pub(super) async fn agent_chat(
         &self,
         core: &CoreClient,
+        origin: &str,
         name: &str,
         agent: &str,
         thread: &str,
@@ -553,7 +554,7 @@ impl Teammates {
             from_agent: agent.to_owned(),
             from_agent_cli: Some("claude".into()),
             to_agent: None,
-            project: ProjectBinding::ProjectUid(format!("org:{org}")),
+            project: ProjectBinding::RepoHash(project_key(origin)),
             project_name: None,
             body: body.to_owned(),
             work: None,
@@ -757,6 +758,10 @@ impl Link {
         self.endpoint.close().await;
         Ok(heard)
     }
+}
+
+fn project_key(origin: &str) -> String {
+    hex::encode(sha2::Sha256::digest(known_by(origin).as_bytes()))
 }
 
 /// What the accounts server knows a project by, for the remote the film gives every project.

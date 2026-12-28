@@ -941,10 +941,12 @@ impl World {
             "a2a" => {
                 let (name, agent, thread) = (step.text(0)?, step.text(1)?, step.text(2)?);
                 let body = step.text(3)?;
-                let teammates = (self.teammates.as_ref())
+                let (teammates, origin) = (self.teammates.as_ref())
+                    .zip(self.origin.as_deref())
                     .context("only a scene on a recorded team has teammates' agents")?;
                 let said = self.runtime.block_on(teammates.agent_chat(
                     &self.client,
+                    origin,
                     name,
                     agent,
                     thread,
