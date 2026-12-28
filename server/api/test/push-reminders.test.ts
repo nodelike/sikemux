@@ -23,6 +23,7 @@ import { ApnsProvider } from "../src/push/apns.ts";
 import { FcmProvider } from "../src/push/fcm.ts";
 import { Pusher } from "../src/push/send.ts";
 import {
+  computeNextReminderFireAt,
   defaultReminderDedupKey,
   dispatchDuePushReminders,
   MAX_PENDING_REMINDERS_PER_USER,
@@ -30,6 +31,7 @@ import {
   REMINDER_GRACE_MS,
   REMINDER_TERMINAL_RETENTION_MS,
   reminderCollapseId,
+  scrubReminderText,
 } from "../src/triggers/reminders.ts";
 import {
   caller,
@@ -724,5 +726,540 @@ describe("Server-side Push Reminders (Wave 2E-Push)", () => {
     expect(left).toEqual([
       { trigger_id: "local:keep-pending", status: "pending" },
     ]);
+  });
+
+  it("scrubs emails and secret patterns before persisting and before forwarding to APNs/FCM", async () => {
+    const hostAlice = await registered(app, ALICE, "host");
+    await registerPhonePush(ALICE, "fcm", "fcm-scrub-token", "sess_scrub");
+
+    const fireMs = Date.now() + 60_000;
+    const dirtyTitle =
+      'Notify alice@example.com with whsec_abcdef1234567890 password="hunter2"';
+    const dirtyBody =
+      '{"secret": "my-prod-secret"} DB_PASSWORD=pg_secret_pw AWS_SECRET_ACCESS_KEY=aws_key_999 STRIPE_WEBHOOK_SECRET=whsec_9876543210 sk_test_51abc123456 rk_test_51abc123456 pk_test_51abc123456 vault:org/prod/api_key';
+
+    const putRes = await hostRequest(
+      hostAlice,
+      "PUT",
+      "/v1/triggers/reminders",
+      {
+        triggerId: "local:scrub-1",
+        title: dirtyTitle,
+        body: dirtyBody,
+        fireAt: new Date(fireMs).toISOString(),
+      },
+    );
+    expect(putRes.status).toBe(201);
+    const saved = await body(putRes, "PushReminder");
+
+    for (const leaked of [
+      "alice@example.com",
+      "whsec_abcdef1234567890",
+      "hunter2",
+      "my-prod-secret",
+      "pg_secret_pw",
+      "aws_key_999",
+      "whsec_9876543210",
+      "sk_test_51abc123456",
+      "rk_test_51abc123456",
+      "pk_test_51abc123456",
+      "vault:org/prod/api_key",
+    ]) {
+      expect(saved.title).not.toContain(leaked);
+      expect(saved.body).not.toContain(leaked);
+    }
+
+    // Even if an unscrubbed row exists directly in Postgres, dispatcher scrubs before APNs/FCM.
+    await database.db
+      .insertInto("push_reminders")
+      .values({
+        user_id: ALICE,
+        host_id: hostAlice.key,
+        trigger_id: "local:scrub-direct",
+        title: "Direct bob@corp.com api_key: 'super_secret'",
+        body: "Use vault:vlt_1234567890abcdef and sk_test_direct123456",
+        fire_at: new Date(fireMs),
+        cron_expr: null,
+        timezone: "UTC",
+        status: "pending",
+        dedup_key: `direct:${hostAlice.key}:scrub`,
+      })
+      .execute();
+
+    const tick = await dispatchDuePushReminders(database.db, pusher, log, {
+      now: new Date(fireMs + REMINDER_GRACE_MS),
+    });
+    expect(tick.pushed).toBe(2);
+    const directPush = fcm.sent.find((entry) =>
+      String(
+        (entry.body.notification as { title?: string } | undefined)?.title ??
+          "",
+      ).startsWith("Direct "),
+    );
+    expect(directPush).toBeDefined();
+    const notif = directPush?.body.notification as {
+      title: string;
+      body: string;
+    };
+    expect(notif.title).not.toContain("bob@corp.com");
+    expect(notif.title).not.toContain("super_secret");
+    expect(notif.body).not.toContain("vault:vlt_1234567890abcdef");
+    expect(notif.body).not.toContain("sk_test_direct123456");
+
+    // Non-secret text stays intact
+    expect(
+      scrubReminderText("max_tokens: 4096, token_count = 5", 160, "Reminder"),
+    ).toBe("max_tokens: 4096, token_count = 5");
+  });
+
+  it("enforces an hourly minimum recurrence floor for @every and 5-field cron expressions", async () => {
+    const hostAlice = await registered(app, ALICE, "host");
+    const fireAt = new Date(Date.now() + 60_000).toISOString();
+
+    for (const badCron of [
+      "@every:60s",
+      "@every:3599s",
+      "* * * * *",
+      "*/5 * * * *",
+      "0,30 * * * *",
+      "0,15,30,45 9 * * 1-5",
+    ]) {
+      const res = await hostRequest(
+        hostAlice,
+        "PUT",
+        "/v1/triggers/reminders",
+        {
+          triggerId: `local:bad-${badCron.replace(/[^a-z0-9]/gi, "_")}`,
+          title: "Too frequent",
+          body: "Should be rejected",
+          fireAt,
+          cronExpr: badCron,
+          timezone: "UTC",
+        },
+      );
+      expect(res.status, `expected 400 for ${badCron}`).toBe(400);
+    }
+
+    for (const okCron of ["@every:3600s", "0 * * * *", "15 9 * * 1-5"]) {
+      const res = await hostRequest(
+        hostAlice,
+        "PUT",
+        "/v1/triggers/reminders",
+        {
+          triggerId: `local:ok-${okCron.replace(/[^a-z0-9]/gi, "_")}`,
+          title: "Hourly or slower",
+          body: "Allowed",
+          fireAt,
+          cronExpr: okCron,
+          timezone: "UTC",
+        },
+      );
+      expect(res.status, `expected 201 for ${okCron}`).toBe(201);
+    }
+  });
+
+  it("anchors @every:<seconds>s re-arming with zero drift across delayed fires and late acks", async () => {
+    const anchorMs = Date.UTC(2027, 0, 1, 10, 0, 0);
+    // Delayed by 20s grace -> still lands on exact 11:00:00 (zero drift)
+    expect(
+      computeNextReminderFireAt(
+        "@every:3600s",
+        "UTC",
+        anchorMs + 20_000,
+        anchorMs,
+      ),
+    ).toBe(anchorMs + 3_600_000);
+    // Delayed by 2.5h outage -> skips ahead cleanly to 13:00:00 (exact multiple of 3600s)
+    expect(
+      computeNextReminderFireAt(
+        "@every:3600s",
+        "UTC",
+        anchorMs + 2.5 * 3_600_000,
+        anchorMs,
+      ),
+    ).toBe(anchorMs + 3 * 3_600_000);
+
+    const hostAlice = await registered(app, ALICE, "host");
+    await registerPhonePush(ALICE, "fcm", "fcm-drift-token", "sess_drift");
+
+    // Round-trip via dispatcher (20s past fire_at) AND late host ack (15s past fire_at)
+    const slot0Ms = Date.now() + 60_000;
+    const slot1Ms = slot0Ms + 3_600_000;
+    const slot2Ms = slot0Ms + 2 * 3_600_000;
+    const dedup0 = defaultReminderDedupKey(
+      hostAlice.key,
+      "local:anchor-1",
+      slot0Ms,
+    );
+
+    expect(
+      (
+        await hostRequest(hostAlice, "PUT", "/v1/triggers/reminders", {
+          triggerId: "local:anchor-1",
+          title: "Hourly anchor",
+          body: "No drift",
+          fireAt: new Date(slot0Ms).toISOString(),
+          cronExpr: "@every:3600s",
+          timezone: "UTC",
+          dedupKey: dedup0,
+        })
+      ).status,
+    ).toBe(201);
+
+    // Offline fire at T + 25s -> re-armed slot MUST be exact slot1Ms (not slot0Ms + 25s + 1h)
+    const firedOffline = await dispatchDuePushReminders(
+      database.db,
+      pusher,
+      log,
+      {
+        now: new Date(slot0Ms + REMINDER_GRACE_MS + 5_000),
+      },
+    );
+    expect(firedOffline.rearmed).toBe(1);
+
+    const pending1 = await database.db
+      .selectFrom("push_reminders")
+      .select(["fire_at", "dedup_key"])
+      .where("user_id", "=", ALICE)
+      .where("trigger_id", "=", "local:anchor-1")
+      .where("status", "=", "pending")
+      .executeTakeFirstOrThrow();
+    expect(new Date(pending1.fire_at).getTime()).toBe(slot1Ms);
+    expect(pending1.dedup_key).toBe(
+      defaultReminderDedupKey(hostAlice.key, "local:anchor-1", slot1Ms),
+    );
+
+    // Late host ack on slot1 (without explicit nextFireAt) -> exact slot2Ms
+    const ackRes = await hostRequest(
+      hostAlice,
+      "POST",
+      "/v1/triggers/reminders/local:anchor-1/ack",
+      { dedupKey: pending1.dedup_key },
+    );
+    expect(ackRes.status).toBe(200);
+    const acked = await body(ackRes, "PushReminderAckResult");
+    expect(acked.acked).toBe(true);
+    expect(Date.parse(acked.nextReminder?.fireAt ?? "")).toBe(slot2Ms);
+    expect(acked.nextReminder?.dedupKey).toBe(
+      defaultReminderDedupKey(hostAlice.key, "local:anchor-1", slot2Ms),
+    );
+  });
+
+  it("re-arms cleanly on ack over a previously cancelled dedup_key without breaking idempotency for terminal slots", async () => {
+    const hostAlice = await registered(app, ALICE, "host");
+    const slot0Ms = Date.now() + 60_000;
+    const slot1Ms = slot0Ms + 3_600_000;
+    const dedup0 = defaultReminderDedupKey(
+      hostAlice.key,
+      "local:rearm-cancel",
+      slot0Ms,
+    );
+    const dedup1 = defaultReminderDedupKey(
+      hostAlice.key,
+      "local:rearm-cancel",
+      slot1Ms,
+    );
+
+    // Pre-existing cancelled row for slot1
+    await database.db
+      .insertInto("push_reminders")
+      .values({
+        user_id: ALICE,
+        host_id: hostAlice.key,
+        trigger_id: "local:rearm-cancel",
+        title: "Old cancelled title",
+        body: "Old cancelled body",
+        fire_at: new Date(slot1Ms),
+        cron_expr: "@every:3600s",
+        timezone: "UTC",
+        status: "cancelled",
+        dedup_key: dedup1,
+      })
+      .execute();
+
+    expect(
+      (
+        await hostRequest(hostAlice, "PUT", "/v1/triggers/reminders", {
+          triggerId: "local:rearm-cancel",
+          title: "Fresh title",
+          body: "Fresh body",
+          fireAt: new Date(slot0Ms).toISOString(),
+          cronExpr: "@every:3600s",
+          timezone: "UTC",
+          dedupKey: dedup0,
+        })
+      ).status,
+    ).toBe(201);
+
+    const ackRes = await hostRequest(
+      hostAlice,
+      "POST",
+      "/v1/triggers/reminders/local:rearm-cancel/ack",
+      { dedupKey: dedup0 },
+    );
+    expect(ackRes.status).toBe(200);
+    const ack = await body(ackRes, "PushReminderAckResult");
+    expect(ack.acked).toBe(true);
+    expect(ack.nextReminder?.dedupKey).toBe(dedup1);
+    expect(ack.nextReminder?.status).toBe("pending");
+    expect(ack.nextReminder?.title).toBe("Fresh title");
+
+    // If the next slot is already fired, ack must NOT overwrite or reactivate it
+    const slot2Ms = slot1Ms + 3_600_000;
+    const dedup2 = defaultReminderDedupKey(
+      hostAlice.key,
+      "local:rearm-cancel",
+      slot2Ms,
+    );
+    await database.db
+      .insertInto("push_reminders")
+      .values({
+        user_id: ALICE,
+        host_id: hostAlice.key,
+        trigger_id: "local:rearm-cancel",
+        title: "Already fired",
+        body: "Terminal",
+        fire_at: new Date(slot2Ms),
+        cron_expr: "@every:3600s",
+        timezone: "UTC",
+        status: "fired",
+        dedup_key: dedup2,
+      })
+      .execute();
+
+    const ack2Res = await hostRequest(
+      hostAlice,
+      "POST",
+      "/v1/triggers/reminders/local:rearm-cancel/ack",
+      { dedupKey: dedup1 },
+    );
+    expect(ack2Res.status).toBe(200);
+    const ack2 = await body(ack2Res, "PushReminderAckResult");
+    expect(ack2.acked).toBe(true);
+    expect(ack2.nextReminder).toBeUndefined();
+    const slot2Row = await database.db
+      .selectFrom("push_reminders")
+      .select("status")
+      .where("user_id", "=", ALICE)
+      .where("dedup_key", "=", dedup2)
+      .executeTakeFirstOrThrow();
+    expect(slot2Row.status).toBe("fired");
+  });
+
+  it("skips frozen and deleted accounts in both dispatcher and sendUserAlert", async () => {
+    const hostAlice = await registered(app, ALICE, "host");
+    const hostBob = await registered(app, BOB, "host");
+    await registerPhonePush(ALICE, "fcm", "fcm-frozen-alice", "sess_fa");
+    await registerPhonePush(BOB, "fcm", "fcm-deleted-bob", "sess_db");
+
+    const fireMs = Date.now() + 60_000;
+    expect(
+      (
+        await hostRequest(hostAlice, "PUT", "/v1/triggers/reminders", {
+          triggerId: "local:frozen-1",
+          title: "Frozen reminder",
+          body: "Must not fire",
+          fireAt: new Date(fireMs).toISOString(),
+        })
+      ).status,
+    ).toBe(201);
+    expect(
+      (
+        await hostRequest(hostBob, "PUT", "/v1/triggers/reminders", {
+          triggerId: "local:deleted-1",
+          title: "Deleted reminder",
+          body: "Must not fire",
+          fireAt: new Date(fireMs).toISOString(),
+        })
+      ).status,
+    ).toBe(201);
+
+    await database.db
+      .updateTable("users")
+      .set({ frozen_at: new Date() })
+      .where("id", "=", ALICE)
+      .execute();
+    await database.db
+      .updateTable("users")
+      .set({ deleted_at: new Date() })
+      .where("id", "=", BOB)
+      .execute();
+
+    const tick = await dispatchDuePushReminders(database.db, pusher, log, {
+      now: new Date(fireMs + REMINDER_GRACE_MS),
+    });
+    expect(tick).toEqual({
+      claimed: 0,
+      pushed: 0,
+      devicesSent: 0,
+      devicesFailed: 0,
+      rearmed: 0,
+    });
+
+    const directFrozen = await pusher.sendUserAlert({
+      userId: ALICE,
+      collapseId: "c-frozen",
+      title: "Direct frozen",
+      body: "Blocked",
+    });
+    expect(directFrozen).toEqual({
+      attempted: 0,
+      sent: 0,
+      failed: 0,
+      noToken: 0,
+    });
+    const directDeleted = await pusher.sendUserAlert({
+      userId: BOB,
+      collapseId: "c-deleted",
+      title: "Direct deleted",
+      body: "Blocked",
+    });
+    expect(directDeleted).toEqual({
+      attempted: 0,
+      sent: 0,
+      failed: 0,
+      noToken: 0,
+    });
+    expect(fcm.sent).toHaveLength(0);
+  });
+
+  it("retries transient push failures up to 2 attempts, recovers expired crash leases, and bounds slow deliveries", async () => {
+    const hostAlice = await registered(app, ALICE, "host");
+    await registerPhonePush(ALICE, "fcm", "fcm-retry-token", "sess_retry");
+
+    // 1. Transient FCM outage on attempt 1 -> stays pending with backoff; attempt 2 succeeds -> fired + rearmed
+    const fireMs = Date.now() + 60_000;
+    expect(
+      (
+        await hostRequest(hostAlice, "PUT", "/v1/triggers/reminders", {
+          triggerId: "local:retry-1",
+          title: "Transient test",
+          body: "Should survive temporary 503",
+          fireAt: new Date(fireMs).toISOString(),
+          cronExpr: "@every:3600s",
+          timezone: "UTC",
+        })
+      ).status,
+    ).toBe(201);
+
+    // Exhaust Pusher's 4 in-call attempts (1 initial + 3 retries) with 503 so sendUserAlert returns failed: 1
+    fcm.replies.push(
+      fcmError(503, "UNAVAILABLE"),
+      fcmError(503, "UNAVAILABLE"),
+      fcmError(503, "UNAVAILABLE"),
+      fcmError(503, "UNAVAILABLE"),
+    );
+
+    const t1 = new Date(fireMs + REMINDER_GRACE_MS);
+    const attempt1 = await dispatchDuePushReminders(database.db, pusher, log, {
+      now: t1,
+      retryBackoffMs: 10_000,
+    });
+    expect(attempt1).toEqual({
+      claimed: 1,
+      pushed: 0,
+      devicesSent: 0,
+      devicesFailed: 1,
+      rearmed: 0,
+    });
+
+    const afterAttempt1 = await database.db
+      .selectFrom("push_reminders")
+      .select(["status", "attempts", "lease_until"])
+      .where("user_id", "=", ALICE)
+      .where("trigger_id", "=", "local:retry-1")
+      .executeTakeFirstOrThrow();
+    expect(afterAttempt1.status).toBe("pending");
+    expect(afterAttempt1.attempts).toBe(1);
+    expect(afterAttempt1.lease_until).not.toBeNull();
+
+    // During backoff (t1 + 5s) -> not reclaimed yet
+    const duringBackoff = await dispatchDuePushReminders(
+      database.db,
+      pusher,
+      log,
+      {
+        now: new Date(t1.getTime() + 5_000),
+        retryBackoffMs: 10_000,
+      },
+    );
+    expect(duringBackoff.claimed).toBe(0);
+
+    // After backoff (t1 + 10s), FCM recovers -> attempt 2 delivers, marks fired, and re-arms
+    const attempt2 = await dispatchDuePushReminders(database.db, pusher, log, {
+      now: new Date(t1.getTime() + 10_000),
+      retryBackoffMs: 10_000,
+    });
+    expect(attempt2).toEqual({
+      claimed: 1,
+      pushed: 1,
+      devicesSent: 1,
+      devicesFailed: 0,
+      rearmed: 1,
+    });
+
+    // 2. Simulated pod crash on attempt 1 (expired lease) -> reclaimed and delivered
+    const crashMs = fireMs + 120_000;
+    await database.db
+      .insertInto("push_reminders")
+      .values({
+        user_id: ALICE,
+        host_id: hostAlice.key,
+        trigger_id: "local:crash-recover",
+        title: "Crash recovery",
+        body: "Reclaim me",
+        fire_at: new Date(crashMs),
+        cron_expr: null,
+        timezone: "UTC",
+        status: "pending",
+        dedup_key: `crash:${hostAlice.key}:1`,
+        attempts: 1,
+        lease_until: new Date(crashMs + REMINDER_GRACE_MS - 1_000),
+      })
+      .execute();
+
+    const recovered = await dispatchDuePushReminders(database.db, pusher, log, {
+      now: new Date(crashMs + REMINDER_GRACE_MS),
+    });
+    expect(recovered.claimed).toBe(1);
+    expect(recovered.pushed).toBe(1);
+
+    // 3. Slow hanging delivery times out at deliveryTimeoutMs without starving concurrent reminders
+    const slowMs = fireMs + 180_000;
+    for (const id of ["local:slow-1", "local:fast-1", "local:fast-2"]) {
+      await hostRequest(hostAlice, "PUT", "/v1/triggers/reminders", {
+        triggerId: id,
+        title: id,
+        body: "Concurrency test",
+        fireAt: new Date(slowMs).toISOString(),
+      });
+    }
+
+    const slowPusher = {
+      sendUserAlert: async (alert: { title: string }) => {
+        if (alert.title === "local:slow-1") {
+          await new Promise((resolve) => setTimeout(resolve, 2_000));
+        }
+        return { attempted: 1, sent: 1, failed: 0, noToken: 0 };
+      },
+    } as unknown as Pusher;
+
+    const startedAt = Date.now();
+    const bounded = await dispatchDuePushReminders(
+      database.db,
+      slowPusher,
+      log,
+      {
+        now: new Date(slowMs + REMINDER_GRACE_MS),
+        concurrency: 4,
+        deliveryTimeoutMs: 60,
+        maxAttempts: 1,
+      },
+    );
+    const elapsedMs = Date.now() - startedAt;
+    expect(bounded.claimed).toBe(3);
+    expect(bounded.pushed).toBe(2);
+    expect(bounded.devicesFailed).toBe(1);
+    expect(elapsedMs).toBeLessThan(500);
   });
 });

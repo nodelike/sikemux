@@ -455,7 +455,12 @@ calls! { core, client, method, params;
     "accountPicture" = AccountPicture: Watch => super::account::picture(&core, &params.hash).await,
     "orgLogo" = OrgLogo: Watch => super::account::org_logo(&core, &params.logo).await,
     "accountSignInByCode" = AccountSignInByCode: NoDevice, until(signed), signs("Sign this computer in to your Sikemux account.") => super::account::sign_in_by_code(&core, client.peer.clone()).await?,
-    "accountSignInFinish" = AccountSignInFinish: Owner, until(signed) => super::account::sign_in_finished(&core).await?,
+    "accountSignInFinish" = AccountSignInFinish: Owner, until(signed) => {
+        let info = super::account::sign_in_finished(&core).await?;
+        let primary_id = core.servers().primary().server_id.clone();
+        super::triggers::push_reminders::sync_all_active_for_server_async(&core, Some(&primary_id));
+        info
+    },
     "accountSignOut" = AccountSignOut: Owner => {
         super::account::sign_out(&core, &client.peer).await?;
         let primary_id = core.servers().primary().server_id.clone();

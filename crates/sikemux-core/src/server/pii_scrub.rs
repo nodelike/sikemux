@@ -43,11 +43,11 @@ fn scrubbers() -> &'static Scrubbers {
             )
             .expect("valid auth_header regex"),
             known_token: Regex::new(
-                r"\b(?:sk-[A-Za-z0-9_-]{16,}|(?:sk|rk|pk)_live_[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|AIza[A-Za-z0-9_-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16})\b",
+                r"\b(?:sk-[A-Za-z0-9_-]{16,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9_-]{6,}|whsec_[A-Za-z0-9_-]{6,}|(?i:vault:)[A-Za-z0-9_.:/-]{2,}[A-Za-z0-9_]|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|AIza[A-Za-z0-9_-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16})\b",
             )
             .expect("valid known_token regex"),
             kv_secret: Regex::new(
-                r#"(?i)\b(token|api[_-]?key|apikey|secret|password|passwd|passphrase|private[_-]?key|access[_-]?key|access_token|refresh_token|authorization|credential)\s*[:=]\s*[^\s&"',;}\])]+"#,
+                r#"(?i)\b((?:[A-Za-z0-9_-]*[_-])?(?:token|api[_-]?key|apikey|secret[_-]?key|secret|password|passwd|passphrase|private[_-]?key|access[_-]?key|access[_-]?token|refresh[_-]?token|authorization|credential))["']?\s*[:=]\s*(?:"(?:[^"\\\r\n]|\\.)+"|'(?:[^'\\\r\n]|\\.)+'|[^\s&"',;}\])]+)"#,
             )
             .expect("valid kv_secret regex"),
         }
@@ -155,5 +155,69 @@ pub fn scrub_pii(text: &str) -> PiiScrubResult {
         text: out,
         redactions_count,
         categories,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scrub_pii;
+
+    #[test]
+    fn scrubs_quoted_and_env_prefixed_kv_secrets() {
+        let samples = [
+            (r#"password="hunter2""#, "hunter2"),
+            (r#"api_key: 'super_secret'"#, "super_secret"),
+            (r#"{"secret": "my-prod-secret"}"#, "my-prod-secret"),
+            ("DB_PASSWORD=top_secret_pw", "top_secret_pw"),
+            (
+                "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            ),
+            (
+                "STRIPE_WEBHOOK_SECRET=prod_hook_value_99",
+                "prod_hook_value_99",
+            ),
+            ("JWT_SECRET_KEY=\"nested-jwt-key\"", "nested-jwt-key"),
+        ];
+        for (input, leaked) in samples {
+            let result = scrub_pii(input);
+            assert!(
+                !result.text.contains(leaked),
+                "expected secret `{leaked}` to be scrubbed from `{input}`, got `{}`",
+                result.text
+            );
+            assert!(result.categories.contains(&"secrets"));
+        }
+    }
+
+    #[test]
+    fn scrubs_expanded_known_token_prefixes() {
+        let tokens = [
+            "whsec_abcdef1234567890",
+            "sk_test_51abc1234567890",
+            "rk_test_51abc1234567890",
+            "pk_test_51abc1234567890",
+            "vault:vlt_c140a7b424f24f63995db7390174297d",
+            "vault:org/prod/api_key",
+        ];
+        for token in tokens {
+            let input = format!("Check {token}.");
+            let result = scrub_pii(&input);
+            assert!(
+                !result.text.contains(token),
+                "expected token `{token}` to be scrubbed, got `{}`",
+                result.text
+            );
+            assert_eq!(result.text, "Check <token>.");
+            assert!(result.categories.contains(&"secrets"));
+        }
+    }
+
+    #[test]
+    fn leaves_non_secret_counters_and_empty_quotes_intact() {
+        let safe = "max_tokens: 4096, token_count = 12, password=\"\"";
+        let result = scrub_pii(safe);
+        assert_eq!(result.text, safe);
+        assert_eq!(result.redactions_count, 0);
     }
 }

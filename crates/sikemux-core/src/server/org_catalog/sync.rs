@@ -2730,6 +2730,7 @@ pub(crate) async fn purge_revoked_org_project(core: &Arc<Core>, revoked: &Revoke
 
     // 5. Org triggers & cached catalog entry (preserving local folder triggers on in-place rebind).
     core.triggers().purge_org_project(
+        core,
         &revoked.project_folder,
         &revoked.org_id,
         &revoked.org_project_id,

@@ -55,6 +55,7 @@ const DRAIN_MS = 25_000;
 const GOODBYE_MS = 1_000;
 const SWEEP_MS = 60_000;
 const TRIGGER_TICK_MS = 5_000;
+const REMINDER_TICK_MS = 5_000;
 
 export async function startServer(
   config: Config,
@@ -380,14 +381,23 @@ export async function startServer(
         (error: unknown) =>
           log.error({ err: error }, "reclaiming expired trigger leases failed"),
       ),
-      dispatchDuePushReminders(database.db, pusher, log).catch(
-        (error: unknown) =>
-          log.error({ err: error }, "push reminder dispatcher failed"),
-      ),
     ]).finally(() => {
       tickingTriggers = false;
     });
   }, TRIGGER_TICK_MS);
+
+  let dispatchingReminders = false;
+  const reminderTick = setInterval(() => {
+    if (dispatchingReminders) return;
+    dispatchingReminders = true;
+    dispatchDuePushReminders(database.db, pusher, log)
+      .catch((error: unknown) =>
+        log.error({ err: error }, "push reminder dispatcher failed"),
+      )
+      .finally(() => {
+        dispatchingReminders = false;
+      });
+  }, REMINDER_TICK_MS);
 
   const upgraded = new Set<Duplex>();
   server.on("upgrade", (_request: unknown, socket: Duplex) => {
@@ -402,6 +412,7 @@ export async function startServer(
     log.info({ signal }, "stopping");
     clearInterval(sweep);
     clearInterval(triggerTick);
+    clearInterval(reminderTick);
     const force = setTimeout(() => server.closeAllConnections(), DRAIN_MS);
     force.unref();
     const liveStopped = Promise.race([

@@ -19,6 +19,9 @@ create table push_reminders (
     check (status in ('pending', 'fired', 'cancelled', 'acked_by_host')),
   dedup_key text not null
     check (char_length(dedup_key) between 1 and 256),
+  lease_until timestamptz,
+  attempts integer not null default 0
+    check (attempts >= 0),
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   constraint push_reminders_user_dedup_unique unique (user_id, dedup_key)
@@ -31,6 +34,9 @@ create index push_reminders_due_idx
 create index push_reminders_user_trigger_idx
   on push_reminders (user_id, host_id, trigger_id)
   where status = 'pending';
+
+create index push_reminders_host_idx
+  on push_reminders (host_id);
 
 create index push_reminders_purge_idx
   on push_reminders (updated_at)

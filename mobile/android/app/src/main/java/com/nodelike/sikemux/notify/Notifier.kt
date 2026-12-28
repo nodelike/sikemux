@@ -87,6 +87,21 @@ class Notifier(
                 .setContentIntent(actions.open(tag, null)),
         )
 
+    // Displays a server-originated alert (such as an offline push reminder) received while the app is in foreground.
+    fun showAlert(
+        tag: String,
+        title: String,
+        body: String,
+    ) {
+        val builder =
+            base(NEEDS_YOU)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                .setContentIntent(actions.open(tag, null))
+        post(tag, builder)
+    }
+
     // Replaces a card while its answer is on the way, or with how it went.
     fun showAnswer(
         answer: CardAnswer,

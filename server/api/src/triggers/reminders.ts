@@ -6,7 +6,7 @@ import type {
   PushReminderStatus,
 } from "@sikemux/protocol";
 import { Hono } from "hono";
-import { sql, type Kysely } from "kysely";
+import { sql, type Kysely, type Transaction } from "kysely";
 
 import type { Services } from "../app.ts";
 import { requireIdentity, type AuthEnv, type Identity } from "../auth.ts";
@@ -20,23 +20,46 @@ import {
 } from "../http.ts";
 import { perUser } from "../limits.ts";
 import type { Logger } from "../log.ts";
-import type { Pusher } from "../push/send.ts";
+import type { Pusher, UserAlertResult } from "../push/send.ts";
 import { computeNextFireAt, isValidTimeZone, parseCron } from "./schedule.ts";
 
 const TRIGGER_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 const DEVICE_KEY_RE = /^[0-9a-f]{64}$/;
 const EVERY_CRON_RE = /^@every:(\d+)s$/;
-const MIN_EVERY_SECONDS = 60;
+export const MIN_EVERY_SECONDS = 3600;
 const MAX_EVERY_SECONDS = 31_622_400;
+
+const MAX_TITLE_LENGTH = 160;
+const MAX_BODY_LENGTH = 512;
+const FALLBACK_TITLE = "Reminder";
+const FALLBACK_BODY = "Scheduled reminder on your host is due";
 
 /** Grace window after `fire_at` before cloud push fires, giving an awake host time to ack locally. */
 export const REMINDER_GRACE_MS = 20_000;
 export const REMINDER_BATCH_SIZE = 50;
+export const REMINDER_DISPATCH_CONCURRENCY = 12;
+export const REMINDER_CLAIM_LEASE_MS = 30_000;
+export const REMINDER_RETRY_BACKOFF_MS = 10_000;
+export const REMINDER_DELIVERY_TIMEOUT_MS = 10_000;
+export const REMINDER_MAX_ATTEMPTS = 2;
 export const MAX_PENDING_REMINDERS_PER_USER = 200;
 export const REMINDER_TERMINAL_RETENTION_MS = 7 * 24 * 60 * 60_000;
 const REMINDER_PUSH_TTL_SECONDS = 3600;
 const REMINDER_MAX_FUTURE_MS = 367 * 24 * 60 * 60_000;
 const REMINDER_MAX_PAST_MS = 24 * 60 * 60_000;
+
+const PEM_BLOCK_RE =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+const URL_USERINFO_RE = /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^\s"'<>`/@]+@/g;
+const URL_QUERY_RE =
+  /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s"'<>`?#]+)[?#][^\s"'<>`]*/g;
+const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
+const AUTH_HEADER_RE =
+  /\b(Bearer|Basic|SikemuxHost|SikemuxDevice)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
+const KNOWN_TOKEN_RE =
+  /\b(?:sk-[A-Za-z0-9_-]{16,}|(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9_-]{6,}|whsec_[A-Za-z0-9_-]{6,}|[vV][aA][uU][lL][tT]:[A-Za-z0-9_.:/-]{2,}[A-Za-z0-9_]|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|AIza[A-Za-z0-9_-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16})\b/g;
+const KV_SECRET_RE =
+  /\b((?:[A-Za-z0-9_-]*[_-])?(?:token|api[_-]?key|apikey|secret[_-]?key|secret|password|passwd|passphrase|private[_-]?key|access[_-]?key|access[_-]?token|refresh[_-]?token|authorization|credential))["']?\s*[:=]\s*(?:"(?:[^"\\\r\n]|\\.)+"|'(?:[^'\\\r\n]|\\.)+'|[^\s&"',;}\])]+)/gi;
 
 interface PushReminderRow {
   id: string;
@@ -50,8 +73,30 @@ interface PushReminderRow {
   timezone: string;
   status: PushReminderStatus;
   dedup_key: string;
+  lease_until: Date | null;
+  attempts: number;
   created_at: Date;
   updated_at: Date;
+}
+
+/** Defense-in-depth scrubbing for emails, URL credentials/queries, and secret tokens/assignments. */
+export function scrubReminderText(
+  raw: string,
+  maxLength: number,
+  fallback: string,
+): string {
+  const scrubbed = raw
+    .replace(PEM_BLOCK_RE, "<private-key>")
+    .replace(URL_USERINFO_RE, "$1")
+    .replace(URL_QUERY_RE, "$1")
+    .replace(EMAIL_RE, "<email>")
+    .replace(AUTH_HEADER_RE, "$1 <redacted>")
+    .replace(KNOWN_TOKEN_RE, "<token>")
+    .replace(KV_SECRET_RE, "$1=<redacted>")
+    .trim();
+  if (!scrubbed) return fallback;
+  const clamped = [...scrubbed].slice(0, maxLength).join("").trim();
+  return clamped || fallback;
 }
 
 function toWireReminder(row: PushReminderRow): PushReminder {
@@ -86,7 +131,10 @@ export function reminderCollapseId(dedupKey: string): string {
   return createHash("sha256").update(dedupKey).digest("hex").slice(0, 32);
 }
 
-/** Validates a 5-field cron expression or `@every:<seconds>s` interval expression. */
+/**
+ * Validates a 5-field cron expression or `@every:<seconds>s` interval expression.
+ * Enforces an hourly-or-slower recurrence floor (`>= 3600s` for `@every`, single minute for cron).
+ */
 export function validateReminderCron(cronExpr: string): string | null {
   const trimmed = cronExpr.trim();
   if (!trimmed || trimmed.length > 128) {
@@ -104,17 +152,26 @@ export function validateReminderCron(cronExpr: string): string | null {
     }
     return null;
   }
-  if (!parseCron(trimmed)) {
+  const parsed = parseCron(trimmed);
+  if (!parsed) {
     return `Invalid cronExpr: ${trimmed}`;
+  }
+  if (parsed.minutes.size > 1) {
+    return "cronExpr must fire at most once per hour (specify a single minute value).";
   }
   return null;
 }
 
-/** Computes the next UTC epoch ms strictly after `afterMs` for a recurring push reminder. */
+/**
+ * Computes the next UTC epoch ms strictly after `afterMs` for a recurring push reminder.
+ * When `anchorMs` is provided, `@every:<seconds>s` schedules advance on exact multiples of
+ * `periodMs` from `anchorMs` so delayed fires and acks never drift or break `dedup_key` parity.
+ */
 export function computeNextReminderFireAt(
   cronExpr: string,
   timezone: string,
   afterMs: number,
+  anchorMs?: number,
 ): number | null {
   const trimmed = cronExpr.trim();
   const everyMatch = EVERY_CRON_RE.exec(trimmed);
@@ -127,7 +184,13 @@ export function computeNextReminderFireAt(
     ) {
       return null;
     }
-    return afterMs + seconds * 1000;
+    const periodMs = seconds * 1000;
+    const anchor = anchorMs ?? afterMs;
+    if (afterMs < anchor) {
+      return anchor + periodMs;
+    }
+    const steps = Math.floor((afterMs - anchor) / periodMs) + 1;
+    return anchor + steps * periodMs;
   }
   return computeNextFireAt(
     "daily",
@@ -182,10 +245,147 @@ async function resolveOwnedHostId(
   return owned.key;
 }
 
+async function upsertNextRecurringSlot(
+  trx: Transaction<Tables>,
+  source: Pick<
+    PushReminderRow,
+    | "user_id"
+    | "host_id"
+    | "trigger_id"
+    | "title"
+    | "body"
+    | "cron_expr"
+    | "timezone"
+  >,
+  nextAt: Date,
+  nextDedupKey: string,
+  now: Date,
+): Promise<PushReminderRow | undefined> {
+  return trx
+    .insertInto("push_reminders")
+    .values({
+      user_id: source.user_id,
+      host_id: source.host_id,
+      trigger_id: source.trigger_id,
+      title: source.title,
+      body: source.body,
+      fire_at: nextAt,
+      cron_expr: source.cron_expr,
+      timezone: source.timezone,
+      status: "pending",
+      dedup_key: nextDedupKey,
+      lease_until: null,
+      attempts: 0,
+      updated_at: now,
+    })
+    .onConflict((oc) =>
+      oc
+        .columns(["user_id", "dedup_key"])
+        .doUpdateSet({
+          title: source.title,
+          body: source.body,
+          fire_at: nextAt,
+          cron_expr: source.cron_expr,
+          timezone: source.timezone,
+          status: "pending",
+          lease_until: null,
+          attempts: 0,
+          updated_at: now,
+        })
+        .where("push_reminders.status", "=", "cancelled")
+        .where("push_reminders.host_id", "=", source.host_id)
+        .where("push_reminders.trigger_id", "=", source.trigger_id),
+    )
+    .returningAll()
+    .executeTakeFirst();
+}
+
+async function rearmAfterFire(
+  trx: Transaction<Tables>,
+  row: PushReminderRow,
+  now: Date,
+): Promise<boolean> {
+  if (!row.cron_expr) return false;
+  const anchorMs = new Date(row.fire_at).getTime();
+  const nextMs = computeNextReminderFireAt(
+    row.cron_expr,
+    row.timezone,
+    Math.max(anchorMs, now.getTime()),
+    anchorMs,
+  );
+  if (nextMs === null) return false;
+  const nextDedupKey = defaultReminderDedupKey(
+    row.host_id,
+    row.trigger_id,
+    nextMs,
+  );
+  const inserted = await upsertNextRecurringSlot(
+    trx,
+    row,
+    new Date(nextMs),
+    nextDedupKey,
+    now,
+  );
+  return inserted !== undefined;
+}
+
+class DeliveryTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`push reminder delivery timed out after ${timeoutMs}ms`);
+  }
+}
+
+async function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new DeliveryTimeoutError(timeoutMs)),
+          timeoutMs,
+        );
+        timer.unref();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function runBounded<T>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  let cursor = 0;
+  const count = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(
+    Array.from({ length: count }, async () => {
+      for (;;) {
+        const index = cursor;
+        cursor += 1;
+        if (index >= items.length) return;
+        const item = items[index];
+        if (item === undefined) return;
+        await worker(item);
+      }
+    }),
+  );
+}
+
 export interface DispatchPushRemindersOptions {
   now?: Date;
   graceMs?: number;
   batchSize?: number;
+  concurrency?: number;
+  deliveryTimeoutMs?: number;
+  leaseMs?: number;
+  retryBackoffMs?: number;
+  maxAttempts?: number;
 }
 
 export interface DispatchPushRemindersResult {
@@ -197,9 +397,10 @@ export interface DispatchPushRemindersResult {
 }
 
 /**
- * Atomically claims due `pending` push reminders whose grace window has elapsed (`FOR UPDATE SKIP LOCKED`
- * + status transition inside one Postgres transaction) so multi-instance deploys never double-fire.
- * Recurring reminders (`cron_expr IS NOT NULL`) are re-armed in the same transaction.
+ * Atomically leases due `pending` push reminders for active (non-deleted, non-frozen) users whose
+ * grace window has elapsed (`FOR UPDATE OF push_reminders SKIP LOCKED`), delivers alerts with
+ * bounded concurrency and a tight per-reminder timeout, retries transient failures up to
+ * `maxAttempts`, and marks `fired` + re-arms recurring schedules once delivery settles.
  */
 export async function dispatchDuePushReminders(
   db: Kysely<Tables>,
@@ -210,104 +411,172 @@ export async function dispatchDuePushReminders(
   const now = opts?.now ?? new Date();
   const graceMs = Math.max(0, opts?.graceMs ?? REMINDER_GRACE_MS);
   const batchSize = Math.max(1, opts?.batchSize ?? REMINDER_BATCH_SIZE);
+  const concurrency = Math.max(
+    1,
+    opts?.concurrency ?? REMINDER_DISPATCH_CONCURRENCY,
+  );
+  const deliveryTimeoutMs = Math.max(
+    1,
+    opts?.deliveryTimeoutMs ?? REMINDER_DELIVERY_TIMEOUT_MS,
+  );
+  const leaseMs = Math.max(1, opts?.leaseMs ?? REMINDER_CLAIM_LEASE_MS);
+  const retryBackoffMs = Math.max(
+    0,
+    opts?.retryBackoffMs ?? REMINDER_RETRY_BACKOFF_MS,
+  );
+  const maxAttempts = Math.max(1, opts?.maxAttempts ?? REMINDER_MAX_ATTEMPTS);
   const cutoff = new Date(now.getTime() - graceMs);
+  const leaseUntil = new Date(now.getTime() + leaseMs);
 
-  const { claimed, rearmed } = await db.transaction().execute(async (trx) => {
-    const due = await trx
-      .selectFrom("push_reminders")
-      .selectAll()
-      .where("status", "=", "pending")
-      .where("fire_at", "<=", cutoff)
-      .orderBy("fire_at", "asc")
-      .orderBy("id", "asc")
-      .limit(batchSize)
-      .modifyEnd(sql`for update skip locked`)
-      .execute();
+  const { leased, exhaustedRearmed } = await db
+    .transaction()
+    .execute(async (trx) => {
+      const due = await trx
+        .selectFrom("push_reminders")
+        .innerJoin("users", "users.id", "push_reminders.user_id")
+        .selectAll("push_reminders")
+        .where("push_reminders.status", "=", "pending")
+        .where("push_reminders.fire_at", "<=", cutoff)
+        .where((eb) =>
+          eb.or([
+            eb("push_reminders.lease_until", "is", null),
+            eb("push_reminders.lease_until", "<=", now),
+          ]),
+        )
+        .where("users.deleted_at", "is", null)
+        .where("users.frozen_at", "is", null)
+        .orderBy("push_reminders.fire_at", "asc")
+        .orderBy("push_reminders.id", "asc")
+        .limit(batchSize)
+        .modifyEnd(sql`for update of push_reminders skip locked`)
+        .execute();
 
-    if (due.length === 0) {
-      return { claimed: [] as PushReminderRow[], rearmed: 0 };
-    }
+      if (due.length === 0) {
+        return { leased: [] as PushReminderRow[], exhaustedRearmed: 0 };
+      }
 
-    const ids = due.map((row) => row.id);
-    const updated = await trx
-      .updateTable("push_reminders")
-      .set({ status: "fired", updated_at: now })
-      .where("id", "in", ids)
-      .where("status", "=", "pending")
-      .returningAll()
-      .execute();
+      const exhaustedIds: string[] = [];
+      const claimIds: string[] = [];
+      for (const row of due) {
+        if (row.attempts >= maxAttempts) {
+          exhaustedIds.push(row.id);
+        } else {
+          claimIds.push(row.id);
+        }
+      }
 
-    let rearmedCount = 0;
-    for (const row of updated) {
-      if (!row.cron_expr) continue;
-      const nextMs = computeNextReminderFireAt(
-        row.cron_expr,
-        row.timezone,
-        Math.max(new Date(row.fire_at).getTime(), now.getTime()),
-      );
-      if (nextMs === null) continue;
-      const nextDedupKey = defaultReminderDedupKey(
-        row.host_id,
-        row.trigger_id,
-        nextMs,
-      );
-      const inserted = await trx
-        .insertInto("push_reminders")
-        .values({
-          user_id: row.user_id,
-          host_id: row.host_id,
-          trigger_id: row.trigger_id,
-          title: row.title,
-          body: row.body,
-          fire_at: new Date(nextMs),
-          cron_expr: row.cron_expr,
-          timezone: row.timezone,
-          status: "pending",
-          dedup_key: nextDedupKey,
+      let exhaustedRearmedCount = 0;
+      if (exhaustedIds.length > 0) {
+        const finalized = await trx
+          .updateTable("push_reminders")
+          .set({ status: "fired", lease_until: null, updated_at: now })
+          .where("id", "in", exhaustedIds)
+          .where("status", "=", "pending")
+          .returningAll()
+          .execute();
+        for (const row of finalized) {
+          if (await rearmAfterFire(trx, row, now)) {
+            exhaustedRearmedCount += 1;
+          }
+        }
+      }
+
+      if (claimIds.length === 0) {
+        return {
+          leased: [] as PushReminderRow[],
+          exhaustedRearmed: exhaustedRearmedCount,
+        };
+      }
+
+      const updated = await trx
+        .updateTable("push_reminders")
+        .set({
+          lease_until: leaseUntil,
+          attempts: sql<number>`attempts + 1`,
           updated_at: now,
         })
-        .onConflict((oc) => oc.columns(["user_id", "dedup_key"]).doNothing())
-        .returning("id")
-        .executeTakeFirst();
-      if (inserted) rearmedCount += 1;
-    }
+        .where("id", "in", claimIds)
+        .where("status", "=", "pending")
+        .where((eb) =>
+          eb.or([eb("lease_until", "is", null), eb("lease_until", "<=", now)]),
+        )
+        .returningAll()
+        .execute();
 
-    return { claimed: updated, rearmed: rearmedCount };
-  });
+      return { leased: updated, exhaustedRearmed: exhaustedRearmedCount };
+    });
 
   let pushed = 0;
   let devicesSent = 0;
   let devicesFailed = 0;
+  let rearmed = exhaustedRearmed;
 
-  for (const row of claimed) {
+  await runBounded(leased, concurrency, async (row) => {
+    let result: UserAlertResult | null = null;
+    let deliveryError: unknown = null;
     try {
-      const result = await pusher.sendUserAlert({
-        userId: row.user_id,
-        collapseId: reminderCollapseId(row.dedup_key),
-        title: row.title,
-        body: row.body,
-        ttlSeconds: REMINDER_PUSH_TTL_SECONDS,
-      });
+      result = await withTimeout(
+        pusher.sendUserAlert({
+          userId: row.user_id,
+          collapseId: reminderCollapseId(row.dedup_key),
+          title: scrubReminderText(row.title, MAX_TITLE_LENGTH, FALLBACK_TITLE),
+          body: scrubReminderText(row.body, MAX_BODY_LENGTH, FALLBACK_BODY),
+          ttlSeconds: REMINDER_PUSH_TTL_SECONDS,
+          giveUpMs: deliveryTimeoutMs,
+        }),
+        deliveryTimeoutMs,
+      );
       if (result.sent > 0) pushed += 1;
       devicesSent += result.sent;
       devicesFailed += result.failed;
     } catch (error) {
+      deliveryError = error;
       devicesFailed += 1;
       log.error(
         {
           err: error,
           reminderId: row.id,
           triggerId: row.trigger_id,
+          attempts: row.attempts,
         },
         "failed to deliver server push reminder",
       );
     }
-  }
 
-  if (claimed.length > 0) {
+    const transientFailure =
+      deliveryError !== null ||
+      (result !== null && result.sent === 0 && result.failed > 0);
+    const finishNow = opts?.now ?? new Date();
+
+    if (transientFailure && row.attempts < maxAttempts) {
+      const retryAt = new Date(finishNow.getTime() + retryBackoffMs);
+      await db
+        .updateTable("push_reminders")
+        .set({ lease_until: retryAt, updated_at: finishNow })
+        .where("id", "=", row.id)
+        .where("status", "=", "pending")
+        .execute();
+      return;
+    }
+
+    const didRearm = await db.transaction().execute(async (trx) => {
+      const finalized = await trx
+        .updateTable("push_reminders")
+        .set({ status: "fired", lease_until: null, updated_at: finishNow })
+        .where("id", "=", row.id)
+        .where("status", "=", "pending")
+        .returningAll()
+        .executeTakeFirst();
+      if (!finalized) return false;
+      return rearmAfterFire(trx, finalized, finishNow);
+    });
+    if (didRearm) rearmed += 1;
+  });
+
+  if (leased.length > 0 || exhaustedRearmed > 0) {
     log.info(
       {
-        claimed: claimed.length,
+        claimed: leased.length,
         pushed,
         devicesSent,
         devicesFailed,
@@ -318,7 +587,7 @@ export async function dispatchDuePushReminders(
   }
 
   return {
-    claimed: claimed.length,
+    claimed: leased.length,
     pushed,
     devicesSent,
     devicesFailed,
@@ -381,11 +650,15 @@ export function pushReminderRoutes({
       const cronError = validateReminderCron(cronExpr);
       if (cronError) throw badRequest(cronError);
     }
-    const title = input.title.trim();
-    const body = input.body.trim();
-    if (!title || !body) {
+    if (!input.title.trim() || !input.body.trim()) {
       throw badRequest("title and body must not be blank.");
     }
+    const title = scrubReminderText(
+      input.title,
+      MAX_TITLE_LENGTH,
+      FALLBACK_TITLE,
+    );
+    const body = scrubReminderText(input.body, MAX_BODY_LENGTH, FALLBACK_BODY);
     const dedupKey =
       input.dedupKey ??
       defaultReminderDedupKey(hostId, input.triggerId, fireAt.getTime());
@@ -418,7 +691,7 @@ export function pushReminderRoutes({
         }
         await trx
           .updateTable("push_reminders")
-          .set({ status: "cancelled", updated_at: now })
+          .set({ status: "cancelled", lease_until: null, updated_at: now })
           .where("user_id", "=", identity.userId)
           .where("host_id", "=", hostId)
           .where("trigger_id", "=", input.triggerId)
@@ -438,6 +711,9 @@ export function pushReminderRoutes({
             );
           }
         }
+        const fireAtChanged =
+          new Date(existing.fire_at).getTime() !== fireAt.getTime();
+        const resetLease = existing.status !== "pending" || fireAtChanged;
         const updated = await trx
           .updateTable("push_reminders")
           .set({
@@ -447,6 +723,8 @@ export function pushReminderRoutes({
             cron_expr: cronExpr,
             timezone,
             status: "pending",
+            lease_until: resetLease ? null : existing.lease_until,
+            attempts: resetLease ? 0 : existing.attempts,
             updated_at: now,
           })
           .where("id", "=", existing.id)
@@ -458,7 +736,7 @@ export function pushReminderRoutes({
       // Rescheduling a trigger cancels its previous pending slot before checking the active cap.
       await trx
         .updateTable("push_reminders")
-        .set({ status: "cancelled", updated_at: now })
+        .set({ status: "cancelled", lease_until: null, updated_at: now })
         .where("user_id", "=", identity.userId)
         .where("host_id", "=", hostId)
         .where("trigger_id", "=", input.triggerId)
@@ -490,6 +768,8 @@ export function pushReminderRoutes({
           timezone,
           status: "pending",
           dedup_key: dedupKey,
+          lease_until: null,
+          attempts: 0,
           updated_at: now,
         })
         .returningAll()
@@ -539,7 +819,7 @@ export function pushReminderRoutes({
 
         const acked = await trx
           .updateTable("push_reminders")
-          .set({ status: "acked_by_host", updated_at: now })
+          .set({ status: "acked_by_host", lease_until: null, updated_at: now })
           .where("id", "=", candidate.id)
           .where("status", "=", "pending")
           .returningAll()
@@ -552,10 +832,12 @@ export function pushReminderRoutes({
         let nextRow: PushReminderRow | undefined;
         let nextAt: Date | null = explicitNextFireAt;
         if (!nextAt && acked.cron_expr) {
+          const anchorMs = new Date(acked.fire_at).getTime();
           const nextMs = computeNextReminderFireAt(
             acked.cron_expr,
             acked.timezone,
-            Math.max(new Date(acked.fire_at).getTime(), now.getTime()),
+            Math.max(anchorMs, now.getTime()),
+            anchorMs,
           );
           if (nextMs !== null) nextAt = new Date(nextMs);
         }
@@ -564,29 +846,13 @@ export function pushReminderRoutes({
           const nextDedupKey =
             input.nextDedupKey ??
             defaultReminderDedupKey(hostId, triggerId, nextAt.getTime());
-          const inserted = await trx
-            .insertInto("push_reminders")
-            .values({
-              user_id: identity.userId,
-              host_id: hostId,
-              trigger_id: triggerId,
-              title: acked.title,
-              body: acked.body,
-              fire_at: nextAt,
-              cron_expr: acked.cron_expr,
-              timezone: acked.timezone,
-              status: "pending",
-              dedup_key: nextDedupKey,
-              updated_at: now,
-            })
-            .onConflict((oc) =>
-              oc.columns(["user_id", "dedup_key"]).doNothing(),
-            )
-            .returningAll()
-            .executeTakeFirst();
-          if (inserted) {
-            nextRow = inserted;
-          }
+          nextRow = await upsertNextRecurringSlot(
+            trx,
+            acked,
+            nextAt,
+            nextDedupKey,
+            now,
+          );
         }
 
         return {
@@ -611,7 +877,7 @@ export function pushReminderRoutes({
 
     const updated = await db
       .updateTable("push_reminders")
-      .set({ status: "cancelled", updated_at: now })
+      .set({ status: "cancelled", lease_until: null, updated_at: now })
       .where("user_id", "=", identity.userId)
       .where("host_id", "=", hostId)
       .where("trigger_id", "=", triggerId)
@@ -642,7 +908,7 @@ export function pushReminderRoutes({
 
     await db
       .updateTable("push_reminders")
-      .set({ status: "cancelled", updated_at: now })
+      .set({ status: "cancelled", lease_until: null, updated_at: now })
       .where("user_id", "=", identity.userId)
       .where("host_id", "=", hostId)
       .where("trigger_id", "=", triggerId)

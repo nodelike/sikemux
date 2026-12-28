@@ -212,6 +212,10 @@ pub(crate) async fn sign_in_finish(
         tokio::spawn(async move { account::fetch_org_logos_on(&core, &server, orgs).await });
     }
     hooks::connect_on(core, server.clone());
+    super::triggers::push_reminders::sync_all_active_for_server_async(
+        core,
+        Some(&server.server_id),
+    );
     core.changed(What::Read(Topic::Account));
     Ok(server.to_view())
 }
