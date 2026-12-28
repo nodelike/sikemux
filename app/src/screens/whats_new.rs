@@ -88,11 +88,9 @@ pub fn opened(bench: &mut Workbench, cx: &mut Context<Workbench>) {
             let available = pending(bench).and_then(|update| update.available.as_ref());
             let shown =
                 available.map_or_else(|| version.clone(), |release| release.version.clone());
-            // A stable release's written notes already cover everything since the last stable.
             let since = match available {
-                Some(release) if release.version.contains('-') => Some(version.clone()),
-                Some(_) => None,
-                None => running.since,
+                Some(_) => Some(version.clone()),
+                None => running.from.or(running.since),
             };
             let bundled = available.and_then(|release| Bundled::of(release, since.as_deref()));
             if let Some(news) = news_of(bench) {
@@ -123,7 +121,10 @@ pub fn opened(bench: &mut Workbench, cx: &mut Context<Workbench>) {
             .request_typed::<call::ReleaseNotes>(params(false))
             .await
         {
-            Ok(held) => Some((held, HashMap::new())),
+            Ok(held) => {
+                let avatars = decode_avatars(&held.avatars);
+                Some((held, avatars))
+            }
             Err(_) => partial.map(|bundled| (bundled.notes, bundled.avatars)),
         };
         if let Some((notes, avatars)) = &held {
@@ -133,7 +134,8 @@ pub fn opened(bench: &mut Workbench, cx: &mut Context<Workbench>) {
             Some((held, _)) if held.complete => held,
             held => match here.request_typed::<call::ReleaseNotes>(params(true)).await {
                 Ok(fetched) => {
-                    answer(&bench, cx, &shown, Ok(fetched.clone()), HashMap::new());
+                    let avatars = decode_avatars(&fetched.avatars);
+                    answer(&bench, cx, &shown, Ok(fetched.clone()), avatars);
                     fetched
                 }
                 Err(error) => {
@@ -148,6 +150,7 @@ pub fn opened(bench: &mut Workbench, cx: &mut Context<Workbench>) {
             .contributors
             .iter()
             .map(|person| person.avatar.clone())
+            .filter(|url| !notes.avatars.contains_key(url))
             .collect();
         if urls.is_empty() {
             return;
@@ -256,6 +259,7 @@ impl Bundled {
                 commits,
                 compare,
                 contributors,
+                avatars: HashMap::new(),
                 complete: false,
             },
             avatars,
@@ -290,6 +294,13 @@ fn without_title(notes: &str) -> String {
         .filter(|line| !line.starts_with("# "))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn decode_avatars(avatars: &HashMap<String, String>) -> HashMap<String, Arc<Image>> {
+    avatars
+        .iter()
+        .filter_map(|(url, data)| Some((url.clone(), data_image(data)?)))
+        .collect()
 }
 
 /// A `data:` address the core handed over, as a picture.

@@ -203,7 +203,7 @@ preference_changes! {
     ShareUsageData share_usage_data: bool => Person,
     OnboardingComplete onboarding_complete: bool => Host,
     OnboardingTried onboarding_tried: bool => Host,
-    LastSeenVersion last_seen_version: String => Host,
+    LastSeenVersion last_seen_version: String => Person,
     NotificationsIntroduced notifications_introduced: bool => Host,
     KeptRunningNoticeShown kept_running_notice_shown: bool => Host,
     StarAsked star_asked: bool => Host,

@@ -115,7 +115,12 @@ pub fn close(bench: &mut Workbench, cx: &mut Context<Workbench>) {
         }
         Experience::WhatsNew(news) => {
             if let Some(version) = news.running() {
-                crate::settings::set(bench, PreferenceChange::LastSeenVersion(version));
+                if !sikemux_corekit::releases::is_same_or_newer_version(
+                    &bench.preferences().last_seen_version,
+                    &version,
+                ) {
+                    crate::settings::set(bench, PreferenceChange::LastSeenVersion(version));
+                }
             }
         }
         Experience::Diagnostics(_) => {}

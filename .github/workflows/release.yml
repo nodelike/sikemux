@@ -401,7 +401,17 @@ jobs:
 
       - name: Give the commit of main its nightly version and notes
         if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: scripts/stamp-nightly.sh
+
+      - name: Bundle release history and contributors for stable release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          node scripts/release-history.mjs "$version" HEAD --stable >RELEASE_CHANGES.md
 
       - name: Resolve version, channel, and notes
         id: plan
@@ -431,10 +441,6 @@ jobs:
           case "${version%%+*}" in
             *-nightly.*)
               channel=nightly
-              if [[ "$(grep '^## ' RELEASE_CHANGES.md | tail -n 1)" != "## v$version · "* ]]; then
-                echo "::error::RELEASE_CHANGES.md does not end with v$version, so What's new would wait on GitHub"
-                exit 1
-              fi
               ;;
             *-*)
               echo "::error::v$version is neither a nightly nor a stable version"
@@ -442,6 +448,14 @@ jobs:
               ;;
             *) channel=stable ;;
           esac
+          if [[ "$(grep '^## ' RELEASE_CHANGES.md | tail -n 1)" != "## v$version · "* ]]; then
+            echo "::error::RELEASE_CHANGES.md does not end with v$version, so What's new would wait on GitHub"
+            exit 1
+          fi
+          if ! grep -Fq '<!-- sikemux-release-manifest' RELEASE_CHANGES.md; then
+            echo "::error::RELEASE_CHANGES.md is missing its bundled release manifest"
+            exit 1
+          fi
           echo "version=$version" >>"$GITHUB_OUTPUT"
           echo "channel=$channel" >>"$GITHUB_OUTPUT"
           echo "Releasing $channel v$version from $RELEASE_SHA" >>"$GITHUB_STEP_SUMMARY"
