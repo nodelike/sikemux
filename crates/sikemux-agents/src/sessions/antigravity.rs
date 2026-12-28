@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::future::ready;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rusqlite::{Connection, OpenFlags};
 use sikemux_process::paths::home;
@@ -783,8 +784,15 @@ impl KeptNames {
     }
 }
 
-fn kept_names() -> &'static std::sync::Mutex<KeptNames> {
-    static NAMES: std::sync::OnceLock<std::sync::Mutex<KeptNames>> = std::sync::OnceLock::new();
+#[derive(Default)]
+struct NameStore {
+    names: std::sync::Mutex<KeptNames>,
+    /// Serializes disk reads/writes; always acquired before `names` (never while holding `names`).
+    write: std::sync::Mutex<()>,
+}
+
+fn kept_names() -> &'static Arc<NameStore> {
+    static NAMES: std::sync::OnceLock<Arc<NameStore>> = std::sync::OnceLock::new();
     NAMES.get_or_init(Default::default)
 }
 
@@ -816,10 +824,22 @@ fn write_kept_names(file: &Path, persisted: &BTreeMap<String, String>) {
     }
 }
 
-fn load_names_in(store: &std::sync::Mutex<KeptNames>, file: PathBuf) {
+fn persist_kept_names(store: &NameStore) {
+    let _write = store.write.locked();
+    let snapshot = {
+        let names = store.names.locked();
+        names.file.clone().map(|file| (file, names.persisted()))
+    };
+    if let Some((file, persisted)) = snapshot {
+        write_kept_names(&file, &persisted);
+    }
+}
+
+fn load_names_in(store: &NameStore, file: PathBuf) {
+    let _write = store.write.locked();
     let disk = read_kept_names(&file);
     let save_after = {
-        let mut names = store.locked();
+        let mut names = store.names.locked();
         let had_in_memory = names
             .by_email
             .values()
@@ -853,9 +873,9 @@ pub fn keep_names_in(file: PathBuf) {
     load_names_in(kept_names(), file);
 }
 
-fn cached_name_in(store: &std::sync::Mutex<KeptNames>, email: &str) -> Option<String> {
+fn cached_name_in(store: &NameStore, email: &str) -> Option<String> {
     let key = normalized_email(email);
-    match store.locked().by_email.get(&key) {
+    match store.names.locked().by_email.get(&key) {
         Some(KeptName::Name(name)) => Some(name.clone()),
         _ => None,
     }
@@ -868,7 +888,7 @@ pub(crate) fn cached_name(email: &str) -> Option<String> {
 }
 
 async fn account_name_with<F, Fut>(
-    store: &std::sync::Mutex<KeptNames>,
+    store: &Arc<NameStore>,
     endpoint: &str,
     email: &str,
     read_token: F,
@@ -902,7 +922,7 @@ async fn kept_name_at(endpoint: &str, token: &str, email: &str) -> Option<String
 }
 
 async fn kept_name_in(
-    store: &std::sync::Mutex<KeptNames>,
+    store: &Arc<NameStore>,
     endpoint: &str,
     token: &str,
     email: &str,
@@ -911,7 +931,7 @@ async fn kept_name_in(
 
     let key = normalized_email(email);
     let asked_with: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-    match store.locked().by_email.get(&key) {
+    match store.names.locked().by_email.get(&key) {
         Some(KeptName::Name(name)) => return Some(name.clone()),
         Some(KeptName::Nameless(token, at))
             if *token == asked_with && at.elapsed() < NAMELESS_FOR =>
@@ -921,18 +941,18 @@ async fn kept_name_in(
         _ => {}
     }
     let name = userinfo_name_at(endpoint, token, email).await;
-    let to_save = {
-        let mut names = store.locked();
+    let should_persist = {
+        let mut names = store.names.locked();
         let kept = match &name {
             Some(name) => KeptName::Name(name.clone()),
             None => KeptName::Nameless(asked_with, std::time::Instant::now()),
         };
         names.insert(key, kept);
-        name.as_ref()
-            .and_then(|_| names.file.clone().map(|file| (file, names.persisted())))
+        name.is_some() && names.file.is_some()
     };
-    if let Some((file, persisted)) = to_save {
-        let _ = tokio::task::spawn_blocking(move || write_kept_names(&file, &persisted)).await;
+    if should_persist {
+        let store = Arc::clone(store);
+        let _ = tokio::task::spawn_blocking(move || persist_kept_names(&store)).await;
     }
     name
 }

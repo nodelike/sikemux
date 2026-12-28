@@ -474,4 +474,8 @@ fn antigravity_email_reads_token_metadata_and_falls_back_to_recent_cli_logs() {
         antigravity_email_in(default.path()).as_deref(),
         Some("latest@example.com")
     );
+
+    // 4. Unmarked added folder (missing .sikemux-account) must not leak local email via person().
+    let unmarked_path = added.path().to_string_lossy().into_owned();
+    assert_eq!(person("antigravity", Some(&unmarked_path)), (None, None));
 }

@@ -106,6 +106,9 @@ pub fn remember(provider: &str, config_path: Option<&str>, status: AgentStatus) 
             },
             holds: true,
         });
+    if status.is_signed_out() {
+        kept.checked.account = None;
+    }
     kept.checked.status = status;
     kept.holds = true;
 }
@@ -853,10 +856,10 @@ async fn antigravity_email(config_path: Option<&str>) -> Option<String> {
 }
 
 fn antigravity_person(config_path: Option<&str>) -> (Option<String>, Option<String>) {
-    if let Ok(Some(added)) = antigravity::added(config_path) {
-        if !added.signed_in() {
-            return (None, None);
-        }
+    match antigravity::added(config_path) {
+        Ok(None) => {}
+        Ok(Some(added)) if added.signed_in() => {}
+        Ok(Some(_)) | Err(_) => return (None, None),
     }
     let Some(gemini_dir) = (match config_path.map(str::trim).filter(|path| !path.is_empty()) {
         Some(folder) => Some(sikemux_process::paths::account_dir(folder)),
