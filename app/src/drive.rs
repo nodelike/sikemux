@@ -452,6 +452,7 @@ impl Workbench {
                 json!({ "terminal": title, "session": session })
             }
             DeskItem::Mod(id) => json!({ "mod": id }),
+            DeskItem::TeamThread(id) => json!({ "teamThread": id }),
         };
         let desk = |agent: &String| {
             let page = desks.page(self.window_id, agent);

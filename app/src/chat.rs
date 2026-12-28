@@ -52,7 +52,6 @@ use crate::{motion, syntax, theme, ui};
 
 mod announce;
 mod app;
-mod asked_by;
 mod attach;
 mod cards;
 pub mod changes;
@@ -111,6 +110,7 @@ pub(crate) use shown::{turn_picture, turn_picture_held};
 pub(crate) mod bug_cards;
 pub(crate) mod status;
 mod team;
+pub(crate) mod team_thread;
 pub(crate) mod terminal_card;
 mod tools;
 pub(crate) mod vault_cards;
@@ -241,9 +241,16 @@ pub struct Chats {
     /// Recently visited chats ordered oldest-to-newest; the newest `WARM_CHAT_LIMIT` stay
     /// attached across project switches instead of detaching after `CHAT_RESTS_AFTER`.
     pub(crate) warm_lru: Vec<String>,
+    /// Team threads open on a desk, by thread id.
+    pub(crate) team: HashMap<String, team_thread::Open>,
 }
 
 impl Chats {
+    /// Whether an open team thread holds session chat `agent`.
+    pub(crate) fn held_by_team(&self, agent: &str) -> bool {
+        (self.team.values()).any(|open| open.session() == Some(agent))
+    }
+
     /// Whether what `agent`'s chat streams belongs in this window.
     pub(crate) fn hears(&self, agent: &str) -> bool {
         (self.open.get(agent)).is_some_and(|chat| !chat.resting)

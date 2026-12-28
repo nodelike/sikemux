@@ -638,9 +638,10 @@ pub(super) fn tab_menu(
                     .separator()
                     .item(close)
             }
-            DeskTab::Item(DeskItem::Terminal { .. } | DeskItem::Mod(_)) | DeskTab::Simulator => {
-                popup.item(close)
-            }
+            DeskTab::Item(
+                DeskItem::Terminal { .. } | DeskItem::Mod(_) | DeskItem::TeamThread(_),
+            )
+            | DeskTab::Simulator => popup.item(close),
         }
     }
 }

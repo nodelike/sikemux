@@ -259,7 +259,10 @@ impl Workbench {
         let shown = self.ids_on_stage();
         let warm = self.chats.warm_set();
         let anyone = self.chats.open.iter().any(|(agent, chat)| {
-            !chat.resting && !shown.contains(agent) && !warm.contains(agent.as_str())
+            !chat.resting
+                && !shown.contains(agent)
+                && !warm.contains(agent.as_str())
+                && !self.chats.held_by_team(agent)
         });
         if !anyone {
             self.chats.resting = None;
@@ -297,12 +300,16 @@ impl Workbench {
             .read(cx)
             .active()
             .and_then(|call| call.agent_id.clone());
+        let held: std::collections::HashSet<String> = (self.chats.team.values())
+            .filter_map(|open| open.session().map(str::to_owned))
+            .collect();
         let resting: Vec<String> = self
             .chats
             .open
             .iter_mut()
             .filter(|(agent, chat)| {
                 !shown.contains(agent)
+                    && !held.contains(agent.as_str())
                     && !warm.contains(agent.as_str())
                     && Some(*agent) != call_agent.as_ref()
                     && !chat.resting
@@ -324,6 +331,9 @@ impl Workbench {
             .open
             .iter()
             .filter(|(agent, chat)| {
+                if self.chats.held_by_team(agent) {
+                    return false;
+                }
                 let Some(view) = self.view_at(&chat.tab_place) else {
                     return false;
                 };

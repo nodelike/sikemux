@@ -183,9 +183,11 @@ pub fn pane(
         DeskKind::Simulator => simulator_desk(bench, agent, cx),
         DeskKind::Calls => calls_desk(bench, agent, cx),
         DeskKind::Tasks => tasks_desk(bench, agent, cx),
-        DeskKind::Pages | DeskKind::Files | DeskKind::Terminals | DeskKind::Mods => {
-            pages_desk(bench, drawn, agent, window, cx)
-        }
+        DeskKind::Pages
+        | DeskKind::Files
+        | DeskKind::Terminals
+        | DeskKind::Mods
+        | DeskKind::Team => pages_desk(bench, drawn, agent, window, cx),
     };
     let drop_group = SharedString::from(format!("desk-drop-{agent}"));
     let content = div()
@@ -287,7 +289,7 @@ fn head(
     let front_item = front_item.as_ref();
     let lit = matches!(
         kind,
-        DeskKind::Pages | DeskKind::Files | DeskKind::Terminals | DeskKind::Mods
+        DeskKind::Pages | DeskKind::Files | DeskKind::Terminals | DeskKind::Mods | DeskKind::Team
     );
     let root = bench.agent_by_id(agent).and_then(|row| {
         bench
@@ -554,6 +556,7 @@ fn head(
                     info.map_or_else(|| id.clone(), |info| info.name.clone()),
                 )
             }
+            DeskItem::TeamThread(id) => crate::chat::team_thread::tab(bench, id, cx),
         };
         let (pick_agent, pick_item) = (agent.to_owned(), item.clone());
         let (close_agent, close_item) = (agent.to_owned(), item.clone());
@@ -1012,6 +1015,7 @@ fn pages_desk(
                 cx,
             ),
             DeskItem::Mod(id) => mod_pane(bench, agent, &id, cx),
+            DeskItem::TeamThread(id) => crate::chat::team_thread::pane(bench, agent, &id, cx),
         };
         return div().flex_1().min_h_0().child(shown).into_any_element();
     }

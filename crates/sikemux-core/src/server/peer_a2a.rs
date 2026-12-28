@@ -920,6 +920,10 @@ pub(crate) fn on_agent_turn_ended(core: &Core, agent_id: &str, ending: &Ending) 
             capture_isolated_session_resume(core, &thread_id, agent_id, now, true);
         }
     }
+    if agent_id.starts_with("a2a-") {
+        // Team threads show whether their session is still working.
+        core.changed(What::Read(Topic::Boards));
+    }
     if matches!(ending, Ending::Finished) && core.peer().a2a.take_pull_drain_armed(agent_id) {
         if let Some(core_arc) = core.arc() {
             let agent_id = agent_id.to_owned();
@@ -1307,6 +1311,7 @@ pub(crate) fn evict_idle_sessions(core: &Core, now_ms: u64) -> usize {
     }
     if evicted > 0 {
         core.changed(What::View);
+        core.changed(What::Read(Topic::Boards));
     }
     evicted
 }
@@ -2350,6 +2355,7 @@ pub(crate) async fn handle_agent_message(
                 target.name.clone(),
                 MessageOutcome::Delivered,
             );
+            core.changed(What::Read(Topic::Boards));
             ack(id, message_id, AgentDeliveryStatus::Delivered, None, None)
         }
         Err(reason) => {
@@ -2590,6 +2596,7 @@ pub(crate) fn control_thread(
     }
     let summary = summarize_thread(core, &record, queued);
     core.changed(What::View);
+    core.changed(What::Read(Topic::Boards));
     Ok(summary)
 }
 
@@ -2759,6 +2766,7 @@ pub(crate) async fn thread_reply(
     };
     let summary = summarize_thread(core, &updated_record, queued);
     core.changed(What::View);
+    core.changed(What::Read(Topic::Boards));
     Ok(summary)
 }
 
@@ -2793,6 +2801,7 @@ pub(crate) fn thread_stop(
     }
     let summary = summarize_thread(core, &record, queued);
     core.changed(What::View);
+    core.changed(What::Read(Topic::Boards));
     Ok(summary)
 }
 

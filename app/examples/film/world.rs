@@ -938,6 +938,38 @@ impl World {
                         .block_on(teammates.request_work(core, name, &asked))
                 })?;
             }
+            "a2a" => {
+                let (name, agent, thread) = (step.text(0)?, step.text(1)?, step.text(2)?);
+                let body = step.text(3)?;
+                let teammates = (self.teammates.as_ref())
+                    .context("only a scene on a recorded team has teammates' agents")?;
+                let said = self.runtime.block_on(teammates.agent_chat(
+                    &self.client,
+                    name,
+                    agent,
+                    thread,
+                    body,
+                ))?;
+                if let Err(held) = said {
+                    eprintln!("film: the core held what {name}'s agent said: {held}");
+                }
+            }
+            "trust" => {
+                let name = step.text(0)?;
+                let posture = match step.text(1)? {
+                    "off" => json!({ "status": "revoked" }),
+                    "manual" => json!({ "status": "allowed", "level": "pull_only" }),
+                    "active" => json!({ "status": "allowed", "level": "direct_chief" }),
+                    "workers" => json!({ "status": "allowed", "level": "direct_worker" }),
+                    other => bail!("trust is off, manual, active or workers, not {other}"),
+                };
+                let teammates = (self.teammates.as_ref())
+                    .context("only a scene on a recorded team has teammates to trust")?;
+                let (org, member) = teammates.member(name)?;
+                let set =
+                    json!({ "orgId": org, "member": member, "name": name, "posture": posture });
+                self.call("setTeammateA2ATrust", set)?;
+            }
             "work-status" => {
                 let name = step.text(0)?;
                 let status = teammates::work_status(step.text(1)?, step.text(2)?.parse().ok())?;

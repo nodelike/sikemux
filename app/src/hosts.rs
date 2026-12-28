@@ -89,6 +89,8 @@ pub struct Feed {
     pub vault_approvals: Vec<sikemux_calls::vault::VaultPendingApproval>,
     pub bug_reports: Vec<sikemux_calls::bug_reports::BugReportPendingApproval>,
     pub skills: Vec<sikemux_view::skills::Skill>,
+    pub team_threads: Vec<sikemux_view::peer_a2a::A2AThreadSummary>,
+    pub team_trust: Vec<sikemux_view::peer_a2a::A2ATrustEntry>,
     pub tasks: Option<TaskList>,
     pub task_list: Option<sikemux_view::task_list::ProjectTasks>,
     pub batons: Vec<sikemux_calls::baton::BatonPacket>,

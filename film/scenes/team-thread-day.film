@@ -1,0 +1,36 @@
+# The same team thread, in the light theme.
+stage 1440 900
+window 1440 900
+prefer themeId aura-day
+prefer starAsked true
+prefer keptRunningNoticeShown true
+replies team-thread.json
+team acme https://acme.invalid/storefront.git
+project storefront shop-site
+core setSpaces teammate-work-spaces.json
+core openSpaceChief {"space":"acme"}
+settle 6
+trust Maya active
+trust Priya manual
+a2a Maya Juno checkout "Which checkout direction did you land on? I'm wiring the payment step and need to know if the order summary sits beside the form."
+a2a Theo Pike images "Can your agents tell mine which CDN the image pipeline moves to?"
+settle 8
+move 720,150
+snap team-thread-pill-day
+key cmd-alt-7
+settle 3
+move 720,150
+snap team-thread-work-day
+click "Maya's agent"
+settle 4
+move 720,150
+snap team-thread-day
+click "Steer this thread"
+type "Beside the form on desktop, folded into a drawer on phones."
+settle 1
+move 720,150
+snap team-thread-steer-day
+settings team
+settle 3
+move 720,150
+snap team-thread-settings-day

@@ -8,10 +8,10 @@ use gpui_kit::{
     div, px, AnyElement, App, Context, Div, FontWeight, InteractiveElement, IntoElement,
     ParentElement, SharedString, Styled, WeakEntity,
 };
-use sikemux_calls::board::{
-    BoardParams, BoardUpdateParams, SetTeammateAskTrustParams, TeammateAskingParams,
-};
+use sikemux_calls::board::{BoardParams, BoardUpdateParams, TeammateAskingParams};
 use sikemux_calls::call;
+use sikemux_calls::peer_a2a::SetTeammateA2ATrustParams;
+use sikemux_view::peer_a2a::{A2AThreadSummary, A2ATrustLevel, A2ATrustPosture};
 use sikemux_view::task_list::{
     AskingOff, ProjectTasks, SharedBy, TaskOf, TaskSection, TeammateAsk, TeammateAsks,
 };
@@ -72,12 +72,9 @@ pub(crate) fn teammates_block(
         .then(|| (list.shared_by.iter()).map(|org| shared_note(org, &t)))
         .into_iter()
         .flatten();
-    let view = bench.desks.read(cx).task_views.get(agent);
-    let unfolded = view.is_some_and(|view| view.teammates_unfolded);
-    let none = HashSet::new();
-    let open = view.map_or(&none, |view| &view.open_teammates);
-    let asks =
-        (list.asked.as_ref()).map(|asks| teammates(bench, agent, asks, unfolded, open, handle, cx));
+    let threads = crate::chat::team_thread::on_project(bench, &list.project);
+    let asks = (list.asked.is_some() || !threads.is_empty())
+        .then(|| teammates(bench, agent, list.asked.as_ref(), &threads, handle, cx));
     let notes: Vec<Div> = notes.collect();
     (!notes.is_empty() || asks.is_some()).then(|| {
         div()
@@ -141,32 +138,38 @@ fn shared_note(org: &SharedBy, t: &Tokens) -> Div {
         .child(div().min_w_0().child(format!("{who} {what}")))
 }
 
-/// User-grouped section of teammates who requested access or asked this project's agents.
+/// The project's Team section: threads where teammates' agents work with the person's, then each
+/// teammate who asked or wants to reach this project's agents, with how far they may.
 fn teammates(
     bench: &Workbench,
     agent: &str,
-    asks: &TeammateAsks,
-    unfolded: bool,
-    open_teammates: &HashSet<String>,
+    asks: Option<&TeammateAsks>,
+    threads: &[&A2AThreadSummary],
     handle: &WeakEntity<Workbench>,
     cx: &App,
 ) -> Div {
     let t = Tokens::get(cx).clone();
-    let pause_all = asks.off.is_none().then(|| {
+    let view = bench.desks.read(cx).task_views.get(agent);
+    let unfolded = view.is_some_and(|view| view.teammates_unfolded);
+    let none = HashSet::new();
+    let open_teammates = view.map_or(&none, |view| &view.open_teammates);
+    let people: &[TeammateTrust] = asks.map_or(&[], |asks| &asks.teammates);
+    let pause = asks.filter(|asks| asks.off.is_none()).map(|_| {
         let handle = handle.clone();
-        ui::Button::new("teammates-pause-all", t!("Pause all"), ui::Variant::Outline)
+        ui::Button::new("teammates-pause", t!("Pause"), ui::Variant::Ghost)
             .sized(20., 7., theme::TEXT_2XS_H)
+            .tooltip(t!("Teammates' agents stop reaching yours on this project"))
             .on_click(move |_, _, cx| {
                 let _ = handle.update(cx, |bench, cx| set_asking(bench, None, true, cx));
             })
     });
-    let off = asks.off.map(|off| {
+    let off = asks.and_then(|asks| asks.off).map(|off| {
         let (title, why) = match off {
             AskingOff::Stopped => (
-                t!("Teammate asks are paused on this project"),
-                t!("their agents get the board's facts only"),
+                t!("Paused on this project"),
+                t!("teammates' agents get the board's facts only"),
             ),
-            AskingOff::Unpaid => (t!("Asking is off"), t!("the org's Team plan is unpaid")),
+            AskingOff::Unpaid => (t!("Team is off"), t!("the org's Team plan is unpaid")),
         };
         let title = div()
             .min_w_0()
@@ -181,20 +184,21 @@ fn teammates(
             })
             .into_any_element()
     });
-    let folds = !unfolded && asks.teammates.len() > FOLDED + 1;
-    let shown = if folds { FOLDED } else { asks.teammates.len() };
-    let rows = asks.teammates.iter().take(shown).map(|tm| {
-        let member_asks: Vec<&TeammateAsk> = asks
-            .asks
-            .iter()
+    let folds = !unfolded && people.len() > FOLDED + 1;
+    let shown = if folds { FOLDED } else { people.len() };
+    let thread_rows = (threads.iter())
+        .map(|thread| crate::chat::team_thread::row(bench, agent, thread, handle, cx));
+    let rows = people.iter().take(shown).map(|tm| {
+        let member_asks: Vec<&TeammateAsk> = (asks.iter())
+            .flat_map(|asks| asks.asks.iter())
             .filter(|ask| ask.by.member == tm.person.member)
             .collect();
         let open = open_teammates.contains(&tm.person.member);
         teammate_group_row(bench, agent, tm, &member_asks, open, handle, cx)
     });
-    let count = asks.teammates.len();
+    let count = threads.len() + people.len();
     div()
-        .child(cap(t!("Asked by teammates"), count, &t, cx).children(pause_all))
+        .child(cap(t!("Team"), count, &t, cx).children(pause))
         .child(
             div()
                 .mt(px(6.))
@@ -203,12 +207,13 @@ fn teammates(
                 .flex_col()
                 .gap(px(2.))
                 .children(off)
+                .children(thread_rows)
                 .children(rows)
                 .when(folds, |it| {
                     let handle = handle.clone();
                     let agent = agent.to_owned();
                     it.child(
-                        more("tasks-more-teammates", asks.teammates.len() - FOLDED, &t).clicks(
+                        more("tasks-more-teammates", people.len() - FOLDED, &t).clicks(
                             move |_, _, cx| {
                                 let _ = handle.update(cx, |bench, cx| {
                                     bench.desks.update(cx, |desks, _| {
@@ -255,7 +260,7 @@ fn resume_all(key: &str, handle: &WeakEntity<Workbench>) -> ui::Button {
     let handle = handle.clone();
     ui::Button::new(
         SharedString::from(key.to_owned()),
-        t!("Resume all"),
+        t!("Resume"),
         ui::Variant::Outline,
     )
     .sized(20., 7., theme::TEXT_2XS_H)
@@ -287,158 +292,37 @@ fn teammate_group_row(
     let id = format!("teammate-group-{}", tm.person.member);
     let first = first_name(&tm.person.name).to_owned();
 
-    let (subtitle, subtitle_color) = match tm.state {
-        TeammateTrustState::Pending => (
+    let reach = reach_of(bench, &tm.org, &tm.person.member, tm.state);
+    let (subtitle, subtitle_color) = match reach.posture {
+        A2ATrustPosture::Pending => (
             t!(
                 "Requested access · {age}",
                 age = ui::time::age(tm.updated_at)
             ),
             t.warn,
         ),
-        TeammateTrustState::Allowed => {
-            let count_label = match member_asks.len() {
-                0 => t!("Allowed").to_owned(),
-                1 => t!("1 ask").to_owned(),
-                n => t!("{count} asks", count = n),
+        _ => {
+            let count = match member_asks.len() {
+                0 => None,
+                1 => Some(t!("1 ask").to_owned()),
+                n => Some(t!("{count} asks", count = n)),
             };
-            let text = match tm
-                .last_asked_at
-                .or_else(|| member_asks.first().map(|a| a.at))
-            {
-                Some(at) => {
-                    let age = ui::time::age(at);
-                    if age == "now" {
-                        t!("{count} · just now", count = count_label)
-                    } else {
-                        t!("{count} · {age} ago", count = count_label, age = age)
-                    }
-                }
-                None => count_label,
+            let at = (tm.last_asked_at).or_else(|| member_asks.first().map(|ask| ask.at));
+            let asked = count.map(|count| match at.map(ui::time::age) {
+                Some(age) if age == "now" => t!("{count} · just now", count = count),
+                Some(age) => t!("{count} · {age} ago", count = count, age = age),
+                None => count,
+            });
+            let text = match (asked, reach.note()) {
+                (Some(asked), Some(note)) => format!("{asked} · {note}"),
+                (Some(asked), None) => asked,
+                (None, Some(note)) => note.to_owned(),
+                (None, None) => String::new(),
             };
             (text, t.text_tertiary)
         }
-        TeammateTrustState::Revoked => {
-            let text = match member_asks.len() {
-                0 => t!("Revoked").to_owned(),
-                1 => t!("Revoked · 1 past ask").to_owned(),
-                n => t!("Revoked · {count} past asks", count = n),
-            };
-            (text, t.warn)
-        }
     };
-
-    let controls: AnyElement = match tm.state {
-        TeammateTrustState::Pending => {
-            let decline_handle = handle.clone();
-            let allow_handle = handle.clone();
-            let decline_org = tm.org.clone();
-            let allow_org = tm.org.clone();
-            let decline_member = tm.person.member.clone();
-            let allow_member = tm.person.member.clone();
-            let decline_name = tm.person.name.clone();
-            let allow_name = tm.person.name.clone();
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .child(
-                    ui::Button::new(
-                        SharedString::from(format!("{id}-decline")),
-                        t!("Decline"),
-                        ui::Variant::Ghost,
-                    )
-                    .sized(20., 7., theme::TEXT_2XS_H)
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        let _ = decline_handle.update(cx, |bench, cx| {
-                            set_teammate_trust(
-                                bench,
-                                Some(decline_org.clone()),
-                                decline_member.clone(),
-                                decline_name.clone(),
-                                false,
-                                cx,
-                            )
-                        });
-                    }),
-                )
-                .child(
-                    ui::Button::new(
-                        SharedString::from(format!("{id}-allow")),
-                        t!("Allow"),
-                        ui::Variant::Primary,
-                    )
-                    .sized(20., 8., theme::TEXT_2XS_H)
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        let _ = allow_handle.update(cx, |bench, cx| {
-                            set_teammate_trust(
-                                bench,
-                                Some(allow_org.clone()),
-                                allow_member.clone(),
-                                allow_name.clone(),
-                                true,
-                                cx,
-                            )
-                        });
-                    }),
-                )
-                .into_any_element()
-        }
-        TeammateTrustState::Allowed => {
-            let handle = handle.clone();
-            let org = tm.org.clone();
-            let member = tm.person.member.clone();
-            let name = tm.person.name.clone();
-            ui::Button::new(
-                SharedString::from(format!("{id}-revoke")),
-                t!("Revoke"),
-                ui::Variant::Outline,
-            )
-            .sized(20., 7., theme::TEXT_2XS_H)
-            .on_click(move |_, _, cx| {
-                cx.stop_propagation();
-                let _ = handle.update(cx, |bench, cx| {
-                    set_teammate_trust(
-                        bench,
-                        Some(org.clone()),
-                        member.clone(),
-                        name.clone(),
-                        false,
-                        cx,
-                    )
-                });
-            })
-            .into_any_element()
-        }
-        TeammateTrustState::Revoked => {
-            let handle = handle.clone();
-            let org = tm.org.clone();
-            let member = tm.person.member.clone();
-            let name = tm.person.name.clone();
-            ui::Button::new(
-                SharedString::from(format!("{id}-allow")),
-                t!("Allow"),
-                ui::Variant::Outline,
-            )
-            .sized(20., 7., theme::TEXT_2XS_H)
-            .on_click(move |_, _, cx| {
-                cx.stop_propagation();
-                let _ = handle.update(cx, |bench, cx| {
-                    set_teammate_trust(
-                        bench,
-                        Some(org.clone()),
-                        member.clone(),
-                        name.clone(),
-                        true,
-                        cx,
-                    )
-                });
-            })
-            .into_any_element()
-        }
-    };
+    let controls = posture_controls(&id, &tm.person, &reach, handle);
 
     let toggles = {
         let (handle, agent, member) = (handle.clone(), agent.to_owned(), member.clone());
@@ -600,40 +484,6 @@ fn teammate_group_row(
         .into_any_element()
 }
 
-fn set_teammate_trust(
-    bench: &mut Workbench,
-    org: Option<String>,
-    member: String,
-    name: String,
-    allow: bool,
-    cx: &mut Context<Workbench>,
-) {
-    let first = first_name(&name).to_owned();
-    let asked = Target::here(&bench.asks).request_typed::<call::SetTeammateAskTrust>(
-        SetTeammateAskTrustParams {
-            org,
-            member,
-            allow,
-            name: Some(name),
-            work_intake: None,
-        },
-    );
-    bench.report(
-        asked,
-        t!("Could not update teammate access"),
-        move |bench, _, cx| {
-            let done = if allow {
-                t!("Allowed {name}", name = first)
-            } else {
-                t!("Revoked {name}", name = first)
-            };
-            bench.notify(toast::success(done), cx);
-            reread(bench);
-        },
-        cx,
-    );
-}
-
 fn set_asking(
     bench: &mut Workbench,
     member: Option<String>,
@@ -655,6 +505,234 @@ fn set_asking(
             let done = if stop { t!("Paused") } else { t!("Resumed") };
             bench.notify(toast::success(done), cx);
             reread(bench);
+        },
+        cx,
+    );
+}
+
+/// How far a teammate's agents may reach the person's, as the core keeps it.
+pub(crate) struct Reach {
+    pub(crate) org: String,
+    pub(crate) posture: A2ATrustPosture,
+    pub(crate) ceiling: Option<A2ATrustLevel>,
+    pub(crate) org_allows: bool,
+}
+
+impl Reach {
+    /// What the ladder alone does not say.
+    pub(crate) fn note(&self) -> Option<&'static str> {
+        match self.posture {
+            _ if !self.org_allows => Some(t!("Off by org policy")),
+            A2ATrustPosture::Paused => Some(t!("Paused")),
+            A2ATrustPosture::Allowed { level } if self.ceiling.is_some_and(|cap| cap < level) => {
+                Some(t!("Limited by your org"))
+            }
+            _ => None,
+        }
+    }
+}
+
+const LEVELS: [A2ATrustLevel; 3] = [
+    A2ATrustLevel::PullOnly,
+    A2ATrustLevel::DirectChief,
+    A2ATrustLevel::DirectWorker,
+];
+
+fn rung_names() -> [&'static str; 4] {
+    [
+        t!("Off"),
+        t!("Manual"),
+        t!("Active"),
+        t!("Active + Workers"),
+    ]
+}
+
+fn rung_tips() -> Vec<SharedString> {
+    vec![
+        t!("Their agents can't reach yours").into(),
+        t!("Their agents' messages wait until yours pick them up").into(),
+        t!("Their agents can wake @Chief on shared projects").into(),
+        t!("Their agents can also talk to @Chief's workers").into(),
+    ]
+}
+
+fn rung_of(posture: A2ATrustPosture) -> usize {
+    match posture {
+        A2ATrustPosture::Allowed { level } => {
+            1 + LEVELS.iter().position(|it| *it == level).unwrap_or(0)
+        }
+        A2ATrustPosture::Pending | A2ATrustPosture::Paused | A2ATrustPosture::Revoked => 0,
+    }
+}
+
+fn rung_name(posture: A2ATrustPosture) -> &'static str {
+    match rung_of(posture) {
+        1 => t!("Manual"),
+        2 => t!("Active"),
+        3 => t!("Active + Workers"),
+        _ => t!("Off"),
+    }
+}
+
+fn posture_at(rung: usize) -> A2ATrustPosture {
+    match rung.checked_sub(1).and_then(|at| LEVELS.get(at)) {
+        Some(level) => A2ATrustPosture::Allowed { level: *level },
+        None => A2ATrustPosture::Revoked,
+    }
+}
+
+/// Teammate `member` of org `org`'s reach, from the trust list once the core sent it, else from
+/// what the project's list says of them.
+pub(crate) fn reach_of(
+    bench: &Workbench,
+    org: &str,
+    member: &str,
+    state: TeammateTrustState,
+) -> Reach {
+    let entry = (bench.feeds.this.team_trust.iter())
+        .filter(|entry| entry.member == member)
+        .max_by_key(|entry| {
+            let same_org = entry.org_id == org || entry.org_slug.as_deref() == Some(org);
+            (same_org, entry.updated_at)
+        });
+    match entry {
+        Some(entry) => Reach {
+            org: entry.org_id.clone(),
+            posture: entry.posture,
+            ceiling: entry.org_max_level,
+            org_allows: entry.org_a2a_enabled,
+        },
+        None => Reach {
+            org: org.to_owned(),
+            posture: match state {
+                TeammateTrustState::Pending => A2ATrustPosture::Pending,
+                TeammateTrustState::Allowed => A2ATrustPosture::Allowed {
+                    level: A2ATrustLevel::PullOnly,
+                },
+                TeammateTrustState::Revoked => A2ATrustPosture::Revoked,
+            },
+            ceiling: None,
+            org_allows: true,
+        },
+    }
+}
+
+/// Decline and Allow while `person` waits for access, else the ladder of how far their agents
+/// may reach the person's.
+pub(crate) fn posture_controls(
+    key: &str,
+    person: &Teammate,
+    reach: &Reach,
+    handle: &WeakEntity<Workbench>,
+) -> AnyElement {
+    let choose = {
+        let (handle, org, member, name) = (
+            handle.clone(),
+            reach.org.clone(),
+            person.member.clone(),
+            person.name.clone(),
+        );
+        let ceiling = reach.ceiling;
+        move |posture: A2ATrustPosture, cx: &mut App| {
+            let _ = handle.update(cx, |bench, cx| {
+                set_posture(bench, &org, &member, &name, posture, ceiling, cx)
+            });
+        }
+    };
+    if reach.posture == A2ATrustPosture::Pending {
+        let allow = choose.clone();
+        return div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                ui::Button::new(
+                    SharedString::from(format!("{key}-decline")),
+                    t!("Decline"),
+                    ui::Variant::Ghost,
+                )
+                .sized(20., 7., theme::TEXT_2XS_H)
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    choose(A2ATrustPosture::Revoked, cx);
+                }),
+            )
+            .child(
+                ui::Button::new(
+                    SharedString::from(format!("{key}-allow")),
+                    t!("Allow"),
+                    ui::Variant::Primary,
+                )
+                .sized(20., 8., theme::TEXT_2XS_H)
+                .tooltip(t!("Allow as Manual: their agents' messages wait for yours"))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    allow(posture_at(1), cx);
+                }),
+            )
+            .into_any_element();
+    }
+    let at = rung_of(reach.posture);
+    let words = (rung_names().into_iter())
+        .map(|word| (SharedString::from(word), None))
+        .collect();
+    div()
+        .flex_none()
+        .child(
+            ui::Segmented::words(SharedString::from(format!("{key}-reach")), words, at)
+                .tips(rung_tips())
+                .disabled_because((!reach.org_allows).then_some(t!("Off by org policy")))
+                .on_select(move |rung, _, cx| {
+                    if *rung != at {
+                        choose(posture_at(*rung), cx);
+                    }
+                }),
+        )
+        .into_any_element()
+}
+
+/// Sets how far teammate `member`'s agents may reach the person's, within their org's ceiling.
+pub(crate) fn set_posture(
+    bench: &mut Workbench,
+    org: &str,
+    member: &str,
+    name: &str,
+    posture: A2ATrustPosture,
+    ceiling: Option<A2ATrustLevel>,
+    cx: &mut Context<Workbench>,
+) {
+    if let (A2ATrustPosture::Allowed { level }, Some(cap)) = (posture, ceiling) {
+        if level > cap {
+            let most = rung_name(A2ATrustPosture::Allowed { level: cap });
+            bench.notify(
+                toast::info(t!("Your org allows up to {rung}", rung = most)),
+                cx,
+            );
+            return;
+        }
+    }
+    let first = first_name(name).to_owned();
+    let asked = Target::here(&bench.asks).request_typed::<call::SetTeammateA2ATrust>(
+        SetTeammateA2ATrustParams {
+            org_id: org.to_owned(),
+            member: member.to_owned(),
+            name: Some(name.to_owned()),
+            posture,
+        },
+    );
+    bench.report(
+        asked,
+        t!("Could not change teammate access"),
+        move |bench, entry, cx| {
+            let rung = rung_name(entry.posture);
+            bench.notify(toast::success(format!("{first}: {rung}")), cx);
+            let trust = &mut bench.feeds.this.team_trust;
+            trust.retain(|it| !(it.org_id == entry.org_id && it.member == entry.member));
+            trust.push(entry);
+            reread(bench);
+            crate::settings::team_changed(bench, cx);
+            bench.parts.redraw_stage(cx);
         },
         cx,
     );
