@@ -4538,11 +4538,11 @@ async fn work_stream_lifts_one_call_and_one_blocker_cap() {
 #[tokio::test]
 #[allow(clippy::indexing_slicing)]
 async fn work_wait_atomic_delegation_preserves_progress_audit_and_chaser_anti_spam() {
-    use crate::server::workspace::{add_project, new_agent, AddProjectParams, AddProjectParamsExt};
-    use crate::server::workspace_state::WorkspaceParts;
-    use sikemux_calls::work::{
+    use crate::server::work::{
         WorkWaitAddParams, WorkWaitDelegateParams, WorkWaitParticipantParam, WorkWaitSettleParams,
     };
+    use crate::server::workspace::{add_project, new_agent, AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
     use sikemux_view::work::{WaitBarrierKind, WaitParticipantStatus};
     use sikemux_wire::protocol::PermissionMode;
 
@@ -4584,7 +4584,7 @@ async fn work_wait_atomic_delegation_preserves_progress_audit_and_chaser_anti_sp
     let added = work::wait_add(
         &core,
         WorkWaitAddParams {
-            project: folder.clone(),
+            folder: folder.clone(),
             work_id: card_id,
             id: Some("wb-soc2".to_owned()),
             label: "Security & Legal sign-off".to_owned(),
@@ -4609,6 +4609,7 @@ async fn work_wait_atomic_delegation_preserves_progress_audit_and_chaser_anti_sp
             ],
             remind_after_secs: Some(600),
             max_reminders: Some(2),
+            chaser_agent_id: None,
         },
     )
     .await
@@ -4629,7 +4630,7 @@ async fn work_wait_atomic_delegation_preserves_progress_audit_and_chaser_anti_sp
     let settled_one = work::wait_settle(
         &core,
         WorkWaitSettleParams {
-            project: folder.clone(),
+            folder: folder.clone(),
             work_id: card_id,
             barrier_id: "wb-soc2".to_owned(),
             participant_ref: "member:usr_sec".to_owned(),
@@ -4647,7 +4648,7 @@ async fn work_wait_atomic_delegation_preserves_progress_audit_and_chaser_anti_sp
     assert!(work::wait_delegate(
         &core,
         WorkWaitDelegateParams {
-            project: folder.clone(),
+            folder: folder.clone(),
             work_id: card_id,
             barrier_id: "wb-soc2".to_owned(),
             from_ref: "member:usr_legal".to_owned(),
@@ -4656,6 +4657,7 @@ async fn work_wait_atomic_delegation_preserves_progress_audit_and_chaser_anti_sp
             to_external: None,
             delegated_by: Some("General Counsel".to_owned()),
             reason: None,
+            chaser_agent_id: None,
         },
     )
     .await
@@ -4663,7 +4665,7 @@ async fn work_wait_atomic_delegation_preserves_progress_audit_and_chaser_anti_sp
     assert!(work::wait_delegate(
         &core,
         WorkWaitDelegateParams {
-            project: folder.clone(),
+            folder: folder.clone(),
             work_id: card_id,
             barrier_id: "wb-soc2".to_owned(),
             from_ref: "member:usr_sec".to_owned(),
@@ -4672,6 +4674,7 @@ async fn work_wait_atomic_delegation_preserves_progress_audit_and_chaser_anti_sp
             to_external: Some(true),
             delegated_by: Some("You".to_owned()),
             reason: None,
+            chaser_agent_id: None,
         },
     )
     .await
@@ -4681,7 +4684,7 @@ async fn work_wait_atomic_delegation_preserves_progress_audit_and_chaser_anti_sp
     let delegated = work::wait_delegate(
         &core,
         WorkWaitDelegateParams {
-            project: folder.clone(),
+            folder: folder.clone(),
             work_id: card_id,
             barrier_id: "wb-soc2".to_owned(),
             from_ref: "member:usr_legal".to_owned(),
@@ -4690,6 +4693,7 @@ async fn work_wait_atomic_delegation_preserves_progress_audit_and_chaser_anti_sp
             to_external: Some(true),
             delegated_by: Some("General Counsel".to_owned()),
             reason: Some("OOO this week".to_owned()),
+            chaser_agent_id: None,
         },
     )
     .await
@@ -4764,7 +4768,7 @@ async fn work_wait_atomic_delegation_preserves_progress_audit_and_chaser_anti_sp
     let final_settle = work::wait_settle(
         &core,
         WorkWaitSettleParams {
-            project: folder.clone(),
+            folder: folder.clone(),
             work_id: card_id,
             barrier_id: "wb-soc2".to_owned(),
             participant_ref: "contact:cnt_counsel".to_owned(),
