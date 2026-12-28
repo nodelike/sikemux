@@ -82,6 +82,100 @@ pub struct PollerLeaseRenewResult {
     pub lease: Option<PollerLease>,
 }
 
+/// A server-mirrored push reminder fired to the user's mobile devices when their host is asleep or unreachable.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushReminder {
+    pub id: String,
+    pub host_id: DeviceKey,
+    pub trigger_id: TriggerId,
+    pub title: String,
+    pub body: String,
+    pub fire_at: String,
+    pub cron_expr: Option<String>,
+    pub timezone: String,
+    pub status: PushReminderStatus,
+    pub dedup_key: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Host acknowledgement that a mirrored trigger fired locally, suppressing server push fallback and optionally arming the next recurring slot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushReminderAck {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<DeviceKey>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dedup_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_fire_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_dedup_key: Option<String>,
+}
+
+/// Outcome of a host push reminder acknowledgement.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushReminderAckResult {
+    pub acked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reminder: Option<PushReminder>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_reminder: Option<PushReminder>,
+}
+
+/// Cancel one or all pending server-side push reminders for a trigger.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushReminderCancel {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<DeviceKey>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dedup_key: Option<String>,
+}
+
+/// Number of pending push reminders cancelled.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushReminderCancelResult {
+    pub cancelled: i64,
+}
+
+/// Lifecycle status of a server-mirrored push reminder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PushReminderStatus {
+    #[serde(rename = "pending")]
+    Pending,
+    #[serde(rename = "fired")]
+    Fired,
+    #[serde(rename = "cancelled")]
+    Cancelled,
+    #[serde(rename = "acked_by_host")]
+    AckedByHost,
+    /// A value added after this build, which it cannot act on.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Mirror or update a user-facing timed trigger as a server-side push reminder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushReminderUpsert {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<DeviceKey>,
+    pub trigger_id: TriggerId,
+    pub title: String,
+    pub body: String,
+    pub fire_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cron_expr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dedup_key: Option<String>,
+}
+
 /// A stored Class B cloud-synced trigger.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -255,6 +349,13 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "PollerLeaseReleaseResult" => through::<PollerLeaseReleaseResult>(json),
         "PollerLeaseRenew" => through::<PollerLeaseRenew>(json),
         "PollerLeaseRenewResult" => through::<PollerLeaseRenewResult>(json),
+        "PushReminder" => through::<PushReminder>(json),
+        "PushReminderAck" => through::<PushReminderAck>(json),
+        "PushReminderAckResult" => through::<PushReminderAckResult>(json),
+        "PushReminderCancel" => through::<PushReminderCancel>(json),
+        "PushReminderCancelResult" => through::<PushReminderCancelResult>(json),
+        "PushReminderStatus" => through::<PushReminderStatus>(json),
+        "PushReminderUpsert" => through::<PushReminderUpsert>(json),
         "ScopeTrigger" => through::<ScopeTrigger>(json),
         "ScopeTriggerList" => through::<ScopeTriggerList>(json),
         "ScopeTriggerPatch" => through::<ScopeTriggerPatch>(json),

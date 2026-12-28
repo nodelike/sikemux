@@ -19,8 +19,8 @@ use super::super::chat::reset::when;
 use super::super::Core;
 use super::dispatch::{next_after, next_daily, show};
 use super::{
-    check, ci, cloud, mail, on_mod, park, rundeck, webhook_filter, FiringGuard, Trigger,
-    MAX_AHEAD_SECONDS, MAX_PER_AGENT, MAX_PER_BOARD, MAX_PROMPT_CHARS, MAX_TITLE_CHARS,
+    check, ci, cloud, mail, on_mod, park, push_reminders, rundeck, webhook_filter, FiringGuard,
+    Trigger, MAX_AHEAD_SECONDS, MAX_PER_AGENT, MAX_PER_BOARD, MAX_PROMPT_CHARS, MAX_TITLE_CHARS,
     MAX_TRIGGERS, MIN_EVERY_SECONDS, WEEKDAYS,
 };
 
@@ -328,6 +328,7 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
     };
     show(core, &trigger);
     cloud::sync_put_async(core, &trigger);
+    push_reminders::sync_upsert_async(core, &trigger);
     if trigger.ci.is_some() {
         super::super::codehost::ci::start(core);
     }
@@ -511,6 +512,7 @@ pub(crate) async fn add_own(
     };
     show(core, &trigger);
     cloud::sync_put_async(core, &trigger);
+    push_reminders::sync_upsert_async(core, &trigger);
     Ok(trigger.line())
 }
 
@@ -805,6 +807,11 @@ pub(crate) fn hold(core: &Arc<Core>, params: HoldTriggerParams) -> bool {
     };
     show(core, &trigger);
     cloud::sync_patch_enabled_async(core, &trigger);
+    if params.paused {
+        push_reminders::sync_cancel_async(core, &trigger);
+    } else {
+        push_reminders::sync_upsert_async(core, &trigger);
+    }
     true
 }
 
@@ -997,6 +1004,7 @@ fn text(params: &Value, key: &str, max: usize) -> Result<String, String> {
 
 pub(super) fn unhook(core: &Core, trigger: &Trigger) {
     cloud::sync_delete_async(core, trigger);
+    push_reminders::sync_cancel_async(core, trigger);
     if let Some(arc) = core.arc() {
         let poller_key = trigger
             .ci

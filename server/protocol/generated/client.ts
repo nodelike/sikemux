@@ -149,6 +149,12 @@ import type {
   PollerLeaseReleaseResult,
   PollerLeaseRenew,
   PollerLeaseRenewResult,
+  PushReminder,
+  PushReminderAck,
+  PushReminderAckResult,
+  PushReminderCancel,
+  PushReminderCancelResult,
+  PushReminderUpsert,
   PushTokenRegistration,
   PushTokenState,
   ReviewAccount,
@@ -1147,6 +1153,29 @@ export function apiClient(send: Send) {
         "POST",
         `/v1/triggers/leases/release`,
         body,
+      ),
+    /** Mirror or update a user-facing timed trigger as a server-side push reminder. */
+    upsertPushReminder: (body: PushReminderUpsert) =>
+      send<PushReminder>("PUT", `/v1/triggers/reminders`, body),
+    /** Acknowledge that a host fired a mirrored reminder locally, suppressing server push fallback. */
+    ackPushReminder: (triggerId: string, body?: PushReminderAck) =>
+      send<PushReminderAckResult>(
+        "POST",
+        `/v1/triggers/reminders/${encodeURIComponent(triggerId)}/ack`,
+        body,
+      ),
+    /** Cancel pending server-side push reminders for a trigger. */
+    cancelPushReminder: (triggerId: string, body?: PushReminderCancel) =>
+      send<PushReminderCancelResult>(
+        "POST",
+        `/v1/triggers/reminders/${encodeURIComponent(triggerId)}/cancel`,
+        body,
+      ),
+    /** Cancel all pending server-side push reminders for a trigger. */
+    deletePushReminder: (triggerId: string) =>
+      send<void>(
+        "DELETE",
+        `/v1/triggers/reminders/${encodeURIComponent(triggerId)}`,
       ),
     /** Create a scoped external magic approval link that requires no recipient login. */
     createExternalRequest: (body: ExternalRequestCreate) =>

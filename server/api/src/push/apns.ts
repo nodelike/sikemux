@@ -200,14 +200,28 @@ export class ApnsProvider implements PushProvider {
       ...(alert ? { "apns-collapse-id": message.collapseId } : {}),
     };
     const aps = alert
-      ? { alert: GENERIC_ALERT, sound: "default", "mutable-content": 1 }
+      ? message.alert
+        ? {
+            alert: {
+              title: message.alert.title,
+              body: message.alert.body,
+            },
+            sound: "default",
+          }
+        : { alert: GENERIC_ALERT, sound: "default", "mutable-content": 1 }
       : { "content-available": 1 };
-    const body = JSON.stringify({
-      aps,
-      b: message.blob,
-      c: message.collapseId,
-      t: message.kind,
-    });
+    const body = message.alert
+      ? JSON.stringify({
+          aps,
+          c: message.collapseId,
+          t: message.kind,
+        })
+      : JSON.stringify({
+          aps,
+          b: message.blob,
+          c: message.collapseId,
+          t: message.kind,
+        });
     try {
       return await this.transport(
         this.endpoints[message.apnsEnvironment ?? "production"],

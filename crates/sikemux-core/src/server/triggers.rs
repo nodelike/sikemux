@@ -31,6 +31,7 @@ mod hooks;
 pub mod mail;
 mod on_mod;
 mod park;
+pub(crate) mod push_reminders;
 pub(crate) mod repo_path;
 mod rundeck;
 mod store;
@@ -263,6 +264,7 @@ struct Due {
     looking: Vec<u64>,
     moved: Vec<Trigger>,
     next: Option<u64>,
+    acked_reminders: Vec<(Trigger, u64, Option<u64>)>,
 }
 
 struct InFlight {
@@ -386,6 +388,7 @@ impl super::part::Part for Triggers {
             super::codehost::ci::start(core);
         }
         on_mod::gather_waiting(core);
+        push_reminders::sync_all_active_async(core);
         vec![
             super::part::on_wake(core, |core| &core.triggers().wake, settle),
             tokio::spawn(park::serve(core.clone())),

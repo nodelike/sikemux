@@ -1043,6 +1043,29 @@ export interface Tables {
     required_capabilities: ColumnType<string[], string[] | undefined, string[]>;
     updated_at: ColumnType<Date, Date | undefined, Date>;
   };
+  push_reminders: {
+    id: Generated<string>;
+    user_id: string;
+    host_id: string;
+    trigger_id: string;
+    title: string;
+    body: string;
+    fire_at: Date;
+    cron_expr: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    timezone: ColumnType<string, string | undefined, string>;
+    status: ColumnType<
+      "pending" | "fired" | "cancelled" | "acked_by_host",
+      "pending" | "fired" | "cancelled" | "acked_by_host" | undefined,
+      "pending" | "fired" | "cancelled" | "acked_by_host"
+    >;
+    dedup_key: string;
+    created_at: CreatedAt;
+    updated_at: ColumnType<Date, Date | undefined, Date>;
+  };
   external_requests: {
     id: string;
     token_sha256: Buffer;

@@ -2800,6 +2800,70 @@ export const pushPlatformValues: readonly PushPlatform[] = ["apns", "fcm"];
 /** A number the host picks for each push, so it can match the server's answer to it. */
 export type PushRef = number;
 
+/** A server-mirrored push reminder fired to the user's mobile devices when their host is asleep or unreachable. */
+export interface PushReminder {
+  id: string;
+  hostId: DeviceKey;
+  triggerId: TriggerId;
+  title: string;
+  body: string;
+  fireAt: string;
+  cronExpr: string | null;
+  timezone: string;
+  status: PushReminderStatus;
+  dedupKey: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Host acknowledgement that a mirrored trigger fired locally, suppressing server push fallback and optionally arming the next recurring slot. */
+export interface PushReminderAck {
+  hostId?: DeviceKey;
+  dedupKey?: string;
+  nextFireAt?: string;
+  nextDedupKey?: string;
+}
+
+/** Outcome of a host push reminder acknowledgement. */
+export interface PushReminderAckResult {
+  acked: boolean;
+  reminder?: PushReminder;
+  nextReminder?: PushReminder;
+}
+
+/** Cancel one or all pending server-side push reminders for a trigger. */
+export interface PushReminderCancel {
+  hostId?: DeviceKey;
+  dedupKey?: string;
+}
+
+/** Number of pending push reminders cancelled. */
+export interface PushReminderCancelResult {
+  cancelled: number;
+}
+
+/** Lifecycle status of a server-mirrored push reminder. */
+export type PushReminderStatus =
+  "pending" | "fired" | "cancelled" | "acked_by_host";
+export const pushReminderStatusValues: readonly PushReminderStatus[] = [
+  "pending",
+  "fired",
+  "cancelled",
+  "acked_by_host",
+];
+
+/** Mirror or update a user-facing timed trigger as a server-side push reminder. */
+export interface PushReminderUpsert {
+  hostId?: DeviceKey;
+  triggerId: TriggerId;
+  title: string;
+  body: string;
+  fireAt: string;
+  cronExpr?: string;
+  timezone?: string;
+  dedupKey?: string;
+}
+
 /** What became of a push. sent: the platform accepted it. no_token: the phone has notifications off. not_allowed: the target is not a phone on the sender's account. throttled: over a limit, dropped. expired: its expiresAt had passed. not_set_up: this server cannot reach the phone's platform. failed: the platform refused it or could not be reached. */
 export type PushResult =
   | "sent"
@@ -4275,6 +4339,13 @@ export interface Definitions {
   PushMode: PushMode;
   PushPlatform: PushPlatform;
   PushRef: PushRef;
+  PushReminder: PushReminder;
+  PushReminderAck: PushReminderAck;
+  PushReminderAckResult: PushReminderAckResult;
+  PushReminderCancel: PushReminderCancel;
+  PushReminderCancelResult: PushReminderCancelResult;
+  PushReminderStatus: PushReminderStatus;
+  PushReminderUpsert: PushReminderUpsert;
   PushResult: PushResult;
   PushTokenRegistration: PushTokenRegistration;
   PushTokenState: PushTokenState;
