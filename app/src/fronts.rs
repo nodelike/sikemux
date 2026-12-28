@@ -41,6 +41,46 @@ impl Front {
     pub(crate) fn new(place: Place, strip: Strip, tab: Option<String>) -> Self {
         Self { place, strip, tab }
     }
+
+    pub(crate) fn place(&self) -> &Place {
+        &self.place
+    }
+
+    /// Whether this front's strip and tab (if any) still exist in `view`.
+    pub(crate) fn exists_in(&self, view: &DeviceView) -> bool {
+        let strip_exists = match &self.strip {
+            Strip::Terminals => true,
+            Strip::Project(id) => view.workspace.projects.iter().any(|p| p.id == *id),
+        };
+        if !strip_exists {
+            return false;
+        }
+        match self.tab.as_deref() {
+            Some(tab) => crate::tabs::strip_layout(&view.layout, &self.strip)
+                .is_some_and(|open| open.tabs.iter().any(|open| open.id == tab)),
+            None => true,
+        }
+    }
+}
+
+/// Optimistic local front waiting for Core confirmation, bounded by [`PUSH_ARRIVES`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OptimisticFront {
+    pub(crate) front: Front,
+    pub(crate) set_at: Instant,
+}
+
+impl OptimisticFront {
+    pub(crate) fn new(front: Front) -> Self {
+        Self {
+            front,
+            set_at: Instant::now(),
+        }
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.set_at.elapsed() < PUSH_ARRIVES
+    }
 }
 
 /// What a window asked the core to bring forward, so the window follows its own ask alone.
@@ -158,7 +198,7 @@ pub(crate) fn follow(
             if bench
                 .optimistic_front
                 .as_ref()
-                .is_none_or(|opt| opt == &front)
+                .is_none_or(|opt| !opt.active() || opt.front == front)
             {
                 bench.follow_core();
             }
@@ -179,19 +219,30 @@ pub(crate) fn follow(
         .or_else(|| (latest.iter()).find(|(_, _, bench)| bench.read(cx).scope == WindowScope::All));
     let Some((id, handle, bench)) = taker else {
         recent_bench.update(cx, |bench, cx| {
-            bench.set_scope(WindowScope::All, cx);
-            bench.follow_core();
+            let guarded = bench.optimistic_front.as_ref().is_some_and(|opt| {
+                opt.active() && opt.front.place() == place && opt.front != front
+            });
+            if !guarded {
+                bench.set_scope(WindowScope::All, cx);
+                bench.follow_core();
+            }
         });
         return;
     };
     let elsewhere = same_host.is_none();
     bench.update(cx, |bench, _| {
-        bench.follow_core();
-        if elsewhere {
-            bench.local_front.chosen_host = Some(match place {
-                Place::This => HostChoice::This,
-                Place::Account(key) => HostChoice::Account(key.clone()),
-            });
+        let guarded = bench
+            .optimistic_front
+            .as_ref()
+            .is_some_and(|opt| opt.active() && opt.front.place() == place && opt.front != front);
+        if !guarded {
+            bench.follow_core();
+            if elsewhere {
+                bench.local_front.chosen_host = Some(match place {
+                    Place::This => HostChoice::This,
+                    Place::Account(key) => HostChoice::Account(key.clone()),
+                });
+            }
         }
     });
     let active = (store.read(cx).windows.entry(*recent)).is_some_and(|entry| entry.active);
@@ -352,6 +403,81 @@ impl Workbench {
         self.note_pushes(vec![Pushed::Front(front)], cx);
     }
 
+    pub(crate) fn set_optimistic_front(&mut self, front: Front, cx: &mut Context<Self>) {
+        let optimistic = OptimisticFront::new(front);
+        let set_at = optimistic.set_at;
+        let expected = optimistic.front.clone();
+        self.optimistic_front = Some(optimistic);
+        cx.spawn(async move |bench, cx| {
+            cx.background_executor().timer(PUSH_ARRIVES).await;
+            let _ = bench.update(cx, |bench, cx| {
+                if bench
+                    .optimistic_front
+                    .as_ref()
+                    .is_some_and(|opt| opt.set_at == set_at && opt.front == expected)
+                {
+                    bench.rollback_optimistic_front(&expected, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn rollback_optimistic_front(&mut self, expected: &Front, cx: &mut Context<Self>) {
+        if self
+            .optimistic_front
+            .as_ref()
+            .is_none_or(|opt| &opt.front != expected)
+        {
+            return;
+        }
+        self.optimistic_front = None;
+        let window_id = self.window_id;
+        self.store.update(cx, |store, _| {
+            store.pushes.retain(|(id, pushed, _)| {
+                !(*id == window_id && matches!(pushed, Pushed::Front(f) if f == expected))
+            });
+        });
+        if self.is_front_pinned() {
+            self.follow_core();
+            self.view_rev = self.view_rev.wrapping_add(1);
+            self.show_front(cx);
+            self.redraw(
+                PartSet::SIDE | PartSet::BAR | PartSet::AGENTS | PartSet::STAGE,
+                cx,
+            );
+        }
+    }
+
+    /// Removes this window's queued front pushes on `place` through `front` and reports whether
+    /// any newer front push remains pending for this window on `place`.
+    pub(crate) fn clear_front_pushes_up_to(
+        &self,
+        place: &Place,
+        front: &Front,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let window_id = self.window_id;
+        self.store.update(cx, |store, _| {
+            (store.pushes).retain(|(_, _, asked)| asked.elapsed() < PUSH_ARRIVES);
+            if let Some(at) = store.pushes.iter().rposition(|(id, pushed, _)| {
+                *id == window_id && matches!(pushed, Pushed::Front(f) if f == front)
+            }) {
+                let mut idx = 0;
+                store.pushes.retain(|(id, pushed, _)| {
+                    let drop_it = idx <= at
+                        && *id == window_id
+                        && matches!(pushed, Pushed::Front(f) if f.place == *place);
+                    idx += 1;
+                    !drop_it
+                });
+            }
+            store.pushes.iter().any(|(id, pushed, _)| {
+                *id == window_id && matches!(pushed, Pushed::Front(f) if f.place == *place)
+            })
+        })
+    }
+
     fn note_pushes(&self, pushes: Vec<Pushed>, cx: &mut Context<Self>) {
         if pushes.is_empty() {
             return;
@@ -423,6 +549,7 @@ impl Workbench {
             } else if strays {
                 self.pin_scope();
             }
+            self.optimistic_front = None;
             if self.is_active(cx) {
                 self.push_front(cx);
             }

@@ -64,7 +64,7 @@ pub struct Workbench {
     pub scope: crate::store::WindowScope,
     pub local_front: crate::store::LocalFront,
     /// Front optimistically applied locally while waiting for the core's `DeviceView` to confirm.
-    pub(crate) optimistic_front: Option<crate::fronts::Front>,
+    pub(crate) optimistic_front: Option<crate::fronts::OptimisticFront>,
     /// The window the tab in front is live in, when that is not this one.
     pub(crate) stage_elsewhere: Option<WindowId>,
     /// Until this window has first shown a tab.
@@ -947,8 +947,13 @@ impl Workbench {
         }
         let already_shown = self.strip().as_ref() == Some(&strip);
         if known {
-            self.pin_strip(self.chosen_host(), strip, tab);
-            self.optimistic_front = Some(wanted);
+            if same_as_core && !pending_front && self.store.read(cx).windows.len() <= 1 {
+                self.follow_core();
+                self.optimistic_front = None;
+            } else {
+                self.pin_strip(self.chosen_host(), strip, tab);
+                self.set_optimistic_front(wanted, cx);
+            }
         }
         if (known && !already_shown) || force_front {
             self.view_rev = self.view_rev.wrapping_add(1);

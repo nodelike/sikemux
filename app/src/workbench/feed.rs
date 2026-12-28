@@ -372,7 +372,8 @@ impl Workbench {
         if prev.layout != next.layout {
             let optimistic_confirmed = in_front
                 && self.optimistic_front.as_ref().is_some_and(|opt| {
-                    crate::fronts::front_of(place, next).as_ref() == Some(opt)
+                    opt.active()
+                        && crate::fronts::front_of(place, next).as_ref() == Some(&opt.front)
                         && layout_only_front_changed(&prev.layout, &next.layout)
                 });
             if in_front {
@@ -476,6 +477,42 @@ impl Workbench {
         (dirty, agents_dirty)
     }
 
+    /// Reconciles `optimistic_front` against an arrived `DeviceView` before `front_shown` runs.
+    /// Returns extra dirty parts when an expired or vanished optimistic front had to be unpinned.
+    fn reconcile_optimistic_front(
+        &mut self,
+        place: &Place,
+        view: &DeviceView,
+        cx: &mut Context<Self>,
+    ) -> PartSet {
+        if self.place() != *place {
+            return PartSet::NONE;
+        }
+        let Some(opt) = self.optimistic_front.clone() else {
+            return PartSet::NONE;
+        };
+        let confirmed = crate::fronts::front_of(place, view).as_ref() == Some(&opt.front);
+        let expired = !opt.active();
+        let vanished = !opt.front.exists_in(view);
+        let unpinned = !self.is_front_pinned();
+        if !(confirmed || expired || vanished || unpinned) {
+            return PartSet::NONE;
+        }
+        self.optimistic_front = None;
+        let newer_pending = self.clear_front_pushes_up_to(place, &opt.front, cx);
+        let should_unpin = (confirmed && !newer_pending && self.store.read(cx).windows.len() <= 1)
+            || expired
+            || vanished;
+        if should_unpin && self.is_front_pinned() {
+            self.follow_core();
+            if expired || vanished {
+                self.view_rev = self.view_rev.wrapping_add(1);
+                return PartSet::SIDE | PartSet::BAR | PartSet::AGENTS | PartSet::STAGE;
+            }
+        }
+        PartSet::NONE
+    }
+
     /// Takes in the view of the core at `place`.
     pub(crate) fn view_arrived(
         &mut self,
@@ -485,6 +522,12 @@ impl Workbench {
     ) {
         let here = place == Place::This;
         if self.view_at(&place) == Some(view.as_ref()) {
+            let dirty = self.reconcile_optimistic_front(&place, &view, cx);
+            if !dirty.is_empty() {
+                self.front_shown(false, cx);
+                self.settle_view(cx);
+                self.redraw(dirty, cx);
+            }
             return;
         }
         let front_asks_before = self.front_asks();
@@ -542,14 +585,7 @@ impl Workbench {
                 self.feeds.host_mut(host).view = Some(Arc::clone(&view));
             }
         }
-        if self.place() == place
-            && self.optimistic_front.as_ref().is_some_and(|opt| {
-                crate::fronts::front_of(&place, &view).as_ref() == Some(opt)
-                    || !self.is_front_pinned()
-            })
-        {
-            self.optimistic_front = None;
-        }
+        dirty |= self.reconcile_optimistic_front(&place, &view, cx);
         if repos_moved {
             self.follow_attached(cx);
         }
