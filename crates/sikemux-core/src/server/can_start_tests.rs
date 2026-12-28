@@ -142,14 +142,14 @@ fn room_context_labels_remaining_quota_and_exhausted_windows() {
         read_at: now,
         usage: Usage {
             provider: "codex".into(),
-            plan: Some("free".into()),
-            tier: Some("Free".into()),
+            plan: Some("plus".into()),
+            tier: Some("Plus".into()),
             windows: vec![UsageWindow {
-                label: "30d".into(),
+                label: "7d".into(),
                 scope: None,
                 used_percent: 100.0,
                 resets_at: None,
-                window_minutes: Some(43_200),
+                window_minutes: Some(10_080),
             }],
             unavailable_reason: None,
             resets: None,
@@ -197,7 +197,7 @@ fn room_context_labels_remaining_quota_and_exhausted_windows() {
     assert_eq!(context.title, "Remaining quota");
     assert_eq!(
         context.text,
-        "Remaining quota (% left; 100% = full room, 0% = exhausted): claude: Ultra: 7d 0% left (exhausted, resets 3h) | codex: Free: 30d 0% left (exhausted) | antigravity: 5h 100% left, 7d 99% left"
+        "Remaining quota (% left; 100% = full room, 0% = exhausted): claude: Ultra: 7d 0% left (exhausted, resets 3h) | codex: Plus: 7d 0% left (exhausted) | antigravity: 5h 100% left, 7d 99% left"
     );
 }
 
@@ -327,4 +327,530 @@ fn unpaid_launcher_is_excluded_from_signed_in_and_billing_room() {
     assert_eq!(room.as_deref(), Some("room unread"));
 
     unpaid::clear("claude", Some(&unpaid_path));
+}
+
+#[test]
+fn free_plan_codex_reading_formats_without_paid_quota_room() {
+    let now = 1_800_000_000_000_u64;
+    let reading = Reading {
+        read_at: now,
+        usage: Usage {
+            provider: "codex".into(),
+            plan: Some("free".into()),
+            tier: Some("Free".into()),
+            windows: vec![UsageWindow {
+                label: "30d".into(),
+                scope: None,
+                used_percent: 0.0,
+                resets_at: None,
+                window_minutes: Some(43_200),
+            }],
+            unavailable_reason: None,
+            resets: None,
+            light: false,
+        },
+    };
+    let formatted = format_reading(Some(&reading), now);
+    assert_eq!(formatted, "Free (no paid subscription)");
+    assert!(!formatted.contains("100% left"), "{formatted}");
+    assert!(!formatted.contains("30d"), "{formatted}");
+    assert_eq!(reading_levels(Some(&reading), now), vec![None]);
+}
+
+#[test]
+fn free_plan_codex_is_excluded_from_can_start_role_routing_and_host_clis() {
+    use crate::agent_accounts::status::{self, AccountStatus, Checked};
+    use crate::agent_accounts::{Book, Profile};
+    use crate::server::agent_accounts::Placing;
+    use crate::server::hosts::machine::status_here;
+    use crate::server::role_routing::{self, RoleRequest};
+    use crate::server::workspace::ModelPick;
+    use crate::server::ServerCore;
+
+    let data_dir = tempfile::tempdir().expect("data dir");
+    let project_dir = tempfile::tempdir().expect("project dir");
+    let codex_free_dir = tempfile::tempdir().expect("codex free dir");
+    let codex_status_only_dir = tempfile::tempdir().expect("codex status-only dir");
+    let claude_dir = tempfile::tempdir().expect("claude dir");
+    let agy_dir = tempfile::tempdir().expect("agy dir");
+
+    let codex_free_path = codex_free_dir.path().to_str().unwrap().to_owned();
+    let codex_status_only_path = codex_status_only_dir.path().to_str().unwrap().to_owned();
+    let claude_path = claude_dir.path().to_str().unwrap().to_owned();
+    let agy_path = agy_dir.path().to_str().unwrap().to_owned();
+
+    let core = Core::new(Default::default(), Some(data_dir.path())).expect("core");
+    let make_launcher = |id: &str, provider: &str, config_path: String, account: &str| Launcher {
+        id: id.into(),
+        label: id.into(),
+        agent: crate::launch::AgentSpec {
+            provider: provider.into(),
+            executable_path: None,
+            config_path: Some(config_path),
+            environment_keys: Vec::new(),
+        },
+        permission_mode: Default::default(),
+        program: None,
+        status: Some(AgentStatus::Ready {
+            account: Some(account.into()),
+        }),
+    };
+
+    usage::remember(
+        "codex",
+        Some(&codex_free_path),
+        Usage {
+            provider: "codex".into(),
+            plan: Some("free".into()),
+            tier: Some("Free".into()),
+            windows: vec![UsageWindow {
+                label: "30d".into(),
+                scope: None,
+                used_percent: 0.0,
+                resets_at: None,
+                window_minutes: Some(43_200),
+            }],
+            unavailable_reason: None,
+            resets: None,
+            light: false,
+        },
+    );
+    usage::remember(
+        "claude",
+        Some(&claude_path),
+        Usage {
+            provider: "claude".into(),
+            plan: Some("ultra".into()),
+            tier: Some("Ultra".into()),
+            windows: vec![UsageWindow {
+                label: "7d".into(),
+                scope: None,
+                used_percent: 20.0,
+                resets_at: None,
+                window_minutes: Some(10_080),
+            }],
+            unavailable_reason: None,
+            resets: None,
+            light: false,
+        },
+    );
+    usage::remember(
+        "antigravity",
+        Some(&agy_path),
+        Usage {
+            provider: "antigravity".into(),
+            plan: None,
+            tier: None,
+            windows: vec![UsageWindow {
+                label: "5h".into(),
+                scope: None,
+                used_percent: 10.0,
+                resets_at: None,
+                window_minutes: Some(300),
+            }],
+            unavailable_reason: None,
+            resets: None,
+            light: false,
+        },
+    );
+    let generation = status::generation();
+    status::keep(
+        "codex",
+        Some(&codex_status_only_path),
+        &Checked {
+            status: AgentStatus::Ready {
+                account: Some("subscription".into()),
+            },
+            account: Some(Ok(AccountStatus {
+                signed_in: true,
+                plan: Some("free".into()),
+                method: Some("subscription".into()),
+                ..AccountStatus::default()
+            })),
+        },
+        generation,
+    );
+
+    let codex_models = json!([{
+        "id": "model",
+        "type": "select",
+        "currentValue": "gpt-6-astra",
+        "options": [
+            { "value": "gpt-6-astra", "name": "GPT-6 Astra" },
+            { "value": "gpt-5.6-sol", "name": "GPT-5.6 Sol" },
+            { "value": "gpt-5.6-terra", "name": "GPT-5.6 Terra" },
+            { "value": "gpt-5.6-luna", "name": "GPT-5.6 Luna" }
+        ]
+    }]);
+    core.workspaces()
+        .note_config_options("codex", &codex_models, &ModelPick::default());
+
+    let codex_free = make_launcher("codex", "codex", codex_free_path.clone(), "subscription");
+    let codex_status_only = make_launcher(
+        "codex-status-only",
+        "codex",
+        codex_status_only_path.clone(),
+        "subscription",
+    );
+    let claude = make_launcher("claude", "claude", claude_path.clone(), "subscription");
+    let agy = make_launcher(
+        "antigravity",
+        "antigravity",
+        agy_path.clone(),
+        "subscription",
+    );
+
+    assert!(!is_signed_in(&codex_free));
+    assert!(!is_signed_in(&codex_status_only));
+
+    core.workspaces()
+        .set_launchers(vec![codex_free.clone(), claude, agy]);
+
+    let catalog = for_chief(&core, project_dir.path());
+    let can_start_ctx = catalog
+        .static_contexts
+        .iter()
+        .find(|ctx| ctx.uri == "sikemux://for-agent/can-start")
+        .expect("can-start context");
+    assert!(
+        !can_start_ctx.text.contains("codex"),
+        "can-start must not advertise Free codex: {}",
+        can_start_ctx.text
+    );
+    assert!(
+        !can_start_ctx.text.contains("gpt-6-astra"),
+        "can-start must not advertise paid flagship models for Free codex: {}",
+        can_start_ctx.text
+    );
+    assert!(can_start_ctx.text.contains("- claude (plan)"));
+    assert!(can_start_ctx.text.contains("- antigravity (plan)"));
+
+    let role_routing_ctx = catalog
+        .static_contexts
+        .iter()
+        .find(|ctx| ctx.uri == "sikemux://for-agent/role-routing")
+        .expect("role-routing context");
+    assert!(
+        !role_routing_ctx.text.contains("codex"),
+        "role-routing must not recommend Free codex: {}",
+        role_routing_ctx.text
+    );
+
+    assert!(
+        !catalog.rooms.iter().any(|room| room.cli == "codex"),
+        "quota-room must not report Free codex as paid quota"
+    );
+
+    let tool_all = for_tool(&core, project_dir.path(), "all").expect("agent_list models=all");
+    let tool_agents = tool_all["agents"].as_array().expect("agents array");
+    assert!(!tool_agents.iter().any(|agent| agent["cli"] == "codex"));
+    let tool_roles = tool_all["roles"].as_array().expect("roles array");
+    assert!(!tool_roles.iter().any(|role| {
+        role["chain"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|candidate| candidate.as_str().is_some_and(|c| c.contains("codex")))
+    }));
+
+    let tool_codex_err =
+        for_tool(&core, project_dir.path(), "codex").expect_err("Free codex must not offer models");
+    assert!(
+        tool_codex_err.contains("Free (no paid subscription)"),
+        "{tool_codex_err}"
+    );
+    assert!(!tool_codex_err.contains("gpt-6-astra"), "{tool_codex_err}");
+
+    let host_status = status_here(&core);
+    assert_eq!(
+        host_status.cli_room("codex"),
+        None,
+        "host clis must not report Free codex as having paid room: {:?}",
+        host_status.clis
+    );
+    assert!(!host_status.clis.iter().any(|entry| entry.cli == "codex"));
+    assert_eq!(host_status.cli_room("claude"), Some(80));
+    assert_eq!(host_status.cli_room("antigravity"), Some(90));
+
+    let book = Book {
+        profiles: vec![Profile {
+            id: "builtin-codex".into(),
+            name: "Codex".into(),
+            provider: "codex".into(),
+            accent: String::new(),
+            executable_path: None,
+            config_path: Some(codex_free_path.clone()),
+            environment_keys: Vec::new(),
+        }],
+        ..Book::default()
+    };
+    assert!(
+        crate::server::agent_accounts::with_quota(&book, "codex", &Placing::default()).is_none(),
+        "Free codex must not count as eligible quota in account placement"
+    );
+
+    // When only Free codex is installed, role_routing::resolve refuses it with a clear Free-plan reason.
+    core.workspaces().set_launchers(vec![codex_free]);
+    let resolve_err = role_routing::resolve(
+        &core,
+        RoleRequest {
+            project: "",
+            cwd: project_dir.path(),
+            role: "deep",
+            lead_cli: None,
+            explicit_cli: None,
+            explicit_model: None,
+            explicit_effort: None,
+            explicit_provider: None,
+        },
+    )
+    .expect_err("role routing must not pick Free codex");
+    assert!(
+        resolve_err.contains("free plan (no paid subscription)"),
+        "{resolve_err}"
+    );
+
+    usage::forget("codex", Some(&codex_free_path));
+    usage::forget("claude", Some(&claude_path));
+    usage::forget("antigravity", Some(&agy_path));
+    status::forget(Some("codex"), Some(&codex_status_only_path));
+}
+
+#[test]
+fn paid_codex_plans_and_api_key_remain_eligible_across_catalog_routing_and_hosts() {
+    use crate::server::hosts::machine::status_here;
+    use crate::server::workspace::ModelPick;
+    use crate::server::ServerCore;
+
+    let data_dir = tempfile::tempdir().expect("data dir");
+    let project_dir = tempfile::tempdir().expect("project dir");
+    let core = Core::new(Default::default(), Some(data_dir.path())).expect("core");
+
+    let codex_models = json!([{
+        "id": "model",
+        "type": "select",
+        "currentValue": "gpt-6-astra",
+        "options": [
+            { "value": "gpt-6-astra", "name": "GPT-6 Astra" },
+            { "value": "gpt-5.6-sol", "name": "GPT-5.6 Sol" }
+        ]
+    }]);
+    core.workspaces()
+        .note_config_options("codex", &codex_models, &ModelPick::default());
+
+    for (plan, tier) in [
+        ("plus", "Plus"),
+        ("pro", "Pro"),
+        ("team", "Team"),
+        ("enterprise", "Enterprise"),
+    ] {
+        let acct_dir = tempfile::tempdir().expect("paid codex dir");
+        let acct_path = acct_dir.path().to_str().unwrap().to_owned();
+        usage::remember(
+            "codex",
+            Some(&acct_path),
+            Usage {
+                provider: "codex".into(),
+                plan: Some(plan.into()),
+                tier: Some(tier.into()),
+                windows: vec![UsageWindow {
+                    label: "5h".into(),
+                    scope: None,
+                    used_percent: 25.0,
+                    resets_at: None,
+                    window_minutes: Some(300),
+                }],
+                unavailable_reason: None,
+                resets: None,
+                light: false,
+            },
+        );
+        let launcher = Launcher {
+            id: format!("codex-{plan}"),
+            label: format!("Codex {tier}"),
+            agent: crate::launch::AgentSpec {
+                provider: "codex".into(),
+                executable_path: None,
+                config_path: Some(acct_path.clone()),
+                environment_keys: Vec::new(),
+            },
+            permission_mode: Default::default(),
+            program: None,
+            status: Some(AgentStatus::Ready {
+                account: Some("subscription".into()),
+            }),
+        };
+        core.workspaces().set_launchers(vec![launcher]);
+
+        let catalog = for_chief(&core, project_dir.path());
+        let can_start_ctx = catalog
+            .static_contexts
+            .iter()
+            .find(|ctx| ctx.uri == "sikemux://for-agent/can-start")
+            .expect("can-start context");
+        assert!(
+            can_start_ctx.text.contains("- codex (plan): gpt-6-astra"),
+            "paid plan {plan} should advertise codex: {}",
+            can_start_ctx.text
+        );
+        let role_ctx = catalog
+            .static_contexts
+            .iter()
+            .find(|ctx| ctx.uri == "sikemux://for-agent/role-routing")
+            .expect("role-routing context");
+        assert!(
+            role_ctx.text.contains("codex"),
+            "paid plan {plan} should remain in role-routing: {}",
+            role_ctx.text
+        );
+        let room = catalog
+            .rooms
+            .iter()
+            .find(|room| room.cli == "codex")
+            .expect("paid codex quota room");
+        assert!(
+            room.summary.starts_with(&format!("{tier}: 5h 75% left")),
+            "{}",
+            room.summary
+        );
+        assert_eq!(status_here(&core).cli_room("codex"), Some(75));
+
+        let tool_codex = for_tool(&core, project_dir.path(), "codex").expect("paid codex models");
+        assert_eq!(tool_codex["billing"], "plan");
+        assert!(tool_codex["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m.as_str().is_some_and(|s| s.starts_with("gpt-6-astra"))));
+
+        usage::forget("codex", Some(&acct_path));
+    }
+
+    // API-key Codex remains eligible even if a stale Free reading existed earlier.
+    let key_dir = tempfile::tempdir().expect("api key dir");
+    let key_path = key_dir.path().to_str().unwrap().to_owned();
+    usage::remember(
+        "codex",
+        Some(&key_path),
+        Usage {
+            provider: "codex".into(),
+            plan: Some("free".into()),
+            tier: Some("Free".into()),
+            windows: vec![UsageWindow {
+                label: "30d".into(),
+                scope: None,
+                used_percent: 0.0,
+                resets_at: None,
+                window_minutes: Some(43_200),
+            }],
+            unavailable_reason: None,
+            resets: None,
+            light: false,
+        },
+    );
+    let api_key_launcher = Launcher {
+        id: "codex-api".into(),
+        label: "Codex API".into(),
+        agent: crate::launch::AgentSpec {
+            provider: "codex".into(),
+            executable_path: None,
+            config_path: Some(key_path.clone()),
+            environment_keys: Vec::new(),
+        },
+        permission_mode: Default::default(),
+        program: None,
+        status: Some(AgentStatus::Ready {
+            account: Some("apiKey".into()),
+        }),
+    };
+    core.workspaces().set_launchers(vec![api_key_launcher]);
+
+    let catalog = for_chief(&core, project_dir.path());
+    let can_start_ctx = catalog
+        .static_contexts
+        .iter()
+        .find(|ctx| ctx.uri == "sikemux://for-agent/can-start")
+        .expect("can-start context for apiKey codex");
+    assert!(
+        can_start_ctx.text.contains("- codex (paid per token):")
+            && can_start_ctx.text.contains("gpt-6-astra"),
+        "{}",
+        can_start_ctx.text
+    );
+    assert_eq!(status_here(&core).cli_room("codex"), Some(100));
+    let tool_codex = for_tool(&core, project_dir.path(), "codex").expect("apiKey codex models");
+    assert_eq!(tool_codex["billing"], "paid per token");
+
+    // Mixed accounts (one Free + one Pro): only Pro is counted in room and hosts clis.
+    let free_dir = tempfile::tempdir().expect("mixed free dir");
+    let pro_dir = tempfile::tempdir().expect("mixed pro dir");
+    let free_path = free_dir.path().to_str().unwrap().to_owned();
+    let pro_path = pro_dir.path().to_str().unwrap().to_owned();
+    usage::remember(
+        "codex",
+        Some(&free_path),
+        Usage {
+            provider: "codex".into(),
+            plan: Some("free".into()),
+            tier: Some("Free".into()),
+            windows: vec![UsageWindow {
+                label: "30d".into(),
+                scope: None,
+                used_percent: 0.0,
+                resets_at: None,
+                window_minutes: Some(43_200),
+            }],
+            unavailable_reason: None,
+            resets: None,
+            light: false,
+        },
+    );
+    usage::remember(
+        "codex",
+        Some(&pro_path),
+        Usage {
+            provider: "codex".into(),
+            plan: Some("pro".into()),
+            tier: Some("Pro".into()),
+            windows: vec![UsageWindow {
+                label: "5h".into(),
+                scope: None,
+                used_percent: 40.0,
+                resets_at: None,
+                window_minutes: Some(300),
+            }],
+            unavailable_reason: None,
+            resets: None,
+            light: false,
+        },
+    );
+    let make = |id: &str, path: String| Launcher {
+        id: id.into(),
+        label: id.into(),
+        agent: crate::launch::AgentSpec {
+            provider: "codex".into(),
+            executable_path: None,
+            config_path: Some(path),
+            environment_keys: Vec::new(),
+        },
+        permission_mode: Default::default(),
+        program: None,
+        status: Some(AgentStatus::Ready {
+            account: Some("subscription".into()),
+        }),
+    };
+    let mixed = vec![
+        make("codex-free", free_path.clone()),
+        make("codex-pro", pro_path.clone()),
+    ];
+    let (billing, room, levels) = billing_and_room("codex", &mixed, epoch_ms());
+    assert!(billing == Billing::Plan);
+    assert_eq!(levels.len(), 1);
+    assert_eq!(room.as_deref(), Some("Pro: 5h 60% left"));
+    core.workspaces().set_launchers(mixed);
+    assert_eq!(status_here(&core).cli_room("codex"), Some(60));
+
+    usage::forget("codex", Some(&key_path));
+    usage::forget("codex", Some(&free_path));
+    usage::forget("codex", Some(&pro_path));
 }

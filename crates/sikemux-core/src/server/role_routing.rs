@@ -212,6 +212,14 @@ pub(crate) fn format_candidate(candidate: &RoleCandidate) -> String {
     label
 }
 
+fn launcher_free_plan(launcher: &Launcher) -> bool {
+    crate::agent_accounts::is_unpaid_free_plan(
+        &launcher.agent.provider,
+        launcher.agent.config_path.as_deref(),
+        launcher.status.as_ref(),
+    )
+}
+
 fn launcher_unpaid(launcher: &Launcher) -> bool {
     let config_path = launcher.agent.config_path.as_deref();
     unpaid::is_unpaid(&launcher.agent.provider, config_path)
@@ -220,7 +228,7 @@ fn launcher_unpaid(launcher: &Launcher) -> bool {
 }
 
 fn launcher_signed_in(launcher: &Launcher) -> bool {
-    if launcher_unpaid(launcher) {
+    if launcher_unpaid(launcher) || launcher_free_plan(launcher) {
         return false;
     }
     match &launcher.status {
@@ -298,6 +306,12 @@ fn candidate_unusable_reason(
         .iter()
         .any(|launcher| launcher_signed_in(launcher))
     {
+        if cli_launchers
+            .iter()
+            .any(|launcher| launcher_free_plan(launcher))
+        {
+            return Some("free plan (no paid subscription)");
+        }
         if cli_launchers
             .iter()
             .any(|launcher| launcher_unpaid(launcher))
@@ -714,8 +728,64 @@ pub(crate) fn chain_clis_for(
     clis
 }
 
-pub(crate) fn summary_text(core: &Core, project: &str) -> String {
-    let routes = routes_for(core, project, None);
+fn cli_available_on_any_peer(core: &Core, cli: &str) -> bool {
+    use crate::server::parts::Parts;
+    use crate::server::remote_state::RemoteParts;
+    core.remote().links().into_iter().any(|link| {
+        core.hosts().is_connected(&link.id)
+            && core.hosts().machines.get(&link.id).is_some_and(|status| {
+                !status.is_cli_auth_expired(cli) && status.cli_room(cli).is_some()
+            })
+    })
+}
+
+fn candidate_advertisable(
+    core: &Core,
+    cwd: &Path,
+    launchers: &[Launcher],
+    candidate: &RoleCandidate,
+) -> bool {
+    let cli = candidate.cli.as_str();
+    if !super::yolo_policy::allows_cli_provider(core, cwd, cli) {
+        return false;
+    }
+    if let Some(provider_id) = candidate.provider.as_deref() {
+        let on_hand = super::model_providers::on_hand(core, cwd);
+        return on_hand.iter().any(|provider| {
+            provider.id.eq_ignore_ascii_case(provider_id)
+                && provider.agents.iter().any(|agent| agent == cli)
+        }) && super::org_routes::refused(
+            core,
+            cwd,
+            Some(provider_id),
+            candidate.model.as_deref(),
+        )
+        .is_none();
+    }
+    let locally_ready = launchers
+        .iter()
+        .any(|launcher| launcher.agent.provider == cli && launcher_signed_in(launcher));
+    locally_ready || cli_available_on_any_peer(core, cli)
+}
+
+fn advertised_routes(core: &Core, project: &str, cwd: &Path) -> Vec<RoleRoute> {
+    let launchers = core.workspaces().chat_launchers();
+    routes_for(core, project, None)
+        .into_iter()
+        .filter_map(|mut route| {
+            route
+                .chain
+                .retain(|candidate| candidate_advertisable(core, cwd, &launchers, candidate));
+            (!route.chain.is_empty()).then_some(route)
+        })
+        .collect()
+}
+
+pub(crate) fn summary_text(core: &Core, project: &str, cwd: &Path) -> Option<String> {
+    let routes = advertised_routes(core, project, cwd);
+    if routes.is_empty() {
+        return None;
+    }
     let mut lines = Vec::with_capacity(routes.len() + 1);
     lines.push(
         "Pass a capability tier (deep, visual, verify, fast) or org focus to agent_spawn (explicit cli/model/effort always override):".to_owned(),
@@ -729,11 +799,11 @@ pub(crate) fn summary_text(core: &Core, project: &str) -> String {
             .join(" -> ");
         lines.push(format!("- {}: {chain}", route.role));
     }
-    lines.join("\n")
+    Some(lines.join("\n"))
 }
 
-pub(crate) fn summary_json(core: &Core, project: &str) -> Vec<Value> {
-    routes_for(core, project, None)
+pub(crate) fn summary_json(core: &Core, project: &str, cwd: &Path) -> Vec<Value> {
+    advertised_routes(core, project, cwd)
         .into_iter()
         .map(|route| {
             json!({
@@ -775,6 +845,8 @@ fn pick_launcher_for_role(core: &Core, cwd: &Path, resolved: &ResolvedRole) -> O
         .iter()
         .filter(|launcher| {
             launcher.agent.provider == cli
+                && !launcher_unpaid(launcher)
+                && !launcher_free_plan(launcher)
                 && launcher.refusal().is_none()
                 && still_there(launcher).is_ok()
         })

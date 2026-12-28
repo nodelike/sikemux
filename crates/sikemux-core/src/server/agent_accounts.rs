@@ -438,6 +438,7 @@ fn signed_in(book: &Book, provider: &str) -> Vec<Profile> {
                 && !unpaid::is_unpaid(provider, config_path)
                 && !usage::last_reading(provider, config_path)
                     .is_some_and(|reading| reading.usage.is_subscription_inactive())
+                && !crate::agent_accounts::is_unpaid_free_plan(provider, config_path, None)
         })
         .collect()
 }
@@ -489,6 +490,7 @@ pub(crate) fn with_quota(book: &Book, provider: &str, chat: &Placing) -> Option<
         let usable = |reading: &Option<usage::Reading>| {
             !reading.as_ref().is_some_and(|reading| {
                 reading.usage.is_subscription_inactive()
+                    || reading.usage.is_unpaid_free_plan()
                     || allocate::full(&reading.usage, placing, now)
             })
         };
@@ -605,7 +607,9 @@ fn offered<'a>(
             usage: reading
                 .as_ref()
                 .filter(|reading| {
-                    !reading.usage.is_subscription_inactive() && !is_stale_past_reset(reading, now)
+                    !reading.usage.is_subscription_inactive()
+                        && !reading.usage.is_unpaid_free_plan()
+                        && !is_stale_past_reset(reading, now)
                 })
                 .map(|reading| &reading.usage),
             burn: usage::burn(provider, profile.config_path.as_deref()),
@@ -841,10 +845,9 @@ pub(super) async fn recheck_auth_expired(core: &Arc<Core>) {
                 usage::forget_lookup(&launcher.agent.provider, config_path);
                 let lookup = usage::usage(&launcher.agent.provider, &program, config_path).await;
                 note_sign_in(core, &launcher.agent.provider, config_path, &lookup);
-                if lookup
-                    .as_ref()
-                    .is_ok_and(|usage| !usage.is_subscription_inactive())
-                    && !unpaid::is_unpaid(&launcher.agent.provider, config_path)
+                if lookup.as_ref().is_ok_and(|usage| {
+                    !usage.is_subscription_inactive() && !usage.is_unpaid_free_plan()
+                }) && !unpaid::is_unpaid(&launcher.agent.provider, config_path)
                 {
                     super::hosts::machine::broadcast_harness_state(
                         core,
@@ -1419,7 +1422,9 @@ fn note_sign_in(
             }
         }
         Ok(usage)
-            if !usage.is_subscription_inactive() && !unpaid::is_unpaid(provider, config_path) =>
+            if !usage.is_subscription_inactive()
+                && !usage.is_unpaid_free_plan()
+                && !unpaid::is_unpaid(provider, config_path) =>
         {
             core.hosts().machines.note_auth_verified(
                 super::hosts::machine::LOCAL_KEY,
