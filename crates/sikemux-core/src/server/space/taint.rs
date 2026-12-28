@@ -1511,14 +1511,14 @@ fn check_mail_payload_for_secrets(
     vault_secret_tokens: &[String],
 ) -> Result<(), String> {
     let mut fields: Vec<&str> = Vec::new();
-    for key in ["subject", "body", "inReplyTo", "references"] {
+    for key in ["subject", "body", "html", "inReplyTo", "references"] {
         if let Some(s) = params.get(key).and_then(serde_json::Value::as_str) {
             if !s.trim().is_empty() {
                 fields.push(s);
             }
         }
     }
-    for key in ["to", "cc"] {
+    for key in ["to", "cc", "bcc"] {
         match params.get(key) {
             Some(serde_json::Value::String(s)) if !s.trim().is_empty() => fields.push(s),
             Some(serde_json::Value::Array(arr)) => {
