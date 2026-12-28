@@ -726,9 +726,15 @@ fn paid_codex_plans_and_api_key_remain_eligible_across_catalog_routing_and_hosts
         usage::forget("codex", Some(&acct_path));
     }
 
-    // API-key Codex remains eligible even if a stale Free reading existed earlier.
+    // API-key Codex remains eligible even if a stale Free reading existed earlier,
+    // including across `with_quota` and `role_routing::resolve`.
     let key_dir = tempfile::tempdir().expect("api key dir");
     let key_path = key_dir.path().to_str().unwrap().to_owned();
+    std::fs::write(
+        key_dir.path().join("auth.json"),
+        r#"{"OPENAI_API_KEY":"sk-test","tokens":null}"#,
+    )
+    .expect("write api key auth.json");
     usage::remember(
         "codex",
         Some(&key_path),
@@ -748,6 +754,32 @@ fn paid_codex_plans_and_api_key_remain_eligible_across_catalog_routing_and_hosts
             light: false,
         },
     );
+    crate::agent_accounts::status::remember(
+        "codex",
+        Some(&key_path),
+        AgentStatus::Ready {
+            account: Some("apiKey".into()),
+        },
+    );
+    let api_book = sikemux_view::agent_accounts::Book {
+        profiles: vec![sikemux_view::agent_accounts::Profile {
+            id: "codex-api".into(),
+            name: "Codex API".into(),
+            provider: "codex".into(),
+            accent: String::new(),
+            executable_path: None,
+            config_path: Some(key_path.clone()),
+            environment_keys: Vec::new(),
+        }],
+        projects: std::collections::BTreeMap::from([(
+            project_dir.path().to_string_lossy().into_owned(),
+            vec!["codex-api".into()],
+        )]),
+        ..Default::default()
+    };
+    core.workspaces()
+        .set_accounts(api_book.clone())
+        .expect("set api-key book");
     let api_key_launcher = Launcher {
         id: "codex-api".into(),
         label: "Codex API".into(),
@@ -764,6 +796,35 @@ fn paid_codex_plans_and_api_key_remain_eligible_across_catalog_routing_and_hosts
         }),
     };
     core.workspaces().set_launchers(vec![api_key_launcher]);
+
+    let placed = crate::server::agent_accounts::with_quota(
+        &api_book,
+        "codex",
+        &crate::server::agent_accounts::Placing {
+            model: Some("gpt-6-astra".into()),
+            person: false,
+            cwd: Some(project_dir.path().to_path_buf()),
+        },
+    )
+    .expect("apiKey codex with stale Free reading should pass with_quota");
+    assert_eq!(placed.id, "codex-api");
+
+    let project_key = core.workspaces().project_of(project_dir.path());
+    let resolved = crate::server::role_routing::resolve(
+        &core,
+        crate::server::role_routing::RoleRequest {
+            project: &project_key,
+            cwd: project_dir.path(),
+            role: "deep",
+            lead_cli: None,
+            explicit_cli: None,
+            explicit_model: None,
+            explicit_effort: None,
+            explicit_provider: None,
+        },
+    )
+    .expect("apiKey codex with stale Free reading should resolve role routing");
+    assert_eq!(resolved.cli, "codex");
 
     let catalog = for_chief(&core, project_dir.path());
     let can_start_ctx = catalog
@@ -851,6 +912,193 @@ fn paid_codex_plans_and_api_key_remain_eligible_across_catalog_routing_and_hosts
     assert_eq!(status_here(&core).cli_room("codex"), Some(60));
 
     usage::forget("codex", Some(&key_path));
+    crate::agent_accounts::status::forget(Some("codex"), Some(&key_path));
     usage::forget("codex", Some(&free_path));
     usage::forget("codex", Some(&pro_path));
+}
+
+#[test]
+fn custom_provider_route_on_free_codex_still_picks_launcher() {
+    use crate::agent_accounts::usage::UsageWindow;
+    use crate::server::role_routing::{pick_launcher_for_role, ResolvedRole};
+    use crate::server::workspace::Launcher;
+    use crate::server::ServerCore;
+
+    let data_dir = tempfile::tempdir().expect("data dir");
+    let project_dir = tempfile::tempdir().expect("project dir");
+    let free_dir = tempfile::tempdir().expect("free codex dir");
+    let free_path = free_dir.path().to_str().unwrap().to_owned();
+
+    let core = Core::new(Default::default(), Some(data_dir.path())).expect("core");
+    usage::remember(
+        "codex",
+        Some(&free_path),
+        Usage {
+            provider: "codex".into(),
+            plan: Some("free".into()),
+            tier: Some("Free".into()),
+            windows: vec![UsageWindow {
+                label: "30d".into(),
+                scope: None,
+                used_percent: 0.0,
+                resets_at: None,
+                window_minutes: Some(43_200),
+            }],
+            unavailable_reason: None,
+            resets: None,
+            light: false,
+        },
+    );
+    let launcher = Launcher {
+        id: "codex-free".into(),
+        label: "Codex Free".into(),
+        agent: crate::launch::AgentSpec {
+            provider: "codex".into(),
+            executable_path: Some("/bin/sh".into()),
+            config_path: Some(free_path.clone()),
+            environment_keys: Vec::new(),
+        },
+        permission_mode: Default::default(),
+        program: Some("/bin/sh".into()),
+        status: Some(AgentStatus::Ready {
+            account: Some("subscription".into()),
+        }),
+    };
+    core.workspaces().set_launchers(vec![launcher]);
+
+    let first_party = ResolvedRole {
+        role: "deep".into(),
+        cli: "codex".into(),
+        model: Some("gpt-6-astra".into()),
+        effort: None,
+        provider: None,
+        routed_because: "test".into(),
+        failover_from: None,
+    };
+    assert_eq!(
+        pick_launcher_for_role(&core, project_dir.path(), &first_party),
+        None
+    );
+
+    let custom_provider = ResolvedRole {
+        provider: Some("openrouter".into()),
+        ..first_party
+    };
+    assert_eq!(
+        pick_launcher_for_role(&core, project_dir.path(), &custom_provider).as_deref(),
+        Some("codex-free")
+    );
+
+    usage::forget("codex", Some(&free_path));
+}
+
+#[test]
+fn api_key_and_blank_plan_edge_cases_for_unpaid_free_plan() {
+    use crate::agent_accounts::status::{self, AccountStatus, Checked};
+    use crate::agent_accounts::{is_api_key_account, is_unpaid_free_plan};
+
+    // 1. Checked status with `apiKey` or `api_key` overrides stale Free reading.
+    for kind in ["apiKey", "api_key"] {
+        let dir = tempfile::tempdir().expect("api status dir");
+        let path = dir.path().to_str().unwrap().to_owned();
+        usage::remember(
+            "codex",
+            Some(&path),
+            Usage {
+                provider: "codex".into(),
+                plan: Some("free".into()),
+                tier: Some("Free".into()),
+                windows: Vec::new(),
+                unavailable_reason: None,
+                resets: None,
+                light: false,
+            },
+        );
+        status::remember(
+            "codex",
+            Some(&path),
+            AgentStatus::Ready {
+                account: Some(kind.into()),
+            },
+        );
+        assert!(is_api_key_account("codex", Some(&path), None));
+        assert!(!is_unpaid_free_plan("codex", Some(&path), None));
+        usage::forget("codex", Some(&path));
+        status::forget(Some("codex"), Some(&path));
+    }
+
+    // 2. Claude raw `method: "api_key"` is treated as API-key billing even if plan says `claude_free`.
+    let claude_dir = tempfile::tempdir().expect("claude api_key dir");
+    let claude_path = claude_dir.path().to_str().unwrap().to_owned();
+    let claude_account = AccountStatus {
+        signed_in: true,
+        plan: Some("claude_free".into()),
+        method: Some("api_key".into()),
+        ..Default::default()
+    };
+    assert!(!claude_account.is_unpaid_free_plan("claude"));
+    status::keep(
+        "claude",
+        Some(&claude_path),
+        &Checked {
+            status: AgentStatus::Ready { account: None },
+            account: Some(Ok(claude_account)),
+        },
+        status::generation(),
+    );
+    assert!(is_api_key_account("claude", Some(&claude_path), None));
+    assert!(!is_unpaid_free_plan("claude", Some(&claude_path), None));
+    status::forget(Some("claude"), Some(&claude_path));
+
+    // 3. Blank/whitespace `usage.plan` falls back to `usage.tier`, and blank both fall back to `status::known`.
+    let blank_plan_dir = tempfile::tempdir().expect("blank plan dir");
+    let blank_plan_path = blank_plan_dir.path().to_str().unwrap().to_owned();
+    let usage_blank_plan = Usage {
+        provider: "codex".into(),
+        plan: Some("   ".into()),
+        tier: Some("Free".into()),
+        windows: Vec::new(),
+        unavailable_reason: None,
+        resets: None,
+        light: false,
+    };
+    assert!(usage_blank_plan.is_unpaid_free_plan());
+    usage::remember("codex", Some(&blank_plan_path), usage_blank_plan);
+    assert!(is_unpaid_free_plan("codex", Some(&blank_plan_path), None));
+    usage::forget("codex", Some(&blank_plan_path));
+
+    let blank_both_dir = tempfile::tempdir().expect("blank both dir");
+    let blank_both_path = blank_both_dir.path().to_str().unwrap().to_owned();
+    usage::remember(
+        "codex",
+        Some(&blank_both_path),
+        Usage {
+            provider: "codex".into(),
+            plan: Some(" ".into()),
+            tier: Some(String::new()),
+            windows: Vec::new(),
+            unavailable_reason: None,
+            resets: None,
+            light: false,
+        },
+    );
+    status::keep(
+        "codex",
+        Some(&blank_both_path),
+        &Checked {
+            status: AgentStatus::Ready {
+                account: Some("subscription".into()),
+            },
+            account: Some(Ok(AccountStatus {
+                signed_in: true,
+                plan: Some("free".into()),
+                method: Some("subscription".into()),
+                ..Default::default()
+            })),
+        },
+        status::generation(),
+    );
+    assert!(is_unpaid_free_plan("codex", Some(&blank_both_path), None));
+    usage::forget("codex", Some(&blank_both_path));
+    status::forget(Some("codex"), Some(&blank_both_path));
 }

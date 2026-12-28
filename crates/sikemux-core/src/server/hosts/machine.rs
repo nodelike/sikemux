@@ -827,10 +827,13 @@ fn signed_in_clis_here(core: &Core, now: u64) -> Vec<CliRoom> {
         let cli = launcher.agent.provider.clone();
         let config_path = launcher.agent.config_path.as_deref();
         let reading = usage::last_reading(&cli, config_path);
+        let is_api_key =
+            crate::agent_accounts::is_api_key_account(&cli, config_path, launcher.status.as_ref());
         if unpaid::is_unpaid(&cli, config_path)
-            || reading
-                .as_ref()
-                .is_some_and(|reading| reading.usage.is_subscription_inactive())
+            || (!is_api_key
+                && reading
+                    .as_ref()
+                    .is_some_and(|reading| reading.usage.is_subscription_inactive()))
             || crate::agent_accounts::is_unpaid_free_plan(
                 &cli,
                 config_path,
@@ -859,10 +862,6 @@ fn signed_in_clis_here(core: &Core, now: u64) -> Vec<CliRoom> {
             }
             continue;
         }
-        let is_api_key = matches!(
-            &launcher.status,
-            Some(AccountStatus::Ready { account: Some(kind) }) if kind == "apiKey"
-        );
         let room = if is_api_key {
             100
         } else {

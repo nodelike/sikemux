@@ -409,6 +409,13 @@ pub(super) async fn set_in_project(core: &Arc<Core>, setting: InProject) -> Core
 /// each with its last reading. Empty while smart is off, or when only the already-chosen account
 /// is available (so a single healthy account costs nothing). Still returns a single healthy
 /// sibling when the chosen account is currently unavailable.
+fn subscription_reading(provider: &str, config_path: Option<&str>) -> Option<usage::Reading> {
+    if crate::agent_accounts::is_api_key_account(provider, config_path, None) {
+        return None;
+    }
+    usage::last_reading(provider, config_path)
+}
+
 fn candidates(book: &Book, provider: &str) -> Vec<(Profile, Option<usage::Reading>)> {
     if !book.smart_for(provider) {
         return Vec::new();
@@ -422,7 +429,7 @@ fn candidates(book: &Book, provider: &str) -> Vec<(Profile, Option<usage::Readin
     }
     (signed_in.into_iter())
         .map(|profile| {
-            let reading = usage::last_reading(provider, profile.config_path.as_deref());
+            let reading = subscription_reading(provider, profile.config_path.as_deref());
             (profile, reading)
         })
         .collect()
@@ -436,7 +443,7 @@ fn signed_in(book: &Book, provider: &str) -> Vec<Profile> {
             let config_path = profile.config_path.as_deref();
             crate::agent_accounts::profile_signed_in(provider, profile)
                 && !unpaid::is_unpaid(provider, config_path)
-                && !usage::last_reading(provider, config_path)
+                && !subscription_reading(provider, config_path)
                     .is_some_and(|reading| reading.usage.is_subscription_inactive())
                 && !crate::agent_accounts::is_unpaid_free_plan(provider, config_path, None)
         })
@@ -457,7 +464,7 @@ pub(crate) fn is_full(book: &Book, provider: &str, id: &str, model: Option<&str>
     else {
         return false;
     };
-    let Some(reading) = usage::last_reading(provider, profile.config_path.as_deref()) else {
+    let Some(reading) = subscription_reading(provider, profile.config_path.as_deref()) else {
         return false;
     };
     let placing = allocate::Chat {
@@ -476,7 +483,7 @@ pub(crate) fn with_quota(book: &Book, provider: &str, chat: &Placing) -> Option<
     let readings: Vec<(Profile, Option<usage::Reading>)> = (signed_in(book, provider).into_iter())
         .filter(allowed)
         .map(|profile| {
-            let reading = usage::last_reading(provider, profile.config_path.as_deref());
+            let reading = subscription_reading(provider, profile.config_path.as_deref());
             (profile, reading)
         })
         .collect();
@@ -541,7 +548,7 @@ pub(crate) fn other_agent_with_room(
                 || profile.id == book.chosen(agent.kind)
         })
         .map(|profile| {
-            let reading = usage::last_reading(agent.kind, profile.config_path.as_deref());
+            let reading = subscription_reading(agent.kind, profile.config_path.as_deref());
             (profile, reading)
         })
         .collect();

@@ -377,9 +377,15 @@ fn launcher_free_plan(launcher: &Launcher) -> bool {
 
 fn launcher_subscription_inactive(launcher: &Launcher) -> bool {
     let config_path = launcher.agent.config_path.as_deref();
+    let is_api_key = crate::agent_accounts::is_api_key_account(
+        &launcher.agent.provider,
+        config_path,
+        launcher.status.as_ref(),
+    );
     unpaid::is_unpaid(&launcher.agent.provider, config_path)
-        || usage::last_reading(&launcher.agent.provider, config_path)
-            .is_some_and(|reading| reading.usage.is_subscription_inactive())
+        || (!is_api_key
+            && usage::last_reading(&launcher.agent.provider, config_path)
+                .is_some_and(|reading| reading.usage.is_subscription_inactive()))
         || launcher_free_plan(launcher)
 }
 
@@ -420,7 +426,11 @@ fn billing_and_room(
         let has_limits = reading
             .as_ref()
             .is_some_and(|read| !read.usage.windows.is_empty());
-        let is_api_key = account_kind == Some("apiKey");
+        let is_api_key = crate::agent_accounts::is_api_key_account(
+            cli,
+            launcher.agent.config_path.as_deref(),
+            launcher.status.as_ref(),
+        );
         let is_free = account_kind == Some(FREE_MODELS);
         let is_sub = account_kind == Some("subscription");
 
