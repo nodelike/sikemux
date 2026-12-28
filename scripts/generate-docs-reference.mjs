@@ -253,11 +253,24 @@ const seatRules = extractRustString(
   "const SEAT_RULES: &str =",
   "chief.rs SEAT_RULES",
 );
+const projectSeatSection = chiefSrc.slice(
+  chiefSrc.indexOf("pub(crate) fn project_seat_for(has_git: bool) -> String {"),
+);
 const projectChiefSeat = extractRustString(
-  chiefSrc,
-  "pub(crate) fn project_seat() -> String {\n    format!(",
-  "chief.rs project_seat",
+  projectSeatSection,
+  "if has_git {\n        format!(",
+  "chief.rs project_seat_for (git)",
 ).replaceAll("{SEAT_RULES}", seatRules);
+const projectChiefSeatNonGit = extractRustString(
+  projectSeatSection,
+  "} else {\n        format!(",
+  "chief.rs project_seat_for (non-git)",
+).replaceAll("{SEAT_RULES}", seatRules);
+const nonGitChiefPlaybook = extractRustString(
+  chiefSrc,
+  "const NON_GIT_CHIEF_PLAYBOOK: &str =",
+  "chief.rs NON_GIT_CHIEF_PLAYBOOK",
+);
 const spaceChiefTemplate = extractRustString(
   chiefSrc,
   "fn space_seat(space_name: &str) -> String {\n    format!(",
@@ -266,13 +279,45 @@ const spaceChiefTemplate = extractRustString(
   .replaceAll("{space_name}", "<space>")
   .replaceAll("{SEAT_RULES}", seatRules);
 
-const baseToolInstructions = extractRustString(
-  manifestSrc,
-  "pub fn instructions_for(guide: &str, simulator: bool) -> String {\n    let mut instructions = format!(",
-  "manifest.rs instructions_for",
+const processesSection = manifestSrc.slice(
+  manifestSrc.indexOf("let processes_line = if git {"),
+);
+const processesLineGit = extractRustString(
+  processesSection,
+  "let processes_line = if git {",
+  "manifest.rs processes_line (git)",
+);
+const processesLineNonGit = extractRustString(
+  processesSection,
+  "} else {",
+  "manifest.rs processes_line (non-git)",
+);
+const agentsSection = manifestSrc.slice(
+  manifestSrc.indexOf("let agents_line = if git {"),
+);
+const agentsLineGit = extractRustString(
+  agentsSection,
+  "let agents_line = if git {",
+  "manifest.rs agents_line (git)",
+);
+const agentsLineNonGit = extractRustString(
+  agentsSection,
+  "} else {",
+  "manifest.rs agents_line (non-git)",
+);
+const baseToolInstructionsTemplate = extractRustString(
+  agentsSection,
+  "let mut instructions = format!(",
+  "manifest.rs instructions_for_workspace",
 )
   .replaceAll("{guide}", "guide")
   .replaceAll("{GATEWAY_CALL}", "call");
+const baseToolInstructions = baseToolInstructionsTemplate
+  .replaceAll("{processes_line}", processesLineGit)
+  .replaceAll("{agents_line}", agentsLineGit);
+const baseToolInstructionsNonGit = baseToolInstructionsTemplate
+  .replaceAll("{processes_line}", processesLineNonGit)
+  .replaceAll("{agents_line}", agentsLineNonGit);
 const simulatorToolLine = extractRustString(
   manifestSrc,
   "if simulator {\n        instructions.push_str(",
@@ -318,14 +363,35 @@ const handoffAsk = extractRustString(
   "driver rotation.rs HANDOFF_ASK",
 );
 
-const workerReportTrue = extractRustString(
-  messagesFormatSrc,
-  "let answer = if reports {\n        format!(",
+const reportsSection = messagesFormatSrc.slice(
+  messagesFormatSrc.indexOf("let answer = if reports {"),
+);
+const waitingClauseGit = extractRustString(
+  reportsSection,
+  "let waiting_clause = if has_git {",
+  "messages/format.rs waiting_clause (git)",
+);
+const waitingClauseNonGit = extractRustString(
+  reportsSection,
+  "} else {",
+  "messages/format.rs waiting_clause (non-git)",
+);
+const workerReportTrueTemplate = extractRustString(
+  reportsSection,
+  "format!(",
   "messages/format.rs reports=true",
 ).replaceAll("{lead}", "<@Lead>");
+const workerReportTrue = workerReportTrueTemplate.replaceAll(
+  "{waiting_clause}",
+  waitingClauseGit,
+);
+const workerReportTrueNonGit = workerReportTrueTemplate.replaceAll(
+  "{waiting_clause}",
+  waitingClauseNonGit,
+);
 const workerReportFalse = extractRustString(
-  messagesFormatSrc,
-  "} else {\n        format!(",
+  reportsSection.slice(reportsSection.indexOf("\n    } else {\n")),
+  "format!(",
   "messages/format.rs reports=false",
 ).replaceAll("{lead}", "<@Lead>");
 const workerEnvelopeNote = extractRustString(
@@ -380,9 +446,15 @@ Every native chat in Sikemux receives a deterministic stack of prompt layers (fr
 
   `## Project @Chief seat
 
-Source: \`crates/sikemux-core/src/server/chief.rs\` (\`project_seat\`, composed with \`SEAT_RULES\`).
+Source: \`crates/sikemux-core/src/server/chief.rs\` (\`project_seat_for\`, composed with \`SEAT_RULES\`).
 
-${fence(projectChiefSeat)}`,
+**Git-backed project:**
+
+${fence(projectChiefSeat)}
+
+**Repo-free project:**
+
+${fence(projectChiefSeatNonGit)}`,
 
   `## Space @Chief seat
 
@@ -394,7 +466,13 @@ ${fence(spaceChiefTemplate)}`,
 
 Source: \`crates/sikemux-agents/skills/sikemux-chief/SKILL.md\` (editable per project/host). Appended directly after the \`@Chief\` seat contract.
 
-${fence(stripFrontmatter(chiefSkillMd), "markdown")}`,
+**Git-backed project (or edited playbook):**
+
+${fence(stripFrontmatter(chiefSkillMd), "markdown")}
+
+**Repo-free project (unmodified default):**
+
+${fence(nonGitChiefPlaybook, "markdown")}`,
 
   `## Standing role seat (\`agent_hire\`)
 
@@ -410,9 +488,13 @@ Source: \`crates/sikemux-core/src/server/messages/format.rs\` (\`task_with_tail\
 
 ${fence(workerEnvelopeNote)}
 
-**When \`report: true\` (default):**
+**When \`report: true\` (default, Git-backed project):**
 
 ${fence(workerReportTrue)}
+
+**When \`report: true\` (repo-free project):**
+
+${fence(workerReportTrueNonGit)}
 
 **When \`report: false\`:**
 
@@ -424,9 +506,15 @@ ${fence(peerMessageNote)}`,
 
   `## Base Sikemux tool instructions
 
-Source: \`crates/sikemux-corekit/src/cli/manifest.rs\` (\`instructions_for\`, \`gateway_instructions_with_list\`).
+Source: \`crates/sikemux-corekit/src/cli/manifest.rs\` (\`instructions_for_workspace\`, \`gateway_instructions_with_list\`).
+
+**Git-backed workspace:**
 
 ${fence(baseToolInstructions)}
+
+**Repo-free workspace:**
+
+${fence(baseToolInstructionsNonGit)}
 
 **Appended when mobile simulator is offered:**
 
