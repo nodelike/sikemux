@@ -50,8 +50,10 @@ fn base_ctx(connector: SaasConnectorKind) -> SyncContext {
         allow_project_binding: false,
         cursor: None,
         max_items: 25,
+        #[cfg(test)]
         api_base_override: None,
         workspace_domain: Some("acme.com".to_owned()),
+        allowed_shared_ids: Vec::new(),
     }
 }
 
@@ -147,7 +149,7 @@ fn slack_normalization_preserves_public_private_and_dm_acls() {
 }
 
 #[test]
-fn notion_normalization_separates_workspace_and_private_pages() {
+fn notion_normalization_fails_closed_unless_explicitly_shared() {
     let ctx = base_ctx(SaasConnectorKind::Notion);
 
     let ws_page = NotionObject {
@@ -170,7 +172,27 @@ fn notion_normalization_separates_workspace_and_private_pages() {
         "type": "paragraph",
         "paragraph": { "rich_text": [{ "plain_text": "Page oncall via PagerDuty." }] }
     })];
-    let ws_rec = normalize_notion_object(&ctx, &ws_page, &blocks).expect("ws page");
+
+    // P0 #2 fail-closed: real Notion private pages often report `parent.type == "workspace"` or
+    // `"page_id"` or `"database_id"`. Without an explicit allowlist or `public_url`, they MUST
+    // stay strictly `Personal`!
+    for parent in [
+        json!({ "type": "workspace", "workspace": true }),
+        json!({ "type": "page_id", "page_id": "pg-parent-priv" }),
+        json!({ "type": "database_id", "database_id": "db-1" }),
+    ] {
+        let mut unshared = ws_page.clone();
+        unshared.parent = parent;
+        let rec = normalize_notion_object(&ctx, &unshared, &blocks).expect("unshared notion page");
+        assert_eq!(rec.acl.scope, AclScope::Personal);
+        assert_eq!(rec.org_id, None);
+        assert_eq!(rec.acl.principals, vec!["user:alice".to_owned()]);
+    }
+
+    // Explicitly allowlisting `db-1` promotes pages under `db-1` to Org scope.
+    let mut shared_ctx = ctx.clone();
+    shared_ctx.allowed_shared_ids = vec!["db-1".to_owned()];
+    let ws_rec = normalize_notion_object(&shared_ctx, &ws_page, &blocks).expect("ws page");
     assert_eq!(ws_rec.citation.connector, SaasConnectorKind::Notion);
     assert_eq!(ws_rec.citation.external_id, "pg-ws-1");
     assert_eq!(
@@ -184,14 +206,14 @@ fn notion_normalization_separates_workspace_and_private_pages() {
     assert_eq!(ws_rec.acl.scope, AclScope::Org);
     assert!(ws_rec.acl.principals.contains(&"org:acme".to_owned()));
 
-    let mut priv_page = ws_page.clone();
-    priv_page.id = "pg-priv-2".to_owned();
-    priv_page.parent = json!({ "type": "user_id", "user_id": "u-1" });
-    priv_page.is_private = Some(true);
-    let priv_rec = normalize_notion_object(&ctx, &priv_page, &blocks).expect("priv page");
-    assert_eq!(priv_rec.acl.scope, AclScope::Personal);
-    assert_eq!(priv_rec.org_id, None);
-    assert_eq!(priv_rec.acl.principals, vec!["user:alice".to_owned()]);
+    // A page with a live `public_url` also promotes to Org scope.
+    let mut pub_page = ws_page.clone();
+    pub_page.id = "pg-pub-2".to_owned();
+    pub_page.parent = json!({ "type": "workspace", "workspace": true });
+    pub_page.public_url = Some("https://acme.notion.site/Public-Spec".to_owned());
+    let pub_rec = normalize_notion_object(&ctx, &pub_page, &blocks).expect("pub page");
+    assert_eq!(pub_rec.acl.scope, AclScope::Org);
+    assert!(pub_rec.acl.principals.contains(&"org:acme".to_owned()));
 }
 
 #[test]
@@ -205,6 +227,23 @@ fn hubspot_normalization_strips_raw_email_and_preserves_citations() {
     props.insert("amount".to_owned(), Some("120000".to_owned()));
     props.insert("dealstage".to_owned(), Some("contractsent".to_owned()));
     props.insert("email".to_owned(), Some("buyer@secret.example".to_owned()));
+    props.insert(
+        "hs_email".to_owned(),
+        Some("hs_secret@secret.example".to_owned()),
+    );
+    props.insert(
+        "work_email".to_owned(),
+        Some("work@secret.example".to_owned()),
+    );
+    props.insert("Email".to_owned(), Some("cap@secret.example".to_owned()));
+    props.insert(
+        "API_SECRET".to_owned(),
+        Some("super-secret-value".to_owned()),
+    );
+    props.insert(
+        "user_password".to_owned(),
+        Some("hunter2-secret".to_owned()),
+    );
     props.insert(
         "hs_lastmodifieddate".to_owned(),
         Some("2026-12-21T08:00:00Z".to_owned()),
@@ -221,8 +260,17 @@ fn hubspot_normalization_strips_raw_email_and_preserves_citations() {
     assert!(rec.citation.canonical_url.contains("hubspot.com"));
     assert_eq!(rec.acl.scope, AclScope::Org);
     assert!(rec.acl.principals.contains(&"org:acme".to_owned()));
-    // Rule #15: raw email PII must NOT be copied into body text.
-    assert!(!rec.body_text.contains("buyer@secret.example"));
+    // Rule #15 & P2 #13: case-insensitive email/secret/password properties must NOT leak.
+    for forbidden in [
+        "buyer@secret.example",
+        "hs_secret@secret.example",
+        "work@secret.example",
+        "cap@secret.example",
+        "super-secret-value",
+        "hunter2-secret",
+    ] {
+        assert!(!rec.body_text.contains(forbidden), "leaked {forbidden}");
+    }
 }
 
 #[test]
@@ -341,6 +389,34 @@ fn google_drive_normalization_enforces_private_direct_and_domain_acls() {
     assert_eq!(rec_org.acl.scope, AclScope::Org);
     assert_eq!(rec_org.org_id.as_deref(), Some("acme"));
     assert!(rec_org.acl.principals.contains(&"org:acme".to_owned()));
+
+    // 5. P1 #4: When workspace_domain is None, domain share MUST fail closed to Personal!
+    let mut ctx_no_domain = ctx.clone();
+    ctx_no_domain.workspace_domain = None;
+    let rec_no_dom =
+        normalize_drive_file(&ctx_no_domain, &org_domain, Some("Partner domain doc")).unwrap();
+    assert_eq!(rec_no_dom.acl.scope, AclScope::Personal);
+    assert_eq!(rec_no_dom.org_id, None);
+
+    // 6. P1 #4: Shared Drive (`drive_id`) MUST fail closed unless explicitly allowlisted!
+    let mut shared_drive_file = priv_file.clone();
+    shared_drive_file.id = "drv-sd-5".to_owned();
+    shared_drive_file.drive_id = Some("0A-exec-drive".to_owned());
+    let rec_sd_denied =
+        normalize_drive_file(&ctx, &shared_drive_file, Some("Exec shared drive doc")).unwrap();
+    assert_eq!(rec_sd_denied.acl.scope, AclScope::Personal);
+    assert_eq!(rec_sd_denied.org_id, None);
+
+    let mut ctx_sd_allow = ctx.clone();
+    ctx_sd_allow.allowed_shared_ids = vec!["0A-exec-drive".to_owned()];
+    let rec_sd_ok = normalize_drive_file(
+        &ctx_sd_allow,
+        &shared_drive_file,
+        Some("Allowed shared drive"),
+    )
+    .unwrap();
+    assert_eq!(rec_sd_ok.acl.scope, AclScope::Org);
+    assert!(rec_sd_ok.acl.principals.contains(&"org:acme".to_owned()));
 }
 
 #[test]
@@ -578,7 +654,7 @@ fn incremental_sync_deduplicates_updates_in_place_and_preserves_taint_and_backof
         &mut conn,
         SaasConnectorKind::Stripe,
         "stripe-1",
-        "org:acme:wide",
+        "org:acme:billing",
         Some("acme"),
         &SyncBatch {
             records: vec![billing_rec],
@@ -589,16 +665,27 @@ fn incremental_sync_deduplicates_updates_in_place_and_preserves_taint_and_backof
     )
     .expect("billing persist");
     assert_eq!(rep_bill.ingested, 1);
-    let card_count: i64 = conn
+    let wide_card_count: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM entries WHERE kind = ?1 AND key = 'org:acme:wide'",
             [TOPIC_CARD_KIND],
             |r| r.get(0),
         )
         .unwrap();
+    let billing_card_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM entries WHERE kind = ?1 AND key = 'org:acme:billing'",
+            [TOPIC_CARD_KIND],
+            |r| r.get(0),
+        )
+        .unwrap();
     assert_eq!(
-        card_count, 2,
-        "restricted billing citation must partition into its own ACL-scoped topic card"
+        wide_card_count, 1,
+        "billing citation must NOT land in org:acme:wide"
+    );
+    assert_eq!(
+        billing_card_count, 1,
+        "restricted billing citation must isolate into org:acme:billing"
     );
 
     // Verify rate-limit Retry-After backoff persistence.
@@ -893,7 +980,12 @@ async fn all_six_adapters_execute_real_incremental_http_sync_and_handle_rate_lim
         .await
         .expect("notion sync");
     assert_eq!(batch.records.len(), 1);
-    assert_eq!(batch.next_cursor.as_deref(), Some("2026-12-25T10:00:00Z"));
+    // P0 #2: workspace-parent Notion page without allowlist fails closed to Personal.
+    assert_eq!(batch.records[0].acl.scope, AclScope::Personal);
+    assert!(batch
+        .next_cursor
+        .as_deref()
+        .is_some_and(|c| c.contains("2026-12-25T10:00:00Z")));
 
     // 3. HubSpot
     let mut ctx = base_ctx(SaasConnectorKind::HubSpot);
@@ -913,6 +1005,10 @@ async fn all_six_adapters_execute_real_incremental_http_sync_and_handle_rate_lim
         .await
         .expect("stripe sync");
     assert_eq!(batch.records.len(), 1);
+    assert_eq!(
+        batch.records[0].target_store_key.as_deref(),
+        Some("org:acme:billing")
+    );
     assert!(batch.records[0]
         .acl
         .principals
@@ -937,6 +1033,579 @@ async fn all_six_adapters_execute_real_incremental_http_sync_and_handle_rate_lim
         .await
         .expect("gmail sync");
     assert_eq!(batch.records.len(), 1);
-    assert_eq!(batch.next_cursor.as_deref(), Some("9001"));
+    assert!(batch
+        .next_cursor
+        .as_deref()
+        .is_some_and(|c| c.contains("9001")));
     assert_eq!(batch.records[0].acl.scope, AclScope::Personal);
+}
+
+#[test]
+fn cross_principal_identical_content_never_aliases_or_overwrites_acl() {
+    let mut conn = test_connection();
+    let now = 1_735_400_000_000u64;
+    let identical_body = "Quarterly board deck revenue forecast 2027 — identical bytes.";
+
+    let alice_rec = NormalizedSaasRecord {
+        citation: SaasCitation {
+            connector: SaasConnectorKind::Gmail,
+            account_id: "gmail-alice".to_owned(),
+            external_id: "thr-a:msg-a".to_owned(),
+            canonical_url: "https://mail.google.com/mail/u/0/#all/thr-a".to_owned(),
+            title: "Alice Deck".to_owned(),
+            author: Some("Alice".to_owned()),
+            updated_at_ms: now,
+        },
+        kind: "gmail_message".to_owned(),
+        body_text: identical_body.to_owned(),
+        acl: AclPolicy::personal("user:alice"),
+        target_store_key: Some("personal".to_owned()),
+        org_id: None,
+        topic_key: "board-deck".to_owned(),
+        topic_title: "Alice Board Deck".to_owned(),
+        triggers: vec!["board".to_owned()],
+        summary_claim: Some("Alice forecast".to_owned()),
+        extra_metadata: json!({}),
+    };
+
+    let bob_rec = NormalizedSaasRecord {
+        citation: SaasCitation {
+            connector: SaasConnectorKind::Gmail,
+            account_id: "gmail-bob".to_owned(),
+            external_id: "thr-b:msg-b".to_owned(),
+            canonical_url: "https://mail.google.com/mail/u/0/#all/thr-b".to_owned(),
+            title: "Bob Deck".to_owned(),
+            author: Some("Bob".to_owned()),
+            updated_at_ms: now + 1000,
+        },
+        kind: "gmail_message".to_owned(),
+        body_text: identical_body.to_owned(),
+        acl: AclPolicy::personal("user:bob"),
+        target_store_key: Some("personal".to_owned()),
+        org_id: None,
+        topic_key: "board-deck".to_owned(),
+        topic_title: "Bob Board Deck".to_owned(),
+        triggers: vec!["board".to_owned()],
+        summary_claim: Some("Bob forecast".to_owned()),
+        extra_metadata: json!({}),
+    };
+
+    persist_sync_batch_conn(
+        &mut conn,
+        SaasConnectorKind::Gmail,
+        "gmail-alice",
+        "personal",
+        None,
+        &SyncBatch {
+            records: vec![alice_rec],
+            next_cursor: Some("1".to_owned()),
+            has_more: false,
+        },
+        now,
+    )
+    .expect("alice ingest");
+
+    persist_sync_batch_conn(
+        &mut conn,
+        SaasConnectorKind::Gmail,
+        "gmail-bob",
+        "personal",
+        None,
+        &SyncBatch {
+            records: vec![bob_rec],
+            next_cursor: Some("1".to_owned()),
+            has_more: false,
+        },
+        now + 1000,
+    )
+    .expect("bob ingest");
+
+    let alice_sid: String = conn
+        .query_row(
+            "SELECT source_id FROM saas_ingested_items WHERE account_id = 'gmail-alice'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let bob_sid: String = conn
+        .query_row(
+            "SELECT source_id FROM saas_ingested_items WHERE account_id = 'gmail-bob'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_ne!(
+        alice_sid, bob_sid,
+        "identical bytes from two principals MUST NOT alias onto the same source_id"
+    );
+
+    let alice_acl = load_resource_acl_conn(&conn, "source", &alice_sid)
+        .unwrap()
+        .unwrap();
+    let bob_acl = load_resource_acl_conn(&conn, "source", &bob_sid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(alice_acl.policy.principals, vec!["user:alice".to_owned()]);
+    assert_eq!(bob_acl.policy.principals, vec!["user:bob".to_owned()]);
+}
+
+#[test]
+fn acl_narrowing_on_resync_prunes_and_retires_stale_org_topic_card() {
+    let mut conn = test_connection();
+    let now = 1_735_410_000_000u64;
+
+    let mut rec = NormalizedSaasRecord {
+        citation: SaasCitation {
+            connector: SaasConnectorKind::GoogleDrive,
+            account_id: "drive-alice".to_owned(),
+            external_id: "drv-narrow-1".to_owned(),
+            canonical_url: "https://docs.google.com/document/d/drv-narrow-1/edit".to_owned(),
+            title: "Org Budget Draft".to_owned(),
+            author: Some("Alice".to_owned()),
+            updated_at_ms: now,
+        },
+        kind: "google_drive_file".to_owned(),
+        body_text: "Budget draft shared with org initially.".to_owned(),
+        acl: AclPolicy::org("acme", ["user:alice".to_owned()]),
+        target_store_key: None,
+        org_id: Some("acme".to_owned()),
+        topic_key: "drive-budget".to_owned(),
+        topic_title: "Org Budget Draft".to_owned(),
+        triggers: vec!["budget".to_owned()],
+        summary_claim: Some("Budget draft v1".to_owned()),
+        extra_metadata: json!({}),
+    };
+
+    persist_sync_batch_conn(
+        &mut conn,
+        SaasConnectorKind::GoogleDrive,
+        "drive-alice",
+        "org:acme:wide",
+        Some("acme"),
+        &SyncBatch {
+            records: vec![rec.clone()],
+            next_cursor: Some("c1".to_owned()),
+            has_more: false,
+        },
+        now,
+    )
+    .expect("initial org ingest");
+    assert!(
+        load_topic_card_by_topic_key_conn(&conn, "org:acme:wide", "drive-budget")
+            .unwrap()
+            .is_some()
+    );
+
+    // Narrow ACL from org -> personal and re-sync same external_id.
+    rec.acl = AclPolicy::personal("user:alice");
+    rec.target_store_key = Some("personal".to_owned());
+    rec.org_id = None;
+    rec.citation.updated_at_ms = now + 5_000;
+
+    persist_sync_batch_conn(
+        &mut conn,
+        SaasConnectorKind::GoogleDrive,
+        "drive-alice",
+        "personal",
+        None,
+        &SyncBatch {
+            records: vec![rec],
+            next_cursor: Some("c2".to_owned()),
+            has_more: false,
+        },
+        now + 5_000,
+    )
+    .expect("narrowed resync");
+
+    // Stale broader-ACL org card MUST be retired (deleted_at_ms set, claims/refs empty, ACL dropped)
+    // so org callers can never find or read it!
+    let org_card = load_topic_card_by_topic_key_conn(&conn, "org:acme:wide", "drive-budget")
+        .unwrap()
+        .expect("tombstone card row");
+    assert!(
+        org_card.deleted_at_ms.is_some(),
+        "stale broader org card must be retired when ACL narrows"
+    );
+    assert!(org_card.source_refs.is_empty());
+    assert!(org_card.claims.is_empty());
+    assert!(
+        load_resource_acl_conn(&conn, "topic_card", &org_card.card_id)
+            .unwrap()
+            .is_none()
+    );
+    let live_personal_cards: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM entries
+             WHERE key = 'personal' AND kind = ?1 AND deleted_at_ms IS NULL",
+            [TOPIC_CARD_KIND],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        live_personal_cards, 1,
+        "new narrowed personal card must exist"
+    );
+}
+
+#[test]
+fn delete_source_archived_collision_rekey_and_atomic_rollback_behave_cleanly() {
+    use crate::server::memory::sources::delete_source_conn;
+    use crate::server::memory::test_db;
+
+    let mut db = test_db();
+    let now = 1_735_420_000_000u64;
+
+    let rec = NormalizedSaasRecord {
+        citation: SaasCitation {
+            connector: SaasConnectorKind::Slack,
+            account_id: "slack-1".to_owned(),
+            external_id: "C1:1735000010.0001".to_owned(),
+            canonical_url: "https://acme.slack.com/archives/C1/p17350000100001".to_owned(),
+            title: "Slack Thread".to_owned(),
+            author: Some("U1".to_owned()),
+            updated_at_ms: now,
+        },
+        kind: "slack_thread".to_owned(),
+        body_text: "Original thread text for delete and rekey test.".to_owned(),
+        acl: AclPolicy::new(AclScope::Project, ["user:alice".to_owned()]),
+        target_store_key: Some("proj-old".to_owned()),
+        org_id: Some("old-org".to_owned()),
+        topic_key: "slack-c1".to_owned(),
+        topic_title: "Slack C1".to_owned(),
+        triggers: vec!["slack".to_owned()],
+        summary_claim: Some("Thread summary".to_owned()),
+        extra_metadata: json!({}),
+    };
+
+    persist_sync_batch_conn(
+        db.connection_mut(),
+        SaasConnectorKind::Slack,
+        "slack-1",
+        "proj-old",
+        Some("old-org"),
+        &SyncBatch {
+            records: vec![rec.clone()],
+            next_cursor: Some("cur-1".to_owned()),
+            has_more: false,
+        },
+        now,
+    )
+    .expect("ingest");
+
+    // 1. P1 #7: rekey_store updates org_id on v5 tables.
+    db.rekey_store("proj-old", "proj-new", Some(Some("new-org")))
+        .expect("rekey");
+    let rekeyed_org: Option<String> = db
+        .connection()
+        .query_row(
+            "SELECT org_id FROM saas_sync_cursors WHERE connector = 'slack' AND account_id = 'slack-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rekeyed_org.as_deref(), Some("new-org"));
+    let rekeyed_item_org: Option<String> = db
+        .connection()
+        .query_row(
+            "SELECT org_id FROM saas_ingested_items WHERE external_id = 'C1:1735000010.0001'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rekeyed_item_org.as_deref(), Some("new-org"));
+
+    // 2. P2 #11: Archiving the source row allows clean re-ingestion of identical content!
+    let sid: String = db
+        .connection()
+        .query_row(
+            "SELECT source_id FROM saas_ingested_items WHERE external_id = 'C1:1735000010.0001'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    db.connection()
+        .execute(
+            "UPDATE sources SET archived_at = ?2 WHERE source_id = ?1",
+            rusqlite::params![sid, (now + 1_000) as i64],
+        )
+        .unwrap();
+    let mut reingest = rec.clone();
+    reingest.acl = AclPolicy::new(AclScope::Project, ["user:alice".to_owned()]);
+    reingest.target_store_key = Some("proj-new".to_owned());
+    reingest.org_id = Some("new-org".to_owned());
+    persist_sync_batch_conn(
+        db.connection_mut(),
+        SaasConnectorKind::Slack,
+        "slack-1",
+        "proj-new",
+        Some("new-org"),
+        &SyncBatch {
+            records: vec![reingest.clone()],
+            next_cursor: Some("cur-2".to_owned()),
+            has_more: false,
+        },
+        now + 2_000,
+    )
+    .expect("archived source recovery must succeed");
+
+    let new_sid: String = db
+        .connection()
+        .query_row(
+            "SELECT source_id FROM saas_ingested_items WHERE external_id = 'C1:1735000010.0001'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_ne!(new_sid, sid);
+
+    // 3. P1 #7: delete_source_conn cleans up saas_ingested_items & research_acls.
+    let deleted =
+        delete_source_conn(db.connection_mut(), &new_sid, Some("new-org")).expect("delete");
+    assert!(deleted);
+    let remaining_items: i64 = db
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM saas_ingested_items WHERE source_id = ?1",
+            [&new_sid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let remaining_acls: i64 = db
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM research_acls WHERE resource_kind = 'source' AND resource_id = ?1",
+            [&new_sid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining_items, 0);
+    assert_eq!(remaining_acls, 0);
+
+    // 4. P2 #11: Atomic batch rollback — failing 2nd record leaves ZERO rows from 1st record!
+    let mut bad_rec = reingest.clone();
+    bad_rec.citation.external_id = "C1:bad".to_owned();
+    bad_rec.acl = AclPolicy {
+        scope: AclScope::Org,
+        principals: vec![], // invalid empty principals -> resolve_record_destination fails
+    };
+    let mut good_rec = reingest;
+    good_rec.citation.external_id = "C1:good-must-rollback".to_owned();
+    let err = persist_sync_batch_conn(
+        db.connection_mut(),
+        SaasConnectorKind::Slack,
+        "slack-1",
+        "proj-new",
+        Some("new-org"),
+        &SyncBatch {
+            records: vec![good_rec, bad_rec],
+            next_cursor: Some("cur-rolled-back".to_owned()),
+            has_more: false,
+        },
+        now + 3_000,
+    );
+    assert!(err.is_err());
+    let rolled_back_items: i64 = db
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM saas_ingested_items WHERE external_id = 'C1:good-must-rollback'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        rolled_back_items, 0,
+        "failed batch must roll back atomically"
+    );
+    let cur = load_cursor_conn(
+        db.connection(),
+        SaasConnectorKind::Slack,
+        "slack-1",
+        "proj-new",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(cur.cursor.as_deref(), Some("cur-2"));
+}
+
+#[tokio::test]
+async fn adapter_cursors_do_not_advance_past_partial_pages_or_subfetch_errors() {
+    use base64::Engine as _;
+
+    let gmail_body_b64 =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("Valid message body.");
+
+    let base_url = spawn_mock_http(move |path, _query| match path {
+        // Stripe: invoices returns has_more = true with 2 items, subscriptions has 1 item
+        "/stripe-partial/v1/invoices" => (
+            StatusCode::OK,
+            vec![],
+            json!({
+                "data": [
+                    { "id": "in_2", "number": "INV-2", "status": "paid", "created": 1735200000 },
+                    { "id": "in_1", "number": "INV-1", "status": "paid", "created": 1735100000 }
+                ],
+                "has_more": true
+            })
+            .to_string(),
+        ),
+        "/stripe-partial/v1/subscriptions" => (
+            StatusCode::OK,
+            vec![],
+            json!({
+                "data": [{ "id": "sub_1", "status": "active", "created": 1735150000 }],
+                "has_more": false
+            })
+            .to_string(),
+        ),
+        p if p.starts_with("/stripe-partial/v1/") => (
+            StatusCode::OK,
+            vec![],
+            json!({ "data": [], "has_more": false }).to_string(),
+        ),
+        // Gmail: page 1 has nextPageToken + one deleted 404 message and one valid message
+        "/gmail-partial/profile" => (
+            StatusCode::OK,
+            vec![],
+            json!({ "historyId": "5000" }).to_string(),
+        ),
+        "/gmail-partial/messages" => (
+            StatusCode::OK,
+            vec![],
+            json!({
+                "messages": [{ "id": "m-deleted" }, { "id": "m-ok" }],
+                "nextPageToken": "page-tok-2"
+            })
+            .to_string(),
+        ),
+        "/gmail-partial/messages/m-deleted" => (
+            StatusCode::NOT_FOUND,
+            vec![],
+            json!({ "error": { "code": 404, "message": "Not Found" } }).to_string(),
+        ),
+        "/gmail-partial/messages/m-ok" => (
+            StatusCode::OK,
+            vec![],
+            json!({
+                "id": "m-ok",
+                "threadId": "t-ok",
+                "internalDate": "1735100500000",
+                "labelIds": ["INBOX"],
+                "snippet": "Valid",
+                "payload": {
+                    "mimeType": "text/plain",
+                    "headers": [{ "name": "Subject", "value": "Valid Subject" }],
+                    "body": { "data": gmail_body_b64 }
+                }
+            })
+            .to_string(),
+        ),
+        // Google Drive: export returns 500 -> must fail transiently, NOT swallow & advance cursor!
+        "/drive-err/files" => (
+            StatusCode::OK,
+            vec![],
+            json!({
+                "files": [{
+                    "id": "file-err",
+                    "name": "Doc",
+                    "mimeType": "application/vnd.google-apps.document",
+                    "modifiedTime": "2026-12-25T12:00:00Z",
+                    "shared": false,
+                    "owners": [],
+                    "permissions": []
+                }]
+            })
+            .to_string(),
+        ),
+        "/drive-err/files/file-err/export" => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            vec![],
+            "upstream failure".to_owned(),
+        ),
+        // Notion: blocks.children returns 500 -> must fail transiently!
+        "/notion-err/search" => (
+            StatusCode::OK,
+            vec![],
+            json!({
+                "results": [{
+                    "id": "n-err",
+                    "object": "page",
+                    "url": "https://notion.so/n-err",
+                    "last_edited_time": "2026-12-25T10:00:00Z",
+                    "archived": false,
+                    "in_trash": false,
+                    "parent": { "type": "workspace", "workspace": true },
+                    "properties": {
+                        "Name": { "type": "title", "title": [{ "plain_text": "Spec" }] }
+                    }
+                }],
+                "has_more": false
+            })
+            .to_string(),
+        ),
+        "/notion-err/blocks/n-err/children" => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            vec![],
+            "notion error".to_owned(),
+        ),
+        other => (
+            StatusCode::NOT_FOUND,
+            vec![],
+            json!({ "error": format!("unmocked {other}") }).to_string(),
+        ),
+    })
+    .await;
+
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let http = reqwest::Client::new();
+
+    // 1. Stripe partial pagination: max_items=1 stops during `invoices`, preserves starting_after,
+    //    and does NOT advance watermark_sec for `invoices` or `subscriptions`!
+    let mut ctx = base_ctx(SaasConnectorKind::Stripe);
+    ctx.max_items = 1;
+    ctx.api_base_override = Some(format!("{base_url}/stripe-partial"));
+    let batch = adapter_for(SaasConnectorKind::Stripe)
+        .fetch_incremental(&http, &ctx)
+        .await
+        .expect("stripe partial");
+    assert!(batch.has_more);
+    assert_eq!(batch.records.len(), 1);
+    let cur: serde_json::Value =
+        serde_json::from_str(batch.next_cursor.as_deref().unwrap()).unwrap();
+    assert_eq!(cur["invoices"]["watermarkSec"], 0);
+    assert_eq!(cur["invoices"]["startingAfter"], "in_2");
+    assert_eq!(cur["invoices"]["pendingHighWaterSec"], 1735200000);
+    assert!(cur.get("subscriptions").is_none());
+
+    // 2. Gmail: skips 404 deleted message AND preserves nextPageToken without advancing historyId!
+    let mut ctx = base_ctx(SaasConnectorKind::Gmail);
+    ctx.api_base_override = Some(format!("{base_url}/gmail-partial"));
+    let batch = adapter_for(SaasConnectorKind::Gmail)
+        .fetch_incremental(&http, &ctx)
+        .await
+        .expect("gmail partial with 404 skip");
+    assert_eq!(batch.records.len(), 1);
+    assert!(batch.has_more);
+    let cur: serde_json::Value =
+        serde_json::from_str(batch.next_cursor.as_deref().unwrap()).unwrap();
+    assert_eq!(cur["pageToken"], "page-tok-2");
+    assert_eq!(cur["pendingHistoryId"], "5000");
+    assert!(cur["historyId"].is_null());
+
+    // 3. Drive export 500 -> returns Transient error (never silently advances cursor).
+    let mut ctx = base_ctx(SaasConnectorKind::GoogleDrive);
+    ctx.api_base_override = Some(format!("{base_url}/drive-err"));
+    let err = adapter_for(SaasConnectorKind::GoogleDrive)
+        .fetch_incremental(&http, &ctx)
+        .await
+        .expect_err("drive export 500 must error");
+    assert!(matches!(err, AdapterError::Transient(_)));
+
+    // 4. Notion blocks.children 500 -> returns Transient error.
+    let mut ctx = base_ctx(SaasConnectorKind::Notion);
+    ctx.api_base_override = Some(format!("{base_url}/notion-err"));
+    let err = adapter_for(SaasConnectorKind::Notion)
+        .fetch_incremental(&http, &ctx)
+        .await
+        .expect_err("notion blocks 500 must error");
+    assert!(matches!(err, AdapterError::Transient(_)));
 }

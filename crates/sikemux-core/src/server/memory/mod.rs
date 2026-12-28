@@ -41,6 +41,11 @@ pub mod dream;
 pub(crate) fn test_connection() -> rusqlite::Connection {
     db::test_connection()
 }
+
+#[cfg(test)]
+pub(crate) fn test_db() -> db::Db {
+    db::Db::in_memory_for_test()
+}
 mod hygiene;
 pub(crate) mod index;
 pub(crate) mod merging;

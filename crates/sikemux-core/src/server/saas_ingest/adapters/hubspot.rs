@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{check_http_status, parse_rfc3339_ms, read_bounded_json, MAX_API_JSON_BYTES};
@@ -96,6 +96,58 @@ pub(crate) struct HubSpotObject {
     pub(crate) url: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HubSpotResourceCursor {
+    #[serde(default)]
+    since_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_max_ms: Option<u64>,
+}
+
+fn parse_hubspot_cursors(raw: Option<&str>) -> BTreeMap<String, HubSpotResourceCursor> {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return BTreeMap::new();
+    };
+    if let Ok(map) = serde_json::from_str::<BTreeMap<String, HubSpotResourceCursor>>(text) {
+        return map;
+    }
+    if let Ok(legacy_ms) = text.parse::<u64>() {
+        return OBJECT_SPECS
+            .iter()
+            .map(|(obj_type, _, _)| {
+                (
+                    (*obj_type).to_owned(),
+                    HubSpotResourceCursor {
+                        since_ms: legacy_ms,
+                        after: None,
+                        pending_max_ms: None,
+                    },
+                )
+            })
+            .collect();
+    }
+    BTreeMap::new()
+}
+
+fn is_sensitive_hubspot_property(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    const SENSITIVE_SUBSTRINGS: [&str; 10] = [
+        "email",
+        "secret",
+        "token",
+        "password",
+        "passwd",
+        "apikey",
+        "api_key",
+        "credential",
+        "ssn",
+        "phone",
+    ];
+    SENSITIVE_SUBSTRINGS.iter().any(|s| lower.contains(s))
+}
 fn prop<'a>(obj: &'a HubSpotObject, key: &str) -> Option<&'a str> {
     obj.properties
         .get(key)
@@ -206,8 +258,8 @@ pub(crate) fn normalize_hubspot_object(
         details.push(format!("Owner ID: {oid}"));
     }
     for (k, v) in &obj.properties {
-        // Never dump raw email PII into research summaries.
-        if k.eq_ignore_ascii_case("email") || k.contains("secret") || k.contains("token") {
+        // Never dump raw email PII or secret/token/password properties into research summaries.
+        if is_sensitive_hubspot_property(k) {
             continue;
         }
         if let Some(val) = v.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -256,46 +308,46 @@ impl SaasIngestionAdapter for HubSpotAdapter {
         ctx: &'a SyncContext,
     ) -> Pin<Box<dyn Future<Output = Result<SyncBatch, AdapterError>> + Send + 'a>> {
         Box::pin(async move {
-            let base = ctx
-                .api_base_override
-                .as_deref()
-                .unwrap_or(HUBSPOT_API_BASE)
-                .trim_end_matches('/');
+            let base = ctx.api_base(HUBSPOT_API_BASE);
             let token = ctx.credential.expose();
-            let cursor_ms = ctx
-                .cursor
-                .as_deref()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .unwrap_or(0);
+            let mut cursors = parse_hubspot_cursors(ctx.cursor.as_deref());
             let max_items = ctx.max_items.clamp(1, 100);
             let per_type_limit = (max_items / OBJECT_SPECS.len()).clamp(1, 25);
 
             let mut records = Vec::new();
-            let mut max_seen_ms = cursor_ms;
             let mut has_more = false;
 
             for (object_type, type_id, properties) in OBJECT_SPECS {
-                if records.len() >= max_items {
+                let remaining = max_items.saturating_sub(records.len());
+                if remaining == 0 {
                     has_more = true;
                     break;
                 }
+                let page_limit = remaining.min(per_type_limit);
+                let mut res_cur = cursors.get(object_type).cloned().unwrap_or_default();
+
                 let mut body = json!({
-                    "limit": per_type_limit,
+                    "limit": page_limit,
                     "properties": properties,
                     "sorts": [{ "propertyName": "hs_lastmodifieddate", "direction": "ASCENDING" }],
                 });
-                if cursor_ms > 0 {
-                    if let Some(map) = body.as_object_mut() {
+                if let Some(map) = body.as_object_mut() {
+                    if res_cur.since_ms > 0 {
+                        // Use GTE so same-millisecond updates across page boundaries are never
+                        // dropped (dedup in persistence prevents redundant writes).
                         map.insert(
                             "filterGroups".to_owned(),
                             json!([{
                                 "filters": [{
                                     "propertyName": "hs_lastmodifieddate",
-                                    "operator": "GT",
-                                    "value": cursor_ms.to_string(),
+                                    "operator": "GTE",
+                                    "value": res_cur.since_ms.to_string(),
                                 }]
                             }]),
                         );
+                    }
+                    if let Some(ref after) = res_cur.after {
+                        map.insert("after".to_owned(), json!(after));
                     }
                 }
 
@@ -312,24 +364,42 @@ impl SaasIngestionAdapter for HubSpotAdapter {
                 let parsed: HubSpotSearchResp =
                     read_bounded_json(resp, &format!("HubSpot {object_type}"), MAX_API_JSON_BYTES)
                         .await?;
-                if parsed.paging.is_some() {
-                    has_more = true;
-                }
+
+                let mut max_seen_ms = res_cur.pending_max_ms.unwrap_or(res_cur.since_ms);
                 for obj in parsed.results {
                     if let Some(rec) = normalize_hubspot_object(ctx, object_type, type_id, &obj) {
                         max_seen_ms = max_seen_ms.max(rec.citation.updated_at_ms);
                         records.push(rec);
-                        if records.len() >= max_items {
-                            has_more = true;
-                            break;
-                        }
                     }
+                }
+
+                let next_after = parsed
+                    .paging
+                    .as_ref()
+                    .and_then(|p| p.pointer("/next/after"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                if next_after.is_some() {
+                    res_cur.after = next_after;
+                    res_cur.pending_max_ms = Some(max_seen_ms);
+                    has_more = true;
+                } else {
+                    res_cur.since_ms = max_seen_ms;
+                    res_cur.after = None;
+                    res_cur.pending_max_ms = None;
+                }
+                if res_cur.since_ms > 0 || res_cur.after.is_some() {
+                    cursors.insert(object_type.to_owned(), res_cur);
                 }
             }
 
-            let next_cursor = (max_seen_ms > 0)
-                .then(|| max_seen_ms.to_string())
-                .or_else(|| ctx.cursor.clone());
+            let next_cursor = if cursors.is_empty() {
+                ctx.cursor.clone()
+            } else {
+                serde_json::to_string(&cursors).ok()
+            };
 
             Ok(SyncBatch {
                 records,

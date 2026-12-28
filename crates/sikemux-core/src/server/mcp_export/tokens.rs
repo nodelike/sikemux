@@ -113,7 +113,7 @@ impl StoredTokenRecord {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredTokens {
     #[serde(default)]
@@ -273,8 +273,10 @@ impl McpExportTokens {
                 "maximum active MCP export tokens reached ({MAX_TOKENS}); revoke an unused token first"
             ));
         }
-        stored.tokens.push(record);
-        self.save(&stored)?;
+        let mut next = stored.clone();
+        next.tokens.push(record);
+        self.save(&next)?;
+        *stored = next;
 
         Ok(MintExportTokenResponse {
             token: raw_token,
@@ -290,16 +292,22 @@ impl McpExportTokens {
     pub(crate) fn revoke(&self, id: &str) -> Result<McpExportTokenView, String> {
         let now = epoch_ms();
         let mut stored = self.stored.locked();
-        let record = stored
+        let idx = stored
             .tokens
-            .iter_mut()
-            .find(|t| t.id == id)
+            .iter()
+            .position(|t| t.id == id)
+            .ok_or_else(|| format!("MCP export token `{id}` not found"))?;
+        let mut next = stored.clone();
+        let record = next
+            .tokens
+            .get_mut(idx)
             .ok_or_else(|| format!("MCP export token `{id}` not found"))?;
         if record.revoked_at_ms.is_none() {
             record.revoked_at_ms = Some(now);
         }
         let view = record.view();
-        self.save(&stored)?;
+        self.save(&next)?;
+        *stored = next;
         Ok(view)
     }
 

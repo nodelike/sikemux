@@ -7,12 +7,13 @@
 //! - NEVER extracts or persists raw card numbers, CVC, bank account numbers, or Stripe secret
 //!   keys (`sk_live_*`, `sk_test_*`, `rk_*`, `whsec_*`), and scrubs any accidental matches.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::OnceLock;
 
 use regex::Regex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{check_http_status, read_bounded_json, MAX_API_JSON_BYTES};
@@ -25,6 +26,42 @@ const STRIPE_API_BASE: &str = "https://api.stripe.com";
 const RESOURCES: [&str; 4] = ["invoices", "subscriptions", "customers", "disputes"];
 
 pub(crate) struct StripeAdapter;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StripeResourceCursor {
+    #[serde(default)]
+    watermark_sec: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    starting_after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_high_water_sec: Option<u64>,
+}
+
+fn parse_stripe_cursors(raw: Option<&str>) -> BTreeMap<String, StripeResourceCursor> {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return BTreeMap::new();
+    };
+    if let Ok(map) = serde_json::from_str::<BTreeMap<String, StripeResourceCursor>>(text) {
+        return map;
+    }
+    if let Ok(legacy_sec) = text.parse::<u64>() {
+        return RESOURCES
+            .iter()
+            .map(|r| {
+                (
+                    (*r).to_owned(),
+                    StripeResourceCursor {
+                        watermark_sec: legacy_sec,
+                        starting_after: None,
+                        pending_high_water_sec: None,
+                    },
+                )
+            })
+            .collect();
+    }
+    BTreeMap::new()
+}
 
 #[derive(Deserialize)]
 struct StripeListResp {
@@ -99,7 +136,12 @@ fn billing_acl(ctx: &SyncContext) -> (AclPolicy, Option<String>, Option<String>)
                 ctx.owner_principal.clone(),
             ],
         );
-        (policy, Some(canonical), None)
+        // Isolate Stripe billing into dedicated `org:<canonical>:billing` store (never `org:*:wide`).
+        (
+            policy,
+            Some(canonical.clone()),
+            Some(format!("org:{canonical}:billing")),
+        )
     } else {
         (
             AclPolicy::personal(ctx.owner_principal.clone()),
@@ -271,35 +313,35 @@ impl SaasIngestionAdapter for StripeAdapter {
         ctx: &'a SyncContext,
     ) -> Pin<Box<dyn Future<Output = Result<SyncBatch, AdapterError>> + Send + 'a>> {
         Box::pin(async move {
-            let base = ctx
-                .api_base_override
-                .as_deref()
-                .unwrap_or(STRIPE_API_BASE)
-                .trim_end_matches('/');
+            let base = ctx.api_base(STRIPE_API_BASE);
             let token = ctx.credential.expose();
-            let cursor_sec = ctx
-                .cursor
-                .as_deref()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .unwrap_or(0);
+            let mut cursors = parse_stripe_cursors(ctx.cursor.as_deref());
             let max_items = ctx.max_items.clamp(1, 100);
             let per_resource = (max_items / RESOURCES.len()).clamp(1, 25);
 
             let mut records = Vec::new();
-            let mut max_created_sec = cursor_sec;
             let mut has_more = false;
 
             for resource in RESOURCES {
-                if records.len() >= max_items {
+                let remaining = max_items.saturating_sub(records.len());
+                if remaining == 0 {
                     has_more = true;
                     break;
                 }
+                let page_limit = remaining.min(per_resource);
+                let mut res_cur = cursors.get(resource).cloned().unwrap_or_default();
+
                 let mut req = http
                     .get(format!("{base}/v1/{resource}"))
                     .bearer_auth(token)
-                    .query(&[("limit", per_resource.to_string())]);
-                if cursor_sec > 0 {
-                    req = req.query(&[("created[gt]", cursor_sec.to_string())]);
+                    .query(&[("limit", page_limit.to_string())]);
+                if res_cur.watermark_sec > 0 {
+                    // Use `created[gte]` so same-second events across page boundaries are never
+                    // dropped (dedup in persistence prevents redundant writes).
+                    req = req.query(&[("created[gte]", res_cur.watermark_sec.to_string())]);
+                }
+                if let Some(ref after_id) = res_cur.starting_after {
+                    req = req.query(&[("starting_after", after_id.as_str())]);
                 }
                 let resp = req.send().await.map_err(|e| {
                     AdapterError::Transient(format!("Stripe /v1/{resource} failed: {e}"))
@@ -308,24 +350,47 @@ impl SaasIngestionAdapter for StripeAdapter {
                 let parsed: StripeListResp =
                     read_bounded_json(resp, &format!("Stripe {resource}"), MAX_API_JSON_BYTES)
                         .await?;
-                if parsed.has_more {
-                    has_more = true;
-                }
+
+                let mut high_water_sec = res_cur
+                    .pending_high_water_sec
+                    .unwrap_or(res_cur.watermark_sec);
+                let mut last_id: Option<String> = None;
+                let mut truncated = false;
                 for obj in parsed.data {
-                    if let Some(rec) = normalize_stripe_object(ctx, resource, &obj) {
-                        max_created_sec = max_created_sec.max(rec.citation.updated_at_ms / 1_000);
-                        records.push(rec);
-                        if records.len() >= max_items {
-                            has_more = true;
-                            break;
-                        }
+                    if records.len() >= max_items {
+                        truncated = true;
+                        break;
                     }
+                    if let Some(id) = str_field(&obj, "id") {
+                        last_id = Some(id.to_owned());
+                    }
+                    if let Some(rec) = normalize_stripe_object(ctx, resource, &obj) {
+                        high_water_sec = high_water_sec.max(rec.citation.updated_at_ms / 1_000);
+                        records.push(rec);
+                    }
+                }
+
+                if (parsed.has_more || truncated) && last_id.is_some() {
+                    // Stripe returns descending `created` order: checkpoint `starting_after` +
+                    // `pending_high_water_sec` without advancing `watermark_sec` until complete.
+                    res_cur.starting_after = last_id;
+                    res_cur.pending_high_water_sec = Some(high_water_sec);
+                    has_more = true;
+                } else if !truncated {
+                    res_cur.watermark_sec = high_water_sec;
+                    res_cur.starting_after = None;
+                    res_cur.pending_high_water_sec = None;
+                }
+                if res_cur.watermark_sec > 0 || res_cur.starting_after.is_some() {
+                    cursors.insert(resource.to_owned(), res_cur);
                 }
             }
 
-            let next_cursor = (max_created_sec > 0)
-                .then(|| max_created_sec.to_string())
-                .or_else(|| ctx.cursor.clone());
+            let next_cursor = if cursors.is_empty() {
+                ctx.cursor.clone()
+            } else {
+                serde_json::to_string(&cursors).ok()
+            };
 
             Ok(SyncBatch {
                 records,

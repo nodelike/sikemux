@@ -68,15 +68,30 @@ pub(crate) fn collect_research_delta_catchup(
     if scopes.is_empty() {
         return None;
     }
-    let store_keys: Vec<String> = scopes.into_iter().map(|(k, _)| k).collect();
+    let store_keys: Vec<String> = scopes
+        .into_iter()
+        .map(|(k, _)| k)
+        .filter(|k| !crate::server::memory::mirror::is_restricted_billing_store_key(k))
+        .collect();
     let project_store_key = core.memory().project_store_key(project);
     let db = core.memory().db().locked();
-    let topic_cards = crate::server::memory::research::collect_recent_topic_cards_conn(
+    let topic_cards: Vec<_> = crate::server::memory::research::collect_recent_topic_cards_conn(
         db.connection(),
         &store_keys,
         MAX_RESEARCH_CATCHUP_CARDS,
         MAX_RESEARCH_CATCHUP_BYTES,
-    );
+    )
+    .into_iter()
+    .filter(|card| {
+        !crate::server::memory::mirror::is_restricted_for_general_org_surface(
+            db.connection(),
+            "topic_card",
+            &card.card_id,
+            &card.store_key,
+            card.org_id.as_deref(),
+        )
+    })
+    .collect();
     if topic_cards.is_empty() {
         return None;
     }
@@ -110,6 +125,9 @@ pub(crate) fn apply_research_delta_catchup(
         let db = core.memory().db().locked();
         let conn = db.connection();
         for card in delta.topic_cards.iter().take(MAX_RESEARCH_CATCHUP_CARDS) {
+            if crate::server::memory::mirror::is_restricted_billing_store_key(&card.store_key) {
+                continue;
+            }
             let mut remapped = card.clone();
             let direct_scope_permitted = local_scopes
                 .iter()

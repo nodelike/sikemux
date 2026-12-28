@@ -12,9 +12,9 @@ pub(crate) mod types;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -42,11 +42,14 @@ const MIN_INTERVAL_SECS: u64 = 30;
 const MAX_INTERVAL_SECS: u64 = 24 * 60 * 60;
 const SLACK_KEYCHAIN_SERVICE: &str = "sikemux-slack-token";
 
+type InFlightLocks = Mutex<HashMap<(SaasConnectorKind, String), Arc<tokio::sync::Mutex<()>>>>;
+
 pub(crate) struct SaasIngest {
     data_dir: Option<PathBuf>,
     config: RwLock<SaasIngestConfig>,
     token_provider: RwLock<Option<Arc<dyn SaasTokenProvider>>>,
-    http: OnceLock<reqwest::Client>,
+    http: OnceLock<Result<reqwest::Client, String>>,
+    in_flight: InFlightLocks,
     wake: Arc<Notify>,
 }
 
@@ -61,8 +64,20 @@ impl SaasIngest {
             config: RwLock::new(config),
             token_provider: RwLock::new(None),
             http: OnceLock::new(),
+            in_flight: Mutex::new(HashMap::new()),
             wake: Arc::new(Notify::new()),
         }
+    }
+
+    fn account_lock(
+        &self,
+        connector: SaasConnectorKind,
+        account_id: &str,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.in_flight.locked();
+        map.entry((connector, account_id.to_owned()))
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     #[allow(dead_code)]
@@ -97,15 +112,19 @@ impl SaasIngest {
         Ok(next)
     }
 
-    pub(crate) fn http(&self) -> &reqwest::Client {
-        self.http.get_or_init(|| {
+    pub(crate) fn http(&self) -> Result<&reqwest::Client, String> {
+        let res = self.http.get_or_init(|| {
             let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
             reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(20))
                 .build()
-                .unwrap_or_else(|_| reqwest::Client::new())
-        })
+                .map_err(|e| format!("failed to build hardened SaaS HTTP client: {e}"))
+        });
+        match res {
+            Ok(client) => Ok(client),
+            Err(err) => Err(err.clone()),
+        }
     }
 
     pub(crate) fn discover_accounts(&self, core: &Core) -> Vec<SaasAccountConfig> {
@@ -149,6 +168,8 @@ impl SaasIngest {
                         remote_mcp_server_id,
                         vault_entry_id,
                         workspace_domain: None,
+                        allowed_shared_ids: Vec::new(),
+                        #[cfg(test)]
                         api_base_override: None,
                     });
                 }
@@ -246,13 +267,16 @@ impl SaasIngest {
     }
 
     /// Runs one incremental sync pass for `account`, respecting persisted cursor & backoff unless
-    /// `force == true`.
+    /// `force == true`. Serialized per `(connector, account_id)` to prevent concurrent sync races.
     pub(crate) async fn sync_account(
         &self,
         core: &Arc<Core>,
         account: &SaasAccountConfig,
         force: bool,
     ) -> SyncRunReport {
+        let account_lock = self.account_lock(account.connector, &account.account_id);
+        let _in_flight_guard = account_lock.lock().await;
+
         let now = epoch_ms();
         let scope_key = cursor_scope_key(account);
         let cursor_state = {
@@ -284,6 +308,18 @@ impl SaasIngest {
             }
         }
 
+        let http = match self.http() {
+            Ok(client) => client,
+            Err(err) => {
+                return SyncRunReport {
+                    connector: account.connector.as_str().to_owned(),
+                    account_id: account.account_id.clone(),
+                    error: Some(err),
+                    ..SyncRunReport::default()
+                };
+            }
+        };
+
         let credential = match self.resolve_credential(core, account).await {
             Ok(tok) if !tok.is_empty() => tok,
             Ok(_) => {
@@ -314,13 +350,15 @@ impl SaasIngest {
             allow_project_binding: account.allow_project_binding,
             cursor: cursor_state.and_then(|s| s.cursor),
             max_items: self.config().max_items_per_sync.clamp(1, 100),
+            #[cfg(test)]
             api_base_override: account.api_base_override.clone(),
             workspace_domain: account.workspace_domain.clone(),
+            allowed_shared_ids: account.allowed_shared_ids.clone(),
         };
 
         let adapter = adapters::adapter_for(account.connector);
         debug_assert_eq!(adapter.connector(), ctx.connector);
-        let batch = match adapter.fetch_incremental(self.http(), &ctx).await {
+        let batch = match adapter.fetch_incremental(http, &ctx).await {
             Ok(batch) => batch,
             Err(err) => {
                 let retry_after = match &err {
@@ -352,6 +390,7 @@ impl SaasIngest {
         let connector = account.connector;
         let account_id = account.account_id.clone();
         let org_id = account.org_id.clone();
+        let scope_key_persist = scope_key.clone();
         let persist_res = blocking(move || {
             let (report, touched_scopes) = {
                 let mut db = core_clone.memory().db().locked();
@@ -359,18 +398,20 @@ impl SaasIngest {
                     db.connection_mut(),
                     connector,
                     &account_id,
-                    &scope_key,
+                    &scope_key_persist,
                     org_id.as_deref(),
                     &batch,
                     epoch_ms(),
                 )?
             };
             for (sk, oid) in touched_scopes {
-                crate::server::memory::mirror::sync_scope_for_core(
-                    &core_clone,
-                    &sk,
-                    oid.as_deref(),
-                );
+                if !crate::server::memory::mirror::is_restricted_billing_store_key(&sk) {
+                    crate::server::memory::mirror::sync_scope_for_core(
+                        &core_clone,
+                        &sk,
+                        oid.as_deref(),
+                    );
+                }
             }
             Ok(report)
         })
@@ -378,12 +419,26 @@ impl SaasIngest {
 
         match persist_res {
             Ok(report) => report,
-            Err(err) => SyncRunReport {
-                connector: account.connector.as_str().to_owned(),
-                account_id: account.account_id.clone(),
-                error: Some(err.to_string()),
-                ..SyncRunReport::default()
-            },
+            Err(err) => {
+                let msg = err.to_string();
+                let db = core.memory().db().locked();
+                let _ = store::record_cursor_failure_conn(
+                    db.connection(),
+                    account.connector,
+                    &account.account_id,
+                    &scope_key,
+                    account.org_id.as_deref(),
+                    None,
+                    &msg,
+                    epoch_ms(),
+                );
+                SyncRunReport {
+                    connector: account.connector.as_str().to_owned(),
+                    account_id: account.account_id.clone(),
+                    error: Some(msg),
+                    ..SyncRunReport::default()
+                }
+            }
         }
     }
 
@@ -450,6 +505,15 @@ async fn passive_scheduler_loop(core: Weak<Core>, wake: Arc<Notify>) {
 }
 
 fn cursor_scope_key(account: &SaasAccountConfig) -> String {
+    if account.connector == SaasConnectorKind::Stripe {
+        if let Some(ref org) = account.org_id {
+            if !org.trim().is_empty() {
+                let canonical = crate::server::space::taint::canonical_org_key(org);
+                return format!("org:{canonical}:billing");
+            }
+        }
+        return "personal".to_owned();
+    }
     if let Some(ref pk) = account.project_store_key {
         if !pk.trim().is_empty() {
             return pk.trim().to_owned();
@@ -554,6 +618,8 @@ fn discover_remote_mcp_accounts(data_dir: &Path) -> Vec<SaasAccountConfig> {
             remote_mcp_server_id: Some(server.id.clone()),
             vault_entry_id: None,
             workspace_domain: None,
+            allowed_shared_ids: Vec::new(),
+            #[cfg(test)]
             api_base_override: None,
         });
     }
@@ -605,6 +671,8 @@ fn discover_slack_plugin_accounts(data_dir: &Path) -> Vec<SaasAccountConfig> {
                 remote_mcp_server_id: None,
                 vault_entry_id: None,
                 workspace_domain: (!ws.domain.trim().is_empty()).then_some(ws.domain),
+                allowed_shared_ids: Vec::new(),
+                #[cfg(test)]
                 api_base_override: None,
             }
         })

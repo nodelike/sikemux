@@ -17,7 +17,7 @@ use super::Held;
 use crate::server::kept;
 
 const DATABASE: &str = "memory.sqlite3";
-pub(super) const SCHEMA_VERSION: i64 = 5;
+pub(super) const SCHEMA_VERSION: i64 = 6;
 const WAL_SIZE_LIMIT: i64 = 8 * 1024 * 1024;
 const RECEIPT: &str = "receipt";
 
@@ -78,6 +78,14 @@ pub(crate) struct EntrySignalRow {
 }
 
 impl Db {
+    #[cfg(test)]
+    pub(crate) fn in_memory_for_test() -> Self {
+        Self {
+            connection: in_memory(),
+            written: HashMap::new(),
+        }
+    }
+
     pub(crate) fn connection(&self) -> &Connection {
         &self.connection
     }
@@ -471,7 +479,7 @@ impl Db {
     /// Atomically moves SQLite-backed research rows (`topic_card` entries, `sources`,
     /// `source_chunks`, and auxiliary store-keyed tables) from `old` to `new`, updating
     /// `storeKey`/`orgId` metadata while preserving `rowid`s so FTS5 indexes remain intact.
-    pub(super) fn rekey_store(
+    pub(crate) fn rekey_store(
         &mut self,
         old: &str,
         new: &str,
@@ -546,31 +554,57 @@ impl Db {
         }
 
         // 2. Move primary `sources` and `source_chunks` (preserving chunk rowids for FTS5).
-        let source_rows: Vec<(String, String)> = {
+        let source_rows: Vec<(String, String, String, Option<i64>)> = {
             let mut stmt = tx
-                .prepare("SELECT source_id, content_sha256 FROM sources WHERE store_key = ?1")
+                .prepare(
+                    "SELECT source_id, content_sha256, acl_fingerprint, archived_at
+                     FROM sources WHERE store_key = ?1",
+                )
                 .map_err(|error| format!("failed to query sources for rekey: {error}"))?;
             let mapped = stmt
                 .query_map([old], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                    ))
                 })
                 .map_err(|error| format!("failed to map sources for rekey: {error}"))?;
             mapped
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(|error| format!("failed to collect sources for rekey: {error}"))?
         };
-        for (source_id, sha) in source_rows {
-            let duplicate: bool = tx
-                .query_row(
+        for (source_id, sha, acl_fp, archived_at) in source_rows {
+            let duplicate: bool = if archived_at.is_none() {
+                tx.query_row(
                     "SELECT EXISTS (
                          SELECT 1 FROM sources
-                         WHERE store_key = ?1 AND content_sha256 = ?2
+                         WHERE store_key = ?1
+                           AND content_sha256 = ?2
+                           AND acl_fingerprint = ?3
+                           AND archived_at IS NULL
                      )",
-                    params![new, &sha],
+                    params![new, &sha, &acl_fp],
                     |row| row.get(0),
                 )
-                .map_err(|error| format!("failed to check duplicate source: {error}"))?;
+                .map_err(|error| format!("failed to check duplicate source: {error}"))?
+            } else {
+                false
+            };
             if duplicate {
+                tx.execute(
+                    "DELETE FROM saas_ingested_items WHERE source_id = ?1",
+                    [&source_id],
+                )
+                .map_err(|error| {
+                    format!("failed to drop duplicate saas_ingested_items: {error}")
+                })?;
+                tx.execute(
+                    "DELETE FROM research_acls WHERE resource_kind = 'source' AND resource_id = ?1",
+                    [&source_id],
+                )
+                .map_err(|error| format!("failed to drop duplicate research_acls: {error}"))?;
                 tx.execute(
                     "DELETE FROM source_chunks_fts
                      WHERE rowid IN (SELECT rowid FROM source_chunks WHERE source_id = ?1)",
@@ -642,25 +676,49 @@ impl Db {
                 params![old, new],
             )
             .map_err(|error| format!("failed to rekey detector_rules: {error}"))?;
-        let cursors_moved = tx
-            .execute(
-                "UPDATE OR IGNORE saas_sync_cursors SET scope_key = ?2 WHERE scope_key = ?1",
-                params![old, new],
-            )
-            .map_err(|error| format!("failed to rekey saas_sync_cursors: {error}"))?;
-        let _ = tx.execute("DELETE FROM saas_sync_cursors WHERE scope_key = ?1", [old]);
-        let saas_items_moved = tx
-            .execute(
-                "UPDATE saas_ingested_items SET store_key = ?2 WHERE store_key = ?1",
-                params![old, new],
-            )
-            .map_err(|error| format!("failed to rekey saas_ingested_items: {error}"))?;
-        let acls_moved = tx
-            .execute(
-                "UPDATE research_acls SET store_key = ?2 WHERE store_key = ?1",
-                params![old, new],
-            )
-            .map_err(|error| format!("failed to rekey research_acls: {error}"))?;
+        let (cursors_moved, saas_items_moved, acls_moved) = if let Some(new_org) = target_org_id {
+            let c = tx
+                .execute(
+                    "UPDATE OR IGNORE saas_sync_cursors SET scope_key = ?2, org_id = ?3 WHERE scope_key = ?1",
+                    params![old, new, new_org],
+                )
+                .map_err(|error| format!("failed to rekey saas_sync_cursors: {error}"))?;
+            let _ = tx.execute("DELETE FROM saas_sync_cursors WHERE scope_key = ?1", [old]);
+            let i = tx
+                .execute(
+                    "UPDATE saas_ingested_items SET store_key = ?2, org_id = ?3 WHERE store_key = ?1",
+                    params![old, new, new_org],
+                )
+                .map_err(|error| format!("failed to rekey saas_ingested_items: {error}"))?;
+            let a = tx
+                .execute(
+                    "UPDATE research_acls SET store_key = ?2, org_id = ?3 WHERE store_key = ?1",
+                    params![old, new, new_org],
+                )
+                .map_err(|error| format!("failed to rekey research_acls: {error}"))?;
+            (c, i, a)
+        } else {
+            let c = tx
+                .execute(
+                    "UPDATE OR IGNORE saas_sync_cursors SET scope_key = ?2 WHERE scope_key = ?1",
+                    params![old, new],
+                )
+                .map_err(|error| format!("failed to rekey saas_sync_cursors: {error}"))?;
+            let _ = tx.execute("DELETE FROM saas_sync_cursors WHERE scope_key = ?1", [old]);
+            let i = tx
+                .execute(
+                    "UPDATE saas_ingested_items SET store_key = ?2 WHERE store_key = ?1",
+                    params![old, new],
+                )
+                .map_err(|error| format!("failed to rekey saas_ingested_items: {error}"))?;
+            let a = tx
+                .execute(
+                    "UPDATE research_acls SET store_key = ?2 WHERE store_key = ?1",
+                    params![old, new],
+                )
+                .map_err(|error| format!("failed to rekey research_acls: {error}"))?;
+            (c, i, a)
+        };
         if rule_cand_moved
             + edges_moved
             + preimages_moved
@@ -1244,6 +1302,7 @@ pub(super) fn test_connection() -> Connection {
 fn in_memory() -> Connection {
     let connection = Connection::open_in_memory().and_then(|connection| {
         create_schema(&connection)?;
+        connection.execute_batch("PRAGMA foreign_keys = ON;")?;
         Ok(connection)
     });
     connection.unwrap_or_else(|error| panic!("sqlite cannot open in memory: {error}"))
@@ -1265,6 +1324,9 @@ fn open_file(path: &Path) -> Result<Connection, String> {
         ))
         .map_err(failed)?;
     create_schema(&connection).map_err(failed)?;
+    connection
+        .execute_batch("PRAGMA foreign_keys = ON;")
+        .map_err(failed)?;
     Ok(connection)
 }
 
@@ -1540,7 +1602,7 @@ pub(super) fn create_schema(connection: &Connection) -> rusqlite::Result<()> {
         ))?;
     }
     if version < 5 {
-        connection.execute_batch(&format!(
+        connection.execute_batch(
             "BEGIN;
              CREATE TABLE IF NOT EXISTS saas_sync_cursors (
                 connector TEXT NOT NULL,
@@ -1592,6 +1654,76 @@ pub(super) fn create_schema(connection: &Connection) -> rusqlite::Result<()> {
              CREATE INDEX IF NOT EXISTS idx_research_acls_scope
                 ON research_acls(store_key, org_id, scope);
 
+             PRAGMA user_version = 5;
+             COMMIT;",
+        )?;
+    }
+    if version < 6 {
+        // Partition `sources` uniqueness by `acl_fingerprint` and restrict to live
+        // (`archived_at IS NULL`) rows so distinct principals or re-ingested archived sources
+        // never alias or collide on `(store_key, content_sha256)`.
+        connection.execute_batch("PRAGMA foreign_keys = OFF;")?;
+        let has_acl_fp: bool;
+        {
+            let mut stmt = connection.prepare("PRAGMA table_info(sources)")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            has_acl_fp = rows.flatten().any(|col| col == "acl_fingerprint");
+        }
+        let copy_acl_expr = if has_acl_fp {
+            "COALESCE(acl_fingerprint, '')"
+        } else {
+            "''"
+        };
+        connection.execute_batch(&format!(
+            "BEGIN;
+             CREATE TABLE sources_v6 (
+                source_id TEXT PRIMARY KEY,
+                store_key TEXT NOT NULL,
+                org_id TEXT,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                author TEXT,
+                canonical_url TEXT,
+                published_at INTEGER,
+                ingested_at INTEGER NOT NULL,
+                content_sha256 TEXT NOT NULL,
+                acl_fingerprint TEXT NOT NULL DEFAULT '',
+                trust_class TEXT NOT NULL DEFAULT 'external_untrusted'
+                  CHECK (trust_class IN ('external_untrusted','internal_authored','human_curated')),
+                raw_text_zstd BLOB NOT NULL,
+                raw_chars INTEGER NOT NULL,
+                raw_bytes INTEGER NOT NULL,
+                metadata_json TEXT NOT NULL DEFAULT '{{}}',
+                topics_json TEXT NOT NULL DEFAULT '[]',
+                distill_status TEXT NOT NULL DEFAULT 'pending'
+                  CHECK (distill_status IN ('pending','distilled','re_mine_queued')),
+                last_mined_at INTEGER,
+                archived_at INTEGER,
+                deleted_at_ms INTEGER
+             );
+             INSERT INTO sources_v6 (
+                source_id, store_key, org_id, kind, title, author, canonical_url, published_at,
+                ingested_at, content_sha256, acl_fingerprint, trust_class, raw_text_zstd,
+                raw_chars, raw_bytes, metadata_json, topics_json, distill_status, last_mined_at,
+                archived_at, deleted_at_ms
+             )
+             SELECT
+                source_id, store_key, org_id, kind, title, author, canonical_url, published_at,
+                ingested_at, content_sha256, {copy_acl_expr}, trust_class, raw_text_zstd,
+                raw_chars, raw_bytes, metadata_json, topics_json, distill_status, last_mined_at,
+                archived_at, deleted_at_ms
+             FROM sources;
+             DROP TABLE sources;
+             ALTER TABLE sources_v6 RENAME TO sources;
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_sources_store_hash_acl_live
+                ON sources(store_key, content_sha256, acl_fingerprint)
+                WHERE archived_at IS NULL;
+             CREATE INDEX IF NOT EXISTS idx_sources_store_ingested
+                ON sources(store_key, ingested_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_sources_org_ingested
+                ON sources(org_id, ingested_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_sources_distill
+                ON sources(store_key, distill_status);
              PRAGMA user_version = {SCHEMA_VERSION};
              COMMIT;"
         ))?;

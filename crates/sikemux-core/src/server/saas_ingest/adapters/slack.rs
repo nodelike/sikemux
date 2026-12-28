@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::{
@@ -54,6 +54,23 @@ pub(crate) struct SlackChannel {
     pub(crate) user: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SlackChannelCursor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    watermark_ts: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_high_water_ts: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SlackResponseMetadata {
+    #[serde(default)]
+    next_cursor: String,
+}
+
 #[derive(Deserialize)]
 struct ConversationsHistoryResp {
     ok: bool,
@@ -61,13 +78,44 @@ struct ConversationsHistoryResp {
     error: Option<String>,
     #[serde(default)]
     messages: Vec<SlackMessage>,
+    #[serde(default)]
+    has_more: bool,
+    #[serde(default)]
+    response_metadata: Option<SlackResponseMetadata>,
 }
 
 #[derive(Deserialize)]
 struct ConversationsMembersResp {
     ok: bool,
     #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
     members: Vec<String>,
+}
+
+fn parse_channel_cursors(raw: Option<&str>) -> BTreeMap<String, SlackChannelCursor> {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return BTreeMap::new();
+    };
+    if let Ok(map) = serde_json::from_str::<BTreeMap<String, SlackChannelCursor>>(text) {
+        return map;
+    }
+    if let Ok(legacy) = serde_json::from_str::<BTreeMap<String, String>>(text) {
+        return legacy
+            .into_iter()
+            .map(|(k, ts)| {
+                (
+                    k,
+                    SlackChannelCursor {
+                        watermark_ts: Some(ts),
+                        next_cursor: None,
+                        pending_high_water_ts: None,
+                    },
+                )
+            })
+            .collect();
+    }
+    BTreeMap::new()
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -278,17 +326,9 @@ impl SaasIngestionAdapter for SlackAdapter {
         ctx: &'a SyncContext,
     ) -> Pin<Box<dyn Future<Output = Result<SyncBatch, AdapterError>> + Send + 'a>> {
         Box::pin(async move {
-            let base = ctx
-                .api_base_override
-                .as_deref()
-                .unwrap_or(SLACK_API_BASE)
-                .trim_end_matches('/');
+            let base = ctx.api_base(SLACK_API_BASE);
             let token = ctx.credential.expose();
-            let mut channel_cursors: BTreeMap<String, String> = ctx
-                .cursor
-                .as_deref()
-                .and_then(|raw| serde_json::from_str(raw).ok())
-                .unwrap_or_default();
+            let mut channel_cursors = parse_channel_cursors(ctx.cursor.as_deref());
 
             let list_resp = http
                 .get(format!("{base}/conversations.list"))
@@ -329,17 +369,29 @@ impl SaasIngestionAdapter for SlackAdapter {
                 .filter(|c| !c.is_archived)
                 .take(MAX_CHANNELS_PER_SYNC)
             {
-                if records.len() >= max_items {
+                let remaining = max_items.saturating_sub(records.len());
+                if remaining == 0 {
                     has_more = true;
                     break;
                 }
-                let oldest = channel_cursors.get(&channel.id).cloned();
+                let page_limit = remaining.min(20);
+                let mut ch_cursor = channel_cursors
+                    .get(&channel.id)
+                    .cloned()
+                    .unwrap_or_default();
+                let oldest = ch_cursor.watermark_ts.clone();
                 let mut hist_req = http
                     .get(format!("{base}/conversations.history"))
                     .bearer_auth(token)
-                    .query(&[("channel", channel.id.as_str()), ("limit", "20")]);
+                    .query(&[
+                        ("channel", channel.id.as_str()),
+                        ("limit", &page_limit.to_string()),
+                    ]);
                 if let Some(ref ts) = oldest {
                     hist_req = hist_req.query(&[("oldest", ts.as_str())]);
+                }
+                if let Some(ref nc) = ch_cursor.next_cursor {
+                    hist_req = hist_req.query(&[("cursor", nc.as_str())]);
                 }
                 let hist_resp = hist_req.send().await.map_err(|e| {
                     AdapterError::Transient(format!("Slack conversations.history failed: {e}"))
@@ -355,6 +407,12 @@ impl SaasIngestionAdapter for SlackAdapter {
                                 "Slack auth error: {err}"
                             )));
                         }
+                        if err == "ratelimited" {
+                            return Err(AdapterError::RateLimited {
+                                retry_after_ms: 60_000,
+                                message: "Slack conversations.history rate limited".to_owned(),
+                            });
+                        }
                     }
                     continue;
                 }
@@ -365,27 +423,43 @@ impl SaasIngestionAdapter for SlackAdapter {
                         .bearer_auth(token)
                         .query(&[("channel", channel.id.as_str()), ("limit", "200")])
                         .send()
-                        .await;
-                    match mem_resp {
-                        Ok(r) if r.status().is_success() => {
-                            read_bounded_json::<ConversationsMembersResp>(
-                                r,
-                                "Slack conversations.members",
-                                MAX_API_JSON_BYTES,
-                            )
-                            .await
-                            .ok()
-                            .filter(|m| m.ok)
-                            .map(|m| m.members)
-                            .unwrap_or_default()
+                        .await
+                        .map_err(|e| {
+                            AdapterError::Transient(format!(
+                                "Slack conversations.members failed: {e}"
+                            ))
+                        })?;
+                    let mem_resp =
+                        check_http_status(mem_resp, "Slack conversations.members").await?;
+                    let members: ConversationsMembersResp = read_bounded_json(
+                        mem_resp,
+                        "Slack conversations.members",
+                        MAX_API_JSON_BYTES,
+                    )
+                    .await?;
+                    if !members.ok {
+                        let err = members.error.unwrap_or_else(|| "unknown_error".to_owned());
+                        if err == "invalid_auth" || err == "token_revoked" || err == "not_authed" {
+                            return Err(AdapterError::Unauthorized(format!(
+                                "Slack auth error: {err}"
+                            )));
                         }
-                        _ => Vec::new(),
+                        return Err(AdapterError::Transient(format!(
+                            "Slack conversations.members failed for `{}`: {err}",
+                            channel.id
+                        )));
                     }
+                    members.members
                 } else {
                     Vec::new()
                 };
 
-                let mut max_ts = oldest.clone();
+                let mut high_water = ch_cursor
+                    .pending_high_water_ts
+                    .clone()
+                    .or_else(|| oldest.clone());
+                // Consume the entire page so descending pagination never skips older messages
+                // between watermark and page end.
                 for msg in history.messages {
                     if msg.subtype.is_some() {
                         continue;
@@ -404,43 +478,76 @@ impl SaasIngestionAdapter for SlackAdapter {
                                 ("limit", "20"),
                             ])
                             .send()
-                            .await;
-                        if let Ok(r) = rep_resp {
-                            if r.status().is_success() {
-                                if let Ok(parsed) = read_bounded_json::<ConversationsHistoryResp>(
-                                    r,
-                                    "Slack conversations.replies",
-                                    MAX_API_JSON_BYTES,
-                                )
-                                .await
-                                {
-                                    if parsed.ok {
-                                        replies = parsed.messages;
-                                    }
-                                }
+                            .await
+                            .map_err(|e| {
+                                AdapterError::Transient(format!(
+                                    "Slack conversations.replies failed: {e}"
+                                ))
+                            })?;
+                        let rep_resp =
+                            check_http_status(rep_resp, "Slack conversations.replies").await?;
+                        let parsed: ConversationsHistoryResp = read_bounded_json(
+                            rep_resp,
+                            "Slack conversations.replies",
+                            MAX_API_JSON_BYTES,
+                        )
+                        .await?;
+                        if !parsed.ok {
+                            let err = parsed.error.unwrap_or_else(|| "unknown_error".to_owned());
+                            if err == "invalid_auth"
+                                || err == "token_revoked"
+                                || err == "not_authed"
+                            {
+                                return Err(AdapterError::Unauthorized(format!(
+                                    "Slack auth error: {err}"
+                                )));
                             }
+                            if err == "ratelimited" {
+                                return Err(AdapterError::RateLimited {
+                                    retry_after_ms: 60_000,
+                                    message: "Slack conversations.replies rate limited".to_owned(),
+                                });
+                            }
+                            if err != "thread_not_found" {
+                                return Err(AdapterError::Transient(format!(
+                                    "Slack conversations.replies failed: {err}"
+                                )));
+                            }
+                        } else {
+                            replies = parsed.messages;
                         }
                     }
 
                     if let Some(rec) =
                         normalize_slack_thread(ctx, &channel, &msg, &replies, &private_members)
                     {
-                        if max_ts
+                        if high_water
                             .as_deref()
                             .is_none_or(|prev| parse_slack_ts_ms(&msg.ts) > parse_slack_ts_ms(prev))
                         {
-                            max_ts = Some(msg.ts.clone());
+                            high_water = Some(msg.ts.clone());
                         }
                         records.push(rec);
-                        if records.len() >= max_items {
-                            has_more = true;
-                            break;
-                        }
                     }
                 }
 
-                if let Some(latest) = max_ts {
-                    channel_cursors.insert(channel.id.clone(), latest);
+                let page_next_cursor = history
+                    .response_metadata
+                    .map(|m| m.next_cursor.trim().to_owned())
+                    .filter(|s| !s.is_empty());
+                if history.has_more && page_next_cursor.is_some() {
+                    // Descending pagination still in progress: checkpoint cursor & high-water mark
+                    // WITHOUT advancing `watermark_ts` until the page chain completes.
+                    ch_cursor.next_cursor = page_next_cursor;
+                    ch_cursor.pending_high_water_ts = high_water;
+                    has_more = true;
+                } else {
+                    ch_cursor.watermark_ts = high_water;
+                    ch_cursor.next_cursor = None;
+                    ch_cursor.pending_high_water_ts = None;
+                }
+                if ch_cursor.watermark_ts.is_some() || ch_cursor.next_cursor.is_some() {
+                    channel_cursors.insert(channel.id.clone(), ch_cursor);
                 }
             }
 

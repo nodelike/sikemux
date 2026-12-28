@@ -136,6 +136,10 @@ pub(crate) struct IngestSourceRequest {
     pub(crate) topics: Vec<String>,
     #[serde(default)]
     pub(crate) metadata: Value,
+    /// Optional ACL/item partition fingerprint so identical content under distinct ACL boundaries
+    /// (e.g. two personal principals) never aliases onto the same `source_id`.
+    #[serde(default)]
+    pub(crate) acl_fingerprint: Option<String>,
     #[serde(default)]
     pub(crate) agent_id: Option<String>,
     #[serde(default)]
@@ -767,16 +771,20 @@ pub(crate) fn ingest_source_conn(
     }
 
     let content_sha256 = sha256_hex(canonical.as_bytes());
+    let acl_fingerprint = req.acl_fingerprint.as_deref().map(str::trim).unwrap_or("");
     let existing_sql = format!(
         "SELECT {SOURCE_SUMMARY_COLUMNS}
          FROM sources
-         WHERE store_key = ?1 AND content_sha256 = ?2 AND archived_at IS NULL
+         WHERE store_key = ?1
+           AND content_sha256 = ?2
+           AND acl_fingerprint = ?3
+           AND archived_at IS NULL
          LIMIT 1"
     );
     if let Some(existing) = conn
         .query_row(
             &existing_sql,
-            params![store_key, &content_sha256],
+            params![store_key, &content_sha256, acl_fingerprint],
             row_to_summary,
         )
         .optional()
@@ -832,17 +840,17 @@ pub(crate) fn ingest_source_conn(
     let chunks = chunk_source_text(&canonical, &kind, title, author.as_deref(), &topics);
 
     let tx = conn
-        .transaction()
-        .map_err(|e| format!("failed to start source ingest tx: {e}"))?;
+        .savepoint()
+        .map_err(|e| format!("failed to start source ingest savepoint: {e}"))?;
     tx.execute(
         "INSERT INTO sources (
             source_id, store_key, org_id, kind, title, author, canonical_url, published_at,
-            ingested_at, content_sha256, trust_class, raw_text_zstd, raw_chars, raw_bytes,
-            metadata_json, topics_json, distill_status, last_mined_at, archived_at
+            ingested_at, content_sha256, acl_fingerprint, trust_class, raw_text_zstd, raw_chars,
+            raw_bytes, metadata_json, topics_json, distill_status, last_mined_at, archived_at
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
             ?9, ?10, ?11, ?12, ?13, ?14,
-            ?15, ?16, 'pending', NULL, NULL
+            ?15, ?16, ?17, 'pending', NULL, NULL
          )",
         params![
             source_id,
@@ -855,6 +863,7 @@ pub(crate) fn ingest_source_conn(
             req.published_at.map(|v| v as i64),
             now_ms as i64,
             content_sha256,
+            acl_fingerprint,
             trust_class.as_str(),
             raw_text_zstd,
             raw_chars as i64,
@@ -952,6 +961,7 @@ pub(crate) fn update_source_in_place_conn(
     }
 
     let content_sha256 = sha256_hex(canonical.as_bytes());
+    let acl_fingerprint = req.acl_fingerprint.as_deref().map(str::trim).unwrap_or("");
     let kind = normalize_kind(&req.kind);
     let author = req
         .author
@@ -981,18 +991,22 @@ pub(crate) fn update_source_in_place_conn(
 
     let chunks = chunk_source_text(&canonical, &kind, title, author.as_deref(), &topics);
 
-    // If another live source in the same store already carries this exact content hash, reuse it
-    // cleanly rather than failing the UNIQUE(store_key, content_sha256) constraint.
+    // Only reuse an existing live row if it shares the EXACT same ACL/item partition fingerprint.
+    // Distinct principals or distinct SaaS items MUST NEVER alias onto each other's `source_id`.
     let collision_sql = format!(
         "SELECT {SOURCE_SUMMARY_COLUMNS}
          FROM sources
-         WHERE store_key = ?1 AND content_sha256 = ?2 AND source_id != ?3 AND archived_at IS NULL
+         WHERE store_key = ?1
+           AND content_sha256 = ?2
+           AND acl_fingerprint = ?3
+           AND source_id != ?4
+           AND archived_at IS NULL
          LIMIT 1"
     );
     if let Some(existing) = conn
         .query_row(
             &collision_sql,
-            params![store_key, &content_sha256, source_id],
+            params![store_key, &content_sha256, acl_fingerprint, source_id],
             row_to_summary,
         )
         .optional()
@@ -1018,8 +1032,8 @@ pub(crate) fn update_source_in_place_conn(
     }
 
     let tx = conn
-        .transaction()
-        .map_err(|e| format!("failed to start source update tx: {e}"))?;
+        .savepoint()
+        .map_err(|e| format!("failed to start source update savepoint: {e}"))?;
     let updated = tx
         .execute(
             "UPDATE sources
@@ -1032,12 +1046,13 @@ pub(crate) fn update_source_in_place_conn(
                  published_at = ?8,
                  ingested_at = ?9,
                  content_sha256 = ?10,
-                 trust_class = ?11,
-                 raw_text_zstd = ?12,
-                 raw_chars = ?13,
-                 raw_bytes = ?14,
-                 metadata_json = ?15,
-                 topics_json = ?16,
+                 acl_fingerprint = ?11,
+                 trust_class = ?12,
+                 raw_text_zstd = ?13,
+                 raw_chars = ?14,
+                 raw_bytes = ?15,
+                 metadata_json = ?16,
+                 topics_json = ?17,
                  distill_status = 'pending',
                  archived_at = NULL
              WHERE source_id = ?1",
@@ -1052,6 +1067,7 @@ pub(crate) fn update_source_in_place_conn(
                 req.published_at.map(|v| v as i64),
                 now_ms as i64,
                 content_sha256,
+                acl_fingerprint,
                 trust_class.as_str(),
                 raw_text_zstd,
                 raw_chars as i64,
@@ -1421,8 +1437,8 @@ pub(crate) fn delete_source_conn(
     expected_org_id: Option<&str>,
 ) -> Result<bool, String> {
     let tx = conn
-        .transaction()
-        .map_err(|e| format!("failed to start source delete tx: {e}"))?;
+        .savepoint()
+        .map_err(|e| format!("failed to start source delete savepoint: {e}"))?;
     let exists: Option<String> = tx
         .query_row(
             "SELECT store_key FROM sources WHERE source_id = ?1 AND org_id IS ?2",
@@ -1434,6 +1450,16 @@ pub(crate) fn delete_source_conn(
     if exists.is_none() {
         return Ok(false);
     }
+    tx.execute(
+        "DELETE FROM saas_ingested_items WHERE source_id = ?1",
+        [source_id],
+    )
+    .map_err(|e| format!("failed to delete saas_ingested_items rows: {e}"))?;
+    tx.execute(
+        "DELETE FROM research_acls WHERE resource_kind = 'source' AND resource_id = ?1",
+        [source_id],
+    )
+    .map_err(|e| format!("failed to delete research_acls rows: {e}"))?;
     tx.execute(
         "DELETE FROM source_chunks_fts WHERE rowid IN (SELECT rowid FROM source_chunks WHERE source_id = ?1)",
         [source_id],
