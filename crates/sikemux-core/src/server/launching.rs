@@ -1387,8 +1387,16 @@ async fn prepare_containment(
     {
         policy = policy.with_extra_readable_root(mirror_dir);
     }
+    if mode == sikemux_sandbox::SandboxMode::WorkspaceWrite {
+        if let Some(cache_dir) = sikemux_process::paths::cache_dir() {
+            policy = policy.with_extra_writable_root(cache_dir.join("shots"));
+        }
+    }
     if let Some(account_dir) = core.config().data_dir.as_deref() {
         policy = policy.with_sikemux_account_dir(account_dir);
+        for runtime_subdir in ["agent-bin", "agent-zsh", "agent-hooks"] {
+            policy = policy.with_runtime_readonly_dir(account_dir.join(runtime_subdir));
+        }
     }
 
     Ok((grant, Some(policy)))
