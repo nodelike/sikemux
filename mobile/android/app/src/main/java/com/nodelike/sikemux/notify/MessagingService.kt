@@ -4,14 +4,18 @@ import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import com.nodelike.sikemux.core.NotificationKind
 
-/** Takes the pushes hosts send, which carry only a sealed card, and shows them. */
+/** Takes the pushes hosts send (sealed cards) and server reminder alerts, and shows them. */
 class MessagingService : FirebaseMessagingService() {
     override fun onMessageReceived(message: RemoteMessage) {
         val data = message.data
-        val blob = data["b"] ?: return
+        val blob = data["b"]
+        val notifier = Notifier(applicationContext)
+        if (blob == null) {
+            handleAlert(message, data["c"], notifier)
+            return
+        }
         val tag = data["c"] ?: return
         val kind = data["t"]
-        val notifier = Notifier(applicationContext)
         if (kind == "clear") {
             notifier.cancel(tag)
             return
@@ -38,6 +42,17 @@ class MessagingService : FirebaseMessagingService() {
             }
             Opened.NoKey, Opened.Unknown -> notifier.showGeneric(tag)
         }
+    }
+
+    private fun handleAlert(
+        message: RemoteMessage,
+        tag: String?,
+        notifier: Notifier,
+    ) {
+        val alert = message.notification ?: return
+        val body = alert.body?.takeIf { it.isNotBlank() } ?: return
+        val title = alert.title?.takeIf { it.isNotBlank() } ?: "Reminder"
+        notifier.showAlert(tag ?: alert.tag ?: "reminder", title, body)
     }
 
     private fun handleActivity(

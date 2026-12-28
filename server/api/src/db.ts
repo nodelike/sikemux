@@ -1063,6 +1063,8 @@ export interface Tables {
       "pending" | "fired" | "cancelled" | "acked_by_host"
     >;
     dedup_key: string;
+    lease_until: ColumnType<Date | null, Date | null | undefined, Date | null>;
+    attempts: ColumnType<number, number | undefined, number>;
     created_at: CreatedAt;
     updated_at: ColumnType<Date, Date | undefined, Date>;
   };

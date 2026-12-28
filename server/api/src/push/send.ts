@@ -22,6 +22,7 @@ export interface SystemAlertPush {
   title: string;
   body: string;
   ttlSeconds?: number;
+  giveUpMs?: number;
 }
 
 export interface UserAlertResult {
@@ -296,8 +297,10 @@ export class Pusher {
     const started = this.now();
     const ttlSeconds = Math.max(1, Math.floor(alert.ttlSeconds ?? 3600));
     const expiresAt = started + ttlSeconds * 1000;
+    const giveUpMs = Math.max(1, alert.giveUpMs ?? this.limits.giveUpMs);
     const targets = await this.db
       .selectFrom("devices as phone")
+      .innerJoin("users", "users.id", "phone.user_id")
       .innerJoin("push_tokens", "push_tokens.device_key", "phone.key")
       .select([
         "phone.key as deviceKey",
@@ -307,6 +310,8 @@ export class Pusher {
       ])
       .where("phone.user_id", "=", alert.userId)
       .where("phone.role", "=", "client")
+      .where("users.deleted_at", "is", null)
+      .where("users.frozen_at", "is", null)
       .execute();
 
     if (targets.length === 0) {
@@ -357,7 +362,7 @@ export class Pusher {
             );
             return;
           }
-          const giveUpAt = Math.min(expiresAt, started + this.limits.giveUpMs);
+          const giveUpAt = Math.min(expiresAt, started + giveUpMs);
           const { delivery, attempts } = await this.sendWithRetries(
             provider,
             () => ({
