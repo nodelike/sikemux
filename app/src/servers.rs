@@ -18,7 +18,7 @@ use sikemux_calls::servers::{
     ServerDiscoveryPreview, ServerIdParams, ServersAddParams, ServersDiscoverParams,
     ServersSignInParams,
 };
-use sikemux_view::device::{AccountOrg, ServerAccountView, ServerReach};
+use sikemux_view::device::{AccountInfo, AccountOrg, ServerAccountView, ServerReach};
 use sikemux_view::workspace::ProjectInfo;
 use url::Url;
 
@@ -149,13 +149,17 @@ pub(crate) fn is_org_admin(bench: &Workbench, id: &str) -> bool {
     (orgs(bench).iter()).any(|org| org.id == id && org.role.is_admin())
 }
 
-/// The orgs shown in the app: the default server's as its account tells them, then every other
-/// server's. Two orgs of one name also carry their server's name.
+/// The orgs shown in the app: the default server's as its account tells them, then every
+/// server's listed orgs (including the primary server, in case the primary switched before the
+/// device view caught up). Two orgs of one name also carry their server's name.
 pub fn orgs(bench: &Workbench) -> Vec<AccountOrg> {
     let account = bench.this_view().and_then(|view| view.account.as_deref());
+    collect_orgs(account, &bench.servers.listed)
+}
+
+fn collect_orgs(account: Option<&AccountInfo>, listed: &[ServerAccountView]) -> Vec<AccountOrg> {
     let mut orgs: Vec<AccountOrg> = sikemux_accounts::shown_orgs(account).cloned().collect();
-    let elsewhere = (bench.servers.listed.iter())
-        .filter(|server| !server.primary)
+    let from_servers = (listed.iter())
         .flat_map(|server| &server.orgs)
         .filter(|org| !org.hidden)
         .map(|org| AccountOrg {
@@ -167,8 +171,12 @@ pub fn orgs(bench: &Workbench) -> Vec<AccountOrg> {
             hidden: org.hidden,
             logo: org.logo.clone(),
         });
-    for org in elsewhere {
-        if orgs.iter().all(|held| held.id != org.id) {
+    for org in from_servers {
+        if let Some(held) = orgs.iter_mut().find(|held| held.id == org.id) {
+            if held.logo.is_none() && org.logo.is_some() {
+                held.logo = org.logo;
+            }
+        } else {
             orgs.push(org);
         }
     }
@@ -176,7 +184,11 @@ pub fn orgs(bench: &Workbench) -> Vec<AccountOrg> {
     for (at, org) in orgs.iter_mut().enumerate() {
         let shared = (names.iter().enumerate())
             .any(|(other, name)| other != at && *name == org.name.to_lowercase());
-        if let Some(server) = bench.servers.of_org(&org.id).filter(|_| shared) {
+        if let Some(server) = listed
+            .iter()
+            .find(|server| server.orgs.iter().any(|held| held.id == org.id))
+            .filter(|_| shared)
+        {
             org.name = format!("{} · {}", org.name, server.server_name);
         }
     }
@@ -380,6 +392,8 @@ impl Workbench {
     /// Shows the servers the core just listed.
     pub fn take_servers(&mut self, listed: Vec<ServerAccountView>, cx: &mut Context<Self>) {
         if self.servers.read(listed) {
+            cx.default_global::<crate::picture::OrgLogos>()
+                .clear_retry_backoff();
             self.watch_picture(cx);
             crate::settings::servers_changed(self, cx);
             self.redraw(PartSet::SIDE | PartSet::STAGE | PartSet::SHELL, cx);
@@ -1246,5 +1260,118 @@ mod join_trust_tests {
             app
         ));
         assert!(!discovered_matches_origin("https://evil.example", "", ""));
+    }
+
+    #[test]
+    fn collect_orgs_keeps_primary_self_hosted_org_and_logo_when_device_view_account_is_absent() {
+        use sikemux_view::device::{OrgRole, ServerAccountView, ServerOrgView, ServerReach};
+
+        let listed = vec![ServerAccountView {
+            server_id: "srv_aae0550a1b664088".into(),
+            server_name: "SwishX".into(),
+            server_url: "https://api.sikemux.swishx.com".into(),
+            app_origin: "https://app.sikemux.swishx.com".into(),
+            icon_url: None,
+            is_cloud: false,
+            primary: true,
+            auth_mode: "oidc".into(),
+            provider_kind: None,
+            provider_label: None,
+            status: ServerReach::Connected,
+            status_reason: None,
+            signed_in: true,
+            user_name: Some("Member".into()),
+            picture_hash: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: vec![ServerOrgView {
+                id: "srv_aae0550a1b664088/org_swishx".into(),
+                org_id: "org_swishx".into(),
+                name: "SwishX".into(),
+                role: OrgRole::Member,
+                active: true,
+                preview: false,
+                hidden: false,
+                logo: Some("8ca15963-d1ba-4590-892e-db18bce7fac1".into()),
+                server_id: "srv_aae0550a1b664088".into(),
+                server_name: "SwishX".into(),
+                server_reach: ServerReach::Connected,
+            }],
+        }];
+
+        let orgs = super::collect_orgs(None, &listed);
+        assert_eq!(orgs.len(), 1);
+        assert_eq!(orgs[0].id, "srv_aae0550a1b664088/org_swishx");
+        assert_eq!(
+            orgs[0].logo.as_deref(),
+            Some("8ca15963-d1ba-4590-892e-db18bce7fac1")
+        );
+    }
+
+    #[test]
+    fn collect_orgs_fills_logo_from_server_view_when_account_snapshot_lacks_it() {
+        use sikemux_view::device::{
+            AccountInfo, AccountOrg, OrgRole, ServerAccountView, ServerOrgView, ServerReach,
+        };
+
+        let account = AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            orgs: vec![AccountOrg {
+                id: "srv_aae0550a1b664088/org_swishx".into(),
+                name: "SwishX".into(),
+                role: OrgRole::Member,
+                active: true,
+                preview: false,
+                hidden: false,
+                logo: None,
+            }],
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+        };
+        let listed = vec![ServerAccountView {
+            server_id: "srv_aae0550a1b664088".into(),
+            server_name: "SwishX".into(),
+            server_url: "https://api.sikemux.swishx.com".into(),
+            app_origin: "https://app.sikemux.swishx.com".into(),
+            icon_url: None,
+            is_cloud: false,
+            primary: true,
+            auth_mode: "oidc".into(),
+            provider_kind: None,
+            provider_label: None,
+            status: ServerReach::Connected,
+            status_reason: None,
+            signed_in: true,
+            user_name: Some("Member".into()),
+            picture_hash: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: vec![ServerOrgView {
+                id: "srv_aae0550a1b664088/org_swishx".into(),
+                org_id: "org_swishx".into(),
+                name: "SwishX".into(),
+                role: OrgRole::Member,
+                active: true,
+                preview: false,
+                hidden: false,
+                logo: Some("8ca15963-d1ba-4590-892e-db18bce7fac1".into()),
+                server_id: "srv_aae0550a1b664088".into(),
+                server_name: "SwishX".into(),
+                server_reach: ServerReach::Connected,
+            }],
+        }];
+
+        let orgs = super::collect_orgs(Some(&account), &listed);
+        assert_eq!(orgs.len(), 1);
+        assert_eq!(
+            orgs[0].logo.as_deref(),
+            Some("8ca15963-d1ba-4590-892e-db18bce7fac1")
+        );
     }
 }

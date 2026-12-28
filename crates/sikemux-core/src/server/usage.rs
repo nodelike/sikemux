@@ -354,8 +354,9 @@ pub(crate) async fn serve(core: Arc<Core>, data_dir: PathBuf) {
             core.preferences().get().update_channel,
             host.channel,
         );
-        let account = core.remote().owner();
-        let staff = core.account().shown().is_some_and(|shown| shown.staff);
+        let primary = core.servers().primary();
+        let account = primary.remote.owner();
+        let staff = primary.account.shown().is_some_and(|shown| shown.staff);
         sentry_core::Hub::main().configure_scope(|scope| {
             scope.set_user(account.as_deref().map(|account| sentry_core::User {
                 id: Some(account_hash_in(&data_dir, account)),

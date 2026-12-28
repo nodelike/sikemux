@@ -433,3 +433,57 @@ fn sharp_raster_preserves_thin_vertical_stems_at_1x_and_2x() {
         }
     }
 }
+
+#[test]
+fn org_logos_retries_transient_miss_instead_of_permanently_caching_none() {
+    use sikemux_view::device::{AccountOrg, OrgRole};
+
+    let org = AccountOrg {
+        id: "srv_aae0550a1b664088/org_swishx".into(),
+        name: "SwishX".into(),
+        role: OrgRole::Member,
+        active: true,
+        preview: false,
+        hidden: false,
+        logo: Some("8ca15963-d1ba-4590-892e-db18bce7fac1".into()),
+    };
+    let logo_id = "8ca15963-d1ba-4590-892e-db18bce7fac1";
+    let start = Instant::now();
+    let mut logos = OrgLogos::default();
+
+    assert_eq!(
+        logos.follow_at(std::slice::from_ref(&org), start),
+        vec![logo_id]
+    );
+    // Transient RPC error / missing file on core schedules a retry instead of Ready(None).
+    assert_eq!(
+        logos.retry_later_at(logo_id, start),
+        Some(Duration::from_secs(2))
+    );
+    assert!(
+        logos
+            .follow_at(std::slice::from_ref(&org), start + Duration::from_secs(1))
+            .is_empty(),
+        "must not spin before retry backoff elapses"
+    );
+    assert_eq!(
+        logos.follow_at(std::slice::from_ref(&org), start + Duration::from_secs(2)),
+        vec![logo_id],
+        "must retry after backoff elapses"
+    );
+
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+        4,
+        4,
+        image::Rgba([20, 120, 220, 255]),
+    ))
+    .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+    .unwrap();
+    let image = Arc::new(Image::from_bytes(ImageFormat::Png, png));
+    assert!(logos.finish(logo_id, Some(OrgLogo::new(image))));
+    assert!(logos.logo(&org.id).is_some());
+    assert!(logos
+        .follow_at(&[org], start + Duration::from_secs(120))
+        .is_empty());
+}

@@ -1110,25 +1110,36 @@ impl Workbench {
                 .request_typed::<call::OrgLogo>(OrgLogoParams { logo: logo.clone() });
             cx.spawn(async move |this, cx| {
                 let fetched = asked.await.ok().flatten();
-                let read = match fetched {
-                    Some(picture) => {
+                let decoded = match fetched {
+                    Some(picture) => Some(
                         cx.background_executor()
                             .spawn(async move {
                                 crate::picture::decode(&picture.mime, &picture.data)
                                     .map(crate::picture::OrgLogo::new)
                             })
-                            .await
-                    }
+                            .await,
+                    ),
                     None => None,
                 };
                 let _ = this.update(cx, |bench, cx| {
-                    if cx
-                        .default_global::<crate::picture::OrgLogos>()
-                        .finish(&logo, read)
-                    {
-                        bench
-                            .parts
-                            .redraw_set(PartSet::SIDE | PartSet::STAGE | PartSet::OVER, cx);
+                    let logos = cx.default_global::<crate::picture::OrgLogos>();
+                    match decoded {
+                        Some(read) => {
+                            if logos.finish(&logo, read) {
+                                bench
+                                    .parts
+                                    .redraw_set(PartSet::SIDE | PartSet::STAGE | PartSet::OVER, cx);
+                            }
+                        }
+                        None => {
+                            if let Some(delay) = logos.retry_later(&logo) {
+                                cx.spawn(async move |this, cx| {
+                                    cx.background_executor().timer(delay).await;
+                                    let _ = this.update(cx, |bench, cx| bench.watch_picture(cx));
+                                })
+                                .detach();
+                            }
+                        }
                     }
                 });
             })
