@@ -1715,3 +1715,52 @@ esac
     );
     android.drain();
 }
+
+/// A desktop emulator set to a phone's shape with `wm size` was drawn with its black bars and
+/// squashed into that shape, as the size came from the setting and the picture from the panel.
+#[test]
+fn a_resized_emulator_is_shown_without_its_black_bars() {
+    // Black bars, and in the middle a picture whose bytes tell its own rows and columns.
+    let streamed = |(width, height): (u32, u32), (left, top): (u32, u32)| grpc::Image {
+        width,
+        height,
+        pixels: (0..height)
+            .flat_map(|y| (0..width).map(move |x| (x, y)))
+            .flat_map(|(x, y)| {
+                let inside = x >= left && x < width - left && y >= top && y < height - top;
+                if inside {
+                    [255, (x - left) as u8, (y - top) as u8]
+                } else {
+                    [0; 3]
+                }
+            })
+            .collect::<Vec<u8>>()
+            .into(),
+    };
+    let shown = |image: grpc::Image, panel, size| {
+        let image = image.without_bars(panel, size);
+        let (width, height) = (image.width as usize, image.height as usize);
+        assert_eq!(image.pixels.len(), width * height * 3);
+        let whole = image
+            .pixels
+            .chunks(3)
+            .enumerate()
+            .all(|(at, pixel)| pixel == [255, (at % width) as u8, (at / width) as u8]);
+        assert!(whole, "{width}x{height} still holds bars or lost its place");
+        (width, height)
+    };
+    let (desktop, tall) = ((1920., 1080.), (1080., 2430.));
+    let bars_beside = streamed((192, 108), (72, 0));
+    assert_eq!(shown(bars_beside, desktop, tall), (48, 108));
+    let turned = streamed((108, 192), (0, 72));
+    assert_eq!(shown(turned, desktop, tall), (108, 48));
+    let bars_above = streamed((108, 240), (0, 60));
+    assert_eq!(
+        shown(bars_above, (1080., 2400.), (1080., 1200.)),
+        (108, 120)
+    );
+    let unchanged = streamed((192, 108), (0, 0));
+    assert_eq!(shown(unchanged, desktop, desktop), (192, 108));
+    let other_panel = streamed((100, 100), (0, 0));
+    assert_eq!(shown(other_panel, desktop, tall), (100, 100));
+}
