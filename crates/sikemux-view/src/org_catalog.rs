@@ -248,7 +248,7 @@ impl OrgProjectLink {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PermissionPolicyLock {
-    /// Highest `PermissionMode` allowed (`"default"`, `"auto"`, or `"bypass"`).
+    /// Highest `PermissionMode` allowed (`"workspace-write"`, `"auto"`, or `"bypass"`).
     pub max_mode: sikemux_wire::protocol::PermissionMode,
     /// Permission modes explicitly disabled by org policy or read-only/inactive project role.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

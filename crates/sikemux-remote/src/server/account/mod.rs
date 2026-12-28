@@ -39,7 +39,7 @@ pub use sikemux_calls::account::{JoinedOrg, SeatFoldLink, SignInCode, SignInPage
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -105,6 +105,14 @@ struct Flight {
     done: watch::Receiver<Option<Result<AccountInfo, String>>>,
 }
 
+/// Cached Ed25519 signature verification result for an org's autonomy policy record.
+#[derive(Clone)]
+pub(crate) struct CachedSigVerification {
+    pub(crate) generation: u64,
+    pub(crate) keys: Option<PolicySigningKeys>,
+    pub(crate) outcome: orgs::SigVerification,
+}
+
 pub struct Account {
     /// Who signed in, as the keychain keeps it, once read; the core is the
     /// only one that writes it.
@@ -122,6 +130,10 @@ pub struct Account {
     org_policies: Mutex<Option<HashMap<String, OrgPolicy>>>,
     /// Cached org autonomy policies indexed by org ID (`None` until first load).
     autonomy_policies: Mutex<Option<HashMap<String, OrgAutonomyPolicyRecord>>>,
+    /// Generation bumped whenever autonomy policies, signing keys, or corrupt state mutate.
+    policy_cache_gen: AtomicU64,
+    /// Cached Ed25519 signature verification outcomes per org ID to avoid re-verifying on every view.
+    verified_signatures: Mutex<HashMap<String, CachedSigVerification>>,
     /// Highest verified `policy_version` observed per org to prevent rollback attacks.
     max_policy_versions: Mutex<HashMap<String, u64>>,
     /// Optional runtime/test Ed25519 signing keys for verifying signed org policy envelopes.
@@ -143,6 +155,8 @@ impl Default for Account {
             orgs_policy_corrupt: AtomicBool::new(false),
             org_policies: Mutex::new(None),
             autonomy_policies: Mutex::new(None),
+            policy_cache_gen: AtomicU64::new(0),
+            verified_signatures: Mutex::new(HashMap::new()),
             max_policy_versions: Mutex::new(HashMap::new()),
             policy_signing_keys: Mutex::new(None),
             pending_approval: Mutex::new(None),
@@ -192,6 +206,7 @@ impl Account {
 
     pub fn set_orgs_policy_corrupt(&self, corrupt: bool) {
         self.orgs_policy_corrupt.store(corrupt, Ordering::Release);
+        self.invalidate_policy_sig_cache();
     }
 
     pub fn set_org_policies(&self, policies: HashMap<String, OrgPolicy>) {
@@ -207,14 +222,56 @@ impl Account {
 
     pub fn set_autonomy_policies(&self, policies: HashMap<String, OrgAutonomyPolicyRecord>) {
         *self.autonomy_policies.locked() = Some(policies);
+        self.invalidate_policy_sig_cache();
     }
 
     pub fn set_policy_signing_keys(&self, keys: Option<PolicySigningKeys>) {
         *self.policy_signing_keys.locked() = keys;
+        self.invalidate_policy_sig_cache();
     }
 
     pub fn policy_signing_keys(&self) -> Option<PolicySigningKeys> {
         self.policy_signing_keys.locked().clone()
+    }
+
+    fn invalidate_policy_sig_cache(&self) {
+        self.policy_cache_gen.fetch_add(1, Ordering::AcqRel);
+        self.verified_signatures.locked().clear();
+    }
+
+    pub(crate) fn policy_cache_gen(&self) -> u64 {
+        self.policy_cache_gen.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn cached_sig_verification(
+        &self,
+        org_id: &str,
+        generation: u64,
+        keys: &Option<PolicySigningKeys>,
+    ) -> Option<orgs::SigVerification> {
+        let guard = self.verified_signatures.locked();
+        let entry = guard.get(org_id)?;
+        (entry.generation == generation && entry.keys == *keys).then(|| entry.outcome.clone())
+    }
+
+    pub(crate) fn store_sig_verification(
+        &self,
+        org_id: &str,
+        generation: u64,
+        keys: Option<PolicySigningKeys>,
+        outcome: orgs::SigVerification,
+    ) {
+        if self.policy_cache_gen.load(Ordering::Acquire) != generation {
+            return;
+        }
+        self.verified_signatures.locked().insert(
+            org_id.to_owned(),
+            CachedSigVerification {
+                generation,
+                keys,
+                outcome,
+            },
+        );
     }
 
     pub(crate) fn check_and_record_policy_version(

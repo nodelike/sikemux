@@ -89,14 +89,25 @@ pub(crate) async fn move_agent(core: &Arc<Core>, params: MoveParams) -> CoreResu
     } else if chat {
         core.chats().stop_and_wait(&agent.id).await;
     }
+    let (clamped_mode, _) = super::yolo_policy::enforce_launch_for_project(
+        core,
+        Some(&to.id),
+        &to.path,
+        agent.permission_mode,
+        &agent.provider,
+    );
     let moved = core.workspaces().edit_agent(&agent.id, |moved| {
         moved.project = to.id.clone();
         moved.cwd = to.path;
+        moved.permission_mode = clamped_mode;
         if terminal.is_some() {
             moved.pty_id = None;
         }
     })?;
     follow(core, &agent.id, &to.id, followed)?;
+    if !chat {
+        super::yolo_policy::reconcile_agent_chat(core, &agent.id);
+    }
     if chat {
         let (core, agent_id) = (core.clone(), agent.id.clone());
         // A chat that never ran goes on waiting for the person in its new project.
@@ -122,10 +133,19 @@ fn refile(
     if agent.project == project {
         return Ok(agent.clone());
     }
+    let (clamped_mode, _) = super::yolo_policy::enforce_launch_for_project(
+        core,
+        Some(project),
+        &agent.cwd,
+        agent.permission_mode,
+        &agent.provider,
+    );
     let moved = core.workspaces().edit_agent(&agent.id, |moved| {
         moved.project = project.to_owned();
+        moved.permission_mode = clamped_mode;
     })?;
     follow(core, &agent.id, project, followed)?;
+    super::yolo_policy::reconcile_agent_chat(core, &agent.id);
     Ok(moved)
 }
 

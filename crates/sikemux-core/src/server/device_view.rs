@@ -408,9 +408,12 @@ impl DeviceViewCore for Core {
             project.code_host = code_host;
             project.git = git;
             project.cloning = self.clones().of(&project.id);
-            project.permission_policy =
-                super::yolo_policy::permission_policy_lock(self, Some(&project.id), &project.path);
         }
+        super::yolo_policy::apply_permission_policy_locks(
+            self,
+            &workspace.spaces,
+            &mut workspace.projects,
+        );
         (self.workspaces().reaches).follow(&mut workspace.projects);
         super::browser_profiles::apply_to_projects(
             &preferences.browser_profiles,

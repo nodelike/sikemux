@@ -1420,12 +1420,20 @@ impl Chat {
     }
 
     pub fn set_permission_mode(&self, mode: PermissionMode) {
+        self.sync_permission_mode(mode, true);
+    }
+
+    /// Updates this chat's feed, launch, and workspace agent permission mode. Callers performing
+    /// a batch reconciliation can pass `broadcast_view = false` and emit `What::View` once.
+    pub fn sync_permission_mode(&self, mode: PermissionMode, broadcast_view: bool) {
         self.feed.set_permission_mode(mode);
         self.current.locked().permission_mode = mode;
         if let Some(core) = self.core.upgrade() {
             core.workspaces()
                 .sync_agent_permission_mode(self.agent_id(), mode);
-            core.changed(What::ViewNow);
+            if broadcast_view {
+                core.changed(What::ViewNow);
+            }
         }
     }
 

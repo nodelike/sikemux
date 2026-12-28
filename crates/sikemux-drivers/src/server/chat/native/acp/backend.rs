@@ -438,6 +438,7 @@ impl Acp {
         {
             Ok((reopened, _)) => reopened,
             Err(error) => {
+                // Restore sink delivery so any session-end notice reaches subscribers cleanly.
                 self.driver.sink.loaded();
                 return Err(error);
             }
@@ -858,11 +859,16 @@ impl Backend for Acp {
             return Ok(());
         }
         if self.launch.provider == "hermes"
-            && self.kept.can_load
             && (mode == PermissionMode::Bypass)
                 != (self.launch.permission_mode == PermissionMode::Bypass)
         {
-            return self.relaunch(mode).await;
+            if self.kept.can_load {
+                return self.relaunch(mode).await;
+            }
+            return Err(
+                "Hermes reads HERMES_YOLO_MODE only at process startup and this session cannot reload; restart the chat to change YOLO mode."
+                    .to_owned(),
+            );
         }
         if let Some(mode_id) = permission_mode_id(&self.launch.provider, mode, &self.kept.setup)? {
             self.set_mode(mode_id).await?;

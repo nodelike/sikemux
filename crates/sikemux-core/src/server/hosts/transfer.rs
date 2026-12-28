@@ -542,6 +542,13 @@ pub(super) async fn take_here(core: &Arc<Core>, params: Take, body: Option<Recei
             agents.insert(chat.id, held.id);
             continue;
         }
+        let (mode, _) = super::super::yolo_policy::enforce_launch_for_project(
+            core,
+            Some(&project.id),
+            std::path::Path::new(&to),
+            mode,
+            &chat.provider,
+        );
         let mut draft = Map::new();
         draft.insert("provider".into(), chat.provider.into());
         draft.insert("project".into(), project.id.clone().into());
