@@ -99,7 +99,7 @@ pub(crate) async fn answer_from_client(
                 note: option.as_ref().and(given.answer.clone()),
                 words: if option.is_none() { given.answer } else { None },
                 paths: given.paths,
-                edited_fields: given.edited_fields,
+                edited_fields: given.edited_fields.map(|edits| *edits),
                 ..sikemux_view::calls::AnswerCallParams::default()
             };
             super::person_calls::answer(core, peer, answer_params).await?;
@@ -317,7 +317,7 @@ async fn deliver_taken(core: &Arc<Core>, taken: Vec<TakenAnswer>) -> Result<(), 
                 core,
                 approval,
                 given.choice,
-                given.edited_fields.as_ref(),
+                given.edited_fields.as_deref(),
             )
             .await
             .map(|done| (text, Some(done))),

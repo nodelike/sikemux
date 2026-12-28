@@ -256,7 +256,7 @@ pub(super) async fn deliver(
                     paths: paths.clone(),
                     choice: answer.option.as_ref().and_then(index),
                     answered_by: answered_by.clone(),
-                    edited_fields: edited_fields.clone(),
+                    edited_fields: edited_fields.clone().map(Box::new),
                     ..AnswerParams::default()
                 };
                 match (core.repo_above().questions_answer)(core, params).await {
