@@ -1,0 +1,24 @@
+[
+  {
+    "when": "payment intents",
+    "steps": [
+      {
+        "think": "Checkout still charges through the old charges endpoint. I'll find every caller first.",
+        "perSecond": 80
+      },
+      {
+        "tool": "Search \"charges.create\"",
+        "kind": "search",
+        "result": "src/checkout.ts:42\nsrc/refunds.ts:57\nsrc/receipts.ts:18",
+        "ms": 450
+      },
+      {
+        "say": "Three places still use the old charges API. Checkout and refunds move to payment intents; receipts get a reader for the old charge shape.",
+        "perSecond": 45
+      },
+      {
+        "agy_error": "RESOURCE_EXHAUSTED (code 429): Individual quota reached."
+      }
+    ]
+  }
+]

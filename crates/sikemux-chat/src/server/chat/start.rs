@@ -232,6 +232,7 @@ pub fn begin_worker(
     launch_spec: ChatLaunch,
     lead: &str,
     launcher: Option<String>,
+    notice: Option<Value>,
 ) -> CoreResult<Arc<Chat>> {
     let origin = Origin {
         started_by: Some(lead.to_owned()),
@@ -240,7 +241,7 @@ pub fn begin_worker(
     let starting = Starting {
         waits_for_person: false,
         briefed: true,
-        notice: None,
+        notice,
     };
     start(core, launch_spec, origin, None, starting)
 }
@@ -346,6 +347,42 @@ pub fn start(
     Ok(chat)
 }
 
+/// Starts an isolated untracked chat session (such as an external per-thread A2A coordination
+/// session) without registering it in `workspaces` or loading personal memory / `@Chief` briefs.
+/// Callers must pass only project/org-safe seed context in `brief` and mark `ExternalChatTaint`
+/// on `launch_spec.agent_id` before invoking this function.
+pub fn start_untracked(
+    core: &Arc<Core>,
+    mut launch_spec: ChatLaunch,
+    origin: Origin,
+    brief: Option<String>,
+) -> CoreResult<Arc<Chat>> {
+    (core.chat_above().launching_own_tools)(core, &mut launch_spec);
+    rebind::name_accounts(core, &mut launch_spec);
+    validate(&launch_spec)?;
+    let registry::Inserted {
+        chat,
+        queue,
+        replaced,
+    } = core.chats().insert(core, launch_spec, origin, None)?;
+    if let Some(seed) = brief.filter(|s| !s.trim().is_empty()) {
+        chat.set_brief(Some(seed));
+    }
+    for old in replaced {
+        old.reattach_subscribers();
+    }
+    bring_up(
+        core,
+        &chat,
+        queue,
+        Begin::Start {
+            rebind: None,
+            notice: None,
+        },
+    );
+    Ok(chat)
+}
+
 /// Answers once the chat's session is ready, or says why it never got there.
 pub async fn until_started(core: &Arc<Core>, chat: Arc<Chat>) -> CoreResult<ChatStart> {
     match tokio::time::timeout(START_TIMEOUT, chat.until_ready()).await {
@@ -368,6 +405,12 @@ pub async fn until_started(core: &Arc<Core>, chat: Arc<Chat>) -> CoreResult<Chat
 /// replay for a client to attach.
 pub fn resume(core: &Arc<Core>, record: ChatRecord) {
     let agent_id = record.launch.agent_id.clone();
+    if agent_id.starts_with("a2a-") {
+        eprintln!(
+            "sikemux core: skipped upgrade resume of isolated A2A session {agent_id} (rehydrates on demand with taint)"
+        );
+        return;
+    }
     if let Err(error) = validate(&record.launch) {
         eprintln!("sikemux core: chat {agent_id} was not resumed after the update: {error}");
         return;
@@ -648,6 +691,9 @@ pub fn adopt(
     pipes: [std::os::fd::OwnedFd; 3],
     subscribers: &[Arc<ClientConn>],
 ) -> Result<(), String> {
+    if live.launch.agent_id.starts_with("a2a-") {
+        return Err("isolated A2A sessions are never adopted across upgrade handover".to_owned());
+    }
     validate(&live.current).map_err(|error| error.to_string())?;
     // Known before the tool endpoint is taken up, so the agent's next call is not refused.
     sikemux_agents::callers::started(live.agent.pid, &live.launch.agent_id);

@@ -604,6 +604,7 @@ pub(super) fn agent_row(
             .map(|name| (agent.id.clone(), name)),
         recent: chat.filter(|_| !elsewhere).map(|chat| chat.id.clone()),
         pinned: chat.is_some_and(|chat| chat.pinned),
+        tab: None,
         label: agent.title.clone().into(),
     };
     let (menu_bench, menu_row) = (cx.weak_entity(), agent.clone());

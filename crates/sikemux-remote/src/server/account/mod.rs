@@ -715,8 +715,30 @@ pub async fn start_seat_fold(core: &Core) -> CoreResult<SeatFoldLink> {
     })
 }
 
-pub async fn join_org(core: &Core, token: String) -> CoreResult<JoinedOrg> {
-    let server = core.servers().primary();
+fn resolve_join_server(
+    servers: &super::registry::ServerRegistry,
+    server_origin: Option<&str>,
+) -> CoreResult<Arc<ServerContext>> {
+    let Some(raw) = server_origin else {
+        return Ok(servers
+            .for_origin(sikemux_client::accounts::config::CLOUD_API_ORIGIN)
+            .unwrap_or_else(|| servers.primary()));
+    };
+    let canonical = sikemux_client::accounts::config::canonical_origin(raw)
+        .map_err(|error| CoreError::from(format!("Invalid server URL: {error}")))?;
+    servers.for_origin(&canonical).ok_or_else(|| {
+        CoreError::from(format!(
+            "Server {canonical} is not connected on this host. Add and sign in to it first."
+        ))
+    })
+}
+
+pub async fn join_org(
+    core: &Core,
+    token: String,
+    server_origin: Option<String>,
+) -> CoreResult<JoinedOrg> {
+    let server = resolve_join_server(core.servers(), server_origin.as_deref())?;
     let body = serde_json::to_value(OrgJoin { token })?;
     let org: Org = as_host_on(core, &server, Method::POST, "/v1/orgs/join", Some(body)).await?;
     orgs::refresh_on(core, &server).await;
@@ -915,5 +937,275 @@ mod tests {
         assert!(released(None, true, "user_1"));
         assert!(released(Some("user_2"), true, "user_1"));
         assert!(!released(None, false, "user_1"));
+    }
+
+    #[test]
+    fn join_org_routes_self_hosted_origin_strictly_and_never_falls_back_to_primary() {
+        use super::super::registry::{ServerEntry, ServerRegistry};
+        use sikemux_accounts::auth_config::AuthConfig;
+        use sikemux_client::accounts::config::ServerId;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = ServerRegistry::new(Some(dir.path()), None);
+        let ee_api = "https://api.sikemux.swishx.com";
+        let ee_app = "https://app.sikemux.swishx.com";
+        let ee_id = ServerId::from_origin(ee_api).expect("ee server id");
+        let oidc_cfg: AuthConfig = serde_json::from_value(serde_json::json!({
+            "provider": "oidc",
+            "apiOrigin": ee_api,
+            "appOrigin": ee_app,
+            "serverName": "SwishX",
+            "oidc": {
+                "issuer": "https://login.microsoftonline.com/tenant/v2.0",
+                "authorizeUrl": "https://login.microsoftonline.com/tenant/oauth2/v2.0/authorize",
+                "clientId": "swishx-client",
+                "scopes": ["openid", "profile", "email"],
+                "providerKind": "microsoft",
+                "label": "Microsoft"
+            }
+        }))
+        .expect("oidc auth config");
+        let ee_entry =
+            ServerEntry::from_origin(ee_api, None, Some(&oidc_cfg), false).expect("ee entry");
+        registry.add_or_update(ee_entry, false).expect("add ee");
+        assert!(registry.primary().server_id.is_cloud());
+
+        // None routes to primary (Cloud)
+        let default_ctx = resolve_join_server(&registry, None).expect("default routes to primary");
+        assert_eq!(default_ctx.server_id, ServerId::cloud());
+
+        // Explicit self-hosted API origin routes to EE, NOT Cloud primary
+        let ee_ctx = resolve_join_server(&registry, Some("HTTPS://API.SIKEMUX.SWISHX.COM:443/"))
+            .expect("routes to ee by api_origin");
+        assert_eq!(ee_ctx.server_id, ee_id);
+
+        // Explicit self-hosted app_origin also resolves strictly to EE
+        let ee_app_ctx =
+            resolve_join_server(&registry, Some(ee_app)).expect("routes to ee by app_origin");
+        assert_eq!(ee_app_ctx.server_id, ee_id);
+
+        // Unknown self-hosted origin errors and NEVER falls back to primary
+        let missing = resolve_join_server(&registry, Some("https://other.example.com"));
+        assert!(
+            missing.is_err(),
+            "unknown server must error, not route to primary"
+        );
+
+        // Invalid or empty origin errors and NEVER falls back to primary
+        for bad in [
+            "",
+            "http://api.sikemux.swishx.com",
+            "javascript:alert(1)",
+            "https://user:pass@api.sikemux.swishx.com",
+            "https://api.sikemux.swishx.com/v1/orgs/join",
+        ] {
+            assert!(
+                resolve_join_server(&registry, Some(bad)).is_err(),
+                "invalid origin {bad:?} must error"
+            );
+        }
+    }
+
+    #[test]
+    fn join_org_routes_cloud_invites_to_cloud_even_when_self_hosted_is_primary() {
+        use super::super::registry::{ServerEntry, ServerRegistry};
+        use sikemux_accounts::auth_config::AuthConfig;
+        use sikemux_client::accounts::config::{ServerId, CLOUD_API_ORIGIN};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = ServerRegistry::new(Some(dir.path()), None);
+        let ee_api = "https://api.sikemux.swishx.com";
+        let ee_id = ServerId::from_origin(ee_api).expect("ee server id");
+        let oidc_cfg: AuthConfig = serde_json::from_value(serde_json::json!({
+            "provider": "oidc",
+            "apiOrigin": ee_api,
+            "appOrigin": "https://app.sikemux.swishx.com",
+            "serverName": "SwishX",
+            "oidc": {
+                "issuer": "https://login.microsoftonline.com/tenant/v2.0",
+                "authorizeUrl": "https://login.microsoftonline.com/tenant/oauth2/v2.0/authorize",
+                "clientId": "swishx-client",
+                "scopes": ["openid", "profile", "email"],
+                "providerKind": "microsoft",
+                "label": "Microsoft"
+            }
+        }))
+        .expect("oidc auth config");
+        let ee_entry =
+            ServerEntry::from_origin(ee_api, None, Some(&oidc_cfg), true).expect("ee entry");
+        registry
+            .add_or_update(ee_entry, true)
+            .expect("make ee primary");
+        assert_eq!(registry.primary().server_id, ee_id);
+
+        // Bare Cloud join (server_origin = None) MUST route to Cloud when Cloud is registered,
+        // never leaking the Cloud token to the self-hosted primary server.
+        let bare_ctx = resolve_join_server(&registry, None).expect("routes bare join to cloud");
+        assert_eq!(bare_ctx.server_id, ServerId::cloud());
+
+        // Explicit Cloud origin also routes to Cloud, not the self-hosted primary.
+        let explicit_cloud =
+            resolve_join_server(&registry, Some(CLOUD_API_ORIGIN)).expect("routes explicit cloud");
+        assert_eq!(explicit_cloud.server_id, ServerId::cloud());
+
+        // When Cloud is removed so only the self-hosted server exists, None falls back to primary,
+        // while explicit Cloud origin strictly errors rather than leaking to self-hosted.
+        registry.remove(&ServerId::cloud()).expect("remove cloud");
+        assert_eq!(registry.primary().server_id, ee_id);
+        let sole_ctx =
+            resolve_join_server(&registry, None).expect("falls back to sole primary when no cloud");
+        assert_eq!(sole_ctx.server_id, ee_id);
+        assert!(
+            resolve_join_server(&registry, Some(CLOUD_API_ORIGIN)).is_err(),
+            "explicit Cloud origin must error when Cloud is not connected"
+        );
+    }
+
+    #[tokio::test]
+    async fn self_hosted_origins_save_load_refresh_and_delete_keychain_credentials_alongside_cloud()
+    {
+        use super::super::registry::{ServerContext, ServerEntry};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cloud = ServerContext::cloud_default(Some(dir.path()));
+        let swishx_entry =
+            ServerEntry::from_origin("https://api.sikemux.swishx.com", None, None, false)
+                .expect("swishx entry");
+        let swishx = ServerContext::new(swishx_entry.clone(), Some(dir.path())).expect("swishx");
+        let custom_port_entry =
+            ServerEntry::from_origin("https://api.example.com:8443", None, None, false)
+                .expect("custom port entry");
+        let custom_port =
+            ServerContext::new(custom_port_entry.clone(), Some(dir.path())).expect("custom port");
+        let default_port_entry =
+            ServerEntry::from_origin("https://api.example.com", None, None, false)
+                .expect("default port entry");
+        let default_port =
+            ServerContext::new(default_port_entry, Some(dir.path())).expect("default port");
+
+        // Cloud preserves the exact legacy keychain account key so existing installs never re-auth.
+        let expected_cloud_account = if cfg!(debug_assertions) {
+            "dev"
+        } else {
+            "default"
+        };
+        assert_eq!(cloud.keychain_account(), expected_cloud_account);
+
+        // Self-hosted origins map deterministically and collision-free without disallowed chars.
+        assert_eq!(
+            swishx.keychain_account(),
+            format!("{expected_cloud_account}-{}", swishx.server_id)
+        );
+        assert_eq!(
+            custom_port.keychain_account(),
+            format!("{expected_cloud_account}-{}", custom_port.server_id)
+        );
+        assert_ne!(cloud.keychain_account(), swishx.keychain_account());
+        assert_ne!(swishx.keychain_account(), custom_port.keychain_account());
+        assert_ne!(
+            custom_port.keychain_account(),
+            default_port.keychain_account()
+        );
+        for acct in [
+            cloud.keychain_account(),
+            swishx.keychain_account(),
+            custom_port.keychain_account(),
+            default_port.keychain_account(),
+        ] {
+            assert!(
+                !acct.contains('/'),
+                "keychain account must not contain /: {acct}"
+            );
+        }
+
+        // Save credentials concurrently for Cloud, SwishX, and a non-default port server.
+        keep_saved_on(
+            &cloud,
+            Some(Saved {
+                user_id: "user_cloud123".into(),
+                email: Some("cloud@example.com".into()),
+            }),
+        )
+        .await
+        .expect("save cloud credential");
+        keep_saved_on(
+            &swishx,
+            Some(Saved {
+                user_id: "user_swishx123".into(),
+                email: None,
+            }),
+        )
+        .await
+        .expect("save swishx credential");
+        keep_saved_on(
+            &custom_port,
+            Some(Saved {
+                user_id: "user_port8443".into(),
+                email: Some("ops@example.com".into()),
+            }),
+        )
+        .await
+        .expect("save custom-port credential");
+
+        // Refresh/update SwishX saved metadata (as join_on does after fetch_profile_on).
+        keep_saved_on(
+            &swishx,
+            Some(Saved {
+                user_id: "user_swishx123".into(),
+                email: Some("member@swishx.com".into()),
+            }),
+        )
+        .await
+        .expect("refresh swishx credential");
+
+        // Fresh ServerContext instances (cold in-memory cache, simulating core restart) load each
+        // server's exact credential from sikemux-keychain without cross-server collision.
+        let cloud_reloaded = ServerContext::cloud_default(Some(dir.path()));
+        let swishx_reloaded =
+            ServerContext::new(swishx_entry.clone(), Some(dir.path())).expect("swishx reload");
+        let custom_port_reloaded =
+            ServerContext::new(custom_port_entry.clone(), Some(dir.path())).expect("port reload");
+
+        let loaded_cloud = saved_on(&cloud_reloaded).await.expect("cloud reloaded");
+        assert_eq!(loaded_cloud.user_id, "user_cloud123");
+        assert_eq!(loaded_cloud.email.as_deref(), Some("cloud@example.com"));
+
+        let loaded_swishx = saved_on(&swishx_reloaded).await.expect("swishx reloaded");
+        assert_eq!(loaded_swishx.user_id, "user_swishx123");
+        assert_eq!(loaded_swishx.email.as_deref(), Some("member@swishx.com"));
+
+        let loaded_port = saved_on(&custom_port_reloaded)
+            .await
+            .expect("custom port reloaded");
+        assert_eq!(loaded_port.user_id, "user_port8443");
+        assert_eq!(loaded_port.email.as_deref(), Some("ops@example.com"));
+
+        // Deleting SwishX removes only SwishX; Cloud and custom-port remain intact.
+        keep_saved_on(&swishx_reloaded, None)
+            .await
+            .expect("delete swishx credential");
+        let swishx_after_delete =
+            ServerContext::new(swishx_entry, Some(dir.path())).expect("swishx post-delete");
+        assert!(saved_on(&swishx_after_delete).await.is_none());
+
+        let cloud_still_there = ServerContext::cloud_default(Some(dir.path()));
+        assert_eq!(
+            saved_on(&cloud_still_there).await.map(|s| s.user_id),
+            Some("user_cloud123".into())
+        );
+        let port_still_there =
+            ServerContext::new(custom_port_entry, Some(dir.path())).expect("port post-delete");
+        assert_eq!(
+            saved_on(&port_still_there).await.map(|s| s.user_id),
+            Some("user_port8443".into())
+        );
+
+        // Clean up remaining test entries from the test keychain service.
+        keep_saved_on(&cloud_still_there, None)
+            .await
+            .expect("cleanup cloud");
+        keep_saved_on(&port_still_there, None)
+            .await
+            .expect("cleanup custom port");
     }
 }

@@ -23,6 +23,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -32,7 +33,14 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, join, relative, resolve } from "node:path";
+import {
+  basename,
+  isAbsolute,
+  join,
+  parse,
+  relative,
+  resolve,
+} from "node:path";
 import { parseArgs } from "node:util";
 
 import { stopProcessTree } from "./dev-process.mjs";
@@ -157,7 +165,52 @@ const tryGit = (cwd, ...args) => {
 };
 const store = resolve(here, git(here, "rev-parse", "--git-common-dir"));
 const commit = git(here, "rev-parse", "--verify", `${wanted}^{commit}`);
-const home = join(homedir(), "Library/Caches/com.nodelike.sikemux/shots");
+function resolveShotsHome() {
+  const raw = process.env.SIKEMUX_SHOTS_HOME?.trim();
+  if (!raw) {
+    return join(homedir(), "Library/Caches/com.nodelike.sikemux/shots");
+  }
+  if (!isAbsolute(raw)) {
+    console.error(
+      `invalid SIKEMUX_SHOTS_HOME (must be an absolute path): ${raw}`,
+    );
+    process.exit(2);
+  }
+  const normalized = resolve(raw);
+  const fsRoot = parse(normalized).root;
+  const userHome = resolve(homedir());
+  if (normalized === fsRoot || normalized === userHome) {
+    console.error(
+      `invalid SIKEMUX_SHOTS_HOME (refusing unsafe root): ${normalized}`,
+    );
+    process.exit(2);
+  }
+  try {
+    const st = lstatSync(normalized);
+    if (st.isSymbolicLink()) {
+      console.error(
+        `invalid SIKEMUX_SHOTS_HOME (must not be a symlink): ${normalized}`,
+      );
+      process.exit(2);
+    }
+    if (!st.isDirectory()) {
+      console.error(
+        `invalid SIKEMUX_SHOTS_HOME (must be a directory): ${normalized}`,
+      );
+      process.exit(2);
+    }
+  } catch (err) {
+    if (err?.code !== "ENOENT") {
+      console.error(
+        `invalid SIKEMUX_SHOTS_HOME (${err?.message ?? err}): ${normalized}`,
+      );
+      process.exit(2);
+    }
+  }
+  return normalized;
+}
+
+const home = resolveShotsHome();
 const buildsRoot = join(home, "builds");
 const captureCheckout = join(home, "capture");
 const kept = join(home, "last", platform);

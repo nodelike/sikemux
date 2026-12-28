@@ -234,6 +234,301 @@ pub(crate) struct UploadOffer {
     pub(crate) cross_origin_frame: bool,
 }
 
+/// Per-tab navigation and redirect policy enforced synchronously inside `TabListener::may_load`
+/// (macOS WebKit `decidePolicyForNavigationAction`, Linux WebKitGTK, Windows WebView2) and
+/// `TabListener::new_window`. Prevents tainted tabs from being bounced via HTTP 3xx, meta-refresh,
+/// or JS redirects to attacker hosts, HTTP downgrades, or cloud metadata / private IP SSRF targets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TabRedirectPolicy {
+    pub(crate) https_only: bool,
+    pub(crate) block_all_external: bool,
+    pub(crate) allowed_hosts: Vec<String>,
+    pub(crate) block_private_ips: bool,
+    pub(crate) max_query_or_fragment_len: Option<usize>,
+}
+
+impl TabRedirectPolicy {
+    pub(crate) fn from_internal_param(value: &serde_json::Value) -> Option<Self> {
+        let obj = value.as_object()?;
+        let https_only = obj
+            .get("httpsOnly")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let block_all_external = obj
+            .get("blockAllExternal")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let allowed_hosts = obj
+            .get("allowedHosts")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let block_private_ips = obj
+            .get("blockPrivateIps")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        let max_query_or_fragment_len = obj
+            .get("maxQueryOrFragmentLen")
+            .and_then(serde_json::Value::as_u64)
+            .map(|n| n as usize);
+        Some(Self {
+            https_only,
+            block_all_external,
+            allowed_hosts,
+            block_private_ips,
+            max_query_or_fragment_len,
+        })
+    }
+
+    pub(crate) fn to_internal_param(&self) -> serde_json::Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("httpsOnly".to_owned(), serde_json::json!(self.https_only));
+        obj.insert(
+            "blockAllExternal".to_owned(),
+            serde_json::json!(self.block_all_external),
+        );
+        obj.insert(
+            "allowedHosts".to_owned(),
+            serde_json::json!(self.allowed_hosts),
+        );
+        obj.insert(
+            "blockPrivateIps".to_owned(),
+            serde_json::json!(self.block_private_ips),
+        );
+        if let Some(max_len) = self.max_query_or_fragment_len {
+            obj.insert(
+                "maxQueryOrFragmentLen".to_owned(),
+                serde_json::json!(max_len),
+            );
+        }
+        serde_json::Value::Object(obj)
+    }
+
+    /// Combines two policies without ever weakening either: the stricter flag wins on every
+    /// dimension and non-empty host allowlists intersect (failing closed to `block_all_external`
+    /// when disjoint).
+    pub(crate) fn combine_strictest(&self, other: &Self) -> Self {
+        let https_only = self.https_only || other.https_only;
+        let mut block_all_external = self.block_all_external || other.block_all_external;
+        let block_private_ips = self.block_private_ips || other.block_private_ips;
+        let max_query_or_fragment_len = match (
+            self.max_query_or_fragment_len,
+            other.max_query_or_fragment_len,
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        let allowed_hosts = if self.allowed_hosts.is_empty() {
+            other.allowed_hosts.clone()
+        } else if other.allowed_hosts.is_empty() {
+            self.allowed_hosts.clone()
+        } else {
+            let mut merged = Vec::new();
+            for host in &self.allowed_hosts {
+                if other
+                    .allowed_hosts
+                    .iter()
+                    .any(|candidate| redirect_host_matches(candidate, host))
+                    && !merged.contains(host)
+                {
+                    merged.push(host.clone());
+                }
+            }
+            for host in &other.allowed_hosts {
+                if self
+                    .allowed_hosts
+                    .iter()
+                    .any(|candidate| redirect_host_matches(candidate, host))
+                    && !merged.contains(host)
+                {
+                    merged.push(host.clone());
+                }
+            }
+            if merged.is_empty() {
+                block_all_external = true;
+            }
+            merged
+        };
+        Self {
+            https_only,
+            block_all_external,
+            allowed_hosts,
+            block_private_ips,
+            max_query_or_fragment_len,
+        }
+    }
+
+    pub(crate) fn allows(&self, url: &Url) -> bool {
+        match url.scheme() {
+            "about" => return matches!(url.path(), "blank" | "srcdoc"),
+            "blob" => {
+                return Url::parse(url.path()).is_ok_and(|inner| self.allows(&inner));
+            }
+            "data" => return !self.https_only,
+            "http" | "https" => {}
+            _ => return false,
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return false;
+        }
+        let Some(host_str) = url.host_str() else {
+            return false;
+        };
+        let host = host_str
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if is_cloud_metadata_host(&host) {
+            return false;
+        }
+        let is_plain_loopback = host == "localhost"
+            || host.ends_with(".localhost")
+            || host == "127.0.0.1"
+            || host == "::1";
+        let allow_loopback = !self.https_only && is_plain_loopback;
+        if self.block_private_ips
+            && !allow_loopback
+            && (is_plain_loopback || is_blocked_private_or_special_host(url))
+        {
+            return false;
+        }
+        if self.block_all_external && !allow_loopback {
+            return false;
+        }
+        if self.https_only {
+            if url.scheme() != "https" || url.port().is_some_and(|port| port != 443) {
+                return false;
+            }
+            if !matches!(url.host(), Some(url::Host::Domain(_))) {
+                return false;
+            }
+        }
+        if !self.allowed_hosts.is_empty() && !allow_loopback {
+            let matched = self
+                .allowed_hosts
+                .iter()
+                .any(|allowed| redirect_host_matches(allowed, &host));
+            if !matched {
+                return false;
+            }
+        }
+        if let Some(max_len) = self.max_query_or_fragment_len {
+            if url.query().is_some_and(|q| q.len() > max_len)
+                || url.fragment().is_some_and(|f| f.len() > max_len)
+            {
+                return false;
+            }
+            if url.query_pairs().any(|(_, v)| {
+                let lower = v.trim().to_ascii_lowercase();
+                lower.starts_with("http://")
+                    || lower.starts_with("https://")
+                    || lower.starts_with("//")
+                    || lower.contains("://")
+            }) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn redirect_host_matches(allowed: &str, target: &str) -> bool {
+    let allowed = allowed.trim().trim_end_matches('.').to_ascii_lowercase();
+    let target = target.trim().trim_end_matches('.').to_ascii_lowercase();
+    if allowed.is_empty() || target.is_empty() {
+        return false;
+    }
+    if let Some(suffix) = allowed.strip_prefix("*.") {
+        return !suffix.is_empty() && (target == suffix || target.ends_with(&format!(".{suffix}")));
+    }
+    let bare = allowed
+        .strip_prefix("www.")
+        .filter(|tail| tail.contains('.'))
+        .unwrap_or(&allowed);
+    target == bare || target.strip_prefix("www.").is_some_and(|rest| rest == bare)
+}
+
+pub(crate) fn is_cloud_metadata_host(host: &str) -> bool {
+    let clean = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+        let v4 = match ip {
+            std::net::IpAddr::V4(v4) => Some(v4),
+            std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+        };
+        if let Some(v4) = v4 {
+            if matches!(
+                v4.octets(),
+                [169, 254, 169, 254] | [169, 254, 170, 2] | [100, 100, 100, 200]
+            ) {
+                return true;
+            }
+        }
+        if let std::net::IpAddr::V6(v6) = ip {
+            if v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
+                return true;
+            }
+        }
+    }
+    matches!(
+        clean.as_str(),
+        "169.254.169.254"
+            | "169.254.170.2"
+            | "100.100.100.200"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "metadata"
+            | "fd00:ec2::254"
+    )
+}
+
+fn is_blocked_private_or_special_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => {
+            ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+                || ip.is_multicast()
+                || (ip.octets()[0] == 100 && (ip.octets()[1] & 0b1100_0000) == 64)
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                v4.is_private()
+                    || v4.is_loopback()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+                    || v4.is_multicast()
+                    || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+            } else {
+                ip.is_loopback()
+                    || ip.is_unspecified()
+                    || ip.is_multicast()
+                    || (ip.segments()[0] & 0xfe00) == 0xfc00
+                    || (ip.segments()[0] & 0xffc0) == 0xfe80
+            }
+        }
+        Some(url::Host::Domain(domain)) => is_cloud_metadata_host(domain),
+        None => true,
+    }
+}
+
 /// What the engine has told about one tab, which goes when the tab closes.
 #[derive(Default)]
 pub(crate) struct TabFacts {
@@ -247,8 +542,17 @@ pub(crate) struct TabFacts {
     pub(crate) load_seq: u64,
     pub(crate) next_staged_upload: u64,
     pub(crate) staged_uploads: Vec<RetainedStagedUpload>,
-    /// Sensitive strings blind-filled from Vault into this tab; scrubbed from all agent readbacks.
-    pub(crate) blind_secrets: Vec<String>,
+    /// Sensitive strings blind-filled from Vault or finalized submitted passwords in this tab
+    /// (pre-expanded, sorted longest-first); scrubbed from agent readbacks and zeroized on drop.
+    pub(crate) blind_secrets: Vec<zeroize::Zeroizing<String>>,
+    /// Single live password currently being typed in this tab (replaced on each keystroke,
+    /// cleared on blur/submit/navigation); prevents incremental prefix pollution.
+    pub(crate) active_typing_secret: Option<zeroize::Zeroizing<String>>,
+    /// The mark of the latest agent call that can change this tab's fields. A call that only
+    /// watches the page (a plain `browser.wait`) leaves it empty.
+    pub(crate) agent_input: Option<u64>,
+    /// Optional redirect/navigation policy enforced inside `TabListener::may_load` and `new_window`.
+    pub(crate) redirect_policy: Option<TabRedirectPolicy>,
 }
 
 pub struct BrowserManager {
@@ -266,6 +570,7 @@ pub struct BrowserManager {
     pub(crate) icons: Mutex<favicon::IconCache>,
     pub(crate) history: history::History,
     pub(crate) tabs: Mutex<HashMap<String, TabFacts>>,
+    pub(crate) login: crate::login::LoginCaptureStore,
     pub(crate) local_files: local_files::LocalFiles,
     pub(crate) recordings: Mutex<HashMap<String, recording::Session>>,
     pub(crate) streams: crate::stream::StreamRegistry,
@@ -307,6 +612,7 @@ impl BrowserManager {
             icons: Mutex::default(),
             history: history::History::default(),
             tabs: Mutex::default(),
+            login: crate::login::LoginCaptureStore::default(),
             local_files: local_files::LocalFiles::default(),
             recordings: Mutex::default(),
             streams: crate::stream::StreamRegistry::default(),
@@ -348,6 +654,8 @@ impl BrowserManager {
         no_tabs && self.takeover_pins.locked().is_empty() && !self.streams.has_active()
     }
 
+    /// Stores already-expanded redaction tokens (e.g. from Vault's `redaction_tokens`) without
+    /// double-encoding them.
     pub(crate) fn record_blind_secrets(&self, tab_id: &str, tokens: &[String]) {
         if tokens.is_empty() {
             return;
@@ -355,17 +663,113 @@ impl BrowserManager {
         let mut tabs = self.tabs.locked();
         let secrets = &mut tabs.entry(tab_id.to_owned()).or_default().blind_secrets;
         for token in tokens {
-            let trimmed = token.trim();
-            if trimmed.chars().count() >= 3 && !secrets.iter().any(|existing| existing == trimmed) {
-                secrets.push(trimmed.to_owned());
+            if token.is_empty() {
+                continue;
+            }
+            if !secrets.iter().any(|existing| existing.as_str() == token) {
+                secrets.push(zeroize::Zeroizing::new(token.clone()));
             }
         }
-        secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        secrets.sort_by(|a, b| {
+            b.len()
+                .cmp(&a.len())
+                .then_with(|| a.as_str().cmp(b.as_str()))
+        });
     }
 
+    /// Expands raw secret values once and records their encoded variants into `blind_secrets`.
+    pub(crate) fn record_raw_blind_secrets(&self, tab_id: &str, raw_secrets: &[String]) {
+        if raw_secrets.is_empty() {
+            return;
+        }
+        let mut tabs = self.tabs.locked();
+        let secrets = &mut tabs.entry(tab_id.to_owned()).or_default().blind_secrets;
+        for raw in raw_secrets {
+            for variant in crate::tools::expand_secret_variants(raw) {
+                if !secrets.iter().any(|existing| existing.as_str() == variant) {
+                    secrets.push(zeroize::Zeroizing::new(variant));
+                }
+            }
+        }
+        secrets.sort_by(|a, b| {
+            b.len()
+                .cmp(&a.len())
+                .then_with(|| a.as_str().cmp(b.as_str()))
+        });
+    }
+
+    fn record_blind_secrets_zeroized(&self, tab_id: &str, tokens: &[zeroize::Zeroizing<String>]) {
+        if tokens.is_empty() {
+            return;
+        }
+        let mut tabs = self.tabs.locked();
+        let secrets = &mut tabs.entry(tab_id.to_owned()).or_default().blind_secrets;
+        for token in tokens {
+            for variant in crate::tools::expand_secret_variants(token.as_str()) {
+                if !secrets.iter().any(|existing| existing.as_str() == variant) {
+                    secrets.push(zeroize::Zeroizing::new(variant));
+                }
+            }
+        }
+        secrets.sort_by(|a, b| {
+            b.len()
+                .cmp(&a.len())
+                .then_with(|| a.as_str().cmp(b.as_str()))
+        });
+    }
+
+    pub(crate) fn set_active_typing_secret(
+        &self,
+        tab_id: &str,
+        secret: Option<zeroize::Zeroizing<String>>,
+    ) {
+        let mut tabs = self.tabs.locked();
+        match secret {
+            Some(value) => {
+                tabs.entry(tab_id.to_owned())
+                    .or_default()
+                    .active_typing_secret = Some(value);
+            }
+            None => {
+                if let Some(facts) = tabs.get_mut(tab_id) {
+                    facts.active_typing_secret = None;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn mark_agent_input(&self, tab_id: &str, mark: u64) {
+        self.tabs
+            .locked()
+            .entry(tab_id.to_owned())
+            .or_default()
+            .agent_input = Some(mark);
+    }
+
+    pub(crate) fn release_agent_input(&self, marks: &[(String, u64)]) {
+        let mut tabs = self.tabs.locked();
+        for (tab, mark) in marks {
+            if let Some(facts) = tabs.get_mut(tab) {
+                if facts.agent_input == Some(*mark) {
+                    facts.agent_input = None;
+                }
+            }
+        }
+    }
+
+    /// True while an agent call that can change `tab_id`'s fields is running or just ended.
+    pub(crate) fn is_tab_agent_input(&self, tab_id: &str) -> bool {
+        self.tabs
+            .locked()
+            .get(tab_id)
+            .is_some_and(|facts| facts.agent_input.is_some())
+    }
+
+    /// Returns pre-expanded, longest-first deduplicated redaction tokens for `tab_id` (or all
+    /// tabs on `agent_id`'s desk when `tab_id` is `None`).
     pub(crate) fn blind_secrets_for(&self, agent_id: &str, tab_id: Option<&str>) -> Vec<String> {
         let mut out = Vec::new();
-        let tab_ids: Vec<String> = match tab_id {
+        let mut tab_ids: Vec<String> = match tab_id {
             Some(id) => vec![id.to_owned()],
             None => self
                 .agents
@@ -374,15 +778,221 @@ impl BrowserManager {
                 .map(|agent| agent.strip.pages.keys().cloned().collect())
                 .unwrap_or_default(),
         };
+        if tab_id.is_none() {
+            let projected = self
+                .tab_display_desk
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (projected_tab, desk) in projected.iter() {
+                if desk == agent_id && !tab_ids.iter().any(|id| id == projected_tab) {
+                    tab_ids.push(projected_tab.clone());
+                }
+            }
+        }
         let tabs = self.tabs.locked();
         for id in tab_ids {
             if let Some(facts) = tabs.get(&id) {
-                out.extend(facts.blind_secrets.iter().cloned());
+                out.extend(facts.blind_secrets.iter().map(|s| s.as_str().to_owned()));
+                if let Some(active) = facts.active_typing_secret.as_ref() {
+                    out.extend(crate::tools::expand_secret_variants(active.as_str()));
+                }
             }
         }
-        out.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        out.dedup();
+        sikemux_base::redact::sort_and_dedup(&mut out);
         out
+    }
+
+    /// Pending "Save login to Vault" offer metadata for `tab_id` (never includes the password).
+    pub fn pending_login_offer(&self, tab_id: &str) -> Option<crate::LoginOfferMeta> {
+        self.login.pending_offer(tab_id, std::time::Instant::now())
+    }
+
+    /// Host-only password reveal for the Save popover eye button or Save/Update RPC.
+    pub fn reveal_pending_login_password(
+        &self,
+        tab_id: &str,
+        offer_id: &str,
+    ) -> Option<zeroize::Zeroizing<String>> {
+        self.login
+            .reveal_password(tab_id, offer_id, std::time::Instant::now())
+    }
+
+    /// Immediately wipes any pending login offer for `tab_id` ("Not now" / "Never").
+    pub fn dismiss_pending_login_offer(&self, tab_id: &str, offer_id: Option<&str>) {
+        let actions = self.login.dismiss_offer(tab_id, offer_id);
+        self.apply_login_actions(tab_id, actions);
+    }
+
+    /// Immediately wipes the pending login offer once Vault confirms Save/Update.
+    pub fn complete_pending_login_offer(&self, tab_id: &str, offer_id: &str) {
+        let actions = self.login.complete_offer(tab_id, offer_id);
+        self.apply_login_actions(tab_id, actions);
+    }
+
+    /// The tabs whose page wears the app's save-login card, so Escape in the page reaches it.
+    pub fn set_login_cards(&self, tabs: std::collections::HashSet<String>) {
+        crate::login::set_cards_shown(tabs);
+    }
+
+    /// Puts a login offer on `tab_id` without a sign-in, for the film's staged shots.
+    #[cfg(feature = "stage")]
+    pub fn stage_login_offer(
+        &self,
+        tab_id: &str,
+        site: &str,
+        title: &str,
+        username: &str,
+        password: &str,
+    ) {
+        let actions = self.login.stage_offer(
+            tab_id,
+            site,
+            title,
+            username,
+            zeroize::Zeroizing::new(password.to_owned()),
+            std::time::Instant::now(),
+        );
+        self.apply_login_actions(tab_id, actions);
+    }
+
+    /// True while the person is actively typing a password in `tab_id`.
+    pub fn is_signing_in(&self, tab_id: &str) -> bool {
+        self.login.is_signing_in(tab_id, std::time::Instant::now())
+    }
+
+    pub(crate) fn guard_signing_in(&self, tab_id: &str) -> Result<(), String> {
+        if self.is_signing_in(tab_id) {
+            return Err(
+                "the person is typing a password in this tab; wait until sign-in finishes or use another tab"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn drop_login_capture_for_agent_action(&self, tab_id: &str) {
+        let actions = self
+            .login
+            .on_agent_action(tab_id, std::time::Instant::now());
+        self.apply_login_actions(tab_id, actions);
+    }
+
+    pub(crate) fn handle_login_message(
+        &self,
+        owner_agent_id: &str,
+        tab_id: &str,
+        frame_url: String,
+        is_main_frame: bool,
+        is_private: bool,
+        payload_json: &str,
+    ) {
+        let Ok(payload) = serde_json::from_str::<crate::login::LoginScriptPayload>(payload_json)
+        else {
+            return;
+        };
+        let (page_url, page_title) = self
+            .page(owner_agent_id, tab_id)
+            .map(|page| (page.url, page.title))
+            .unwrap_or_default();
+        let ctx = crate::login::LoginFrameContext {
+            tab_id: tab_id.to_owned(),
+            owner_agent_id: owner_agent_id.to_owned(),
+            frame_url,
+            page_url,
+            page_title,
+            is_main_frame,
+            is_private,
+        };
+        let last_human_key = crate::person::last_typed_at(tab_id);
+        let agent_acting = self.is_tab_agent_input(tab_id);
+        let actions = self.login.handle_message(
+            &ctx,
+            payload,
+            last_human_key,
+            agent_acting,
+            std::time::Instant::now(),
+        );
+        self.apply_login_actions(tab_id, actions);
+    }
+
+    pub(crate) fn login_on_load(&self, tab_id: &str, started: bool, url: &str) {
+        let actions = self
+            .login
+            .on_page_load(tab_id, started, url, std::time::Instant::now());
+        self.apply_login_actions(tab_id, actions);
+    }
+
+    pub(crate) fn login_on_moved(&self, tab_id: &str, url: &str) {
+        let actions = self.login.on_moved(tab_id, url, std::time::Instant::now());
+        self.apply_login_actions(tab_id, actions);
+    }
+
+    pub(crate) fn login_on_response(&self, tab_id: &str, status: Option<u16>) {
+        let actions = self.login.on_http_response(tab_id, status);
+        self.apply_login_actions(tab_id, actions);
+    }
+
+    pub(crate) fn login_on_crashed(&self, tab_id: &str) {
+        let actions = self.login.on_tab_closed_or_crashed(tab_id);
+        self.apply_login_actions(tab_id, actions);
+    }
+
+    pub(crate) fn login_on_tab_closed(&self, tab_id: &str, desk_hint: Option<&str>) {
+        let actions = self.login.on_tab_closed_or_crashed(tab_id);
+        if let Some(offer) = actions.offer_changed {
+            if let Some(desk) = desk_hint {
+                self.host.login_offer_changed(desk, tab_id, offer);
+            }
+        }
+    }
+
+    fn apply_login_actions(&self, tab_id: &str, actions: crate::login::LoginActions) {
+        if let Some(active_secret) = actions.active_typing_secret {
+            self.set_active_typing_secret(tab_id, active_secret);
+        }
+        if !actions.blind_secrets.is_empty() {
+            self.record_blind_secrets_zeroized(tab_id, &actions.blind_secrets);
+        }
+        if let Some(settle_gen) = actions.schedule_spa_settle {
+            if let Some(manager) = self.this() {
+                let tab = tab_id.to_owned();
+                let weak = Arc::downgrade(&manager);
+                let _ = crate::try_spawn(async move {
+                    tokio::time::sleep(crate::login::SPA_SETTLE).await;
+                    let Some(manager) = weak.upgrade() else {
+                        return;
+                    };
+                    let next = manager.login.complete_spa_settle(
+                        &tab,
+                        settle_gen,
+                        std::time::Instant::now(),
+                    );
+                    manager.apply_login_actions(&tab, next);
+                });
+            }
+        }
+        if let Some(offer_id) = actions.schedule_offer_expiry {
+            if let Some(manager) = self.this() {
+                let tab = tab_id.to_owned();
+                let weak = Arc::downgrade(&manager);
+                let _ = crate::try_spawn(async move {
+                    tokio::time::sleep(crate::login::OFFER_TTL).await;
+                    let Some(manager) = weak.upgrade() else {
+                        return;
+                    };
+                    let next =
+                        manager
+                            .login
+                            .expire_offer(&tab, &offer_id, std::time::Instant::now());
+                    manager.apply_login_actions(&tab, next);
+                });
+            }
+        }
+        if let Some(offer) = actions.offer_changed {
+            if let Some(desk) = self.display_desk(tab_id).or_else(|| self.owner_of(tab_id)) {
+                self.host.login_offer_changed(&desk, tab_id, offer);
+            }
+        }
     }
 
     /// Tells the engine whether `window`'s frames are seen. A window that is covered,
@@ -511,6 +1121,9 @@ pub(crate) fn validate_url(url: &str) -> BrowserResult<()> {
 /// `about:srcdoc`, `blob:` and `data:` documents, which take the page's origin
 /// or none at all, never the app's.
 pub(crate) fn tab_may_load(url: &Url) -> bool {
+    if url.host_str().is_some_and(is_cloud_metadata_host) {
+        return false;
+    }
     match url.scheme() {
         "http" | "https" | "data" => true,
         "about" => matches!(url.path(), "blank" | "srcdoc"),
@@ -518,6 +1131,46 @@ pub(crate) fn tab_may_load(url: &Url) -> bool {
             Url::parse(url.path()).is_ok_and(|inner| matches!(inner.scheme(), "http" | "https"))
         }
         _ => false,
+    }
+}
+
+impl BrowserManager {
+    pub(crate) fn set_tab_redirect_policy(&self, tab_id: &str, policy: Option<TabRedirectPolicy>) {
+        let mut tabs = self.tabs.locked();
+        tabs.entry(tab_id.to_owned()).or_default().redirect_policy = policy;
+    }
+
+    pub(crate) fn preserve_or_tighten_tab_redirect_policy(
+        &self,
+        tab_id: &str,
+        incoming: Option<TabRedirectPolicy>,
+    ) {
+        let Some(inc) = incoming else {
+            return;
+        };
+        let mut tabs = self.tabs.locked();
+        let slot = &mut tabs.entry(tab_id.to_owned()).or_default().redirect_policy;
+        *slot = Some(match slot.as_ref() {
+            Some(existing) => existing.combine_strictest(&inc),
+            None => inc,
+        });
+    }
+
+    pub(crate) fn tab_redirect_policy(&self, tab_id: &str) -> Option<TabRedirectPolicy> {
+        self.tabs
+            .locked()
+            .get(tab_id)
+            .and_then(|facts| facts.redirect_policy.clone())
+    }
+
+    pub(crate) fn tab_may_load_url(&self, tab_id: &str, url: &Url) -> bool {
+        if !tab_may_load(url) {
+            return false;
+        }
+        if let Some(policy) = self.tab_redirect_policy(tab_id) {
+            return policy.allows(url);
+        }
+        true
     }
 }
 

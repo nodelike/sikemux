@@ -22,14 +22,19 @@ pub(crate) fn typed_in(tab_id: &str) {
     typed.push((tab_id.to_owned(), now));
 }
 
-/// How long ago the person typed in the tab, if they did lately.
-pub(crate) fn typed_lately(tab_id: &str) -> Option<Duration> {
+/// When the person last typed in the tab via a real OS key event, if recently.
+pub(crate) fn last_typed_at(tab_id: &str) -> Option<Instant> {
     TYPED
         .locked()
         .iter()
         .find(|(id, _)| id == tab_id)
-        .map(|(_, at)| at.elapsed())
-        .filter(|ago| *ago < RECENT)
+        .map(|(_, at)| *at)
+        .filter(|at| at.elapsed() < RECENT)
+}
+
+/// How long ago the person typed in the tab, if they did lately.
+pub(crate) fn typed_lately(tab_id: &str) -> Option<Duration> {
+    last_typed_at(tab_id).map(|at| at.elapsed())
 }
 
 /// Refuses to move a tab the person typed in lately.

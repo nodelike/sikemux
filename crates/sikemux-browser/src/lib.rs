@@ -18,6 +18,7 @@ mod layout;
 #[cfg(target_os = "linux")]
 mod linux;
 pub mod local_files;
+pub mod login;
 #[cfg(target_os = "macos")]
 pub mod macos;
 mod manager;
@@ -53,6 +54,7 @@ pub use linux::choose_page_rendering;
 pub use linux::create_headless_parent_window;
 #[cfg(target_os = "linux")]
 pub use linux::page::give_keyboard_back;
+pub use login::LoginOfferMeta;
 pub use manager::{ArtifactOpen, ArtifactOutcome, BrowserManager};
 pub use quote::QuoteLook;
 pub use strip::TabPage;
@@ -90,6 +92,9 @@ pub static RECORDER_SCRIPT: &str = include_str!("recorder.js");
 /// The agents' helpers, run in a world of their own beside the page.
 pub static PAGE_SCRIPT: &str = include_str!("page.js");
 pub static RECORDS_SCRIPT: &str = include_str!("records.js");
+/// Runs in the isolated helper world across every frame to capture human logins
+/// for "Save login to Vault" and hide typed passwords from browser_network.
+pub static LOGIN_SCRIPT: &str = include_str!("login.js");
 /// Called with whether the page an agent works in is told it has focus.
 pub(crate) static PAGE_FOCUS_SCRIPT: &str = include_str!("page_focus.js");
 /// Called with how much room a page leaves at its end for what the app draws over it.
@@ -503,4 +508,13 @@ pub trait TabEvents: Send + Sync + 'static {
     }
     /// Local files dropped onto this tab's page that the page itself did not consume.
     fn dropped_files(&self, _paths: Vec<PathBuf>) {}
+    /// Private helper-world login-capture message carrying natively read frame metadata.
+    fn login_message(
+        &self,
+        _frame_url: String,
+        _is_main_frame: bool,
+        _is_private: bool,
+        _payload_json: zeroize::Zeroizing<String>,
+    ) {
+    }
 }

@@ -1,0 +1,10 @@
+[
+  {
+    "when": "product page cache",
+    "steps": [
+      { "say": "I drew both stores side by side.", "perSecond": 40 },
+      { "tool": "mcp__sikemux-tools__page_show", "call": "page.show", "input": { "path": "notes/latency.html", "title": "Redis or SQLite for the cache" }, "ms": 400 },
+      { "tool": "mcp__sikemux-tools__ask", "call": "agent.ask", "input": { "kind": "taste", "title": "Product page cache", "question": "Which store should the product pages read from? Three app servers build the same pages today, and a price change takes a minute to show. The page falls back to the database when the cache is down.\n\n**Pick:** Redis, because one cleared key updates every server.\n**Against:** It is one more thing to watch at night.", "page": "$page", "choices": [{ "label": "Redis", "detail": "Shared by all three servers and already running in staging." }, { "label": "SQLite", "detail": "Nothing new to run, but each server's copy is cleared by hand." }, { "label": "No cache yet", "detail": "Keeps today's one-minute delay until the sale is over." }], "pick": "Redis" }, "ms": 400 }
+    ]
+  }
+]

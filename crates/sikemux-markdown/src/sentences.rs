@@ -23,6 +23,48 @@ enum Piece {
     Marked,
 }
 
+/// Where the first sentence of `line` ends when another sentence follows it, outside inline code.
+pub fn first_sentence_end(line: &str) -> Option<usize> {
+    let mut in_code = false;
+    for (at, ch) in line.char_indices() {
+        match ch {
+            '`' => in_code = !in_code,
+            '.' | '?' | '!' if !in_code => {
+                let end = at + ch.len_utf8();
+                let after = line.get(end..).unwrap_or_default();
+                let after = after.trim_start_matches(['*', '_', '"', '\'', '”', '’', ')', ']']);
+                let end = line.len() - after.len();
+                let next = after.trim_start();
+                let spaced = after.len() > next.len();
+                let starts_sentence = next.chars().next().is_some_and(|first| {
+                    !first.is_lowercase() && first.is_alphanumeric()
+                        || matches!(first, '*' | '`' | '@' | '[' | '(' | '"' | '“')
+                });
+                let shortened = ch == '.' && runs_on(line.get(..at).unwrap_or_default(), next);
+                if spaced && starts_sentence && !shortened {
+                    return Some(end);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether the full stop after `before` only shortens its last word, as in "e.g. Redis".
+fn runs_on(before: &str, next: &str) -> bool {
+    let word = before
+        .rsplit(|c: char| !c.is_alphanumeric() && c != '.')
+        .next()
+        .unwrap_or_default()
+        .to_lowercase();
+    match word.as_str() {
+        "etc" => false,
+        "no" | "nos" => next.starts_with(|c: char| c.is_ascii_digit()),
+        word => SHORTENED.contains(&word),
+    }
+}
+
 /// What to leave out of `text`, each a byte range and how many sentences it holds: in each
 /// paragraph or list item that holds a source `sources` found (it answers `None` for a link that is
 /// no source, and whether what a source names was found), every sentence of plain words with no
@@ -376,5 +418,28 @@ fn ends(tokens: &[Token], at: usize) -> bool {
         None => true,
         Some(Token::Char { c, .. }) => c.is_uppercase() || c.is_ascii_digit(),
         Some(Token::Whole { .. }) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::first_sentence_end;
+
+    fn first(line: &str) -> &str {
+        first_sentence_end(line).map_or(line, |end| line.split_at(end).0)
+    }
+
+    #[test]
+    fn a_shortened_word_does_not_end_the_first_sentence() {
+        assert_eq!(
+            first("Use a shared store, e.g. Redis? It is slow today."),
+            "Use a shared store, e.g. Redis?"
+        );
+        assert_eq!(
+            first("Redis vs. SQLite for the cache? Three servers build it."),
+            "Redis vs. SQLite for the cache?"
+        );
+        assert_eq!(first("Ops said no. Ship it anyway?"), "Ops said no.");
+        assert_eq!(first("**Which store?** Three servers."), "**Which store?**");
     }
 }

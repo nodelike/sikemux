@@ -39,14 +39,18 @@ mod webhook_filter;
 #[cfg(test)]
 pub(crate) use api::take_first_for_firing;
 use api::take_for_firing;
-pub(crate) use api::{add, add_own, for_playbook, hold, list, remove, remove_by_agent, seed};
+pub(crate) use api::{
+    add, add_external_request_watch, add_own, cancel_ids, for_playbook, hold, list,
+    list_external_requests, remove, remove_by_agent, remove_external_request_watch,
+    schedule_wait_chaser, seed, validate_barrier_trigger_ref,
+};
 pub(crate) use ci::{ci_moved, waiting_on_ci};
 use dispatch::fire;
 #[cfg(test)]
 pub(crate) use dispatch::push_for_test;
 pub(crate) use dispatch::{
-    check_now, external_waits, kept_here, mirror, next_after, pause, record, resume, settle,
-    stood_down,
+    check_now, external_waits, kept_here, mirror, next_after, pause, record, resume,
+    sanitize_external_wait_text, settle, stood_down,
 };
 pub(crate) use hooks::{
     delivered, in_use_freed, line_left, line_turn_came, mod_removed, park_for_thing, park_in_line,
@@ -113,6 +117,8 @@ struct Trigger {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mail: Option<mail::MailWatch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    external_request: Option<super::external_requests::ExternalRequestWatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     webhook_filter: Option<webhook_filter::WebhookFilter>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stopped: Option<u64>,
@@ -120,6 +126,9 @@ struct Trigger {
     set: Option<Learned>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     held: Vec<FiredRequest>,
+    /// Pre-sanitized callback prompts held while a chat is closed (e.g. external magic approval links).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    held_prompts: Vec<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
     dropped: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -130,6 +139,14 @@ struct Trigger {
     cloud_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     scope_id: Option<String>,
+    /// True when this trigger is a WorkWait chaser bound to `(work_project, work_id)` that
+    /// prompts `agent_id` rather than launching a Standing Work run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    wait_chaser: bool,
+    /// Hard remaining fire budget for bounded repeating triggers (e.g. WorkWait chasers).
+    /// When `Some(n)`, `take_due` decrements on each fire and drops the trigger once it hits 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remaining_fires: Option<u32>,
 }
 
 fn is_zero(count: &u32) -> bool {
@@ -146,7 +163,7 @@ impl Trigger {
     }
 
     fn is_work_bound(&self) -> bool {
-        self.work_id.is_some() && self.work_project.is_some()
+        self.work_id.is_some() && self.work_project.is_some() && !self.wait_chaser
     }
 
     fn is_project_scoped(&self) -> bool {
@@ -154,6 +171,9 @@ impl Trigger {
     }
 
     fn project_folder(&self) -> Option<&str> {
+        if self.wait_chaser {
+            return None;
+        }
         self.work_project.as_deref().or(self.board.as_deref())
     }
 
@@ -212,7 +232,7 @@ impl Trigger {
     }
 
     fn binding(&self) -> TriggerBinding {
-        if self.park.is_some() || self.paused.is_some() {
+        if self.park.is_some() || self.paused.is_some() || self.wait_chaser {
             TriggerBinding::HostLocal
         } else if self.hook_id.is_some() || matches!(self.when, TriggerWhen::Webhook { .. }) {
             TriggerBinding::OrgHook
@@ -315,6 +335,8 @@ struct ReplicatedTrigger {
     watch: Option<on_mod::Watch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mail: Option<mail::MailWatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external_request: Option<super::external_requests::ExternalRequestWatch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     webhook_filter: Option<webhook_filter::WebhookFilter>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

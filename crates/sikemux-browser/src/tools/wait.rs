@@ -63,6 +63,7 @@ pub(super) async fn wait_for(
     if let Some(dialog) = manager.dialog(tab_id) {
         return Err(native::dialog_blocked_error(&dialog));
     }
+    manager.guard_signing_in(tab_id)?;
     let network = condition.get("networkIdle").is_some();
     let script = condition.get("script").and_then(Value::as_str);
     let stable = condition.get("stable").and_then(Value::as_str);
@@ -116,7 +117,9 @@ pub(super) async fn wait_for(
 
         let (_, view) = match target_tab(manager, agent_id, Some(tab_id)) {
             Ok(tab) => tab,
-            Err(error) if manager.dialog(tab_id).is_some() => return Err(error),
+            Err(error) if manager.dialog(tab_id).is_some() || manager.is_signing_in(tab_id) => {
+                return Err(error);
+            }
             Err(error) => return given_up(vec![json!(error)]),
         };
 
@@ -161,6 +164,7 @@ pub(super) async fn wait_for(
             failing.push(json!("the page is still loading"));
         }
         if let Some(script) = script {
+            manager.guard_signing_in(tab_id)?;
             let left = limit.saturating_sub(started.elapsed());
             match script_holds(
                 manager,
@@ -278,7 +282,9 @@ async fn wait_dom_event_driven(
         }
         let (_, view) = match target_tab(manager, agent_id, Some(tab_id)) {
             Ok(tab) => tab,
-            Err(error) if manager.dialog(tab_id).is_some() => return Err(error),
+            Err(error) if manager.dialog(tab_id).is_some() || manager.is_signing_in(tab_id) => {
+                return Err(error);
+            }
             Err(error) => return given_up(vec![json!(error)]),
         };
         let left = limit.saturating_sub(started.elapsed());

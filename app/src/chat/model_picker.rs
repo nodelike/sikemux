@@ -265,34 +265,14 @@ fn browse_target(own: &str, clicked: &str) -> Option<String> {
     (clicked != own).then(|| clicked.to_owned())
 }
 
-/// Cached model choices for `provider` on a host, preferring the active profile's launcher.
+/// Cached model choices for `provider` on a host, keeping the selected profile's catalog when
+/// healthy (non-synthetic and non-truncated) and falling back to the richest live sibling otherwise.
 fn catalog_models<'a>(
     provider: &str,
     profile: Option<&str>,
     launchers: &'a [sikemux_view::workspace::LauncherInfo],
 ) -> &'a [ConfigChoice] {
-    let exact_id = profile.map(|profile| format!("{provider}:{profile}"));
-    let exact = exact_id
-        .as_deref()
-        .and_then(|id| launchers.iter().find(|launcher| launcher.id == id))
-        .or_else(|| launchers.iter().find(|launcher| launcher.id == provider));
-    let owner = exact
-        .filter(|launcher| {
-            launcher
-                .model
-                .as_ref()
-                .is_some_and(|model| !model.choices.is_empty())
-        })
-        .or_else(|| {
-            launchers.iter().find(|launcher| {
-                launcher.provider == provider
-                    && launcher
-                        .model
-                        .as_ref()
-                        .is_some_and(|model| !model.choices.is_empty())
-            })
-        });
-    owner
+    super::composing::best_model_launcher(provider, profile, launchers)
         .and_then(|launcher| launcher.model.as_ref())
         .map(|model| model.choices.as_slice())
         .unwrap_or_default()
@@ -1673,14 +1653,17 @@ impl Menu {
                 .cursor_pointer()
                 .text_size(crate::theme::ui_text(TEXT_2XS_H))
         };
+        let model = (self.picked.model.as_ref()).map(|model| model.current.as_str());
         let chips = profiles.into_iter().map(|profile| {
             let status = accounts::status(bench, profile).and_then(|status| status.as_ref().ok());
             let signed_out = status.is_some_and(|status| !status.signed_in);
             let chosen = on.as_deref() == Some(profile.id.as_str());
             let meta = match signed_out {
                 true => Some(t!("Signed out").to_owned()),
-                false => accounts::used(bench, profile).map(|used| format!("{}%", used.round())),
+                false => accounts::used(bench, profile, model)
+                    .map(|used| t!("{percent}% used", percent = used.round())),
             };
+            let name = accounts::label(bench, profile);
             let (menu, pick, chosen_profile) = (this.clone(), pick.clone(), profile.clone());
             chip(SharedString::from(format!("model-account-{}", profile.id)))
                 .map(|chip| match chosen {
@@ -1692,8 +1675,8 @@ impl Menu {
                 } else {
                     t.text_primary
                 })
-                .child(accounts::avatar(bench.accounts.avatar(profile), 14.))
-                .child(profile.shown_name(status))
+                .child(ui::mark(&profile.provider, 14., cx))
+                .child(name.clone())
                 .children(meta.map(|meta| div().text_color(t.text_tertiary).child(meta)))
                 .clicks(move |_, window, cx| {
                     if chosen {
@@ -1707,7 +1690,6 @@ impl Menu {
                         }),
                         false => {
                             pick(&profile, cx);
-                            let name = profile.shown_name(None);
                             menu.update(cx, |menu, cx| {
                                 menu.say(t!("On {name}", name = name).into(), cx)
                             });
@@ -2228,5 +2210,141 @@ mod tests {
         let fallback = catalog_models("claude", Some("empty"), &launchers);
         assert_eq!(fallback.len(), 2);
         assert_eq!(fallback[0].value, "claude-opus-5-6");
+    }
+
+    #[test]
+    fn browsing_antigravity_from_claude_prefers_live_catalog_over_stale_profile() {
+        assert_eq!(
+            browse_target("claude", "antigravity"),
+            Some("antigravity".to_owned())
+        );
+
+        let choice = |value: &str, label: &str| ConfigChoice {
+            value: value.to_owned(),
+            label: label.to_owned(),
+            description: None,
+            is_default: false,
+            superseded: false,
+            maker: None,
+        };
+        let launcher = |id: &str, provider: &str, choices: Vec<ConfigChoice>| LauncherInfo {
+            id: id.to_owned(),
+            provider: provider.to_owned(),
+            label: id.to_owned(),
+            permission_mode: PermissionMode::default(),
+            config_options: serde_json::Value::Null,
+            status: None,
+            model: Some(ConfigPicker {
+                id: "model".to_owned(),
+                current: String::new(),
+                choices,
+            }),
+            effort: None,
+            recent_models: Vec::new(),
+        };
+        let launchers = vec![
+            launcher(
+                "antigravity:profile-stale",
+                "antigravity",
+                vec![
+                    choice("gemini-helium", "Gemini Helium"),
+                    choice("gemini-4-hydrogen", "Gemini Hydrogen"),
+                ],
+            ),
+            launcher(
+                "antigravity:builtin-antigravity",
+                "antigravity",
+                vec![
+                    choice("gemini-4-neon", "Gemini Neon"),
+                    choice("gemini-4-carbon", "Gemini Carbon"),
+                    choice("gemini-4-argon", "Gemini Argon"),
+                    choice("gemini-3.8-flash", "Gemini 3.8 Flash"),
+                    choice("claude-opus-5-5", "Claude Opus 5.5"),
+                ],
+            ),
+        ];
+
+        let models = catalog_models("antigravity", Some("profile-stale"), &launchers);
+        let values: Vec<&str> = models.iter().map(|c| c.value.as_str()).collect();
+        assert_eq!(
+            values,
+            vec![
+                "gemini-4-neon",
+                "gemini-4-carbon",
+                "gemini-4-argon",
+                "gemini-3.8-flash",
+                "claude-opus-5-5",
+            ]
+        );
+    }
+
+    #[test]
+    fn healthy_selected_profile_keeps_own_catalog_over_slightly_larger_sibling() {
+        let choice = |value: &str, label: &str| ConfigChoice {
+            value: value.to_owned(),
+            label: label.to_owned(),
+            description: None,
+            is_default: false,
+            superseded: false,
+            maker: None,
+        };
+        let launcher = |id: &str, provider: &str, choices: Vec<ConfigChoice>| LauncherInfo {
+            id: id.to_owned(),
+            provider: provider.to_owned(),
+            label: id.to_owned(),
+            permission_mode: PermissionMode::default(),
+            config_options: serde_json::Value::Null,
+            status: None,
+            model: Some(ConfigPicker {
+                id: "model".to_owned(),
+                current: String::new(),
+                choices,
+            }),
+            effort: None,
+            recent_models: Vec::new(),
+        };
+
+        // Tier difference (3 vs 4 models): selected non-truncated account keeps its own catalog.
+        let claude_launchers = vec![
+            launcher(
+                "claude:free",
+                "claude",
+                vec![
+                    choice("sonnet-free", "Sonnet"),
+                    choice("haiku-free", "Haiku"),
+                    choice("opus-free", "Opus"),
+                ],
+            ),
+            launcher(
+                "claude:max",
+                "claude",
+                vec![
+                    choice("opus-max", "Opus Max"),
+                    choice("sonnet-max", "Sonnet Max"),
+                    choice("haiku-max", "Haiku Max"),
+                    choice("opus-1m-max", "Opus 1M"),
+                ],
+            ),
+        ];
+        let free_values: Vec<&str> = catalog_models("claude", Some("free"), &claude_launchers)
+            .iter()
+            .map(|c| c.value.as_str())
+            .collect();
+        assert_eq!(free_values, vec!["sonnet-free", "haiku-free", "opus-free"]);
+
+        // Slightly different live Antigravity catalogs (9 vs 11 models): selected account wins.
+        let acct1_choices: Vec<ConfigChoice> = (1..=9)
+            .map(|i| choice(&format!("acct1-m{i}"), &format!("Acct1 Model {i}")))
+            .collect();
+        let acct2_choices: Vec<ConfigChoice> = (1..=11)
+            .map(|i| choice(&format!("acct2-m{i}"), &format!("Acct2 Model {i}")))
+            .collect();
+        let agy_launchers = vec![
+            launcher("antigravity:acct1", "antigravity", acct1_choices),
+            launcher("antigravity:acct2", "antigravity", acct2_choices),
+        ];
+        let acct1_models = catalog_models("antigravity", Some("acct1"), &agy_launchers);
+        assert_eq!(acct1_models.len(), 9);
+        assert_eq!(acct1_models[0].value, "acct1-m1");
     }
 }

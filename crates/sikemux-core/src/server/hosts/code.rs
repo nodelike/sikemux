@@ -768,7 +768,7 @@ fn watched(git: Git, args: &[&str], dir: &Path) -> Result<String, String> {
 fn project_repo_roots(core: &Core) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     for project in core.workspaces().projects() {
-        if !crate::server::workspace::is_managed_project(&project.path) {
+        if !core.workspaces().is_managed_project(&project.path) {
             roots.push(project.path.clone());
         }
         for (_, repo_path) in project.local_repos() {

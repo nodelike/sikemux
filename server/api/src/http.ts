@@ -70,12 +70,16 @@ export function errorResponse(
 }
 
 const HOOK_TOKEN_PATH = /^(\/v1\/hooks\/[^/?#]+\/)[^/?#]+/;
-const SHARE_ID_PATH = /^(\/v1\/(?:pages|shares)\/)[^/?#]+/;
+const SHARE_ID_PATH = /^(\/v1\/(?:pages|shares|requests)\/)[^/?#]+/;
 
 export function redactLogPath(path: string): string {
   if (path.startsWith("/v1/hooks/"))
     return path.replace(HOOK_TOKEN_PATH, "$1-");
-  if (path.startsWith("/v1/pages/") || path.startsWith("/v1/shares/"))
+  if (
+    path.startsWith("/v1/pages/") ||
+    path.startsWith("/v1/shares/") ||
+    path.startsWith("/v1/requests/")
+  )
     return path.replace(SHARE_ID_PATH, "$1-");
   return path;
 }

@@ -70,6 +70,38 @@ impl CardPool {
     }
 }
 
+/// Navigation allowlist for an off-screen `Preview` view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PreviewNavigationPolicy {
+    /// Standard web preview tabs (external http/https allowed via `tab_may_load`).
+    Standard,
+    /// Pinned strictly to the initial loopback origin (scheme + loopback host + port), blocking
+    /// top-level navigations such as `<meta http-equiv="refresh">` or `location.href` to external
+    /// hosts or other local services during local HTML/Markdown PDF export.
+    SameLoopbackOrigin(url::Origin),
+}
+
+impl PreviewNavigationPolicy {
+    pub(crate) fn allows(&self, raw_url: &str) -> bool {
+        let Ok(parsed) = url::Url::parse(raw_url) else {
+            return false;
+        };
+        match self {
+            Self::Standard => crate::manager::tab_may_load(&parsed),
+            Self::SameLoopbackOrigin(allowed) => match parsed.scheme() {
+                "http" | "https" => {
+                    parsed
+                        .host_str()
+                        .is_some_and(crate::address::is_loopback_host)
+                        && parsed.origin() == *allowed
+                }
+                "about" => parsed.path() == "blank",
+                _ => false,
+            },
+        }
+    }
+}
+
 pub(crate) struct Preview {
     view: Tab,
     load: watch::Receiver<Option<Result<(), String>>>,
@@ -87,10 +119,33 @@ impl Preview {
         user_agent: &str,
         private: bool,
     ) -> Result<Self, String> {
+        Self::open_with_policy(
+            host,
+            agent_id,
+            url,
+            size,
+            user_agent,
+            private,
+            PreviewNavigationPolicy::Standard,
+        )
+    }
+
+    pub(crate) fn open_with_policy(
+        host: &dyn Host,
+        agent_id: &str,
+        url: &str,
+        size: (f64, f64),
+        user_agent: &str,
+        private: bool,
+        nav_policy: PreviewNavigationPolicy,
+    ) -> Result<Self, String> {
         let parent = host.window()?;
         let tab_id = format!("page-preview-{}", NEXT.fetch_add(1, Ordering::Relaxed));
         let (sender, load) = watch::channel(None);
-        let events = Arc::new(PreviewEvents { load: sender });
+        let events = Arc::new(PreviewEvents {
+            load: sender,
+            nav_policy,
+        });
         let view = Tab::open(
             parent,
             TabSpec {
@@ -166,6 +221,7 @@ impl Drop for Preview {
 
 struct PreviewEvents {
     load: watch::Sender<Option<Result<(), String>>>,
+    nav_policy: PreviewNavigationPolicy,
 }
 
 impl PreviewEvents {
@@ -178,7 +234,7 @@ impl PreviewEvents {
 
 impl TabEvents for PreviewEvents {
     fn may_load(&self, url: &str) -> bool {
-        url::Url::parse(url).is_ok_and(|url| crate::manager::tab_may_load(&url))
+        self.nav_policy.allows(url)
     }
 
     fn loaded(&self, load: PageLoad) {

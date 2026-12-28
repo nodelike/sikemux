@@ -36,16 +36,19 @@ use super::wake::{sooner, Wake};
 use super::Core;
 use sikemux_view::inbox::InboxRecording;
 use sikemux_view::slice::SliceState;
-use sikemux_wire::protocol::ChatLaunch;
+use sikemux_wire::protocol::{ChatLaunch, PermissionMode};
 
 /// How the board starts an agent of its own, as `board_launch` says, on the agent's own model
 /// when the org's key it names may not run in `cwd`, with what its chat then says.
+#[allow(clippy::too_many_arguments)]
 fn launch_own(
     core: &Core,
+    project_key: Option<&str>,
     launcher: Option<&str>,
     cwd: &Path,
     provider: Option<&str>,
     model: Option<String>,
+    permission_mode: Option<PermissionMode>,
     picked_in: &str,
 ) -> Result<(ChatLaunch, String, Option<Value>), String> {
     let moved = (core.board_above().org_moved)(core, cwd, provider, model.as_deref());
@@ -53,9 +56,15 @@ fn launch_own(
         Some(_) => (None, None),
         None => (provider, model),
     };
-    let (launch, launcher) =
+    let (mut launch, launcher) =
         (core.workspaces()).board_launch(launcher, cwd, provider, model, picked_in)?;
-    Ok((launch, launcher, moved))
+    if let Some(mode) = permission_mode {
+        launch.permission_mode = mode;
+    }
+    let (clamped_mode, clamp_notice) =
+        (core.board_above().enforce_launch_mode)(core, project_key, cwd, launch.permission_mode);
+    launch.permission_mode = clamped_mode;
+    Ok((launch, launcher, clamp_notice.or(moved)))
 }
 
 mod archive;
@@ -63,6 +72,7 @@ pub mod arrival;
 pub mod ask_links;
 pub mod asked;
 pub mod audit;
+pub mod barriers;
 pub mod briefing;
 pub mod chat_goal;
 pub mod failing;
@@ -247,6 +257,12 @@ pub struct Card {
     /// External party, service, or check this card currently waits on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) external_blocker: Option<sikemux_view::work::ExternalBlocker>,
+    /// Additional external blockers on this card (lifting the 1-blocker cap).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) external_blockers: Vec<sikemux_view::work::ExternalBlocker>,
+    /// Structured multi-party wait barriers (`AllOf`, `AnyOf`, `Quorum(n)`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) wait_barriers: Vec<sikemux_view::work::WorkWaitBarrier>,
     /// Ordered history of handoffs and state changes recorded on this card.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) baton_history: Vec<sikemux_view::work::BatonHop>,
@@ -463,6 +479,16 @@ impl Board {
             next: 1,
             ..Self::default()
         }
+    }
+
+    /// Whether this board holds any cards, decisions, drift audits, receipts, or non-default
+    /// settings.
+    pub fn has_content(&self) -> bool {
+        !self.cards.is_empty()
+            || !self.decided.is_none()
+            || !self.audits.is_none()
+            || !self.receipts.is_empty()
+            || self.settings != BoardSettings::default()
     }
 
     /// What is saved of it, copied, which is quicker than writing it out as

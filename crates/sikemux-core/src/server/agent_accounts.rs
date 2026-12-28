@@ -37,6 +37,7 @@ use crate::flights::{shared, Flights};
 use crate::launch::discovery;
 use sikemux_agents::custom_agents;
 use sikemux_process::sync::Locked;
+use sikemux_view::agent_accounts::Identity;
 use sikemux_view::turn::AccountHold;
 use sikemux_wire::protocol::ChatAccount;
 
@@ -408,6 +409,13 @@ pub(super) async fn set_in_project(core: &Arc<Core>, setting: InProject) -> Core
 /// each with its last reading. Empty while smart is off, or when only the already-chosen account
 /// is available (so a single healthy account costs nothing). Still returns a single healthy
 /// sibling when the chosen account is currently unavailable.
+fn subscription_reading(provider: &str, config_path: Option<&str>) -> Option<usage::Reading> {
+    if crate::agent_accounts::is_api_key_account(provider, config_path, None) {
+        return None;
+    }
+    usage::last_reading(provider, config_path)
+}
+
 fn candidates(book: &Book, provider: &str) -> Vec<(Profile, Option<usage::Reading>)> {
     if !book.smart_for(provider) {
         return Vec::new();
@@ -421,7 +429,7 @@ fn candidates(book: &Book, provider: &str) -> Vec<(Profile, Option<usage::Readin
     }
     (signed_in.into_iter())
         .map(|profile| {
-            let reading = usage::last_reading(provider, profile.config_path.as_deref());
+            let reading = subscription_reading(provider, profile.config_path.as_deref());
             (profile, reading)
         })
         .collect()
@@ -435,8 +443,9 @@ fn signed_in(book: &Book, provider: &str) -> Vec<Profile> {
             let config_path = profile.config_path.as_deref();
             crate::agent_accounts::profile_signed_in(provider, profile)
                 && !unpaid::is_unpaid(provider, config_path)
-                && !usage::last_reading(provider, config_path)
+                && !subscription_reading(provider, config_path)
                     .is_some_and(|reading| reading.usage.is_subscription_inactive())
+                && !crate::agent_accounts::is_unpaid_free_plan(provider, config_path, None)
         })
         .collect()
 }
@@ -455,7 +464,7 @@ pub(crate) fn is_full(book: &Book, provider: &str, id: &str, model: Option<&str>
     else {
         return false;
     };
-    let Some(reading) = usage::last_reading(provider, profile.config_path.as_deref()) else {
+    let Some(reading) = subscription_reading(provider, profile.config_path.as_deref()) else {
         return false;
     };
     let placing = allocate::Chat {
@@ -474,7 +483,7 @@ pub(crate) fn with_quota(book: &Book, provider: &str, chat: &Placing) -> Option<
     let readings: Vec<(Profile, Option<usage::Reading>)> = (signed_in(book, provider).into_iter())
         .filter(allowed)
         .map(|profile| {
-            let reading = usage::last_reading(provider, profile.config_path.as_deref());
+            let reading = subscription_reading(provider, profile.config_path.as_deref());
             (profile, reading)
         })
         .collect();
@@ -488,13 +497,14 @@ pub(crate) fn with_quota(book: &Book, provider: &str, chat: &Placing) -> Option<
         let usable = |reading: &Option<usage::Reading>| {
             !reading.as_ref().is_some_and(|reading| {
                 reading.usage.is_subscription_inactive()
+                    || reading.usage.is_unpaid_free_plan()
                     || allocate::full(&reading.usage, placing, now)
             })
         };
         let used = |reading: &Option<usage::Reading>| {
             reading
                 .as_ref()
-                .and_then(|reading| allocate::nearest_used(&reading.usage, placing.model, now))
+                .and_then(|reading| reading.usage.nearest_used(placing.model, now))
                 .unwrap_or(0.0)
         };
         let open = readings
@@ -538,7 +548,7 @@ pub(crate) fn other_agent_with_room(
                 || profile.id == book.chosen(agent.kind)
         })
         .map(|profile| {
-            let reading = usage::last_reading(agent.kind, profile.config_path.as_deref());
+            let reading = subscription_reading(agent.kind, profile.config_path.as_deref());
             (profile, reading)
         })
         .collect();
@@ -604,7 +614,9 @@ fn offered<'a>(
             usage: reading
                 .as_ref()
                 .filter(|reading| {
-                    !reading.usage.is_subscription_inactive() && !is_stale_past_reset(reading, now)
+                    !reading.usage.is_subscription_inactive()
+                        && !reading.usage.is_unpaid_free_plan()
+                        && !is_stale_past_reset(reading, now)
                 })
                 .map(|reading| &reading.usage),
             burn: usage::burn(provider, profile.config_path.as_deref()),
@@ -840,10 +852,9 @@ pub(super) async fn recheck_auth_expired(core: &Arc<Core>) {
                 usage::forget_lookup(&launcher.agent.provider, config_path);
                 let lookup = usage::usage(&launcher.agent.provider, &program, config_path).await;
                 note_sign_in(core, &launcher.agent.provider, config_path, &lookup);
-                if lookup
-                    .as_ref()
-                    .is_ok_and(|usage| !usage.is_subscription_inactive())
-                    && !unpaid::is_unpaid(&launcher.agent.provider, config_path)
+                if lookup.as_ref().is_ok_and(|usage| {
+                    !usage.is_subscription_inactive() && !usage.is_unpaid_free_plan()
+                }) && !unpaid::is_unpaid(&launcher.agent.provider, config_path)
                 {
                     super::hosts::machine::broadcast_harness_state(
                         core,
@@ -1322,12 +1333,13 @@ async fn usages_read(core: &Arc<Core>, ask: bool) -> Vec<AccountUsage> {
         if !include_account_usage(has_accounts, usage.is_some()) {
             continue;
         }
-        let email = account_usage_email(&account.provider, config_path);
+        let who = signed_in_as(&account.provider, &account.label, config_path);
         found.push(AccountUsage {
             launcher: account.launcher,
             provider: account.provider,
             label: account.label,
-            email,
+            email: who.email,
+            name: who.name,
             signed_in: account.signed_in,
             read_at,
             usage,
@@ -1346,16 +1358,21 @@ fn include_account_usage(has_accounts: bool, has_usage: bool) -> bool {
     has_accounts || has_usage
 }
 
-fn account_usage_email(provider: &str, config_path: Option<&str>) -> Option<String> {
-    status::known(provider, config_path)
+/// Who the agent says the account is, asked of its own files when its sign-in was not checked yet.
+fn signed_in_as(provider: &str, agent: &str, config_path: Option<&str>) -> Identity {
+    let known = status::known(provider, config_path)
         .and_then(|(checked, _)| checked.account)
-        .and_then(Result::ok)
-        .and_then(|account| account.email)
-        .or_else(|| {
-            (provider == "grok")
-                .then(|| crate::agent_accounts::plan_limits::grok_email(config_path))
-                .flatten()
-        })
+        .and_then(Result::ok);
+    let status = known.unwrap_or_else(|| {
+        let (name, email) = status::person(provider, config_path);
+        status::AccountStatus {
+            signed_in: true,
+            name,
+            email,
+            ..Default::default()
+        }
+    });
+    Identity::new(agent.to_owned(), Some(&status))
 }
 
 /// Prevents a cached paid-plan reading (such as a stale Ultra snapshot) from leaking through
@@ -1412,7 +1429,9 @@ fn note_sign_in(
             }
         }
         Ok(usage)
-            if !usage.is_subscription_inactive() && !unpaid::is_unpaid(provider, config_path) =>
+            if !usage.is_subscription_inactive()
+                && !usage.is_unpaid_free_plan()
+                && !unpaid::is_unpaid(provider, config_path) =>
         {
             core.hosts().machines.note_auth_verified(
                 super::hosts::machine::LOCAL_KEY,

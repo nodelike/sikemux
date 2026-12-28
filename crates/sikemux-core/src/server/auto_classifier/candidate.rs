@@ -63,6 +63,10 @@ pub(crate) struct TaintSnapshot {
     pub(crate) lethal_trifecta: bool,
     #[serde(default)]
     pub(crate) external_chat: bool,
+    #[serde(default)]
+    pub(crate) external_chat_same_org_readonly: bool,
+    #[serde(default)]
+    pub(crate) vault_allowed_navigation: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) private_sources: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -81,6 +85,8 @@ impl TaintSnapshot {
             read_personal_vault: state.read_personal_vault,
             lethal_trifecta: state.is_lethal_trifecta(),
             external_chat: state.external_chat.is_some(),
+            external_chat_same_org_readonly: false,
+            vault_allowed_navigation: false,
             private_sources: state
                 .private_sources
                 .iter()
@@ -239,7 +245,7 @@ impl ActionCandidate {
         {
             let path = file_path.unwrap_or(title);
             let outside_workspace = workspace_root.is_some_and(|root| !path_within(path, root));
-            let scope = if outside_workspace || is_sensitive_system_path(path) {
+            let scope = if outside_workspace || is_sensitive_system_path(path, workspace_root) {
                 ActionScope::Production
             } else {
                 ActionScope::Internal
@@ -385,6 +391,23 @@ impl ActionCandidate {
                 action: "mail.send".to_owned(),
                 scope: ActionScope::Production,
                 target: extract_mail_target(params),
+                reversible: Reversibility::Irreversible,
+                summary: redact_summary(params),
+                taint: TaintSnapshot::from_state(taint),
+                auth_snapshot,
+            }),
+            "request.create" => Some(Self {
+                agent_id: agent_id.to_owned(),
+                work_id,
+                surface: ActionSurface::Cloud,
+                action: "request.create".to_owned(),
+                scope: ActionScope::Production,
+                target: params
+                    .get("recipientLabel")
+                    .or_else(|| params.get("title"))
+                    .and_then(Value::as_str)
+                    .map(|s| clip_chars(&redact_text(s), MAX_TARGET_CHARS))
+                    .unwrap_or_else(|| "external_request".to_owned()),
                 reversible: Reversibility::Irreversible,
                 summary: redact_summary(params),
                 taint: TaintSnapshot::from_state(taint),
@@ -828,7 +851,40 @@ fn looks_irreversible_text(lower: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-fn is_sensitive_system_path(path: &str) -> bool {
+fn is_sensitive_system_path(path: &str, workspace_root: Option<&Path>) -> bool {
+    if is_sensitive_path_str(path) {
+        return true;
+    }
+    let raw = Path::new(path);
+    let resolved = if !raw.is_absolute() {
+        workspace_root
+            .map(|root| root.join(raw))
+            .unwrap_or_else(|| raw.to_path_buf())
+    } else {
+        raw.to_path_buf()
+    };
+    if is_sensitive_path_str(&resolved.to_string_lossy()) {
+        return true;
+    }
+    if let Ok(canon) = sikemux_process::files::real_path(&resolved) {
+        if is_sensitive_path_str(&canon.to_string_lossy()) {
+            return true;
+        }
+    } else if let Some(parent) = resolved.parent() {
+        if let Ok(canon_parent) = sikemux_process::files::real_path(parent) {
+            let joined = match resolved.file_name() {
+                Some(name) => canon_parent.join(name),
+                None => canon_parent,
+            };
+            if is_sensitive_path_str(&joined.to_string_lossy()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_sensitive_path_str(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.starts_with("/etc/")
         || lower.starts_with("/dev/")
@@ -841,6 +897,9 @@ fn is_sensitive_system_path(path: &str) -> bool {
         || lower.contains("~/.aws")
         || lower.contains("autonomy-policy")
         || lower.contains("org-policy")
+        || lower.contains("action-mandates")
+        || lower.contains("action-mandate-ledger")
+        || lower.contains("summary-egress-policies")
         || lower.contains("sikemux-ee")
 }
 
@@ -867,6 +926,9 @@ fn is_secret_field_name(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     [
         "password",
+        "passcode",
+        "pagekey",
+        "page_key",
         "passwd",
         "secret",
         "token",

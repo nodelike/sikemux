@@ -37,7 +37,7 @@ api.sikemux.com {
 	request_body @vault_rotate {
 		max_size 50MiB
 	}
-	@upload `(method('POST') && path('/v1/stash')) || (method('PUT') && path('/v1/pages/*', '/v1/mods/*/files/*'))`
+	@upload `(method('POST') && path('/v1/stash', '/v1/requests/*/respond')) || (method('PUT') && path('/v1/pages/*', '/v1/mods/*/files/*'))`
 	request_body @upload {
 		max_size 26MiB
 	}
@@ -45,7 +45,7 @@ api.sikemux.com {
 	request_body @batch {
 		max_size 5MiB
 	}
-	@small_body `!(method('POST') && path('/v1/stash', '/v1/mods/documents', '/v1/vault/rotate', '/v1/orgs/*/vault/rotate')) && !(method('PUT') && path('/v1/pages/*', '/v1/mods/*/files/*', '/v1/vault/keys', '/v1/orgs/*/vault/keys', '/v1/orgs/*/vault/vouches'))`
+	@small_body `!(method('POST') && path('/v1/stash', '/v1/requests/*/respond', '/v1/mods/documents', '/v1/vault/rotate', '/v1/orgs/*/vault/rotate')) && !(method('PUT') && path('/v1/pages/*', '/v1/mods/*/files/*', '/v1/vault/keys', '/v1/orgs/*/vault/keys', '/v1/orgs/*/vault/vouches'))`
 	request_body @small_body {
 		max_size 1MiB
 	}
@@ -70,10 +70,11 @@ api.sikemux.com {
 		format filter {
 			wrap json
 			fields {
-				request>uri regexp ^(/v1/(?:pages|shares)/)[^/?#]+|^(/v1/hooks/[^/?#]+/)[^#]+|^(/v1/oauth/broker/[^/?#]+/callback\?)[^#]* ${1}${2}${3}-
+				request>uri regexp ^(/v1/(?:pages|shares|requests)/)[^/?#]+|^(/v1/hooks/[^/?#]+/)[^#]+|^(/v1/oauth/broker/[^/?#]+/callback\?)[^#]* ${1}${2}${3}-
 				request>headers>X-Page-Proof delete
 				request>headers>X-Page-Title delete
 				request>headers>X-Page-Shared-By delete
+				request>headers>X-Request-Passcode delete
 				request>headers>Authorization delete
 				request>headers>Cookie delete
 				request>headers>Referer delete
@@ -166,7 +167,7 @@ app.sikemux.com {
 		format filter {
 			wrap json
 			fields {
-				request>uri regexp ^/(s|p)/[^/?#]+ /${1}/-
+				request>uri regexp ^/(s|p|r)/[^/?#]+ /${1}/-
 				request>headers>Referer delete
 			}
 		}

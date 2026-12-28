@@ -107,7 +107,14 @@ impl TabEvents for TabListener {
             self.hand_quote(words);
             return false;
         }
-        Url::parse(url).is_ok_and(|url| tab_may_load(&url))
+        let Ok(parsed) = Url::parse(url) else {
+            return false;
+        };
+        if let Some(manager) = self.manager.upgrade() {
+            manager.tab_may_load_url(&self.tab_id, &parsed)
+        } else {
+            tab_may_load(&parsed)
+        }
     }
 
     fn loaded(&self, load: PageLoad) {
@@ -117,6 +124,7 @@ impl TabEvents for TabListener {
             can_go_back,
             can_go_forward,
         } = load;
+        let load_url = url.clone();
         self.note(|page| {
             if !favicon::same_site(&page.url, &url) {
                 page.favicon = None;
@@ -134,6 +142,7 @@ impl TabEvents for TabListener {
         };
         let owner = self.current_owner(&manager);
         manager.note_tab_load(&self.tab_id, started);
+        manager.login_on_load(&self.tab_id, started, &load_url);
         let (view, focus_lent) = manager
             .agents
             .locked()
@@ -179,11 +188,15 @@ impl TabEvents for TabListener {
         if is_signed_in(&url) {
             self.close_if(is_signed_in, SIGNED_IN_SHOWN);
         }
+        let moved_url = url.clone();
         self.note(|page| {
             page.url = url;
             page.can_go_back = can_go_back;
             page.can_go_forward = can_go_forward;
         });
+        if let Some(manager) = self.manager.upgrade() {
+            manager.login_on_moved(&self.tab_id, &moved_url);
+        }
     }
 
     fn new_window(&self, url: String, opener: Option<Opener>) -> Option<Tab> {
@@ -195,11 +208,17 @@ impl TabEvents for TabListener {
         } else {
             url
         };
+        let manager = self.manager.upgrade()?;
+        if manager.tab_redirect_policy(&self.tab_id).is_some()
+            && url != BLANK_URL
+            && !self.may_load(&url)
+        {
+            return None;
+        }
         let opened_by = OpenedBy {
             tab_id: self.tab_id.clone(),
             opener,
         };
-        let manager = self.manager.upgrade()?;
         let owner = self.current_owner(&manager);
         let projected_to = manager.projected_to(&self.tab_id);
         let fixed = manager.viewport(&owner, &self.tab_id);
@@ -264,6 +283,13 @@ impl TabEvents for TabListener {
         };
         let started = matches!(event, DocumentEvent::Started { .. });
         let ready = matches!(event, DocumentEvent::Ready);
+        let response_status = match &event {
+            DocumentEvent::Responded { status, .. } => *status,
+            _ => None,
+        };
+        if response_status.is_some() {
+            manager.login_on_response(&self.tab_id, response_status);
+        }
         let failed = {
             let mut tabs = manager.tabs.locked();
             let facts = tabs.entry(self.tab_id.clone()).or_default();
@@ -320,6 +346,7 @@ impl TabEvents for TabListener {
             .stall = stall;
         if stall == Some(TabStall::Crashed) {
             manager.clear_staged_uploads(&self.tab_id);
+            manager.login_on_crashed(&self.tab_id);
             self.note(|page| {
                 page.loading = false;
                 page.document_ready = true;
@@ -352,5 +379,26 @@ impl TabEvents for TabListener {
             .display_desk(&self.tab_id)
             .unwrap_or_else(|| self.current_owner(&manager));
         manager.host.dropped_files(&desk, paths);
+    }
+
+    fn login_message(
+        &self,
+        frame_url: String,
+        is_main_frame: bool,
+        is_private: bool,
+        payload_json: zeroize::Zeroizing<String>,
+    ) {
+        let Some(manager) = self.manager.upgrade() else {
+            return;
+        };
+        let owner = self.current_owner(&manager);
+        manager.handle_login_message(
+            &owner,
+            &self.tab_id,
+            frame_url,
+            is_main_frame,
+            is_private,
+            payload_json.as_str(),
+        );
     }
 }

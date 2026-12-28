@@ -22,6 +22,7 @@ use sikemux_view::chat::{
 use sikemux_view::turn::{Remedy, TurnPhase, TurnState, TurnStep, TurnWaitKind};
 use sikemux_wire::protocol::AgentStatus;
 
+use super::team_thread::SessionMark;
 use super::Chat;
 use crate::accounts::Then;
 use crate::agents::rows::AgentRow;
@@ -50,6 +51,8 @@ pub struct Activity {
     taken: Option<TurnStep>,
     /// The chat's agent as the pane last drew it, whose face the line wears.
     agent: Option<AgentRow>,
+    /// The mark of a team thread's session, which is no agent of the rail.
+    session: Option<SessionMark>,
     /// The running turn's work is headed by its own line in the rows, which says what the
     /// agent is doing in this line's place.
     headed: bool,
@@ -191,7 +194,7 @@ pub struct Doing {
 }
 
 impl Doing {
-    fn said(verb: impl Into<SharedString>) -> Self {
+    pub(super) fn said(verb: impl Into<SharedString>) -> Self {
         Doing {
             verb: verb.into(),
             after: None,
@@ -241,6 +244,7 @@ impl Activity {
             turn: None,
             taken: None,
             agent: None,
+            session: None,
             headed: false,
             said: Said::new(),
         }
@@ -277,6 +281,16 @@ impl Activity {
         }
     }
 
+    /// Wears the mark of a team thread's session; answers whether it changed.
+    pub(super) fn wear_session(&mut self, mark: SessionMark, cx: &mut Context<Self>) -> bool {
+        let changed = self.session.as_ref() != Some(&mark);
+        if changed {
+            self.session = Some(mark);
+            cx.notify();
+        }
+        changed
+    }
+
     pub fn set_turn(&mut self, turn: Option<&TurnState>, cx: &mut Context<Self>) {
         if self.turn.as_ref() != turn {
             self.turn = turn.cloned();
@@ -286,9 +300,10 @@ impl Activity {
     }
 
     fn mark(&self, cx: &App) -> AnyElement {
-        match &self.agent {
-            Some(agent) => agent.mark(21., cx),
-            None => ui::mark(&self.provider, 21., cx).into_any_element(),
+        match (&self.agent, &self.session) {
+            (Some(agent), _) => agent.mark(21., cx),
+            (None, Some(session)) => session.draw(&self.provider, 21., cx),
+            (None, None) => ui::mark(&self.provider, 21., cx).into_any_element(),
         }
     }
 
@@ -480,6 +495,13 @@ impl Chat {
     /// what the turn waits on, else the running call's words, a retry, that it thinks,
     /// or that the agent is still on its way to a message sent to it.
     pub(super) fn activity(&self) -> Option<Doing> {
+        if let Some(switching) = &self.switching {
+            return Some(Doing::on(
+                t!("Moving to {what}"),
+                switching.name.clone(),
+                false,
+            ));
+        }
         let head = self.state.as_ref()?;
         Some(match head.activity.as_ref()? {
             ChatActivity::Retrying {
@@ -688,6 +710,10 @@ pub(super) fn trouble(
     chat: &Chat,
     cx: &mut Context<Workbench>,
 ) -> Option<AnyElement> {
+    // The line under the rows says where the chat is going instead.
+    if chat.switching.is_some() {
+        return None;
+    }
     let head = chat.state.as_ref()?;
     let t = Tokens::get(cx).clone();
     let this = cx.weak_entity();
@@ -787,7 +813,15 @@ pub(super) fn trouble(
     let error = head.error.clone()?;
     let failure = head.failure.as_ref();
     let network = failure.is_some_and(|failure| failure.kind == FailureKind::Network);
-    let maker = turn_line::maker(&agent.provider, cx);
+    let held = failure
+        .is_some_and(|failure| matches!(failure.kind, FailureKind::Limit | FailureKind::Payment));
+    let account = (held && agent.place == crate::hosts::Place::This)
+        .then(|| chat_account(bench, agent, failure))
+        .flatten();
+    let maker = match account {
+        Some(account) => crate::accounts::label(bench, account),
+        None => turn_line::maker(&agent.provider, cx),
+    };
     let verify_at = failure.and_then(|failure| failure.verify_at.clone());
     let parts = match head
         .turn
@@ -816,7 +850,6 @@ pub(super) fn trouble(
     {
         buttons.push(report_this(&agent.id, &parts.join(": "), None, &this));
     }
-    let held = matches!(kind, Some(FailureKind::Limit | FailureKind::Payment));
     if held {
         let can = (head.turn.as_ref())
             .and_then(|turn| turn.failed.as_ref())
@@ -1011,21 +1044,22 @@ fn quiet(
     })
 }
 
+fn saved<'a>(
+    bench: &'a Workbench,
+    agent: &AgentRow,
+) -> Option<&'a sikemux_view::workspace::WorkspaceAgent> {
+    bench.saved_agent_at(&agent.place, &agent.id)
+}
+
 /// The account the chat runs on, or ran on when its turn failed.
 fn chat_account<'a>(
     bench: &'a Workbench,
     agent: &AgentRow,
     failure: Option<&sikemux_view::chat::ChatFailure>,
 ) -> Option<&'a Profile> {
-    let saved = bench.view_at(&agent.place).and_then(|view| {
-        view.workspace
-            .agents
-            .iter()
-            .find(|saved| saved.id == agent.id)
-    });
     failure
         .and_then(|failure| failure.account.as_deref())
-        .or_else(|| saved.and_then(|saved| saved.profile_id.as_deref()))
+        .or_else(|| saved(bench, agent).and_then(|saved| saved.profile_id.as_deref()))
         .and_then(|id| bench.accounts.profile(id))
         .or_else(|| bench.accounts.current(&agent.provider))
 }
@@ -1053,8 +1087,7 @@ fn other_accounts(
     let others: Vec<(Profile, String)> = (takers.others.iter())
         .filter_map(|other| bench.accounts.profile(&other.id).cloned())
         .map(|other| {
-            let status = crate::accounts::status(bench, &other).and_then(|s| s.as_ref().ok());
-            let name = other.shown_name(status);
+            let name = crate::accounts::label(bench, &other);
             (other, name)
         })
         .collect();
@@ -1099,8 +1132,10 @@ fn carry_on_with(
     others: Vec<(Profile, String)>,
     this: &WeakEntity<Workbench>,
 ) -> Vec<AnyElement> {
+    let model = saved(bench, agent).and_then(|saved| saved.model.as_deref());
     let left = |profile: &Profile| {
-        crate::accounts::used(bench, profile).map(|used| (100. - used).clamp(0., 100.).floor())
+        crate::accounts::used(bench, profile, model)
+            .map(|used| (100. - used).clamp(0., 100.).floor())
     };
     let mut others: Vec<(Profile, String, Option<f64>)> = (others.into_iter())
         .map(|(profile, name)| {
@@ -1190,7 +1225,7 @@ fn account_ways(
     }
     let on = chat_account(bench, agent, failure).cloned();
     let name = match &on {
-        Some(profile) => profile.canonical_name(),
+        Some(profile) => crate::accounts::label(bench, profile),
         None => bench
             .launchers()
             .iter()

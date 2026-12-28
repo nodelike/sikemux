@@ -66,30 +66,34 @@ pub fn is_vault_ref(raw: &str) -> bool {
     raw.trim().starts_with("vault:")
 }
 
-pub fn redact_text(text: &str, secrets: &[String]) -> String {
-    if secrets.is_empty() || text.is_empty() {
+pub use sikemux_base::redact::expand_secret_variants;
+
+/// Replaces pre-expanded, longest-first tokens directly without re-expanding variants.
+pub fn redact_text_preexpanded(text: &str, tokens: &[String]) -> String {
+    if tokens.is_empty() || text.is_empty() {
         return text.to_owned();
     }
     let mut out = text.to_owned();
-    for secret in secrets {
-        if !secret.is_empty() && out.contains(secret.as_str()) {
-            out = out.replace(secret.as_str(), "••••••••");
+    for token in tokens {
+        if !token.is_empty() && out.contains(token.as_str()) {
+            out = out.replace(token.as_str(), "••••••••");
         }
     }
     out
 }
 
-pub fn redact_value(value: &mut Value, secrets: &[String]) {
-    if secrets.is_empty() {
+/// Walks a JSON value and replaces pre-expanded tokens directly with zero per-leaf re-expansion.
+pub fn redact_value_preexpanded(value: &mut Value, tokens: &[String]) {
+    if tokens.is_empty() {
         return;
     }
     match value {
         Value::String(s) => {
-            *s = redact_text(s, secrets);
+            *s = redact_text_preexpanded(s, tokens);
         }
         Value::Array(items) => {
             for item in items {
-                redact_value(item, secrets);
+                redact_value_preexpanded(item, tokens);
             }
         }
         Value::Object(map) => {
@@ -98,11 +102,28 @@ pub fn redact_value(value: &mut Value, secrets: &[String]) {
                 if skip_image_data && key == "data" {
                     continue;
                 }
-                redact_value(val, secrets);
+                redact_value_preexpanded(val, tokens);
             }
         }
         _ => {}
     }
+}
+
+pub fn redact_text(text: &str, secrets: &[String]) -> String {
+    if secrets.is_empty() || text.is_empty() {
+        return text.to_owned();
+    }
+    let expanded = sikemux_base::redact::expand_secret_list(secrets);
+    redact_text_preexpanded(text, &expanded)
+}
+
+pub fn redact_value(value: &mut Value, secrets: &[String]) {
+    if secrets.is_empty() {
+        return;
+    }
+    // Precompute encoded variants once for the entire JSON tree (O(M) instead of O(N×M)).
+    let expanded = sikemux_base::redact::expand_secret_list(secrets);
+    redact_value_preexpanded(value, &expanded);
 }
 
 fn is_encoded_image_payload(map: &Map<String, Value>) -> bool {

@@ -133,6 +133,11 @@ describe("sikemux.caddy api.sikemux.com request_body limits", () => {
           path: "/v1/mods/documents",
           honoMaxBytes: 4 * MiB,
         },
+        {
+          method: "POST",
+          path: "/v1/requests/somecapabilitytoken1234567890/respond",
+          honoMaxBytes: 16 * MiB,
+        },
       ];
 
     for (const { method, path, honoMaxBytes } of cases) {
@@ -195,6 +200,10 @@ describe("sikemux.caddy api.sikemux.com access log redaction", () => {
       "/v1/pages/-/assets/pic.png",
     );
     expect(redact("/v1/shares/share123")).toBe("/v1/shares/-");
+    expect(redact("/v1/requests/secretToken123")).toBe("/v1/requests/-");
+    expect(redact("/v1/requests/secretToken123/respond")).toBe(
+      "/v1/requests/-/respond",
+    );
     expect(
       redact(
         "/v1/oauth/broker/figma/callback?code=auth_code&state=smx1.54321.csrf",
@@ -206,5 +215,37 @@ describe("sikemux.caddy api.sikemux.com access log redaction", () => {
     expect(redact("/v1/oauth/broker/figma/config")).toBe(
       "/v1/oauth/broker/figma/config",
     );
+  });
+});
+
+describe("sikemux.caddy app.sikemux.com access log redaction", () => {
+  function parseAppUriFilter(source: string): {
+    regex: RegExp;
+    replacement: string;
+  } {
+    const appStart = source.indexOf("app.sikemux.com {");
+    const updatesStart = source.indexOf("updates.sikemux.com {");
+    expect(appStart).toBeGreaterThanOrEqual(0);
+    expect(updatesStart).toBeGreaterThan(appStart);
+    const block = source.slice(appStart, updatesStart);
+    const match = /^\t+request>uri\s+regexp\s+(\S+)\s+(\S+)$/m.exec(block);
+    if (!match?.[1] || !match[2]) {
+      throw new Error("Missing request>uri regexp filter in app.sikemux.com");
+    }
+    return {
+      regex: new RegExp(match[1]),
+      replacement: match[2].replace(/\$\{(\d+)\}/g, "$$$1"),
+    };
+  }
+
+  it("redacts /s/, /p/, and /r/ capability tokens while leaving normal app routes intact", () => {
+    const { regex, replacement } = parseAppUriFilter(CADDYFILE);
+    const redact = (uri: string) => uri.replace(regex, replacement);
+
+    expect(redact("/s/shareToken123")).toBe("/s/-");
+    expect(redact("/p/pageSlug456")).toBe("/p/-");
+    expect(redact("/r/magicRequestToken789")).toBe("/r/-");
+    expect(redact("/r/magicRequestToken789?ref=email")).toBe("/r/-?ref=email");
+    expect(redact("/settings")).toBe("/settings");
   });
 });

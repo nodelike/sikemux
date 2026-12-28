@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -8,14 +8,15 @@ use serde::{Deserialize, Serialize};
 use sikemux_calls::vault::{
     VaultAuditEntry, VaultAuditLogParams, VaultAuditStatus, VaultCategory, VaultDeliveryMode,
     VaultDocumentInput, VaultDocumentSummary, VaultEntryDetail, VaultEntrySummary, VaultFieldInput,
-    VaultFieldKind, VaultFieldRevealed, VaultFieldSummary, VaultListParams, VaultScope,
-    VaultSource, VaultUpsertParams,
+    VaultFieldKind, VaultFieldRevealed, VaultFieldSummary, VaultListParams, VaultLoginAction,
+    VaultLoginCandidate, VaultLoginMatchParams, VaultLoginMatchResult, VaultLoginUpdateParams,
+    VaultScope, VaultSource, VaultUpsertParams,
 };
 use sikemux_process::clock::epoch_ms;
 
 use super::crypto::{
-    candidate_domain_matches, mask_value, normalize_domain, open, parse_op_ref, seal,
-    sha256_prefix, valid_entry_id, Key,
+    candidate_domain_matches, constant_time_eq, mask_value, normalize_domain, open, parse_op_ref,
+    seal, sha256_prefix, valid_entry_id, Key,
 };
 
 const VAULT_DIR: &str = "agent-vault";
@@ -68,6 +69,10 @@ pub(crate) struct StoredEntry {
     /// Where the person's own vault keeps it, as this host last wrote or read it there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) synced: Option<Synced>,
+    /// Explicit opt-in allowing agents to read non-secret fields/text of a `Documents` entry.
+    /// Strictly forbidden on Secrets, Payments, Details, 1Password items, or private keys.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) agent_readable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,12 +101,16 @@ struct EntriesFile {
     /// Items deleted here, by their id on the account, with the revision this host last read.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     removed: BTreeMap<String, i64>,
+    /// Exact normalized site hosts the person chose "Never for this site" on.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    never_sites: BTreeSet<String>,
 }
 
 pub(crate) struct VaultStore {
     root: Option<PathBuf>,
     key: Option<Key>,
     pub(crate) entries: BTreeMap<String, StoredEntry>,
+    pub(crate) never_sites: BTreeSet<String>,
     ephemeral_entries: BTreeMap<String, (StoredEntry, u64)>,
     ephemeral_docs: BTreeMap<String, Vec<u8>>,
     in_memory_docs: BTreeMap<String, Vec<u8>>,
@@ -125,6 +134,7 @@ impl VaultStore {
             root: data_dir.map(|dir| dir.join(VAULT_DIR)),
             key,
             entries: BTreeMap::new(),
+            never_sites: BTreeSet::new(),
             ephemeral_entries: BTreeMap::new(),
             ephemeral_docs: BTreeMap::new(),
             in_memory_docs: BTreeMap::new(),
@@ -185,6 +195,7 @@ impl VaultStore {
             self.entries = parsed.entries;
             self.personal = parsed.personal;
             self.removed = parsed.removed;
+            self.never_sites = parsed.never_sites;
         }
         let audit_path = root.join(AUDIT_FILE);
         if audit_path.is_file() {
@@ -215,6 +226,7 @@ impl VaultStore {
             entries,
             personal: self.personal.clone(),
             removed: self.removed.clone(),
+            never_sites: self.never_sites.clone(),
         })
         .map_err(|error| format!("could not encode Agentic Vault: {error}"))?;
         let sealed = seal(&key, ENTRIES_AAD, &payload)?;
@@ -283,6 +295,23 @@ impl VaultStore {
                 .ok_or_else(|| "vault document blob not found".to_owned())?
         };
         open(&key, &Self::doc_aad(id), &sealed)
+    }
+
+    pub(crate) fn read_entry_document_bytes(&mut self, id: &str) -> Result<Vec<u8>, String> {
+        self.ensure_loaded()?;
+        self.prune_ephemeral();
+        if self.entries.contains_key(id) {
+            let bytes = self.read_document_bytes(id)?;
+            self.fetched_docs.remove(id);
+            Ok(bytes)
+        } else if self.ephemeral_entries.contains_key(id) {
+            self.ephemeral_docs
+                .get(id)
+                .cloned()
+                .ok_or_else(|| "ephemeral document payload not found".to_owned())
+        } else {
+            Err(format!("vault entry {id} does not hold a document"))
+        }
     }
 
     pub(crate) fn stage_document_file(&mut self, id: &str) -> Result<(PathBuf, String), String> {
@@ -419,9 +448,24 @@ impl VaultStore {
         let now = epoch_ms();
         let id = format!("vlt_once_{}", uuid::Uuid::new_v4().simple());
         let fields = build_fields(params.category, params.fields, None)?;
-        let document = match params.document {
-            Some(doc_input) => {
-                let (bytes, doc_summary) = read_document_input(doc_input)?;
+        let agent_readable = params.agent_readable.unwrap_or(false);
+        let doc_data = match params.document {
+            Some(doc_input) => Some(read_document_input(doc_input)?),
+            None => None,
+        };
+        if params.category == VaultCategory::Documents && doc_data.is_none() {
+            return Err("a Documents vault entry requires a document attachment".to_owned());
+        }
+        if agent_readable {
+            validate_agent_readable(
+                params.category,
+                &params.source,
+                &fields,
+                doc_data.as_ref().map(|(bytes, _)| bytes.as_slice()),
+            )?;
+        }
+        let document = match doc_data {
+            Some((bytes, doc_summary)) => {
                 self.ephemeral_docs.insert(id.clone(), bytes);
                 Some(doc_summary)
             }
@@ -430,7 +474,7 @@ impl VaultStore {
         if params.category == VaultCategory::Documents && document.is_none() {
             return Err("a Documents vault entry requires a document attachment".to_owned());
         }
-        let domains = normalize_domains(params.domains);
+        let domains = normalize_domains(params.domains)?;
         let delivery_mode = params.delivery_mode.unwrap_or(match params.category {
             VaultCategory::Documents => VaultDeliveryMode::PrivateTempFile,
             _ => VaultDeliveryMode::BlindFill,
@@ -458,6 +502,7 @@ impl VaultStore {
             last_used_at: None,
             local_only: false,
             synced: None,
+            agent_readable,
         };
         let summary = entry.summary();
         self.ephemeral_entries
@@ -534,10 +579,39 @@ impl VaultStore {
         };
         let is_new = existing.is_none();
         let fields = build_fields(params.category, params.fields, existing.as_ref())?;
+        let agent_readable = params
+            .agent_readable
+            .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.agent_readable));
         let new_document = params.document.is_some();
-        let document = match params.document {
-            Some(doc_input) => {
-                let (bytes, doc_summary) = read_document_input(doc_input)?;
+        let new_doc_data = match params.document {
+            Some(doc_input) => Some(read_document_input(doc_input)?),
+            None => None,
+        };
+        if params.category == VaultCategory::Documents
+            && new_doc_data.is_none()
+            && existing
+                .as_ref()
+                .and_then(|e| e.document.as_ref())
+                .is_none()
+        {
+            return Err("a Documents vault entry requires a document attachment".to_owned());
+        }
+        if agent_readable {
+            let existing_bytes = if new_doc_data.is_none()
+                && existing.as_ref().is_some_and(|e| e.document.is_some())
+            {
+                self.read_document_bytes(&id).ok()
+            } else {
+                None
+            };
+            let check_bytes = new_doc_data
+                .as_ref()
+                .map(|(bytes, _)| bytes.as_slice())
+                .or(existing_bytes.as_deref());
+            validate_agent_readable(params.category, &params.source, &fields, check_bytes)?;
+        }
+        let document = match new_doc_data {
+            Some((bytes, doc_summary)) => {
                 self.save_document_bytes(&id, &bytes)?;
                 Some(doc_summary)
             }
@@ -546,7 +620,7 @@ impl VaultStore {
         if params.category == VaultCategory::Documents && document.is_none() {
             return Err("a Documents vault entry requires a document attachment".to_owned());
         }
-        let domains = normalize_domains(params.domains);
+        let domains = normalize_domains(params.domains)?;
         let delivery_mode = params.delivery_mode.unwrap_or(match params.category {
             VaultCategory::Documents => VaultDeliveryMode::PrivateTempFile,
             _ => VaultDeliveryMode::BlindFill,
@@ -585,6 +659,7 @@ impl VaultStore {
             last_used_at,
             local_only,
             synced,
+            agent_readable,
         };
         let summary = entry.summary();
         let field_keys: Vec<String> = entry.fields.iter().map(|f| f.key.clone()).collect();
@@ -760,6 +835,328 @@ impl VaultStore {
         tokens.dedup();
         tokens
     }
+
+    pub(crate) fn never_list(&mut self) -> Result<Vec<String>, String> {
+        self.ensure_loaded()?;
+        Ok(self.never_sites.iter().cloned().collect())
+    }
+
+    pub(crate) fn never_set(&mut self, site: &str, never: bool) -> Result<Vec<String>, String> {
+        self.ensure_loaded()?;
+        let normalized = normalize_domain(site);
+        if normalized.is_empty() {
+            return Err("site is required".to_owned());
+        }
+        let changed = if never {
+            self.never_sites.insert(normalized)
+        } else {
+            self.never_sites.remove(&normalized)
+        };
+        if changed {
+            self.persist_entries()?;
+        }
+        Ok(self.never_sites.iter().cloned().collect())
+    }
+
+    pub(crate) fn login_match(
+        &mut self,
+        params: &VaultLoginMatchParams,
+        exclude_personal: bool,
+    ) -> Result<VaultLoginMatchResult, String> {
+        self.ensure_loaded()?;
+        let site = normalize_domain(&params.site);
+        if site.is_empty() {
+            return Err("site is required".to_owned());
+        }
+        let never = self.never_sites.contains(&site);
+        let target_user = params.username.trim();
+        let target_password = params.password.as_deref().filter(|p| !p.is_empty());
+
+        let mut matched: Vec<(&StoredEntry, VaultLoginCandidate)> = self
+            .entries
+            .values()
+            .filter(|entry| entry.category == VaultCategory::Secrets)
+            .filter(|entry| !(exclude_personal && matches!(entry.scope, VaultScope::Personal)))
+            .filter(|entry| {
+                !entry.domains.is_empty()
+                    && entry
+                        .domains
+                        .iter()
+                        .any(|pattern| candidate_domain_matches(pattern, &site))
+            })
+            .map(|entry| {
+                let user_field = entry_username_field(entry);
+                let pass_field = entry_password_field(entry);
+                let entry_user = user_field
+                    .and_then(|f| f.value.as_deref())
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty());
+                let username_hint = entry_user.map(|u| mask_value(VaultFieldKind::Email, true, u));
+                let username_matches = !target_user.is_empty()
+                    && entry_user.is_some_and(|u| u.eq_ignore_ascii_case(target_user));
+                let read_only = matches!(entry.source, VaultSource::OnePassword { .. })
+                    || pass_field.is_some_and(|f| f.op_ref.is_some() && f.value.is_none());
+                let password_differs = match (target_password, read_only) {
+                    (Some(given), false) => pass_field
+                        .and_then(|f| f.value.as_deref())
+                        .map(|saved| !constant_time_eq(saved.as_bytes(), given.as_bytes())),
+                    _ => None,
+                };
+                let candidate = VaultLoginCandidate {
+                    id: entry.id.clone(),
+                    title: entry.title.clone(),
+                    scope: entry.scope.clone(),
+                    source: entry.source.clone(),
+                    domains: entry.domains.clone(),
+                    username_hint,
+                    username_matches,
+                    read_only,
+                    password_differs,
+                };
+                (entry, candidate)
+            })
+            .collect();
+
+        matched.sort_by(|(a, ca), (b, cb)| {
+            cb.username_matches
+                .cmp(&ca.username_matches)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.title.cmp(&b.title))
+        });
+
+        let candidates: Vec<VaultLoginCandidate> =
+            matched.into_iter().map(|(_, cand)| cand).collect();
+
+        let (action, update_entry_id, password_differs) = if never {
+            (VaultLoginAction::Never, None, false)
+        } else if target_password.is_none() {
+            if candidates.is_empty() {
+                (VaultLoginAction::SaveNew, None, false)
+            } else {
+                (VaultLoginAction::Linked, None, false)
+            }
+        } else if candidates
+            .iter()
+            .any(|c| c.username_matches && c.password_differs == Some(false))
+        {
+            (VaultLoginAction::Linked, None, false)
+        } else if let Some(writable) = candidates
+            .iter()
+            .find(|c| c.username_matches && !c.read_only && c.password_differs != Some(false))
+        {
+            (
+                VaultLoginAction::Update,
+                Some(writable.id.clone()),
+                writable.password_differs.unwrap_or(true),
+            )
+        } else if candidates.iter().any(|c| c.username_matches && c.read_only) {
+            (VaultLoginAction::Linked, None, false)
+        } else {
+            (VaultLoginAction::SaveNew, None, false)
+        };
+
+        Ok(VaultLoginMatchResult {
+            site,
+            never,
+            action,
+            update_entry_id,
+            password_differs,
+            matches: candidates,
+        })
+    }
+
+    pub(crate) fn login_update(
+        &mut self,
+        params: &VaultLoginUpdateParams,
+        actor: &str,
+    ) -> Result<VaultEntrySummary, String> {
+        self.ensure_loaded()?;
+        if params.password.is_empty() {
+            return Err("password is required".to_owned());
+        }
+        let id = params.id.trim();
+        let entry = self
+            .entries
+            .get_mut(id)
+            .ok_or_else(|| format!("vault entry '{id}' was not found"))?;
+        if entry.category != VaultCategory::Secrets {
+            return Err("only Secrets entries can be updated via login update".to_owned());
+        }
+        if matches!(entry.source, VaultSource::OnePassword { .. }) {
+            return Err(
+                "1Password entries are read-only and cannot be updated by Sikemux".to_owned(),
+            );
+        }
+        let field_key = if let Some(field) = entry_password_field_mut(entry) {
+            if field.op_ref.is_some() && field.value.is_none() {
+                return Err(
+                    "1Password-backed password fields cannot be updated by Sikemux".to_owned(),
+                );
+            }
+            field.value = Some(params.password.clone());
+            field.sensitive = true;
+            field.key.clone()
+        } else {
+            entry.fields.push(StoredField {
+                key: "password".to_owned(),
+                label: "Password".to_owned(),
+                kind: VaultFieldKind::Password,
+                sensitive: true,
+                value: Some(params.password.clone()),
+                op_ref: None,
+            });
+            "password".to_owned()
+        };
+        entry.updated_at = epoch_ms();
+        let summary = entry.summary();
+        let audit_title = entry.title.clone();
+        let audit_category = entry.category;
+        let audit_delivery = entry.delivery_mode;
+        let audit_domain = entry.domains.first().cloned();
+        let entry_id = entry.id.clone();
+        self.persist_entries()?;
+        self.record_audit_inner(
+            &entry_id,
+            &audit_title,
+            audit_category,
+            vec![field_key],
+            actor,
+            audit_domain,
+            "vault.login_update",
+            audit_delivery,
+            VaultAuditStatus::Updated,
+        );
+        Ok(summary)
+    }
+
+    /// Collects literal sensitive secret values (passwords, API keys, cards, tax/account IDs)
+    /// for outbound secret-leak checks, skipping short tokens and non-sensitive detail fields.
+    pub(crate) fn sensitive_secret_tokens(&mut self) -> Vec<String> {
+        if !self.loaded {
+            let has_file = self
+                .root
+                .as_ref()
+                .is_some_and(|root| root.join(ENTRIES_FILE).is_file());
+            if has_file && self.ensure_loaded().is_err() {
+                return Vec::new();
+            }
+        }
+        self.prune_ephemeral();
+        let mut tokens = Vec::new();
+        for entry in self
+            .entries
+            .values()
+            .chain(self.ephemeral_entries.values().map(|(entry, _)| entry))
+        {
+            for field in &entry.fields {
+                if !field.sensitive && !field.kind.is_inherently_sensitive() {
+                    continue;
+                }
+                if let Some(value) = field.value.as_deref() {
+                    for token in super::crypto::redaction_tokens(value, field.kind) {
+                        if token.chars().count() >= 6 {
+                            tokens.push(token);
+                        }
+                    }
+                }
+            }
+        }
+        tokens.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        tokens.dedup();
+        tokens
+    }
+
+    /// Returns saved persistent Vault domain patterns visible to the caller's scope for
+    /// HTTPS browser navigation allowlisting under taint.
+    pub(crate) fn saved_navigation_domains(
+        &mut self,
+        org_shed: bool,
+        allowed_org_id: Option<&str>,
+    ) -> Vec<String> {
+        if !self.loaded {
+            let has_file = self
+                .root
+                .as_ref()
+                .is_some_and(|root| root.join(ENTRIES_FILE).is_file());
+            if has_file && self.ensure_loaded().is_err() {
+                return Vec::new();
+            }
+        }
+        let allowed_org = allowed_org_id
+            .map(crate::server::space::taint::canonical_org_key)
+            .filter(|org| !org.is_empty());
+        let mut domains = Vec::new();
+        for entry in self.entries.values() {
+            let scope_ok = match &entry.scope {
+                VaultScope::Personal => !org_shed,
+                VaultScope::Org { org_id, .. } => allowed_org.as_deref().is_some_and(|allowed| {
+                    crate::server::space::taint::canonical_org_key(org_id) == allowed
+                }),
+            };
+            if !scope_ok {
+                continue;
+            }
+            for domain in &entry.domains {
+                let trimmed = domain.trim();
+                if !trimmed.is_empty() && !domains.iter().any(|d| d == trimmed) {
+                    domains.push(trimmed.to_owned());
+                }
+            }
+        }
+        domains
+    }
+}
+
+fn entry_username_field(entry: &StoredEntry) -> Option<&StoredField> {
+    entry
+        .fields
+        .iter()
+        .find(|f| {
+            matches!(
+                f.key.to_ascii_lowercase().as_str(),
+                "username" | "user" | "login" | "email"
+            )
+        })
+        .or_else(|| {
+            entry
+                .fields
+                .iter()
+                .find(|f| f.kind == VaultFieldKind::Email)
+        })
+}
+
+fn entry_password_field(entry: &StoredEntry) -> Option<&StoredField> {
+    entry
+        .fields
+        .iter()
+        .find(|f| {
+            matches!(
+                f.key.to_ascii_lowercase().as_str(),
+                "password" | "pass" | "passcode" | "passphrase" | "pwd" | "secret"
+            )
+        })
+        .or_else(|| {
+            entry
+                .fields
+                .iter()
+                .find(|f| matches!(f.kind, VaultFieldKind::Password | VaultFieldKind::Secret))
+        })
+}
+
+fn entry_password_field_mut(entry: &mut StoredEntry) -> Option<&mut StoredField> {
+    if let Some(pos) = entry.fields.iter().position(|f| {
+        matches!(
+            f.key.to_ascii_lowercase().as_str(),
+            "password" | "pass" | "passcode" | "passphrase" | "pwd" | "secret"
+        )
+    }) {
+        return entry.fields.get_mut(pos);
+    }
+    let pos = entry
+        .fields
+        .iter()
+        .position(|f| matches!(f.kind, VaultFieldKind::Password | VaultFieldKind::Secret))?;
+    entry.fields.get_mut(pos)
 }
 
 impl StoredEntry {
@@ -803,8 +1200,69 @@ impl StoredEntry {
             created_at: self.created_at,
             updated_at: self.updated_at,
             last_used_at: self.last_used_at,
+            agent_readable: self.agent_readable,
         }
     }
+}
+
+pub(crate) fn is_credential_or_payment_field(kind: VaultFieldKind) -> bool {
+    matches!(
+        kind,
+        VaultFieldKind::Password
+            | VaultFieldKind::Secret
+            | VaultFieldKind::Totp
+            | VaultFieldKind::CardNumber
+            | VaultFieldKind::Cvc
+            | VaultFieldKind::AccountNumber
+    )
+}
+
+fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+pub(crate) fn looks_like_private_key(bytes: &[u8]) -> bool {
+    (contains_ascii_case_insensitive(bytes, b"-----BEGIN ")
+        && contains_ascii_case_insensitive(bytes, b"PRIVATE KEY"))
+        || contains_ascii_case_insensitive(bytes, b"PUTTY-USER-KEY-FILE")
+        || contains_ascii_case_insensitive(bytes, b"AGE-SECRET-KEY-")
+}
+
+/// Enforces that `agent_readable` may only ever be enabled on non-secret Sikemux `Documents`
+/// entries without credential/payment fields or private key material.
+pub(crate) fn validate_agent_readable(
+    category: VaultCategory,
+    source: &VaultSource,
+    fields: &[StoredField],
+    doc_bytes: Option<&[u8]>,
+) -> Result<(), String> {
+    if category != VaultCategory::Documents {
+        return Err(format!(
+            "agentReadable is only allowed on non-secret Documents entries, never on '{}' entries",
+            category.as_str()
+        ));
+    }
+    if !matches!(source, VaultSource::Sikemux) {
+        return Err("agentReadable is not allowed on external 1Password vault entries".into());
+    }
+    if fields
+        .iter()
+        .any(|f| is_credential_or_payment_field(f.kind) || f.op_ref.is_some())
+    {
+        return Err(
+            "agentReadable is not allowed on entries containing password, secret, TOTP, payment, or 1Password fields"
+                .into(),
+        );
+    }
+    if doc_bytes.is_some_and(looks_like_private_key) {
+        return Err("agentReadable is not allowed on private key files".into());
+    }
+    Ok(())
 }
 
 fn build_fields(
@@ -885,15 +1343,21 @@ fn sanitize_field_key(raw: &str) -> Result<String, String> {
     Ok(key.to_owned())
 }
 
-fn normalize_domains(domains: Vec<String>) -> Vec<String> {
+fn normalize_domains(domains: Vec<String>) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     for raw in domains {
+        if raw.trim().is_empty() {
+            continue;
+        }
         let normalized = normalize_domain(&raw);
-        if !normalized.is_empty() && !out.contains(&normalized) {
+        if normalized.is_empty() {
+            return Err(format!("invalid domain '{raw}'"));
+        }
+        if !out.contains(&normalized) {
             out.push(normalized);
         }
     }
-    out
+    Ok(out)
 }
 
 fn read_document_input(
@@ -970,14 +1434,20 @@ pub(crate) fn guess_mime_type(filename: &str) -> &'static str {
     let lower = filename.to_lowercase();
     if lower.ends_with(".pdf") {
         "application/pdf"
+    } else if lower.ends_with(".docx") {
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    } else if lower.ends_with(".xlsx") {
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     } else if lower.ends_with(".png") {
         "image/png"
     } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
         "image/jpeg"
     } else if lower.ends_with(".webp") {
         "image/webp"
-    } else if lower.ends_with(".txt") {
+    } else if lower.ends_with(".txt") || lower.ends_with(".md") || lower.ends_with(".markdown") {
         "text/plain"
+    } else if lower.ends_with(".csv") {
+        "text/csv"
     } else if lower.ends_with(".json") {
         "application/json"
     } else {

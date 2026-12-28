@@ -1672,6 +1672,14 @@ impl Feed {
         self.flush_locked(&mut inner);
     }
 
+    /// Returns a folded `ChatView` snapshot of the feed's current tail (including native
+    /// `WorkFold` rows) without mutating subscriber state or waking a resting agent.
+    pub fn snapshot_view(&self) -> sikemux_view::chat::ChatView {
+        let mut inner = self.inner.locked();
+        let older = Self::holds_older(&inner);
+        self.fold(&mut inner).view(older)
+    }
+
     /// The rows before `before` in this run of the chat, which a client
     /// shown only the chat's end scrolls back to.
     pub fn history(&self, feed: &str, before: u64, turns: usize) -> Result<ChatPage, String> {

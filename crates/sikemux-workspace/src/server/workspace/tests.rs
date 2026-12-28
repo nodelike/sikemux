@@ -1436,6 +1436,159 @@ fn cold_antigravity_launcher_info_offers_catalog_thought_levels() {
 }
 
 #[test]
+fn stale_profile_cache_uses_live_bare_or_sibling_antigravity_catalog() {
+    let data = tempfile::tempdir().unwrap();
+    let models_opt = |items: &[(&str, &str)]| {
+        let options: Vec<_> = items
+            .iter()
+            .map(|(value, name)| serde_json::json!({ "value": value, "name": name }))
+            .collect();
+        serde_json::json!([
+            {
+                "id": "model",
+                "category": "model",
+                "type": "select",
+                "currentValue": items[0].0,
+                "options": options
+            }
+        ])
+    };
+    let live_eleven = models_opt(&[
+        ("gemini-4-neon", "Gemini Neon"),
+        ("gemini-4-carbon", "Gemini Carbon"),
+        ("gemini-4-argon", "Gemini Argon"),
+        ("gemini-4-hydrogen", "Gemini Hydrogen"),
+        ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+        ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
+        ("gemini-pro-orchestrator-argon", "Orchestrator (Argon)"),
+        ("gemini-3.8-flash", "Gemini 3.8 Flash"),
+        ("claude-opus-5-5", "Claude Opus 5.5"),
+        ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+        ("gpt-oss-120b-medium", "GPT-OSS 120B (Medium)"),
+    ]);
+    let older_eight = models_opt(&[
+        ("gemini-4-neon", "Gemini Neon"),
+        ("gemini-4-carbon", "Gemini Carbon"),
+        ("gemini-helium", "Gemini Helium"),
+        ("gemini-4-hydrogen", "Gemini Hydrogen"),
+        ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+        ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
+        ("claude-opus-5-5", "Claude Opus 5.5"),
+        ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+    ]);
+    let stale_two = models_opt(&[
+        ("gemini-helium", "Gemini Helium"),
+        ("gemini-4-hydrogen", "Gemini Hydrogen"),
+    ]);
+
+    // Reproduce persisted workspace.json where bare "antigravity" has the 11 live models while
+    // the profiled launchers still hold older 8-model and stale 2-model snapshots.
+    let persisted = serde_json::json!({
+        "version": 8,
+        "launcherOptions": {
+            "antigravity": live_eleven,
+            "antigravity:builtin-antigravity": older_eight,
+            "antigravity:profile-1a212e8b79d": stale_two
+        }
+    });
+    std::fs::write(
+        data.path().join("workspace.json"),
+        serde_json::to_vec(&persisted).unwrap(),
+    )
+    .unwrap();
+
+    let workspaces = Workspaces::new(Some(data.path()), None);
+    let mk_launcher = |id: &str| Launcher {
+        id: id.into(),
+        label: "Antigravity".into(),
+        agent: AgentSpec::new("antigravity"),
+        permission_mode: PermissionMode::Bypass,
+        status: None,
+        program: Some("/usr/local/bin/agy".into()),
+    };
+    workspaces.set_launchers(vec![
+        mk_launcher("antigravity:builtin-antigravity"),
+        mk_launcher("antigravity:profile-1a212e8b79d"),
+    ]);
+
+    // Both WorkspaceView launchers (used by Mac & mobile model pickers) and bare launcher_options
+    // (used by agent_list) expose the exact same 11 live models.
+    let view = workspaces.view();
+    for id in [
+        "antigravity:builtin-antigravity",
+        "antigravity:profile-1a212e8b79d",
+    ] {
+        let info = view
+            .launchers
+            .iter()
+            .find(|l| l.id == id)
+            .expect("antigravity launcher present");
+        let values: Vec<&str> = info
+            .model
+            .as_ref()
+            .expect("models populated")
+            .choices
+            .iter()
+            .map(|c| c.value.as_str())
+            .collect();
+        assert_eq!(values.len(), 11, "{id} should expose all 11 live models");
+        assert!(values.contains(&"gemini-4-neon"));
+        assert!(values.contains(&"gemini-4-argon"));
+        assert!(values.contains(&"gemini-3.8-flash"));
+        assert!(values.contains(&"claude-opus-5-5"));
+        assert!(values.contains(&"gpt-oss-120b-medium"));
+        assert!(!values.contains(&"gemini-helium"));
+    }
+    assert!(!workspaces.keeps_options("antigravity:profile-1a212e8b79d"));
+
+    // A fresh live session update on a healthy profile supersedes legacy untimestamped entries
+    // and syncs bare "antigravity", while a degraded 2-model update cannot hijack the catalog.
+    let newer_nine = models_opt(&[
+        ("gemini-4-neon", "Gemini Neon"),
+        ("gemini-4-carbon", "Gemini Carbon"),
+        ("gemini-4-argon", "Gemini Argon"),
+        ("gemini-4-hydrogen", "Gemini Hydrogen"),
+        ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+        ("gemini-3.8-flash", "Gemini 3.8 Flash"),
+        ("claude-opus-5-5", "Claude Opus 5.5"),
+        ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+        ("gpt-oss-120b-medium", "GPT-OSS 120B (Medium)"),
+    ]);
+    workspaces.note_config_options(
+        "antigravity:builtin-antigravity",
+        &newer_nine,
+        &ModelPick::default(),
+    );
+    workspaces.note_config_options(
+        "antigravity:profile-1a212e8b79d",
+        &stale_two,
+        &ModelPick::default(),
+    );
+
+    let bare_after = workspaces
+        .launcher_options("antigravity")
+        .expect("bare options present");
+    let (bare_models, _) = sikemux_agents::acp::pickers::pickers(&bare_after);
+    assert_eq!(bare_models.expect("bare models").choices.len(), 9);
+
+    let profile_view = workspaces
+        .view()
+        .launchers
+        .into_iter()
+        .find(|l| l.id == "antigravity:profile-1a212e8b79d")
+        .expect("profile launcher present");
+    let profile_model = profile_view.model.expect("profile models");
+    let profile_values: Vec<&str> = profile_model
+        .choices
+        .iter()
+        .map(|c| c.value.as_str())
+        .collect();
+    assert_eq!(profile_values.len(), 9);
+    assert!(profile_values.contains(&"gemini-4-neon"));
+    assert!(!profile_values.contains(&"gemini-helium"));
+}
+
+#[test]
 fn v7_to_v8_migration_populates_repos_and_preserves_workspace_state() {
     let data = tempfile::tempdir().unwrap();
     let root = tempfile::tempdir().unwrap();
@@ -1871,4 +2024,122 @@ fn managed_project_safety_and_mn_shared_checkout_refcounting() {
         .unwrap();
     assert_eq!(workspaces.repo_refcount(&terraform), 0);
     assert!(!workspaces.tracked_canonical_set().contains(&terraform));
+}
+
+#[test]
+fn shared_repo_project_ids_matches_refcounts_and_keeps_canonical_cache_across_agent_updates() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let root_path = sikemux_process::files::real_path(root.path()).unwrap();
+    let workspaces = Workspaces::new(Some(data_dir.path()), None);
+
+    // Mirror a realistic busy host: 20 projects and 73 attached local repos (including shared repos
+    // and managed 0-repo project homes).
+    let shared_repo = root_path.join("shared-repo");
+    std::fs::create_dir_all(&shared_repo).unwrap();
+    let mut repo_dirs = Vec::new();
+    for idx in 0..55 {
+        let dir = root_path.join(format!("repo-{idx}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        repo_dirs.push(dir);
+    }
+
+    for p in 0..20 {
+        let proj_id = format!("proj-{p}");
+        let proj_dir = if p % 5 == 0 {
+            let managed = workspaces.project_dir(&proj_id);
+            std::fs::create_dir_all(&managed).unwrap();
+            managed
+        } else {
+            let dir = root_path.join(format!("workspace-{p}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+        workspaces
+            .add_project(
+                proj_dir,
+                Some(format!("Project {p}")),
+                Some(proj_id.clone()),
+                None,
+            )
+            .unwrap();
+        // Attach 3 unique repos + shared repo on even projects -> 20*3 + 10 = 70 attached repos
+        // plus 3 extra on proj-0 = 73 total.
+        for r in 0..3 {
+            let repo = &repo_dirs[(p * 3 + r) % repo_dirs.len()];
+            workspaces
+                .attach_project_repo(&proj_id, repo.clone(), None, r == 0)
+                .unwrap();
+        }
+        if p % 2 == 0 {
+            workspaces
+                .attach_project_repo(&proj_id, shared_repo.clone(), None, false)
+                .unwrap();
+        }
+    }
+    for extra in 0..3 {
+        workspaces
+            .attach_project_repo("proj-0", repo_dirs[50 + extra].clone(), None, false)
+            .unwrap();
+    }
+
+    let projects = workspaces.projects();
+    let batch = workspaces.shared_repo_project_ids(&projects);
+    for project in &projects {
+        assert_eq!(
+            batch.contains(&project.id),
+            workspaces.project_has_shared_repo(&project.id),
+            "batch shared_repo_project_ids must match project_has_shared_repo for {}",
+            project.id
+        );
+    }
+    assert!(batch.contains("proj-0"));
+    assert!(batch.contains("proj-2"));
+
+    // Warm cache size should be preserved across agent updates (which fire constantly while
+    // agents stream) instead of wiping canonical_paths on every Workspaces::change().
+    let warm_before = workspaces.canonical_paths.locked().entries.len();
+    assert!(warm_before > 0);
+    let agent = new_agent(
+        "agent-streaming".to_owned(),
+        "antigravity".to_owned(),
+        "proj-0".to_owned(),
+        projects[0].path.clone(),
+        PermissionMode::WorkspaceWrite,
+    );
+    workspaces.put_agent(agent).unwrap();
+    assert_eq!(
+        workspaces.canonical_paths.locked().entries.len(),
+        warm_before,
+        "agent metadata updates must not clear canonical_paths cache"
+    );
+
+    // Reaches::with_resolver must not hold its cache mutex across caller execution or disk I/O
+    // (re-entering resolve_path inside with_resolver would deadlock if the lock were held).
+    let reentrant = workspaces.reaches.with_resolver(|resolve| {
+        let first = resolve(&projects[0].path);
+        let second = workspaces.reaches.resolve_path(&projects[0].path);
+        (first, second)
+    });
+    assert_eq!(reentrant.0, reentrant.1);
+
+    // Path mutations bump canonical_paths generation and clear both canonical_paths and reaches.
+    let gen_before = workspaces.canonical_paths.locked().generation;
+    workspaces.invalidate_canonical_paths();
+    let cache = workspaces.canonical_paths.locked();
+    assert_eq!(cache.generation, gen_before.wrapping_add(1));
+    assert!(cache.entries.is_empty());
+    drop(cache);
+
+    // Warm single-pass shared-repo computation must stay sub-millisecond per call.
+    let started = std::time::Instant::now();
+    for _ in 0..50 {
+        let ids = workspaces.shared_repo_project_ids(&projects);
+        assert!(ids.contains("proj-0"));
+    }
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(250),
+        "50 warm shared_repo_project_ids passes took {:?}",
+        started.elapsed()
+    );
 }

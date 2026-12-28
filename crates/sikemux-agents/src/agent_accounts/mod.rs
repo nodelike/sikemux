@@ -99,6 +99,75 @@ pub fn profile_signed_in(provider: &str, profile: &Profile) -> bool {
     }
 }
 
+/// Whether an account is authenticated via direct API key (rather than a subscription plan).
+pub fn is_api_key_account(
+    provider: &str,
+    config_path: Option<&str>,
+    launcher_status: Option<&status::AgentStatus>,
+) -> bool {
+    if matches!(
+        launcher_status,
+        Some(status::AgentStatus::Ready { account })
+            if sikemux_view::agent_accounts::is_api_key_auth(account.as_deref())
+    ) {
+        return true;
+    }
+    let Some((checked, _)) = status::known(provider, config_path) else {
+        return false;
+    };
+    if matches!(
+        &checked.status,
+        status::AgentStatus::Ready { account }
+            if sikemux_view::agent_accounts::is_api_key_auth(account.as_deref())
+    ) {
+        return true;
+    }
+    checked
+        .account
+        .as_ref()
+        .and_then(|res| res.as_ref().ok())
+        .is_some_and(|account| {
+            sikemux_view::agent_accounts::is_api_key_auth(account.method.as_deref())
+        })
+}
+
+/// Whether an account is signed into an unpaid Free tier (no paid subscription and no API key),
+/// such as a ChatGPT Free account on Codex.
+pub fn is_unpaid_free_plan(
+    provider: &str,
+    config_path: Option<&str>,
+    launcher_status: Option<&status::AgentStatus>,
+) -> bool {
+    if !matches!(provider, "codex" | "claude") {
+        return false;
+    }
+    if is_api_key_account(provider, config_path, launcher_status) {
+        return false;
+    }
+    if let Some(reading) = usage::last_reading(provider, config_path) {
+        let plan = reading
+            .usage
+            .plan
+            .as_deref()
+            .map(str::trim)
+            .filter(|plan| !plan.is_empty())
+            .or_else(|| {
+                reading
+                    .usage
+                    .tier
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|tier| !tier.is_empty())
+            });
+        if plan.is_some() {
+            return sikemux_view::agent_accounts::is_unpaid_free_plan_tier(provider, plan);
+        }
+    }
+    status::known(provider, config_path)
+        .and_then(|(checked, _)| checked.account.and_then(Result::ok))
+        .is_some_and(|account| account.is_unpaid_free_plan(provider))
+}
+
 /// Whether `id` is still a usable account of `provider` in `cwd`.
 pub fn can_keep(book: &Book, provider: &str, id: &str, cwd: &Path) -> bool {
     let book = book.clone().with_built_ins();
@@ -109,6 +178,7 @@ pub fn can_keep(book: &Book, provider: &str, id: &str, cwd: &Path) -> bool {
         return false;
     };
     if unpaid::is_unpaid(provider, profile.config_path.as_deref())
+        || is_unpaid_free_plan(provider, profile.config_path.as_deref(), None)
         || !book.allowed_in(cwd, &profile.id)
     {
         return false;
@@ -154,7 +224,10 @@ pub fn takers(book: &Book, provider: &str, current: Option<&str>, started: bool)
         .filter(|other| profile_signed_in(provider, other))
         .collect();
     let paid: Vec<&&Profile> = (signed_in.iter().copied())
-        .filter(|other| !unpaid::is_unpaid(provider, other.config_path.as_deref()))
+        .filter(|other| {
+            !unpaid::is_unpaid(provider, other.config_path.as_deref())
+                && !is_unpaid_free_plan(provider, other.config_path.as_deref(), None)
+        })
         .collect();
     let from = current.and_then(|current| current.config_path.as_deref());
     let taking: Vec<ChatAccount> = (paid.iter())

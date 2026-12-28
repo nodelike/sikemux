@@ -3769,18 +3769,81 @@
       "method": "get",
       "path": "/v1/oauth/broker/{provider}/callback",
       "operationId": "oauthBrokerCallback",
-      "summary": "Stateless OAuth redirect relay back to the desktop's local loopback listener",
+      "summary": "OAuth redirect relay back to desktop loopback or completion page for mobile/web handoff",
       "auth": "none",
       "responses": {
+        "200": {
+          "description": "HTML completion page after recording a mobile/web handoff callback."
+        },
         "302": {
           "description": "Redirects the browser to the desktop's 127.0.0.1 loopback callback with the authorization code and unwrapped CSRF state."
         },
         "400": {
-          "description": "The OAuth state envelope is missing or invalid.",
+          "description": "The OAuth state envelope is missing, expired, or invalid.",
           "body": "ApiError"
         },
         "404": {
           "description": "Unknown broker provider.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "Too many requests from this address.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/oauth/broker/{provider}/handoff",
+      "operationId": "createOauthBrokerHandoff",
+      "summary": "Create a short-lived non-loopback OAuth handoff session for mobile or web clients",
+      "auth": "none",
+      "request": "OauthBrokerHandoffRequest",
+      "responses": {
+        "200": {
+          "description": "Short-lived handoff state and single-use poll token.",
+          "body": "OauthBrokerHandoff"
+        },
+        "400": {
+          "description": "The request body is invalid.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "Unknown broker provider.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "Too many requests from this address.",
+          "body": "ApiError"
+        },
+        "503": {
+          "description": "The provider is not configured on this server.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/oauth/broker/{provider}/handoff/{handoffId}/poll",
+      "operationId": "pollOauthBrokerHandoff",
+      "summary": "Poll and atomically consume a mobile/web OAuth handoff callback once the browser finishes",
+      "auth": "none",
+      "request": "OauthBrokerHandoffPollRequest",
+      "responses": {
+        "200": {
+          "description": "Pending status or single-use authorization code/error from the provider callback.",
+          "body": "OauthBrokerHandoffPollResponse"
+        },
+        "400": {
+          "description": "The request body is invalid.",
+          "body": "ApiError"
+        },
+        "401": {
+          "description": "The poll token does not match the handoff session.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "Unknown provider, or the handoff session expired or was already consumed.",
           "body": "ApiError"
         },
         "429": {
@@ -4561,6 +4624,196 @@
         },
         "403": {
           "description": "Host is not authorized for the scope.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/requests",
+      "operationId": "createExternalRequest",
+      "summary": "Create a scoped external magic approval link that requires no recipient login",
+      "auth": "host",
+      "request": "ExternalRequestCreate",
+      "responses": {
+        "201": {
+          "description": "The created request and its one-time raw capability token.",
+          "body": "ExternalRequestCreated"
+        },
+        "400": {
+          "description": "Invalid request payload or unknown linked page/hook.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Not authorized for the referenced scope, page, or webhook.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "Live external request limit reached for this account.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/requests/{token}",
+      "operationId": "getExternalRequest",
+      "summary": "Read a scoped external magic approval link by capability token (zero login)",
+      "auth": "none",
+      "responses": {
+        "200": {
+          "description": "Scoped external request view (locked preview if passcode is missing).",
+          "body": "ExternalRequestView"
+        },
+        "403": {
+          "description": "Wrong passcode.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "No request matches that token.",
+          "body": "ApiError"
+        },
+        "410": {
+          "description": "Request has expired, been revoked, or been forwarded.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "Too many requests or passcode attempts.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/requests/{token}/respond",
+      "operationId": "respondExternalRequest",
+      "summary": "Submit an approve, request_changes, or upload action on an external magic approval link",
+      "auth": "none",
+      "request": "ExternalRequestRespond",
+      "responses": {
+        "200": {
+          "description": "Response recorded and callback dispatched.",
+          "body": "ExternalRequestRespondResult"
+        },
+        "400": {
+          "description": "Invalid response payload or upload.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Wrong passcode or action not allowed on this link.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "No request matches that token.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "Single-use request already answered or upload limit reached.",
+          "body": "ApiError"
+        },
+        "410": {
+          "description": "Request has expired, been revoked, or been forwarded.",
+          "body": "ApiError"
+        },
+        "413": {
+          "description": "Uploaded file exceeds the request's size cap.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "Too many requests or passcode attempts.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/requests/{token}/forward",
+      "operationId": "forwardExternalRequest",
+      "summary": "Forward an external magic approval link to another recipient, minting a child token and revoking the parent",
+      "auth": "none",
+      "request": "ExternalRequestForward",
+      "responses": {
+        "201": {
+          "description": "Child token minted and parent link marked forwarded/revoked.",
+          "body": "ExternalRequestForwardResult"
+        },
+        "400": {
+          "description": "Invalid forward payload.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Wrong passcode or forwarding is not allowed on this link.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "No request matches that token.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "Maximum forward depth reached or single-use request already answered.",
+          "body": "ApiError"
+        },
+        "410": {
+          "description": "Request has expired, been revoked, or already been forwarded.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "Too many requests or passcode attempts.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/requests/{token}/revoke",
+      "operationId": "revokeExternalRequest",
+      "summary": "Revoke an external magic approval link (by id or raw token) and optionally its forwarded children",
+      "auth": "sessionOrHost",
+      "request": "ExternalRequestRevoke",
+      "responses": {
+        "200": {
+          "description": "Request revoked.",
+          "body": "ExternalRequestRevokeResult"
+        },
+        "404": {
+          "description": "No owned request matches that id or token.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/requests/{id}/state",
+      "operationId": "getExternalRequestState",
+      "summary": "Read the owner/host view of an external magic approval link",
+      "auth": "sessionOrHost",
+      "responses": {
+        "200": {
+          "description": "Request state, responses, uploads, and delegation chain.",
+          "body": "ExternalRequestState"
+        },
+        "404": {
+          "description": "No owned request has that id.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/requests/{id}/uploads/{uploadId}",
+      "operationId": "downloadExternalRequestUpload",
+      "summary": "Download an encrypted file uploaded to an owned external magic approval link",
+      "auth": "sessionOrHost",
+      "responses": {
+        "200": {
+          "description": "Raw uploaded file bytes (application/octet-stream)."
+        },
+        "404": {
+          "description": "No owned request or upload matches that id.",
+          "body": "ApiError"
+        },
+        "503": {
+          "description": "File storage is not configured on this server.",
           "body": "ApiError"
         }
       }

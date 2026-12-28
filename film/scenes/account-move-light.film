@@ -1,0 +1,40 @@
+# An Antigravity chat with two accounts, on a light theme: the switcher, whose percents are of the chat's own
+# Gemini limit, the banner once its account runs out, the move while the next one starts, and
+# the chat after it.
+stage 1440 900
+window 1440 900
+prefer themeId aura-day
+prefer starAsked true
+replies account-move.json
+project storefront line-shop
+core setFaceStyle {"on":false,"pack":"glow","shape":"mixed","motion":false}
+antigravity-is edon.berisha@gmail.com account-move-first.json
+antigravity-account Studio studio.acme@gmail.com account-move-second.json
+settle 6
+# The app opens an empty chat of its own at start: close it.
+key cmd-w
+wait 1
+chat Vega antigravity gemini-4-neon-high
+title "Move checkout onto payment intents"
+settle 8
+click "Account"
+move 500,300
+settle 2
+snap account-switcher-light
+key escape
+settle 1
+say "Move checkout and refunds onto the new payment intents API. Old receipts must still print."
+settle 15
+snap account-limit-light
+click "Asks"
+settle 2
+snap account-ask-light
+key escape
+settle 1
+slow 6
+click "Carry on with stu•••e@gmail.com · 67% left"
+move 500,300
+wait 1.5
+snap account-moving-light
+wait 9
+snap account-moved-light

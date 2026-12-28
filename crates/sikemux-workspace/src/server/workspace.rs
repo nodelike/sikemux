@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -70,7 +70,6 @@ pub use agents::{
     update_agent, AgentPatchExt, CreateAgentParams,
 };
 pub use merging::{MergedFolder, ProjectsAdded, ProjectsBefore};
-pub(crate) use projects::drop_project;
 use projects::*;
 pub use projects::{
     add_project, attach_project_folder, attach_project_repo, detach_project_folder,
@@ -78,6 +77,7 @@ pub use projects::{
     move_project, project_of, project_repos, remove_project, set_defaults,
     set_primary_project_repo, set_spaces, sort_projects, update_project, AddProjectParamsExt,
 };
+pub(crate) use projects::{drop_project, is_managed_project_segment, managed_projects_root};
 
 pub use launchers::*;
 pub use policy::*;
@@ -184,6 +184,9 @@ pub struct Saved {
     /// has not started yet offers the same models and efforts.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     launcher_options: BTreeMap<String, Value>,
+    /// Epoch-ms timestamp of each `launcher_options` update so live catalogs beat stale ones.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    launcher_options_at: BTreeMap<String, u64>,
     /// The model and effort the person last picked for each kind of agent, which its new
     /// chats start on.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -330,6 +333,22 @@ fn patched<T: Serialize + for<'de> Deserialize<'de>>(
         .map_err(|error| CoreError::from(format!("the change does not fit: {error}")))
 }
 
+/// TTL for caching canonicalized paths so external disk renames do not stay stale forever.
+const CANONICAL_PATH_TTL: Duration = Duration::from_secs(45);
+/// TTL for caching failed `real_path` lookups (e.g. an uncreated managed-projects root).
+const MISSING_PATH_CACHE_TTL: Duration = Duration::from_secs(5);
+
+struct CanonicalEntry {
+    path: PathBuf,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+struct CanonicalCache {
+    generation: u64,
+    entries: HashMap<PathBuf, CanonicalEntry>,
+}
+
 pub struct Workspaces {
     published: Mutex<Published>,
     /// Where [`Saved`] is kept; nowhere for a core without a data folder.
@@ -358,8 +377,8 @@ pub struct Workspaces {
     /// The launchers whose agents are being asked what they offer.
     offers_asking: Mutex<HashSet<String>>,
     offers_read: Mutex<HashMap<String, OfferRead>>,
-    /// Cached canonicalized paths for projects and repos, cleared when workspace state changes.
-    canonical_paths: Mutex<HashMap<PathBuf, PathBuf>>,
+    /// Cached canonicalized paths for projects and repos, invalidated on project/repo mutations.
+    canonical_paths: Mutex<CanonicalCache>,
 }
 
 fn prune_managed_host_mirrors(saved: &mut Saved) -> bool {
@@ -469,22 +488,46 @@ impl Workspaces {
         self.published.locked().saved.project(id).is_some()
     }
 
-    /// Canonical path for `path`, cached across view builds until workspace state mutates.
+    /// Canonical path for `path`, cached across view builds until TTL expiry or path mutations.
     pub fn canonical_path(&self, path: &Path) -> PathBuf {
-        if let Some(cached) = self.canonical_paths.locked().get(path).cloned() {
-            return cached;
-        }
-        match sikemux_process::files::real_path(path) {
-            Ok(real) => {
-                let mut cache = self.canonical_paths.locked();
-                if cache.len() >= 4096 {
-                    cache.clear();
+        let now = Instant::now();
+        let generation = {
+            let cache = self.canonical_paths.locked();
+            if let Some(entry) = cache.entries.get(path) {
+                if now < entry.expires_at {
+                    return entry.path.clone();
                 }
-                cache.insert(path.to_path_buf(), real.clone());
-                real
             }
-            Err(_) => path.to_path_buf(),
+            cache.generation
+        };
+        let entry = match sikemux_process::files::real_path(path) {
+            Ok(real) => CanonicalEntry {
+                path: real,
+                expires_at: Instant::now() + CANONICAL_PATH_TTL,
+            },
+            Err(_) => CanonicalEntry {
+                path: path.to_path_buf(),
+                expires_at: Instant::now() + MISSING_PATH_CACHE_TTL,
+            },
+        };
+        let resolved = entry.path.clone();
+        let mut cache = self.canonical_paths.locked();
+        if cache.generation == generation {
+            if cache.entries.len() >= 4096 {
+                cache.entries.clear();
+            }
+            cache.entries.insert(path.to_path_buf(), entry);
         }
+        resolved
+    }
+
+    pub(super) fn invalidate_canonical_paths(&self) {
+        {
+            let mut cache = self.canonical_paths.locked();
+            cache.generation = cache.generation.wrapping_add(1);
+            cache.entries.clear();
+        }
+        self.reaches.invalidate();
     }
 
     /// Changes what is saved, keeps it, and tells the core when anything
@@ -494,7 +537,6 @@ impl Workspaces {
         let changed = change(&mut published.saved)?;
         let saved = self.file.save_soon(&published.saved);
         drop(published);
-        self.canonical_paths.locked().clear();
         if saved {
             self.wake.now();
         }

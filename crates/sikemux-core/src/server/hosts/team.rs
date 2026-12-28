@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sikemux_process::sync::Locked;
 
 use sikemux_view::inbox::{AgentShown, InboxItem};
-use sikemux_wire::protocol::{AgentStatus, Attention};
+use sikemux_wire::protocol::{AgentStatus, Attention, PermissionMode};
 
 use super::super::kept::Kept;
 use super::super::project_move::{Items, ProjectMove};
@@ -71,6 +71,10 @@ pub(crate) struct Foreign {
     /// The call that starts it there, while whether it started is not known yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<String>,
+    /// The permission mode this worker was last launched or reopened with, so remote reopen
+    /// can cap against it just like local reopen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<PermissionMode>,
 }
 
 /// What a host says of one of its agents to the hosts that agent's teammates run on: all its

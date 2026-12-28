@@ -22,6 +22,8 @@ struct Listed {
 struct Account {
     provider: String,
     name: String,
+    /// The name its agent gives for the account.
+    advertised: Option<String>,
     /// Signed out when it has none.
     email: Option<String>,
     /// The account new chats of its agent start on.
@@ -84,6 +86,7 @@ pub(super) fn staged(listed: &serde_json::Value) -> anyhow::Result<StagedAccount
             launcher: format!("{}:{id}", account.provider),
             provider: account.provider.clone(),
             label: account.name.clone(),
+            name: account.advertised.clone(),
             email: account.email.clone(),
             signed_in: account.email.is_some(),
             usage: Some(Usage {
@@ -116,7 +119,7 @@ pub(super) fn staged(listed: &serde_json::Value) -> anyhow::Result<StagedAccount
         });
         statuses.push(AccountStatus {
             signed_in: account.email.is_some(),
-            name: None,
+            name: account.advertised,
             email: account.email,
             plan: None,
             organization: None,

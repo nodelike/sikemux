@@ -79,7 +79,9 @@ impl Workbench {
                 self.desks.read(cx).rearm_snips();
                 self.show_pins(cx);
                 self.sync_page_find(cx);
+                self.follow_login_sites(cx);
             }
+            Heard::LoginOffer { tab, offer } => self.login_offer_changed(tab, offer, window, cx),
             Heard::Pinned(agent, tab, pin) => self.pinned(&agent, tab, pin, cx),
             Heard::DraftPinned(agent, tab, pin) => self.draft_pinned(&agent, tab, pin, cx),
             Heard::ElementPicked(agent, tab, element) => {
@@ -99,6 +101,9 @@ impl Workbench {
                 if visible {
                     self.notify(downloaded(&download), cx);
                 }
+            }
+            Heard::Shortcut(shortcut) if shortcut.code == "Escape" => {
+                self.tuck_login(&shortcut.tab_id, window, cx)
             }
             Heard::Shortcut(shortcut) => {
                 let primary = if cfg!(target_os = "macos") {
@@ -372,6 +377,9 @@ impl Workbench {
             }
             (departed, sim_ended)
         });
+        if !departed.is_empty() {
+            crate::chat::team_thread::release(self, cx);
+        }
         for agent in &departed {
             self.sims.update(cx, |sims, _| sims.let_go_device(agent));
             self.desktop.evict_agent(agent);
@@ -897,21 +905,36 @@ impl Workbench {
                 let title = bench
                     .session_at(&place, session)
                     .map_or_else(|| t!("Terminal").to_owned(), crate::terminal::desk_name_of);
-                bench.put_on_desk(
-                    &agent,
-                    DeskItem::Terminal {
-                        place,
-                        session,
-                        title,
-                    },
-                    true,
-                    cx,
-                );
+                let item = DeskItem::Terminal {
+                    place,
+                    session,
+                    title,
+                };
+                bench
+                    .desks
+                    .update(cx, |desks, cx| desks.put(&agent, item, true, cx));
+                bench.bring_out_desk(&agent, cx);
                 bench.parts.redraw_stage(cx);
                 bench.parts.redraw(&bench.parts.agents, cx);
             });
         })
         .detach();
+    }
+
+    /// Brings `agent`'s desk out for what the person just put on it. In a split of two it takes
+    /// the other pane's place, as the desk's own button does.
+    fn bring_out_desk(&mut self, agent: &str, cx: &mut Context<Self>) {
+        let beside = self.tab().and_then(|tab| {
+            if view_of(&tab.pane, PaneKind::Desk, agent).is_some() {
+                return None;
+            }
+            let view = view_of(&tab.pane, PaneKind::Agent, agent)?;
+            Some((self.pane_beside(&tab.id, &view)?, view))
+        });
+        match beside {
+            Some((other, view)) => self.desk_for_pane(&other, &view, agent, false, cx),
+            None => self.ensure_desk_open(agent, cx),
+        }
     }
 
     /// Brings the chat `agent` of the host at `place` to the front, its desk out with the
@@ -1148,7 +1171,7 @@ impl Workbench {
     pub(crate) fn close_desk_item(&mut self, agent: &str, item: DeskItem, cx: &mut Context<Self>) {
         let closing = match &item {
             DeskItem::File(path) => vec![crate::editor::FileKey::new(self.place(), path)],
-            DeskItem::Terminal { .. } => Vec::new(),
+            DeskItem::Terminal { .. } | DeskItem::TeamThread(_) => Vec::new(),
             DeskItem::Mod(id) => {
                 if let Some((core, _)) = self.home_of(agent) {
                     core.call_typed::<call::CloseDeskMod>(DeskModParams {
@@ -1175,7 +1198,7 @@ impl Workbench {
                                 .remove(&key)
                                 .then_some((place.clone(), *session))
                         }
-                        DeskItem::File(_) | DeskItem::Mod(_) => None,
+                        DeskItem::File(_) | DeskItem::Mod(_) | DeskItem::TeamThread(_) => None,
                     }
                 });
                 if let Some((place, session)) = shell {
@@ -1186,6 +1209,7 @@ impl Workbench {
                         },
                     );
                 }
+                crate::chat::team_thread::release(bench, cx);
                 bench.shut_empty_desk(&agent, cx);
             },
             cx,
@@ -1363,7 +1387,7 @@ impl Workbench {
         };
         let Some(desk) = self.desk_of(tab, agent) else {
             if let Some(other) = self.pane_beside(tab, view) {
-                return self.desk_for_pane(&other, view, agent, cx);
+                return self.desk_for_pane(&other, view, agent, true, cx);
             }
             self.split_desk(&self.target(), &strip, tab, view, agent, false);
             return self.open_first_page(agent, cx);
@@ -1390,8 +1414,15 @@ impl Workbench {
     }
 
     /// Puts `agent`'s desk where `other` is in a split, which has no room for a third pane, and
-    /// `other` back on Undo.
-    fn desk_for_pane(&mut self, other: &str, view: &str, agent: &str, cx: &mut Context<Self>) {
+    /// `other` back on Undo. With `first_page` a desk that has no pages starts on a blank one.
+    fn desk_for_pane(
+        &mut self,
+        other: &str,
+        view: &str,
+        agent: &str,
+        first_page: bool,
+        cx: &mut Context<Self>,
+    ) {
         let (Some(strip), Some(tab)) = (self.strip(), self.tab()) else {
             return;
         };
@@ -1399,7 +1430,9 @@ impl Workbench {
         let target = self.target();
         self.take_out(other, cx, move |bench, undo, cx| {
             bench.split_desk(&target, &strip, &tab, &view, &agent, false);
-            bench.open_first_page(&agent, cx);
+            if first_page {
+                bench.open_first_page(&agent, cx);
+            }
             let title = bench.agent_by_id(&agent).map(|row| row.title);
             let words = match title {
                 Some(title) => t!("Opened the desk for {title}.", title = title),
@@ -1486,7 +1519,10 @@ impl Workbench {
 
     /// The agent in front, else the project's agent that worked last, brought to the front;
     /// with neither, the person hears that a desk belongs to an agent.
-    pub(crate) fn nearest_agent(&self, cx: &mut Context<Self>) -> Option<(String, String, String)> {
+    pub(crate) fn nearest_agent(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<(String, String, String)> {
         if let Some(front) = self.front_agent() {
             return Some(front);
         }
@@ -1494,7 +1530,10 @@ impl Workbench {
     }
 
     /// The nearest agent, or with none in the project, the one of any project that worked last.
-    fn nearest_agent_anywhere(&self, cx: &mut Context<Self>) -> Option<(String, String, String)> {
+    fn nearest_agent_anywhere(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<(String, String, String)> {
         if let Some(front) = self.front_agent() {
             return Some(front);
         }
@@ -1522,7 +1561,7 @@ impl Workbench {
 
     /// Brings `agent` to the front, or says a desk belongs to one when there is none.
     pub(super) fn bring_latest(
-        &self,
+        &mut self,
         agent: Option<PlacedAgent>,
         cx: &mut Context<Self>,
     ) -> Option<(String, String, String)> {
@@ -1535,7 +1574,7 @@ impl Workbench {
             );
             return None;
         };
-        self.activate_tab(&strip, &tab);
+        self.activate_tab(&strip, &tab, cx);
         Some((tab, view, agent))
     }
 

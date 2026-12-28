@@ -71,7 +71,9 @@ export function SettingsPage({
 }) {
   const { org, team, follow, access } = part;
   const editable = runs(org) && changeable(org, team);
-  const domains = useAppAuth().provider !== "oidc";
+  const { provider } = useAppAuth();
+  const domains = provider !== "oidc";
+  const selfHosted = provider === "oidc" || Boolean(access.plan);
   const { tabs, body } = withTabs({
     label: "Settings",
     home: { to: orgPath(org.id, "settings"), name: "General" },
@@ -99,7 +101,12 @@ export function SettingsPage({
     >
       {body ?? (
         <>
-          <Identity org={org} editable={editable} reload={reload} />
+          <Identity
+            org={org}
+            editable={editable}
+            selfHosted={selfHosted}
+            reload={reload}
+          />
           {runs(org) && domains ? <Domains org={org} open={editable} /> : null}
           <DangerZone
             org={org}
@@ -116,10 +123,12 @@ export function SettingsPage({
 function Identity({
   org,
   editable,
+  selfHosted,
   reload,
 }: {
   org: Org;
   editable: boolean;
+  selfHosted: boolean;
   reload: () => Promise<void>;
 }) {
   const client = useClient();
@@ -230,7 +239,13 @@ function Identity({
         </Row>
         <Row
           name="Name"
-          detail={editable ? "On invites, shared work and bills." : undefined}
+          detail={
+            editable
+              ? selfHosted
+                ? "On invites and shared work."
+                : "On invites, shared work and bills."
+              : undefined
+          }
           end={
             <>
               <span className="cut">{org.name}</span>
@@ -679,7 +694,8 @@ function DangerZone({
     org.role,
   );
   const alone = owners.data === 1;
-  const paidFor = !access.plan && !org.preview && !frozen(org);
+  const selfHosted = useAppAuth().provider === "oidc" || Boolean(access.plan);
+  const paidFor = !selfHosted && !org.preview && !frozen(org);
   const billing = orgPath(org.id, "billing");
   return (
     <Section label="Danger zone">

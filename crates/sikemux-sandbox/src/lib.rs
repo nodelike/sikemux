@@ -37,7 +37,8 @@ pub enum NetworkPolicy {
     /// Outbound and inbound networking are not restricted by the OS sandbox.
     #[default]
     Unrestricted,
-    /// Direct internet and DNS access are denied; outbound TCP is permitted only to listed localhost ports.
+    /// Direct internet and DNS access are denied; outbound TCP is permitted only to listed
+    /// localhost proxy ports, while local loopback TCP listeners remain permitted for dev/test servers.
     LoopbackProxyOnly { allowed_ports: Vec<u16> },
     /// All network access is denied (offline mode).
     DenyAll,
@@ -55,6 +56,15 @@ pub struct SandboxPolicy {
     /// child scopes in `extra_readable_roots` (e.g. disposable mirror root `mirrors.noindex`).
     #[serde(default)]
     pub isolated_readable_parents: Vec<PathBuf>,
+    /// Explicit read-only runtime shim directories inside denied app-data roots (e.g. `agent-bin`,
+    /// `agent-zsh`, `agent-hook`, `agent-hooks`) so PATH shims remain executable without exposing
+    /// user state.
+    ///
+    /// Security: these paths override `deny_read_paths`, so callers must only pass trusted
+    /// Sikemux-managed shim directories with zero secrets and never untrusted or user-controlled
+    /// paths.
+    #[serde(default)]
+    pub runtime_readonly_dirs: Vec<PathBuf>,
     pub deny_read_paths: Vec<PathBuf>,
     pub deny_write_paths: Vec<PathBuf>,
     pub deny_unix_sockets: Vec<PathBuf>,
@@ -73,6 +83,7 @@ impl SandboxPolicy {
             extra_writable_roots: Vec::new(),
             extra_readable_roots: Vec::new(),
             isolated_readable_parents: Vec::new(),
+            runtime_readonly_dirs: Vec::new(),
             deny_read_paths: Vec::new(),
             deny_write_paths: Vec::new(),
             deny_unix_sockets: Vec::new(),
@@ -122,6 +133,7 @@ impl SandboxPolicy {
             extra_writable_roots: Vec::new(),
             extra_readable_roots: Vec::new(),
             isolated_readable_parents: Vec::new(),
+            runtime_readonly_dirs: Vec::new(),
             require_enforced: false,
         }
     }
@@ -150,6 +162,14 @@ impl SandboxPolicy {
         let parent = parent.into();
         if !self.isolated_readable_parents.contains(&parent) {
             self.isolated_readable_parents.push(parent);
+        }
+        self
+    }
+
+    pub fn with_runtime_readonly_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        let dir = dir.into();
+        if !self.runtime_readonly_dirs.contains(&dir) {
+            self.runtime_readonly_dirs.push(dir);
         }
         self
     }

@@ -18,6 +18,38 @@ const CARD_JPEG_QUALITY: f64 = 0.88;
 const CARD_LOAD_TIMEOUT: Duration = Duration::from_secs(6);
 const CARD_SHOT_TIMEOUT: Duration = Duration::from_secs(6);
 
+async fn export_view_pdf(view: &crate::Tab) -> Result<Vec<u8>, String> {
+    #[cfg(target_os = "linux")]
+    use crate::linux::page;
+    #[cfg(target_os = "macos")]
+    use crate::macos as page;
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    use crate::no_engine::page;
+    #[cfg(windows)]
+    use crate::windows::page;
+
+    let height = call(view, "pageHeight", &[])
+        .await
+        .ok()
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let sender = std::sync::Mutex::new(Some(sender));
+    view.run(move |webview| {
+        let done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send> = Box::new(move |result| {
+            if let Some(sender) = sender.locked().take() {
+                let _ = sender.send(result);
+            }
+        });
+        page::export_pdf(webview, height, MAX_PAGE_HEIGHT, done);
+    });
+    match tokio::time::timeout(FULL_PAGE_SHOT_TIMEOUT, receiver).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err("PDF export was abandoned".into()),
+        Err(_) => Err("PDF export timed out".into()),
+    }
+}
+
 /// What an off-screen picture takes: the view as a JPEG or one element.
 #[derive(Clone, Copy)]
 enum Shot<'a> {
@@ -78,38 +110,44 @@ impl BrowserManager {
 
     /// Exports tab `tab_id` as a native vector PDF.
     pub async fn export_pdf(&self, agent_id: &str, tab_id: &str) -> Result<Vec<u8>, String> {
-        #[cfg(target_os = "linux")]
-        use crate::linux::page;
-        #[cfg(target_os = "macos")]
-        use crate::macos as page;
-        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-        use crate::no_engine::page;
-        #[cfg(windows)]
-        use crate::windows::page;
-
         let view = self
             .loaded_view(agent_id, tab_id)
             .ok_or_else(|| "the tab is not loaded".to_string())?;
-        let height = call(&view, "pageHeight", &[])
-            .await
-            .ok()
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        let sender = std::sync::Mutex::new(Some(sender));
-        view.run(move |webview| {
-            let done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send> = Box::new(move |result| {
-                if let Some(sender) = sender.locked().take() {
-                    let _ = sender.send(result);
-                }
-            });
-            page::export_pdf(webview, height, MAX_PAGE_HEIGHT, done);
-        });
-        match tokio::time::timeout(FULL_PAGE_SHOT_TIMEOUT, receiver).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err("PDF export was abandoned".into()),
-            Err(_) => Err("PDF export timed out".into()),
+        export_view_pdf(&view).await
+    }
+
+    /// Renders a local loopback `url` off-screen at `width` CSS px and exports it as a native
+    /// vector PDF. Top-level navigations are pinned strictly to `url`'s loopback origin so local
+    /// HTML cannot escape via `<meta http-equiv="refresh">` or script redirects.
+    pub async fn export_page_pdf(
+        &self,
+        agent_id: &str,
+        url: &str,
+        width: f64,
+    ) -> Result<Vec<u8>, String> {
+        let parsed =
+            url::Url::parse(url).map_err(|_| "invalid PDF export preview URL".to_owned())?;
+        let is_loopback = matches!(parsed.scheme(), "http" | "https")
+            && parsed
+                .host_str()
+                .is_some_and(crate::address::is_loopback_host);
+        if !is_loopback {
+            return Err("local PDF export only permits loopback preview URLs".into());
         }
+        let policy = crate::preview::PreviewNavigationPolicy::SameLoopbackOrigin(parsed.origin());
+        let mut preview = crate::preview::Preview::open_with_policy(
+            self.host(),
+            agent_id,
+            url,
+            (width, 900.0),
+            crate::user_agent(),
+            true,
+            policy,
+        )?;
+        preview.loaded(LOAD_TIMEOUT).await?;
+        let view = preview.view();
+        call_page_settle(view).await;
+        export_view_pdf(view).await
     }
 
     /// Captures a crisp 960x600 JPEG card thumbnail of `url` using the bounded off-screen pool.

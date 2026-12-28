@@ -1,5 +1,5 @@
 //! Desk Calls page: queue list and single-ask detail view with side arrows, hero preview,
-//! inline Why/Against drawer, choice tiles, and pinned reply composer.
+//! context, choice tiles, and pinned reply composer.
 
 mod actions;
 mod chat_rows;
@@ -74,7 +74,6 @@ pub struct Page {
     detail: Option<String>,
     detail_was_active: bool,
     last_detail_pos: usize,
-    why_open: bool,
     snooze_open: bool,
     pub(super) snooze_custom: bool,
     pub(super) snooze_day: usize,
@@ -110,7 +109,6 @@ impl Page {
                 detail: None,
                 detail_was_active: false,
                 last_detail_pos: 0,
-                why_open: false,
                 snooze_open: false,
                 snooze_custom: false,
                 snooze_day: 1,
@@ -133,7 +131,6 @@ impl Page {
     pub(crate) fn open_detail(&mut self, id: &str, cx: &mut Context<Self>) {
         self.detail = Some(id.to_owned());
         self.detail_was_active = false;
-        self.why_open = false;
         self.snooze_open = false;
         self.snooze_custom = false;
         self.rendered = None;
@@ -150,7 +147,6 @@ impl Page {
     pub(crate) fn back_to_list(&mut self, cx: &mut Context<Self>) {
         self.detail = None;
         self.detail_was_active = false;
-        self.why_open = false;
         self.snooze_open = false;
         self.snooze_custom = false;
         self.rendered = None;
@@ -169,15 +165,6 @@ impl Page {
         calls.get(to).map(|call| call.id.clone())
     }
 
-    pub(super) fn toggle_why(&mut self, cx: &mut Context<Self>) {
-        self.why_open = !self.why_open;
-        if self.why_open {
-            self.snooze_open = false;
-            self.snooze_custom = false;
-        }
-        cx.notify();
-    }
-
     pub(super) fn toggle_snooze(&mut self, cx: &mut Context<Self>) {
         self.snooze_open = !self.snooze_open;
         if !self.snooze_open {
@@ -187,7 +174,6 @@ impl Page {
     }
 
     pub(super) fn close_overlays(&mut self, cx: &mut Context<Self>) {
-        self.why_open = false;
         self.snooze_open = false;
         self.snooze_custom = false;
         cx.notify();
@@ -244,7 +230,6 @@ impl Page {
                 });
                 cx.stop_propagation();
             }
-            "space" if open.settles_on_a_pick() => {}
             "enter" => {
                 if composer_busy {
                     let owner = reply::owner(&open.id);
@@ -279,12 +264,8 @@ impl Page {
                 self.snooze_to_next_deck(&open.id, cx);
                 cx.stop_propagation();
             }
-            "space" => {
-                self.toggle_why(cx);
-                cx.stop_propagation();
-            }
             "escape" => {
-                if self.snooze_open || self.why_open {
+                if self.snooze_open {
                     self.close_overlays(cx);
                 } else {
                     self.back_to_list(cx);
@@ -358,7 +339,6 @@ impl Render for Page {
                 let next_pos = self.last_detail_pos.min(calls.len() - 1);
                 if let Some(next_call) = calls.get(next_pos).cloned() {
                     self.detail = Some(next_call.id.clone());
-                    self.why_open = false;
                     self.snooze_open = false;
                     self.snooze_custom = false;
                     self.rendered = None;
@@ -375,7 +355,6 @@ impl Render for Page {
             } else {
                 self.detail = None;
                 self.detail_was_active = false;
-                self.why_open = false;
                 self.snooze_open = false;
                 self.snooze_custom = false;
                 None
@@ -477,16 +456,7 @@ impl Render for Page {
                     of: &self.agent,
                     beside,
                 };
-                story_card(
-                    &open,
-                    self.why_open,
-                    chat,
-                    &this,
-                    through,
-                    &prose,
-                    window,
-                    cx,
-                )
+                story_card(&open, chat, through, &prose, window, cx)
             }
         };
         let answering = Answering::new(&open, &this, through, &self.tight, window, cx);
@@ -512,7 +482,7 @@ impl Render for Page {
                     .pt(px(14.))
                     .flex()
                     .flex_col()
-                    .child(ui::pinned_foot(card, answering.actions)),
+                    .child(ui::pinned_foot(card, div().children(answering.actions))),
             );
         let snooze_overlay = self.snooze_open.then(|| {
             snooze_dropdown(
@@ -655,7 +625,8 @@ impl Render for Foot {
 }
 
 struct Answering {
-    actions: gpui_kit::Div,
+    /// Nothing while the person writes, as the composer then holds the buttons.
+    actions: Option<gpui_kit::Div>,
     composer: AnyElement,
 }
 
@@ -668,7 +639,7 @@ impl Answering {
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
-        let hint = reply_hint(open, &through.cards.read(cx).chosen(open));
+        let hint = reply_hint(open);
         // What a teammate did with a request is only read, so it takes no words back.
         let read_only = open.work.is_some() && !open.is_work_request();
         let reply = (!read_only)
@@ -682,7 +653,7 @@ impl Answering {
             })
             .flatten();
         let actions = work::actions(open, page, through, tight, cx)
-            .unwrap_or_else(|| deck_actions(open, page, through, cx));
+            .or_else(|| deck_actions(open, page, through, cx));
         let composer = match reply {
             Some(view) => view.into_element().isolated().into_any_element(),
             None => div().into_any_element(),
@@ -736,39 +707,14 @@ pub(crate) fn takes_files(
     .into_any_element()
 }
 
-pub(crate) fn reply_hint(call: &PersonCall, chosen: &[String]) -> SharedString {
+pub(crate) fn reply_hint(call: &PersonCall) -> SharedString {
     let request = call.is_work_request() || call.is_org_project_request();
     if let (true, Some(person)) = (request, &call.from_person) {
         let who = work::first_name(&person.name);
         return t!("Add a note for {who} (optional)…", who = who).into();
     }
-    let worded = call.options.is_empty();
-    match (worded, chosen.is_empty()) {
-        (true, _) => t!("Answer or drop a screenshot · ⏎ sends and closes · ⌘⏎ keeps it open"),
-        (false, true) => t!("Write in your own words, or pick one above…"),
-        (false, false) => t!("Add a note to go with your pick…"),
+    if call.asker.agent_id.is_empty() {
+        return t!("Answer in your own words…").into();
     }
-    .into()
-}
-
-pub(super) fn kbd_chip(key: &str, on_accent: bool, t: &Tokens) -> gpui_kit::Div {
-    let (border, fg) = match on_accent {
-        true => (t.on_accent.opacity(0.35), t.on_accent),
-        false => (t.border_strong, t.text_tertiary),
-    };
-    div()
-        .h(px(17.))
-        .min_w(px(17.))
-        .px(px(4.))
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .rounded(px(4.))
-        .border(theme::border())
-        .border_color(border)
-        .text_size(theme::ui_text(10.5))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(fg)
-        .child(key.to_owned())
+    t!("Answer @{name}, or ask in chat…", name = call.asker.name).into()
 }

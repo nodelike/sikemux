@@ -1,0 +1,60 @@
+# A teammate's agent works with the person's in a team thread of its own on a shared project: the
+# composer's pill says so, the thread opens as a desk tab beside the chat, and the Team section
+# and Settings → Team set how far each teammate's agents may reach, on one ladder.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+prefer keptRunningNoticeShown true
+replies team-thread.json
+team acme https://acme.invalid/storefront.git
+project storefront shop-site
+chat Rimuru
+title "Checkout layout"
+say "Build the new checkout form."
+settle 3
+org-catalog org-projects.json
+settle 4
+core shareProject {"project":"$project","org":"org_acme"}
+settle 4
+trust Maya active
+trust Priya manual
+a2a Maya Juno proj_storefront checkout "Which checkout direction did you land on? I'm wiring the payment step and need to know if the order summary sits beside the form."
+a2a Theo Pike proj_storefront images "Can your agents tell mine which CDN the image pipeline moves to?"
+settle 8
+move 720,150
+snap team-thread-pill
+key cmd-alt-7
+settle 3
+move 720,150
+snap team-thread-work
+click "Maya's agent, Waiting"
+settle 4
+move 720,150
+snap team-thread
+click "Pause"
+settle 3
+move 720,150
+snap team-thread-paused
+click "Resume"
+settle 8
+click "Steer this thread"
+type "Beside the form on desktop, folded into a drawer on phones."
+settle 1
+move 720,150
+snap team-thread-steer
+key enter
+settle 3
+move 720,150
+snap team-thread-running
+settle 9
+move 720,150
+snap team-thread-asks
+settings team
+settle 3
+move 720,150
+snap team-thread-settings
+trust Priya paused
+settle 3
+move 720,150
+snap team-thread-settings-paused

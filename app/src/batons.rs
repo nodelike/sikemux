@@ -50,18 +50,6 @@ pub(crate) fn watch(target: &Target, folder: &str) {
     );
 }
 
-fn safe_account_label(provider_label: &str, name: &str) -> String {
-    let trimmed = name.trim();
-    if trimmed.is_empty() || trimmed.contains('@') {
-        return provider_label.to_owned();
-    }
-    if trimmed.eq_ignore_ascii_case(provider_label) {
-        provider_label.to_owned()
-    } else {
-        format!("{provider_label} ({trimmed})")
-    }
-}
-
 fn connected_to_org(bench: &Workbench) -> bool {
     bench
         .project()
@@ -80,12 +68,13 @@ pub(crate) fn resume_targets(bench: &Workbench, skip_profile: Option<&str>) -> V
             if skip_profile == Some(profile_id) {
                 continue;
             }
-            let profile_name = bench
-                .accounts
-                .profile(profile_id)
-                .map(|p| p.name.as_str())
-                .unwrap_or("");
-            let label = safe_account_label(&provider_label, profile_name);
+            let label = (bench.accounts.profile(profile_id))
+                .map(|profile| crate::accounts::label(bench, profile))
+                .filter(|who| *who != provider_label)
+                .map_or_else(
+                    || provider_label.clone(),
+                    |who| format!("{provider_label} ({who})"),
+                );
             targets.push(ResumeTarget {
                 label,
                 provider: Some(provider.clone()),

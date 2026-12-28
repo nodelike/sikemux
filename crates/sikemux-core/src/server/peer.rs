@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sikemux_accounts::peer::SharedBoard;
-use sikemux_process::clock::epoch_secs;
+use sikemux_process::clock::{epoch_ms, epoch_secs};
 use sikemux_process::sync::Locked;
 use sikemux_view::teammates::Teammate;
 use tokio::sync::watch;
@@ -55,8 +55,6 @@ use serde_json::{json, Value};
 use sikemux_accounts::peer::{PeerSay, SharedAgentIntent};
 #[cfg(test)]
 use sikemux_client::join;
-#[cfg(test)]
-use sikemux_process::clock::epoch_ms;
 #[cfg(test)]
 use sikemux_view::task_list::{TaskOf, TaskRow};
 #[cfg(test)]
@@ -172,6 +170,7 @@ impl super::part::Part for Peer {
         let core_read = core.clone();
         let core_outbox = core.clone();
         let core_a2a = core.clone();
+        let core_evict = core.clone();
         vec![
             tokio::spawn(async move {
                 read::read_teammates(&core_read).await;
@@ -191,6 +190,15 @@ impl super::part::Part for Peer {
                 loop {
                     ticker.tick().await;
                     super::peer_a2a::pull_dead_drops_all(&core_a2a).await;
+                }
+            }),
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(60));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    super::peer_a2a::evict_idle_sessions(&core_evict, epoch_ms());
                 }
             }),
         ]

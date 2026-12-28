@@ -862,7 +862,7 @@ fn open_files(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyEleme
             .when(!active, |row| {
                 row.hover(move |style| style.bg(t.surface_hover).text_color(t.text_primary))
             })
-            .on_click(cx.listener(move |bench, _, _, _| bench.activate_tab(&strip, &tab)))
+            .on_click(cx.listener(move |bench, _, _, cx| bench.activate_tab(&strip, &tab, cx)))
             .child(file_glyph(&name, cx))
             .child(div().min_w_0().truncate().child(name))
             .children(folder.map(|folder| {

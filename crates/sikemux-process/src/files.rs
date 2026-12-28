@@ -408,6 +408,12 @@ fn is_single_normal_component(name: &str) -> bool {
 /// An output file path the agent gave, which may not exist yet and must resolve inside its project
 /// or the system temp folder.
 pub fn confine_output_path(project: &str, path: &str) -> Result<PathBuf, String> {
+    confine_output_path_for(project, path, "screenshot")
+}
+
+/// Confines an agent-provided output file path inside the project or system temp folder,
+/// rejecting `..` traversal, directories, outside paths, and symlink targets (existing or dangling).
+pub fn confine_output_path_for(project: &str, path: &str, label: &str) -> Result<PathBuf, String> {
     use std::path::Component;
     let trimmed = path.trim();
     if trimmed.is_empty()
@@ -415,7 +421,9 @@ pub fn confine_output_path(project: &str, path: &str) -> Result<PathBuf, String>
         || trimmed.ends_with('/')
         || trimmed.ends_with('\\')
     {
-        return Err("screenshot path must name a file inside the project or temp folder".into());
+        return Err(format!(
+            "{label} path must name a file inside the project or temp folder"
+        ));
     }
     let project_root =
         real_path(project).map_err(|error| format!("project path is unavailable: {error}"))?;
@@ -424,7 +432,9 @@ pub fn confine_output_path(project: &str, path: &str) -> Result<PathBuf, String>
         .components()
         .any(|component| matches!(component, Component::ParentDir))
     {
-        return Err("screenshot path must be inside the project or temp folder".into());
+        return Err(format!(
+            "{label} path must be inside the project or temp folder"
+        ));
     }
     let (candidate, allowed_roots) = if expanded.is_absolute() {
         let mut roots = vec![project_root];
@@ -445,16 +455,24 @@ pub fn confine_output_path(project: &str, path: &str) -> Result<PathBuf, String>
     let in_or_eq_allowed_root =
         |path: &Path| allowed_roots.iter().any(|root| path.starts_with(root));
     if let Ok(meta) = fs::symlink_metadata(&candidate) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "{label} path must not target a symlink ({})",
+                candidate.display()
+            ));
+        }
         if meta.is_dir() {
             return Err(format!("{} is a directory", candidate.display()));
         }
         let real =
-            real_path(&candidate).map_err(|error| format!("invalid screenshot path: {error}"))?;
+            real_path(&candidate).map_err(|error| format!("invalid {label} path: {error}"))?;
         if real.is_dir() {
             return Err(format!("{} is a directory", candidate.display()));
         }
         if !in_allowed_root(&real) {
-            return Err("screenshot path must be inside the project or temp folder".into());
+            return Err(format!(
+                "{label} path must be inside the project or temp folder"
+            ));
         }
         return Ok(real);
     }
@@ -463,16 +481,20 @@ pub fn confine_output_path(project: &str, path: &str) -> Result<PathBuf, String>
         .skip(1)
         .find(|ancestor| fs::symlink_metadata(ancestor).is_ok())
     else {
-        return Err("screenshot path must be inside the project or temp folder".into());
+        return Err(format!(
+            "{label} path must be inside the project or temp folder"
+        ));
     };
     let real_existing =
-        real_path(existing).map_err(|error| format!("invalid screenshot path: {error}"))?;
+        real_path(existing).map_err(|error| format!("invalid {label} path: {error}"))?;
     if !in_or_eq_allowed_root(&real_existing) {
-        return Err("screenshot path must be inside the project or temp folder".into());
+        return Err(format!(
+            "{label} path must be inside the project or temp folder"
+        ));
     }
     let tail = candidate
         .strip_prefix(existing)
-        .map_err(|_| "screenshot path must be inside the project or temp folder".to_owned())?;
+        .map_err(|_| format!("{label} path must be inside the project or temp folder"))?;
     let mut target = real_existing;
     let mut saw_normal = false;
     for component in tail.components() {
@@ -483,12 +505,16 @@ pub fn confine_output_path(project: &str, path: &str) -> Result<PathBuf, String>
             }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err("screenshot path must be inside the project or temp folder".into());
+                return Err(format!(
+                    "{label} path must be inside the project or temp folder"
+                ));
             }
         }
     }
     if !saw_normal || !in_allowed_root(&target) {
-        return Err("screenshot path must name a file inside the project or temp folder".into());
+        return Err(format!(
+            "{label} path must name a file inside the project or temp folder"
+        ));
     }
     Ok(target)
 }
@@ -602,6 +628,42 @@ mod tests {
             system_tmp.path(),
             Some(data.path())
         ));
+    }
+
+    #[test]
+    fn confine_output_path_for_blocks_traversal_outside_and_symlinks() {
+        let project = tempfile::tempdir().unwrap();
+        let project_str = project.path().to_str().unwrap();
+
+        let ok = confine_output_path_for(project_str, "out/report.pdf", "PDF export").unwrap();
+        assert!(ok.ends_with("out/report.pdf"));
+
+        assert!(confine_output_path_for(project_str, "../escape.pdf", "PDF export").is_err());
+
+        #[cfg(unix)]
+        {
+            assert!(
+                confine_output_path_for(project_str, "/etc/sikemux-nope.pdf", "PDF export")
+                    .is_err()
+            );
+
+            let outside = tempfile::tempdir().unwrap();
+            let outside_file = outside.path().join("secret.pdf");
+            fs::write(&outside_file, b"x").unwrap();
+            let link = project.path().join("link.pdf");
+            std::os::unix::fs::symlink(&outside_file, &link).unwrap();
+            assert!(confine_output_path_for(project_str, "link.pdf", "PDF export").is_err());
+
+            let dangling = project.path().join("dangling.pdf");
+            std::os::unix::fs::symlink(Path::new("/etc/sikemux-missing.pdf"), &dangling).unwrap();
+            assert!(confine_output_path_for(project_str, "dangling.pdf", "PDF export").is_err());
+
+            let dir_link = project.path().join("dir_link");
+            std::os::unix::fs::symlink(Path::new("/etc"), &dir_link).unwrap();
+            assert!(
+                confine_output_path_for(project_str, "dir_link/escape.pdf", "PDF export").is_err()
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]

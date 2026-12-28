@@ -181,7 +181,7 @@ pub(super) async fn run(
         let signs = rule.signs;
         match request {
             Request::Spawn(ask::Spawn { launch, target }) => {
-                tokio::spawn(async move {
+                sikemux_base::runtime::spawn_task(async move {
                     let started_by = client.peer.device_id();
                     let launch = match started_by {
                         Some(_) => core.launch_identity(),
@@ -211,7 +211,7 @@ pub(super) async fn run(
                 });
             }
             Request::Kill(ask::Kill { id }) => {
-                tokio::spawn(async move {
+                sikemux_base::runtime::spawn_task(async move {
                     let result = match core.take_session_for_kill(id) {
                         Some(target) => {
                             let core = core.clone();
@@ -227,7 +227,7 @@ pub(super) async fn run(
                 });
             }
             Request::Shutdown(ask::Shutdown { stop_all }) => {
-                tokio::spawn(shutdown(core, client, request_id, stop_all));
+                sikemux_base::runtime::spawn_task(shutdown(core, client, request_id, stop_all));
             }
             Request::RegisterWindow => {
                 core.window().register(client.clone());
@@ -273,7 +273,7 @@ pub(super) async fn run(
             Request::TerminalLines(ask::TerminalLines { id, start, count }) => {
                 match session_or_missing(&core, id) {
                     Ok(target) => {
-                        tokio::spawn(async move {
+                        sikemux_base::runtime::spawn_task(async move {
                             let lines =
                                 blocking(move || Ok(session::lines(&target, start, count))).await;
                             match lines {
@@ -303,7 +303,7 @@ pub(super) async fn run(
                 inclusive,
             }) => match session_or_missing(&core, id) {
                 Ok(target) => {
-                    tokio::spawn(async move {
+                    sikemux_base::runtime::spawn_task(async move {
                         let result = blocking(move || {
                             session::find(&target, &query, &options, from, backwards, inclusive)
                         })
@@ -361,15 +361,23 @@ pub(super) async fn run(
                     super::yolo_policy::refuses_agent(&core, &launch.cwd, &launch.provider);
                 let refused = cli_refused
                     .or_else(|| super::org_routes::refused(&core, &launch.cwd, provider, model));
-                let (clamped_mode, _) =
-                    super::yolo_policy::enforce_launch(&core, &launch.cwd, launch.permission_mode);
+                let project_key = core
+                    .workspaces()
+                    .agent(&launch.agent_id)
+                    .map(|agent| agent.project);
+                let (clamped_mode, _) = super::yolo_policy::enforce_launch_for_project(
+                    &core,
+                    project_key.as_deref(),
+                    &launch.cwd,
+                    launch.permission_mode,
+                );
                 launch.permission_mode = clamped_mode;
                 match refused.map_or_else(
                     || chat::begin(&core, *launch, Some(&client), None, false, false),
                     |why| Err(why.into()),
                 ) {
                     Ok(started) => {
-                        tokio::spawn(async move {
+                        sikemux_base::runtime::spawn_task(async move {
                             let result = chat::until_started(&core, started).await;
                             client.answer::<ask::AcpStart>(request_id, result);
                         });
@@ -378,7 +386,7 @@ pub(super) async fn run(
                 }
             }
             Request::AcpAttach(ask::AcpAttach { agent_id, since }) => {
-                tokio::spawn(async move {
+                sikemux_base::runtime::spawn_task(async move {
                     chat::attach(&core, &client, request_id, &agent_id, since).await;
                 });
             }
@@ -388,7 +396,7 @@ pub(super) async fn run(
                 before,
                 turns,
             }) => {
-                tokio::spawn(async move {
+                sikemux_base::runtime::spawn_task(async move {
                     let reading = core.clone();
                     let page = blocking(move || {
                         let page = chat::history(&reading, &agent_id, &feed, before, turns)?;
@@ -403,7 +411,7 @@ pub(super) async fn run(
                 client.answer::<ask::AcpDetach>(request_id, Ok(()));
             }
             Request::AcpWake(ask::AcpWake { agent_id }) => {
-                tokio::spawn(async move {
+                sikemux_base::runtime::spawn_task(async move {
                     let result = super::launching::wake_chat(&core, agent_id).await;
                     client.answer::<ask::AcpWake>(request_id, result);
                 });
@@ -434,7 +442,7 @@ pub(super) async fn run(
                     steer: false,
                 };
                 if chat_calls::must_wake(&core, &params) {
-                    tokio::spawn(async move {
+                    sikemux_base::runtime::spawn_task(async move {
                         let result = chat_calls::prompt_chat(&core, params).await;
                         client.answer::<ask::AcpPrompt>(request_id, result);
                     });
@@ -450,7 +458,7 @@ pub(super) async fn run(
                 paths,
                 context,
             }) => {
-                tokio::spawn(async move {
+                sikemux_base::runtime::spawn_task(async move {
                     let result =
                         chat_calls::edit_with(&core, agent_id, message_id, text, paths, context)
                             .await;
@@ -467,7 +475,7 @@ pub(super) async fn run(
                     let result = chat_calls::steer_terminal(&core, &agent_id, text);
                     client.answer::<ask::AcpSteer>(request_id, result);
                 } else {
-                    tokio::spawn(async move {
+                    sikemux_base::runtime::spawn_task(async move {
                         let result =
                             chat_calls::steer_chat(&core, &agent_id, text, paths, context).await;
                         client.answer::<ask::AcpSteer>(request_id, result);
@@ -492,7 +500,7 @@ pub(super) async fn run(
                 });
                 match open.and(dir) {
                     Ok(dir) => {
-                        tokio::spawn(async move {
+                        sikemux_base::runtime::spawn_task(async move {
                             let result =
                                 blocking(move || attachments::save(&dir, &name, &mime, &data))
                                     .await;
@@ -510,7 +518,7 @@ pub(super) async fn run(
                     &client.peer,
                 );
                 let device = client.peer.device_id();
-                tokio::spawn(super::layout::asked_by(device, async move {
+                sikemux_base::runtime::spawn_task(super::layout::asked_by(device, async move {
                     let result = calls::call(core, &client, &method, params).await;
                     client.answer::<ask::Call>(request_id, result);
                 }));
@@ -543,7 +551,7 @@ pub(super) async fn run(
                 client.answer::<ask::AcpStop>(request_id, Ok(()));
             }
             Request::AcpSetPermissionMode(ask::AcpSetPermissionMode { agent_id, mode }) => {
-                tokio::spawn(async move {
+                sikemux_base::runtime::spawn_task(async move {
                     let result =
                         match super::yolo_policy::enforce_mode_switch(&core, &agent_id, mode) {
                             sikemux_drivers::policy::YoloDecision::Allowed => {
@@ -561,7 +569,7 @@ pub(super) async fn run(
                 client.answer::<ask::RemoteStatus>(request_id, Ok(status));
             }
             Request::SetRemoteAccess(ask::SetRemoteAccess { enabled }) => {
-                tokio::spawn(async move {
+                sikemux_base::runtime::spawn_task(async move {
                     let result = match sign(&core, &client, signs).await {
                         Ok(()) => remote::set_enabled(&core, enabled).await,
                         Err(refused) => Err(refused),
@@ -570,7 +578,7 @@ pub(super) async fn run(
                 });
             }
             Request::SetDeviceAccess(ask::SetDeviceAccess { id, access }) => {
-                tokio::spawn(async move {
+                sikemux_base::runtime::spawn_task(async move {
                     let result = sign(&core, &client, signs)
                         .await
                         .and_then(|()| remote::set_access(&core, &id, access));
@@ -638,7 +646,7 @@ pub(super) async fn run(
                 .await;
             }
             Request::Host => {
-                tokio::spawn(async move {
+                sikemux_base::runtime::spawn_task(async move {
                     let access = match &client.peer {
                         Peer::Device { id } => core.remote().standing_of(id).map(|it| it.access),
                         _ => None,
@@ -691,7 +699,7 @@ pub(super) async fn run(
                 super::launching::resume_chat(&core, &client, request_id, choice);
             }
             Request::AnswerPairing(ask::AnswerPairing { id, allow, access }) => {
-                tokio::spawn(async move {
+                sikemux_base::runtime::spawn_task(async move {
                     let result = sign(&core, &client, signs)
                         .await
                         .and_then(|()| core.remote().answer(&id, allow.then_some(access)))
@@ -700,7 +708,7 @@ pub(super) async fn run(
                 });
             }
             Request::AllowDevices(ask::AllowDevices { devices }) => {
-                tokio::spawn(async move {
+                sikemux_base::runtime::spawn_task(async move {
                     let result = sign(&core, &client, signs)
                         .await
                         .and_then(|()| core.remote().allow(devices))
@@ -717,7 +725,7 @@ pub(super) async fn run(
                     continue;
                 };
                 let id = id.clone();
-                tokio::spawn(async move {
+                sikemux_base::runtime::spawn_task(async move {
                     client.answer::<ask::Unpair>(request_id, Ok(()));
                     client.wait_flushed(SHUTDOWN_FLUSH).await;
                     if let Err(error) = remote::forget_leaving(&core, &id) {
@@ -726,7 +734,7 @@ pub(super) async fn run(
                 });
             }
             Request::SignRegistration(ask::SignRegistration { nonce, user_id }) => {
-                tokio::spawn(async move {
+                sikemux_base::runtime::spawn_task(async move {
                     let result = match sign(&core, &client, signs).await {
                         Ok(()) => {
                             account::host_registration(&core, &nonce, &user_id, &client.peer).await
@@ -737,7 +745,7 @@ pub(super) async fn run(
                 });
             }
             Request::SetOwner(ask::SetOwner { owner }) => {
-                tokio::spawn(async move {
+                sikemux_base::runtime::spawn_task(async move {
                     let result = match sign(&core, &client, signs).await {
                         Ok(()) => remote::set_owner(&core, owner, &client.peer).await,
                         Err(refused) => Err(refused),
@@ -754,13 +762,13 @@ pub(super) async fn run(
                 config_id,
                 value,
             }) => {
-                tokio::spawn(async move {
+                sikemux_base::runtime::spawn_task(async move {
                     let result = chat::set_config(&core, &agent_id, config_id, value).await;
                     client.answer::<ask::AcpSetConfig>(request_id, result);
                 });
             }
             Request::AcpSwitchAccount(ask::AcpSwitchAccount { agent_id, account }) => {
-                tokio::spawn(async move {
+                sikemux_base::runtime::spawn_task(async move {
                     let result = chat::move_chat(&core, &agent_id, account).await;
                     client.answer::<ask::AcpSwitchAccount>(request_id, result);
                 });

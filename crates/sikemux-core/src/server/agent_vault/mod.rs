@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use sikemux_calls::vault::{
     VaultApprovalAnswerParams, VaultApprovalsParams, VaultAuditEntry, VaultAuditLogParams,
     VaultAuditStatus, VaultDeleteParams, VaultEntryDetail, VaultEntrySummary, VaultGetParams,
-    VaultListParams, VaultPendingApproval, VaultPendingRequest, VaultRequestCancelParams,
+    VaultListParams, VaultLoginMatchParams, VaultLoginMatchResult, VaultLoginUpdateParams,
+    VaultNeverSetParams, VaultPendingApproval, VaultPendingRequest, VaultRequestCancelParams,
     VaultRequestSubmitParams, VaultRequestsParams, VaultResolveBrowserParams, VaultResolvedBrowser,
     VaultStageDocumentParams, VaultStagedDocument, VaultUpsertParams,
 };
@@ -24,13 +25,15 @@ use crate::server::{Core, CoreError, CoreResult};
 pub(crate) mod crypto;
 mod flow;
 pub mod personal;
+mod psl;
 mod store;
 #[cfg(test)]
 mod tests;
 mod tools;
 
 pub(crate) use tools::{
-    tool_fill, tool_fill_local, tool_list, tool_list_dispatch, tool_request, tool_request_local,
+    record_read_taint, tool_fill, tool_fill_local, tool_list, tool_list_dispatch, tool_read,
+    tool_read_local, tool_request, tool_request_local,
 };
 
 #[derive(Default)]
@@ -117,6 +120,20 @@ impl AgentVault {
 
     pub(crate) fn redaction_tokens(&self) -> Vec<String> {
         self.store.locked().local_redaction_tokens()
+    }
+
+    pub(crate) fn sensitive_secret_tokens(&self) -> Vec<String> {
+        self.store.locked().sensitive_secret_tokens()
+    }
+
+    pub(crate) fn saved_navigation_domains(
+        &self,
+        org_shed: bool,
+        allowed_org_id: Option<&str>,
+    ) -> Vec<String> {
+        self.store
+            .locked()
+            .saved_navigation_domains(org_shed, allowed_org_id)
     }
 
     pub(crate) fn all_waiting(&self) -> Vec<(String, String, String, Option<String>, u64)> {
@@ -322,4 +339,62 @@ pub(crate) async fn stage_document(
         path: path.to_string_lossy().into_owned(),
         filename,
     })
+}
+
+pub(crate) fn login_match(
+    core: &Core,
+    params: VaultLoginMatchParams,
+) -> CoreResult<VaultLoginMatchResult> {
+    let exclude_personal = core.host_mode().is_org_shed();
+    core.agent_vault()
+        .store
+        .locked()
+        .login_match(&params, exclude_personal)
+        .map_err(CoreError::from)
+}
+
+pub(crate) fn login_update(
+    core: &Core,
+    params: VaultLoginUpdateParams,
+) -> CoreResult<VaultEntrySummary> {
+    if core.host_mode().is_org_shed() {
+        if let Ok(detail) = core.agent_vault().store.locked().get(&params.id, false) {
+            if matches!(
+                detail.summary.scope,
+                sikemux_calls::vault::VaultScope::Personal
+            ) {
+                core.host_mode()
+                    .forbid_personal_scope("vault")
+                    .map_err(CoreError::from)?;
+            }
+        }
+    }
+    let summary = core
+        .agent_vault()
+        .store
+        .locked()
+        .login_update(&params, "person")
+        .map_err(CoreError::from)?;
+    core.agent_vault().personal_wake.notify_one();
+    core.changed(What::Read(Topic::Vault));
+    Ok(summary)
+}
+
+pub(crate) fn never_list(core: &Core) -> CoreResult<Vec<String>> {
+    core.agent_vault()
+        .store
+        .locked()
+        .never_list()
+        .map_err(CoreError::from)
+}
+
+pub(crate) fn never_set(core: &Core, params: VaultNeverSetParams) -> CoreResult<Vec<String>> {
+    let list = core
+        .agent_vault()
+        .store
+        .locked()
+        .never_set(&params.site, params.never)
+        .map_err(CoreError::from)?;
+    core.changed(What::Read(Topic::Vault));
+    Ok(list)
 }

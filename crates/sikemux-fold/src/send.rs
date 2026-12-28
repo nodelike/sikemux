@@ -744,8 +744,7 @@ impl Fold {
             if row.msg.role != ChatRole::Assistant
                 || row.msg.fold.is_some()
                 || row.msg.team.is_some()
-                || (super::stream::row_has_visible_text(row)
-                    && !super::turns::row_has_running_tool(row))
+                || super::stream::row_has_visible_text(row)
             {
                 break;
             }
@@ -1260,7 +1259,7 @@ impl Fold {
         self.head_dirty.clear();
         self.dropped = None;
         self.resolve_named_all();
-        self.settle_runs();
+        self.settle_runs_rebuilt();
         for transcript in std::iter::once(&mut self.main).chain(self.subs.values_mut()) {
             transcript.touched.clear();
             for row in &mut transcript.rows {

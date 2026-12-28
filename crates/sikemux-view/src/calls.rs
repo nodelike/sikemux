@@ -188,6 +188,9 @@ pub struct CallAnswer {
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub words: Option<String>,
+    /// Field names edited inline by the person during Edit & Approve (audit trail).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edited_fields: Vec<String>,
     pub by: CallClient,
     pub at: u64,
     pub waited_ms: u64,
@@ -263,6 +266,196 @@ pub enum CallWork {
     },
     #[serde(other)]
     Unknown,
+}
+
+/// Whether a recipient on an outbound approval is internal to the org/account or external.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ApprovalRecipientScope {
+    Internal,
+    External,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Delivery header role for a recipient on an outbound approval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ApprovalRecipientRole {
+    To,
+    Cc,
+    Bcc,
+    #[serde(other)]
+    Unknown,
+}
+
+/// One classified recipient surfaced on an outbound approval card.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalRecipient {
+    pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    pub role: ApprovalRecipientRole,
+    pub scope: ApprovalRecipientScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_name: Option<String>,
+}
+
+/// One attachment summary surfaced on an outbound approval card.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalAttachment {
+    pub filename: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+}
+
+/// Optional warning slot populated when an approval originates from a tainted session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalTaintedEgress {
+    pub badge: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub private_sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub untrusted_sources: Vec<String>,
+}
+
+/// Rich structured preview for an approval call (full resolved email/draft body, classified
+/// recipients, attachments, optional tainted-egress badge, editable fields, and batch key).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalPreview {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_badge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub body_truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recipients: Vec<ApprovalRecipient>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<ApprovalAttachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tainted_egress: Option<ApprovalTaintedEgress>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub editable_fields: Vec<String>,
+    /// Homogeneous batch key shared by pending approvals eligible for one-click Batch Approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_group_key: Option<String>,
+}
+
+/// Inline edits submitted alongside an approval decision (Edit & Approve).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalEdits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cc: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bcc: Option<Vec<String>>,
+    /// Generic scalar text edits for editable non-mail fields (e.g. `text`, `title`, `message`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub fields: std::collections::BTreeMap<String, String>,
+    /// Explicit human confirmation required if an inline edit introduces a brand-new external
+    /// recipient domain that was not part of the original approval proposal.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_external_recipients: bool,
+}
+
+impl ApprovalEdits {
+    pub fn is_empty(&self) -> bool {
+        self.subject.is_none()
+            && self.body.is_none()
+            && self.to.is_none()
+            && self.cc.is_none()
+            && self.bcc.is_none()
+            && self.fields.is_empty()
+    }
+
+    pub fn edited_field_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        if self.subject.is_some() {
+            names.push("subject".to_owned());
+        }
+        if self.body.is_some() {
+            names.push("body".to_owned());
+        }
+        if self.to.is_some() {
+            names.push("to".to_owned());
+        }
+        if self.cc.is_some() {
+            names.push("cc".to_owned());
+        }
+        if self.bcc.is_some() {
+            names.push("bcc".to_owned());
+        }
+        for key in self.fields.keys() {
+            if !names.contains(key) {
+                names.push(key.clone());
+            }
+        }
+        names
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BatchApprovalDecision {
+    Approve,
+    Decline,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchAnswerCallsParams {
+    pub ids: Vec<String>,
+    pub decision: BatchApprovalDecision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_push: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchAnswerCallItemResult {
+    pub id: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchAnswerCallsResult {
+    pub decision: BatchApprovalDecision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_group_key: Option<String>,
+    pub total: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub items: Vec<BatchAnswerCallItemResult>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -353,6 +546,10 @@ pub struct PersonCall {
     /// project request for authorized approvers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org_project_request: Option<crate::org_catalog::OrgProjectRequestCall>,
+    /// Rich structured preview for approval calls (full email/draft preview, internal/external
+    /// recipients, attachments, optional tainted-egress warning, editable fields, and batch key).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_preview: Option<ApprovalPreview>,
 }
 
 impl PersonCall {
@@ -360,6 +557,20 @@ impl PersonCall {
         (self.title.as_deref())
             .filter(|title| !title.trim().is_empty())
             .unwrap_or(&self.headline)
+    }
+
+    /// The question with what led to it and the case against, for readers that show no parts.
+    pub fn whole_text(&self) -> String {
+        [
+            Some(&self.question),
+            self.context.as_ref(),
+            self.against.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join("\n\n")
     }
 
     pub fn desk(&self) -> &str {
@@ -427,6 +638,9 @@ pub struct AnswerCallParams {
     /// Whether the human expanded attached evidence/diff before answering (optional).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_expanded: Option<bool>,
+    /// Optional inline field edits submitted together with an approval choice (Edit & Approve).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_fields: Option<ApprovalEdits>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -550,5 +764,50 @@ mod tests {
         assert_eq!(strip_option_prefix(0, "A"), "A");
         assert_eq!(strip_option_prefix(0, "Option A"), "Option A");
         assert_eq!(strip_option_prefix(0, "A ·"), "A ·");
+    }
+
+    #[test]
+    fn person_call_and_answer_call_params_are_backward_compatible_with_wave1c_fields() {
+        let legacy_call = serde_json::json!({
+            "id": "call-legacy",
+            "project": "/repo",
+            "asker": { "agentId": "a1", "name": "Agent", "cli": "claude" },
+            "question": "Approve?",
+            "options": [{ "id": "1", "label": "Approve" }],
+            "canHandBack": false,
+            "raisedAt": 1700000000000u64,
+            "state": "open",
+            "answer": {
+                "option": "1",
+                "by": { "kind": "app" },
+                "at": 1700000001000u64,
+                "waitedMs": 1000u64
+            }
+        });
+        let call: PersonCall = serde_json::from_value(legacy_call).unwrap();
+        assert_eq!(call.approval_preview, None);
+        assert!(call.answer.as_ref().unwrap().edited_fields.is_empty());
+
+        let encoded = serde_json::to_string(&call).unwrap();
+        assert!(!encoded.contains("\"approvalPreview\""));
+        assert!(!encoded.contains("\"editedFields\""));
+
+        let legacy_params = serde_json::json!({
+            "id": "call-legacy",
+            "option": "1"
+        });
+        let params: AnswerCallParams = serde_json::from_value(legacy_params).unwrap();
+        assert_eq!(params.edited_fields, None);
+        let encoded_params = serde_json::to_string(&params).unwrap();
+        assert!(!encoded_params.contains("\"editedFields\""));
+
+        let batch: BatchAnswerCallsParams = serde_json::from_value(serde_json::json!({
+            "ids": ["c1", "c2"],
+            "decision": "approve",
+            "note": "Looks good"
+        }))
+        .unwrap();
+        assert_eq!(batch.ids, vec!["c1", "c2"]);
+        assert_eq!(batch.decision, BatchApprovalDecision::Approve);
     }
 }

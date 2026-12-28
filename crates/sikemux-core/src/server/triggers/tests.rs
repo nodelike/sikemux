@@ -229,15 +229,19 @@ async fn webhook_where_filter_skips_non_matching_deliveries_before_creating_boar
             check: None,
             watch: None,
             mail: None,
+            external_request: None,
             webhook_filter: filter,
             stopped: None,
             set: None,
             held: Vec::new(),
+            held_prompts: Vec::new(),
             dropped: 0,
             from_github: false,
             timezone: None,
             cloud_id: None,
             scope_id: None,
+            wait_chaser: false,
+            remaining_fires: None,
         });
     });
 
@@ -621,15 +625,19 @@ async fn mirrored_webhook_delivery_returns_unhandled_without_deleting_remote_hoo
             check: None,
             watch: None,
             mail: None,
+            external_request: None,
             webhook_filter: None,
             stopped: None,
             set: None,
             held: Vec::new(),
+            held_prompts: Vec::new(),
             dropped: 0,
             from_github: false,
             timezone: None,
             cloud_id: None,
             scope_id: None,
+            wait_chaser: false,
+            remaining_fires: None,
         });
     });
 
@@ -749,15 +757,19 @@ async fn standby_or_unleased_webhook_delivery_defers_for_retry_while_filtered_an
             check: None,
             watch: None,
             mail: None,
+            external_request: None,
             webhook_filter: filter,
             stopped: None,
             set: None,
             held: Vec::new(),
+            held_prompts: Vec::new(),
             dropped: 0,
             from_github: false,
             timezone: None,
             cloud_id: None,
             scope_id: None,
+            wait_chaser: false,
+            remaining_fires: None,
         });
     });
 
@@ -967,15 +979,19 @@ async fn scope_sealed_webhook_unseals_filters_dedupes_and_never_deletes_unowned_
             check: None,
             watch: None,
             mail: None,
+            external_request: None,
             webhook_filter: filter,
             stopped: None,
             set: None,
             held: Vec::new(),
+            held_prompts: Vec::new(),
             dropped: 0,
             from_github: false,
             timezone: None,
             cloud_id: None,
             scope_id: None,
+            wait_chaser: false,
+            remaining_fires: None,
         });
     });
 
@@ -1923,4 +1939,519 @@ async fn cloud_triggers_enforce_revocation_epochs_and_inactive_org_projects() {
             .is_empty(),
         "trigger targeting a revoked org project must be dropped"
     );
+}
+
+#[test]
+fn wait_chaser_trigger_caps_repeating_fires_and_binds_work_metadata() {
+    use crate::server::ServerCore;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let tid = super::api::schedule_wait_chaser(
+        &core,
+        "chief-cap",
+        "/tmp/proj-cap",
+        77,
+        "Chase #77".to_owned(),
+        "Call `work_wait` with op `chase`".to_owned(),
+        60,
+        2,
+    )
+    .unwrap();
+
+    // Verify work binding and initial budget on the stored trigger.
+    let first_due = {
+        let state = core.triggers().state.locked();
+        let tr = state.triggers.iter().find(|t| t.id == tid).unwrap();
+        assert_eq!(tr.work_project.as_deref(), Some("/tmp/proj-cap"));
+        assert_eq!(tr.work_id, Some(77));
+        assert!(tr.wait_chaser);
+        assert_eq!(tr.remaining_fires, Some(2));
+        assert!(tr.prompt.contains("`work_wait`"));
+        tr.next_at.unwrap()
+    };
+
+    // Fire #1: decrements remaining_fires to 1 and reschedules.
+    let due1 = core.triggers().take_due(None, first_due);
+    assert_eq!(due1.firing.len(), 1);
+    assert!(!due1.firing[0].last);
+    let second_due = {
+        let state = core.triggers().state.locked();
+        let tr = state.triggers.iter().find(|t| t.id == tid).unwrap();
+        assert_eq!(tr.remaining_fires, Some(1));
+        tr.next_at.unwrap()
+    };
+
+    // Fire #2: hits budget ceiling (`last = true`) and removes the trigger automatically.
+    let due2 = core.triggers().take_due(None, second_due);
+    assert_eq!(due2.firing.len(), 1);
+    assert!(due2.firing[0].last);
+    assert!(
+        core.triggers()
+            .state
+            .locked()
+            .triggers
+            .iter()
+            .all(|t| t.id != tid),
+        "chaser trigger must self-terminate after max_reminders fires"
+    );
+}
+
+#[tokio::test]
+async fn wait_chaser_is_host_local_not_replicable_and_excluded_from_board_triggers() {
+    use crate::server::workspace::{add_project, new_agent, AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::ServerCore;
+    use sikemux_wire::protocol::PermissionMode;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let proj_dir = tmp.path().join("proj-local");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let project = add_project(&core, AddProjectParams::at(proj_dir))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+    let identity = project
+        .identity
+        .clone()
+        .expect("project should have an identity");
+    core.workspaces()
+        .put_agent(new_agent(
+            "chief-local".into(),
+            "claude".into(),
+            project.id.clone(),
+            project.path.clone(),
+            PermissionMode::default(),
+        ))
+        .unwrap();
+    core.workspaces()
+        .set_chief(&project.id, "chief-local", 1)
+        .unwrap();
+
+    let tid = super::api::schedule_wait_chaser(
+        &core,
+        "chief-local",
+        &folder,
+        42,
+        "Chase #42".to_owned(),
+        "Call `work_wait` with op `chase`".to_owned(),
+        120,
+        3,
+    )
+    .unwrap();
+
+    {
+        let state = core.triggers().state.locked();
+        let tr = state.triggers.iter().find(|t| t.id == tid).unwrap();
+        assert_eq!(tr.binding(), super::TriggerBinding::HostLocal);
+        assert!(
+            !tr.is_replicable(),
+            "wait_chaser must never replicate across linked hosts"
+        );
+        assert_eq!(
+            tr.project_folder(),
+            None,
+            "wait_chaser must not masquerade as a project/board trigger"
+        );
+        assert!(
+            !super::api::yours_for_test(tr, "other-agent", &folder),
+            "other agents in the same project must not own/delete a wait_chaser"
+        );
+        assert!(
+            super::api::yours_for_test(tr, "chief-local", &folder),
+            "the owning agent still owns its wait_chaser"
+        );
+    }
+
+    assert!(
+        core.triggers().on_board(&folder).is_empty(),
+        "wait_chaser must be excluded from on_board"
+    );
+    let board_count = core
+        .triggers()
+        .state
+        .locked()
+        .triggers
+        .iter()
+        .filter(|t| t.project_folder() == Some(folder.as_str()))
+        .count();
+    assert_eq!(
+        board_count, 0,
+        "wait_chaser must not consume MAX_PER_BOARD quota"
+    );
+
+    let recorded = super::dispatch::record(&core, &identity).expect("record returns JSON array");
+    assert_eq!(
+        recorded.as_array().map(Vec::len),
+        Some(0),
+        "dispatch::record must not serialize HostLocal wait_chaser triggers"
+    );
+}
+
+#[tokio::test]
+async fn external_waits_projects_mail_and_webhook_triggers_into_work_with_and_clean_state() {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    use crate::server::workspace::{add_project, new_agent, AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::ServerCore;
+    use sikemux_board::server::board::work::{work_stream, WorkFoldContext};
+    use sikemux_board::server::board::{add_card, Adding, By};
+    use sikemux_view::work::{WorkLifecycle, WorkState, WorkWithKind};
+    use sikemux_wire::protocol::PermissionMode;
+
+    let core = Arc::new(Core::new(Default::default(), None).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let project = add_project(&core, AddProjectParams::at(dir.path().to_owned()))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+
+    for agent_id in ["agent-chief", "worker-mail", "worker-hook"] {
+        core.workspaces()
+            .put_agent(new_agent(
+                agent_id.to_owned(),
+                "claude".to_owned(),
+                project.id.clone(),
+                project.path.clone(),
+                PermissionMode::default(),
+            ))
+            .unwrap();
+    }
+    core.workspaces()
+        .set_chief(&project.id, "agent-chief", 1)
+        .unwrap();
+    core.names().pin(HashSet::from([
+        "agent-chief".to_owned(),
+        "worker-mail".to_owned(),
+        "worker-hook".to_owned(),
+    ]));
+
+    let (mail_card_id, _) = add_card(
+        &core,
+        &folder,
+        &By::Person,
+        Adding {
+            title: "Follow up on Stripe invoice dispute".to_owned(),
+            ..Adding::default()
+        },
+        Some("worker-mail"),
+    )
+    .unwrap();
+    let (hook_card_id, _) = add_card(
+        &core,
+        &folder,
+        &By::Person,
+        Adding {
+            title: "Sync Linear milestone approval".to_owned(),
+            ..Adding::default()
+        },
+        Some("worker-hook"),
+    )
+    .unwrap();
+    let (standing_card_id, _) = add_card(
+        &core,
+        &folder,
+        &By::Person,
+        Adding {
+            title: "Standing inbox monitor".to_owned(),
+            lifecycle: WorkLifecycle::Standing,
+            ..Adding::default()
+        },
+        None,
+    )
+    .unwrap();
+
+    core.triggers().state.locked().triggers = vec![
+        // Active Mail wait on worker-mail watching stripe.com + alice@stripe.com -> projected with
+        // clean brand party/icon and ZERO raw email PII.
+        trigger(
+            9101,
+            json!({ "kind": "mail", "account": "work", "summary": "from:alice@stripe.com" }),
+            json!({
+                "agentId": "worker-mail",
+                "title": "Reply from alice@stripe.com",
+                "mail": {
+                    "spec": {
+                        "account": "acct_work",
+                        "from": ["alice@stripe.com"],
+                        "domains": ["stripe.com"]
+                    },
+                    "accountAlias": "work"
+                }
+            }),
+        ),
+        // Active Webhook wait attached to finite card hook_card_id with Linear header filter.
+        trigger(
+            9102,
+            json!({ "kind": "webhook", "url": "https://hooks.internal/linear" }),
+            json!({
+                "agentId": "worker-hook",
+                "workId": hook_card_id,
+                "workProject": folder,
+                "title": "Linear approval webhook",
+                "hookId": "h-linear",
+                "webhookFilter": { "header.x-linear-event": "Issue" }
+            }),
+        ),
+        // Standing-card webhook -> MUST remain excluded.
+        trigger(
+            9103,
+            json!({ "kind": "webhook", "url": "https://hooks.internal/standing" }),
+            json!({
+                "agentId": "",
+                "workId": standing_card_id,
+                "workProject": folder,
+                "title": "Standing webhook",
+                "hookId": "h-standing"
+            }),
+        ),
+        // Standing @Chief mail trigger -> MUST remain excluded.
+        trigger(
+            9104,
+            json!({ "kind": "mail", "account": "work", "summary": "all mail" }),
+            json!({
+                "agentId": "agent-chief",
+                "title": "Chief inbox triage",
+                "mail": {
+                    "spec": { "account": "acct_work" },
+                    "accountAlias": "work"
+                }
+            }),
+        ),
+    ];
+
+    let waits = external_waits(&core, &folder);
+    let ids: Vec<u64> = waits.iter().map(|w| w.id).collect();
+    assert_eq!(ids, vec![9101, 9102]);
+
+    let mail_wait = waits.iter().find(|w| w.id == 9101).unwrap();
+    assert!(mail_wait.can_check_now);
+    assert_eq!(mail_wait.external_party.as_deref(), Some("Stripe"));
+    assert_eq!(mail_wait.domain.as_deref(), Some("stripe.com"));
+    assert_eq!(mail_wait.icon_key.as_deref(), Some("stripe"));
+    assert!(
+        !mail_wait.label.contains("alice@stripe.com"),
+        "Work external wait label must never expose raw email PII: {}",
+        mail_wait.label
+    );
+
+    let hook_wait = waits.iter().find(|w| w.id == 9102).unwrap();
+    assert!(!hook_wait.can_check_now);
+    assert_eq!(hook_wait.card_id, Some(hook_card_id));
+    assert_eq!(hook_wait.external_party.as_deref(), Some("Linear"));
+    assert_eq!(hook_wait.icon_key.as_deref(), Some("linear"));
+
+    // Fold into WorkStreamView and verify Work `With` + icon and clean STATE label (Decision #1031 / #1032).
+    let view = work_stream(
+        &core,
+        &folder,
+        WorkFoldContext {
+            now_ms: 1_700_000_000_000,
+            external_triggers: waits,
+            ..WorkFoldContext::default()
+        },
+    );
+
+    let mail_item = view.find(&format!("task:{mail_card_id}")).unwrap();
+    assert_eq!(mail_item.state, WorkState::WithOthers);
+    assert_eq!(mail_item.state.clean_label(), "Waiting");
+    let mail_with = mail_item.with.as_ref().expect("mail Work `With` populated");
+    assert_eq!(mail_with.kind, WorkWithKind::External);
+    assert_eq!(mail_with.label, "Stripe");
+    assert_eq!(mail_with.icon_key.as_deref(), Some("stripe"));
+    assert_eq!(mail_with.domain.as_deref(), Some("stripe.com"));
+
+    let hook_item = view.find(&format!("task:{hook_card_id}")).unwrap();
+    assert_eq!(hook_item.state, WorkState::WithOthers);
+    assert_eq!(hook_item.state.clean_label(), "Waiting");
+    let hook_with = hook_item
+        .with
+        .as_ref()
+        .expect("webhook Work `With` populated");
+    assert_eq!(hook_with.kind, WorkWithKind::External);
+    assert_eq!(hook_with.label, "Linear");
+    assert_eq!(hook_with.icon_key.as_deref(), Some("linear"));
+
+    // `check_now` wakes active mail triggers and returns false for passive webhooks.
+    assert!(check_now(&core, 9101).await);
+    assert!(!check_now(&core, 9102).await);
+}
+
+#[tokio::test]
+async fn external_waits_strips_email_pii_urls_and_webhook_secret_tokens() {
+    use crate::server::external_requests::ExternalRequestWatch;
+    use crate::server::workspace::{add_project, new_agent, AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::ServerCore;
+    use sikemux_wire::protocol::PermissionMode;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let project = add_project(&core, AddProjectParams::at(dir.path().to_owned()))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+    core.workspaces()
+        .put_agent(new_agent(
+            "worker-pii".to_owned(),
+            "claude".to_owned(),
+            project.id.clone(),
+            project.path.clone(),
+            PermissionMode::default(),
+        ))
+        .unwrap();
+
+    // 1. ExternalRequestWatch with raw email recipient_label must strip email PII (Rule #15).
+    let watch = ExternalRequestWatch {
+        request_id: "req-pii-1".to_owned(),
+        root_request_id: "req-pii-1".to_owned(),
+        title: "Approve invoice for bob@client.example".to_owned(),
+        recipient_label: Some("alice@vendor.com".to_owned()),
+        sender_label: None,
+        url: "https://link.sikemux.com/r/req-pii-1".to_owned(),
+        page_id: None,
+        work_id: None,
+        work_project: Some(folder.clone()),
+        response_policy: "single_use".to_owned(),
+        expires_at: None,
+        passcode_required: false,
+        delegation_depth: 0,
+        status: "pending".to_owned(),
+    };
+    assert_eq!(watch.sanitized_party().as_deref(), Some("vendor.com"));
+    assert!(
+        !watch.wait_label().contains("alice@vendor.com")
+            && !watch.wait_label().contains("bob@client.example"),
+        "ExternalRequestWatch wait_label leaked email PII: {}",
+        watch.wait_label()
+    );
+
+    // 2. Webhook trigger title with secret URL/query/tokens must scrub all secrets before projection.
+    let mut hook_trigger = trigger(
+        9201,
+        json!({ "kind": "webhook", "url": "https://hooks.internal/cb" }),
+        json!({
+            "agentId": "worker-pii",
+            "title": "Stripe callback https://hooks.stripe.com/v1/cb?secret=whsec_supersecret999888777666&token=abc sk-ant-api03-1234567890abcdef1234567890",
+            "hookId": "h-secret"
+        }),
+    );
+    hook_trigger.external_request = None;
+
+    let mut req_trigger = trigger(
+        9202,
+        json!({ "kind": "webhook", "url": "https://hooks.internal/ext" }),
+        json!({
+            "agentId": "worker-pii",
+            "title": "Vendor sign-off",
+            "hookId": "h-ext"
+        }),
+    );
+    req_trigger.external_request = Some(watch);
+
+    core.triggers().state.locked().triggers = vec![hook_trigger, req_trigger];
+
+    let waits = external_waits(&core, &folder);
+    let hook_wait = waits.iter().find(|w| w.id == 9201).unwrap();
+    assert!(!hook_wait.label.contains("whsec_"));
+    assert!(!hook_wait.label.contains("supersecret"));
+    assert!(!hook_wait.label.contains("sk-ant-api03"));
+    assert!(!hook_wait.label.contains("?secret="));
+    assert_eq!(hook_wait.external_party.as_deref(), Some("Stripe"));
+
+    let req_wait = waits.iter().find(|w| w.id == 9202).unwrap();
+    assert_eq!(req_wait.external_party.as_deref(), Some("vendor.com"));
+    assert!(!req_wait.label.contains("alice@vendor.com"));
+    assert!(!req_wait.label.contains("bob@client.example"));
+
+    // P1-1 PoC 1: URL with userinfo + path + query secret must extract only the clean host.
+    let mut userinfo_hook = trigger(
+        9203,
+        json!({ "kind": "webhook", "url": "https://hooks.internal/cb" }),
+        json!({
+            "agentId": "worker-pii",
+            "title": "Wait on https://user:pass@hooks.acme.com/cb?token=supersecret123",
+            "hookId": "h-userinfo"
+        }),
+    );
+    userinfo_hook.external_request = None;
+
+    // P1-1 PoC 2: Secret-named webhook filter keys, JWTs, and `secret=...` tokens must never
+    // leak into `domain`, `external_party`, or `label`.
+    let mut jwt_hook = trigger(
+        9204,
+        json!({ "kind": "webhook", "url": "https://hooks.internal/jwt" }),
+        json!({
+            "agentId": "worker-pii",
+            "title": "Callback url=https://user:pass@hooks.vendor.test/x?sig=abc123 <token> secret=my.secret.token",
+            "hookId": "h-jwt"
+        }),
+    );
+    jwt_hook.external_request = None;
+    jwt_hook.webhook_filter = webhook_filter::WebhookFilter::parse(&json!({
+        "auth": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdef1234567890",
+        "token": "my.secret.token",
+        "note": "secret=my.secret.token"
+    }))
+    .unwrap();
+
+    core.triggers().state.locked().triggers = vec![userinfo_hook, jwt_hook];
+    let waits2 = external_waits(&core, &folder);
+
+    let w_userinfo = waits2.iter().find(|w| w.id == 9203).unwrap();
+    assert_eq!(w_userinfo.domain.as_deref(), Some("hooks.acme.com"));
+    assert_eq!(w_userinfo.external_party.as_deref(), Some("hooks.acme.com"));
+    assert!(!w_userinfo.label.contains("supersecret123"));
+    assert!(!w_userinfo.label.contains("user:pass"));
+    assert!(!w_userinfo.label.contains("/cb"));
+
+    let w_jwt = waits2.iter().find(|w| w.id == 9204).unwrap();
+    assert_eq!(w_jwt.domain.as_deref(), Some("hooks.vendor.test"));
+    assert_eq!(w_jwt.external_party.as_deref(), Some("hooks.vendor.test"));
+    assert!(!w_jwt.label.contains("eyJ"));
+    assert!(!w_jwt.label.contains("my.secret.token"));
+    assert!(!w_jwt.label.contains("abc123"));
+    assert!(!w_jwt.label.contains("<token>"));
+    assert!(!w_jwt.label.contains("user:pass"));
+
+    // P1: Nested secret filter keys (`auth.header`, `header.x-api-key`, `set-cookie`),
+    // hyphenated secret suffixes (`webhook-key=...`, `client-password=...`), unsigned 3-part JWTs,
+    // 5-part JWEs, and dotted filter keys (`body.event`, `payload.type`) must never leak or become
+    // domains.
+    let mut nested_secret_hook = trigger(
+        9205,
+        json!({ "kind": "webhook", "url": "https://hooks.internal/nested" }),
+        json!({
+            "agentId": "worker-pii",
+            "title": "Partner callback webhook-key=topsecret.example client-password=hunter2.example eyJhbGciOiJub25lIn0.eyJzdWIiOiIxMjM0NTY3ODkwIn0. eyJhbGciOiJSU0EtT0FFUCIsImVuYyI6IkEyNTZHQ00ifQ.OKOawDo13gRp2ojaHV7LFpZcgV7T6DVZKTyKOMTYUmKoTCVJRgckCL9kiMT03JGe.48V1_ALb6US04U3b.5eym8TW_c8SuK0ltJ3rpYIzOeDQz7TALvtu6UG9oMo4vpzs9tX_EFShS8iB7j6jiSdiwkIr3ajwQzaBtQD_A.XFBoMYUZodetZdvTiFvSkQ",
+            "hookId": "h-nested"
+        }),
+    );
+    nested_secret_hook.external_request = None;
+    nested_secret_hook.webhook_filter = webhook_filter::WebhookFilter::parse(&json!({
+        "auth.header": "secret-auth.example",
+        "header.x-api-key": "secret-key.example",
+        "header.set-cookie": "session.example",
+        "body.event": "created",
+        "payload.type": "eyJhbGciOiJub25lIn0.eyJzdWIiOiIxMjM0NTY3ODkwIn0.",
+        "payload.jwe": "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..iv123456.ciphertext1234.tag12345"
+    }))
+    .unwrap();
+
+    core.triggers().state.locked().triggers = vec![nested_secret_hook];
+    let waits3 = external_waits(&core, &folder);
+    let w_nested = waits3.iter().find(|w| w.id == 9205).unwrap();
+    assert_eq!(w_nested.domain, None);
+    assert_eq!(w_nested.external_party.as_deref(), Some("Partner callback"));
+    assert!(!w_nested.label.contains("topsecret"));
+    assert!(!w_nested.label.contains("hunter2"));
+    assert!(!w_nested.label.contains("eyJ"));
+    assert!(!w_nested.label.contains("body.event"));
+    assert!(!w_nested.label.contains("payload.type"));
+    assert!(!w_nested.label.contains("secret-auth"));
+    assert!(!w_nested.label.contains("secret-key"));
+    assert!(!w_nested.label.contains("session.example"));
 }

@@ -248,9 +248,18 @@ pub fn generate_sbpl_profile(policy: &SandboxPolicy) -> Result<String, SandboxEr
                 "(deny file-read* (subpath \"{path}\") (literal \"{path}\"))"
             ));
         }
+        // Re-allow read-only runtime shim subdirs (e.g. `<data_dir>/agent-bin`) after `data_dir`
+        // deny; writes remain denied everywhere outside explicit writable roots.
+        let mut runtime_dirs = Vec::new();
+        for dir in &policy.runtime_readonly_dirs {
+            push_unique_path_variants(&mut runtime_dirs, dir)?;
+        }
+        for dir in runtime_dirs {
+            lines.push(format!("(allow file-read* (subpath \"{dir}\"))"));
+        }
     }
 
-    // 4. Network containment.
+    // 5. Network containment.
     match &policy.network {
         NetworkPolicy::Unrestricted => {}
         NetworkPolicy::DenyAll => {
@@ -262,6 +271,12 @@ pub fn generate_sbpl_profile(policy: &SandboxPolicy) -> Result<String, SandboxEr
             lines.push("(deny network-outbound)".to_owned());
             lines.push("(deny network-inbound)".to_owned());
             lines.push("(deny network-bind)".to_owned());
+            // Allow local TCP listeners for dev/test servers while keeping external egress, UDP
+            // binds, and non-proxy outbound connections denied. Note: Seatbelt's `"localhost:*"`
+            // predicate also admits `0.0.0.0` / `::` wildcard listeners since macOS lacks network
+            // namespace isolation.
+            lines.push("(allow network-bind (local tcp \"localhost:*\"))".to_owned());
+            lines.push("(allow network-inbound (local tcp \"localhost:*\"))".to_owned());
             // Allow local Unix IPC except container sockets denied explicitly below.
             lines.push("(allow network-outbound (remote unix-socket))".to_owned());
             let mut ports: Vec<u16> = allowed_ports

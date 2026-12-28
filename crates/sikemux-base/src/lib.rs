@@ -5,5 +5,6 @@ pub mod cli;
 pub mod cut;
 pub mod download;
 pub mod http;
+pub mod redact;
 pub mod runtime;
 pub mod text;

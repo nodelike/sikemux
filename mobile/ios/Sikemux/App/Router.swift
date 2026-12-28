@@ -74,6 +74,7 @@ final class Router {
     var holding = false
     private var held: Route?
     private var heldDictate: DictateRequest?
+    private var heldOrgJoin: OrgJoinLinkResult?
 
     /// Active inbound quick-dictation request from `sikemux://dictate`, App Intents, or ControlWidget.
     private(set) var pendingDictateRequest: DictateRequest?
@@ -107,6 +108,14 @@ final class Router {
         }
         if let dictate = Self.parseDictateURL(url) {
             openDictate(dictate)
+            return
+        }
+        if let joinResult = OrgJoinLink.parse(url) {
+            if holding {
+                heldOrgJoin = joinResult
+                return
+            }
+            ServerRegistry.shared.handleOrgJoin(joinResult)
             return
         }
         guard let route = Route(url: url) else { return }
@@ -181,6 +190,10 @@ final class Router {
         if let heldDictate {
             self.heldDictate = nil
             openDictate(heldDictate)
+        }
+        if let heldOrgJoin {
+            self.heldOrgJoin = nil
+            ServerRegistry.shared.handleOrgJoin(heldOrgJoin)
         }
     }
 }

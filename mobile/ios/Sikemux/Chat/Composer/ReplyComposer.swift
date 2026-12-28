@@ -62,10 +62,11 @@ struct DraftReplyComposer: View {
     var busy = false
     var enabled = true
     var allowSendTapWhenDim = false
-    var footerNote: String?
     /// Whether the person is writing here: the keyboard is on it, or it already holds something.
     var onEngagedChange: (Bool) -> Void = { _ in }
     var topStrip: AnyView?
+    /// Answers an ask: while written in, `Ask in chat` and `Answer` take the send button's place.
+    var askInChat: AskInChat?
 
     @State private var focused = false
     @State private var attaching = false
@@ -90,18 +91,19 @@ struct DraftReplyComposer: View {
                 onAdd: { attaching = true }, editable: editable, canAdd: canAdd, onFocus: { focused = $0 },
                 topStrip: topStrip
             ) {
-                if let footerNote, !footerNote.isEmpty {
-                    Text(footerNote)
-                        .font(Theme.ui(12))
-                        .foregroundStyle(palette.tertiary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .padding(.leading, 4)
-                }
+                EmptyView()
             } primary: {
-                SendButton(
-                    label: String(localized: "Send"), busy: busy, dim: !enabled || (!canSend && !busy),
-                    enabled: sendClickable, action: onSend)
+                if let askInChat {
+                    if engaged {
+                        AnswerButtons(
+                            ask: askInChat, dim: !enabled || (!canSend && !busy), enabled: sendClickable,
+                            onAnswer: onSend)
+                    }
+                } else {
+                    SendButton(
+                        label: String(localized: "Send"), busy: busy, dim: !enabled || (!canSend && !busy),
+                        enabled: sendClickable, action: onSend)
+                }
             }
         }
         .frame(maxWidth: .infinity)
@@ -122,5 +124,61 @@ struct DraftReplyComposer: View {
     /// Words spoken and sent at once may leave the draft as empty as it was. `onSend` checks what it holds.
     private func sendIfReady() {
         if editable { onSend() }
+    }
+}
+
+/// What `Ask in chat` does on an ask's composer, and whether there is anything to ask with.
+struct AskInChat {
+    let enabled: Bool
+    let action: () -> Void
+}
+
+/// `Ask in chat`, which leaves the ask open, then the filled `Answer`, which settles it.
+private struct AnswerButtons: View {
+    @Environment(\.palette) private var palette
+    let ask: AskInChat
+    let dim: Bool
+    let enabled: Bool
+    let onAnswer: () -> Void
+
+    var body: some View {
+        // Each button is 32pt tall to look at and 44pt tall to touch, with the gap between them shared out.
+        HStack(spacing: 0) {
+            Button(action: ask.action) {
+                Text("Ask in chat")
+                    .font(Theme.ui(13.5, .medium))
+                    .foregroundStyle(palette.secondary)
+                    .padding(.horizontal, 12)
+                    .frame(height: 32)
+                    .overlay(Capsule().strokeBorder(palette.borderStrong, lineWidth: 1))
+                    .padding(.vertical, 6)
+                    .padding(.horizontal, 3)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(PressFade())
+            .disabled(!ask.enabled)
+            .opacity(ask.enabled ? 1 : 0.38)
+            Button(action: onAnswer) {
+                HStack(spacing: 5) {
+                    Text("Answer")
+                    IconView(icon: Icons.arrowUp, size: 14)
+                }
+                .font(Theme.ui(13.5, .semibold))
+                .foregroundStyle(palette.ground)
+                .padding(.leading, 13)
+                .padding(.trailing, 11)
+                .frame(height: 32)
+                .background(Capsule().fill(palette.ink))
+                .padding(.vertical, 6)
+                .padding(.horizontal, 3)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(PressFade())
+            .disabled(!enabled)
+            .opacity(dim ? 0.38 : 1)
+        }
+        .padding(.vertical, -6)
+        .padding(.horizontal, -3)
+        .padding(.leading, 2)
     }
 }

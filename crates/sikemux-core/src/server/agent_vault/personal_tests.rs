@@ -28,6 +28,7 @@ fn add(store: &mut VaultStore, title: &str, scope: VaultScope) -> String {
         }],
         document: None,
         subtitle: None,
+        agent_readable: None,
     };
     store.upsert(params, "person").expect("upsert").id
 }

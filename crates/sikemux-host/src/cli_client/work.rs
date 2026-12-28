@@ -145,17 +145,37 @@ async fn run_async(sub: &str, args: &[String]) -> Result<i32, String> {
     }
 }
 
+const VALUE_FLAGS: &[&str] = &[
+    "--project",
+    "--limit",
+    "--before",
+    "--filter",
+    "--reason",
+    "--prompt",
+    "--title",
+    "--details",
+];
+
 fn positional_str(args: &[String], index: usize) -> Option<String> {
     let mut seen = 0usize;
     let mut skip_next = false;
+    let mut after_double_dash = false;
     for arg in args {
         if skip_next {
             skip_next = false;
             continue;
         }
-        if arg.starts_with("--") {
-            skip_next = true;
-            continue;
+        if !after_double_dash {
+            if arg == "--" {
+                after_double_dash = true;
+                continue;
+            }
+            if arg.starts_with("--") {
+                if !arg.contains('=') && VALUE_FLAGS.contains(&arg.as_str()) {
+                    skip_next = true;
+                }
+                continue;
+            }
         }
         if seen == index {
             return Some(arg.clone());
@@ -172,10 +192,20 @@ fn positional_u64(args: &[String], index: usize, missing: &str) -> Result<u64, S
 }
 
 fn flag_value(args: &[String], flag: &str) -> Option<String> {
-    args.windows(2).find_map(|pair| match pair {
-        [key, val] if key == flag => Some(val.clone()),
-        _ => None,
-    })
+    let eq_prefix = format!("{flag}=");
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg == flag {
+            return iter.next().cloned();
+        }
+        if let Some(val) = arg.strip_prefix(&eq_prefix) {
+            return Some(val.to_owned());
+        }
+    }
+    None
 }
 
 fn flag_usize(args: &[String], flag: &str) -> Result<Option<usize>, String> {
@@ -191,4 +221,32 @@ fn print_json(value: &Value) -> Result<(), String> {
     let text = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
     sikemux_hostkit::outln!("{text}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flag_and_positional_parsing_handles_equals_boolean_flags_and_double_dash() {
+        let args: Vec<String> = [
+            "--project=/tmp/demo",
+            "--verbose",
+            "42",
+            "--reason",
+            "maintenance",
+            "--",
+            "run-1",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(flag_value(&args, "--project").as_deref(), Some("/tmp/demo"));
+        assert_eq!(
+            flag_value(&args, "--reason").as_deref(),
+            Some("maintenance")
+        );
+        assert_eq!(positional_str(&args, 0).as_deref(), Some("42"));
+        assert_eq!(positional_str(&args, 1).as_deref(), Some("run-1"));
+    }
 }

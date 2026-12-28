@@ -1,0 +1,17 @@
+{
+  "id": "AAAAAAAAAAAAAAAAAAAAAA",
+  "token": "TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT",
+  "url": "https://app.sikemux.com/r/TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT",
+  "status": "pending",
+  "title": "Approve Q4 Vendor Contract",
+  "responsePolicy": "single_use",
+  "allowedActions": ["approve", "request_changes", "upload", "forward"],
+  "passcodeRequired": true,
+  "maxUploadBytes": 5242880,
+  "maxUploads": 3,
+  "maxForwardDepth": 3,
+  "pageId": "CCCCCCCCCCCCCCCCCCCCCC",
+  "hookId": "0123456789abcdef0123456789abcdef",
+  "expiresAt": "2027-01-04T00:00:00.000Z",
+  "createdAt": "2026-12-28T00:00:00.000Z"
+}

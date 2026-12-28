@@ -21,8 +21,12 @@ const HARNESS_TAGS: [&str; 8] = [
     "command-args",
 ];
 
-const LETTER_TAGS: [&str; 2] = ["agent-message", "question-answer"];
-const ENVELOPE_MARKERS: [&str; 6] = [
+/// A teammate's agent writing to one of the person's, from another host.
+const EXTERNAL_TAG: &str = "external-agent-message";
+const LETTER_TAGS: [&str; 3] = ["agent-message", "question-answer", EXTERNAL_TAG];
+const ENVELOPE_MARKERS: [&str; 8] = [
+    "<external-agent-message ",
+    "</external-agent-message>",
     "<agent-message ",
     "</agent-message>",
     "<question-answer ",
@@ -206,6 +210,19 @@ pub(super) fn agent_letters(text: &str) -> Option<Vec<AgentLetter>> {
                 question_tree,
                 trigger: None,
             }
+        } else if tag == EXTERNAL_TAG {
+            AgentLetter {
+                kind: LetterKind::Message,
+                name: external_sender(&attribute("agent"), &attribute("person")),
+                agent_id: String::new(),
+                cli: String::new(),
+                question: String::new(),
+                tree: Some(super::send::read(&body)),
+                question_tree: None,
+                text: body,
+                attachments: Vec::new(),
+                trigger: None,
+            }
         } else {
             let agent_id = attribute("agent-id");
             let trigger = (agent_id == TRIGGER)
@@ -231,6 +248,20 @@ pub(super) fn agent_letters(text: &str) -> Option<Vec<AgentLetter>> {
         rest = after_close;
     }
     (!letters.is_empty() && outside.trim().is_empty()).then_some(letters)
+}
+
+/// Who sent a teammate's message, leaving out any part that is an email address.
+fn external_sender(agent: &str, person: &str) -> String {
+    let shown = |name: &str| {
+        let name = name.trim().trim_start_matches('@');
+        !name.is_empty() && !name.contains('@')
+    };
+    match (shown(agent), shown(person)) {
+        (true, true) => format!("{agent} ({person})"),
+        (true, false) => agent.to_owned(),
+        (false, true) => person.to_owned(),
+        (false, false) => "Teammate".to_owned(),
+    }
 }
 
 /// `text` without the `[@name](file://path)` links a saved session keeps the files sent with a

@@ -235,6 +235,15 @@ impl BrowserManager {
                 .ok_or(Error::BadArg("unknown browser tab"));
         }
 
+        let old_desk = self.display_desk(tab_id).unwrap_or_else(|| owner.clone());
+        let login_actions = self.login.on_tab_transferred(tab_id);
+        if let Some(active_secret) = login_actions.active_typing_secret {
+            self.set_active_typing_secret(tab_id, active_secret);
+        }
+        if let Some(offer) = login_actions.offer_changed {
+            self.host.login_offer_changed(&old_desk, tab_id, offer);
+        }
+
         let projected_desk = self.projected_to(tab_id);
         if projected_desk.is_some() {
             self.unproject_tab(tab_id);

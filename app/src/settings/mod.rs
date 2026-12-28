@@ -311,6 +311,20 @@ pub fn open_at(
     go_to(bench, entry, window, cx);
 }
 
+/// Opens Vault's settings on the saved login `id`, kept under `scope`.
+pub(crate) fn open_vault_entry(
+    bench: &mut Workbench,
+    id: String,
+    scope: sikemux_calls::vault::VaultScope,
+    window: &mut Window,
+    cx: &mut Context<Workbench>,
+) {
+    open(bench, Page::Vault, window, cx);
+    change(bench, cx, |settings, _| {
+        pages::vault::show_entry(&mut settings.pages, id, scope);
+    });
+}
+
 /// Takes the person to the place a search found, and lights it.
 fn go_to(
     bench: &mut Workbench,

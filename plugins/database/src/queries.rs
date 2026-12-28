@@ -23,6 +23,9 @@ pub struct QueryRequest {
     pub sql: String,
     #[serde(default)]
     pub limit: Option<usize>,
+    /// Forces the read-only transaction guard even when the saved database profile allows writes.
+    #[serde(default)]
+    pub force_read_only: bool,
 }
 
 /// The queries on one connection, run one at a time so a stop reaches only the one it was meant for.
@@ -41,6 +44,7 @@ pub async fn run(
         return Err(DatabaseError::BadArg("there is no SQL to run".into()));
     }
     let (session, read_only) = pool.session_and_mode(data_dir, &request.id).await?;
+    let read_only = read_only || request.force_read_only;
     let lane = pool.lane(&request.id);
     let started = Instant::now();
     let limit = values::row_limit(request.limit);

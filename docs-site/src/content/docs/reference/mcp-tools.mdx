@@ -104,6 +104,14 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 | `page show` | Show a .md/HTML artifact or deliverable file(s). |
 | `page list` | List shown artifacts or inspect one by id. |
 | `page share` | Share/unshare a /p/\<id>#\<key> link for an artifact, file, or set. |
+| `page export_pdf` | Export local .html/.md or a WebKit tab to PDF. |
+
+## doc
+
+| Tool | What it does |
+|---|---|
+| `doc read` | Read XLSX, DOCX, or PDF text/metadata. |
+| `doc write` | Create/update .xlsx workbooks or .docx documents. |
 
 ## events
 
@@ -228,6 +236,7 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 | `vault list` | List Vault refs (no raw values). |
 | `vault request` | Request Vault card (prefill value/filePath). |
 | `vault fill` | Blind-fill Vault text/TOTP, HTTP auth, or doc upload (vault:\<id>). |
+| `vault read` | Read an opted-in (agentReadable) Vault Document. |
 
 ## bug
 
@@ -249,10 +258,36 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 | `mail accounts` | List accounts. |
 | `mail search` | Search mail. |
 | `mail thread` | Read thread. |
-| `mail message` | Read message. |
-| `mail draft` | Save draft. |
+| `mail message` | Read message and list attachment metadata. |
+| `mail attachment` | Download an inbound message attachment into a sandboxed path (marks taint). |
+| `mail draft` | Save draft (supports optional HTML and workspace attachments). |
 | `mail label` | Edit labels. |
-| `mail send` | Send (approval). |
+| `mail send` | Send (approval; supports optional HTML and workspace attachments). |
+
+## external
+
+| Tool | What it does |
+|---|---|
+| `external_request_create` | Create a zero-login /r/\<token> external magic approval link (always confirms with human; wakes with tainted callback). |
+| `external_request_list` | List active external magic approval link waits for this chat or project. |
+| `external_request_revoke` | Revoke an active external magic approval link (and optionally its forwarded chain) and clear its wait. |
+
+## microsoft
+
+| Tool | What it does |
+|---|---|
+| `microsoft accounts` | List connected Microsoft 365 accounts. |
+| `microsoft calendar_events` | List or search Microsoft Calendar events. |
+| `microsoft calendar_create` | Create a Microsoft Calendar event (always requires person confirmation). |
+| `microsoft files_list` | List or search OneDrive/SharePoint files. |
+| `microsoft files_read` | Download and read a bounded OneDrive/SharePoint file. |
+
+## web
+
+| Tool | What it does |
+|---|---|
+| `web search` | Search the public web through Sikemux SSRF/egress/taint guards. |
+| `web fetch` | Fetch a public HTTP(S) URL as clean markdown/text through SSRF, DNS-pinning, and taint guards. |
 
 ## sikemux
 
@@ -295,4 +330,16 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 | `org policies` | Read org/RBAC/autonomy policies, OIDC mappings, repos, git connections, federations. |
 | `org plan` | Validate ops, tier, blast radius, and diff before apply. |
 | `org apply` | Execute planId (Tier B blocks on human approval). |
-| `org project_access` | Org-linked project access: directory lookup, own grants/requests/sheds, request filing, own-project grant plan/apply. |
+| `org project_access` | Org project access & stakeholder directory: roster/directory lookup with visible group members and opaque IDs, scoped contacts, freeform focus/owns/delegateTo metadata, own grants/requests/sheds, request filing, grant plan/apply. |
+
+## stakeholder
+
+| Tool | What it does |
+|---|---|
+| `stakeholder_contacts` | Zero-PII external stakeholder contacts store (vendors, clients, advisors): list, get, upsert, delete, or resolve opaque contact:\<id> records with freeform organization/role/focus/owns/notes. |
+
+## work
+
+| Tool | What it does |
+|---|---|
+| `work_wait` | Multi-party WorkWait barriers (all_of, any_of, quorum) across member:\<id>, contact:\<id>, ask:\<id>, request:\<token>, trigger:\<id> with atomic delegation and bounded auto-chaser reminders. |

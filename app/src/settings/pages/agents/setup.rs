@@ -415,24 +415,6 @@ fn row(
         1 => places.into_iter().next(),
         count => Some(t!("{count} hosts", count = count).into()),
     };
-    let signed_in: Vec<_> = (bench.accounts.of(agent.kind).into_iter())
-        .filter(|profile| {
-            crate::accounts::status(bench, profile)
-                .and_then(|status| status.as_ref().ok())
-                .is_some_and(|status| status.signed_in)
-        })
-        .take(3)
-        .collect();
-    let faces = div()
-        .flex()
-        .children(signed_in.iter().enumerate().map(|(at, profile)| {
-            div()
-                .when(at > 0, |face| face.ml(px(-5.)))
-                .rounded_full()
-                .border_1()
-                .border_color(t.surface)
-                .child(crate::accounts::avatar(bench.accounts.avatar(profile), 16.))
-        }));
     let custom = bench
         .reads
         .catalog
@@ -472,7 +454,6 @@ fn row(
                 .text_color(t.text_tertiary)
                 .child(where_)
         }))
-        .child(faces)
         .child(
             div()
                 .min_w(px(78.))

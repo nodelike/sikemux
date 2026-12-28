@@ -194,96 +194,62 @@ pub(crate) fn normalize_domain(raw: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    let host = if let Ok(parsed) = Url::parse(&trimmed) {
-        parsed
-            .host_str()
-            .map(|h| h.trim_end_matches('.').to_owned())
-            .unwrap_or_default()
+    let (wildcard, body) = if !trimmed.contains("://") {
+        match trimmed.strip_prefix("*.") {
+            Some(rest) => (true, rest.trim()),
+            None => (false, trimmed.as_str()),
+        }
     } else {
-        let without_scheme = trimmed
-            .strip_prefix("https://")
-            .or_else(|| trimmed.strip_prefix("http://"))
-            .unwrap_or(&trimmed);
-        let host_port = without_scheme.split('/').next().unwrap_or(without_scheme);
-        host_port
-            .split(':')
-            .next()
-            .unwrap_or(host_port)
-            .trim()
-            .trim_end_matches('.')
-            .to_owned()
+        (false, trimmed.as_str())
     };
-    strip_www(&host).to_owned()
+    if body.is_empty() {
+        return String::new();
+    }
+    let parsed = if body.contains("://") {
+        Url::parse(body).ok()
+    } else if body.starts_with('[') {
+        Url::parse(&format!("https://{body}")).ok()
+    } else {
+        let host_part = body.split('/').next().unwrap_or(body);
+        if host_part.matches(':').count() >= 2 && host_part.parse::<std::net::Ipv6Addr>().is_ok() {
+            Url::parse(&format!("https://[{host_part}]")).ok()
+        } else {
+            Url::parse(&format!("https://{body}")).ok()
+        }
+    };
+    let Some(parsed) = parsed else {
+        return String::new();
+    };
+    let (host, is_ip) = match parsed.host() {
+        Some(url::Host::Domain(domain)) => (domain.trim_end_matches('.').to_owned(), false),
+        Some(url::Host::Ipv4(ip)) => (ip.to_string(), true),
+        Some(url::Host::Ipv6(ip)) => (ip.to_string(), true),
+        None => return String::new(),
+    };
+    if host.is_empty() {
+        return String::new();
+    }
+    if is_ip {
+        return if wildcard { String::new() } else { host };
+    }
+    let normalized = strip_www(&host);
+    if wildcard {
+        format!("*.{normalized}")
+    } else {
+        normalized.to_owned()
+    }
 }
 
 fn strip_www(host: &str) -> &str {
     host.strip_prefix("www.")
-        .filter(|rest| rest.contains('.'))
+        .filter(|rest| rest.contains('.') && super::psl::registrable_domain(rest).is_some())
         .unwrap_or(host)
 }
 
 pub(crate) fn registrable_domain(raw: &str) -> Option<String> {
     let normalized = normalize_domain(raw);
     let host = normalized.strip_prefix("*.").unwrap_or(&normalized);
-    if host.is_empty() {
-        return None;
-    }
-    if host.parse::<std::net::IpAddr>().is_ok() {
-        return Some(host.to_owned());
-    }
-    let labels: Vec<&str> = host.split('.').filter(|s| !s.is_empty()).collect();
-    let Some([penultimate, last]) = labels.last_chunk::<2>() else {
-        return Some(labels.join("."));
-    };
-    let tail2 = format!("{penultimate}.{last}");
-    if labels.len() == 2 {
-        return Some(tail2);
-    }
-    const THREE_LABEL_SUFFIXES: &[&str] = &[
-        "co.uk",
-        "org.uk",
-        "ac.uk",
-        "gov.uk",
-        "com.au",
-        "net.au",
-        "org.au",
-        "co.in",
-        "net.in",
-        "org.in",
-        "com.br",
-        "co.jp",
-        "ne.jp",
-        "or.jp",
-        "com.sg",
-        "com.hk",
-        "com.tw",
-        "co.kr",
-        "co.nz",
-        "co.za",
-        "com.mx",
-        "com.ar",
-        "com.tr",
-        "com.cn",
-        "github.io",
-        "gitlab.io",
-        "vercel.app",
-        "netlify.app",
-        "pages.dev",
-        "workers.dev",
-        "fly.dev",
-        "onrender.com",
-        "herokuapp.com",
-        "appspot.com",
-        "firebaseapp.com",
-        "web.app",
-        "azurewebsites.net",
-        "cloudfront.net",
-    ];
-    if THREE_LABEL_SUFFIXES.contains(&tail2.as_str()) {
-        labels.last_chunk::<3>().map(|chunk| chunk.join("."))
-    } else {
-        Some(tail2)
-    }
+    super::psl::registrable_domain(host)
 }
 
 pub(crate) fn domain_matches(pattern: &str, domain: &str) -> bool {
@@ -293,6 +259,13 @@ pub(crate) fn domain_matches(pattern: &str, domain: &str) -> bool {
         return false;
     }
     if let Some(suffix) = pattern.strip_prefix("*.") {
+        // Never allow wildcarding a bare public suffix (e.g. `*.com`, `*.co.uk`, `*.github.io`)
+        // or an IP address.
+        if suffix.parse::<std::net::IpAddr>().is_ok()
+            || super::psl::registrable_domain(suffix).is_none()
+        {
+            return false;
+        }
         domain == suffix || domain.ends_with(&format!(".{suffix}"))
     } else {
         domain == pattern
@@ -365,9 +338,17 @@ pub(crate) fn mask_value(kind: VaultFieldKind, sensitive: bool, value: &str) -> 
 
 pub(crate) fn redaction_tokens(value: &str, kind: VaultFieldKind) -> Vec<String> {
     let mut tokens = Vec::new();
+    let push_with_variants = |raw: &str, out: &mut Vec<String>| {
+        if raw.chars().count() < 3 {
+            return;
+        }
+        out.push(raw.to_owned());
+        extend_encoded_variants(raw, out);
+    };
+    push_with_variants(value, &mut tokens);
     let trimmed = value.trim();
-    if trimmed.chars().count() >= 3 {
-        tokens.push(trimmed.to_owned());
+    if trimmed != value {
+        push_with_variants(trimmed, &mut tokens);
     }
     if matches!(
         kind,
@@ -384,14 +365,26 @@ pub(crate) fn redaction_tokens(value: &str, kind: VaultFieldKind) -> Vec<String>
                 .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
                 .collect::<Vec<_>>()
                 .join(" ");
-            if !tokens.contains(&spaced) {
-                tokens.push(spaced);
-            }
+            push_with_variants(&spaced, &mut tokens);
         }
     }
     tokens.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     tokens.dedup();
     tokens
+}
+
+pub(crate) use sikemux_base::redact::extend_encoded_variants;
+
+/// Constant-time equality for comparing local passwords without timing side channels.
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 pub(crate) fn generate_totp(raw_secret: &str, epoch_secs: u64) -> Result<String, String> {

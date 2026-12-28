@@ -818,6 +818,14 @@ fn tab_lock_key(method: &str, args: &Value) -> Option<String> {
     if method == "browser.drive" {
         return None;
     }
+    if method == "browser.pdf"
+        && args
+            .get("path")
+            .and_then(Value::as_str)
+            .is_some_and(|p| !p.trim().is_empty())
+    {
+        return None;
+    }
     Some("active".to_owned())
 }
 

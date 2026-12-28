@@ -7,6 +7,7 @@ mod dialog;
 mod downloads;
 mod engine;
 mod find;
+mod login;
 mod pages;
 mod pins;
 mod render;
@@ -42,7 +43,7 @@ pub(crate) use engine::PageFiles;
 pub use engine::{run, spawn};
 use engine::{runtime, DeskHost};
 pub use render::pane;
-pub(crate) use render::{call_page, page_focus};
+pub(crate) use render::{call_page, page_focus, terminal_button};
 use render::{idle_blank, shown_address};
 #[cfg(test)]
 use {
@@ -130,6 +131,7 @@ pub struct Desks {
     pub(crate) told: mpsc::UnboundedSender<Heard>,
     /// Recent blind-fill or blind-upload notices per agent desk, shown as a subtle chrome pill.
     pub(crate) blind_fills: HashMap<String, BlindFillBadge>,
+    pub(crate) logins: login::Logins,
     /// The desks in snip mode.
     snips: HashMap<String, snip::Snipper>,
     /// Pictures of pages at other widths, which All shows beside the live page.
@@ -213,6 +215,8 @@ pub enum DeskItem {
     },
     /// A mod, by its id, which its core keeps on the desk.
     Mod(String),
+    /// A team thread, by its id: a teammate's agent working with the person's.
+    TeamThread(String),
 }
 
 /// An agent and the tab holding it: its strip, the tab and its view there.
@@ -231,6 +235,7 @@ impl DeskItem {
             DeskItem::File(_) => DeskKind::Files,
             DeskItem::Terminal { .. } => DeskKind::Terminals,
             DeskItem::Mod(_) => DeskKind::Mods,
+            DeskItem::TeamThread(_) => DeskKind::Team,
         }
     }
 
@@ -242,6 +247,7 @@ impl DeskItem {
                 crate::hosts::Place::Account(host) => format!("{TERMINAL_TAB}{host}:{session}"),
             },
             DeskItem::Mod(id) => format!("{MOD_TAB}{id}"),
+            DeskItem::TeamThread(id) => format!("{TEAM_TAB}{id}"),
         }
     }
 
@@ -261,6 +267,7 @@ impl DeskItem {
                 },
             ) => one_place == other_place && one == other,
             (DeskItem::Mod(one), DeskItem::Mod(other)) => one == other,
+            (DeskItem::TeamThread(one), DeskItem::TeamThread(other)) => one == other,
             _ => false,
         }
     }
@@ -314,6 +321,7 @@ const PAGE_TAB: &str = "page:";
 const FILE_TAB: &str = "file:";
 const TERMINAL_TAB: &str = "terminal:";
 const MOD_TAB: &str = "mod:";
+const TEAM_TAB: &str = "team:";
 const SIM_TAB: &str = sikemux_view::goals::SIMULATOR_TAB;
 
 /// How many site icons the desks keep decoded.
@@ -341,6 +349,7 @@ pub enum DeskKind {
     Simulator,
     Calls,
     Tasks,
+    Team,
 }
 
 pub(crate) enum DisplayedPage<'a> {
@@ -412,6 +421,11 @@ pub(crate) enum Heard {
         domain: String,
         label: String,
         upload: bool,
+    },
+    /// A login the person typed in `tab` waits to be saved, or stopped waiting. Never the password.
+    LoginOffer {
+        tab: String,
+        offer: Option<sikemux_browser::LoginOfferMeta>,
     },
     ArtifactShown {
         agent: String,
@@ -525,6 +539,7 @@ impl Desks {
             hearing,
             told: heard,
             blind_fills: HashMap::new(),
+            logins: login::Logins::default(),
             snips: HashMap::new(),
             pictures: width::Pictures::default(),
             pins_shown: pins::PinsShown::default(),
@@ -626,6 +641,12 @@ impl Desks {
                 finding.clear_marks(self.engine.clone());
             }
         }
+    }
+
+    /// Whether any agent's desk holds team thread `id`.
+    pub(crate) fn holds_team_thread(&self, id: &str) -> bool {
+        (self.items.values().flatten())
+            .any(|item| matches!(item, DeskItem::TeamThread(held) if held == id))
     }
 
     fn forget(&mut self, agent: &str) {
@@ -1072,7 +1093,7 @@ impl Desks {
                             running: false,
                         })
                     }
-                    DeskItem::Mod(_) => {}
+                    DeskItem::Mod(_) | DeskItem::TeamThread(_) => {}
                 }
             }
         }
@@ -1102,7 +1123,7 @@ impl Desks {
     fn files(&self) -> impl Iterator<Item = &PathBuf> {
         self.items.values().flatten().filter_map(|item| match item {
             DeskItem::File(path) => Some(path),
-            DeskItem::Terminal { .. } | DeskItem::Mod(_) => None,
+            DeskItem::Terminal { .. } | DeskItem::Mod(_) | DeskItem::TeamThread(_) => None,
         })
     }
 }

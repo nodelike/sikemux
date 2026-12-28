@@ -93,8 +93,8 @@ pub struct Strip {
     pub worktree: Option<AnyElement>,
     /// A worktree agent's pull request, beside the worktree.
     pub pull: Option<AnyElement>,
-    /// Recent teammate asks answered from this chat's work, right-aligned quiet footprint.
-    pub asked_by: Option<AnyElement>,
+    /// Team threads open on the chat's project, right-aligned; it opens the one in front.
+    pub team: Option<AnyElement>,
     /// Active triggers and project automations, right-aligned quiet telemetry.
     pub listening: Option<AnyElement>,
     pub account: Option<AnyElement>,
@@ -117,7 +117,7 @@ impl Strip {
             && self.branch.is_none()
             && self.worktree.is_none()
             && self.pull.is_none()
-            && self.asked_by.is_none()
+            && self.team.is_none()
             && self.listening.is_none()
             && self.account.is_none()
             && self.sync.is_none()
@@ -147,7 +147,7 @@ pub struct Composer {
     strip: Option<Strip>,
     ready: bool,
     running: bool,
-    steers: bool,
+    steers: Option<bool>,
     modes: Option<Modes>,
     pickers: Option<(Option<ConfigPicker>, Option<ConfigPicker>, Pick)>,
     /// The model menu, which before the chat starts also moves it to another agent or paying
@@ -187,6 +187,9 @@ pub struct Composer {
     header: Option<AnyElement>,
     /// Words on the send button in place of its arrow.
     send_label: Option<SharedString>,
+    /// The composer answers an ask: once something is written it shows `Answer`, beside
+    /// `Ask in chat` when the asker has a chat.
+    answers: Option<Option<Act>>,
     /// Allows sending even while the draft text and attachments are empty (e.g. a bound pick chip).
     can_send_empty: bool,
     /// Send waits on something outside the draft, such as a title its owner asks for.
@@ -223,7 +226,7 @@ impl Composer {
             strip: None,
             ready: false,
             running: false,
-            steers: true,
+            steers: Some(true),
             modes: None,
             pickers: None,
             model_menu: None,
@@ -245,6 +248,7 @@ impl Composer {
             leading: None,
             header: None,
             send_label: None,
+            answers: None,
             can_send_empty: false,
             send_held: false,
             text_scale: 1.,
@@ -309,6 +313,11 @@ impl Composer {
         self
     }
 
+    pub fn answers(mut self, ask_in_chat: Option<Act>) -> Self {
+        self.answers = Some(ask_in_chat);
+        self
+    }
+
     pub fn strip(mut self, strip: Option<Strip>) -> Self {
         self.strip = strip;
         self
@@ -324,9 +333,10 @@ impl Composer {
         self
     }
 
-    /// Sending while a turn runs steers into it, else it queues behind it.
-    pub fn steers(mut self, steers: bool) -> Self {
-        self.steers = steers;
+    /// Sending while a turn runs steers into it, else it queues behind it. With `None`, ⌘↵ does
+    /// the same as Return and Send says neither.
+    pub fn steers(mut self, steers: impl Into<Option<bool>>) -> Self {
+        self.steers = steers.into();
         self
     }
 
@@ -464,10 +474,8 @@ impl RenderOnce for Composer {
             }
             None => (None, None, None, None),
         };
-        let drafted = !self.send_held
-            && (self.can_send_empty
-                || tiles.is_some()
-                || !self.draft.read(cx).value().trim().is_empty());
+        let written = tiles.is_some() || !self.draft.read(cx).value().trim().is_empty();
+        let drafted = !self.send_held && (self.can_send_empty || written);
         let text_size = px(14.5 * self.text_scale);
         let suggestion = (self.suggestion)
             .filter(|_| self.draft.read(cx).value().is_empty())
@@ -638,26 +646,33 @@ impl RenderOnce for Composer {
             .children(self.snapshot.map(|take| snapshot_button(take, cx)))
             .children(self.dictation)
             .children(aux_live)
-            .child(match (primary_live, self.send_label) {
-                (Some(live_btn), _) => live_btn,
+            .children(match (primary_live, self.send_label) {
+                _ if self.answers.is_some() => self
+                    .answers
+                    .filter(|_| written)
+                    .map(|ask| answer_buttons(ask, self.on_send, cx).into_any_element()),
+                (Some(live_btn), _) => Some(live_btn),
                 (None, Some(label)) => {
                     let on_send = self.on_send;
-                    ui::Button::new("composer-labelled-send", label, ui::Variant::Primary)
-                        .icon(Icon::Send)
-                        .disabled(!drafted)
-                        .on_click(move |_, window, cx| on_send(window, cx))
-                        .into_any_element()
+                    let button =
+                        ui::Button::new("composer-labelled-send", label, ui::Variant::Primary)
+                            .icon(Icon::Send)
+                            .disabled(!drafted)
+                            .on_click(move |_, window, cx| on_send(window, cx));
+                    Some(button.into_any_element())
                 }
-                (None, None) => send(
-                    stopping,
-                    drafted,
-                    self.running.then_some(self.steers),
-                    (self.on_send, self.send_by_mouse),
-                    self.on_stop,
-                    job,
-                    cx,
-                )
-                .into_any_element(),
+                (None, None) => Some(
+                    send(
+                        stopping,
+                        drafted,
+                        self.steers.filter(|_| self.running),
+                        (self.on_send, self.send_by_mouse),
+                        self.on_stop,
+                        job,
+                        cx,
+                    )
+                    .into_any_element(),
+                ),
             });
         let full_width = self.full_width;
         let offline = self.strip.as_mut().and_then(|strip| strip.offline.take());
@@ -995,7 +1010,7 @@ fn context_line(strip: Strip, full_width: bool, cx: &App) -> impl IntoElement {
                 .justify_end()
                 .items_center()
                 .gap_x(SPACE_4)
-                .children(strip.asked_by)
+                .children(strip.team)
                 .children(strip.listening)
                 .children(picked.map(|why| {
                     div()
@@ -1992,6 +2007,46 @@ pub(crate) fn send(
             }
         })
         .child(mark)
+}
+
+/// `Ask in chat`, which leaves the ask open, then the filled `Answer`, which settles it.
+fn answer_buttons(ask_in_chat: Option<Act>, on_answer: Act, cx: &App) -> impl IntoElement {
+    let t = Tokens::get(cx);
+    let ink = t.surface_sunken;
+    div()
+        .ml(px(3.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(theme::SPACE_1H)
+        .children(ask_in_chat.map(|ask| {
+            ui::Button::new(
+                "composer-ask-in-chat",
+                t!("Ask in chat"),
+                ui::Variant::Outline,
+            )
+            .sized(30., 10., 12.5)
+            .on_click(move |_, window, cx| ask(window, cx))
+        }))
+        .child(
+            BaseButton::new("composer-answer")
+                .h(px(30.))
+                .pl(px(11.))
+                .pr(px(9.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .rounded(theme::radius_2())
+                .bg(t.text_primary)
+                .text_size(theme::ui_text(12.5))
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(ink)
+                .hover(|style| style.opacity(0.9))
+                .on_click(move |_, window, cx| on_answer(window, cx))
+                .child(t!("Answer"))
+                .child(ui::icon(Icon::ArrowUp, 14.).text_color(ink)),
+        )
 }
 
 #[cfg(test)]

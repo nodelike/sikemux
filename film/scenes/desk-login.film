@@ -1,0 +1,52 @@
+# The desk's key: saving a login just used on a page, changing a saved one, and the sites turned down.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+replies desk-tabs.json
+project storefront shop-site
+chat Kai
+title "Storefront"
+settle 4
+say "Bring the storefront up."
+front Kai
+hold 8
+settle 1
+snap desk-login-rest-dark
+login-offer localhost "Storefront admin" mira@fjordlabs.com harbour-lantern-41
+settle 1
+snap desk-login-save-dark
+click "Save to Vault"
+settle 2
+snap desk-login-saved-dark
+login-offer localhost "Storefront admin" mira@fjordlabs.com harbour-lantern-42
+settle 1
+snap desk-login-update-dark
+click "Not now"
+settle 1
+login-offer billing.fjordlabs.com "Fjord Labs billing" mira@fjordlabs.com quiet-meadow-07
+settle 1
+click "Never for this site"
+settle 2
+settings Vault "Passwords & keys"
+settle 2
+snap desk-login-never-dark
+key escape
+settle 1
+prefer themeId aura-day
+settle 3
+snap desk-login-rest-light
+login-offer localhost "Storefront admin" mira@fjordlabs.com harbour-lantern-42
+settle 1
+snap desk-login-update-light
+click "Update password"
+settle 2
+snap desk-login-saved-light
+login-offer localhost "Storefront orders" noor@fjordlabs.com amber-orchard-19
+settle 1
+snap desk-login-save-light
+click "Not now"
+settle 1
+settings Vault "Passwords & keys"
+settle 2
+snap desk-login-never-light

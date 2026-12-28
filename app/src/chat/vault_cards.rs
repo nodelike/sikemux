@@ -425,6 +425,7 @@ fn submit_request_card(
             fields,
             document,
             ephemeral,
+            agent_readable: None,
         })
     })();
 

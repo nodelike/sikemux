@@ -1352,6 +1352,22 @@ impl Director {
                 }))
                 .map_err(|error| anyhow!("line {}: {error}", step.line))?;
             }
+            // The film is built with `drive`; without it the step is unknown.
+            #[cfg(feature = "drive")]
+            "login-offer" => {
+                let (site, title) = (step.text(0)?.to_owned(), step.text(1)?.to_owned());
+                let (username, password) = (step.text(2)?.to_owned(), step.text(3)?.to_owned());
+                let bench = self.bench.clone().ok_or_else(|| anyhow!("no workbench"))?;
+                self.cx
+                    .update_window(self.window, |_, _, cx| {
+                        bench.update(cx, |bench, cx| {
+                            bench.stage_login_offer(&site, &title, &username, &password, cx)
+                        })
+                    })
+                    .map_err(|error| anyhow!("{error}"))?
+                    .map_err(|error| anyhow!("line {}: {error}", step.line))?;
+                self.wait(0.5)?;
+            }
             "toast" => {
                 let said = step.text(0)?.to_owned();
                 self.cx

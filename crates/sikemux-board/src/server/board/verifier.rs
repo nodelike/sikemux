@@ -1277,6 +1277,8 @@ mod tests {
             stage: None,
             trust_tier: WorkTrustTier::Internal,
             external_blocker: None,
+            external_blockers: Vec::new(),
+            wait_barriers: Vec::new(),
             baton_history: Vec::new(),
             active_asks: Vec::new(),
             status_before_ask: None,

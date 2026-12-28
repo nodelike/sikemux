@@ -1,0 +1,38 @@
+# An ask with a reason under each choice: at rest, chosen and with words in its composer, then
+# its card under the bell and the composer over its artifact.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+replies ask-choices.json
+project storefront shop
+patch pages-notes.diff
+chat Wren
+title "Cache the product pages"
+say "Speed up the product page cache"
+settle 10
+front Wren
+settle 2
+click 970,862
+move 520,300 0.3
+settle 2
+snap ask-choices-artifact
+click "Asks"
+move 520,300 0.3
+settle 2
+snap ask-choices-bell
+key escape
+settle 1
+click 518,664
+move 520,300 0.3
+settle 2
+snap ask-choices-rest
+click 900,511
+move 520,300 0.3
+settle 1
+snap ask-choices-chosen
+click 893,803
+type "Can we clear every copy from the deploy script?"
+move 520,300 0.3
+settle 1
+snap ask-choices-writing

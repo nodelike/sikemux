@@ -109,7 +109,7 @@ fn default_git_permission() -> GitPermission {
 }
 
 /// Link tying a local `ProjectInfo` to an authoritative org catalog project.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrgProjectLink {
     pub org_id: String,
@@ -121,15 +121,10 @@ pub struct OrgProjectLink {
     pub org_project_id: String,
     pub slug: String,
     pub role: ProjectRole,
-    #[serde(default)]
     pub can_write: bool,
-    #[serde(default)]
     pub can_manage: bool,
-    #[serde(default)]
     pub can_approve_production: bool,
-    #[serde(default = "default_git_permission")]
     pub git_permission: GitPermission,
-    #[serde(default)]
     pub org_sync_state: OrgSyncState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_policy: Option<ProjectExecutionPolicy>,
@@ -145,6 +140,90 @@ pub struct OrgProjectLink {
     pub discoverable: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
+}
+
+impl<'de> Deserialize<'de> for OrgProjectLink {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        fn deserialize_present_opt_bool<'de, D>(
+            deserializer: D,
+        ) -> Result<Option<Option<bool>>, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            Ok(Some(Option::<bool>::deserialize(deserializer)?))
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Raw {
+            org_id: String,
+            #[serde(default)]
+            org_name: Option<String>,
+            #[serde(default)]
+            org_logo: Option<String>,
+            org_project_id: String,
+            slug: String,
+            role: ProjectRole,
+            #[serde(default, deserialize_with = "deserialize_present_opt_bool")]
+            can_write: Option<Option<bool>>,
+            #[serde(default)]
+            can_manage: bool,
+            #[serde(default)]
+            can_approve_production: bool,
+            #[serde(default = "default_git_permission")]
+            git_permission: GitPermission,
+            #[serde(default)]
+            org_sync_state: OrgSyncState,
+            #[serde(default)]
+            execution_policy: Option<ProjectExecutionPolicy>,
+            #[serde(default)]
+            access_source: Option<ProjectAccessSource>,
+            #[serde(default)]
+            via_break_glass: bool,
+            #[serde(default)]
+            vault_epoch: Option<u64>,
+            #[serde(default)]
+            last_synced_at: Option<u64>,
+            #[serde(default)]
+            discoverable: bool,
+            #[serde(default)]
+            paused: bool,
+        }
+
+        let raw = Raw::deserialize(deserializer)?;
+        let is_active = raw.org_sync_state == OrgSyncState::Active;
+        // Legacy persisted links predating `can_write` omit the key; infer write
+        // access only for active non-viewer links, and fail closed on explicit `null`,
+        // `Viewer`, or inactive links even if `canWrite: true` was present.
+        let can_write = match raw.can_write {
+            Some(Some(explicit)) => is_active && explicit && raw.role != ProjectRole::Viewer,
+            Some(None) => false,
+            None => is_active && raw.role != ProjectRole::Viewer,
+        };
+        Ok(Self {
+            org_id: raw.org_id,
+            org_name: raw.org_name,
+            org_logo: raw.org_logo,
+            org_project_id: raw.org_project_id,
+            slug: raw.slug,
+            role: raw.role,
+            can_write,
+            can_manage: raw.can_manage,
+            can_approve_production: raw.can_approve_production,
+            git_permission: raw.git_permission,
+            org_sync_state: raw.org_sync_state,
+            execution_policy: raw.execution_policy,
+            access_source: raw.access_source,
+            via_break_glass: raw.via_break_glass,
+            vault_epoch: raw.vault_epoch,
+            last_synced_at: raw.last_synced_at,
+            discoverable: raw.discoverable,
+            paused: raw.paused,
+        })
+    }
 }
 
 impl OrgProjectLink {
@@ -323,4 +402,138 @@ pub struct OrgProjectRequestCall {
     pub can_add_repo_rules: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_org_project_link_without_can_write_preserves_write_for_active_non_viewer() {
+        let active_lead: OrgProjectLink = serde_json::from_str(
+            r#"{
+                "orgId": "org_1",
+                "orgProjectId": "op_1",
+                "slug": "sikemux",
+                "role": "lead"
+            }"#,
+        )
+        .unwrap();
+        assert!(active_lead.is_active());
+        assert!(active_lead.can_write);
+        assert!(!active_lead.is_viewer());
+
+        let active_contrib: OrgProjectLink = serde_json::from_str(
+            r#"{
+                "orgId": "org_1",
+                "orgProjectId": "op_2",
+                "slug": "api",
+                "role": "contributor",
+                "orgSyncState": "active"
+            }"#,
+        )
+        .unwrap();
+        assert!(active_contrib.can_write);
+        assert!(!active_contrib.is_viewer());
+
+        let legacy_viewer: OrgProjectLink = serde_json::from_str(
+            r#"{
+                "orgId": "org_1",
+                "orgProjectId": "op_3",
+                "slug": "readonly",
+                "role": "viewer",
+                "orgSyncState": "active"
+            }"#,
+        )
+        .unwrap();
+        assert!(!legacy_viewer.can_write);
+        assert!(legacy_viewer.is_viewer());
+
+        let explicit_false: OrgProjectLink = serde_json::from_str(
+            r#"{
+                "orgId": "org_1",
+                "orgProjectId": "op_4",
+                "slug": "restricted",
+                "role": "contributor",
+                "canWrite": false,
+                "orgSyncState": "active"
+            }"#,
+        )
+        .unwrap();
+        assert!(!explicit_false.can_write);
+        assert!(explicit_false.is_viewer());
+
+        let legacy_revoked: OrgProjectLink = serde_json::from_str(
+            r#"{
+                "orgId": "org_1",
+                "orgProjectId": "op_5",
+                "slug": "revoked",
+                "role": "contributor",
+                "orgSyncState": "revoked"
+            }"#,
+        )
+        .unwrap();
+        assert!(!legacy_revoked.is_active());
+        assert!(!legacy_revoked.can_write);
+
+        let legacy_archived: OrgProjectLink = serde_json::from_str(
+            r#"{
+                "orgId": "org_1",
+                "orgProjectId": "op_6",
+                "slug": "archived",
+                "role": "lead",
+                "orgSyncState": "archived"
+            }"#,
+        )
+        .unwrap();
+        assert!(!legacy_archived.is_active());
+        assert!(!legacy_archived.can_write);
+
+        // Viewer with canManage: true and omitted canWrite must stay read-only.
+        let viewer_with_manage: OrgProjectLink = serde_json::from_str(
+            r#"{
+                "orgId": "org_1",
+                "orgProjectId": "op_7",
+                "slug": "viewer-manage",
+                "role": "viewer",
+                "canManage": true,
+                "orgSyncState": "active"
+            }"#,
+        )
+        .unwrap();
+        assert!(!viewer_with_manage.can_write);
+        assert!(viewer_with_manage.is_viewer());
+
+        // Revoked link with explicit canWrite: true must still fail closed.
+        let revoked_with_write: OrgProjectLink = serde_json::from_str(
+            r#"{
+                "orgId": "org_1",
+                "orgProjectId": "op_8",
+                "slug": "revoked-write",
+                "role": "lead",
+                "canWrite": true,
+                "orgSyncState": "revoked"
+            }"#,
+        )
+        .unwrap();
+        assert!(!revoked_with_write.is_active());
+        assert!(!revoked_with_write.can_write);
+        assert!(revoked_with_write.is_viewer());
+
+        // Lead with explicit `"canWrite": null` fails closed (distinct from omitted key).
+        let explicit_null: OrgProjectLink = serde_json::from_str(
+            r#"{
+                "orgId": "org_1",
+                "orgProjectId": "op_9",
+                "slug": "null-write",
+                "role": "lead",
+                "canWrite": null,
+                "orgSyncState": "active"
+            }"#,
+        )
+        .unwrap();
+        assert!(explicit_null.is_active());
+        assert!(!explicit_null.can_write);
+        assert!(explicit_null.is_viewer());
+    }
 }

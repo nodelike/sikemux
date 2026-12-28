@@ -1,6 +1,6 @@
-# 0.2.3
+# 0.2.4
 
-• Pictures embedded in agent replies now render inline on both iPhone and Android; tap any picture to open it full screen.
-• Blockquotes in chat replies now include a Copy button that copies plain text cleanly.
-• Added an All chip in the sidebar's HOSTS header to quickly switch back when multiple hosts are connected.
-• Fixed empty bullets in chat lists and hid internal loopback links from Story Deck asks.
+• Voice dictation in every composer, live voice calls, and iPhone quick dictation from Action Button, Lock Screen, or Siri.
+• Sign in to multiple servers at once, including company servers via email, URL, QR code, or invite link.
+• Live terminals for terminal agents, artifact version switching, deliverable sharing, and tappable artifact links.
+• Quiet, Compact, and Full chat detail, folded agent trees, per-account plan limits, and hang and offline fixes.

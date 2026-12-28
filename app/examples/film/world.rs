@@ -91,7 +91,7 @@ impl World {
         stand_in(
             "agy",
             format!(
-                "#!/bin/sh\n{AGY_FILE_STORE}[ \"$1\" = models ] && exec printf '{listed}'\n[ \"$2\" = /usage ] && exec cat '{}'\n[ -e '{}' ] && sleep \"$(cat '{}')\"\nFAKE_ACP_MODELS='{offered}' exec '{}' \"$@\"\n",
+                "#!/bin/sh\n{AGY_FILE_STORE}[ \"$1\" = models ] && exec printf '{listed}'\n[ \"$2\" = /usage ] && [ -e \"$HOME/.gemini/{AGY_USAGE}\" ] && exec cat \"$HOME/.gemini/{AGY_USAGE}\"\n[ \"$2\" = /usage ] && exec cat '{}'\n[ -e '{}' ] && sleep \"$(cat '{}')\"\nFAKE_ACP_MODELS='{offered}' exec '{}' \"$@\"\n",
                 agy_usage.display(),
                 slow.display(),
                 slow.display(),
@@ -132,7 +132,7 @@ impl World {
             claude.join("fake-usage.json"),
             usage(args.world.pointer("/account/usage").unwrap_or(&Value::Null)).to_string(),
         )?;
-        std::fs::write(claude.join(".claude.json"), signed_in("edon"))?;
+        std::fs::write(claude.join(".claude.json"), signed_in("edon", Some("Edon")))?;
         if let Some(account) = &mut account {
             account.prepare(&home)?;
         }
@@ -507,14 +507,21 @@ impl World {
     }
 
     /// Signs in one more Claude account, `name`, with `used` percent of its week gone and the
-    /// week refilling in `days`.
-    fn add_account(&self, name: &str, used: u64, days: u64) -> anyhow::Result<()> {
+    /// week refilling in `days`. It is signed in as `email`, which goes by `said`.
+    fn add_account(
+        &self,
+        name: &str,
+        used: u64,
+        days: u64,
+        email: Option<&str>,
+        said: Option<&str>,
+    ) -> anyhow::Result<()> {
         let id = format!("film-{}", name.to_lowercase().replace(' ', "-"));
         let folder = self.home.join(format!(".claude-{id}"));
         std::fs::create_dir_all(&folder)?;
         std::fs::write(
             folder.join("fake-account.json"),
-            json!({ "loggedIn": true, "authMethod": "claude.ai", "subscriptionType": "max" })
+            json!({ "loggedIn": true, "authMethod": "claude.ai", "email": email, "subscriptionType": "max" })
                 .to_string(),
         )?;
         let limits = json!({
@@ -526,7 +533,7 @@ impl World {
             },
         });
         std::fs::write(folder.join("fake-usage.json"), usage(&limits).to_string())?;
-        std::fs::write(folder.join(".claude.json"), signed_in(&id))?;
+        std::fs::write(folder.join(".claude.json"), signed_in(&id, said))?;
         let book = self.call("agentAccounts", json!({}))?;
         let mut profiles = (book.get("profiles").and_then(Value::as_array))
             .cloned()
@@ -544,8 +551,25 @@ impl World {
         Ok(())
     }
 
+    /// Has the Antigravity account kept in `folder` signed in as `email`, with the limits the
+    /// file `usage` gives beside the scene.
+    fn antigravity_is(&self, folder: &Path, email: &str, usage: &str) -> anyhow::Result<()> {
+        let listed: Value = serde_json::from_slice(&std::fs::read(self.scene_path(usage))?)?;
+        std::fs::create_dir_all(folder.join("antigravity-cli"))?;
+        std::fs::write(
+            folder.join("antigravity-cli/antigravity-oauth-token"),
+            json!({ "email": email }).to_string(),
+        )?;
+        std::fs::write(
+            folder.join(AGY_USAGE),
+            antigravity_usage(&listed).to_string(),
+        )?;
+        Ok(())
+    }
+
     /// Signs in one more Antigravity account, `name`, in the folder the core makes for it.
-    fn add_antigravity_account(&self, name: &str) -> anyhow::Result<()> {
+    fn add_antigravity_account(&self, step: &Step) -> anyhow::Result<()> {
+        let name = step.text(0)?;
         let folder = self.call(
             "addAgentAccount",
             json!({ "provider": "antigravity", "name": name }),
@@ -558,6 +582,9 @@ impl World {
             at.join("antigravity-cli/antigravity-oauth-token"),
             "stand-in",
         )?;
+        if let (Ok(email), Ok(usage)) = (step.text(1), step.text(2)) {
+            self.antigravity_is(&at, email, usage)?;
+        }
         let profile = json!({
             "id": format!("film-{}", name.to_lowercase().replace(' ', "-")),
             "provider": "antigravity", "accent": "#e0663a", "name": name,
@@ -713,8 +740,15 @@ impl World {
                 step.text(0)?,
                 step.text(1)?.parse()?,
                 step.text(2)?.parse()?,
+                step.text(3).ok(),
+                step.text(4).ok(),
             )?,
-            "antigravity-account" => self.add_antigravity_account(step.text(0)?)?,
+            "antigravity-account" => self.add_antigravity_account(step)?,
+            "antigravity-is" => {
+                self.antigravity_is(&self.home.join(".gemini"), step.text(0)?, step.text(1)?)?;
+                self.call("forgetAgentStatus", json!({ "provider": "antigravity" }))?;
+                self.call("readAgentUsages", json!({}))?;
+            }
             "lead" => {
                 let chat = (self.chat.clone()).ok_or_else(|| anyhow!("open a chat first"))?;
                 let lead = (self.named.get(step.text(0)?).cloned())
@@ -903,6 +937,40 @@ impl World {
                     self.runtime
                         .block_on(teammates.request_work(core, name, &asked))
                 })?;
+            }
+            "a2a" => {
+                let said = teammates::AgentSaid {
+                    name: step.text(0)?,
+                    agent: step.text(1)?,
+                    project: step.text(2)?,
+                    thread: step.text(3)?,
+                    body: step.text(4)?,
+                };
+                let teammates = (self.teammates.as_ref())
+                    .context("only a scene on a recorded team has teammates' agents")?;
+                let name = said.name;
+                if let Err(held) =
+                    (self.runtime).block_on(teammates.agent_chat(&self.client, &said))?
+                {
+                    eprintln!("film: the core held what {name}'s agent said: {held}");
+                }
+            }
+            "trust" => {
+                let name = step.text(0)?;
+                let posture = match step.text(1)? {
+                    "off" => json!({ "status": "revoked" }),
+                    "paused" => json!({ "status": "paused" }),
+                    "manual" => json!({ "status": "allowed", "level": "pull_only" }),
+                    "active" => json!({ "status": "allowed", "level": "direct_chief" }),
+                    "workers" => json!({ "status": "allowed", "level": "direct_worker" }),
+                    other => bail!("trust is off, paused, manual, active or workers, not {other}"),
+                };
+                let teammates = (self.teammates.as_ref())
+                    .context("only a scene on a recorded team has teammates to trust")?;
+                let (org, member) = teammates.member(name)?;
+                let set =
+                    json!({ "orgId": org, "member": member, "name": name, "posture": posture });
+                self.call("setTeammateA2ATrust", set)?;
             }
             "work-status" => {
                 let name = step.text(0)?;
@@ -1180,8 +1248,8 @@ fn setting(key: &str, value: &Value) -> Vec<(&'static str, Value)> {
 }
 
 /// The `.claude.json` a Claude login leaves, which the core reads to know an account is signed in.
-pub(super) fn signed_in(account: &str) -> String {
-    json!({ "oauthAccount": { "accountUuid": account } }).to_string()
+pub(super) fn signed_in(account: &str, name: Option<&str>) -> String {
+    json!({ "oauthAccount": { "accountUuid": account, "displayName": name } }).to_string()
 }
 
 /// A signed-out agent CLI, such as agy, opens its sign-in page with `open`, which would land
@@ -1202,6 +1270,8 @@ exec "$bin/agy-signed-in" "$@"
 
 /// Holds how many seconds the stand-in Antigravity takes to start.
 const SLOW: &str = "agy-slow";
+/// The limits of one Antigravity account, kept in its own folder.
+const AGY_USAGE: &str = "film-usage.json";
 
 const OPEN: &str = "#!/bin/sh\nexit 0\n";
 
@@ -1214,9 +1284,16 @@ fn stand_in(bin: &Path, name: &str, script: &str) -> anyhow::Result<()> {
 }
 
 /// Says in agy's own log, as it does for an added account, that the sign-in is kept as a file.
+/// A chat names the log it reads, and a question about the account does not.
 const AGY_FILE_STORE: &str = r#"if [ -n "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" ]; then
-  mkdir -p "$HOME/.gemini/antigravity-cli/log"
-  echo 'Using file-based token storage' > "$HOME/.gemini/antigravity-cli/log/film-$$.log"
+  log="$HOME/.gemini/antigravity-cli/log/film-$$.log"
+  before=
+  for arg in "$@"; do
+    [ "$before" = --log-file ] && log="$arg"
+    before="$arg"
+  done
+  mkdir -p "$(dirname "$log")"
+  echo 'Using file-based token storage' > "$log"
 fi
 "#;
 

@@ -283,14 +283,149 @@
         const inner = element.querySelectorAll('input[type="checkbox"], input[type="radio"], [role="switch"], [role="checkbox"]');
         return inner.length === 1 ? inner[0] : element;
     };
-    const blindElements = new WeakSet();
+    const blindElements = window.__sikemuxBlindElements || (window.__sikemuxBlindElements = new WeakSet());
+    const observedPasswordRoots = new WeakSet();
+    const hookedPasswordFrames = new WeakSet();
+    const markBlind = (element) => {
+        if (element && typeof element === "object") blindElements.add(element);
+    };
+    window.__sikemuxMarkBlind = markBlind;
+    const PASSWORD_ATTR_SEGMENT_RE = /^(?:password|passwd|passphrase|pwd)$/i;
+    const NON_PASSWORD_ATTR_RE = /(?:hint|question|email|mail|search|query|toggle|show|reveal)/i;
+    const attrIndicatesPassword = (raw) => {
+        if (!raw || NON_PASSWORD_ATTR_RE.test(raw)) return false;
+        const parts = raw
+            .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+            .split(/[^a-zA-Z0-9]+/)
+            .filter(Boolean);
+        return parts.some((part) => PASSWORD_ATTR_SEGMENT_RE.test(part));
+    };
+    const isPasswordLike = (element) => {
+        if (!element || element.tagName !== "INPUT") return false;
+        if (element.type === "password") return true;
+        const rawType = ((element.getAttribute && element.getAttribute("type")) || "").toLowerCase();
+        if (rawType === "password") return true;
+        const ac = ((element.getAttribute && element.getAttribute("autocomplete")) || "").toLowerCase();
+        if (/\b(?:current|new)-password\b/.test(ac)) return true;
+        if (rawType === "" || rawType === "text") {
+            const name = (element.getAttribute && element.getAttribute("name")) || "";
+            const id = (element.getAttribute && element.getAttribute("id")) || element.id || "";
+            if (attrIndicatesPassword(name) || attrIndicatesPassword(id)) return true;
+        }
+        return false;
+    };
+    // Once a field has been a password field, keep it masked forever even if the
+    // site's "Show password" button toggles it to type="text" or remounts it.
+    const isMasked = (element) => {
+        if (!element) return false;
+        if (isPasswordLike(element)) {
+            blindElements.add(element);
+            return true;
+        }
+        return blindElements.has(element);
+    };
+    const observePasswordRoot = (root) => {
+        if (!root || typeof root !== "object" || observedPasswordRoots.has(root)) return;
+        observedPasswordRoots.add(root);
+        if (typeof root.addEventListener === "function") {
+            for (const evt of ["focusin", "input", "change"]) {
+                root.addEventListener(
+                    evt,
+                    (event) => {
+                        const target = event.composedPath ? event.composedPath()[0] : event.target;
+                        if (isPasswordLike(target)) blindElements.add(target);
+                    },
+                    { capture: true, passive: true },
+                );
+            }
+        }
+        try {
+            const pwObserver = new MutationObserver((records) => {
+                for (const record of records) {
+                    if (record.type === "attributes") {
+                        if (isPasswordLike(record.target)) blindElements.add(record.target);
+                    } else {
+                        for (const node of record.addedNodes) trackPasswordElements(node);
+                    }
+                }
+            });
+            pwObserver.observe(root, {
+                subtree: true,
+                childList: true,
+                attributes: true,
+                attributeFilter: ["type", "autocomplete", "name", "id"],
+            });
+        } catch {}
+    };
+    const trackPasswordElements = (root) => {
+        if (!root) return;
+        if (root.nodeType === 9 || root.nodeType === 11) observePasswordRoot(root);
+        if (root.nodeType === 1) {
+            if (isPasswordLike(root)) blindElements.add(root);
+            if (root.shadowRoot) {
+                observePasswordRoot(root.shadowRoot);
+                trackPasswordElements(root.shadowRoot);
+            }
+            if (isFrame(root)) {
+                if (!hookedPasswordFrames.has(root) && typeof root.addEventListener === "function") {
+                    hookedPasswordFrames.add(root);
+                    root.addEventListener(
+                        "load",
+                        () => {
+                            const inner = frameDocument(root);
+                            if (inner) trackPasswordElements(inner);
+                        },
+                        { passive: true },
+                    );
+                }
+                const inner = frameDocument(root);
+                if (inner) trackPasswordElements(inner);
+            }
+        }
+        if (typeof root.querySelectorAll === "function") {
+            for (const el of root.querySelectorAll("input")) {
+                if (isPasswordLike(el)) blindElements.add(el);
+            }
+        }
+        const doc = root.ownerDocument || root;
+        const start = root === doc ? doc.documentElement : root;
+        if (start && doc && typeof doc.createTreeWalker === "function") {
+            try {
+                const walker = doc.createTreeWalker(start, NodeFilter.SHOW_ELEMENT);
+                for (let el = walker.nextNode(); el; el = walker.nextNode()) {
+                    if (isPasswordLike(el)) blindElements.add(el);
+                    if (el.shadowRoot) {
+                        observePasswordRoot(el.shadowRoot);
+                        trackPasswordElements(el.shadowRoot);
+                    }
+                    if (isFrame(el)) {
+                        if (!hookedPasswordFrames.has(el) && typeof el.addEventListener === "function") {
+                            hookedPasswordFrames.add(el);
+                            el.addEventListener(
+                                "load",
+                                () => {
+                                    const inner = frameDocument(el);
+                                    if (inner) trackPasswordElements(inner);
+                                },
+                                { passive: true },
+                            );
+                        }
+                        const inner = frameDocument(el);
+                        if (inner) trackPasswordElements(inner);
+                    }
+                }
+            } catch {}
+        }
+    };
+    observePasswordRoot(document);
+    trackPasswordElements(document);
     // What a field holds now, cut short; passwords and blind-filled fields never leave the page.
     const currentValue = (element) => {
         if (element.tagName === "SELECT") return compact(element.selectedOptions && element.selectedOptions[0] ? element.selectedOptions[0].textContent : element.value).slice(0, 80) || null;
         if (element.tagName !== "INPUT" && element.tagName !== "TEXTAREA") return null;
         if (["checkbox", "radio", "button", "submit", "reset", "image", "file", "hidden"].includes(element.type)) return null;
         if (!element.value) return null;
-        if (element.type === "password" || blindElements.has(element)) return "•".repeat(Math.min(element.value.length, 12));
+        if (isMasked(element)) return "•".repeat(Math.min(element.value.length, 12));
         return compact(element.value).slice(0, 80);
     };
     const label = (element) =>
@@ -300,7 +435,7 @@
                 (element.labels && element.labels[0] && element.labels[0].innerText) ||
                 element.placeholder ||
                 element.innerText ||
-                (!blindElements.has(element) && element.type !== "password" && element.value) ||
+                (!isMasked(element) && element.value) ||
                 element.title ||
                 element.alt ||
                 (isFrame(element) && element.src ? `frame from ${new URL(element.src, location.href).host}` : "") ||
@@ -314,7 +449,7 @@
             element.labels && element.labels[0] && element.labels[0].innerText,
             element.placeholder,
             element.innerText,
-            element.value,
+            isMasked(element) ? "" : element.value,
             element.title,
             element.alt,
             element.getAttribute("name"),
@@ -366,11 +501,20 @@
         const controlSet = new Set(controls);
         for (const element of merged) {
             if (controlSet.has(element)) out.push(element);
-            if (element.shadowRoot) interactive(element.shadowRoot, out);
+            if (element.shadowRoot) {
+                observePasswordRoot(element.shadowRoot);
+                trackPasswordElements(element.shadowRoot);
+                interactive(element.shadowRoot, out);
+            }
             if (isFrame(element)) {
                 const inner = frameDocument(element);
-                if (inner) interactive(inner, out);
-                else out.push(element);
+                if (inner) {
+                    observePasswordRoot(inner);
+                    trackPasswordElements(inner);
+                    interactive(inner, out);
+                } else {
+                    out.push(element);
+                }
             }
         }
         return out;
@@ -392,7 +536,7 @@
     // and so are numbers around it, which counters and clocks change on every
     // render.
     const identity = (element) => {
-        const typed = currentValue(element) != null ? compact(element.value).toLowerCase() : null;
+        const typed = !isMasked(element) && currentValue(element) != null ? compact(element.value).toLowerCase() : null;
         const own = briefText(element, CONTEXT_TEXT);
         let context = "";
         for (let node = parentAcross(element), hops = 0; node && hops < 3 && !context; node = parentAcross(node), hops++) {
@@ -441,10 +585,18 @@
                 throw new Error(`"${selector}" is not a valid CSS selector`);
             }
             for (const element of nestedRoots(root)) {
-                if (element.shadowRoot) search(element.shadowRoot);
+                if (element.shadowRoot) {
+                    observePasswordRoot(element.shadowRoot);
+                    trackPasswordElements(element.shadowRoot);
+                    search(element.shadowRoot);
+                }
                 if (isFrame(element)) {
                     const inner = frameDocument(element);
-                    if (inner) search(inner);
+                    if (inner) {
+                        observePasswordRoot(inner);
+                        trackPasswordElements(inner);
+                        search(inner);
+                    }
                 }
             }
         };
@@ -486,7 +638,7 @@
     // What sits around an element besides its own label, such as the row a
     // repeated Open button belongs to.
     const surroundings = (element) => {
-        const own = compact(element.innerText || element.value || "");
+        const own = compact(element.innerText || (!isMasked(element) && element.value) || "");
         for (let node = parentAcross(element), hops = 0; node && hops < 3; node = parentAcross(node), hops++) {
             const text = briefText(node, 120);
             if (text && text !== own) return compact(own ? text.replace(own, " ") : text).slice(0, 48);
@@ -2131,7 +2283,7 @@
             if (!element || isFrame(element)) return { value: null };
             const raw = "value" in element && typeof element.value === "string" ? element.value : element.innerText;
             const value = compact(raw);
-            if (element.type === "password" || blindElements.has(element)) return { value: "•".repeat(Math.min(value.length, 12)), valueLength: value.length };
+            if (isMasked(element)) return { value: "•".repeat(Math.min(value.length, 12)), valueLength: value.length };
             return value.length > 400 ? { value: `…${value.slice(-400)}`, valueLength: value.length } : { value };
         },
         // A draggable element hands its drag to the system, which a synthesized
@@ -2393,7 +2545,13 @@
             if (selector && roots.length === 0) throw new Error(`nothing matches "${selector}"`);
             const CAP = 40000;
             const keptLines = (text) => String(text).split("\n").map(compact).filter(Boolean).join("\n");
-            const textOf = (root) => keptLines((root && (root.innerText || root.textContent)) || "") || compact(root && (root.getAttribute("aria-label") || root.getAttribute("alt") || root.getAttribute("title") || root.value || ""));
+            const textOf = (root) => {
+                if (!root) return "";
+                const inner = keptLines((root.innerText || root.textContent) || "");
+                if (inner) return inner;
+                const safeValue = !isMasked(root) ? root.value : root.value ? "•".repeat(Math.min(String(root.value).length, 12)) : "";
+                return compact(root.getAttribute("aria-label") || root.getAttribute("alt") || root.getAttribute("title") || safeValue || "");
+            };
             if (!selector || roots.length === 1) {
                 const text = textOf(roots[0]);
                 return { url: location.href, title: document.title, text: clip(text, CAP), matches: roots.length, ...excerpt(text, read) };

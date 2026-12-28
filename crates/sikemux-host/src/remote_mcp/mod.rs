@@ -34,6 +34,13 @@ pub use vault::{OrgVaultCredential, VAULT_BOOK};
 pub const MANAGEMENT_PLUGIN_ID: &str = "sikemux.remote-mcp";
 pub(crate) const CONFIG_FILE: &str = "remote_mcp.json";
 const MAX_PREVIEW_CHARS: usize = 600;
+const MAX_PENDING_DIRECT_OAUTH: usize = 128;
+
+#[derive(Clone, Debug)]
+struct PendingDirectOAuth {
+    plugin_id: String,
+    session: oauth::BrokerHandoffSession,
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -122,6 +129,7 @@ pub struct RemoteMcpManager {
     http: OnceLock<Client>,
     state: Arc<RwLock<PersistedState>>,
     sessions: Mutex<HashMap<String, String>>,
+    pending_direct_oauth: Mutex<HashMap<String, PendingDirectOAuth>>,
     refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     host_api_signer: RwLock<Option<Arc<dyn sikemux_core::server::plugins::HostApiSigner>>>,
     reserved_families: HashSet<String>,
@@ -164,6 +172,10 @@ impl RemoteMcpManager {
             "blob_read",
             "workspace_inspect",
             "setup_check",
+            "mail",
+            "microsoft",
+            "m365",
+            "web",
         ] {
             reserved_families.insert(builtin.to_owned());
         }
@@ -179,6 +191,7 @@ impl RemoteMcpManager {
             http: OnceLock::new(),
             state,
             sessions: Mutex::default(),
+            pending_direct_oauth: Mutex::default(),
             refresh_locks: Mutex::default(),
             host_api_signer: RwLock::new(None),
             reserved_families,
@@ -564,6 +577,10 @@ impl RemoteMcpManager {
         match method {
             "status" => Ok(self.status_of(plugin_id)),
             "signInWithToken" => self.sign_in_with_token(plugin_id, params).await,
+            "oauthStart" => self.oauth_start(plugin_id, params).await,
+            "oauthPoll" => self.oauth_poll(plugin_id, params).await,
+            "oauthComplete" => self.oauth_complete(plugin_id, params).await,
+            "oauthCancel" => self.oauth_cancel(plugin_id, params),
             "signOut" => self.sign_out(plugin_id).await,
             "setTrust" => self.set_trust(plugin_id, params),
             "setByoClient" => self.set_byo_client(plugin_id, params),
@@ -1230,20 +1247,39 @@ impl RemoteMcpManager {
             effective_broker.clone()
         };
 
+        let direct_mode = parse_handoff_mode(&params);
         let (bundle, landed) = if let Some(provider) = broker_provider.as_deref() {
             let signer = self.host_api_signer();
-            oauth::run_brokered_oauth(
-                http,
-                &server.name,
-                provider,
-                &url,
-                preset_scopes,
-                extra_scopes.as_deref(),
-                signer.as_deref(),
-                &sink,
-            )
-            .await
-            .map_err(|msg| PluginFailure::new(plugin_id, FailureCategory::Auth, msg))?
+            if let Some(mode) = direct_mode {
+                let bundle = oauth::run_brokered_handoff_oauth(
+                    http,
+                    &server.name,
+                    provider,
+                    &url,
+                    preset_scopes,
+                    extra_scopes.as_deref(),
+                    mode,
+                    signer.as_deref(),
+                    &sink,
+                )
+                .await
+                .map_err(|msg| PluginFailure::new(plugin_id, FailureCategory::Auth, msg))?;
+                (bundle, None)
+            } else {
+                let (bundle, landed) = oauth::run_brokered_oauth(
+                    http,
+                    &server.name,
+                    provider,
+                    &url,
+                    preset_scopes,
+                    extra_scopes.as_deref(),
+                    signer.as_deref(),
+                    &sink,
+                )
+                .await
+                .map_err(|msg| PluginFailure::new(plugin_id, FailureCategory::Auth, msg))?;
+                (bundle, Some(landed))
+            }
         } else {
             // Probe unauthenticated first: handles open MCP servers (e.g. Context7)
             // and collects RFC 9728 WWW-Authenticate resource_metadata for OAuth servers.
@@ -1283,7 +1319,7 @@ impl RemoteMcpManager {
                 }
             };
 
-            oauth::run_browser_oauth(
+            let (bundle, landed) = oauth::run_browser_oauth(
                 http,
                 &server.name,
                 &discovery,
@@ -1295,46 +1331,342 @@ impl RemoteMcpManager {
                 &sink,
             )
             .await
-            .map_err(|msg| PluginFailure::new(plugin_id, FailureCategory::Auth, msg))?
+            .map_err(|msg| PluginFailure::new(plugin_id, FailureCategory::Auth, msg))?;
+            (bundle, Some(landed))
         };
 
-        // Atomic probe-with-rollback: verify initialize + tools/list before saving credentials.
-        let probe = async {
-            let init = client::initialize(http, &url, Some(&bundle.access_token))
-                .await
-                .map_err(McpCallError::into_message)?;
-            let tools = client::list_tools(
-                http,
-                &url,
-                Some(&bundle.access_token),
-                init.session_id.as_deref(),
-            )
-            .await
-            .map_err(McpCallError::into_message)?;
-            Ok::<_, String>((init, tools))
-        }
-        .await;
+        // Atomic probe-with-rollback: verify Graph /me or MCP initialize+tools/list before saving credentials.
+        let probe = probe_endpoint(http, &url, Some(&bundle.access_token)).await;
 
         let (init, tools) = match probe {
             Ok(ok) => ok,
             Err(reason) => {
                 let msg = format!(
-                    "{} OAuth succeeded, but MCP verification failed (rolled back): {reason}",
+                    "{} OAuth succeeded, but endpoint verification failed (rolled back): {reason}",
                     server.name
                 );
-                landed.answer(Err(msg.clone())).await;
+                if let Some(landed) = landed {
+                    landed.answer(Err(msg.clone())).await;
+                }
                 return Err(PluginFailure::new(plugin_id, FailureCategory::Auth, msg));
             }
         };
 
         let cached_icon = self.maybe_fetch_icon(http, &server, &init.icons).await;
         if let Err(failure) = self.commit_connected(server, bundle, init, tools, cached_icon) {
-            landed.answer(Err(failure.message.clone())).await;
+            if let Some(landed) = landed {
+                landed.answer(Err(failure.message.clone())).await;
+            }
             return Err(failure);
         }
 
-        landed.answer(Ok(())).await;
+        if let Some(landed) = landed {
+            landed.answer(Ok(())).await;
+        }
         Ok(())
+    }
+
+    async fn oauth_start(&self, plugin_id: &str, params: Value) -> Result<Value, PluginFailure> {
+        let server = self.ensure_server_record(plugin_id)?;
+        let url = validate_endpoint_url(&server.url).map_err(|msg| {
+            PluginFailure::new(plugin_id, FailureCategory::own("invalid_input"), msg)
+        })?;
+        let preset = presets::for_instance_id(plugin_id);
+        let preset_scopes = preset.map_or(&[][..], |p| p.default_scopes);
+        let extra_scopes = params
+            .get("scope")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let effective_broker = preset
+            .and_then(|p| p.oauth_broker)
+            .map(str::to_owned)
+            .or_else(|| server.oauth_broker.clone())
+            .or_else(|| presets::inferred_broker_for_url(&url).map(str::to_owned));
+        let Some(provider) = effective_broker.filter(|_| server.byo_client_id.is_none()) else {
+            return Err(PluginFailure::new(
+                plugin_id,
+                FailureCategory::own("invalid_input"),
+                format!(
+                    "{} does not use broker-assisted OAuth; use signInWithBrowser or a bearer token",
+                    server.name
+                ),
+            ));
+        };
+        let mode = parse_handoff_mode(&params).unwrap_or(oauth::HandoffMode::Mobile);
+        let http = self.client(plugin_id)?;
+        let signer = self.host_api_signer();
+        let session = oauth::start_brokered_handoff(
+            http,
+            &provider,
+            &url,
+            preset_scopes,
+            extra_scopes.as_deref(),
+            mode,
+            signer.as_deref(),
+        )
+        .await
+        .map_err(|msg| PluginFailure::new(plugin_id, FailureCategory::Auth, msg))?;
+
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let response = json!({
+            "sessionId": session_id,
+            "handoffId": session.handoff_id,
+            "authUrl": session.auth_url,
+            "mode": session.mode.as_str(),
+            "provider": session.provider,
+            "expiresAtUnix": session.expires_at_unix,
+        });
+
+        let now = now_unix();
+        let mut pending = self.pending_direct_oauth.locked();
+        pending.retain(|_, entry| entry.session.expires_at_unix > now);
+        if pending.len() >= MAX_PENDING_DIRECT_OAUTH {
+            if let Some(oldest_key) = pending
+                .iter()
+                .min_by_key(|(_, entry)| entry.session.expires_at_unix)
+                .map(|(k, _)| k.clone())
+            {
+                pending.remove(&oldest_key);
+            }
+        }
+        pending.insert(
+            session_id,
+            PendingDirectOAuth {
+                plugin_id: server.id,
+                session,
+            },
+        );
+        Ok(response)
+    }
+
+    async fn oauth_poll(&self, plugin_id: &str, params: Value) -> Result<Value, PluginFailure> {
+        let session_id = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                PluginFailure::new(
+                    plugin_id,
+                    FailureCategory::own("invalid_input"),
+                    "missing sessionId",
+                )
+            })?;
+        let pending_entry = {
+            let mut pending = self.pending_direct_oauth.locked();
+            match pending.get(session_id) {
+                Some(entry) if entry.plugin_id == plugin_id => {
+                    if now_unix() >= entry.session.expires_at_unix {
+                        pending.remove(session_id);
+                        return Ok(json!({
+                            "status": "expired",
+                            "error": "OAuth sign-in session expired; start sign-in again",
+                        }));
+                    }
+                    entry.session.clone()
+                }
+                _ => {
+                    return Ok(json!({
+                        "status": "expired",
+                        "error": "OAuth sign-in session not found or already completed",
+                    }));
+                }
+            }
+        };
+
+        let http = self.client(plugin_id)?;
+        let signer = self.host_api_signer();
+        match oauth::poll_brokered_handoff(http, &pending_entry, signer.as_deref())
+            .await
+            .map_err(|msg| PluginFailure::new(plugin_id, FailureCategory::Auth, msg))?
+        {
+            oauth::HandoffPollOutcome::Pending => Ok(json!({
+                "status": "pending",
+                "expiresAtUnix": pending_entry.expires_at_unix,
+            })),
+            oauth::HandoffPollOutcome::Expired => {
+                self.pending_direct_oauth.locked().remove(session_id);
+                Ok(json!({
+                    "status": "expired",
+                    "error": "OAuth sign-in session expired; start sign-in again",
+                }))
+            }
+            oauth::HandoffPollOutcome::Error {
+                error,
+                error_description,
+            } => {
+                self.pending_direct_oauth.locked().remove(session_id);
+                let detail = error_description
+                    .as_deref()
+                    .filter(|d| !d.is_empty())
+                    .map(|d| format!("{error}: {d}"))
+                    .unwrap_or(error);
+                Ok(json!({
+                    "status": "failed",
+                    "error": detail,
+                }))
+            }
+            oauth::HandoffPollOutcome::Ready { code, iss } => {
+                let consumed = {
+                    let mut pending = self.pending_direct_oauth.locked();
+                    match pending.get(session_id) {
+                        Some(entry) if entry.plugin_id == plugin_id => pending.remove(session_id),
+                        _ => None,
+                    }
+                };
+                let Some(consumed) = consumed else {
+                    return Ok(json!({
+                        "status": "expired",
+                        "error": "OAuth sign-in session already completed",
+                    }));
+                };
+                self.finish_direct_oauth(plugin_id, &consumed.session, &code, iss.as_deref())
+                    .await
+            }
+        }
+    }
+
+    async fn oauth_complete(&self, plugin_id: &str, params: Value) -> Result<Value, PluginFailure> {
+        let session_id = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                PluginFailure::new(
+                    plugin_id,
+                    FailureCategory::own("invalid_input"),
+                    "missing sessionId",
+                )
+            })?;
+        let cb = oauth::parse_direct_callback_params(&params).map_err(|msg| {
+            PluginFailure::new(plugin_id, FailureCategory::own("invalid_input"), msg)
+        })?;
+
+        let consumed = {
+            let mut pending = self.pending_direct_oauth.locked();
+            let Some(entry) = pending.get(session_id) else {
+                return Err(PluginFailure::new(
+                    plugin_id,
+                    FailureCategory::Auth,
+                    "OAuth sign-in session not found or already completed",
+                ));
+            };
+            if entry.plugin_id != plugin_id {
+                return Err(PluginFailure::new(
+                    plugin_id,
+                    FailureCategory::Auth,
+                    "OAuth sign-in session does not belong to this connector",
+                ));
+            }
+            if now_unix() >= entry.session.expires_at_unix {
+                pending.remove(session_id);
+                return Err(PluginFailure::new(
+                    plugin_id,
+                    FailureCategory::Auth,
+                    "OAuth sign-in session expired; start sign-in again",
+                ));
+            }
+            if cb.state.as_deref() != Some(entry.session.state.as_str()) {
+                return Err(PluginFailure::new(
+                    plugin_id,
+                    FailureCategory::Auth,
+                    "OAuth callback state mismatch",
+                ));
+            }
+            pending.remove(session_id).ok_or_else(|| {
+                PluginFailure::new(
+                    plugin_id,
+                    FailureCategory::Auth,
+                    "Unknown or expired OAuth sign-in session",
+                )
+            })?
+        };
+
+        if let Some(err_code) = cb.error {
+            let detail = cb
+                .error_description
+                .as_deref()
+                .filter(|d| !d.is_empty())
+                .map(|d| format!("{err_code}: {d}"))
+                .unwrap_or(err_code);
+            return Err(PluginFailure::new(
+                plugin_id,
+                FailureCategory::Auth,
+                format!("OAuth provider returned an error: {detail}"),
+            ));
+        }
+
+        let code = cb.code.filter(|c| !c.is_empty()).ok_or_else(|| {
+            PluginFailure::new(
+                plugin_id,
+                FailureCategory::own("invalid_input"),
+                "OAuth callback is missing authorization code",
+            )
+        })?;
+
+        self.finish_direct_oauth(plugin_id, &consumed.session, &code, cb.iss.as_deref())
+            .await
+    }
+
+    fn oauth_cancel(&self, plugin_id: &str, params: Value) -> Result<Value, PluginFailure> {
+        let session_id = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                PluginFailure::new(
+                    plugin_id,
+                    FailureCategory::own("invalid_input"),
+                    "missing sessionId",
+                )
+            })?;
+        let mut pending = self.pending_direct_oauth.locked();
+        let removed = match pending.get(session_id) {
+            Some(entry) if entry.plugin_id == plugin_id => pending.remove(session_id).is_some(),
+            _ => false,
+        };
+        Ok(json!({ "cancelled": removed }))
+    }
+
+    async fn finish_direct_oauth(
+        &self,
+        plugin_id: &str,
+        session: &oauth::BrokerHandoffSession,
+        code: &str,
+        iss: Option<&str>,
+    ) -> Result<Value, PluginFailure> {
+        let server = self.ensure_server_record(plugin_id)?;
+        let url = validate_endpoint_url(&server.url).map_err(|msg| {
+            PluginFailure::new(plugin_id, FailureCategory::own("invalid_input"), msg)
+        })?;
+        let http = self.client(plugin_id)?;
+        let signer = self.host_api_signer();
+        let bundle =
+            oauth::exchange_brokered_handoff_code(http, session, code, iss, signer.as_deref())
+                .await
+                .map_err(|msg| PluginFailure::new(plugin_id, FailureCategory::Auth, msg))?;
+        let (init, tools) = probe_endpoint(http, &url, Some(&bundle.access_token))
+            .await
+            .map_err(|reason| {
+                PluginFailure::new(
+                    plugin_id,
+                    FailureCategory::Auth,
+                    format!(
+                        "{} OAuth succeeded, but endpoint verification failed (rolled back): {reason}",
+                        server.name
+                    ),
+                )
+            })?;
+        let cached_icon = self.maybe_fetch_icon(http, &server, &init.icons).await;
+        let tool_count = tools.len();
+        self.commit_connected(server, bundle, init, tools, cached_icon)?;
+        Ok(json!({
+            "status": "connected",
+            "connected": true,
+            "tools": tool_count,
+        }))
     }
 
     async fn sign_in_with_token(
@@ -1362,12 +1694,9 @@ impl RemoteMcpManager {
         let http = self.client(plugin_id)?;
 
         // Atomic probe-with-rollback: validate token before saving to Keychain.
-        let init = client::initialize(http, &url, Some(token))
+        let (init, tools) = probe_endpoint(http, &url, Some(token))
             .await
-            .map_err(|err| mcp_failure(plugin_id, err))?;
-        let tools = client::list_tools(http, &url, Some(token), init.session_id.as_deref())
-            .await
-            .map_err(|err| mcp_failure(plugin_id, err))?;
+            .map_err(|msg| PluginFailure::new(plugin_id, FailureCategory::Auth, msg))?;
         let cached_icon = self.maybe_fetch_icon(http, &server, &init.icons).await;
         let tool_count = tools.len();
         self.commit_connected(
@@ -1537,6 +1866,18 @@ impl RemoteMcpManager {
         })?;
         let http = self.client(plugin_id)?;
         let access_token = self.valid_access_token(plugin_id, server.auth_mode).await?;
+        if presets::is_microsoft_graph_url(url.as_str()) {
+            let _ = probe_microsoft_graph(http, access_token.as_deref())
+                .await
+                .map_err(|msg| PluginFailure::new(plugin_id, FailureCategory::Auth, msg))?;
+            self.clear_auth_error(plugin_id);
+            return Ok(json!({
+                "tools": 0,
+                "drifted": 0,
+                "manifestDrifted": false,
+                "manifestDiff": null,
+            }));
+        }
         let init = client::initialize(http, &url, access_token.as_deref())
             .await
             .map_err(|err| mcp_failure(plugin_id, err))?;
@@ -1999,23 +2340,61 @@ impl RemoteMcpManager {
         &self,
         space_scope: Option<&RemoteSpaceScope>,
     ) -> Vec<ConnectedRemoteAccount> {
-        let state = self.state.read_locked();
-        state
-            .servers
-            .values()
-            .filter(|server| server.connected)
-            .filter(|server| space_scope.is_none_or(|scope| &server.space_scope == scope))
-            .filter(|server| is_google_server(server))
-            .map(connected_account_view)
-            .collect()
+        let matched: Vec<StoredServer> = {
+            let state = self.state.read_locked();
+            state
+                .servers
+                .values()
+                .filter(|server| server.connected)
+                .filter(|server| space_scope.is_none_or(|scope| &server.space_scope == scope))
+                .filter(|server| is_google_server(server))
+                .cloned()
+                .collect()
+        };
+        matched.iter().map(connected_account_view).collect()
     }
 
-    /// Lists all connected mail accounts (`mcp.gmail` and `mcp.gmail:*`) within `space_scope`.
+    /// Lists all connected mail accounts (`mcp.gmail`, `mcp.outlook`, and multi-account instances)
+    /// within `space_scope`.
     pub fn connected_mail_accounts(
         &self,
         space_scope: Option<&RemoteSpaceScope>,
     ) -> Vec<ConnectedRemoteAccount> {
-        self.connected_accounts_for_preset("gmail", space_scope)
+        let matched: Vec<StoredServer> = {
+            let state = self.state.read_locked();
+            state
+                .servers
+                .values()
+                .filter(|server| server.connected)
+                .filter(|server| space_scope.is_none_or(|scope| &server.space_scope == scope))
+                .filter(|server| {
+                    server_matches_preset(server, "gmail")
+                        || server_matches_preset(server, "outlook")
+                })
+                .cloned()
+                .collect()
+        };
+        matched.iter().map(connected_account_view).collect()
+    }
+
+    /// Lists all connected Microsoft 365 accounts (`outlook`, `microsoft_calendar`, `onedrive`,
+    /// or custom Microsoft Graph brokered connectors) within `space_scope`.
+    pub fn connected_m365_accounts(
+        &self,
+        space_scope: Option<&RemoteSpaceScope>,
+    ) -> Vec<ConnectedRemoteAccount> {
+        let matched: Vec<StoredServer> = {
+            let state = self.state.read_locked();
+            state
+                .servers
+                .values()
+                .filter(|server| server.connected)
+                .filter(|server| space_scope.is_none_or(|scope| &server.space_scope == scope))
+                .filter(|server| is_microsoft_server(server))
+                .cloned()
+                .collect()
+        };
+        matched.iter().map(connected_account_view).collect()
     }
 
     /// Resolves a connected account by instance id (`"mcp.gmail:work"`), slug (`"gmail_work"`),
@@ -2031,29 +2410,32 @@ impl RemoteMcpManager {
         if needle.is_empty() {
             return None;
         }
-        let state = self.state.read_locked();
-        state
-            .servers
-            .values()
-            .filter(|server| server.connected)
-            .filter(|server| space_scope.is_none_or(|scope| &server.space_scope == scope))
-            .filter(|server| {
-                preset_or_id.is_none_or(|preset| server_matches_preset(server, preset))
-            })
-            .find(|server| {
-                server.id.eq_ignore_ascii_case(needle)
-                    || server.slug.eq_ignore_ascii_case(needle)
-                    || server
-                        .account_slug
-                        .as_deref()
-                        .is_some_and(|slug| slug.eq_ignore_ascii_case(needle))
-                    || server
-                        .account_label
-                        .as_deref()
-                        .is_some_and(|label| label.eq_ignore_ascii_case(needle))
-                    || server.name.eq_ignore_ascii_case(needle)
-            })
-            .map(connected_account_view)
+        let matched: Option<StoredServer> = {
+            let state = self.state.read_locked();
+            state
+                .servers
+                .values()
+                .filter(|server| server.connected)
+                .filter(|server| space_scope.is_none_or(|scope| &server.space_scope == scope))
+                .filter(|server| {
+                    preset_or_id.is_none_or(|preset| server_matches_preset(server, preset))
+                })
+                .find(|server| {
+                    server.id.eq_ignore_ascii_case(needle)
+                        || server.slug.eq_ignore_ascii_case(needle)
+                        || server
+                            .account_slug
+                            .as_deref()
+                            .is_some_and(|slug| slug.eq_ignore_ascii_case(needle))
+                        || server
+                            .account_label
+                            .as_deref()
+                            .is_some_and(|label| label.eq_ignore_ascii_case(needle))
+                        || server.name.eq_ignore_ascii_case(needle)
+                })
+                .cloned()
+        };
+        matched.as_ref().map(connected_account_view)
     }
 
     /// Returns a fresh OAuth/Bearer access token for a connected Remote MCP account, performing
@@ -2294,6 +2676,103 @@ fn is_google_server(server: &StoredServer) -> bool {
         .ok()
         .and_then(|url| presets::inferred_broker_for_url(&url))
         == Some("google")
+}
+
+fn is_microsoft_server(server: &StoredServer) -> bool {
+    if presets::for_instance_id(&server.id).is_some_and(presets::is_microsoft_preset) {
+        return true;
+    }
+    if server
+        .oauth_broker
+        .as_deref()
+        .is_some_and(|broker| broker.eq_ignore_ascii_case("microsoft"))
+    {
+        return true;
+    }
+    presets::is_microsoft_graph_url(&server.url)
+}
+
+fn parse_handoff_mode(params: &Value) -> Option<oauth::HandoffMode> {
+    if let Some(raw) = params
+        .get("mode")
+        .or_else(|| params.get("callbackMode"))
+        .and_then(Value::as_str)
+    {
+        if let Some(mode) = oauth::HandoffMode::parse(raw) {
+            return Some(mode);
+        }
+    }
+    if params
+        .get("noLoopback")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Some(oauth::HandoffMode::Poll);
+    }
+    None
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+async fn probe_endpoint(
+    http: &Client,
+    url: &url::Url,
+    access_token: Option<&str>,
+) -> Result<(client::InitializedServer, Vec<CachedTool>), String> {
+    if presets::is_microsoft_graph_url(url.as_str()) {
+        return probe_microsoft_graph(http, access_token).await;
+    }
+    let init = client::initialize(http, url, access_token)
+        .await
+        .map_err(McpCallError::into_message)?;
+    let tools = client::list_tools(http, url, access_token, init.session_id.as_deref())
+        .await
+        .map_err(McpCallError::into_message)?;
+    Ok((init, tools))
+}
+
+async fn probe_microsoft_graph(
+    http: &Client,
+    access_token: Option<&str>,
+) -> Result<(client::InitializedServer, Vec<CachedTool>), String> {
+    let token = access_token
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| "Microsoft Graph requires an OAuth access token".to_owned())?;
+    let probe_url =
+        validate_endpoint_url("https://graph.microsoft.com/v1.0/me?$select=id,displayName")?;
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        http::bearer_header_value(token)?,
+    );
+    headers.insert(
+        reqwest::header::ACCEPT,
+        reqwest::header::HeaderValue::from_static("application/json"),
+    );
+    let (_, response) =
+        http::send_pinned(http, reqwest::Method::GET, &probe_url, &headers, &[], None).await?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        let snippet: String = body.chars().take(240).collect();
+        return Err(format!(
+            "Microsoft Graph verification failed with HTTP {status}: {snippet}"
+        ));
+    }
+    Ok((
+        client::InitializedServer {
+            session_id: None,
+            server_name: Some("Microsoft Graph".to_owned()),
+            server_version: Some("v1.0".to_owned()),
+            icons: Vec::new(),
+        },
+        Vec::new(),
+    ))
 }
 
 fn connected_account_view(server: &StoredServer) -> ConnectedRemoteAccount {
@@ -2820,5 +3299,220 @@ mod tests {
                 .call(MANAGEMENT_PLUGIN_ID, "removeAccount", json!({ "id": id }))
                 .await;
         }
+    }
+
+    #[tokio::test]
+    async fn direct_oauth_handoff_state_transitions_and_security_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = RemoteMcpManager::new(dir.path(), HashSet::new()).unwrap();
+
+        let make_session = |state: &str, expires_at_unix: u64| oauth::BrokerHandoffSession {
+            provider: "microsoft".into(),
+            broker_origin: "https://api.sikemux.com".into(),
+            handoff_id: "handoff_abc123456789012345678901".into(),
+            state: state.into(),
+            poll_token: "poll_tok_secret".into(),
+            code_verifier: "verifier_secret".into(),
+            redirect_uri: "https://api.sikemux.com/v1/oauth/broker/microsoft/callback".into(),
+            resource: "https://graph.microsoft.com".into(),
+            client_id: "client-id".into(),
+            issuer: None,
+            iss_parameter_supported: false,
+            send_resource: false,
+            expires_at_unix,
+            auth_url: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize".into(),
+            mode: oauth::HandoffMode::Mobile,
+        };
+
+        let future = now_unix().saturating_add(300);
+        let session_id = "sess-active-1";
+        manager.pending_direct_oauth.locked().insert(
+            session_id.into(),
+            PendingDirectOAuth {
+                plugin_id: "mcp.outlook".into(),
+                session: make_session("smx2.mobile.handoff_abc123456789012345678901", future),
+            },
+        );
+
+        // Cross-plugin session hijacking must be rejected.
+        let wrong_plugin = manager
+            .call(
+                "mcp.onedrive",
+                "oauthComplete",
+                json!({
+                    "sessionId": session_id,
+                    "code": "auth-code",
+                    "state": "smx2.mobile.handoff_abc123456789012345678901",
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(wrong_plugin.message.contains("does not belong"));
+
+        // Wrong state must be rejected without consuming the valid session.
+        let bad_state = manager
+            .call(
+                "mcp.outlook",
+                "oauthComplete",
+                json!({
+                    "sessionId": session_id,
+                    "code": "auth-code",
+                    "state": "smx2.mobile.forged_state",
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(bad_state.message.contains("state mismatch"));
+        assert!(manager
+            .pending_direct_oauth
+            .locked()
+            .contains_key(session_id));
+
+        // OAuth provider error with valid state consumes the session and fails cleanly.
+        let provider_err = manager
+            .call(
+                "mcp.outlook",
+                "oauthComplete",
+                json!({
+                    "sessionId": session_id,
+                    "callbackUrl": "sikemux://oauth/callback?state=smx2.mobile.handoff_abc123456789012345678901&error=access_denied&error_description=User+cancelled",
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(provider_err.message.contains("access_denied"));
+        assert!(!manager
+            .pending_direct_oauth
+            .locked()
+            .contains_key(session_id));
+
+        // Replay of a consumed session fails cleanly.
+        let replay_err = manager
+            .call(
+                "mcp.outlook",
+                "oauthComplete",
+                json!({
+                    "sessionId": session_id,
+                    "code": "auth-code",
+                    "state": "smx2.mobile.handoff_abc123456789012345678901",
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(replay_err
+            .message
+            .contains("not found or already completed"));
+
+        // Expired session returns status=expired on poll and removes entry.
+        let expired_id = "sess-expired-1";
+        manager.pending_direct_oauth.locked().insert(
+            expired_id.into(),
+            PendingDirectOAuth {
+                plugin_id: "mcp.outlook".into(),
+                session: make_session("smx2.web.expired_123456789012345678901234", 1),
+            },
+        );
+        let polled = manager
+            .call(
+                "mcp.outlook",
+                "oauthPoll",
+                json!({ "sessionId": expired_id }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(polled["status"], "expired");
+        assert!(!manager
+            .pending_direct_oauth
+            .locked()
+            .contains_key(expired_id));
+
+        // Cancel only cancels for the owning plugin.
+        let cancel_id = "sess-cancel-1";
+        manager.pending_direct_oauth.locked().insert(
+            cancel_id.into(),
+            PendingDirectOAuth {
+                plugin_id: "mcp.onedrive".into(),
+                session: make_session("smx2.mobile.cancel_123456789012345678901234", future),
+            },
+        );
+        let wrong_cancel = manager
+            .call(
+                "mcp.outlook",
+                "oauthCancel",
+                json!({ "sessionId": cancel_id }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_cancel["cancelled"], false);
+        let ok_cancel = manager
+            .call(
+                "mcp.onedrive",
+                "oauthCancel",
+                json!({ "sessionId": cancel_id }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_cancel["cancelled"], true);
+
+        // Non-brokered preset rejects oauthStart cleanly.
+        let non_brokered = manager
+            .call("mcp.context7", "oauthStart", json!({ "mode": "mobile" }))
+            .await
+            .unwrap_err();
+        assert!(non_brokered.message.contains("broker-assisted OAuth"));
+    }
+
+    #[test]
+    fn connected_mail_and_m365_accounts_respect_space_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = RemoteMcpManager::new(dir.path(), HashSet::new()).unwrap();
+
+        let mut outlook_home = manager.ensure_server_record("mcp.outlook").unwrap();
+        outlook_home.connected = true;
+        outlook_home.space_scope = RemoteSpaceScope::Home;
+
+        let mut onedrive_org = manager.ensure_server_record("mcp.onedrive:corp").unwrap();
+        onedrive_org.connected = true;
+        onedrive_org.space_scope = RemoteSpaceScope::Org {
+            org_id: "org_contoso".into(),
+        };
+
+        let mut cal_org = manager
+            .ensure_server_record("mcp.microsoft_calendar:corp")
+            .unwrap();
+        cal_org.connected = true;
+        cal_org.space_scope = RemoteSpaceScope::Org {
+            org_id: "org_contoso".into(),
+        };
+
+        {
+            let mut state = manager.state.write_locked();
+            state
+                .servers
+                .insert(outlook_home.id.clone(), outlook_home.clone());
+            state
+                .servers
+                .insert(onedrive_org.id.clone(), onedrive_org.clone());
+            state.servers.insert(cal_org.id.clone(), cal_org.clone());
+        }
+
+        let home_mail = manager.connected_mail_accounts(Some(&RemoteSpaceScope::Home));
+        assert_eq!(home_mail.len(), 1);
+        assert_eq!(home_mail[0].id, "mcp.outlook");
+
+        let home_m365 = manager.connected_m365_accounts(Some(&RemoteSpaceScope::Home));
+        assert_eq!(home_m365.len(), 1);
+        assert_eq!(home_m365[0].id, "mcp.outlook");
+
+        let org_scope = RemoteSpaceScope::Org {
+            org_id: "org_contoso".into(),
+        };
+        let org_m365 = manager.connected_m365_accounts(Some(&org_scope));
+        assert_eq!(org_m365.len(), 2);
+        assert!(org_m365.iter().any(|a| a.id == "mcp.onedrive:corp"));
+        assert!(org_m365
+            .iter()
+            .any(|a| a.id == "mcp.microsoft_calendar:corp"));
+        assert!(manager.connected_mail_accounts(Some(&org_scope)).is_empty());
     }
 }

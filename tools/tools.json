@@ -13,11 +13,14 @@
     {"name": "process", "description": "Managed servers, builds, tests (ports, readyWhen, wake)."},
     {"name": "agent", "description": "Agents, capability/host spawn, agent_read, teammates, resume."},
     {"name": "page", "description": "Show .md/.html artifacts (preview .html); keep images inline."},
+    {"name": "doc", "description": "Read/write Office (.xlsx, .docx) and extract PDF text/metadata."},
     {"name": "task", "description": "Shared task board (add, claim, update, close)."},
     {"name": "memory", "description": "Persistent rules, knowledge, and decisions (memory_list first)."},
     {"name": "research", "description": "Save Topic Cards, ingest sources, read untrusted excerpts."},
     {"name": "trigger", "description": "Wake chat on timer, schedule+check, CI, process, agent, mail, webhook."},
-    {"name": "mail", "description": "Gmail/IMAP mail: read, draft, approval-gated send."},
+    {"name": "mail", "description": "Gmail/Outlook/IMAP mail: read, attachments, draft, approval-gated send."},
+    {"name": "microsoft", "description": "Microsoft 365 Calendar and OneDrive/SharePoint files via Graph API."},
+    {"name": "web", "description": "SSRF-guarded, untrusted-tainted web search and web fetch for any harness."},
     {"name": "vault", "description": "Encrypted secrets, TOTP, payments, docs (blind fill)."},
     {"name": "bug", "description": "Sikemux diagnostics; report only when asked."},
     {"name": "mod", "description": "Read or atomically edit project Mod collections with undo."},
@@ -975,6 +978,57 @@
       "gatewayOnly": true
     },
     {
+      "name": "page_export_pdf",
+      "row": {"verb": "export pdf", "kind": "edit", "icon": "download", "target": ["{outputPath}", "{path}", "tab {tabId}"]},
+      "method": "browser.pdf",
+      "description": "Export local .html/.md or a WebKit tab to PDF.",
+      "properties": {
+        "outputPath": {"description": "Destination .pdf path inside project or temp", "type": "string", "minLength": 1, "maxLength": 4096},
+        "path": {"description": "Abs .html/.md path to render off-screen (omit to export tab)", "type": "string", "minLength": 1, "maxLength": 4096},
+        "tabId": {"description": "Live tab to export when path is omitted", "type": "string", "maxLength": 128},
+        "width": {"description": "Off-screen layout width in px (default 1120)", "type": "integer", "minimum": 240, "maximum": 1600}
+      },
+      "required": ["outputPath"],
+      "gatewayOnly": true
+    },
+    {
+      "name": "doc_read",
+      "row": {"verb": "read doc", "kind": "read", "icon": "file", "target": ["{path}"]},
+      "method": "doc.read",
+      "description": "Read XLSX, DOCX, or PDF text/metadata.",
+      "properties": {
+        "path": {"description": "Path to .xlsx, .docx, or .pdf inside project, agent temp, or desk downloads", "type": "string", "minLength": 1, "maxLength": 4096},
+        "format": {"type": "string", "enum": ["xlsx", "docx", "pdf"]},
+        "sheet": {"description": "XLSX sheet name filter", "type": "string", "maxLength": 128},
+        "offset": {"description": "XLSX row offset or DOCX/PDF char offset", "type": "integer", "minimum": 0},
+        "limit": {"description": "Max XLSX rows (<=2000) or DOCX/PDF chars (<=200000)", "type": "integer", "minimum": 1, "maximum": 200000},
+        "formulas": {"description": "Include XLSX formulas (default true)", "type": "boolean"},
+        "startPage": {"description": "1-based first PDF page", "type": "integer", "minimum": 1},
+        "endPage": {"description": "1-based last PDF page (inclusive)", "type": "integer", "minimum": 1}
+      },
+      "required": ["path"],
+      "gatewayOnly": true
+    },
+    {
+      "name": "doc_write",
+      "row": {"verb": "write doc", "kind": "edit", "icon": "file", "target": ["{path}"]},
+      "method": "doc.write",
+      "description": "Create/update .xlsx workbooks or .docx documents.",
+      "properties": {
+        "path": {"description": "Destination .xlsx or .docx path inside project or temp", "type": "string", "minLength": 1, "maxLength": 4096},
+        "format": {"type": "string", "enum": ["xlsx", "docx"]},
+        "mode": {"description": "XLSX mode: create (default) or update existing workbook", "type": "string", "enum": ["create", "update"]},
+        "title": {"type": "string", "maxLength": 240},
+        "subtitle": {"type": "string", "maxLength": 400},
+        "author": {"type": "string", "maxLength": 120},
+        "markdown": {"description": "DOCX markdown content", "type": "string", "maxLength": 200000},
+        "sections": {"description": "Structured DOCX sections ({type: heading|paragraph|list|table|quote|pageBreak, level, text, bold, italic, ordered, items, headers, rows})", "type": "array", "maxItems": 2000, "items": {"type": "object"}},
+        "sheets": {"description": "XLSX sheets ({name, headers, rows, columnWidths, freezeHeader})", "type": "array", "maxItems": 64, "items": {"type": "object"}}
+      },
+      "required": ["path"],
+      "gatewayOnly": true
+    },
+    {
       "name": "events_wait",
       "row": {
         "verb": "wait",
@@ -1299,6 +1353,7 @@
             "additionalProperties": false,
             "properties": {
               "label": {"type": "string", "minLength": 1, "maxLength": 200},
+              "detail": {"description": "1-line effect or tradeoff", "type": "string", "minLength": 1, "maxLength": 400},
               "picture": {"description": "Choice screenshot or mockup", "type": "string", "minLength": 1, "maxLength": 4096}
             },
             "required": ["label"]
@@ -1814,6 +1869,7 @@
           "maxItems": 20
         },
         "filePath": {"type": "string", "minLength": 1, "maxLength": 1024},
+        "agentReadable": {"description": "Request opt-in agent readability (Documents only; person still approves)", "type": "boolean"},
         "domain": {"type": "string", "maxLength": 255},
         "reason": {"type": "string", "maxLength": 400},
         "waitMs": {"type": "integer", "minimum": 0, "maximum": 55000}
@@ -1839,6 +1895,18 @@
         "selector": {"type": "string", "minLength": 1, "maxLength": 512},
         "replace": {"type": "boolean"},
         "submit": {"type": "boolean"}
+      },
+      "required": ["ref"],
+      "gatewayOnly": true
+    },
+    {
+      "name": "vault_read",
+      "row": {"verb": "read vault", "kind": "read", "icon": "eye", "target": ["{ref}"]},
+      "method": "vault.read",
+      "description": "Read an opted-in (agentReadable) Vault Document.",
+      "properties": {
+        "ref": {"description": "Vault document ref (vault:<id>)", "type": "string", "minLength": 1, "maxLength": 256},
+        "maxChars": {"description": "Max extracted text chars (default 32000, max 100000)", "type": "integer", "minimum": 256, "maximum": 100000}
       },
       "required": ["ref"],
       "gatewayOnly": true
@@ -1926,7 +1994,7 @@
       "name": "mail_message",
       "row": {"verb": "read", "kind": "read", "icon": "message", "target": ["message {messageId}"]},
       "method": "mail.message",
-      "description": "Read message.",
+      "description": "Read message and list attachment metadata.",
       "properties": {
         "account": {"type": "string", "maxLength": 128},
         "messageId": {"type": "string", "minLength": 1, "maxLength": 256}
@@ -1935,10 +2003,25 @@
       "gatewayOnly": true
     },
     {
+      "name": "mail_attachment",
+      "row": {"verb": "download", "kind": "read", "icon": "file", "target": ["{filename}", "attachment {attachmentId}"]},
+      "method": "mail.attachment",
+      "description": "Download an inbound message attachment into a sandboxed path (marks taint).",
+      "properties": {
+        "account": {"type": "string", "maxLength": 128},
+        "messageId": {"type": "string", "minLength": 1, "maxLength": 256},
+        "attachmentId": {"type": "string", "minLength": 1, "maxLength": 512},
+        "filename": {"type": "string", "maxLength": 256},
+        "destDir": {"type": "string", "maxLength": 512}
+      },
+      "required": ["messageId", "attachmentId"],
+      "gatewayOnly": true
+    },
+    {
       "name": "mail_draft",
       "row": {"verb": "draft", "kind": "edit", "icon": "message", "target": ["{subject}", "mail draft"]},
       "method": "mail.draft",
-      "description": "Save draft.",
+      "description": "Save draft (supports optional HTML and workspace attachments).",
       "properties": {
         "account": {"type": "string", "maxLength": 128},
         "draftId": {"type": "string", "maxLength": 256},
@@ -1959,8 +2042,15 @@
         },
         "subject": {"type": "string", "maxLength": 512},
         "body": {"type": "string", "maxLength": 65536},
+        "html": {"type": "string", "maxLength": 131072},
+        "attachments": {
+          "type": "array",
+          "maxItems": 10,
+          "items": {"type": "string", "minLength": 1, "maxLength": 1024}
+        },
         "threadId": {"type": "string", "maxLength": 256},
-        "inReplyTo": {"type": "string", "maxLength": 256}
+        "inReplyTo": {"type": "string", "maxLength": 256},
+        "references": {"type": "string", "maxLength": 1024}
       },
       "required": [],
       "gatewayOnly": true
@@ -1991,7 +2081,7 @@
       "name": "mail_send",
       "row": {"verb": "send", "kind": "edit", "icon": "message", "target": ["{subject}", "mail"]},
       "method": "mail.send",
-      "description": "Send (approval).",
+      "description": "Send (approval; supports optional HTML and workspace attachments).",
       "properties": {
         "account": {"type": "string", "maxLength": 128},
         "draftId": {"type": "string", "maxLength": 256},
@@ -2012,10 +2102,184 @@
         },
         "subject": {"type": "string", "maxLength": 512},
         "body": {"type": "string", "maxLength": 65536},
+        "html": {"type": "string", "maxLength": 131072},
+        "attachments": {
+          "type": "array",
+          "maxItems": 10,
+          "items": {"type": "string", "minLength": 1, "maxLength": 1024}
+        },
         "threadId": {"type": "string", "maxLength": 256},
-        "inReplyTo": {"type": "string", "maxLength": 256}
+        "inReplyTo": {"type": "string", "maxLength": 256},
+        "references": {"type": "string", "maxLength": 1024}
       },
       "required": [],
+      "gatewayOnly": true
+    },
+    {
+      "name": "external_request_create",
+      "row": {"verb": "request", "kind": "edit", "icon": "share", "target": ["{title}", "external approval"]},
+      "method": "request.create",
+      "description": "Create a zero-login /r/<token> external magic approval link (always confirms with human; wakes with tainted callback).",
+      "properties": {
+        "title": {"type": "string", "minLength": 1, "maxLength": 200},
+        "summary": {"type": "string", "maxLength": 16000},
+        "question": {"type": "string", "maxLength": 2000},
+        "pageId": {"description": "32-char local artifact id (auto-shared E2EE) or 22-char shared page id", "type": "string", "maxLength": 64},
+        "pageKey": {"description": "Optional E2EE fragment key when reusing an already-shared 22-char pageId", "type": "string", "maxLength": 128},
+        "senderLabel": {"type": "string", "maxLength": 120},
+        "recipientLabel": {"type": "string", "maxLength": 120},
+        "allowedActions": {
+          "type": "array",
+          "maxItems": 4,
+          "items": {"type": "string", "enum": ["approve", "request_changes", "upload", "forward"]}
+        },
+        "responsePolicy": {"type": "string", "enum": ["single_use", "multi_response"]},
+        "ttlSeconds": {"type": "integer", "minimum": 60, "maximum": 7776000},
+        "passcode": {"description": "Optional recipient passcode/PIN (4-64 chars; never echoed in cards or stored raw)", "type": "string", "minLength": 4, "maxLength": 64},
+        "maxUploadBytes": {"type": "integer", "minimum": 1024, "maximum": 10485760},
+        "maxUploads": {"type": "integer", "minimum": 0, "maximum": 20},
+        "maxForwardDepth": {"type": "integer", "minimum": 0, "maximum": 5},
+        "work": {"description": "Optional Work/task # to bind this external wait to", "type": "integer", "minimum": 1}
+      },
+      "required": ["title"],
+      "gatewayOnly": true
+    },
+    {
+      "name": "external_request_list",
+      "row": {"verb": "list", "kind": "read", "icon": "share", "target": ["external requests"]},
+      "method": "request.list",
+      "description": "List active external magic approval link waits for this chat or project.",
+      "properties": {},
+      "required": [],
+      "gatewayOnly": true
+    },
+    {
+      "name": "external_request_revoke",
+      "row": {"verb": "revoke", "kind": "edit", "icon": "share", "target": ["request {id}", "external request"]},
+      "method": "request.revoke",
+      "description": "Revoke an active external magic approval link (and optionally its forwarded chain) and clear its wait.",
+      "properties": {
+        "id": {"type": "string", "maxLength": 128},
+        "triggerId": {"type": "integer", "minimum": 1},
+        "cascade": {"type": "boolean"},
+        "reason": {"type": "string", "maxLength": 500}
+      },
+      "required": [],
+      "gatewayOnly": true
+    },
+    {
+      "name": "microsoft_accounts",
+      "row": {"verb": "list", "kind": "read", "icon": "briefcase", "target": ["Microsoft 365 accounts"]},
+      "method": "microsoft.accounts",
+      "description": "List connected Microsoft 365 accounts.",
+      "properties": {},
+      "required": [],
+      "gatewayOnly": true
+    },
+    {
+      "name": "microsoft_calendar_events",
+      "row": {"verb": "read", "kind": "read", "icon": "clock", "target": ["{query}", "calendar events"]},
+      "method": "microsoft.calendar.events",
+      "description": "List or search Microsoft Calendar events.",
+      "properties": {
+        "account": {"type": "string", "maxLength": 128},
+        "calendarId": {"type": "string", "maxLength": 256},
+        "start": {"type": "string", "maxLength": 64},
+        "end": {"type": "string", "maxLength": 64},
+        "startDateTime": {"type": "string", "maxLength": 64},
+        "endDateTime": {"type": "string", "maxLength": 64},
+        "query": {"type": "string", "maxLength": 256},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 50}
+      },
+      "required": [],
+      "gatewayOnly": true
+    },
+    {
+      "name": "microsoft_calendar_create",
+      "row": {"verb": "create", "kind": "edit", "icon": "clock", "target": ["{subject}", "calendar event"]},
+      "method": "microsoft.calendar.create",
+      "description": "Create a Microsoft Calendar event (always requires person confirmation).",
+      "properties": {
+        "account": {"type": "string", "maxLength": 128},
+        "calendarId": {"type": "string", "maxLength": 256},
+        "subject": {"type": "string", "minLength": 1, "maxLength": 256},
+        "start": {"type": "string", "minLength": 1, "maxLength": 64},
+        "end": {"type": "string", "minLength": 1, "maxLength": 64},
+        "timeZone": {"type": "string", "maxLength": 64},
+        "location": {"type": "string", "maxLength": 256},
+        "body": {"type": "string", "maxLength": 16384},
+        "attendees": {
+          "type": "array",
+          "maxItems": 25,
+          "items": {"type": "string", "maxLength": 256}
+        },
+        "isOnlineMeeting": {"type": "boolean"}
+      },
+      "required": ["subject", "start", "end"],
+      "gatewayOnly": true
+    },
+    {
+      "name": "microsoft_files_list",
+      "row": {"verb": "list", "kind": "read", "icon": "folder", "target": ["{query}", "{path}", "OneDrive files"]},
+      "method": "microsoft.files.list",
+      "description": "List or search OneDrive/SharePoint files.",
+      "properties": {
+        "account": {"type": "string", "maxLength": 128},
+        "driveId": {"type": "string", "maxLength": 256},
+        "siteId": {"type": "string", "maxLength": 256},
+        "folderId": {"type": "string", "maxLength": 256},
+        "path": {"type": "string", "maxLength": 512},
+        "query": {"type": "string", "maxLength": 256},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 50}
+      },
+      "required": [],
+      "gatewayOnly": true
+    },
+    {
+      "name": "microsoft_files_read",
+      "row": {"verb": "read", "kind": "read", "icon": "file", "target": ["{path}", "{itemId}", "OneDrive file"]},
+      "method": "microsoft.files.read",
+      "description": "Download and read a bounded OneDrive/SharePoint file.",
+      "properties": {
+        "account": {"type": "string", "maxLength": 128},
+        "driveId": {"type": "string", "maxLength": 256},
+        "siteId": {"type": "string", "maxLength": 256},
+        "itemId": {"type": "string", "maxLength": 256},
+        "path": {"type": "string", "maxLength": 512},
+        "maxBytes": {"type": "integer", "minimum": 1024, "maximum": 2097152},
+        "maxChars": {"type": "integer", "minimum": 100, "maximum": 100000}
+      },
+      "required": [],
+      "gatewayOnly": true
+    },
+    {
+      "name": "web_search",
+      "row": {"verb": "search", "kind": "fetch", "icon": "search", "target": ["{query}", "the web"]},
+      "method": "web.search",
+      "description": "Search the public web through Sikemux SSRF/egress/taint guards.",
+      "properties": {
+        "query": {"type": "string", "minLength": 1, "maxLength": 400},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 10},
+        "domains": {
+          "type": "array",
+          "maxItems": 10,
+          "items": {"type": "string", "maxLength": 253}
+        }
+      },
+      "required": ["query"],
+      "gatewayOnly": true
+    },
+    {
+      "name": "web_fetch",
+      "row": {"verb": "fetch", "kind": "fetch", "icon": "globe", "target": ["{url}"]},
+      "method": "web.fetch",
+      "description": "Fetch a public HTTP(S) URL as clean markdown/text through SSRF, DNS-pinning, and taint guards.",
+      "properties": {
+        "url": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "format": {"type": "string", "enum": ["markdown", "text"]},
+        "maxChars": {"type": "integer", "minimum": 200, "maximum": 100000}
+      },
+      "required": ["url"],
       "gatewayOnly": true
     },
     {
@@ -2326,11 +2590,11 @@
       "method": "org.project.access",
       "offered": "org_project_chief",
       "gatewayOnly": true,
-      "description": "Org-linked project access: directory lookup, own grants/requests/sheds, request filing, own-project grant plan/apply.",
+      "description": "Org project access & stakeholder directory: roster/directory lookup with visible group members and opaque IDs, scoped contacts, freeform focus/owns/delegateTo metadata, own grants/requests/sheds, request filing, grant plan/apply.",
       "properties": {
         "op": {
           "type": "string",
-          "enum": ["directory", "grants", "requests", "sheds", "request_access", "request_repo", "plan", "apply"]
+          "enum": ["roster", "directory", "contacts", "set_metadata", "grants", "requests", "sheds", "request_access", "request_repo", "plan", "apply"]
         },
         "query": {"type": "string", "maxLength": 120},
         "kind": {"type": "string", "enum": ["groups", "members", "both", "all", "project", "repo", "create_project", "attach_repo", "access_project"]},
@@ -2346,9 +2610,95 @@
           "items": {"type": "object"}
         },
         "planId": {"type": "string", "minLength": 1, "maxLength": 128},
-        "stateRevision": {"type": "string", "minLength": 1, "maxLength": 128}
+        "stateRevision": {"type": "string", "minLength": 1, "maxLength": 128},
+        "groupId": {"type": "string", "maxLength": 128},
+        "memberId": {"type": "string", "maxLength": 128},
+        "focus": {"type": "string", "maxLength": 200},
+        "owns": {"type": "array", "maxItems": 32, "items": {"type": "string", "maxLength": 120}},
+        "delegateTo": {"type": "string", "maxLength": 160},
+        "contactOp": {"type": "string", "enum": ["list", "get", "upsert", "delete", "resolve"]},
+        "contactId": {"type": "string", "maxLength": 128},
+        "stakeholderId": {"type": "string", "maxLength": 128},
+        "displayLabel": {"type": "string", "maxLength": 120},
+        "organization": {"type": "string", "maxLength": 120},
+        "role": {"type": "string", "maxLength": 120},
+        "notes": {"type": "string", "maxLength": 1000},
+        "preferredChannel": {"type": "string", "maxLength": 64},
+        "email": {"type": "string", "maxLength": 320},
+        "channelHandle": {"type": "string", "maxLength": 120},
+        "scope": {"type": "string", "enum": ["org", "project", "workspace"]}
       },
       "required": ["op"]
+    },
+    {
+      "name": "stakeholder_contacts",
+      "row": {"verb": "manage", "kind": "edit", "icon": "user", "target": ["{op}", "external contacts"]},
+      "method": "stakeholder.contacts",
+      "gatewayOnly": true,
+      "description": "Zero-PII external stakeholder contacts store (vendors, clients, advisors): list, get, upsert, delete, or resolve opaque contact:<id> records with freeform organization/role/focus/owns/notes.",
+      "properties": {
+        "op": {"type": "string", "enum": ["list", "get", "upsert", "delete", "resolve"]},
+        "contactId": {"type": "string", "maxLength": 128},
+        "stakeholderId": {"type": "string", "maxLength": 128},
+        "query": {"type": "string", "maxLength": 120},
+        "scope": {"type": "string", "enum": ["org", "project", "workspace"]},
+        "displayLabel": {"type": "string", "maxLength": 120},
+        "organization": {"type": "string", "maxLength": 120},
+        "role": {"type": "string", "maxLength": 120},
+        "notes": {"type": "string", "maxLength": 1000},
+        "preferredChannel": {"type": "string", "maxLength": 64},
+        "focus": {"type": "string", "maxLength": 200},
+        "owns": {"type": "array", "maxItems": 32, "items": {"type": "string", "maxLength": 120}},
+        "delegateTo": {"type": "string", "maxLength": 160},
+        "email": {"type": "string", "maxLength": 320},
+        "channelHandle": {"type": "string", "maxLength": 120}
+      },
+      "required": ["op"]
+    },
+    {
+      "name": "work_wait",
+      "row": {"verb": "wait", "kind": "edit", "icon": "clock", "target": ["{op}", "wait barrier"]},
+      "method": "task.wait",
+      "gatewayOnly": true,
+      "description": "Multi-party WorkWait barriers (all_of, any_of, quorum) across member:<id>, contact:<id>, ask:<id>, request:<token>, trigger:<id> with atomic delegation and bounded auto-chaser reminders.",
+      "properties": {
+        "op": {"type": "string", "enum": ["list", "add", "settle", "delegate", "chase"]},
+        "task": {"type": "integer", "minimum": 1, "description": "Work/task #"},
+        "barrierId": {"type": "string", "maxLength": 64},
+        "label": {"type": "string", "maxLength": 140},
+        "mode": {"type": "string", "enum": ["all_of", "any_of", "quorum"]},
+        "required": {"type": "integer", "minimum": 1, "maximum": 32},
+        "participants": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "properties": {
+              "participantRef": {"type": "string", "maxLength": 160},
+              "displayLabel": {"type": "string", "maxLength": 120},
+              "external": {"type": "boolean"},
+              "sourceHint": {"type": "string", "maxLength": 40},
+              "remindAfterSecs": {"type": "integer", "minimum": 60, "maximum": 31622400},
+              "maxReminders": {"type": "integer", "minimum": 1, "maximum": 10}
+            },
+            "required": ["participantRef"]
+          }
+        },
+        "participantRef": {"type": "string", "maxLength": 160},
+        "status": {"type": "string", "enum": ["settled", "declined", "cancelled"]},
+        "note": {"type": "string", "maxLength": 240},
+        "actor": {"type": "string", "maxLength": 120},
+        "fromRef": {"type": "string", "maxLength": 160},
+        "toRef": {"type": "string", "maxLength": 160},
+        "toLabel": {"type": "string", "maxLength": 120},
+        "toExternal": {"type": "boolean"},
+        "delegatedBy": {"type": "string", "maxLength": 120},
+        "reason": {"type": "string", "maxLength": 240},
+        "remindAfterSecs": {"type": "integer", "minimum": 60, "maximum": 31622400},
+        "maxReminders": {"type": "integer", "minimum": 1, "maximum": 10}
+      },
+      "required": ["op", "task"]
     }
   ]
 }

@@ -201,6 +201,7 @@ async fn opening_remote_worker_tab_keeps_tab_in_lead_project_and_closing_tab_kee
         landed_head: None,
         branch: None,
         pending: None,
+        permission_mode: None,
     };
     core.hosts().team.add(worker.clone());
 
@@ -543,4 +544,117 @@ async fn closing_desk_terminal_or_agent_stops_plain_shell_without_killing_regula
     );
 
     stop_plain_shells(&core, &[shared]);
+}
+
+#[tokio::test]
+async fn activate_tab_and_workspace_view_stay_fast_with_many_shared_repos() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core = Core::new(BuildIdentity::default(), Some(dir.path())).expect("core");
+    let shared_repo = dir.path().join("shared-repo");
+    std::fs::create_dir_all(&shared_repo).expect("shared repo");
+
+    let mut project_ids = Vec::new();
+    for p in 0..20 {
+        let proj_dir = dir.path().join(format!("proj-{p}"));
+        std::fs::create_dir_all(&proj_dir).expect("proj dir");
+        let project = crate::server::workspace::add_project(
+            &core,
+            crate::server::workspace::AddProjectParams::at(proj_dir.clone()),
+        )
+        .await
+        .expect("add project");
+        for r in 0..3 {
+            let repo_dir = dir.path().join(format!("proj-{p}-repo-{r}"));
+            std::fs::create_dir_all(&repo_dir).expect("repo dir");
+            core.workspaces()
+                .attach_project_repo(&project.id, repo_dir, None, r == 0)
+                .expect("attach repo");
+        }
+        if p % 2 == 0 {
+            core.workspaces()
+                .attach_project_repo(&project.id, shared_repo.clone(), None, false)
+                .expect("attach shared");
+        }
+        project_ids.push((project.id, proj_dir));
+    }
+
+    let (first_project, first_dir) = &project_ids[0];
+    let (second_project, second_dir) = &project_ids[1];
+    for (agent_id, project_id, cwd) in [
+        ("agent-a", first_project, first_dir),
+        ("agent-b", first_project, first_dir),
+        ("agent-c", second_project, second_dir),
+    ] {
+        core.workspaces()
+            .put_agent(new_agent(
+                agent_id.to_owned(),
+                "antigravity".to_owned(),
+                project_id.clone(),
+                cwd.clone(),
+                PermissionMode::WorkspaceWrite,
+            ))
+            .expect("put agent");
+    }
+    let tab_a = open_tab(
+        &core,
+        OpenTab::new(At::project(first_project), PaneKind::Agent, "agent-a"),
+    )
+    .expect("tab a");
+    let tab_b = open_tab(
+        &core,
+        OpenTab::new(At::project(first_project), PaneKind::Agent, "agent-b"),
+    )
+    .expect("tab b");
+    let tab_c = open_tab(
+        &core,
+        OpenTab::new(At::project(second_project), PaneKind::Agent, "agent-c"),
+    )
+    .expect("tab c");
+
+    // Warm canonical path cache once, then verify workspace_view + activate_tab stay fast.
+    let warmed = core.workspace_view();
+    let p0 = warmed
+        .projects
+        .iter()
+        .find(|p| p.id == *first_project)
+        .expect("p0");
+    let p1 = warmed
+        .projects
+        .iter()
+        .find(|p| p.id == *second_project)
+        .expect("p1");
+    assert!(
+        p0.worktree_default,
+        "shared repo project defaults to worktree"
+    );
+    assert!(
+        !p1.worktree_default,
+        "unshared repo project does not default to worktree"
+    );
+
+    let started = std::time::Instant::now();
+    for i in 0..20 {
+        let (at, tab) = match i % 3 {
+            0 => (At::project(first_project), tab_a.as_str()),
+            1 => (At::project(first_project), tab_b.as_str()),
+            _ => (At::project(second_project), tab_c.as_str()),
+        };
+        activate_tab(&core, TabParams::new(at, tab)).expect("activate tab");
+    }
+    let switch_elapsed = started.elapsed();
+    let view_started = std::time::Instant::now();
+    for _ in 0..20 {
+        let _ = core.workspace_view();
+    }
+    let view_elapsed = view_started.elapsed();
+    assert!(
+        switch_elapsed < std::time::Duration::from_secs(1),
+        "20 activate_tab calls took {:?}",
+        switch_elapsed
+    );
+    assert!(
+        view_elapsed < std::time::Duration::from_secs(1),
+        "20 workspace_view calls took {:?}",
+        view_elapsed
+    );
 }

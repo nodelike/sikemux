@@ -70,6 +70,7 @@ import type { Previews } from "./pages/preview/previews.ts";
 import { previewRoutes } from "./pages/preview/routes.ts";
 import { pageRoutes } from "./pages/routes.ts";
 import type { PageViewBatcher } from "./pages/store.ts";
+import { externalRequestRoutes } from "./requests/routes.ts";
 import { clerkWebhookRoutes } from "./webhooks/clerk.ts";
 
 export interface Services {
@@ -199,6 +200,7 @@ export function createApp(services: Services) {
         "sentry-trace",
         "baggage",
         "x-page-proof",
+        "x-request-passcode",
         "x-sikemux-auth",
         ...(services.extension?.extraCorsHeaders ?? []),
       ],
@@ -217,6 +219,8 @@ export function createApp(services: Services) {
   app.route("/v1/mods", modRoutes(resolved));
   // A shared page is uploaded whole, so pages limit their own bodies too.
   app.route("/v1/pages", pageRoutes(resolved));
+  // External magic approval links accept scoped file uploads, so requests limit their own bodies too.
+  app.route("/v1/requests", externalRequestRoutes(resolved));
   services.extension?.registerRawBodyRoutes?.(app, resolved);
   app.use(limitBody());
 

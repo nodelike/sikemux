@@ -61,10 +61,10 @@ fn plan_terminal(core: &Core, request: &HarnessRequest) -> Result<Opening, Strin
     }
     let _one_at_a_time = core.harness().spawning.one_at_a_time();
     let (lead, cwd) = lead_of(core, &lead_id, &request.project)?;
+    let project = super::super::caller::project_of(core, request);
     let resolved_role = role_param
         .as_deref()
         .map(|role| {
-            let project = super::super::caller::project_of(core, request);
             super::super::role_routing::resolve(
                 core,
                 super::super::role_routing::RoleRequest {
@@ -94,8 +94,13 @@ fn plan_terminal(core: &Core, request: &HarnessRequest) -> Result<Opening, Strin
     let model =
         explicit_model.or_else(|| resolved_role.as_ref().and_then(|role| role.model.clone()));
     let same = lead.provider == provider;
-    let (permission_mode, _) =
-        crate::server::yolo_policy::enforce_launch(core, &cwd, lead.worker_mode());
+    let wanted_mode = core.workspaces().worker_permission_mode(&lead, &provider);
+    let (permission_mode, _) = crate::server::yolo_policy::enforce_launch_for_project(
+        core,
+        Some(&project),
+        &cwd,
+        wanted_mode,
+    );
     let model = model.or_else(|| {
         lead.launch
             .as_ref()

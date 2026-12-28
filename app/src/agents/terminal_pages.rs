@@ -412,7 +412,7 @@ fn shell_row(
         .when_some(project, |row, project| row.detail(project))
         .children(reading_eye(session, cx))
         .children(link.or(folder))
-        .on_click(cx.listener(move |bench, _, _, _| bench.activate_tab(&shown, &id)));
+        .on_click(cx.listener(move |bench, _, _, cx| bench.activate_tab(&shown, &id, cx)));
     ui::with_menu(
         SharedString::from(format!("terminal-menu-{}", tab.id)),
         crate::tabs::tab_menu(strip, tab, cx),

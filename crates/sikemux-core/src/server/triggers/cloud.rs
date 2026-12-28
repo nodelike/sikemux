@@ -1337,15 +1337,19 @@ fn synthetic_trigger(delivery: &TriggerDelivery, spec: &SealedTriggerSpec) -> Tr
         check: None,
         watch: None,
         mail: None,
+        external_request: None,
         webhook_filter: None,
         stopped: None,
         set: None,
         held: Vec::new(),
+        held_prompts: Vec::new(),
         dropped: 0,
         from_github: false,
         timezone: None,
         cloud_id: Some(delivery.trigger_id.clone()),
         scope_id: Some(delivery.scope_id.clone()),
+        wait_chaser: false,
+        remaining_fires: None,
     }
 }
 

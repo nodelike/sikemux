@@ -41,6 +41,13 @@ pub(crate) fn turn_ended(core: &Arc<Core>, refused: bool) {
     }
 }
 
+/// A chat moved to another account: a call that asked about it stops naming it at once.
+pub(crate) fn moved(core: &Core) {
+    if OPEN.load(Ordering::Acquire) != 0 {
+        sync(core);
+    }
+}
+
 /// Puts or updates the calls shortly, once the chats a refusal stopped have all reported it.
 fn soon(core: &Arc<Core>) {
     static WAITING: AtomicBool = AtomicBool::new(false);
@@ -133,8 +140,11 @@ fn sync(core: &Core) {
             &active,
         );
         let now = stopped.entry(at).or_default();
-        let still = (call.chats.iter())
-            .filter(|chat| core.chats().running(chat).is_err() && core.names().get(chat).is_some());
+        let still = (call.chats.iter()).filter(|chat| {
+            core.chats().running(chat).is_err()
+                && core.names().get(chat).is_some()
+                && runs_on(core, chat, &call.account)
+        });
         now.extend(still.cloned());
         if *now != call.chats || !offer_matches {
             person_calls::set_outcome(core, &call.id, ended(CallResult::Withdrawn));
@@ -160,6 +170,12 @@ fn sync(core: &Core) {
         }
     }
     OPEN.store(u8::from(open || kept), Ordering::Release);
+}
+
+fn runs_on(core: &Core, chat: &str, account: &str) -> bool {
+    (super::chat::accounts(core, chat).ok())
+        .and_then(|takers| takers.current)
+        .is_some_and(|current| current.id == account)
 }
 
 /// Accounts that still have at least one stopped chat the person has not left stopped.
@@ -401,7 +417,9 @@ fn pick_move_target(
 /// How full the account's shortest governing window is, such as "22% of its session used".
 fn used(reading: Option<&usage::Reading>, model: Option<&str>) -> String {
     let window = reading.and_then(|reading| {
-        allocate::governing(&reading.usage, model)
+        reading
+            .usage
+            .governing(model)
             .into_iter()
             .min_by_key(|window| window.window_minutes.unwrap_or(u64::MAX))
     });
@@ -427,7 +445,7 @@ fn room(reading: Option<&usage::Reading>, model: Option<&str>, now: u64) -> Stri
 
 /// How much of the limit it is nearest to the account has used.
 fn nearest(reading: Option<&usage::Reading>, model: Option<&str>, now: u64) -> Option<f64> {
-    allocate::nearest_used(&reading?.usage, model, now)
+    reading?.usage.nearest_used(model, now)
 }
 
 fn ended(result: CallResult) -> CallOutcome {
@@ -449,13 +467,9 @@ pub(crate) async fn answered(core: &Arc<Core>, call: &PersonCall, key: &str) {
         .answer
         .as_ref()
         .and_then(|answer| answer.option.clone());
-    let still_on = |chat: &str| {
-        super::chat::accounts(core, chat)
-            .ok()
-            .and_then(|takers| takers.current)
-            .is_some_and(|current| current.id == account)
-    };
-    let chats: Vec<&String> = chats.iter().filter(|chat| still_on(chat)).collect();
+    let chats: Vec<&String> = (chats.iter())
+        .filter(|chat| runs_on(core, chat, &account))
+        .collect();
     let moving_to = picked
         .as_deref()
         .and_then(|option| option.strip_prefix(MOVE));
@@ -572,6 +586,71 @@ mod tests {
         ));
         assert!(!same_offer(&offered, None, &active));
         assert!(same_offer(&offered, None, &BTreeSet::new()));
+    }
+
+    #[tokio::test]
+    async fn a_call_about_a_stopped_chat_closes_once_the_chat_moves() {
+        use crate::agent_accounts::Book;
+        use crate::server::workspace::AddProjectParamsExt as _;
+        use crate::server::ServerCore as _;
+        use serde_json::json;
+
+        let core = Core::new(Default::default(), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = crate::server::workspace::AddProjectParams::at(dir.path().to_owned());
+        let added = (crate::server::workspace::add_project(&core, folder).await).unwrap();
+        let project = added.path.to_string_lossy().into_owned();
+        let profiles = ["first", "second"].map(|id| {
+            serde_json::from_value(json!({
+                "id": id, "name": "", "provider": "antigravity", "accent": "#d97757",
+                "configPath": format!("/accounts/{id}"),
+            }))
+            .expect("a profile")
+        });
+        (core.workspaces())
+            .set_accounts(Book {
+                profiles: profiles.into(),
+                ..Book::default()
+            })
+            .unwrap();
+        let draft = json!({
+            "id": "stopped", "provider": "antigravity", "project": added.id, "cwd": added.path,
+            "title": "Stopped", "profileId": "first", "permissionMode": "auto",
+        });
+        (core.workspaces())
+            .put_agent_draft(draft.as_object().cloned().unwrap())
+            .unwrap();
+        core.names().adopt(
+            crate::server::names::Adopted {
+                agent_id: "stopped",
+                name: "Stopped",
+                project: project.clone(),
+                parent: None,
+                provider: "antigravity",
+                reports: true,
+                task: None,
+            },
+            std::collections::HashSet::from(["stopped".to_owned()]),
+        );
+        let raise = call_for(
+            &core,
+            project,
+            Why::Limit,
+            &account("first"),
+            &[account("second")],
+            &BTreeSet::from(["stopped".to_owned()]),
+        );
+        person_calls::raise(&core, raise).expect("raised");
+
+        sync(&core);
+        assert_eq!(person_calls::raised_open(&core).len(), 1);
+
+        (core.workspaces())
+            .edit_agent("stopped", |agent| agent.profile_id = Some("second".into()))
+            .unwrap();
+        OPEN.store(1, Ordering::Release);
+        moved(&core);
+        assert!(person_calls::raised_open(&core).is_empty());
     }
 
     #[test]

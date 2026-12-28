@@ -226,6 +226,8 @@ pub(crate) struct SourceChunkHit {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SourceWindow {
     pub(crate) source_id: String,
+    #[serde(default)]
+    pub(crate) store_key: String,
     pub(crate) title: String,
     pub(crate) trust_class: TrustClass,
     pub(crate) anchor: String,
@@ -1098,6 +1100,7 @@ pub(crate) fn read_source_window_conn(
 
     Ok(Some(SourceWindow {
         source_id: record.summary.source_id,
+        store_key: record.summary.store_key,
         title: record.summary.title,
         trust_class: record.summary.trust_class,
         anchor: resolved_anchor,
@@ -1255,6 +1258,16 @@ pub(crate) fn resolve_project_source_scopes(
     state.source_scopes_for_project(project)
 }
 
+/// Resolves ONLY the bound project's own `(store_key, org_id)` source scopes (strictly excluding
+/// personal, space, org-wide, and other project stores) for same-org A2A consult isolation.
+pub(crate) fn resolve_bound_project_source_scopes(
+    core: &Core,
+    project: &str,
+) -> Vec<(String, Option<String>)> {
+    let state = core.memory().state.locked();
+    state.bound_project_source_scopes(project)
+}
+
 pub(crate) fn ingest_source(
     core: &Core,
     req: IngestSourceRequest,
@@ -1352,6 +1365,65 @@ pub(crate) fn read_source_window(
         }
     }
     Ok(window)
+}
+
+/// Reads a source window strictly when the source belongs to one of `allowed_scopes`
+/// `(store_key, expected_org_id)`, preventing cross-project or personal source leakage.
+/// When `trusted_only` is true, raw `ExternalUntrusted` sources are rejected (used during
+/// same-org A2A consults).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_source_window_in_scopes(
+    core: &Core,
+    source_id: &str,
+    allowed_scopes: &[(String, Option<String>)],
+    anchor: Option<&str>,
+    char_offset: Option<usize>,
+    window_chars: usize,
+    agent_id: Option<&str>,
+    trusted_only: bool,
+) -> Result<Option<SourceWindow>, String> {
+    let mut last_err = None;
+    for (store_key, expected_org) in allowed_scopes {
+        let belongs = {
+            let db = core.memory().db.locked();
+            match get_source_conn(db.connection(), source_id, expected_org.as_deref()) {
+                Ok(Some(rec)) if rec.summary.store_key == *store_key => {
+                    if trusted_only && rec.summary.trust_class.is_untrusted() {
+                        return Err(format!(
+                            "Blocked by external A2A ChatTaint sandbox: source `{source_id}` is marked ExternalUntrusted and cannot be read during external peer turns."
+                        ));
+                    }
+                    true
+                }
+                Ok(_) => false,
+                Err(err) => {
+                    last_err = Some(err);
+                    false
+                }
+            }
+        };
+        if !belongs {
+            continue;
+        }
+        match read_source_window(
+            core,
+            source_id,
+            expected_org.as_deref(),
+            anchor,
+            char_offset,
+            window_chars,
+            agent_id,
+        ) {
+            Ok(Some(win)) => return Ok(Some(win)),
+            Ok(None) => continue,
+            Err(err) => last_err = Some(err),
+        }
+    }
+    if let Some(err) = last_err {
+        Err(err)
+    } else {
+        Ok(None)
+    }
 }
 
 pub(crate) fn search_source_chunks(

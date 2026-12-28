@@ -1,15 +1,9 @@
 package com.nodelike.sikemux.asks
 
 import androidx.compose.runtime.Immutable
+import com.nodelike.sikemux.core.CallEvidence
 import com.nodelike.sikemux.core.CallOption
 import com.nodelike.sikemux.core.PersonCall
-
-@Immutable
-enum class DeckComposerMode {
-    WithPick,
-    OfferPick,
-    PlainNoteOnly,
-}
 
 @Immutable
 data class DeckDecisionRecord(
@@ -29,6 +23,15 @@ data class StoryDeckQuestion(
     val inlineAgainst: String?,
     val extraLines: List<String>,
 )
+
+/** What an ask says between its question and its choices. */
+@Immutable
+data class StoryDeckContext(
+    val lines: List<String>,
+    val against: List<String>,
+) {
+    val isEmpty: Boolean get() = lines.isEmpty() && against.isEmpty()
+}
 
 object StoryDeckRules {
     const val UNDO_WINDOW_MS = 3_000L
@@ -59,35 +62,56 @@ object StoryDeckRules {
         return if (short != null) "Go with $short" else CallWords.GO_WITH_THIS
     }
 
-    fun composerMode(
-        call: PersonCall,
-        explicitChoice: List<String>,
-    ): DeckComposerMode =
-        when {
-            explicitChoice.isNotEmpty() -> DeckComposerMode.WithPick
-            pickOption(call) != null -> DeckComposerMode.OfferPick
-            else -> DeckComposerMode.PlainNoteOnly
-        }
+    fun composerHint(call: PersonCall): String = "Answer @${call.asker.name.removePrefix("@")}, or ask in chat…"
 
-    fun composerHint(
-        call: PersonCall,
-        mode: DeckComposerMode,
-    ): String =
-        when (mode) {
-            DeckComposerMode.WithPick -> "Add a note for @${call.asker.name.removePrefix("@")}…"
-            DeckComposerMode.OfferPick, DeckComposerMode.PlainNoteOnly -> "Write your own answer or note…"
-        }
+    /** The evidence whose picture stands in for an artifact at the top of the card. */
+    fun leadEvidence(call: PersonCall): CallEvidence? {
+        val pictured = call.options.any { !it.picture.isNullOrBlank() }
+        if (pictured || CallWords.pages(call).isNotEmpty()) return null
+        return call.evidence.orEmpty().firstOrNull { !it.picture.isNullOrBlank() }
+    }
 
-    fun composerFooterNote(
-        mode: DeckComposerMode,
-        hasText: Boolean,
-        hasFiles: Boolean,
-    ): String =
-        when (mode) {
-            DeckComposerMode.WithPick ->
-                if (hasText || hasFiles) "Sends your pick and note" else "Sends your pick"
-            DeckComposerMode.OfferPick, DeckComposerMode.PlainNoteOnly -> "Note only, approves nothing"
-        }
+    /** What led to the ask and the case against it. A host that leaves these in the question has them read out of it. */
+    fun context(
+        call: PersonCall,
+        parsed: StoryDeckQuestion,
+    ): StoryDeckContext {
+        val lead = leadEvidence(call)
+        val lines =
+            buildList {
+                if (parsed.heading != null) parsed.body?.let(::add)
+                addAll(parsed.extraLines)
+                if (!pickReasonSitsUnderChoice(call)) parsed.inlinePick?.let(::add)
+                call.context?.let(::add)
+                call.brief?.let { addAll(listOf(it.tried, it.shows, it.cannotUndo)) }
+                call.evidence.orEmpty().filter { it.what != lead?.what }.forEach { add(it.what) }
+            }
+        return StoryDeckContext(
+            lines = paragraphs(lines),
+            against = paragraphs(listOfNotNull(parsed.inlineAgainst, call.against)),
+        )
+    }
+
+    /** The line under a choice: its own, else the reason the question gave for the pick. */
+    fun detail(
+        option: CallOption,
+        call: PersonCall,
+        parsed: StoryDeckQuestion,
+    ): String? {
+        val own = paragraphs(listOfNotNull(option.detail))
+        if (own.isNotEmpty()) return own.joinToString("\n")
+        val why = parsed.inlinePick?.takeIf { call.pick == option.id && pickReasonSitsUnderChoice(call) }
+        return why?.let { paragraphs(listOf(it)).joinToString("\n") }?.takeIf { it.isNotEmpty() }
+    }
+
+    /** The question's own reason for the pick goes under the picked choice only when that choice has no line of its own. */
+    private fun pickReasonSitsUnderChoice(call: PersonCall): Boolean {
+        val picked = pickOption(call) ?: return false
+        return paragraphs(listOfNotNull(picked.detail)).isEmpty()
+    }
+
+    private fun paragraphs(blocks: List<String>): List<String> =
+        blocks.flatMap { it.lines() }.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
 
     private val headingPrefix = Regex("^#{1,6}\\s+")
     private val inlinePickPrefix =
@@ -173,40 +197,7 @@ object StoryDeckRules {
         }
     }
 
-    fun whyPreview(
-        call: PersonCall,
-        parsed: StoryDeckQuestion = parseQuestion(call),
-    ): String? {
-        val candidate =
-            pickOption(call)?.detail?.takeIf { it.isNotBlank() }
-                ?: parsed.inlinePick
-                ?: call.context?.takeIf { it.isNotBlank() }
-                ?: call.brief?.shows?.takeIf { it.isNotBlank() }
-                ?: parsed.inlineAgainst
-                ?: call.against?.takeIf { it.isNotBlank() }
-                ?: parsed.extraLines.firstOrNull()
-        return candidate?.let(::stripCallMarkdown)?.takeIf { it.isNotBlank() }
-    }
-
     fun optionLetter(index: Int): Char = 'A' + index % 26
-
-    fun hasOptionTiles(call: PersonCall): Boolean = call.options.isNotEmpty()
-
-    fun hasWhyContent(
-        call: PersonCall,
-        parsed: StoryDeckQuestion = parseQuestion(call),
-    ): Boolean =
-        !call.context.isNullOrBlank() ||
-            !call.against.isNullOrBlank() ||
-            !call.action.isNullOrBlank() ||
-            call.brief != null ||
-            !call.evidence.isNullOrEmpty() ||
-            !parsed.inlinePick.isNullOrBlank() ||
-            !parsed.inlineAgainst.isNullOrBlank() ||
-            parsed.extraLines.isNotEmpty() ||
-            (parsed.body != null && stripCallMarkdown(parsed.body).length > TRUNCATED_BODY_HINT_CHARS) ||
-            (parsed.heading != null && parsed.body != null && hasOptionTiles(call)) ||
-            call.options.any { !it.detail.isNullOrBlank() || it.label.length > LONG_OPTION_LABEL_CHARS }
 
     private fun firstSentenceEnd(line: String): Int? {
         var inCode = false
@@ -235,6 +226,4 @@ object StoryDeckRules {
     private const val SENTENCE_ENDERS = ".?!"
     private const val SENTENCE_OPENERS = "*`@["
     private const val SHORT_HEADING_MAX_CHARS = 85
-    private const val TRUNCATED_BODY_HINT_CHARS = 120
-    private const val LONG_OPTION_LABEL_CHARS = 52
 }

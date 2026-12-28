@@ -21,7 +21,7 @@ use super::chat::feed::Feed;
 use super::connection::blocking;
 use super::roster::{self, Listed, Reach};
 use super::Core;
-use crate::acp::failure::{out_of_usage, PAUSED_FOR_AGENTS};
+use crate::acp::failure::{standalone_usage_limit_wall, PAUSED_FOR_AGENTS};
 use crate::agent_catalog::AgentKind;
 use crate::sessions::roots::account_root;
 use crate::sessions::transcript::{self, Said};
@@ -482,7 +482,9 @@ fn build(said: Vec<(u64, bool, Said)>) -> Vec<Turn> {
     let mut turns: Vec<Turn> = Vec::new();
     for (index, starts, said) in said {
         let said = match said {
-            Said::Message(text) if out_of_usage(&text) => Said::Failed(PAUSED_FOR_AGENTS.into()),
+            Said::Message(text) if standalone_usage_limit_wall(&text) => {
+                Said::Failed(PAUSED_FOR_AGENTS.into())
+            }
             said => said,
         };
         let ended = turns.last().is_none_or(|turn| turn.ended.is_some());
@@ -1117,6 +1119,21 @@ pub(crate) async fn read(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                 return Err("That agent is you".into());
             }
             mark_cross_space_read(&core, &caller, &project, &target.project);
+            core.space()
+                .taint()
+                .inherit_summary_only(&target.agent_id, &caller);
+            if let Ok(Some((policy, _))) =
+                crate::server::space::summary_egress::resolve_active_egress_policy(
+                    &core,
+                    Some(&target.agent_id),
+                    &target.project,
+                    None,
+                )
+            {
+                core.space()
+                    .taint()
+                    .mark_summary_only(&caller, &policy.scope_key);
+            }
             Ok(target)
         })
         .await

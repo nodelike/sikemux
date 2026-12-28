@@ -264,6 +264,11 @@ fn claude_says_who_is_signed_in() {
     assert_eq!(status.email.as_deref(), Some("me@x.com"));
     assert_eq!(status.plan.as_deref(), Some("max"));
     assert_eq!(status.method.as_deref(), Some("subscription"));
+    assert_eq!(status.organization.as_deref(), Some("Me"));
+    let personal = parse_claude_status(
+        r#"{"loggedIn":true,"email":"me@x.com","orgName":"me@x.com's Organization"}"#,
+    );
+    assert_eq!(personal.unwrap().organization, None);
     let out = parse_claude_status(r#"{"loggedIn":false,"authMethod":"none"}"#).unwrap();
     assert!(!out.signed_in);
     assert_eq!(out.method, None);
@@ -288,9 +293,34 @@ fn codex_says_who_is_signed_in() {
     assert!(status.signed_in);
     assert_eq!(status.plan.as_deref(), Some("pro"));
     assert_eq!(status.method.as_deref(), Some("subscription"));
+    assert_eq!(status.name, None);
+    let team = parse_codex_status(&json!({
+        "account": {
+            "type": "chatgpt", "email": "me@x.com", "planType": "team", "workspaceName": "Acme",
+        },
+    }));
+    assert_eq!(team.name.as_deref(), Some("Acme"));
     let key = parse_codex_status(&json!({ "account": { "type": "apiKey" } }));
     assert_eq!(key.method.as_deref(), Some("apiKey"));
     assert!(!parse_codex_status(&json!({ "account": null })).signed_in);
+}
+
+#[test]
+fn a_codex_person_is_named_by_the_saved_identity() {
+    use base64::Engine as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(codex_person_in(dir.path(), "me@x.com"), None);
+    let claims = json!({ "email": "me@x.com", "name": "Sam Park" }).to_string();
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims);
+    std::fs::write(
+        dir.path().join("auth.json"),
+        json!({ "tokens": { "id_token": format!("head.{claims}.sign") } }).to_string(),
+    )
+    .unwrap();
+    let named = codex_person_in(dir.path(), "me@x.com");
+    assert_eq!(named.as_deref(), Some("Sam Park"));
+    assert_eq!(codex_person_in(dir.path(), "other@x.com"), None);
 }
 
 #[test]

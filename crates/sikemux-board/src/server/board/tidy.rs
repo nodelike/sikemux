@@ -37,7 +37,12 @@ pub fn settle(core: &Arc<Core>) -> Option<u64> {
             }
         }
         next = sooner(next, kept_until);
-        next = sooner(next, drop_untouched(core, &mut state, &project, now));
+        let (drop_next, cancelled_triggers) = drop_untouched(core, &mut state, &project, now);
+        next = sooner(next, drop_next);
+        drop(state);
+        if !cancelled_triggers.is_empty() {
+            (core.board_above().triggers_cancel_ids)(core, &cancelled_triggers);
+        }
     }
     next
 }
@@ -78,6 +83,7 @@ fn close_parents(core: &Arc<Core>, project: &str) {
         return;
     }
     let mut notices = Vec::new();
+    let mut cancelled_triggers = Vec::new();
     for id in closing {
         let changes = Changes {
             status: Some(CardStatus::Done),
@@ -86,12 +92,18 @@ fn close_parents(core: &Arc<Core>, project: &str) {
         };
         let by = By::Auto("Board");
         match change_in(core, &mut state, project, &by, id, changes) {
-            Ok((_, sent)) => notices.extend(sent),
+            Ok((_, sent, cancelled)) => {
+                notices.extend(sent);
+                cancelled_triggers.extend(cancelled);
+            }
             Err(error) => eprintln!("sikemux core: the board did not close #{id}: {error}"),
         }
     }
     core.boards().save(&mut state, project);
     drop(state);
+    if !cancelled_triggers.is_empty() {
+        (core.board_above().triggers_cancel_ids)(core, &cancelled_triggers);
+    }
     send_notices(core, notices);
 }
 
@@ -112,6 +124,7 @@ fn close_checked(core: &Arc<Core>, project: &str) {
     }
     let mut notices = Vec::new();
     let mut closed = Vec::new();
+    let mut cancelled_triggers = Vec::new();
     for (id, title, commit) in closing {
         let changes = Changes {
             status: Some(CardStatus::Done),
@@ -122,8 +135,9 @@ fn close_checked(core: &Arc<Core>, project: &str) {
             ..Changes::default()
         };
         match change_in(core, &mut state, project, &By::Auto("Board"), id, changes) {
-            Ok((_, sent)) => {
+            Ok((_, sent, cancelled)) => {
                 notices.extend(sent);
+                cancelled_triggers.extend(cancelled);
                 closed.push((id, title, commit));
             }
             Err(error) => eprintln!("sikemux core: the board did not close #{id}: {error}"),
@@ -131,6 +145,9 @@ fn close_checked(core: &Arc<Core>, project: &str) {
     }
     core.boards().save(&mut state, project);
     drop(state);
+    if !cancelled_triggers.is_empty() {
+        (core.board_above().triggers_cancel_ids)(core, &cancelled_triggers);
+    }
     send_notices(core, notices);
     for (id, title, commit) in closed {
         (core.board_above().chief_card_closed)(core, project, id, &title, &commit);
@@ -155,9 +172,17 @@ fn wanted(board: &Board) -> HashSet<u64> {
 }
 
 /// Drops the open cards nobody has touched for long, and brings back each one the board dropped
-/// that was taken up, changed or is wanted again. Answers when the next card comes due to drop.
-fn drop_untouched(core: &Core, state: &mut State, project: &str, now: u64) -> Option<u64> {
-    let board = state.of(project)?;
+/// that was taken up, changed or is wanted again. Answers when the next card comes due to drop
+/// along with any wait-barrier chaser trigger IDs that must be cancelled after releasing board state.
+fn drop_untouched(
+    core: &Core,
+    state: &mut State,
+    project: &str,
+    now: u64,
+) -> (Option<u64>, Vec<u64>) {
+    let Some(board) = state.of(project) else {
+        return (None, Vec::new());
+    };
     let wanted = wanted(board);
     let idle: HashSet<u64> = (board.cards.iter())
         .filter(|card| {
@@ -168,9 +193,12 @@ fn drop_untouched(core: &Core, state: &mut State, project: &str, now: u64) -> Op
         })
         .map(|card| card.id)
         .collect();
-    let board = state.of_mut(project)?;
+    let Some(board) = state.of_mut(project) else {
+        return (None, Vec::new());
+    };
     let mut changed = false;
     let mut next = None;
+    let mut cancelled_triggers = Vec::new();
     for card in &mut board.cards {
         let touched = card.updated_at.max(card.acted_at);
         let idle = idle.contains(&card.id);
@@ -188,6 +216,7 @@ fn drop_untouched(core: &Core, state: &mut State, project: &str, now: u64) -> Op
                     why: UNTOUCHED_WHY.to_owned(),
                     instead: None,
                 });
+                cancelled_triggers.extend(barriers::collect_card_chaser_triggers(card));
                 changed = true;
             }
             None if idle => next = sooner(next, Some(touched + UNTOUCHED_MS)),
@@ -197,5 +226,5 @@ fn drop_untouched(core: &Core, state: &mut State, project: &str, now: u64) -> Op
     if changed {
         core.boards().save(state, project);
     }
-    next
+    (next, cancelled_triggers)
 }

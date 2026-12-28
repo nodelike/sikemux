@@ -15,6 +15,7 @@ use sikemux_calls::params::NoParams;
 use sikemux_view::calls::AnswerCallParams;
 use sikemux_view::device::AccountOrg;
 use sikemux_view::org_catalog::{OrgProjectLink, OrgSyncState};
+use sikemux_view::peer_a2a::A2ATrustPosture;
 use sikemux_view::teammates::{
     ApprovalEntryKind, PendingOrgApproval, ProjectAskSummary, TeamOrg, TeamProject, TeamSharing,
     TeammateTrust, TeammateTrustState, WorkIntakeMode,
@@ -43,7 +44,7 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
     section(
         Team,
         "Teammates",
-        "team teammates trust allow revoke decline access asks work requests auto triage chief",
+        "team teammates trust allow revoke decline access off manual active workers reach asks work requests auto triage chief",
     ),
     section(
         Team,
@@ -174,61 +175,6 @@ fn first_name(name: &str) -> &str {
         .next()
         .filter(|part| !part.is_empty())
         .unwrap_or(name)
-}
-
-fn set_teammate_trust(
-    this: &Entity<Workbench>,
-    org: String,
-    member: String,
-    name: String,
-    allow: bool,
-    cx: &mut App,
-) {
-    let busy_key = format!("trust:{org}:{member}");
-    let first = first_name(&name).to_owned();
-    this.update(cx, |bench, cx| {
-        set_busy(bench, &busy_key, true, cx);
-        let target = Target::here(&bench.asks);
-        let asked = target.request_typed::<call::SetTeammateAskTrust>(SetTeammateAskTrustParams {
-            org: Some(org),
-            member,
-            allow,
-            name: Some(name),
-            work_intake: None,
-        });
-        let busy_done = busy_key.clone();
-        cx.spawn(async move |bench, cx| {
-            let outcome = asked.await;
-            let _ = bench.update(cx, |bench, cx| {
-                set_busy(bench, &busy_done, false, cx);
-                match outcome {
-                    Ok(data) => {
-                        super::change_pages(bench, cx, |pages, _| {
-                            let fields = pages.team.get_or_insert_default();
-                            fields.data = Some(data);
-                            fields.stale = false;
-                        });
-                        let message = if allow {
-                            t!("Allowed {name}", name = first)
-                        } else {
-                            t!("Revoked {name}", name = first)
-                        };
-                        bench.notify(toast::success(message), cx);
-                    }
-                    Err(error) => {
-                        bench.notify(
-                            toast::error(t!(
-                                "Could not update teammate access: {error}",
-                                error = error
-                            )),
-                            cx,
-                        );
-                    }
-                }
-            });
-        })
-        .detach();
-    });
 }
 
 /// Sets whether a trusted teammate's work requests ask the person first or go to the chief.
@@ -581,8 +527,9 @@ fn teammates_section(
                 } else {
                     String::new()
                 };
-                let (status_line, status_color) = match tm.state {
-                    TeammateTrustState::Pending => (
+                let reach = crate::task_list::reach_of(bench, &tm.org, &tm.person.member, tm.state);
+                let (status_line, status_color) = match reach.posture {
+                    A2ATrustPosture::Pending => (
                         format!(
                             "{}{org_suffix}",
                             t!(
@@ -592,30 +539,32 @@ fn teammates_section(
                         ),
                         t.warn,
                     ),
-                    TeammateTrustState::Allowed => {
-                        let summary = if tm.ask_count > 0 {
+                    posture => {
+                        let asked = (tm.ask_count > 0).then(|| {
                             let count_label = match tm.ask_count {
                                 1 => t!("1 ask").to_owned(),
                                 n => t!("{count} asks", count = n),
                             };
-                            match tm.last_asked_at {
-                                Some(at) => {
-                                    let age = ui::time::age(at);
-                                    if age == "now" {
-                                        t!("{count} · just now", count = count_label)
-                                    } else {
-                                        t!("{count} · {age} ago", count = count_label, age = age)
-                                    }
+                            match tm.last_asked_at.map(ui::time::age) {
+                                Some(age) if age == "now" => {
+                                    t!("{count} · just now", count = count_label)
+                                }
+                                Some(age) => {
+                                    t!("{count} · {age} ago", count = count_label, age = age)
                                 }
                                 None => count_label,
                             }
-                        } else {
-                            t!("Allowed across connected projects").to_owned()
+                        });
+                        let summary = match (asked, reach.note()) {
+                            (Some(asked), Some(note)) => format!("{asked} · {note}"),
+                            (Some(asked), None) => asked,
+                            (None, Some(note)) => note.to_owned(),
+                            (None, None) if matches!(posture, A2ATrustPosture::Allowed { .. }) => {
+                                t!("Allowed across connected projects").to_owned()
+                            }
+                            (None, None) => t!("Can't reach your agents").to_owned(),
                         };
                         (format!("{summary}{org_suffix}"), t.text_tertiary)
-                    }
-                    TeammateTrustState::Revoked => {
-                        (format!("{}{org_suffix}", t!("Revoked")), t.warn)
                     }
                 };
                 let about = div()
@@ -631,117 +580,15 @@ fn teammates_section(
                             .map(|q| rows::about_line(format!("“{q}”").into(), t.text_secondary)),
                     )
                     .into_any_element();
-                let controls: AnyElement = match tm.state {
-                    TeammateTrustState::Pending => {
-                        let decline_this = this.clone();
-                        let allow_this = this.clone();
-                        let decline_org = tm.org.clone();
-                        let allow_org = tm.org.clone();
-                        let decline_member = tm.person.member.clone();
-                        let allow_member = tm.person.member.clone();
-                        let decline_name = tm.person.name.clone();
-                        let allow_name = tm.person.name.clone();
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(SPACE_2)
-                            .child(
-                                ui::Button::new(
-                                    SharedString::from(format!(
-                                        "team-trust-decline-{}-{}",
-                                        tm.org, tm.person.member
-                                    )),
-                                    t!("Decline"),
-                                    ui::Variant::Ghost,
-                                )
-                                .disabled(is_busy)
-                                .on_click(move |_, _, cx| {
-                                    set_teammate_trust(
-                                        &decline_this,
-                                        decline_org.clone(),
-                                        decline_member.clone(),
-                                        decline_name.clone(),
-                                        false,
-                                        cx,
-                                    );
-                                }),
-                            )
-                            .child(
-                                ui::Button::new(
-                                    SharedString::from(format!(
-                                        "team-trust-allow-{}-{}",
-                                        tm.org, tm.person.member
-                                    )),
-                                    t!("Allow"),
-                                    ui::Variant::Primary,
-                                )
-                                .disabled(is_busy)
-                                .on_click(move |_, _, cx| {
-                                    set_teammate_trust(
-                                        &allow_this,
-                                        allow_org.clone(),
-                                        allow_member.clone(),
-                                        allow_name.clone(),
-                                        true,
-                                        cx,
-                                    );
-                                }),
-                            )
-                            .into_any_element()
-                    }
-                    TeammateTrustState::Allowed => {
-                        let revoke_this = this.clone();
-                        let revoke_org = tm.org.clone();
-                        let revoke_member = tm.person.member.clone();
-                        let revoke_name = tm.person.name.clone();
-                        ui::Button::new(
-                            SharedString::from(format!(
-                                "team-trust-revoke-{}-{}",
-                                tm.org, tm.person.member
-                            )),
-                            t!("Revoke"),
-                            ui::Variant::Outline,
-                        )
-                        .disabled(is_busy)
-                        .on_click(move |_, _, cx| {
-                            set_teammate_trust(
-                                &revoke_this,
-                                revoke_org.clone(),
-                                revoke_member.clone(),
-                                revoke_name.clone(),
-                                false,
-                                cx,
-                            );
-                        })
-                        .into_any_element()
-                    }
-                    TeammateTrustState::Revoked => {
-                        let allow_this = this.clone();
-                        let allow_org = tm.org.clone();
-                        let allow_member = tm.person.member.clone();
-                        let allow_name = tm.person.name.clone();
-                        ui::Button::new(
-                            SharedString::from(format!(
-                                "team-trust-reallow-{}-{}",
-                                tm.org, tm.person.member
-                            )),
-                            t!("Allow"),
-                            ui::Variant::Outline,
-                        )
-                        .disabled(is_busy)
-                        .on_click(move |_, _, cx| {
-                            set_teammate_trust(
-                                &allow_this,
-                                allow_org.clone(),
-                                allow_member.clone(),
-                                allow_name.clone(),
-                                true,
-                                cx,
-                            );
-                        })
-                        .into_any_element()
-                    }
-                };
+                let controls = div()
+                    .when(is_busy, |it| it.opacity(0.5))
+                    .child(crate::task_list::posture_controls(
+                        &format!("team-trust-{}-{}", tm.org, tm.person.member),
+                        &tm.person,
+                        &reach,
+                        &this.downgrade(),
+                    ))
+                    .into_any_element();
                 let intake = (tm.state == TeammateTrustState::Allowed)
                     .then(|| work_intake_line(tm, is_busy, this, cx));
                 let row = rows::row_parts(

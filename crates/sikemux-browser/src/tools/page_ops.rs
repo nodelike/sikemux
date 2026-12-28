@@ -29,6 +29,8 @@ pub(super) async fn select_option(
 ) -> Result<Value, String> {
     let req_tab = requested_tab(params);
     let (tab_id, view) = target_tab(manager, agent_id, req_tab)?;
+    manager.guard_signing_in(&tab_id)?;
+    manager.drop_login_capture_for_agent_action(&tab_id);
     let raw_value = params
         .get("value")
         .or_else(|| params.get("option"))
@@ -127,6 +129,8 @@ pub(super) async fn download_asset(
 ) -> Result<Value, String> {
     let req_tab = requested_tab(params);
     let (tab_id, view) = target_tab(manager, agent_id, req_tab)?;
+    manager.guard_signing_in(&tab_id)?;
+    manager.drop_login_capture_for_agent_action(&tab_id);
     let raw_url = params
         .get("url")
         .and_then(Value::as_str)
@@ -257,7 +261,7 @@ return JSON.stringify({{
 /// on the tab already there. A call with no tab to work on would show an empty desk.
 pub(super) fn brings_the_desk_out(method: &str, has_a_tab: bool) -> bool {
     match method {
-        "browser.tab.close" | "browser.page" | BROWSER_PICTURE_METHOD => false,
+        "browser.tab.close" | "browser.page" | "browser.pdf" | BROWSER_PICTURE_METHOD => false,
         "browser.navigate" | "browser.drive" => true,
         _ => has_a_tab,
     }
@@ -375,7 +379,9 @@ pub(super) async fn step(
     params: &Value,
 ) -> Result<Value, String> {
     let (tab_id, view) = target_tab(manager, agent_id, tab_id)?;
+    manager.guard_signing_in(&tab_id)?;
     crate::person::leave_be(&tab_id)?;
+    manager.drop_login_capture_for_agent_action(&tab_id);
     let mut acting = super::ActingGuard::new(manager, agent_id);
     acting.mark_tab(Some(&tab_id));
     let started = Instant::now();
@@ -556,6 +562,7 @@ pub(crate) fn target_tab(
     tab_id: Option<&str>,
 ) -> Result<(String, Tab), String> {
     let (tab_id, view) = resolve_tab(manager, agent_id, tab_id)?;
+    manager.guard_signing_in(&tab_id)?;
     if let Some(stall) = manager.stalled(&tab_id) {
         return Err(stall.message().into());
     }

@@ -297,15 +297,19 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             check,
             watch: watch.clone(),
             mail: mail_watch.clone(),
+            external_request: None,
             webhook_filter: webhook_filter.clone(),
             stopped: None,
             set: Some(learned(core, Some(&agent_id))),
             held: Vec::new(),
+            held_prompts: Vec::new(),
             dropped: 0,
             from_github: false,
             timezone,
             cloud_id,
             scope_id,
+            wait_chaser: false,
+            remaining_fires: None,
         };
         state.triggers.push(trigger.clone());
         Ok(trigger)
@@ -479,15 +483,19 @@ pub(crate) async fn add_own(
             check: None,
             watch: None,
             mail: None,
+            external_request: None,
             webhook_filter: None,
             stopped: None,
             set: Some(learned(core, None)),
             held: Vec::new(),
+            held_prompts: Vec::new(),
             dropped: 0,
             from_github: false,
             timezone,
             cloud_id,
             scope_id,
+            wait_chaser: false,
+            remaining_fires: None,
         };
         state.triggers.push(trigger.clone());
         Ok(trigger)
@@ -504,6 +512,147 @@ pub(crate) async fn add_own(
     show(core, &trigger);
     cloud::sync_put_async(core, &trigger);
     Ok(trigger.line())
+}
+
+/// Schedules a bounded repeating chaser trigger for a [`sikemux_view::work::WorkWaitBarrier`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn schedule_wait_chaser(
+    core: &Core,
+    agent_id: &str,
+    work_project: &str,
+    work_id: u64,
+    title: String,
+    prompt: String,
+    remind_after_secs: u64,
+    max_reminders: u32,
+) -> Result<u64, String> {
+    if !(MIN_EVERY_SECONDS..=MAX_AHEAD_SECONDS).contains(&remind_after_secs) {
+        return Err(format!(
+            "remindAfterSecs must be between {MIN_EVERY_SECONDS} and {MAX_AHEAD_SECONDS}"
+        ));
+    }
+    if max_reminders == 0 {
+        return Err("maxReminders must be at least 1".to_owned());
+    }
+    let now = epoch_ms();
+    let title = own_title(Some(&title), &prompt);
+    let next_at = now.saturating_add(remind_after_secs.saturating_mul(1000));
+    let added = core.triggers().change(|state| {
+        let own = state
+            .triggers
+            .iter()
+            .filter(|trigger| trigger.prompts(agent_id))
+            .count();
+        if own >= MAX_PER_AGENT {
+            return Err(format!(
+                "It already has {MAX_PER_AGENT} triggers; remove one first"
+            ));
+        }
+        if state.triggers.len() >= MAX_TRIGGERS {
+            return Err(format!("This host already holds {MAX_TRIGGERS} triggers"));
+        }
+        state.next_id += 1;
+        let trigger = Trigger {
+            id: state.next_id,
+            agent_id: agent_id.to_owned(),
+            board: None,
+            work_project: Some(work_project.to_owned()),
+            work_id: Some(work_id),
+            title,
+            prompt,
+            when: TriggerWhen::Every {
+                seconds: remind_after_secs,
+            },
+            next_at: Some(next_at),
+            hook_id: None,
+            paused: None,
+            ci: None,
+            park: None,
+            rundeck: None,
+            check: None,
+            watch: None,
+            mail: None,
+            external_request: None,
+            webhook_filter: None,
+            stopped: None,
+            set: Some(learned(core, None)),
+            held: Vec::new(),
+            held_prompts: Vec::new(),
+            dropped: 0,
+            from_github: false,
+            timezone: Some(cloud::detect_local_iana_timezone()),
+            cloud_id: None,
+            scope_id: None,
+            wait_chaser: true,
+            remaining_fires: Some(max_reminders),
+        };
+        state.triggers.push(trigger.clone());
+        Ok(trigger)
+    })?;
+    show(core, &added);
+    Ok(added.id)
+}
+
+/// Validates that `trigger_id` exists, belongs to `folder`, and is not an internal wait chaser
+/// before attaching `trigger:<id>` to a `WorkWaitBarrier`.
+pub(crate) fn validate_barrier_trigger_ref(
+    core: &Core,
+    folder: &str,
+    trigger_id: u64,
+) -> Result<(), String> {
+    let project_ids: Vec<String> = (core.workspaces().projects().into_iter())
+        .filter(|project| project.path == std::path::Path::new(folder))
+        .map(|project| project.id)
+        .collect();
+    let project_agents: std::collections::HashSet<String> = core
+        .workspaces()
+        .agents()
+        .into_iter()
+        .filter(|agent| project_ids.contains(&agent.project))
+        .map(|agent| agent.id)
+        .collect();
+    let state = core.triggers().state.locked();
+    let Some(trigger) = state.triggers.iter().find(|t| t.id == trigger_id) else {
+        return Err(format!(
+            "Trigger #{trigger_id} was not found in this project"
+        ));
+    };
+    if trigger.wait_chaser {
+        return Err(format!(
+            "Trigger #{trigger_id} is an internal wait chaser and cannot be attached to a wait barrier"
+        ));
+    }
+    let belongs =
+        trigger.project_folder() == Some(folder) || project_agents.contains(&trigger.agent_id);
+    if !belongs {
+        return Err(format!(
+            "Trigger #{trigger_id} does not belong to this project"
+        ));
+    }
+    Ok(())
+}
+
+/// Cancels a list of trigger IDs (used when wait barriers settle, delegate, or exhaust reminders).
+pub(crate) fn cancel_ids(core: &Core, ids: &[u64]) {
+    if ids.is_empty() {
+        return;
+    }
+    let removed: Vec<Trigger> = core.triggers().change(|state| {
+        let mut gone = Vec::new();
+        state.triggers.retain(|trigger| {
+            if ids.contains(&trigger.id) {
+                gone.push(trigger.clone());
+                false
+            } else {
+                true
+            }
+        });
+        gone
+    });
+    for trigger in &removed {
+        unhook(core, trigger);
+        show(core, trigger);
+    }
 }
 
 fn own_title(given: Option<&str>, prompt: &str) -> String {
@@ -628,6 +777,11 @@ fn yours(trigger: &Trigger, agent_id: &str, project: &str) -> bool {
     }
 }
 
+#[cfg(test)]
+pub(super) fn yours_for_test(trigger: &Trigger, agent_id: &str, project: &str) -> bool {
+    yours(trigger, agent_id, project)
+}
+
 pub(crate) fn hold(core: &Arc<Core>, params: HoldTriggerParams) -> bool {
     let now = epoch_ms();
     let held = core.triggers().change(|state| {
@@ -674,6 +828,120 @@ pub(crate) fn for_playbook(core: &Core, project: &str) -> Vec<RunsAlone> {
 
 pub(crate) fn remove(core: &Arc<Core>, id: u64) -> bool {
     remove_where(core, |trigger| trigger.id == id).is_some()
+}
+
+/// Registers an active external magic approval link wait trigger bound to `agent_id`.
+pub(crate) fn add_external_request_watch(
+    core: &Arc<Core>,
+    agent_id: &str,
+    hook_id: &str,
+    watch: super::super::external_requests::ExternalRequestWatch,
+) -> Result<u64, String> {
+    let title = watch.wait_label();
+    let trigger = core.triggers().change(|state| {
+        let own = state
+            .triggers
+            .iter()
+            .filter(|trigger| trigger.prompts(agent_id))
+            .count();
+        if own >= MAX_PER_AGENT {
+            return Err(format!(
+                "This chat already has {MAX_PER_AGENT} triggers; remove one with trigger_remove first"
+            ));
+        }
+        if state.triggers.len() >= MAX_TRIGGERS {
+            return Err(format!(
+                "This host already holds {MAX_TRIGGERS} triggers, so it takes no more"
+            ));
+        }
+        state.next_id += 1;
+        // Never persist or expose the raw webhook secret URL in trigger listings/state;
+        // external request callbacks are dispatched internally by `hook_id`.
+        let trigger = Trigger {
+            id: state.next_id,
+            agent_id: agent_id.to_owned(),
+            board: None,
+            work_project: None,
+            work_id: None,
+            title,
+            prompt: "External magic approval link response received.".to_owned(),
+            when: TriggerWhen::Webhook {
+                url: format!("external_request:{}", watch.root_request_id),
+            },
+            next_at: None,
+            hook_id: Some(hook_id.to_owned()),
+            paused: None,
+            ci: None,
+            park: None,
+            rundeck: None,
+            check: None,
+            watch: None,
+            mail: None,
+            external_request: Some(watch),
+            webhook_filter: None,
+            stopped: None,
+            set: Some(learned(core, Some(agent_id))),
+            held: Vec::new(),
+            held_prompts: Vec::new(),
+            dropped: 0,
+            from_github: false,
+            timezone: None,
+            cloud_id: None,
+            scope_id: None,
+            wait_chaser: false,
+            remaining_fires: None,
+        };
+        state.triggers.push(trigger.clone());
+        Ok(trigger)
+    })?;
+    show(core, &trigger);
+    Ok(trigger.id)
+}
+
+/// Lists active external magic approval link watches visible to `agent_id` / `project`.
+pub(crate) fn list_external_requests(
+    core: &Core,
+    agent_id: &str,
+    project: &str,
+) -> Vec<(u64, super::super::external_requests::ExternalRequestWatch)> {
+    let state = core.triggers().state.locked();
+    state
+        .triggers
+        .iter()
+        .filter(|trigger| {
+            trigger.external_request.is_some()
+                && (yours(trigger, agent_id, project)
+                    || trigger
+                        .external_request
+                        .as_ref()
+                        .and_then(|w| w.work_project.as_deref())
+                        == Some(project))
+        })
+        .filter_map(|trigger| {
+            trigger
+                .external_request
+                .clone()
+                .map(|watch| (trigger.id, watch))
+        })
+        .collect()
+}
+
+/// Removes an active external magic approval link watch matching `request_id` (or its root id).
+pub(crate) fn remove_external_request_watch(
+    core: &Arc<Core>,
+    agent_id: &str,
+    project: &str,
+    request_id: &str,
+) -> Option<(u64, super::super::external_requests::ExternalRequestWatch)> {
+    let removed = remove_where(core, |trigger| {
+        let Some(watch) = trigger.external_request.as_ref() else {
+            return false;
+        };
+        let owned =
+            yours(trigger, agent_id, project) || watch.work_project.as_deref() == Some(project);
+        owned && (watch.request_id == request_id || watch.root_request_id == request_id)
+    })?;
+    removed.external_request.map(|watch| (removed.id, watch))
 }
 
 pub(super) fn remove_where(

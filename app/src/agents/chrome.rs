@@ -257,7 +257,8 @@ pub(super) fn out_of_sight(
 ) -> OutOfSight {
     let view = bench.rails.scroll.bounds();
     let mut unseen = OutOfSight::default();
-    if view.size.height <= px(0.) {
+    // Folded, Open's rows are not drawn, and where they last were no longer holds.
+    if view.size.height <= px(0.) || !super::shows(bench, super::OPEN) {
         return unseen;
     }
     let lead_of: HashMap<&str, &str> = (agents.iter())

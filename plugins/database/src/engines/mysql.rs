@@ -34,6 +34,7 @@ pub struct Session {
     /// The database named in the profile, where tables are looked for when no schema is named.
     database: String,
     alive: Arc<AtomicBool>,
+    read_only: bool,
 }
 
 /// MySQL's own words for a failure, without the driver's wrapping.
@@ -226,6 +227,7 @@ impl Session {
             opts,
             database: server.database.clone(),
             alive: Arc::new(AtomicBool::new(true)),
+            read_only,
         })
     }
 
@@ -292,18 +294,26 @@ impl Session {
             .await
             .map_err(|error| self.failed(&error))?;
         let unfinished = Unfinished::new(&self.alive);
-        connection
-            .query_drop(format!(
-                "{}; start transaction read only",
+        let setup_sql = if self.read_only {
+            format!("{}; start transaction read only", select_limit(limit))
+        } else {
+            format!(
+                "{}; set session transaction read only; start transaction read only",
                 select_limit(limit)
-            ))
+            )
+        };
+        connection
+            .query_drop(setup_sql)
             .await
             .map_err(|error| self.failed(&error))?;
         let outcome = self.run(&mut connection, sql, limit).await;
+        let reset_sql = if self.read_only {
+            "rollback; set session transaction read only; set sql_select_limit = default"
+        } else {
+            "rollback; set session transaction read write; set sql_select_limit = default"
+        };
         let rolled_back = connection
-            .query_drop(
-                "rollback; set session transaction read only; set sql_select_limit = default",
-            )
+            .query_drop(reset_sql)
             .await
             .map_err(|error| self.failed(&error));
         if rolled_back.is_ok() {

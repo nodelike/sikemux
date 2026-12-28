@@ -148,12 +148,15 @@ impl Triggers {
         }
     }
 
-    /// Removes all local and mirrored triggers bound to a revoked/archived org project.
+    /// Removes triggers bound to a replaced/revoked org project. When `preserve_local_triggers`
+    /// is true (e.g. in-place cross-org migration), local triggers keyed by `folder` stay intact
+    /// while old-org scoped triggers and cached org mirrors are removed.
     pub(crate) fn purge_org_project(
         &self,
         folder: &str,
         org_id: &str,
         org_project_id: &str,
+        preserve_local_triggers: bool,
     ) -> usize {
         let identity = sikemux_view::workspace::org_project_identity(org_id, org_project_id);
         let project_key = crate::server::shares::org_project_key(org_id, org_project_id);
@@ -161,7 +164,8 @@ impl Triggers {
         let removed = self.change(|saved| {
             let before = saved.triggers.len();
             saved.triggers.retain(|trigger| {
-                let matches_folder = !folder.is_empty()
+                let matches_folder = !preserve_local_triggers
+                    && !folder.is_empty()
                     && (trigger.board.as_deref() == Some(folder)
                         || trigger.work_project.as_deref() == Some(folder)
                         || trigger
@@ -240,7 +244,9 @@ impl Triggers {
         let mut count: u32 = 0;
         let mut next_at: Option<u64> = None;
         for trigger in &state.triggers {
-            if trigger.work_project.as_deref() == Some(project) && trigger.work_id == Some(work_id)
+            if !trigger.wait_chaser
+                && trigger.work_project.as_deref() == Some(project)
+                && trigger.work_id == Some(work_id)
             {
                 count = count.saturating_add(1);
                 if !trigger.rests() {
@@ -255,7 +261,9 @@ impl Triggers {
 
     pub(crate) fn for_work(&self, project: &str, work_id: u64) -> Vec<ChatTrigger> {
         self.shown_where(|trigger| {
-            trigger.work_project.as_deref() == Some(project) && trigger.work_id == Some(work_id)
+            !trigger.wait_chaser
+                && trigger.work_project.as_deref() == Some(project)
+                && trigger.work_id == Some(work_id)
         })
     }
 
@@ -263,7 +271,8 @@ impl Triggers {
         self.change(|state| {
             let mut paused: u32 = 0;
             for trigger in &mut state.triggers {
-                if trigger.work_project.as_deref() == Some(project)
+                if !trigger.wait_chaser
+                    && trigger.work_project.as_deref() == Some(project)
                     && trigger.work_id == Some(work_id)
                     && trigger.stopped.is_none()
                 {
@@ -588,7 +597,23 @@ impl Triggers {
                 return false;
             }
             let late = now.saturating_sub(due) > LATE_GRACE_MS;
-            let next = next_after(&trigger.when, due, now);
+            let budget_exhausted = match trigger.remaining_fires {
+                Some(0) => return false,
+                Some(1) => {
+                    trigger.remaining_fires = Some(0);
+                    true
+                }
+                Some(rem) => {
+                    trigger.remaining_fires = Some(rem - 1);
+                    false
+                }
+                None => false,
+            };
+            let next = if budget_exhausted {
+                None
+            } else {
+                next_after(&trigger.when, due, now)
+            };
             let last = next.is_none();
             if trigger.check.is_some() {
                 looking.push(trigger.id);

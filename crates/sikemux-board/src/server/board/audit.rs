@@ -51,6 +51,22 @@ impl Audits {
     pub(super) fn has_card(&self, id: u64) -> bool {
         self.runs.iter().any(|run| run.card == id)
     }
+
+    pub(super) fn fold(&mut self, mut other: Self, card: impl Fn(u64) -> u64) {
+        if self.every.is_none() {
+            self.every = other.every.take();
+            self.next_at = other.next_at.take();
+        }
+        for mut run in other.runs {
+            run.card = card(run.card);
+            self.runs.push(run);
+        }
+        self.runs.sort_by_key(|run| run.at);
+        if self.runs.len() > KEEP {
+            let over = self.runs.len() - KEEP;
+            self.runs.drain(..over);
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -182,10 +198,12 @@ async fn start(core: &Arc<Core>, project: &str) -> Result<(), String> {
             let settings = settings.unwrap_or_default();
             let (mut launch, launcher, notice) = super::launch_own(
                 &core,
+                Some(&project),
                 settings.launcher.as_deref(),
                 folder,
                 settings.provider.as_deref(),
                 settings.model.clone(),
+                None,
                 "in the board's Auto settings",
             )?;
             core.names().give(

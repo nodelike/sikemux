@@ -6,6 +6,7 @@ mod deliverables;
 mod html;
 mod lint;
 mod markdown_page;
+pub mod office;
 mod ooxml;
 mod share;
 mod storage;

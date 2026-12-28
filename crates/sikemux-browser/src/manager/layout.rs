@@ -749,6 +749,7 @@ impl BrowserManager {
         let agent_id = agent_id.to_owned();
         crate::spawn(async move {
             tokio::time::sleep(ACTING_LINGER).await;
+            manager.release_agent_input(&marks);
             let mut released_acting = false;
             let mut asleep_after_acting = Vec::new();
             if let Some(agent) = manager.agents.locked().get_mut(&agent_id) {

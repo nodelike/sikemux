@@ -173,7 +173,11 @@ impl Kept {
                                 existing.updated_at = existing.updated_at.max(legacy.updated_at);
                             } else if existing.work_intake == WorkIntakeMode::AskFirst
                                 && legacy.work_intake != WorkIntakeMode::AskFirst
-                                && matches!(existing.state, A2ATrustPosture::Allowed { .. })
+                                && matches!(
+                                    existing.state,
+                                    A2ATrustPosture::Allowed { level }
+                                        if level != A2ATrustLevel::PullOnly
+                                )
                             {
                                 existing.work_intake = legacy.work_intake;
                             }
@@ -208,7 +212,11 @@ impl Kept {
                         } else {
                             legacy.first_question
                         },
-                        work_intake: if matches!(state, A2ATrustPosture::Allowed { .. }) {
+                        work_intake: if matches!(
+                            state,
+                            A2ATrustPosture::Allowed { level }
+                                if level != A2ATrustLevel::PullOnly
+                        ) {
                             legacy.work_intake
                         } else {
                             WorkIntakeMode::AskFirst
@@ -408,10 +416,12 @@ impl Teammates {
             .values()
             .filter(|record| record.member == member && record_matches_org(record, org))
             .collect();
-        if matching
-            .iter()
-            .any(|record| !matches!(record.state, A2ATrustPosture::Allowed { .. }))
-        {
+        if matching.iter().any(|record| {
+            !matches!(
+                record.state,
+                A2ATrustPosture::Allowed { level } if level != A2ATrustLevel::PullOnly
+            )
+        }) {
             return WorkIntakeMode::AskFirst;
         }
         let record = kept
@@ -419,7 +429,12 @@ impl Teammates {
             .get(&trust_key(org, member))
             .or_else(|| matching.first().copied());
         record
-            .filter(|record| matches!(record.state, A2ATrustPosture::Allowed { .. }))
+            .filter(|record| {
+                matches!(
+                    record.state,
+                    A2ATrustPosture::Allowed { level } if level != A2ATrustLevel::PullOnly
+                )
+            })
             .map_or(WorkIntakeMode::AskFirst, |record| record.work_intake)
     }
 
@@ -449,10 +464,23 @@ impl Teammates {
             let Some(record) = kept.postures.get_mut(&key) else {
                 return Err("No teammate trust entry found for that member".into());
             };
-            if mode == WorkIntakeMode::AutoTriageChief
-                && !matches!(record.state, A2ATrustPosture::Allowed { .. })
-            {
-                return Err("Allow this teammate before enabling automatic @Chief triage.".into());
+            if mode == WorkIntakeMode::AutoTriageChief {
+                match record.state {
+                    A2ATrustPosture::Allowed {
+                        level: A2ATrustLevel::PullOnly,
+                    } => {
+                        return Err(
+                            "Upgrade this teammate above PullOnly before enabling automatic @Chief triage."
+                                .into(),
+                        );
+                    }
+                    A2ATrustPosture::Allowed { .. } => {}
+                    _ => {
+                        return Err(
+                            "Allow this teammate before enabling automatic @Chief triage.".into(),
+                        );
+                    }
+                }
             }
             record.work_intake = mode;
             let resolved = (record.org.clone(), record.member.clone());
@@ -1010,6 +1038,30 @@ pub(crate) fn org_allows_auto_triage(core: &Core, org: &str) -> bool {
     })
 }
 
+/// Effective work intake mode for `(org, member)` after clamping the teammate's trust posture
+/// by `org_policy.effective_a2a_max_trust()` and disabling `AutoTriageChief` under `PullOnly`.
+pub(crate) fn effective_work_intake(core: &Core, org: &str, member: &str) -> WorkIntakeMode {
+    let teammates = &core.harness().mailbox.asks.teammates;
+    if teammates.work_intake(org, member) != WorkIntakeMode::AutoTriageChief {
+        return WorkIntakeMode::AskFirst;
+    }
+    if !org_allows_auto_triage(core, org) {
+        return WorkIntakeMode::AskFirst;
+    }
+    let A2ATrustPosture::Allowed { level } = teammates.a2a_trust(org, member) else {
+        return WorkIntakeMode::AskFirst;
+    };
+    let effective_level = match super::yolo_policy::resolve_for_org(core, org) {
+        Some(policy) => level.min(ceiling_to_level(policy.effective_a2a_max_trust())),
+        None => level,
+    };
+    if effective_level == A2ATrustLevel::PullOnly {
+        WorkIntakeMode::AskFirst
+    } else {
+        WorkIntakeMode::AutoTriageChief
+    }
+}
+
 /// Compatibility shim for 0.2.0 / task-list views: exposes per-project Pause/Resume and unified
 /// teammate trust posture (passive cross-host `asks` history has been removed).
 pub(crate) fn of_project(core: &Core, folder: &str) -> Option<TeammateAsks> {
@@ -1051,7 +1103,11 @@ pub(crate) fn of_project(core: &Core, folder: &str) -> Option<TeammateAsks> {
                 first_question: record.first_message_preview,
                 ask_count: 0,
                 last_asked_at: None,
-                work_intake: if matches!(record.state, A2ATrustPosture::Allowed { .. }) {
+                work_intake: if org_auto_triage_allowed
+                    && matches!(
+                        record.state,
+                        A2ATrustPosture::Allowed { level } if level != A2ATrustLevel::PullOnly
+                    ) {
                     record.work_intake
                 } else {
                     WorkIntakeMode::AskFirst
@@ -1124,7 +1180,11 @@ pub(crate) fn all_teammates(core: &Core) -> Vec<TeammateTrust> {
                 first_question: record.first_message_preview,
                 ask_count: 0,
                 last_asked_at: None,
-                work_intake: if matches!(record.state, A2ATrustPosture::Allowed { .. }) {
+                work_intake: if org_auto_triage_allowed
+                    && matches!(
+                        record.state,
+                        A2ATrustPosture::Allowed { level } if level != A2ATrustLevel::PullOnly
+                    ) {
                     record.work_intake
                 } else {
                     WorkIntakeMode::AskFirst
@@ -1510,6 +1570,25 @@ pub(crate) async fn set_trust(
                         return Err(
                             "Your organization policy does not allow automatic @Chief triage for teammate work requests."
                                 .into(),
+                        );
+                    }
+                    // Explicit owner opt-in to AutoTriageChief under an org policy permitting
+                    // DirectChief upgrades a legacy PullOnly posture to DirectChief.
+                    if matches!(
+                        asks.teammates.a2a_trust(org_id, &params.member),
+                        A2ATrustPosture::Allowed {
+                            level: A2ATrustLevel::PullOnly
+                        }
+                    ) {
+                        asks.teammates.set_a2a_trust(
+                            org_id,
+                            &params.member,
+                            Some(org_id),
+                            params.name.as_deref(),
+                            A2ATrustPosture::Allowed {
+                                level: A2ATrustLevel::DirectChief,
+                            },
+                            epoch_ms(),
                         );
                     }
                 }
@@ -2030,6 +2109,15 @@ mod tests {
                     "state": { "status": "allowed", "level": "direct_worker" },
                     "updatedAt": 210,
                     "workIntake": "autoTriageChief"
+                },
+                "org-1|mem-active-intake": {
+                    "scopeId": "org-1",
+                    "org": "org-1",
+                    "member": "mem-active-intake",
+                    "name": "Active Ava",
+                    "state": { "status": "allowed", "level": "direct_chief" },
+                    "updatedAt": 220,
+                    "workIntake": "autoTriageChief"
                 }
             }
         });
@@ -2065,8 +2153,7 @@ mod tests {
             WorkIntakeMode::AskFirst
         );
 
-        // Non-conflicting legacy Allowed + AutoTriageChief migrates cleanly to Manual + AutoTriageChief,
-        // and revoking resets work_intake back to AskFirst.
+        // Standalone legacy Allowed migrates to PullOnly and fails closed on AutoTriageChief (P1-4).
         assert_eq!(
             teammates.posture("org-1", "mem-intake"),
             A2ATrustPosture::Allowed {
@@ -2075,18 +2162,31 @@ mod tests {
         );
         assert_eq!(
             teammates.work_intake("org-1", "mem-intake"),
+            WorkIntakeMode::AskFirst
+        );
+
+        // Non-conflicting DirectChief + AutoTriageChief preserves AutoTriageChief,
+        // and revoking resets work_intake back to AskFirst.
+        assert_eq!(
+            teammates.posture("org-1", "mem-active-intake"),
+            A2ATrustPosture::Allowed {
+                level: A2ATrustLevel::DirectChief
+            }
+        );
+        assert_eq!(
+            teammates.work_intake("org-1", "mem-active-intake"),
             WorkIntakeMode::AutoTriageChief
         );
         teammates.set_a2a_trust(
             "org-1",
-            "mem-intake",
+            "mem-active-intake",
             Some("org-1"),
             None,
             A2ATrustPosture::Revoked,
             500,
         );
         assert_eq!(
-            teammates.work_intake("org-1", "mem-intake"),
+            teammates.work_intake("org-1", "mem-active-intake"),
             WorkIntakeMode::AskFirst
         );
     }

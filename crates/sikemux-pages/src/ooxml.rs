@@ -2,7 +2,7 @@
 //! and ODS files, plus PPTX speaker-note stripping for public shares.
 
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -17,6 +17,9 @@ const LFH_SIG: [u8; 4] = [0x50, 0x4b, 0x03, 0x04];
 const MAX_EOCD_SCAN: u64 = 66 * 1024;
 const MAX_CD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_XML_BYTES: usize = 2 * 1024 * 1024;
+const MAX_ZIP_ENTRIES: usize = 4_096;
+const MAX_ARCHIVE_INFLATED_BYTES: usize = 64 * 1024 * 1024;
+const MAX_RAW_ENTRY_BYTES: usize = 128 * 1024 * 1024;
 
 static XLSX_SHEET_TAG: LazyLock<Regex> = LazyLock::new(|| {
     #[expect(clippy::expect_used, reason = "constant regex")]
@@ -70,10 +73,14 @@ struct ZipEntry {
     comment: Vec<u8>,
 }
 
-struct ZipReader {
-    file: BufReader<File>,
+pub(crate) struct ZipArchive<R: Read + Seek> {
+    file: R,
+    file_len: u64,
+    total_inflated: usize,
     entries: Vec<ZipEntry>,
 }
+
+type ZipReader = ZipArchive<BufReader<File>>;
 
 fn read_u16(buf: &[u8], at: usize) -> Option<u16> {
     let bytes: [u8; 2] = buf.get(at..at + 2)?.try_into().ok()?;
@@ -85,17 +92,28 @@ fn read_u32(buf: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes))
 }
 
-impl ZipReader {
-    fn open(path: &Path) -> Result<Self, String> {
+impl ZipArchive<BufReader<File>> {
+    pub(crate) fn open(path: &Path) -> Result<Self, String> {
         let file = File::open(path).map_err(|error| format!("could not open archive: {error}"))?;
         let file_len = file
             .metadata()
             .map_err(|error| format!("could not stat archive: {error}"))?
             .len();
+        Self::from_reader(BufReader::new(file), file_len)
+    }
+}
+
+impl<'a> ZipArchive<Cursor<&'a [u8]>> {
+    pub(crate) fn from_bytes(bytes: &'a [u8]) -> Result<Self, String> {
+        Self::from_reader(Cursor::new(bytes), bytes.len() as u64)
+    }
+}
+
+impl<R: Read + Seek> ZipArchive<R> {
+    fn from_reader(mut reader: R, file_len: u64) -> Result<Self, String> {
         if file_len < 22 {
             return Err("file is too small to be a ZIP archive".into());
         }
-        let mut reader = BufReader::new(file);
         let scan_len = file_len.min(MAX_EOCD_SCAN) as usize;
         reader
             .seek(SeekFrom::Start(file_len - scan_len as u64))
@@ -125,6 +143,11 @@ impl ZipReader {
         let cd_offset = read_u32(&tail, pos + 16).ok_or("truncated EOCD")?;
         if entry_count == u16::MAX || cd_size == u32::MAX || cd_offset == u32::MAX {
             return Err("ZIP64 archives are not supported".into());
+        }
+        if (entry_count as usize) > MAX_ZIP_ENTRIES {
+            return Err(format!(
+                "ZIP archive exceeds entry limit ({entry_count} > {MAX_ZIP_ENTRIES})"
+            ));
         }
         if (cd_size as usize) > MAX_CD_BYTES
             || (cd_offset as u64).saturating_add(cd_size as u64) > file_len
@@ -204,13 +227,23 @@ impl ZipReader {
         }
         Ok(Self {
             file: reader,
+            file_len,
+            total_inflated: 0,
             entries,
         })
     }
 
-    fn read_raw_entry(&mut self, entry: &ZipEntry) -> Result<(Vec<u8>, Vec<u8>), String> {
+    fn read_raw_entry(
+        &mut self,
+        entry: &ZipEntry,
+        max_compressed: usize,
+    ) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let lfh_offset = entry.local_header_offset as u64;
+        if lfh_offset.saturating_add(30) > self.file_len {
+            return Err("ZIP local file header out of bounds".into());
+        }
         self.file
-            .seek(SeekFrom::Start(entry.local_header_offset as u64))
+            .seek(SeekFrom::Start(lfh_offset))
             .map_err(|error| error.to_string())?;
         let mut header = [0u8; 30];
         self.file
@@ -221,16 +254,39 @@ impl ZipReader {
         }
         let name_len = read_u16(&header, 26).ok_or("truncated LFH")? as usize;
         let extra_len = read_u16(&header, 28).ok_or("truncated LFH")? as usize;
+        let compressed_len = entry.compressed_size as usize;
+        let data_offset = lfh_offset
+            .checked_add(30)
+            .and_then(|offset| offset.checked_add(name_len as u64))
+            .and_then(|offset| offset.checked_add(extra_len as u64))
+            .ok_or("ZIP local header offset overflow")?;
+        let data_end = data_offset
+            .checked_add(entry.compressed_size as u64)
+            .ok_or("ZIP entry size overflow")?;
+        if data_end > self.file_len {
+            return Err("ZIP entry compressed size exceeds archive bounds".into());
+        }
+        if compressed_len > max_compressed {
+            return Err("ZIP entry compressed size exceeds inspection limit".into());
+        }
         self.file
             .seek(SeekFrom::Current(name_len as i64))
             .map_err(|error| error.to_string())?;
-        let mut local_extra = vec![0u8; extra_len];
+        let mut local_extra = Vec::new();
         if extra_len > 0 {
+            local_extra
+                .try_reserve_exact(extra_len)
+                .map_err(|_| "ZIP extra allocation exceeded memory limit".to_owned())?;
+            local_extra.resize(extra_len, 0);
             self.file
                 .read_exact(&mut local_extra)
                 .map_err(|error| error.to_string())?;
         }
-        let mut compressed = vec![0u8; entry.compressed_size as usize];
+        let mut compressed = Vec::new();
+        compressed
+            .try_reserve_exact(compressed_len)
+            .map_err(|_| "ZIP entry allocation exceeded memory limit".to_owned())?;
+        compressed.resize(compressed_len, 0);
         self.file
             .read_exact(&mut compressed)
             .map_err(|error| error.to_string())?;
@@ -238,36 +294,182 @@ impl ZipReader {
     }
 
     fn read_decompressed(&mut self, entry: &ZipEntry, max_bytes: usize) -> Result<Vec<u8>, String> {
-        if (entry.uncompressed_size as usize) > max_bytes {
+        let remaining = MAX_ARCHIVE_INFLATED_BYTES.saturating_sub(self.total_inflated);
+        let effective_max = max_bytes.min(remaining);
+        if effective_max == 0 || (entry.uncompressed_size as usize) > effective_max {
             return Err("entry exceeds inspection limit".into());
         }
-        let (_, compressed) = self.read_raw_entry(entry)?;
-        match entry.method {
-            0 => Ok(compressed),
+        let max_compressed = match entry.method {
+            0 => effective_max,
+            8 => effective_max.saturating_add(64 * 1024),
+            other => return Err(format!("unsupported ZIP compression method {other}")),
+        };
+        let (_, compressed) = self.read_raw_entry(entry, max_compressed)?;
+        let out = match entry.method {
+            0 => compressed,
             8 => {
                 let mut decoder = DeflateDecoder::new(compressed.as_slice());
-                let mut out = Vec::with_capacity((entry.uncompressed_size as usize).min(max_bytes));
+                let mut out = Vec::new();
+                let prealloc = (entry.uncompressed_size as usize)
+                    .min(effective_max)
+                    .min(1024 * 1024);
+                let _ = out.try_reserve(prealloc);
                 decoder
                     .by_ref()
-                    .take((max_bytes as u64) + 1)
+                    .take((effective_max as u64) + 1)
                     .read_to_end(&mut out)
                     .map_err(|error| format!("could not inflate ZIP entry: {error}"))?;
-                if out.len() > max_bytes {
+                if out.len() > effective_max {
                     return Err("entry exceeds inspection limit".into());
                 }
-                Ok(out)
+                out
             }
-            other => Err(format!("unsupported ZIP compression method {other}")),
-        }
+            other => return Err(format!("unsupported ZIP compression method {other}")),
+        };
+        self.total_inflated = self.total_inflated.saturating_add(out.len());
+        Ok(out)
+    }
+
+    pub(crate) fn read_entry(
+        &mut self,
+        name: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let Some(entry) = self
+            .entries
+            .iter()
+            .find(|entry| entry.name.eq_ignore_ascii_case(name))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        self.read_decompressed(&entry, max_bytes).map(Some)
+    }
+
+    pub(crate) fn read_entry_required(
+        &mut self,
+        name: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, String> {
+        self.read_entry(name, max_bytes)?
+            .ok_or_else(|| format!("archive is missing required entry '{name}'"))
     }
 
     fn read_entry_by_name(&mut self, name: &str, max_bytes: usize) -> Option<Vec<u8>> {
-        let entry = self
-            .entries
-            .iter()
-            .find(|entry| entry.name.eq_ignore_ascii_case(name))?
-            .clone();
-        self.read_decompressed(&entry, max_bytes).ok()
+        self.read_entry(name, max_bytes).ok().flatten()
+    }
+}
+
+pub(crate) fn escape_xml(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if c == '\t' || c == '\n' || c == '\r' || c >= ' ' => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+pub(crate) struct ZipBuilder {
+    entries: Vec<(String, Vec<u8>)>,
+}
+
+impl ZipBuilder {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    pub(crate) fn add_entry(&mut self, name: impl Into<String>, data: Vec<u8>) {
+        self.entries.push((name.into(), data));
+    }
+
+    pub(crate) fn finish_bytes(self) -> Result<Vec<u8>, String> {
+        let mut out: Vec<u8> = Vec::new();
+        let mut central: Vec<(String, u32, u32, u32, u16, u32)> =
+            Vec::with_capacity(self.entries.len());
+
+        for (name, plain) in self.entries {
+            let local_offset = u32::try_from(out.len()).map_err(|_| "ZIP archive exceeds 4 GiB")?;
+            let crc = crc32_of(&plain);
+            let uncompressed_len =
+                u32::try_from(plain.len()).map_err(|_| "ZIP entry exceeds 4 GiB")?;
+            let deflated = deflate_bytes(&plain)?;
+            let (method, payload): (u16, &[u8]) = if deflated.len() < plain.len() {
+                (8, &deflated)
+            } else {
+                (0, &plain)
+            };
+            let compressed_len =
+                u32::try_from(payload.len()).map_err(|_| "ZIP entry exceeds 4 GiB")?;
+            let name_bytes = name.as_bytes();
+            let name_len =
+                u16::try_from(name_bytes.len()).map_err(|_| "ZIP entry name too long")?;
+
+            let mut lfh = [0u8; 30];
+            lfh[0..4].copy_from_slice(&LFH_SIG);
+            lfh[4..6].copy_from_slice(&20u16.to_le_bytes());
+            lfh[6..8].copy_from_slice(&0x0800u16.to_le_bytes());
+            lfh[8..10].copy_from_slice(&method.to_le_bytes());
+            lfh[14..18].copy_from_slice(&crc.to_le_bytes());
+            lfh[18..22].copy_from_slice(&compressed_len.to_le_bytes());
+            lfh[22..26].copy_from_slice(&uncompressed_len.to_le_bytes());
+            lfh[26..28].copy_from_slice(&name_len.to_le_bytes());
+
+            out.extend_from_slice(&lfh);
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(payload);
+
+            central.push((
+                name,
+                crc,
+                compressed_len,
+                uncompressed_len,
+                method,
+                local_offset,
+            ));
+        }
+
+        let cd_offset = u32::try_from(out.len()).map_err(|_| "ZIP archive exceeds 4 GiB")?;
+        let cd_start = out.len();
+        let total_entries = u16::try_from(central.len()).map_err(|_| "too many ZIP entries")?;
+        for (name, crc, compressed_len, uncompressed_len, method, local_offset) in &central {
+            let name_bytes = name.as_bytes();
+            let name_len =
+                u16::try_from(name_bytes.len()).map_err(|_| "ZIP entry name too long")?;
+            let mut cdh = [0u8; 46];
+            cdh[0..4].copy_from_slice(&CD_SIG);
+            cdh[4..6].copy_from_slice(&20u16.to_le_bytes());
+            cdh[6..8].copy_from_slice(&20u16.to_le_bytes());
+            cdh[8..10].copy_from_slice(&0x0800u16.to_le_bytes());
+            cdh[10..12].copy_from_slice(&method.to_le_bytes());
+            cdh[16..20].copy_from_slice(&crc.to_le_bytes());
+            cdh[20..24].copy_from_slice(&compressed_len.to_le_bytes());
+            cdh[24..28].copy_from_slice(&uncompressed_len.to_le_bytes());
+            cdh[28..30].copy_from_slice(&name_len.to_le_bytes());
+            cdh[42..46].copy_from_slice(&local_offset.to_le_bytes());
+
+            out.extend_from_slice(&cdh);
+            out.extend_from_slice(name_bytes);
+        }
+
+        let cd_size = u32::try_from(out.len().saturating_sub(cd_start))
+            .map_err(|_| "central directory too large")?;
+        let mut eocd = [0u8; 22];
+        eocd[0..4].copy_from_slice(&EOCD_SIG);
+        eocd[8..10].copy_from_slice(&total_entries.to_le_bytes());
+        eocd[10..12].copy_from_slice(&total_entries.to_le_bytes());
+        eocd[12..16].copy_from_slice(&cd_size.to_le_bytes());
+        eocd[16..20].copy_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&eocd);
+        Ok(out)
     }
 }
 
@@ -463,7 +665,7 @@ pub fn strip_pptx_speaker_notes(src: &Path, dst: &Path) -> Result<bool, String> 
                 u32::try_from(new_plain.len()).map_err(|_| "sanitized entry too large")?;
             (Vec::new(), new_compressed)
         } else {
-            let (local_extra, raw) = zip.read_raw_entry(&entry)?;
+            let (local_extra, raw) = zip.read_raw_entry(&entry, MAX_RAW_ENTRY_BYTES)?;
             // Clear data-descriptor flag because we write exact CRC32 and sizes directly in LFH.
             entry.flags &= !0x0008;
             (local_extra, raw)

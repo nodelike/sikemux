@@ -691,6 +691,26 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
             "scope must be one of all, project, space, personal, org (got {scope})"
         ));
     }
+    let external_chat = core.space().taint().external_chat(&agent);
+    let a2a_project_only = if let Some(ext_taint) = external_chat.as_ref() {
+        if !crate::server::peer_a2a::is_verified_same_org_a2a_consult(core, ext_taint)
+            || !crate::server::space::taint::is_folder_within(&project, &ext_taint.bound_folder)
+        {
+            return Err(
+                "Blocked by external A2A ChatTaint sandbox: `memory.list` is hard-blocked outside verified same-org bound-project consults."
+                    .into(),
+            );
+        }
+        if !matches!(scope, "all" | "project") {
+            return Err(format!(
+                "Blocked by external A2A ChatTaint sandbox: `memory.list` scope `{scope}` is hard-blocked during external peer turns; only bound-project memory is permitted."
+            ));
+        }
+        true
+    } else {
+        false
+    };
+    let effective_scope = if a2a_project_only { "project" } else { scope };
     let pinned_only = request
         .params
         .get("pinned")
@@ -731,7 +751,7 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
             .collect(),
         None => HashMap::new(),
     };
-    let matches_scope = |store: Store| match scope {
+    let matches_scope = |store: Store| match effective_scope {
         "project" => store == Store::Project,
         "space" => store == Store::Space,
         "personal" => store == Store::Personal,
@@ -742,7 +762,7 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
     let want_rules = matches!(kind, "all" | "rules");
     let want_knowledge = matches!(kind, "all" | "knowledge");
     let want_decisions = matches!(kind, "all" | "decisions");
-    let want_goal = matches!(kind, "all" | "goal") && matches!(scope, "all" | "project");
+    let want_goal = matches!(kind, "all" | "goal") && matches!(effective_scope, "all" | "project");
 
     let mut listed = serde_json::Map::new();
     let mut totals = serde_json::Map::new();
@@ -791,6 +811,33 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
             if !matches_scope(held.store) {
                 continue;
             }
+            let summary_egress_policy = if core.space().summary_egress().has_any_summary_only()
+                || core.space().summary_egress().fail_closed_reason().is_some()
+            {
+                let mut check_scopes = vec![held.key.clone()];
+                if held.store == Store::Org {
+                    if let Some(shared) = state.org_shared_for_key(&project, &held.key) {
+                        let canonical = crate::server::space::taint::canonical_org_key(&shared.org);
+                        check_scopes.push(format!("org:{canonical}"));
+                    }
+                }
+                if core.space().summary_egress().fail_closed_reason().is_some() {
+                    Some(
+                        crate::server::space::summary_egress::ScopeEgressPolicy::summary_only_default(
+                            held.key.clone(),
+                        ),
+                    )
+                } else {
+                    core.space()
+                        .summary_egress()
+                        .effective_for_scopes(&check_scopes)
+                }
+            } else {
+                None
+            };
+            if summary_egress_policy.is_some() {
+                core.space().taint().mark_summary_only(&agent, &held.key);
+            }
             let scope_name = match held.store {
                 Store::Project => "project",
                 Store::Space => "space",
@@ -834,6 +881,9 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
                             continue;
                         }
                     }
+                    if a2a_project_only && rule.sensitive {
+                        continue;
+                    }
                     if held.store == Store::Personal && hide_personal_sensitive && rule.sensitive {
                         continue;
                     }
@@ -850,7 +900,14 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     {
                         continue;
                     }
-                    let (shown_text, text_clipped) = preview_field(&rule.text, full_body);
+                    let gated_text = gate_memory_list_text(
+                        core,
+                        &agent,
+                        &held.key,
+                        summary_egress_policy.as_ref(),
+                        &rule.text,
+                    );
+                    let (shown_text, text_clipped) = preview_field(&gated_text, full_body);
                     any_clipped |= text_clipped;
                     let mut entry = serde_json::Map::new();
                     entry.insert("id".into(), json!(rule.id));
@@ -890,6 +947,9 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
                             continue;
                         }
                     }
+                    if a2a_project_only && apart.rule.sensitive {
+                        continue;
+                    }
                     if held.store == Store::Personal
                         && hide_personal_sensitive
                         && apart.rule.sensitive
@@ -899,7 +959,15 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     if !matches_query(query_ref, &[&apart.rule.text]) {
                         continue;
                     }
-                    set_aside_raw.push((apart.clone(), entry_taint(apart.rule.sensitive)));
+                    let mut gated_apart = apart.clone();
+                    gated_apart.rule.text = gate_memory_list_text(
+                        core,
+                        &agent,
+                        &held.key,
+                        summary_egress_policy.as_ref(),
+                        &apart.rule.text,
+                    );
+                    set_aside_raw.push((gated_apart, entry_taint(apart.rule.sensitive)));
                 }
             }
             if want_knowledge {
@@ -908,6 +976,9 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
                         if known.id != wanted_id {
                             continue;
                         }
+                    }
+                    if a2a_project_only && known.sensitive {
+                        continue;
                     }
                     if held.store == Store::Personal && hide_personal_sensitive && known.sensitive {
                         continue;
@@ -948,7 +1019,14 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
                         Stale::Disputed { why, by } => format!("{} said: {why}", said_by(by)),
                         Stale::CodeChanged { .. } => anchor::stale_reason(stale),
                     });
-                    let (shown_text, text_clipped) = preview_field(&known.text, full_body);
+                    let gated_text = gate_memory_list_text(
+                        core,
+                        &agent,
+                        &held.key,
+                        summary_egress_policy.as_ref(),
+                        &known.text,
+                    );
+                    let (shown_text, text_clipped) = preview_field(&gated_text, full_body);
                     any_clipped |= text_clipped;
                     let mut entry = serde_json::Map::new();
                     entry.insert("id".into(), json!(known.id));
@@ -1056,16 +1134,41 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
 
     if want_decisions {
         let mut seen_ids = std::collections::HashSet::new();
-        let mut scoped_decisions: Vec<(Store, sikemux_view::slice::Decision)> =
+        let mut scoped_decisions: Vec<(Store, sikemux_view::slice::Decision)> = if a2a_project_only
+        {
+            super::spec::own_standing_decisions(core, &project)
+                .into_iter()
+                .filter(|d| {
+                    crate::server::space::taint::detect_secret_category(&d.text).is_none()
+                        && d.why.as_deref().is_none_or(|why| {
+                            crate::server::space::taint::detect_secret_category(why).is_none()
+                        })
+                })
+                .inspect(|d| {
+                    seen_ids.insert(d.id);
+                })
+                .map(|d| (Store::Project, d))
+                .collect()
+        } else {
             super::spec::standing_decisions_with_scope(core, &project)
                 .into_iter()
                 .filter(|(store, _)| matches_scope(*store))
                 .inspect(|(_, d)| {
                     seen_ids.insert(d.id);
                 })
-                .collect();
+                .collect()
+        };
         if matches_scope(Store::Project) {
             for decision in goal::standing(core, &project) {
+                if a2a_project_only
+                    && (crate::server::space::taint::detect_secret_category(&decision.text)
+                        .is_some()
+                        || decision.why.as_deref().is_some_and(|why| {
+                            crate::server::space::taint::detect_secret_category(why).is_some()
+                        }))
+                {
+                    continue;
+                }
                 if seen_ids.insert(decision.id) {
                     scoped_decisions.push((Store::Project, decision));
                 }
@@ -1095,7 +1198,15 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     Store::Personal => "personal",
                     Store::Org => "org",
                 };
-                let (shown_text, text_clipped) = preview_field(&decision.text, full_body);
+                let decision_policy = summary_egress_policy_for_store(core, &project, store);
+                let gated_text = gate_memory_list_text(
+                    core,
+                    &agent,
+                    &project,
+                    decision_policy.as_ref(),
+                    &decision.text,
+                );
+                let (shown_text, text_clipped) = preview_field(&gated_text, full_body);
                 let mut entry_clipped = text_clipped;
                 let mut entry = serde_json::Map::new();
                 entry.insert("id".into(), json!(decision.id));
@@ -1105,7 +1216,14 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
                 }
                 entry.insert("text".into(), json!(shown_text));
                 if let Some(why) = decision.why {
-                    let (shown_why, why_clipped) = preview_field(&why, full_body);
+                    let gated_why = gate_memory_list_text(
+                        core,
+                        &agent,
+                        &project,
+                        decision_policy.as_ref(),
+                        &why,
+                    );
+                    let (shown_why, why_clipped) = preview_field(&gated_why, full_body);
                     entry_clipped |= why_clipped;
                     entry.insert("why".into(), json!(shown_why));
                 }
@@ -1155,13 +1273,32 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
     }
 
     if want_goal {
-        if let Some(goal) = board::goal_of(core, &agent) {
+        if let Some(goal) = board::goal_of(core, &agent).filter(|goal| {
+            external_chat.as_ref().is_none_or(|ext_taint| {
+                crate::server::space::taint::is_folder_within(
+                    &goal.project,
+                    &ext_taint.bound_folder,
+                )
+            })
+        }) {
+            let goal_policy = summary_egress_policy_for_store(core, &project, Store::Project);
             let mut rules: Vec<Value> = goal::rules(core, &goal)
                 .into_iter()
+                .filter(|rule| {
+                    !a2a_project_only
+                        || crate::server::space::taint::detect_secret_category(&rule.text).is_none()
+                })
                 .filter(|rule| target_id.is_none_or(|wanted_id| rule.id == wanted_id))
                 .filter(|rule| matches_query(query_ref, &[&rule.text]))
                 .map(|rule| {
-                    let (shown_text, text_clipped) = preview_field(&rule.text, full_body);
+                    let gated_text = gate_memory_list_text(
+                        core,
+                        &agent,
+                        &project,
+                        goal_policy.as_ref(),
+                        &rule.text,
+                    );
+                    let (shown_text, text_clipped) = preview_field(&gated_text, full_body);
                     any_clipped |= text_clipped;
                     let mut entry = serde_json::Map::new();
                     entry.insert("id".into(), json!(rule.id));
@@ -1213,3 +1350,77 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
 
 pub(super) const BRING_BACK: &str =
     "memory_update with only a set-aside rule's id brings it back, when the person asks for it";
+
+fn summary_egress_policy_for_store(
+    core: &Core,
+    project: &str,
+    store: Store,
+) -> Option<crate::server::space::summary_egress::ScopeEgressPolicy> {
+    let egress = core.space().summary_egress();
+    if egress.fail_closed_reason().is_some() {
+        return Some(
+            crate::server::space::summary_egress::ScopeEgressPolicy::summary_only_default(
+                project.to_owned(),
+            ),
+        );
+    }
+    if !egress.has_any_summary_only() {
+        return None;
+    }
+    let state = core.memory().state.locked();
+    let mut keys = Vec::new();
+    match store {
+        Store::Project => keys.push(project.to_owned()),
+        Store::Personal => keys.push(super::PERSONAL.to_owned()),
+        Store::Space => {
+            if let Some(sid) = state.space_id_of(project) {
+                keys.push(format!("{}{sid}", super::SPACE_PREFIX));
+                if let Some(Some(org)) = state.space_orgs.get(sid) {
+                    let canonical = crate::server::space::taint::canonical_org_key(org);
+                    keys.push(format!("org:{canonical}"));
+                }
+            }
+        }
+        Store::Org => {
+            for shared in state.org_shared(project) {
+                let canonical = crate::server::space::taint::canonical_org_key(&shared.org);
+                keys.push(format!("org:{canonical}"));
+                keys.push(shared.org.clone());
+            }
+        }
+    }
+    drop(state);
+    egress.effective_for_scopes(&keys)
+}
+
+fn gate_memory_list_text(
+    core: &Core,
+    agent_id: &str,
+    scope_key: &str,
+    policy: Option<&crate::server::space::summary_egress::ScopeEgressPolicy>,
+    raw_text: &str,
+) -> String {
+    let Some(policy) = policy else {
+        return raw_text.to_owned();
+    };
+    core.space()
+        .taint()
+        .mark_summary_only_with_excerpt(agent_id, scope_key, Some(raw_text));
+    let mut entry_policy = policy.clone();
+    entry_policy.require_attribution = false;
+    let report = crate::server::space::summary_egress::enforce(
+        &crate::server::space::summary_egress::SummaryEgressRequest {
+            text: raw_text,
+            mode: crate::server::space::summary_egress::SummaryEgressMode::SanitizeToSummary,
+            policy: entry_policy,
+            source_refs: Vec::new(),
+            raw_source_excerpts: Vec::new(),
+            project_root: None,
+        },
+    );
+    if !report.allowed {
+        "[omitted by SummaryOnlyEgressGate: restricted payload]".to_owned()
+    } else {
+        report.sanitized_text
+    }
+}

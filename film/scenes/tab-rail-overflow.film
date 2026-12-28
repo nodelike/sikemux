@@ -1,0 +1,24 @@
+# The tab rail in a short window: the open rows scroll above Recent folded at the foot, and
+# opening Recent brings it into view.
+stage 1440 560
+window 1440 560
+prefer themeId aura-noir
+project storefront shop
+project notes shop
+saved here "Check the overnight orders"
+saved here "Refund flow for split orders"
+saved here "Backfill the orders table"
+saved here "Slow orders query on checkout"
+saved here "Tidy the product image sizes"
+saved here "Draft the holiday banner copy"
+settle 5
+click "storefront"
+settle 3
+move 700,400 0.2
+settle 1
+snap tab-rail-overflow
+click "Recent"
+settle 2
+move 700,400 0.2
+settle 1
+snap tab-rail-overflow-recent-open

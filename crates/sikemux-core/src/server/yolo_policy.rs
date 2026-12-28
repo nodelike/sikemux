@@ -7,7 +7,7 @@ use sikemux_drivers::policy::{
     self, A2ATrustCeiling, ActionScope, AutoModePolicy, EgressMode, InsightSharingLevel,
     OrgAutonomyPolicy, PolicyIntegrityFailure, ShellRiskCap, YoloDecision, YoloMode,
 };
-use sikemux_view::org_catalog::ProjectExecutionPolicy;
+use sikemux_view::org_catalog::{OrgSyncState, ProjectExecutionPolicy};
 use sikemux_wire::protocol::PermissionMode;
 
 use super::account::PolicyVerification;
@@ -267,20 +267,99 @@ pub(crate) fn effective_insight_sharing(core: &Core) -> InsightSharingLevel {
     host_org_insight_sharing(core).unwrap_or(InsightSharingLevel::LocalOnly)
 }
 
+fn resolve_org_id_for_project_or_cwd(
+    core: &Core,
+    project_key: Option<&str>,
+    cwd: &Path,
+) -> Option<String> {
+    if let Some(project) = project_key.and_then(|key| core.workspaces().project_by_path_or_id(key))
+    {
+        if let Some(link) = project.org_project.as_ref().filter(|link| link.is_active()) {
+            if shares::active(core, &link.org_id) {
+                return Some(link.org_id.clone());
+            }
+        }
+        if let Some(org_id) = shares::project_org(core, &project.path) {
+            return Some(org_id);
+        }
+        if let Some(space_id) = project.space.as_deref() {
+            if let Some(org_id) = core
+                .workspaces()
+                .spaces()
+                .into_iter()
+                .find(|space| space.id == space_id)
+                .and_then(|space| space.org_id)
+            {
+                if shares::active(core, &org_id) {
+                    return Some(org_id);
+                }
+            }
+        }
+    }
+    resolve_org_id_for_cwd(core, cwd)
+}
+
 /// Resolves the active org autonomy policy for `cwd`, or `None` for solo/personal projects.
 pub(crate) fn resolve_for_cwd(core: &Core, cwd: &Path) -> Option<OrgAutonomyPolicy> {
+    resolve_for_project_or_cwd(core, None, cwd)
+}
+
+/// Resolves the active org autonomy policy for `project_key` (path or canonical project ID) first,
+/// falling back to `cwd`.
+pub(crate) fn resolve_for_project_or_cwd(
+    core: &Core,
+    project_key: Option<&str>,
+    cwd: &Path,
+) -> Option<OrgAutonomyPolicy> {
     if let Some(override_policy) = env_policy_override() {
         return Some(override_policy);
     }
-    let org_id = resolve_org_id_for_cwd(core, cwd)?;
+    let org_id = resolve_org_id_for_project_or_cwd(core, project_key, cwd)?;
     resolve_for_org(core, &org_id)
 }
 
-fn agent_cwd(core: &Core, agent_id: &str) -> Option<PathBuf> {
+fn agent_project_and_cwd(core: &Core, agent_id: &str) -> Option<(Option<String>, PathBuf)> {
+    let agent = core.workspaces().agent(agent_id);
+    let project = agent.as_ref().map(|a| a.project.clone());
     if let Some(chat) = core.chats().get(agent_id) {
-        return Some(chat.launch.cwd.clone());
+        return Some((project, chat.launch.cwd.clone()));
     }
-    core.workspaces().agent(agent_id).map(|agent| agent.cwd)
+    agent.map(|a| (Some(a.project), a.cwd))
+}
+
+/// Returns the reason an org-linked project must clamp autonomous modes to `WorkspaceWrite`
+/// (true Viewer role, explicit `can_write == false`, or revoked/archived link), or `None` for
+/// active Contributor/Lead and non-org projects.
+pub(crate) fn org_project_clamp_reason(
+    core: &Core,
+    project_key: Option<&str>,
+    cwd: &Path,
+) -> Option<String> {
+    let project = project_key
+        .and_then(|key| core.workspaces().project_by_path_or_id(key))
+        .or_else(|| {
+            let from_cwd = core.workspaces().project_of(cwd);
+            core.workspaces().project_by_path_or_id(&from_cwd)
+        })?;
+    let link = project.org_project.as_ref()?;
+    if !link.is_active() {
+        let state = match link.org_sync_state {
+            OrgSyncState::Revoked => "revoked",
+            OrgSyncState::Archived => "archived",
+            OrgSyncState::Active => "inactive",
+        };
+        return Some(format!(
+            "Organization project \"{}\" access is {state}; autonomous permission modes are disabled.",
+            project.name
+        ));
+    }
+    if link.is_viewer() {
+        return Some(format!(
+            "Your role on organization project \"{}\" is read-only (Viewer); autonomous permission modes are disabled.",
+            project.name
+        ));
+    }
+    None
 }
 
 /// Resolves the active org autonomy policy for a running or recorded `agent_id`.
@@ -288,30 +367,71 @@ pub(crate) fn resolve_for_agent(core: &Core, agent_id: &str) -> Option<OrgAutono
     if let Some(override_policy) = env_policy_override() {
         return Some(override_policy);
     }
-    let cwd = agent_cwd(core, agent_id)?;
-    resolve_for_cwd(core, &cwd)
+    let (project, cwd) = agent_project_and_cwd(core, agent_id)?;
+    resolve_for_project_or_cwd(core, project.as_deref(), &cwd)
 }
 
 /// Clamps `mode` on agent launch when the project's org policy forbids autonomous bypass,
-/// disables Auto Mode, caps `maxAutonomousShellRisk`, or fails closed.
+/// disables Auto Mode, caps `maxAutonomousShellRisk`, fails closed, or the org project link is
+/// read-only (Viewer) / inactive.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn enforce_launch(
     core: &Core,
     cwd: &Path,
     mode: PermissionMode,
 ) -> (PermissionMode, Option<String>) {
-    let active = resolve_for_cwd(core, cwd);
-    policy::evaluate_launch_mode(active.as_ref(), mode)
+    enforce_launch_for_project(core, None, cwd, mode)
 }
 
-/// Strips CLI autonomous bypass flags when the project's org policy forbids YOLO or fails closed.
+/// Like [`enforce_launch`], also checking `project_key` (path or canonical project ID) first
+/// when resolving the project's org policy and org link.
+pub(crate) fn enforce_launch_for_project(
+    core: &Core,
+    project_key: Option<&str>,
+    cwd: &Path,
+    mode: PermissionMode,
+) -> (PermissionMode, Option<String>) {
+    let active = resolve_for_project_or_cwd(core, project_key, cwd);
+    let (mut clamped, mut reason) = policy::evaluate_launch_mode(active.as_ref(), mode);
+    if clamped > PermissionMode::WorkspaceWrite {
+        if let Some(org_reason) = org_project_clamp_reason(core, project_key, cwd) {
+            eprintln!(
+                "sikemux core: clamped permission mode from {} to {} ({org_reason})",
+                clamped.as_str(),
+                PermissionMode::WorkspaceWrite.as_str()
+            );
+            clamped = PermissionMode::WorkspaceWrite;
+            reason = Some(org_reason);
+        }
+    }
+    (clamped, reason)
+}
+
+/// Strips CLI autonomous bypass flags when the project's org policy forbids YOLO, fails closed,
+/// or the org project link is read-only (Viewer) / inactive.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn enforce_terminal_args(
     core: &Core,
     cwd: &Path,
     args: &mut Vec<String>,
 ) -> Option<String> {
-    let active = resolve_for_cwd(core, cwd);
-    let decision = policy::evaluate_mode_switch(active.as_ref(), PermissionMode::Bypass);
-    if let YoloDecision::Denied { reason } = decision {
+    enforce_terminal_args_for_project(core, None, cwd, args)
+}
+
+/// Like [`enforce_terminal_args`], checking `project_key` (path or canonical project ID) first
+/// when resolving the project's org policy and org link.
+pub(crate) fn enforce_terminal_args_for_project(
+    core: &Core,
+    project_key: Option<&str>,
+    cwd: &Path,
+    args: &mut Vec<String>,
+) -> Option<String> {
+    let active = resolve_for_project_or_cwd(core, project_key, cwd);
+    let reason = match policy::evaluate_mode_switch(active.as_ref(), PermissionMode::Bypass) {
+        YoloDecision::Denied { reason } => Some(reason),
+        YoloDecision::Allowed => org_project_clamp_reason(core, project_key, cwd),
+    };
+    if let Some(reason) = reason {
         let stripped = policy::strip_bypass_flags(args);
         if !stripped.is_empty() {
             eprintln!(
@@ -368,20 +488,45 @@ pub(crate) fn allows_cli_provider(core: &Core, cwd: &Path, provider: &str) -> bo
     check_cli_provider(core, cwd, provider).is_allowed()
 }
 
-/// Checks whether `agent_id` may switch to `mode` under its active org autonomy policy.
+/// Checks whether `agent_id` may switch to `mode` under its active org autonomy policy
+/// and org-project Viewer/inactive role guard.
 pub(crate) fn enforce_mode_switch(
     core: &Core,
     agent_id: &str,
     mode: PermissionMode,
 ) -> YoloDecision {
     let active = resolve_for_agent(core, agent_id);
-    policy::evaluate_mode_switch(active.as_ref(), mode)
+    let decision = policy::evaluate_mode_switch(active.as_ref(), mode);
+    if !decision.is_allowed() {
+        return decision;
+    }
+    if mode > PermissionMode::WorkspaceWrite {
+        if let Some((project, cwd)) = agent_project_and_cwd(core, agent_id) {
+            if let Some(reason) = org_project_clamp_reason(core, project.as_deref(), &cwd) {
+                eprintln!(
+                    "sikemux core: denied permission mode switch to {} for {agent_id} ({reason})",
+                    mode.as_str()
+                );
+                return YoloDecision::Denied { reason };
+            }
+        }
+    }
+    YoloDecision::Allowed
 }
 
 /// Checks whether `agent_id` may enter or use autonomous bypass mode for `scope`.
 pub(crate) fn check_agent_bypass(core: &Core, agent_id: &str, scope: ActionScope) -> YoloDecision {
     let active = resolve_for_agent(core, agent_id);
-    policy::evaluate(active.as_ref(), scope)
+    let decision = policy::evaluate(active.as_ref(), scope);
+    if !decision.is_allowed() {
+        return decision;
+    }
+    if let Some((project, cwd)) = agent_project_and_cwd(core, agent_id) {
+        if let Some(reason) = org_project_clamp_reason(core, project.as_deref(), &cwd) {
+            return YoloDecision::Denied { reason };
+        }
+    }
+    YoloDecision::Allowed
 }
 
 /// Returns `true` when `agent_id` is allowed to use YOLO bypass for `scope`.

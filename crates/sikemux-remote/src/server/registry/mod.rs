@@ -130,6 +130,24 @@ impl ServerRegistry {
         self.get(&id)
     }
 
+    /// Strict lookup by canonical server `api_origin` (or a registered server's verified
+    /// `app_origin`). Never falls back to `primary()`.
+    pub fn for_origin(&self, origin: &str) -> Option<Arc<ServerContext>> {
+        let canonical = sikemux_client::accounts::config::canonical_origin(origin).ok()?;
+        if let Some(exact) = self.for_api_origin(&canonical) {
+            return Some(exact);
+        }
+        let map = self.servers.locked();
+        map.values()
+            .find(|ctx| {
+                sikemux_client::accounts::config::canonical_origin(&ctx.entry().app_origin)
+                    .ok()
+                    .as_deref()
+                    == Some(canonical.as_str())
+            })
+            .cloned()
+    }
+
     /// Strict org-to-server lookup by parsed `OrgRef` — NEVER falls back across servers.
     pub fn for_org(&self, org: &OrgRef) -> Option<Arc<ServerContext>> {
         self.get(&org.server_id)

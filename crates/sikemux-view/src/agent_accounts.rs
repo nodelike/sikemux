@@ -23,6 +23,28 @@ pub const SUBSCRIPTION_EXPIRED: &str = "Subscription has ended";
 pub const ACCOUNT_NEEDS_VERIFICATION: &str = "Account needs Google verification";
 pub const LICENSE_REQUIRED: &str = "Account has no valid license";
 
+/// Whether an account auth method or kind represents direct API-key billing (`apiKey` / `api_key`).
+pub fn is_api_key_auth(kind: Option<&str>) -> bool {
+    let Some(kind) = kind.map(str::trim).filter(|kind| !kind.is_empty()) else {
+        return false;
+    };
+    kind.eq_ignore_ascii_case("apikey") || kind.eq_ignore_ascii_case("api_key")
+}
+
+/// Whether `plan` names an unpaid Free tier for a subscription-gated provider (`codex`, `claude`).
+pub fn is_unpaid_free_plan_tier(provider: &str, plan: Option<&str>) -> bool {
+    if !matches!(provider, "codex" | "claude") {
+        return false;
+    }
+    let Some(plan) = plan.map(str::trim).filter(|plan| !plan.is_empty()) else {
+        return false;
+    };
+    matches!(
+        plan.to_ascii_lowercase().as_str(),
+        "free" | "free_workspace" | "claude_free"
+    )
+}
+
 /// Whether only the person ever moves `provider`'s running chats between its accounts.
 pub fn by_hand(provider: &str) -> bool {
     crate::agent_catalog::BUILT_IN_AGENTS
@@ -69,15 +91,127 @@ impl Profile {
         }
     }
 
-    /// What the account is called: who it is signed in as, else its agent's canonical label.
-    pub fn shown_name(&self, status: Option<&AccountStatus>) -> String {
-        status
-            .and_then(|status| status.name.as_deref())
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| self.canonical_name())
+    /// Who the account is signed in as.
+    pub fn identity(&self, status: Option<&AccountStatus>) -> Identity {
+        Identity::new(self.canonical_name(), status)
     }
+
+    /// What the account is called everywhere: [`Identity::label`].
+    pub fn shown_name(&self, status: Option<&AccountStatus>) -> String {
+        self.identity(status).label()
+    }
+}
+
+/// Who an account is, in its agent's own words. Its email is whole here, so draw only
+/// what `label`, `short` or [`masked`] make of it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Identity {
+    agent: String,
+    /// The person, team or plan the agent names the account by; never an email or the agent itself.
+    pub name: Option<String>,
+    pub email: Option<String>,
+}
+
+impl Identity {
+    pub fn new(agent: String, status: Option<&AccountStatus>) -> Self {
+        let Some(status) = status.filter(|status| status.signed_in) else {
+            return Self {
+                agent,
+                ..Self::default()
+            };
+        };
+        let given = |text: &Option<String>| {
+            let text = text.as_deref()?.trim();
+            (!text.is_empty()).then(|| text.to_owned())
+        };
+        let names = |text: String| {
+            (!text.contains('@') && !text.eq_ignore_ascii_case(&agent)).then_some(text)
+        };
+        let name = given(&status.name).and_then(names);
+        let organization = || {
+            status
+                .organization_name()
+                .map(str::to_owned)
+                .and_then(names)
+        };
+        let plan = || {
+            given(&status.plan)
+                .filter(|plan| plan != "unknown")
+                .map(|plan| plan_words(&plan))
+                .and_then(names)
+        };
+        // Some agents put the email where the name goes.
+        let named_by_email = || {
+            [&status.name, &status.organization]
+                .into_iter()
+                .filter_map(given)
+                .find(|text| text.contains('@') && !text.contains(char::is_whitespace))
+        };
+        let email = given(&status.email).or_else(named_by_email);
+        // A plan tells no two accounts apart, so it stands in only when there is no email either.
+        let plan = || email.is_none().then(plan).flatten();
+        Self {
+            name: name.or_else(organization).or_else(plan),
+            email,
+            agent,
+        }
+    }
+
+    pub fn masked_email(&self) -> Option<String> {
+        self.email.as_deref().map(masked_email)
+    }
+
+    /// `Vikas · vik•••s@gmail.com`, or the half the agent gives, else the agent's own name.
+    pub fn label(&self) -> String {
+        match (&self.name, self.masked_email()) {
+            (Some(name), Some(email)) => format!("{name} · {email}"),
+            (Some(name), None) => name.clone(),
+            (None, Some(email)) => email,
+            (None, None) => self.agent.clone(),
+        }
+    }
+
+    /// The least that tells the account from `others` of its agent: its name, else its email.
+    pub fn short<'a>(&self, others: impl IntoIterator<Item = &'a Identity>) -> String {
+        match &self.name {
+            Some(name) if others.into_iter().all(|other| other.name != self.name) => name.clone(),
+            _ => self.masked_email().unwrap_or_else(|| self.label()),
+        }
+    }
+}
+
+/// A plan as people read it: `self_serve_business` is `Self Serve Business`.
+pub fn plan_words(plan: &str) -> String {
+    plan.split(['_', '-'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut letters = part.chars();
+            letters
+                .next()
+                .map(|first| first.to_uppercase().chain(letters).collect::<String>())
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// An email cut to what tells accounts apart: `vik` and `s@gmail.com`.
+pub fn masked(mail: &str) -> (String, String) {
+    let (local, domain) = mail.split_once('@').unwrap_or((mail, ""));
+    let letters: Vec<char> = local.chars().collect();
+    let start = letters.iter().take(3.min(letters.len() / 2)).collect();
+    let last = letters.last().filter(|_| letters.len() > 4);
+    let end = last.into_iter().collect::<String>();
+    match domain {
+        "" => (start, end),
+        domain => (start, format!("{end}@{domain}")),
+    }
+}
+
+/// `masked` as one text.
+pub fn masked_email(mail: &str) -> String {
+    let (start, end) = masked(mail);
+    format!("{start}•••{end}")
 }
 
 /// Every profile, and which one each agent starts on, by provider.
@@ -319,6 +453,20 @@ pub struct AccountStatus {
     pub sessions: Option<String>,
 }
 
+impl AccountStatus {
+    /// The organisation as it may be shown: Claude names a personal one after the whole email.
+    pub fn organization_name(&self) -> Option<&str> {
+        let name = self.organization.as_deref()?.trim();
+        (!name.is_empty() && !name.contains('@')).then_some(name)
+    }
+
+    /// Whether this sign-in is on an unpaid Free tier rather than a paid subscription or API key.
+    pub fn is_unpaid_free_plan(&self, provider: &str) -> bool {
+        !is_api_key_auth(self.method.as_deref())
+            && is_unpaid_free_plan_tier(provider, self.plan.as_deref())
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(untagged)]
 pub enum UsageResetAt {
@@ -450,6 +598,31 @@ impl UsageWindow {
     }
 }
 
+/// Whether a window's `scope` applies to `model`, matching both direct model scopes (such as
+/// `"Fable"` or `"GPT-5.3-Codex-Spark"`) and grouped scopes (such as `"Claude and GPT"`).
+fn scope_matches_model(scope: &str, model: &str) -> bool {
+    let model = model.trim().to_ascii_lowercase();
+    let scope = scope.trim().to_ascii_lowercase();
+    if model.is_empty() || scope.is_empty() {
+        return false;
+    }
+    if model.contains(&scope) || scope.contains(&model) {
+        return true;
+    }
+    scope
+        .split([',', '/', '&', '+'])
+        .flat_map(|part| part.split(" and "))
+        .flat_map(|part| part.split(" or "))
+        .map(|part| {
+            part.trim()
+                .trim_end_matches(" models")
+                .trim_end_matches(" model")
+                .trim()
+        })
+        .filter(|part| part.len() >= 2)
+        .any(|part| model.contains(part) || part.contains(&model))
+}
+
 impl Usage {
     /// The plan's own week: its first week-long window, before any one model's.
     pub fn week(&self) -> Option<&UsageWindow> {
@@ -467,6 +640,46 @@ impl Usage {
         self.windows.iter()
     }
 
+    /// The usage windows governing `model` on this account, the plan-wide ones when it is unknown.
+    /// Antigravity keeps independent quota pools per model group (Gemini unscoped vs third-party
+    /// scoped), whereas other providers enforce plan-wide windows alongside model-scoped ones.
+    pub fn governing(&self, model: Option<&str>) -> Vec<&UsageWindow> {
+        let model = model.map(str::trim).filter(|model| !model.is_empty());
+        let over_model = |window: &&UsageWindow| {
+            (window.scope.as_deref())
+                .zip(model)
+                .is_some_and(|(scope, model)| scope_matches_model(scope, model))
+        };
+        let scoped: Vec<&UsageWindow> = self.deciding().filter(over_model).collect();
+        if self.provider == "antigravity" && !scoped.is_empty() {
+            return scoped;
+        }
+        self.deciding()
+            .filter(|window| window.scope.is_none() || over_model(window))
+            .collect()
+    }
+
+    /// `governing`, or every window when `model` is unknown.
+    fn relevant(&self, model: Option<&str>) -> Vec<&UsageWindow> {
+        match model.is_some_and(|model| !model.trim().is_empty()) {
+            true => self.governing(model),
+            false => self.deciding().collect(),
+        }
+    }
+
+    /// Whether every window relevant to `model` still has headroom (< 100%).
+    pub fn has_room(&self, model: Option<&str>, now_ms: u64) -> bool {
+        let windows = self.relevant(model);
+        !windows.is_empty() && windows.iter().all(|window| window.used_at(now_ms) < 100.0)
+    }
+
+    /// Highest percent used across the windows relevant to `model`.
+    pub fn nearest_used(&self, model: Option<&str>, now_ms: u64) -> Option<f64> {
+        (self.relevant(model).into_iter())
+            .map(|window| window.used_at(now_ms))
+            .reduce(f64::max)
+    }
+
     /// Whether this reading reports an inactive subscription or blocked account rather than active quota.
     pub fn is_subscription_inactive(&self) -> bool {
         self.windows.is_empty()
@@ -479,6 +692,23 @@ impl Usage {
                         | LICENSE_REQUIRED
                 )
             )
+    }
+
+    /// Whether this reading is for a Free-tier subscription account with no paid plan
+    /// (such as ChatGPT Free on Codex).
+    pub fn is_unpaid_free_plan(&self) -> bool {
+        let plan = self
+            .plan
+            .as_deref()
+            .map(str::trim)
+            .filter(|plan| !plan.is_empty())
+            .or_else(|| {
+                self.tier
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|tier| !tier.is_empty())
+            });
+        is_unpaid_free_plan_tier(&self.provider, plan)
     }
 
     /// Whether every deciding window in this reading has already passed its reset time.
@@ -498,5 +728,109 @@ impl Usage {
             .collect::<Option<Vec<u64>>>()?
             .into_iter()
             .max()
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    fn label(provider: &str, status: AccountStatus) -> String {
+        profile(provider).shown_name(Some(&status))
+    }
+
+    fn profile(provider: &str) -> Profile {
+        Profile {
+            id: "p".into(),
+            name: String::new(),
+            provider: provider.into(),
+            accent: String::new(),
+            executable_path: None,
+            config_path: None,
+            environment_keys: Vec::new(),
+        }
+    }
+
+    fn account(name: Option<&str>, email: Option<&str>, plan: Option<&str>) -> AccountStatus {
+        AccountStatus {
+            signed_in: true,
+            name: name.map(str::to_owned),
+            email: email.map(str::to_owned),
+            plan: plan.map(str::to_owned),
+            ..AccountStatus::default()
+        }
+    }
+
+    #[test]
+    fn an_account_goes_by_its_advertised_name_and_hidden_email() {
+        let mail = Some("someone@example.com");
+        for (provider, name, plan, shown) in [
+            (
+                "claude",
+                Some("Sam"),
+                Some("max"),
+                "Sam · som•••e@example.com",
+            ),
+            (
+                "codex",
+                Some("Acme"),
+                Some("team"),
+                "Acme · som•••e@example.com",
+            ),
+            ("codex", None, Some("pro"), "som•••e@example.com"),
+            ("grok", Some("Sam"), None, "Sam · som•••e@example.com"),
+            ("antigravity", None, None, "som•••e@example.com"),
+            (
+                "antigravity",
+                Some("Antigravity"),
+                None,
+                "som•••e@example.com",
+            ),
+            ("opencode", None, None, "som•••e@example.com"),
+        ] {
+            assert_eq!(label(provider, account(name, mail, plan)), shown);
+        }
+        assert_eq!(label("codex", account(None, None, Some("pro"))), "Pro");
+        assert_eq!(label("opencode", account(None, None, None)), "OpenCode");
+        assert_eq!(profile("grok").shown_name(None), "Grok");
+    }
+
+    #[test]
+    fn an_email_given_as_a_name_is_never_shown_whole() {
+        for provider in ["claude", "codex", "antigravity", "opencode", "grok"] {
+            let given = label(provider, account(Some("someone@example.com"), None, None));
+            assert_eq!(given, "som•••e@example.com");
+        }
+        let status = AccountStatus {
+            organization: Some("someone@example.com's Organization".into()),
+            ..account(None, None, None)
+        };
+        assert_eq!(status.organization_name(), None);
+        assert_eq!(label("claude", status), "Claude");
+    }
+
+    #[test]
+    fn a_short_name_still_tells_two_accounts_apart() {
+        let who = |name, email| profile("claude").identity(Some(&account(name, email, None)));
+        let one = who(Some("Sam"), Some("someone@example.com"));
+        let two = who(Some("Sam"), Some("another@example.com"));
+        let other = who(Some("Kim"), Some("kimberly@example.com"));
+        assert_eq!(one.short([&other]), "Sam");
+        assert_eq!(one.short([&two, &other]), "som•••e@example.com");
+        let hidden =
+            profile("antigravity").identity(Some(&account(None, one.email.as_deref(), None)));
+        assert_eq!(hidden.short([]), "som•••e@example.com");
+    }
+
+    #[test]
+    fn composite_scope_matching_does_not_overmatch_hyphenated_model_scopes() {
+        assert!(scope_matches_model("Claude and GPT", "claude-opus-5-5"));
+        assert!(scope_matches_model("Claude and GPT", "gpt-5"));
+        assert!(!scope_matches_model("Claude and GPT", "gemini-4-neon"));
+        assert!(scope_matches_model(
+            "GPT-5.3-Codex-Spark",
+            "gpt-5.3-codex-spark"
+        ));
+        assert!(!scope_matches_model("GPT-5.3-Codex-Spark", "gpt-5.4"));
     }
 }

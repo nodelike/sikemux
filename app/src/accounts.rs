@@ -3,7 +3,6 @@
 //! opens the browser on this host.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::InputState;
@@ -11,8 +10,8 @@ use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    div, img, px, App, AppContext, Context, Div, Entity, FontWeight, Image, InteractiveElement,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, px, App, AppContext, Context, Div, Entity, FontWeight, InteractiveElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use sikemux_calls::agent_accounts::Account as AgentAccount;
 use sikemux_calls::agent_accounts::AccountUsage;
@@ -40,6 +39,7 @@ use sikemux_calls::Call;
 use sikemux_view::agent_accounts::by_hand;
 use sikemux_view::agent_accounts::AccountStatus;
 use sikemux_view::agent_accounts::Book;
+use sikemux_view::agent_accounts::Identity;
 use sikemux_view::agent_accounts::Profile;
 use sikemux_view::agent_catalog::AgentKind;
 
@@ -247,109 +247,62 @@ type TakersKey = (String, String, String, Option<String>);
 
 const CHECK_ON_RETURN_AT_MOST_EVERY: Duration = Duration::from_secs(30);
 
-/// An account's avatar picture at `size`, as every list of accounts draws it.
-pub fn avatar(picture: Arc<Image>, size: f32) -> impl IntoElement {
-    img(crate::picture::sharp_contain(picture, size))
-        .size(px(size))
-        .flex_none()
-}
-
-/// An account's avatar with its agent's mark on its corner. The mark
-/// sits on a raised disc cut out of the avatar by a ring of the panel, so it reads on any marble.
-pub fn face(picture: Arc<Image>, provider: &str, size: f32, cx: &gpui_kit::App) -> gpui_kit::Div {
-    let t = crate::theme::Tokens::get(cx);
-    let badge = (size * 0.8).round();
-    let disc = badge - 2.;
-    div()
-        .relative()
-        .flex_none()
-        .size(px(size))
-        .child(avatar(picture, size))
-        .child(
-            div()
-                .absolute()
-                .right(px(-size * 0.22))
-                .bottom(px(-size * 0.22))
-                .size(px(badge))
-                .rounded_full()
-                .bg(crate::see_through::overlay(t.surface, t))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .size(px(disc))
-                        .rounded_full()
-                        .bg(t.surface_active)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(crate::ui::mark(provider, disc - 1., cx)),
-                ),
-        )
-}
-
-/// What an account is called, and the email or organisation that tells it from another of
-/// the same name. A signed-out account has only its name.
-pub fn who(bench: &Workbench, place: &Place, profile: &Profile) -> (String, Option<String>) {
+/// Who the account is, as its agent says: from its sign-in, else from its plan's usage, the only
+/// place Grok's comes from.
+pub fn who(bench: &Workbench, place: &Place, profile: &Profile) -> Identity {
     let status = status_on(bench, place, profile).and_then(|status| status.as_ref().ok());
-    let name = profile.shown_name(status);
-    // Grok's email comes only with its plan usage.
-    let read = || match place {
-        Place::This => usage(bench, profile)?.email.clone(),
-        Place::Account(_) => None,
-    };
-    let email = status.and_then(|status| status.email.clone()).or_else(read);
-    if name.contains('@') {
-        return (profile.canonical_name(), email.or(Some(name)));
+    let mut who = profile.identity(status);
+    let signed_out = status.is_some_and(|status| !status.signed_in);
+    let read = (*place == Place::This && !signed_out)
+        .then(|| usage(bench, profile))
+        .flatten();
+    if let Some(read) = read {
+        who.name = who.name.or_else(|| read.name.clone());
+        who.email = who.email.or_else(|| read.email.clone());
     }
-    let organization = status
-        .and_then(|status| status.organization.clone())
-        .filter(|organization| *organization != name);
-    (name, email.or(organization))
+    who
 }
 
-/// `who` on one line, with most of the email hidden.
-pub fn who_line(name: &str, detail: Option<&str>, size: f32, cx: &App) -> Div {
+/// `who` in words, with most of the email hidden.
+pub fn label(bench: &Workbench, profile: &Profile) -> String {
+    who(bench, &Place::This, profile).label()
+}
+
+/// `label`, drawn on one line.
+pub fn who_line(who: &Identity, size: f32, cx: &App) -> Div {
     let t = Tokens::get(cx);
-    let part = |text: String| crate::ui::text(text, size, FontWeight::NORMAL);
-    let detail = detail.map(|detail| match detail.contains('@') {
-        true => masked_email(detail, size, cx),
-        false => part(detail.to_owned()).min_w_0().truncate(),
-    });
-    div()
+    let named = |name: String| {
+        crate::ui::text(name, size, FontWeight::MEDIUM)
+            .min_w_0()
+            .truncate()
+            .text_color(t.text_primary)
+    };
+    let line = div()
         .min_w_0()
         .flex()
         .items_baseline()
         .overflow_hidden()
-        .child(part(name.to_owned()).flex_none())
-        .when_some(detail, |line, detail| {
-            line.child(
-                part("·".into())
+        .text_color(t.text_secondary);
+    let mail = |mail: &String| masked_email(mail, size, cx);
+    match (&who.name, &who.email) {
+        (Some(name), Some(email)) => line
+            .child(named(name.clone()))
+            .child(
+                crate::ui::text("·", size, FontWeight::NORMAL)
                     .flex_none()
                     .mx(px(4.))
                     .text_color(t.icon_quiet),
             )
-            .child(detail.text_color(t.text_secondary))
-        })
-}
-
-/// `who` in words, for menus and screen readers.
-pub fn who_said(name: &str, detail: Option<&str>) -> String {
-    match detail {
-        Some(mail) if mail.contains('@') => {
-            let (start, end) = masked(mail);
-            format!("{name} {start}•••{end}")
-        }
-        Some(detail) => format!("{name} {detail}"),
-        None => name.to_owned(),
+            .child(mail(email)),
+        (None, Some(email)) => line.child(mail(email).text_color(t.text_primary)),
+        _ => line.child(named(who.label())),
     }
 }
 
 /// An email with most of it hidden.
 pub fn masked_email(mail: &str, size: f32, cx: &App) -> Div {
     let part = |text: String| crate::ui::text(text, size, FontWeight::NORMAL);
-    let (start, end) = masked(mail);
+    let (start, end) = sikemux_view::agent_accounts::masked(mail);
     div()
         .min_w_0()
         .flex()
@@ -365,33 +318,11 @@ pub fn masked_email(mail: &str, size: f32, cx: &App) -> Div {
         .child(part(end).min_w_0().truncate())
 }
 
-/// An email cut to what tells accounts apart: `vik` and `s@gmail.com`.
-pub fn masked(mail: &str) -> (String, String) {
-    let (local, domain) = mail.split_once('@').unwrap_or((mail, ""));
-    let letters: Vec<char> = local.chars().collect();
-    let start = letters.iter().take(3.min(letters.len() / 2)).collect();
-    let last = letters.last().filter(|_| letters.len() > 4);
-    let end = last.into_iter().collect::<String>();
-    match domain {
-        "" => (start, end),
-        domain => (start, format!("{end}@{domain}")),
-    }
-}
-
-/// The account of `provider` a chat names by `label`, the name it is shown by.
-pub fn named<'a>(bench: &'a Workbench, provider: &str, label: &str) -> Option<&'a Profile> {
-    bench.accounts.of(provider).into_iter().find(|profile| {
-        let shown = status(bench, profile).and_then(|status| status.as_ref().ok());
-        profile.shown_name(shown) == label
-    })
-}
-
-/// An account as a row of a menu, as the Mac draws one: its picture, its name with a tick on the
+/// An account as a row of a menu, as the Mac draws one: its agent's mark, its name with a tick on the
 /// one in use and a tag on the one the core would pick, and how much of its plan it has used.
 pub fn popup_item(
     profile: &Profile,
     name: &str,
-    picture: Arc<Image>,
     used: Option<f64>,
     current: bool,
     smart: bool,
@@ -407,7 +338,7 @@ pub fn popup_item(
             .flex()
             .items_center()
             .gap(SPACE_2)
-            .child(avatar(picture.clone(), 16.))
+            .child(crate::ui::mark(&profile.provider, 14., cx))
             .child(
                 div()
                     .flex_1()
@@ -431,7 +362,7 @@ pub fn popup_item(
                     .font_family(theme::mono_font())
                     .text_size(theme::ui_text(TEXT_3XS_H))
                     .text_color(t.text_tertiary)
-                    .child(format!("{}%", used.round()))
+                    .child(t!("{percent}% used", percent = used.round()))
             }))
     })
 }
@@ -491,19 +422,6 @@ impl Accounts {
         let provider = id.strip_prefix(BUILT_IN)?;
         AgentKind::from_name(provider)?;
         Some(synthetic_profile(provider))
-    }
-
-    /// The account's avatar: drawn from its id, so a rename keeps it, in the palette for its
-    /// place among its agent's accounts, so accounts listed together never share one.
-    pub fn avatar(&self, profile: &Profile) -> Arc<Image> {
-        self.avatar_on(&Place::This, profile)
-    }
-
-    pub fn avatar_on(&self, place: &Place, profile: &Profile) -> Arc<Image> {
-        let place_index = (self.of_on(place, &profile.provider).iter())
-            .position(|account| account.id == profile.id)
-            .unwrap_or_default();
-        crate::agents::marble::avatar(&profile.id, place_index)
     }
 
     /// The accounts `provider` has, in the order they were added.
@@ -706,18 +624,26 @@ fn ask_takers(bench: &mut Workbench, key: TakersKey, cx: &mut Context<Workbench>
 
 /// Carries the chat `agent` on to `profile`; a turn at work stops and carries on there. Says why
 /// when the core keeps it where it is.
-pub fn move_chat(bench: &Workbench, agent: &str, profile: &Profile, cx: &mut Context<Workbench>) {
+pub fn move_chat(
+    bench: &mut Workbench,
+    agent: &str,
+    profile: &Profile,
+    cx: &mut Context<Workbench>,
+) {
     let params = MoveChatParams {
         agent_id: agent.to_owned(),
         account_id: profile.id.clone(),
     };
     let asked = Target::here(&bench.asks).request_typed::<call::MoveChatAccount>(params);
-    let known = status(bench, profile).and_then(|status| status.as_ref().ok());
-    let name = profile.shown_name(known);
+    let name = label(bench, profile);
+    let agent = agent.to_owned();
+    let switch = bench.switch_begins(&agent, &profile.id, &name, cx);
+    redraw(bench, cx);
     cx.spawn(async move |bench, cx| {
         let answer = asked.await;
         let _ = bench.update(cx, |bench, cx| {
             bench.accounts.forget_takers();
+            bench.switch_answered(&agent, switch, answer.is_ok(), cx);
             if let Err(why) = answer {
                 let note = crate::toast::error(t!(
                     "The chat stayed off {name}: {why}",
@@ -940,9 +866,10 @@ pub fn usage<'a>(bench: &'a Workbench, profile: &Profile) -> Option<&'a AccountU
     bench.usage_of(&launcher_of(bench, profile))
 }
 
-/// The most of any window of its plan the account has used, as the core last read it.
-pub fn used(bench: &Workbench, profile: &Profile) -> Option<f64> {
-    bench.usage_peak(&launcher_of(bench, profile))
+/// The most the account has used of any limit `model` counts against, or of its plan-wide ones
+/// when the model is not known, as the core last read it.
+pub fn used(bench: &Workbench, profile: &Profile, model: Option<&str>) -> Option<f64> {
+    bench.usage_peak(&launcher_of(bench, profile), model)
 }
 
 /// Whether the agent can have more than one account.

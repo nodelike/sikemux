@@ -187,9 +187,47 @@ dispatch_and_wait() {
       fi
       if [[ "$KIND" == "desktop" ]]; then
         mkdir -p "$OUT_DIR"
-        for artifact in "sikemux-${VERSION}" "mac-symbols-core" "mac-symbols-app" "mac-symbols-notch"; do
-          echo "Downloading artifact $artifact from $ORCHESTRATOR_REPO run $run_id"
-          gh run download "$run_id" -R "$ORCHESTRATOR_REPO" -n "$artifact" -D "$OUT_DIR/$artifact"
+        local assets_json
+        assets_json="$(gh api "repos/$ORCHESTRATOR_REPO/releases/$HANDOFF_RELEASE_ID/assets?per_page=100")"
+        local pair asset_name target_dir asset_id tmp_tar ok attempt
+        for pair in \
+          "out-desktop.tar:sikemux-${VERSION}" \
+          "out-mac-symbols-core.tar:mac-symbols-core" \
+          "out-mac-symbols-app.tar:mac-symbols-app" \
+          "out-mac-symbols-notch.tar:mac-symbols-notch"; do
+          asset_name="${pair%%:*}"
+          target_dir="${pair#*:}"
+          asset_id="$(jq -r --arg name "$asset_name" '[.[] | select(.name == $name) | .id] | first // empty' <<<"$assets_json")"
+          if [[ -z "$asset_id" ]]; then
+            echo "::error::Expected handoff asset $asset_name not found on release $HANDOFF_TAG ($HANDOFF_RELEASE_ID)" >&2
+            return 1
+          fi
+          echo "Downloading $asset_name into $OUT_DIR/$target_dir from $ORCHESTRATOR_REPO release $HANDOFF_TAG"
+          tmp_tar="$(mktemp "${RUNNER_TEMP:-/tmp}/handoff-XXXXXX.tar")"
+          ok=0
+          for attempt in 1 2 3; do
+            if gh api -H "Accept: application/octet-stream" \
+              "repos/$ORCHESTRATOR_REPO/releases/assets/$asset_id" >"$tmp_tar" && [[ -s "$tmp_tar" ]]; then
+              ok=1
+              break
+            fi
+            echo "::warning::Download of $asset_name failed (attempt $attempt/3); retrying..." >&2
+            rm -f "$tmp_tar"
+            sleep $((attempt * 3))
+          done
+          if (( !ok )); then
+            echo "::error::Failed to download $asset_name from $ORCHESTRATOR_REPO" >&2
+            return 1
+          fi
+          if tar -tf "$tmp_tar" | grep -qE '(^/|(^|/)\.\.(/|$))'; then
+            rm -f "$tmp_tar"
+            echo "::error::Refusing unsafe path in $asset_name" >&2
+            return 1
+          fi
+          rm -rf "${OUT_DIR:?}/${target_dir:?}"
+          mkdir -p "$OUT_DIR/$target_dir"
+          tar -xf "$tmp_tar" -C "$OUT_DIR/$target_dir"
+          rm -f "$tmp_tar"
         done
       fi
       return 0

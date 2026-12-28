@@ -10,6 +10,36 @@ import type {
 import type { ComponentType, ReactNode } from "react";
 
 import type { Follow } from "./kit/index.ts";
+import type { NavItem } from "./Shell.tsx";
+
+/** What this edition is told about the signed-in person outside an org. */
+export type PersonalContext = {
+  staff: boolean;
+  team: TeamAccess;
+  billed: boolean;
+};
+
+/** What a top-level page added outside an org is told about where it is. */
+export type TopRoutePart = {
+  path: string;
+  ready: boolean;
+  staff: boolean;
+  team: TeamAccess;
+  follow: Follow;
+  go: (to: string, options?: { replace?: boolean }) => void;
+};
+
+export type ExtraTopRoute = {
+  /** Whether this route handles the given pathname. */
+  match: (path: string) => boolean;
+  /** Page title shown in the browser tab and loading state. */
+  title: string | ((path: string) => string);
+  /** Sidebar nav path to mark active when this route is open; defaults to `path`. */
+  navPath?: (path: string) => string;
+  /** Whether the signed-in person may open this route; defaults to always allowed. */
+  when?: (context: PersonalContext) => boolean;
+  Body: ComponentType<TopRoutePart>;
+};
 
 /** What an added org page or section is told about where it is. */
 export type OrgPart = {
@@ -46,6 +76,19 @@ export type ExtraPage = {
 
 /** Org pages, each at `/orgs/:id/:page`. */
 export const extraPages: ExtraPage[] = [];
+
+/** Top-level signed-in pages rendered inside the console shell. */
+export const extraTopRoutes: ExtraTopRoute[] = [];
+
+/** Extra items appended to the personal sidebar navigation. */
+export function personalNavItems(_context: PersonalContext): NavItem[] {
+  return [];
+}
+
+/** Extra signed-in paths that a sign-in flow may return to. */
+export function isExtraReturnPath(_path: string): boolean {
+  return false;
+}
 
 /** What this edition says about one org's pages. */
 export type OrgAccess = {

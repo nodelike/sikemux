@@ -370,11 +370,14 @@ impl DeviceViewCore for Core {
                     )
                 })
                 .collect();
+        let shared_repo_projects = self
+            .workspaces()
+            .shared_repo_project_ids(&workspace.projects);
         for project in &mut workspace.projects {
             let folder = project.path.to_string_lossy();
             project.worktree_default = preferences.agent_worktree_defaults.get(&*folder)
                 == Some(&true)
-                || self.workspaces().project_has_shared_repo(&project.id);
+                || shared_repo_projects.contains(&project.id);
             let fresh = !workspace
                 .agents
                 .iter()

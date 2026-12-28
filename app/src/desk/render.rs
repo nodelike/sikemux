@@ -24,6 +24,7 @@ use super::address;
 use super::artifact_bar;
 use super::dialog;
 use super::find;
+use super::login;
 use super::tabs::{
     frame, pill, pill_with_options, tab_menu, tab_pin_button, tab_row, tab_strip, ArtifactTabMenu,
     DeskTab,
@@ -177,14 +178,16 @@ pub fn pane(
     }
     let local_desk = matches!(drawn.place, crate::hosts::Place::This);
     let kind = bench.desk_kind(agent, cx);
-    let head = head(bench, drawn.tab, agent, kind, cx);
+    let head = head(bench, drawn, agent, kind, cx);
     let shown = match kind {
         DeskKind::Simulator => simulator_desk(bench, agent, cx),
         DeskKind::Calls => calls_desk(bench, agent, cx),
         DeskKind::Tasks => tasks_desk(bench, agent, cx),
-        DeskKind::Pages | DeskKind::Files | DeskKind::Terminals | DeskKind::Mods => {
-            pages_desk(bench, drawn, agent, window, cx)
-        }
+        DeskKind::Pages
+        | DeskKind::Files
+        | DeskKind::Terminals
+        | DeskKind::Mods
+        | DeskKind::Team => pages_desk(bench, drawn, agent, window, cx),
     };
     let drop_group = SharedString::from(format!("desk-drop-{agent}"));
     let content = div()
@@ -261,10 +264,11 @@ fn drop_hint(group: SharedString, cx: &App) -> gpui_kit::Div {
 }
 
 /// The desk's head: every tab on it in the order they came, the + that opens more, and the
-/// button that shows the desk alone.
+/// button that shows the desk alone. Alone, the desk hides its chat's header, so the header's
+/// terminal button stands here.
 fn head(
     bench: &Workbench,
-    tab: &sikemux_view::layout::Tab,
+    drawn: crate::panes::DrawnTab<'_>,
     agent: &str,
     kind: DeskKind,
     cx: &mut Context<Workbench>,
@@ -286,7 +290,7 @@ fn head(
     let front_item = front_item.as_ref();
     let lit = matches!(
         kind,
-        DeskKind::Pages | DeskKind::Files | DeskKind::Terminals | DeskKind::Mods
+        DeskKind::Pages | DeskKind::Files | DeskKind::Terminals | DeskKind::Mods | DeskKind::Team
     );
     let root = bench.agent_by_id(agent).and_then(|row| {
         bench
@@ -553,6 +557,7 @@ fn head(
                     info.map_or_else(|| id.clone(), |info| info.name.clone()),
                 )
             }
+            DeskItem::TeamThread(id) => crate::chat::team_thread::tab(bench, id, cx),
         };
         let (pick_agent, pick_item) = (agent.to_owned(), item.clone());
         let (close_agent, close_item) = (agent.to_owned(), item.clone());
@@ -623,6 +628,19 @@ fn head(
     let front = tabs.iter().position(|(_, shown, _)| *shown);
     let row = (tabs.into_iter()).fold(tab_row(bench, agent, cx), |row, (.., tab)| row.child(tab));
     let has_switch = !bench.is_child_agent(agent);
+    let alone = shown_alone(bench, drawn.tab, agent);
+    let runs_here = alone
+        && bench.agent_by_id(agent).is_some_and(|row| {
+            (bench.project_by_id(drawn.place, &row.project))
+                .is_some_and(|project| bench.runs_processes_of(drawn.place, project))
+        });
+    let terminal = runs_here.then(|| {
+        let button = terminal_button("desk-terminal", bench, agent, cx);
+        div()
+            .flex_none()
+            .pr(SPACE_0)
+            .child(button.glyph(13.).width(24.).height(24.))
+    });
     div()
         .w_full()
         .min_w_0()
@@ -635,7 +653,8 @@ fn head(
         .child(tab_strip(bench, agent, row, front, cx))
         .child(div().flex_none().pl(SPACE_1).child(add_menu(agent, cx)))
         .child(div().flex_1().min_w(SPACE_1))
-        .child(alone_toggle(bench, tab, agent, cx))
+        .children(terminal)
+        .child(alone_toggle(alone, agent, cx))
 }
 
 /// What a desk's + opens on it, and its list while the desk is empty.
@@ -686,7 +705,8 @@ impl Opening {
         match self {
             Opening::Browser => Some(crate::workbench::actions::NewPage::ID),
             Opening::File => Some(crate::workbench::actions::OpenFile::ID),
-            Opening::Terminal | Opening::Simulator | Opening::Pages => None,
+            Opening::Terminal => Some(crate::workbench::actions::NewTerminal::ID),
+            Opening::Simulator | Opening::Pages => None,
         }
     }
 
@@ -778,22 +798,44 @@ fn add_menu(agent: &str, cx: &Context<Workbench>) -> impl IntoElement {
     )
 }
 
-/// The button that shows the desk alone, filling its tab, or brings its agent back beside it,
-/// as ⌘K does.
-fn alone_toggle(
+/// Whether `agent`'s desk fills `tab`, its chat out of sight.
+fn shown_alone(bench: &Workbench, tab: &sikemux_view::layout::Tab, agent: &str) -> bool {
+    crate::panes::views(&tab.pane)
+        .find(|view| view.kind == PaneKind::Desk && view.target == agent)
+        .is_some_and(|desk| bench.panes.zoomed.as_deref() == Some(desk.id.as_str()))
+}
+
+/// The button that opens a terminal on `agent`'s desk, as ⌘T does for the chat in front, the
+/// one whose button names those keys.
+pub(crate) fn terminal_button(
+    id: &'static str,
     bench: &Workbench,
-    tab: &sikemux_view::layout::Tab,
     agent: &str,
     cx: &Context<Workbench>,
 ) -> IconButton {
+    use crate::workbench::actions::NewTerminal;
+    let keys = (bench.chat_for_new_terminal().as_deref() == Some(agent))
+        .then(|| crate::keymap::hint(NewTerminal::ID, cx))
+        .flatten();
+    let label = match keys {
+        Some(keys) => t!("New terminal on the desk {keys}", keys = keys),
+        None => t!("New terminal on the desk").to_owned(),
+    };
+    let agent = agent.to_owned();
+    IconButton::new(id, Icon::Terminal, label).on_click(cx.listener(move |bench, _, _, cx| {
+        crate::keymap::count(NewTerminal::ID.name(), cx);
+        bench.open_desk_shell(&agent, cx);
+    }))
+}
+
+/// The button that shows the desk alone, filling its tab, or brings its agent back beside it,
+/// as ⌘K does.
+fn alone_toggle(alone: bool, agent: &str, cx: &Context<Workbench>) -> IconButton {
     use crate::workbench::actions::DeskAlone;
     let label = match crate::keymap::hint(DeskAlone::ID, cx) {
         Some(keys) => t!("Show desk alone {keys}", keys = keys),
         None => t!("Show desk alone").to_owned(),
     };
-    let alone = crate::panes::views(&tab.pane)
-        .find(|view| view.kind == sikemux_view::layout::PaneKind::Desk && view.target == agent)
-        .is_some_and(|desk| bench.panes.zoomed.as_deref() == Some(desk.id.as_str()));
     let agent = agent.to_owned();
     IconButton::new("desk-alone", Icon::Resize, label)
         .glyph(12.)
@@ -1011,6 +1053,7 @@ fn pages_desk(
                 cx,
             ),
             DeskItem::Mod(id) => mod_pane(bench, agent, &id, cx),
+            DeskItem::TeamThread(id) => crate::chat::team_thread::pane(bench, agent, &id, cx),
         };
         return div().flex_1().min_h_0().child(shown).into_any_element();
     }
@@ -1221,6 +1264,7 @@ fn pages_desk(
         })
         .children(foot)
         .children(find::bar(bench, agent, cx))
+        .children(shown_front.and_then(|tab| login::popover(bench, tab, cx)))
         .children(address::overlay(bench, agent, cx));
     div()
         .flex_1()
@@ -1629,6 +1673,7 @@ fn navigation(
                             .min_w_0()
                             .child(Input::new(&page.address).appearance(false)),
                     )
+                    .children(front.and_then(|tab| login::key(bench, tab, cx)))
             })
     }))
 }

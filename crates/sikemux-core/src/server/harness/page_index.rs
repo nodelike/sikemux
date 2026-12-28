@@ -2206,6 +2206,47 @@ impl PageIndex {
         .flatten()
     }
 
+    pub(crate) fn project_and_agent_of(&self, id: &str) -> Option<(String, String)> {
+        self.with(|connection| {
+            connection
+                .query_row(
+                    "SELECT project, agent FROM pages WHERE id = ?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|error| error.to_string())
+        })
+        .ok()
+        .flatten()
+    }
+
+    pub(crate) fn share_for_scope_title(
+        &self,
+        project: &str,
+        agent: &str,
+        title: &str,
+    ) -> Result<Option<Link>, String> {
+        let scope = group_scope("", project, agent, false);
+        self.with(|connection| {
+            connection
+                .query_row(
+                    "SELECT id, key, theme, told FROM page_shares WHERE scope = ?1 AND title = ?2 LIMIT 1",
+                    params![scope, title],
+                    |row| {
+                        Ok(Link {
+                            id: row.get(0)?,
+                            key: row.get(1)?,
+                            theme: row.get(2)?,
+                            told: row.get(3)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(|error| error.to_string())
+        })
+    }
+
     pub(crate) fn group_of_share(&self, share_id: &str) -> Option<(String, String)> {
         let sql = format!(
             "SELECT p.agent, s.title

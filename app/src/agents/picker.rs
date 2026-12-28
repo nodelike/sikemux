@@ -140,7 +140,7 @@ impl Harnesses {
                 kind: launcher.provider.clone(),
                 label: harness_label(bench, current),
                 peak: bench
-                    .usage_peak(&current.id)
+                    .usage_peak(&current.id, None)
                     .map(|peak| peak.round() as u32),
                 upkeep,
             });

@@ -425,6 +425,7 @@ pub(super) fn lead_moved_here(
         landed_head: None,
         branch: None,
         pending: None,
+        permission_mode: None,
     });
     route::pin(core);
     super::changed(core);

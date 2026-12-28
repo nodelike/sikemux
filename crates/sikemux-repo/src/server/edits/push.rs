@@ -1116,13 +1116,41 @@ fn carry_note<Holds: DeserializeOwned>(
     else {
         return;
     };
-    let notes = format!("--ref={notes}");
-    let _ = run(
-        top,
-        &["notes", &notes, "add", "-f", "-F", "-", to],
-        None,
-        Some(signed.as_bytes()),
-    );
+    let notes_arg = format!("--ref={notes}");
+    const ATTEMPTS: usize = 3;
+    for attempt in 1..=ATTEMPTS {
+        match run(
+            top,
+            &["notes", &notes_arg, "add", "-f", "-F", "-", to],
+            None,
+            Some(signed.as_bytes()),
+        ) {
+            Ok(_) => return,
+            Err(error) if attempt < ATTEMPTS && is_git_lock_contention(&error) => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => {
+                eprintln!(
+                    "sikemux: failed to carry git note {notes} from {from} to {to} in {}: {error}",
+                    top.display()
+                );
+                return;
+            }
+        }
+    }
+}
+
+fn is_git_lock_contention(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    [
+        "cannot lock ref",
+        "unable to create",
+        "index.lock",
+        ".lock",
+        "lock file exists",
+    ]
+    .iter()
+    .any(|sign| lower.contains(sign))
 }
 
 /// `from`'s note under `notes`, when it checks out, signed for `made_of`.

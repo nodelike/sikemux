@@ -90,6 +90,14 @@ fn sbpl_workspace_write_profile_contains_all_required_guards() {
 
     // Loopback-only network + DNS block, port 0 stripped & deduplicated.
     assert!(sbpl.contains("(deny network-outbound)"));
+    let bind_deny_idx = sbpl.find("(deny network-bind)");
+    let bind_allow_idx = sbpl.find("(allow network-bind (local tcp \"localhost:*\"))");
+    let inbound_deny_idx = sbpl.find("(deny network-inbound)");
+    let inbound_allow_idx = sbpl.find("(allow network-inbound (local tcp \"localhost:*\"))");
+    assert!(bind_deny_idx.is_some());
+    assert!(bind_allow_idx > bind_deny_idx);
+    assert!(inbound_deny_idx.is_some());
+    assert!(inbound_allow_idx > inbound_deny_idx);
     assert!(sbpl.contains("(allow network-outbound (remote tcp \"localhost:41234\"))"));
     assert!(!sbpl.contains("127.0.0.1:"));
     assert!(!sbpl.contains("::1:"));
@@ -122,6 +130,8 @@ fn sbpl_read_only_and_deny_all_network() {
     assert!(sbpl.contains("(deny network-inbound)"));
     assert!(sbpl.contains("(deny network-bind)"));
     assert!(!sbpl.contains("remote tcp \"localhost:"));
+    assert!(!sbpl.contains("(allow network-bind"));
+    assert!(!sbpl.contains("(allow network-inbound"));
 }
 
 #[test]
@@ -154,6 +164,7 @@ fn linux_bwrap_args_enforce_workspace_and_masks() {
         Some(Path::new("/home/alex")),
         Some(Path::new("/home/alex/.sikemux/accounts/default")),
     )
+    .with_runtime_readonly_dir("/home/alex/.sikemux/accounts/default/agent-bin")
     .with_network(NetworkPolicy::DenyAll);
 
     let cmd = CommandSpec::new("/bin/sh")
@@ -186,6 +197,24 @@ fn linux_bwrap_args_enforce_workspace_and_masks() {
     assert!(rendered
         .windows(3)
         .any(|w| w == ["--ro-bind-try", "/dev/null", "/home/alex/.netrc"]));
+    let tmpfs_idx = rendered
+        .windows(2)
+        .position(|w| w == ["--tmpfs", "/home/alex/.sikemux/accounts/default"])
+        .expect("missing account dir tmpfs mask");
+    let ro_bind_idx = rendered
+        .windows(3)
+        .position(|w| {
+            w == [
+                "--ro-bind-try",
+                "/home/alex/.sikemux/accounts/default/agent-bin",
+                "/home/alex/.sikemux/accounts/default/agent-bin",
+            ]
+        })
+        .expect("missing agent-bin read-only re-bind");
+    assert!(
+        ro_bind_idx > tmpfs_idx,
+        "agent-bin --ro-bind-try ({ro_bind_idx}) must appear after account-dir --tmpfs mask ({tmpfs_idx}): {rendered:?}"
+    );
     assert!(rendered.windows(3).any(|w| w == ["--", "/bin/sh", "-c"]));
 }
 
@@ -197,6 +226,9 @@ fn windows_plan_and_fail_closed_behavior() {
             allowed_ports: vec![9999],
         },
     )
+    .with_runtime_readonly_dir(
+        "/Users/alex/Library/Application Support/com.nodelike.sikemux/agent-bin",
+    )
     .with_require_enforced(true);
 
     let plan = WindowsSandboxPlan::from_policy(&strict);
@@ -204,6 +236,12 @@ fn windows_plan_and_fail_closed_behavior() {
     assert!(plan.restricted_token);
     assert!(plan.read_only_workspace);
     assert!(plan.writable_roots.is_empty());
+    assert_eq!(
+        plan.runtime_readonly_dirs,
+        vec![PathBuf::from(
+            "/Users/alex/Library/Application Support/com.nodelike.sikemux/agent-bin"
+        )]
+    );
     assert_eq!(plan.loopback_proxy_ports, vec![9999]);
 
     let cmd = CommandSpec::new("cmd.exe").args(["/C", "dir"]);
@@ -549,6 +587,459 @@ fn macos_seatbelt_enforces_mirror_scope_read_isolation_and_read_only() {
     assert!(
         !write_target.exists(),
         "write target inside mirror scope A must not exist"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore]
+fn macos_seatbelt_loopback_probe_helper() {
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+    use std::time::Duration;
+
+    let Ok(spec) = std::env::var("SIKEMUX_SANDBOX_LOOPBACK_PROBE") else {
+        return;
+    };
+    let mut parts = spec.split(':');
+    let mode = parts.next().expect("probe mode");
+
+    match mode {
+        "loopback_proxy_only" => {
+            let proxy_port: u16 = parts
+                .next()
+                .expect("proxy port")
+                .parse()
+                .expect("valid proxy port");
+            let blocked_port: u16 = parts
+                .next()
+                .expect("blocked port")
+                .parse()
+                .expect("valid blocked port");
+
+            // 1. Loopback TCP bind/listen must succeed on IPv4, IPv6, and wildcard.
+            let v4_listener = TcpListener::bind("127.0.0.1:0")
+                .expect("loopback IPv4 bind/listen must succeed under LoopbackProxyOnly");
+            let v4_port = v4_listener.local_addr().expect("v4 local_addr").port();
+
+            match TcpListener::bind("[::1]:0") {
+                Ok(_v6) => {}
+                Err(err) if err.kind() == ErrorKind::AddrNotAvailable => {}
+                Err(err) => {
+                    panic!("loopback IPv6 bind/listen must succeed under LoopbackProxyOnly: {err}")
+                }
+            }
+
+            let _any_listener = TcpListener::bind("0.0.0.0:0")
+                .expect("wildcard bind/listen must succeed under LoopbackProxyOnly");
+
+            // 2. Outbound connect to the allowed loopback proxy port must succeed.
+            let mut proxy_stream = TcpStream::connect(("127.0.0.1", proxy_port))
+                .expect("outbound connect to allowed proxy port must succeed");
+            let mut proxy_buf = String::new();
+            proxy_stream
+                .read_to_string(&mut proxy_buf)
+                .expect("read proxy response");
+            assert_eq!(proxy_buf, "proxy-ok");
+
+            // 3. Outbound connect to an unallowed loopback port must still be denied with EPERM.
+            let blocked_err = TcpStream::connect(("127.0.0.1", blocked_port))
+                .expect_err("outbound connect to unallowed loopback port must fail");
+            assert_eq!(
+                blocked_err.kind(),
+                ErrorKind::PermissionDenied,
+                "expected EPERM connecting to unallowed loopback port, got: {blocked_err}"
+            );
+
+            // 4. Direct external TCP egress and DNS must still be denied with EPERM.
+            for target in ["1.1.1.1:80", "8.8.8.8:53"] {
+                let addr: SocketAddr = target.parse().expect("parse external addr");
+                let err = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+                    .expect_err("direct external egress must be denied by Seatbelt");
+                assert_eq!(
+                    err.kind(),
+                    ErrorKind::PermissionDenied,
+                    "expected EPERM connecting to {target}, got: {err}"
+                );
+            }
+
+            // 5. UDP loopback bind must remain denied with EPERM.
+            let udp_err = UdpSocket::bind("127.0.0.1:0")
+                .expect_err("UDP bind must remain denied under LoopbackProxyOnly");
+            assert_eq!(
+                udp_err.kind(),
+                ErrorKind::PermissionDenied,
+                "expected EPERM on UDP bind, got: {udp_err}"
+            );
+
+            // 6. Announce bound IPv4 loopback port and prove an outside loopback client can connect.
+            println!("LISTEN_PORT={v4_port}");
+            std::io::stdout().flush().expect("flush listen port");
+            let (mut accepted, _) = v4_listener.accept().expect("accept loopback client");
+            accepted.write_all(b"loopback-ok").expect("write reply");
+        }
+        "deny_all" => {
+            let err = TcpListener::bind("127.0.0.1:0")
+                .expect_err("DenyAll must still refuse loopback bind/listen");
+            assert_eq!(
+                err.kind(),
+                ErrorKind::PermissionDenied,
+                "expected EPERM under DenyAll, got: {err}"
+            );
+        }
+        other => panic!("unexpected probe mode: {other}"),
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn macos_seatbelt_loopback_proxy_only_allows_loopback_listen_and_blocks_external_egress() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::process::{Command, Stdio};
+
+    let exe = std::env::current_exe().expect("current test executable");
+    let workspace = std::env::temp_dir().join(format!(
+        "sikemux-seatbelt-loopback-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&workspace);
+    std::fs::create_dir_all(&workspace).expect("create workspace");
+
+    // Bind two loopback listeners outside the sandbox: one allowed as the mock EgressProxy,
+    // one unallowed to prove non-proxy loopback outbound stays blocked.
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock proxy");
+    proxy_listener
+        .set_nonblocking(true)
+        .expect("set mock proxy nonblocking");
+    let proxy_port = proxy_listener.local_addr().expect("proxy addr").port();
+    let blocked_listener = TcpListener::bind("127.0.0.1:0").expect("bind blocked loopback");
+    let blocked_port = blocked_listener.local_addr().expect("blocked addr").port();
+
+    let proxy_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let proxy_stop_flag = proxy_stop.clone();
+    let proxy_thread = std::thread::spawn(move || {
+        while !proxy_stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            match proxy_listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.write_all(b"proxy-ok");
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let policy = SandboxPolicy::workspace_write(&workspace)
+        .with_network(NetworkPolicy::LoopbackProxyOnly {
+            allowed_ports: vec![proxy_port],
+        })
+        .with_require_enforced(true);
+
+    let wrapped = wrap_command(
+        &policy,
+        CommandSpec::new(&exe).args([
+            "--exact",
+            "tests::macos_seatbelt_loopback_probe_helper",
+            "--ignored",
+            "--nocapture",
+        ]),
+    )
+    .expect("wrap loopback probe");
+    assert!(wrapped.enforced);
+
+    let mut child = Command::new(&wrapped.program)
+        .args(&wrapped.args)
+        .env(
+            "SIKEMUX_SANDBOX_LOOPBACK_PROBE",
+            format!("loopback_proxy_only:{proxy_port}:{blocked_port}"),
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sandboxed loopback probe");
+
+    let stdout = child.stdout.take().expect("child stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut listen_port = None;
+    let mut stdout_log = String::new();
+    let mut line = String::new();
+    while reader.read_line(&mut line).expect("read child stdout") > 0 {
+        stdout_log.push_str(&line);
+        if let Some(raw_port) = line.trim().strip_prefix("LISTEN_PORT=") {
+            listen_port = Some(raw_port.parse::<u16>().expect("parse LISTEN_PORT"));
+            break;
+        }
+        line.clear();
+    }
+
+    if let Some(port) = listen_port {
+        let mut client =
+            TcpStream::connect(("127.0.0.1", port)).expect("connect to sandboxed loopback server");
+        let mut reply = String::new();
+        client
+            .read_to_string(&mut reply)
+            .expect("read loopback server reply");
+        assert_eq!(reply, "loopback-ok");
+    }
+
+    let mut rest = String::new();
+    let _ = reader.read_to_string(&mut rest);
+    stdout_log.push_str(&rest);
+    let mut stderr_log = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.read_to_string(&mut stderr_log);
+    }
+    let status = child.wait().expect("wait for loopback probe");
+    proxy_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = proxy_thread.join();
+    drop(blocked_listener);
+
+    assert!(
+        status.success(),
+        "loopback probe failed (status {:?})\nstdout:\n{stdout_log}\nstderr:\n{stderr_log}",
+        status.code()
+    );
+    assert!(
+        listen_port.is_some(),
+        "child exited without announcing LISTEN_PORT\nstdout:\n{stdout_log}\nstderr:\n{stderr_log}"
+    );
+
+    // Offline DenyAll policy must continue refusing loopback bind/listen.
+    let deny_all_policy = SandboxPolicy::workspace_write(&workspace)
+        .with_network(NetworkPolicy::DenyAll)
+        .with_require_enforced(true);
+    let deny_all_wrapped = wrap_command(
+        &deny_all_policy,
+        CommandSpec::new(&exe).args([
+            "--exact",
+            "tests::macos_seatbelt_loopback_probe_helper",
+            "--ignored",
+            "--nocapture",
+        ]),
+    )
+    .expect("wrap deny_all probe");
+    let deny_all_out = Command::new(&deny_all_wrapped.program)
+        .args(&deny_all_wrapped.args)
+        .env("SIKEMUX_SANDBOX_LOOPBACK_PROBE", "deny_all")
+        .output()
+        .expect("run deny_all probe");
+    assert!(
+        deny_all_out.status.success(),
+        "deny_all probe failed (status {:?})\nstdout:\n{}\nstderr:\n{}",
+        deny_all_out.status.code(),
+        String::from_utf8_lossy(&deny_all_out.stdout),
+        String::from_utf8_lossy(&deny_all_out.stderr),
+    );
+
+    let _ = std::fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn sbpl_runtime_readonly_dirs_override_data_dir_read_deny_without_granting_writes() {
+    let data_dir = PathBuf::from("/Users/alex/Library/Application Support/com.nodelike.sikemux");
+    let agent_bin = data_dir.join("agent-bin");
+    let agent_hook = data_dir.join("agent-hook");
+    let policy = sample_policy(SandboxMode::WorkspaceWrite, NetworkPolicy::Unrestricted)
+        .with_sikemux_account_dir(&data_dir)
+        .with_runtime_readonly_dir(&agent_bin)
+        .with_runtime_readonly_dir(&agent_hook);
+
+    let sbpl = generate_sbpl_profile(&policy).expect("SBPL generation failed");
+
+    let data_read_deny = sbpl
+        .find("(deny file-read* (subpath \"/Users/alex/Library/Application Support/com.nodelike.sikemux\")")
+        .expect("missing data_dir read deny");
+    for subdir in ["agent-bin", "agent-hook"] {
+        let allow_rule = format!(
+            "(allow file-read* (subpath \"/Users/alex/Library/Application Support/com.nodelike.sikemux/{subdir}\"))"
+        );
+        let allow_idx = sbpl
+            .find(&allow_rule)
+            .unwrap_or_else(|| panic!("missing {subdir} read allow:\n{sbpl}"));
+        assert!(
+            allow_idx > data_read_deny,
+            "{subdir} read allow must appear after data_dir read deny:\n{sbpl}"
+        );
+        let write_rule = format!(
+            "(allow file-write* (subpath \"/Users/alex/Library/Application Support/com.nodelike.sikemux/{subdir}\"))"
+        );
+        assert!(
+            !sbpl.contains(&write_rule),
+            "{subdir} must never be writable:\n{sbpl}"
+        );
+    }
+    assert!(
+        !sbpl.contains("Caches/com.nodelike.sikemux/shots"),
+        "global host shots cache must not be granted as a writable root:\n{sbpl}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn macos_seatbelt_allows_agent_bin_exec_and_isolated_shots_while_blocking_host_cache_and_secrets() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    // Place the fixture outside `/tmp` and `/var/folders` (which WorkspaceWrite always allows)
+    // so the test proves writes to the host `<cache>/shots` binary cache remain denied by Seatbelt.
+    let base = std::env::current_exe()
+        .expect("current test executable")
+        .parent()
+        .expect("exe parent")
+        .join(format!(
+            "sikemux-seatbelt-runtime-shots-test-{}",
+            std::process::id()
+        ));
+    let _ = std::fs::remove_dir_all(&base);
+    let workspace = base.join("workspace");
+    let data_dir = base.join("app-data");
+    let agent_bin = data_dir.join("agent-bin");
+    let cache_dir = base.join("caches");
+    let host_shots_dir = cache_dir.join("shots");
+    let shots_sandbox_root = cache_dir.join("shots-sandbox");
+    let workspace_shots_leaf = shots_sandbox_root.join("aaaa1111bbbb2222");
+    let sibling_shots_leaf = shots_sandbox_root.join("cccc3333dddd4444");
+    std::fs::create_dir_all(&workspace).expect("create workspace");
+    std::fs::create_dir_all(&agent_bin).expect("create agent-bin");
+    std::fs::create_dir_all(&host_shots_dir).expect("create host shots cache");
+    std::fs::create_dir_all(&workspace_shots_leaf).expect("create workspace shots leaf");
+    std::fs::create_dir_all(&sibling_shots_leaf).expect("create sibling shots leaf");
+    std::fs::write(data_dir.join("vault.json"), "{\"secret\":\"top\"}\n").expect("write vault");
+
+    let fake_git = agent_bin.join("git");
+    std::fs::write(&fake_git, "#!/bin/sh\necho shim-git-ok\n").expect("write fake git shim");
+    std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod fake git shim");
+
+    let policy = SandboxPolicy::workspace_write(&workspace)
+        .with_sikemux_account_dir(&data_dir)
+        .with_runtime_readonly_dir(&agent_bin)
+        .with_extra_writable_root(&workspace_shots_leaf)
+        .with_require_enforced(true);
+
+    // 1. Bare `git` resolved from `<data_dir>/agent-bin` on PATH executes cleanly.
+    let run_git =
+        wrap_command(&policy, CommandSpec::new("/bin/sh").args(["-c", "git"])).expect("wrap git");
+    let git_out = Command::new(&run_git.program)
+        .args(&run_git.args)
+        .env("PATH", format!("{}:/usr/bin:/bin", agent_bin.display()))
+        .output()
+        .expect("run git");
+    assert!(
+        git_out.status.success(),
+        "agent-bin/git must execute cleanly: {}",
+        String::from_utf8_lossy(&git_out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&git_out.stdout), "shim-git-ok\n");
+
+    // 2. Sibling secrets inside `<data_dir>` remain read-denied with EPERM.
+    let read_vault = wrap_command(
+        &policy,
+        CommandSpec::new("/bin/cat").args([data_dir.join("vault.json").to_string_lossy().as_ref()]),
+    )
+    .expect("wrap vault read");
+    let vault_out = Command::new(&read_vault.program)
+        .args(&read_vault.args)
+        .output()
+        .expect("run vault read");
+    assert!(
+        !vault_out.status.success(),
+        "reading vault.json inside data_dir must remain denied"
+    );
+
+    // 3. Writing into `<data_dir>/agent-bin` remains denied.
+    let write_shim = wrap_command(
+        &policy,
+        CommandSpec::new("/bin/sh").args([
+            "-c",
+            &format!("echo pwn > '{}'", agent_bin.join("pwn").display()),
+        ]),
+    )
+    .expect("wrap agent-bin write");
+    let write_shim_out = Command::new(&write_shim.program)
+        .args(&write_shim.args)
+        .output()
+        .expect("run agent-bin write");
+    assert!(
+        !write_shim_out.status.success(),
+        "writing to agent-bin must remain denied"
+    );
+    assert!(!agent_bin.join("pwn").exists());
+
+    // 4. Writing into the host-trusted `<cache>/shots` directory remains denied (prevents
+    //    cross-project binary poisoning).
+    let poisoned_bin = host_shots_dir.join("pwn.lock");
+    let write_host_shots = wrap_command(
+        &policy,
+        CommandSpec::new("/bin/sh")
+            .args(["-c", &format!("echo pwn > '{}'", poisoned_bin.display())]),
+    )
+    .expect("wrap host shots write");
+    let host_shots_out = Command::new(&write_host_shots.program)
+        .args(&write_host_shots.args)
+        .output()
+        .expect("run host shots write");
+    assert!(
+        !host_shots_out.status.success(),
+        "writing to host <cache>/shots must remain denied"
+    );
+    assert!(!poisoned_bin.exists());
+
+    // 5. Writing into a sibling workspace's `<cache>/shots-sandbox/<other>` leaf (or the parent)
+    //    remains denied, proving cross-project isolation.
+    let poisoned_sibling = sibling_shots_leaf.join("pwn.lock");
+    let write_sibling = wrap_command(
+        &policy,
+        CommandSpec::new("/bin/sh").args([
+            "-c",
+            &format!("echo pwn > '{}'", poisoned_sibling.display()),
+        ]),
+    )
+    .expect("wrap sibling shots write");
+    let sibling_out = Command::new(&write_sibling.program)
+        .args(&write_sibling.args)
+        .output()
+        .expect("run sibling shots write");
+    assert!(
+        !sibling_out.status.success(),
+        "writing to sibling <cache>/shots-sandbox/<other> must remain denied"
+    );
+    assert!(!poisoned_sibling.exists());
+
+    // 6. Creating and writing `<cache>/shots-sandbox/<own>/bins/.locks/*.lock` succeeds.
+    let lock_file = workspace_shots_leaf.join("bins/.locks/mac-abc.lock");
+    let write_lock = wrap_command(
+        &policy,
+        CommandSpec::new("/bin/sh").args([
+            "-c",
+            &format!(
+                "mkdir -p '{}' && echo ok > '{}'",
+                lock_file.parent().expect("lock parent").display(),
+                lock_file.display()
+            ),
+        ]),
+    )
+    .expect("wrap lock write");
+    let lock_out = Command::new(&write_lock.program)
+        .args(&write_lock.args)
+        .output()
+        .expect("run lock write");
+    assert!(
+        lock_out.status.success(),
+        "writing isolated shots lock file must succeed: {}",
+        String::from_utf8_lossy(&lock_out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&lock_file).expect("read lock"),
+        "ok\n"
     );
 
     let _ = std::fs::remove_dir_all(&base);

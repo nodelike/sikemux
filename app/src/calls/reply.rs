@@ -5,10 +5,9 @@
 
 use std::rc::Rc;
 
-use gpui_kit::base::Button as BaseButton;
 use gpui_kit::{
-    div, px, AnyElement, App, Context, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, px, AnyElement, App, Context, Entity, IntoElement, ParentElement, SharedString, Styled,
+    Window,
 };
 use sikemux_calls::call;
 use sikemux_calls::chat::PromptChatParams;
@@ -102,8 +101,18 @@ pub(crate) fn composer(
         return Some(crate::chat::mounted(owner, composer, offering, cx).into_any_element());
     }
     let full_width = matches!(about, About::Call(_));
+    let ask_in_chat = match about {
+        About::Call(id) => bench
+            .call_at(id)
+            .filter(|(_, call)| !call.settles_on_a_pick())
+            .map(|(_, call)| ask_in_chat(owner, call, cx)),
+        _ => None,
+    };
     let (header, summary, can_send_empty) = composer_binding(bench, owner, about, cx);
     let mut composer = composer.slim().can_send_empty(can_send_empty);
+    if let Some(ask_in_chat) = ask_in_chat {
+        composer = composer.answers(ask_in_chat);
+    }
     if full_width {
         composer = composer.full_width();
     }
@@ -122,6 +131,18 @@ pub(crate) fn composer(
         composer = composer.leading(note);
     }
     Some(crate::chat::mounted(owner, composer, offering, cx).into_any_element())
+}
+
+/// What `Ask in chat` does on the composer of `call`, when its asker has a chat to ask in.
+fn ask_in_chat(owner: &str, call: &PersonCall, cx: &mut Context<Workbench>) -> Option<Act> {
+    if call.asker.agent_id.is_empty() {
+        return None;
+    }
+    let (this, owner) = (cx.weak_entity(), owner.to_owned());
+    Some(Rc::new(move |window: &mut Window, cx: &mut App| {
+        this.update(cx, |bench, cx| bench.send(&owner, true, window, cx))
+            .ok();
+    }))
 }
 
 fn on_work_chip(t: &Tokens) -> AnyElement {
@@ -175,81 +196,6 @@ fn older_version_chip(version: u64, t: &Tokens) -> AnyElement {
         .into_any_element()
 }
 
-fn bound_pick_chip(
-    id_suffix: &str,
-    label: SharedString,
-    call_id: String,
-    cards: Entity<super::Cards>,
-    t: &Tokens,
-) -> AnyElement {
-    let accent = t.accent;
-    let close_hover = t.surface_hover;
-    div()
-        .h(px(22.))
-        .pl(px(8.))
-        .pr(px(4.))
-        .flex()
-        .items_center()
-        .gap(px(5.))
-        .rounded(radius_2())
-        .bg(Hsla { a: 0.14, ..accent })
-        .border(theme::border())
-        .border_color(Hsla { a: 0.35, ..accent })
-        .text_size(theme::ui_text(11.5))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(t.text_primary)
-        .child(ui::icon(Icon::Check, 11.5).text_color(accent))
-        .child(label)
-        .child(
-            BaseButton::new(SharedString::from(format!("call-chip-unsel-{id_suffix}")))
-                .size(px(16.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(4.))
-                .hover(move |s| s.bg(close_hover))
-                .tooltip(ui::tooltip(t!("Drop pick (keeps your draft)")))
-                .on_click(move |_, _, cx| {
-                    cx.stop_propagation();
-                    cards.update(cx, |cards, cx| cards.clear_chosen(&call_id, cx));
-                })
-                .child(ui::icon(Icon::Close, 10.).text_color(t.text_tertiary)),
-        )
-        .into_any_element()
-}
-
-fn suggest_pick_chip(
-    call_id: String,
-    option_id: String,
-    label: SharedString,
-    cards: Entity<super::Cards>,
-    t: &Tokens,
-) -> AnyElement {
-    let hover = t.surface_hover;
-    let ink = t.text_primary;
-    BaseButton::new(SharedString::from(format!("call-chip-add-{call_id}")))
-        .h(px(22.))
-        .px(px(8.))
-        .flex()
-        .items_center()
-        .gap(px(5.))
-        .rounded(radius_2())
-        .border(theme::border())
-        .border_color(t.line)
-        .bg(t.surface_sunken.opacity(0.6))
-        .text_size(theme::ui_text(11.5))
-        .text_color(t.text_secondary)
-        .hover(move |s| s.bg(hover).text_color(ink))
-        .on_click(move |_, _, cx| {
-            cards.update(cx, |cards, cx| {
-                cards.set_chosen(&call_id, option_id.clone(), cx)
-            });
-        })
-        .child(ui::icon(Icon::Plus, 11.).text_color(t.text_tertiary))
-        .child(label)
-        .into_any_element()
-}
-
 fn composer_binding(
     bench: &Workbench,
     owner: &str,
@@ -273,10 +219,7 @@ fn composer_binding(
         }
         About::Page { id, agent } => {
             let older = (bench.pages.standing(id)).filter(|standing| standing.older);
-            let chip = chip_row(match older {
-                Some(standing) => older_version_chip(standing.version, t),
-                None => context_chip(Icon::File, t!("On this artifact"), t),
-            });
+            let chip = older.map(|standing| chip_row(older_version_chip(standing.version, t)));
             let sum = match bench.asked_about(id, agent, cx) {
                 Some(call) => t!("Note to @{name}, ask stays open", name = call.asker.name),
                 None => {
@@ -287,7 +230,7 @@ fn composer_binding(
                     t!("Note to @{name}", name = name)
                 }
             };
-            (Some(chip), Some(sum.into()), false)
+            (chip, Some(sum.into()), false)
         }
         About::Call(id) => {
             let Some((_, call)) = bench.call_at(id) else {
@@ -308,54 +251,7 @@ fn composer_binding(
                     .map(|armed| t!("Note goes with {label}", label = armed.label).into());
                 return (None, sum, explicit.is_some());
             }
-            if let Some(opt) = explicit {
-                let short = short_option_label(opt);
-                let chip = chip_row(bound_pick_chip(
-                    &call.id,
-                    t!("With pick: {label}", label = short).into(),
-                    call.id.clone(),
-                    cards,
-                    t,
-                ));
-                let sum = match (has_text, file_count) {
-                    (true, 0) => t!("Answers with {label} + note", label = short),
-                    (true, n) => t!(
-                        "Answers with {label} + note + {count} files",
-                        label = short,
-                        count = n
-                    ),
-                    (false, 0) => t!("Answers with {label}", label = short),
-                    (false, n) => t!(
-                        "Answers with {label} + {count} files",
-                        label = short,
-                        count = n
-                    ),
-                };
-                return (Some(chip), Some(sum.into()), true);
-            }
-            let chip = call
-                .pick
-                .as_deref()
-                .and_then(|pick_id| call.options.iter().find(|opt| opt.id == pick_id))
-                .map(|pick_opt| {
-                    let short = short_option_label(pick_opt);
-                    chip_row(suggest_pick_chip(
-                        call.id.clone(),
-                        pick_opt.id.clone(),
-                        t!("Add pick: {label}", label = short).into(),
-                        cards,
-                        t,
-                    ))
-                })
-                .or_else(|| on_work.then(|| on_work_chip(t)));
-            let sum = if has_text {
-                Some(t!("Your words only, no pick").into())
-            } else if file_count > 0 {
-                Some(t!("Add a line or a pick").into())
-            } else {
-                on_work.then(|| t!("Answer @{name}", name = call.asker.name).into())
-            };
-            (chip, sum, false)
+            (on_work.then(|| on_work_chip(t)), None, explicit.is_some())
         }
     }
 }
@@ -746,7 +642,7 @@ impl Workbench {
             let answer = sent.await;
             let _ = bench.update_in(cx, |bench, window, cx| {
                 let toast = match answer {
-                    Ok(()) => crate::toast::info(t!("Sent to @{name}", name = name)),
+                    Ok(()) => crate::toast::info(t!("Sent to @{name}'s chat", name = name)),
                     Err(error) => {
                         let composing = bench.composing_mut(&owner);
                         if let Some(composing) = composing.filter(|it| it.is_empty(cx)) {

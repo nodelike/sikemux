@@ -232,7 +232,10 @@ private fun ArtifactComposerContent(
             problem = problem ?: if (!isOpen) NOT_CONNECTED else null,
             busy = sending,
             enabled = isOpen,
-            topStrip = { ArtifactContextChip(hasLinkedCall = target.linkedCall != null, olderVersion = olderVersion) },
+            topStrip =
+                olderVersion?.let {
+                    { OlderVersionChip(version = it, hasLinkedCall = target.linkedCall != null) }
+                },
             modifier = Modifier.padding(horizontal = SikemuxSpace.s2h, vertical = SikemuxSpace.s2),
         )
     }

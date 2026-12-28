@@ -28,7 +28,13 @@
 //!                               scene with a host step and none of these signs in first
 //!   signed-out                  signs Antigravity out; its sign-in in a terminal asks for a
 //!                               code: 4821 signs it in, 0000 ends well but leaves it signed out
-//!   antigravity-account "NAME"  signs in one more Antigravity account called NAME
+//!   account "NAME" USED DAYS [EMAIL "ADVERTISED"]
+//!                               signs in one more Claude account called NAME with USED percent
+//!                               of its week gone, ending in DAYS, as EMAIL and going by ADVERTISED
+//!   antigravity-account "NAME" [EMAIL FILE]
+//!                               signs in one more Antigravity account called NAME, as EMAIL with
+//!                               the limits FILE gives as `agy -p /usage` prints them
+//!   antigravity-is EMAIL FILE   has the first Antigravity account be EMAIL, with FILE's limits
 //!   slow S                      has Antigravity take S seconds to start from here on
 //!   claude-version V            has the stand-in Claude say it is release V, as an old one
 //!   tailnet [signed-out|no-https|no-funnel|no-operator]
@@ -150,7 +156,7 @@ use gpui::{
     point, px, size, AnyWindowHandle, AppContext, Bounds, ElementId, ExternalPaths, FileDropEvent,
     HeadlessAppContext, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PinchEvent, PlatformInput, Role, ScrollDelta, ScrollEvent, ScrollSource,
-    SharedString, TouchPhase,
+    SharedString, Styled as _, TouchPhase,
 };
 use serde_json::{json, Value};
 use sikemux_client::client::CoreClient;
@@ -271,8 +277,12 @@ fn main() -> anyhow::Result<()> {
     }
     let clock = args.work.join("clock");
     std::fs::write(&clock, "0")?;
-    let asks = (steps.iter())
-        .any(|step| matches!(step.verb.as_str(), "ask" | "work-request" | "work-status"));
+    let asks = (steps.iter()).any(|step| {
+        matches!(
+            step.verb.as_str(),
+            "ask" | "work-request" | "work-status" | "a2a" | "trust"
+        )
+    });
     let account = (steps.iter())
         .any(|step| matches!(step.verb.as_str(), "signed-in" | "host"))
         .then(|| {
@@ -322,7 +332,10 @@ fn main() -> anyhow::Result<()> {
             |window, cx| {
                 let view = cx.new(|cx| workbench::Workbench::new(link, window, cx));
                 *kept.borrow_mut() = Some(view.clone());
-                cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
+                // Clear over the window's ground, as the app's own windows are.
+                cx.new(|cx| {
+                    gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+                })
             },
         )
     })?;

@@ -632,6 +632,7 @@ async fn remote_browser_prefers_spawning_lead_host_over_idle_secondary_mac() {
         landed_head: None,
         branch: None,
         pending: Some("test-lead".into()),
+        permission_mode: None,
     });
     temple.names().adopt(
         crate::server::names::Adopted {
@@ -765,6 +766,7 @@ async fn remote_vault_routes_list_fill_and_request_to_lead_host_without_exposing
             document: None,
             source: VaultSource::Sikemux,
             delivery_mode: None,
+            agent_readable: None,
         },
     )
     .expect("seed vault entry on throne");
@@ -788,6 +790,7 @@ async fn remote_vault_routes_list_fill_and_request_to_lead_host_without_exposing
         landed_head: None,
         branch: None,
         pending: Some("test-lead".into()),
+        permission_mode: None,
     });
     temple.names().adopt(
         crate::server::names::Adopted {
@@ -823,6 +826,7 @@ async fn remote_vault_routes_list_fill_and_request_to_lead_host_without_exposing
         // Keep `pending` set so the link-startup `Team { agents: [] }` resync does not prune
         // this synthetic worker before the test exercises `vault.*`.
         pending: Some("test-spawn".into()),
+        permission_mode: None,
     });
     throne.names().adopt(
         crate::server::names::Adopted {
@@ -1351,6 +1355,7 @@ async fn org_shed_blocks_browser_and_vault_mesh_and_personal_vault_scope() {
         document: None,
         source: VaultSource::Sikemux,
         delivery_mode: None,
+        agent_readable: None,
     };
     let upsert_personal_err = agent_vault::upsert(&shed, personal_params.clone())
         .expect_err("org-shed upsert must reject personal scope");
@@ -1386,6 +1391,7 @@ async fn org_shed_blocks_browser_and_vault_mesh_and_personal_vault_scope() {
             document: None,
             source: VaultSource::Sikemux,
             delivery_mode: None,
+            agent_readable: None,
         },
     )
     .expect("save org entry");

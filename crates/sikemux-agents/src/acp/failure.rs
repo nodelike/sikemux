@@ -283,19 +283,235 @@ pub fn out_of_usage(said: &str) -> bool {
         || lower.contains("third-party usage limit")
 }
 
-/// Whether `said` says the provider rejected the turn for missing or expired authentication.
+/// Whether a structured error string says the provider rejected the turn for missing or expired
+/// authentication. Only call on known error messages, never on arbitrary assistant prose.
 pub fn sounds_auth_required(said: &str) -> bool {
     let lower = said.to_lowercase();
     [
         "authentication required",
+        "authentication_failed",
+        "failed to authenticate",
         "not authenticated",
         "sign in required",
         "sign-in required",
+        "signinrequired",
+        "sign_in_required",
         "unauthenticated",
         "auth required",
+        "401 unauthorized",
+        "code 401",
+        "code: 401",
+        "code=401",
+        "status 401",
+        "status: 401",
+        "status=401",
+        "error 401",
+        "http 401",
+        "(401)",
     ]
     .iter()
     .any(|sign| lower.contains(sign))
+}
+
+const MAX_STANDALONE_WALL_CHARS: usize = 240;
+
+fn strip_leading_warning(text: &str) -> &str {
+    text.trim_start()
+        .trim_start_matches(['⚠', '\u{fe0f}'])
+        .trim_start()
+}
+
+fn standalone_wall_text(said: &str) -> Option<String> {
+    let trimmed = said.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_STANDALONE_WALL_CHARS {
+        return None;
+    }
+    let mut lines = trimmed.lines();
+    let first = lines.next()?.trim();
+    if first.is_empty() || first.starts_with(['#', '-', '*', '>', '`', '|', '[']) {
+        return None;
+    }
+    let second = match (lines.next(), lines.next()) {
+        (None, _) => None,
+        (Some(line), None) => {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with(['#', '-', '*', '>', '`', '|', '[']) {
+                return None;
+            }
+            Some(line)
+        }
+        (Some(_), Some(_)) => return None,
+    };
+    Some(match second {
+        Some(second) => format!("{first} {second}"),
+        None => first.to_owned(),
+    })
+}
+
+fn strip_error_prefix(mut text: &str) -> &str {
+    loop {
+        let cleaned = strip_leading_warning(text);
+        let next = cleaned
+            .strip_prefix("api error:")
+            .or_else(|| cleaned.strip_prefix("error:"))
+            .or_else(|| cleaned.strip_prefix("error 401:"))
+            .or_else(|| cleaned.strip_prefix("status 401:"))
+            .or_else(|| cleaned.strip_prefix("http 401:"))
+            .or_else(|| cleaned.strip_prefix("401:"))
+            .or_else(|| cleaned.strip_prefix("error 429:"))
+            .or_else(|| cleaned.strip_prefix("status 429:"))
+            .or_else(|| cleaned.strip_prefix("http 429:"))
+            .or_else(|| cleaned.strip_prefix("429:"));
+        match next {
+            Some(rest) => text = rest.trim_start(),
+            None => return cleaned,
+        }
+    }
+}
+
+fn starts_with_usage_limit_phrase(text: &str) -> bool {
+    const PHRASES: &[&str] = &[
+        "usage limit reached",
+        "usage limit exceeded",
+        "third-party usage limit reached",
+        "third-party usage limit exceeded",
+        "third-party usage limit",
+        "claude ai usage limit reached",
+        "claude usage limit reached",
+    ];
+    PHRASES.iter().any(|phrase| {
+        text.strip_prefix(phrase).is_some_and(|rest| {
+            rest.is_empty()
+                || rest.starts_with(['.', '!', ':', '|', '(', '·', '—', '-'])
+                || rest.strip_prefix(' ').is_some_and(|tail| {
+                    tail.starts_with(['·', '—', '-', '|', '('])
+                        || tail.starts_with("please ")
+                        || tail.starts_with("try ")
+                        || tail.starts_with("resets")
+                        || tail.starts_with("until ")
+                        || tail.starts_with("for ")
+                        || tail.starts_with("at ")
+                        || tail.starts_with("in ")
+                })
+        })
+    })
+}
+
+/// Whether `said` is a standalone short (1-2 line) usage-limit wall written in place of an answer
+/// (such as Claude Code's synthetic limit lines in PTY transcripts), never normal assistant
+/// prose or markdown that discusses usage limits.
+pub fn standalone_usage_limit_wall(said: &str) -> bool {
+    let Some(wall) = standalone_wall_text(said) else {
+        return false;
+    };
+    let warning_stripped = strip_leading_warning(&wall);
+    if USAGE_LIMIT_PREFIXES
+        .iter()
+        .any(|prefix| warning_stripped.starts_with(prefix))
+    {
+        return true;
+    }
+    let lower = wall.to_lowercase();
+    let body = strip_error_prefix(&lower).trim_end_matches(['.', '!']);
+    if starts_with_usage_limit_phrase(body) {
+        return true;
+    }
+    if let Some((first, rest)) = body.split_once(' ') {
+        let is_window = first.starts_with(|c: char| c.is_ascii_digit())
+            || matches!(
+                first,
+                "hourly"
+                    | "daily"
+                    | "weekly"
+                    | "monthly"
+                    | "session"
+                    | "plan"
+                    | "account"
+                    | "org"
+                    | "workspace"
+            );
+        if is_window {
+            let rest = rest.trim_start();
+            let rest = rest
+                .strip_prefix("hour ")
+                .or_else(|| rest.strip_prefix("hours "))
+                .or_else(|| rest.strip_prefix("day "))
+                .or_else(|| rest.strip_prefix("days "))
+                .unwrap_or(rest)
+                .trim_start();
+            if starts_with_usage_limit_phrase(rest) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether `said` is a standalone short (1-2 line) auth-required wall written in place of an
+/// answer (for unstructured PTY turns), never normal assistant prose or markdown mentioning
+/// auth/401s.
+pub fn standalone_auth_wall(said: &str) -> bool {
+    let Some(wall) = standalone_wall_text(said) else {
+        return false;
+    };
+    let lower = wall.to_lowercase();
+    let body = strip_error_prefix(&lower).trim_end_matches(['.', '!']);
+    const COLON_WALLS: &[&str] = &["failed to authenticate", "authentication_failed"];
+    if COLON_WALLS.iter().any(|wall| {
+        body == *wall
+            || body
+                .strip_prefix(wall)
+                .is_some_and(|rest| rest.starts_with([':', '.', '!', '·', '—', '-']))
+    }) {
+        return true;
+    }
+    const EXACT_WALLS: &[&str] = &[
+        "authentication required",
+        "authentication_failed",
+        "failed to authenticate",
+        "not authenticated",
+        "not logged in",
+        "invalid api key",
+        "sign in required",
+        "sign-in required",
+        "signinrequired",
+        "sign_in_required",
+        "unauthenticated",
+        "auth required",
+        "http 401 unauthorized",
+        "401 unauthorized",
+        "unauthorized",
+    ];
+    EXACT_WALLS.iter().any(|wall| {
+        body == *wall
+            || body.strip_prefix(wall).is_some_and(|rest| {
+                rest.starts_with([':', '.', '!', ' ', '·', '—', '-']) && {
+                    let tail = rest.trim_start_matches([':', '.', '!', ' ', '·', '—', '-']);
+                    tail.is_empty()
+                        || tail.starts_with("please sign in")
+                        || tail.starts_with("please log in")
+                        || tail.starts_with("please run /login")
+                        || tail.starts_with("please authenticate")
+                        || tail.starts_with("sign in")
+                        || tail.starts_with("log in")
+                        || tail.starts_with("run /login")
+                        || tail.starts_with("run `")
+                        || tail.starts_with("run claude auth")
+                        || tail.starts_with("invalid")
+                        || tail.starts_with("expired")
+                        || tail.starts_with("missing")
+                        || tail.starts_with("token ")
+                        || tail.starts_with("oauth ")
+                        || tail.starts_with("credentials ")
+                        || tail.starts_with("session ")
+                        || tail.starts_with("api key")
+                        || tail.starts_with("signinrequired")
+                        || tail.starts_with("sign_in_required")
+                        || tail.starts_with("authentication_failed")
+                        || tail.starts_with("failed to authenticate")
+                }
+            })
+    })
 }
 
 /// What another agent is told of one a usage limit stopped. Agents never see limits, reset times
@@ -599,5 +815,85 @@ mod tests {
             clean_retry_detail("service", "Anthropic answered 529"),
             "Anthropic answered 529"
         );
+    }
+
+    #[test]
+    fn sounds_auth_required_matches_structured_401_and_sign_in_errors() {
+        for err in [
+            "Authentication required",
+            "HTTP 401 Unauthorized: invalid OAuth token",
+            "PERMISSION_DENIED (code 401): SignInRequired",
+            "Error 401: SignInRequired",
+            "status=401: authentication_failed",
+            "UNAUTHENTICATED: please run /login",
+        ] {
+            assert!(sounds_auth_required(err), "expected auth required: {err}");
+        }
+        assert!(!sounds_auth_required("Model not found"));
+        assert!(!sounds_auth_required(
+            "5-hour third-party usage limit reached"
+        ));
+    }
+
+    #[test]
+    fn standalone_walls_ignore_assistant_markdown_and_prose() {
+        for auth in [
+            "Authentication required",
+            "⚠ Authentication required",
+            "Error: 401 Unauthorized",
+            "⚠ Error: 401 Unauthorized",
+            "SignInRequired",
+            "Error 401: SignInRequired",
+            "Status 401: authentication_failed",
+            "HTTP 401 Unauthorized: token expired",
+            "Not logged in · Please run /login",
+            "Invalid API key · Please run /login",
+            "Failed to authenticate: this login reached its time limit and cannot be renewed. Run claude auth login to sign in again.",
+            "⚠ Authentication required\nPlease run /login to continue.",
+        ] {
+            assert!(standalone_auth_wall(auth), "expected auth wall: {auth}");
+        }
+
+        for limit in [
+            "5-hour third-party usage limit reached",
+            "⚠ 5-hour third-party usage limit reached",
+            "5-hour usage limit reached",
+            "Weekly usage limit reached",
+            "Usage limit reached. Please try again later.",
+            "⚠ Usage limit reached.",
+            "You've hit your 5-hour limit · resets 3pm",
+            "⚠ You've hit your 5-hour limit · resets 3pm",
+            "Claude AI usage limit reached|1823787000",
+            "⚠ 5-hour usage limit reached\nResets in 2 hours.",
+            "You've hit your weekly limit\nResets Monday 3pm (UTC)",
+        ] {
+            assert!(
+                standalone_usage_limit_wall(limit),
+                "expected usage limit wall: {limit}"
+            );
+        }
+
+        for prose in [
+            "### Reviewer 1 Report: Auth Audit\n\nChecked auth required, OAuth token, 401, and SignInRequired paths.",
+            "## Reviewer 2\n\n### Verdict: REQUEST CHANGES\n\nFAIL: unauthenticated requests must return 401.",
+            "Verified: unauthenticated requests return 401 Unauthorized.",
+            "Fixed the authentication required check in middleware.",
+            "Updated tests for 5-hour third-party usage limit reached copy.",
+            "Checked usage limit reached handling in report.rs.",
+            "Not logged in users are redirected to /login.",
+            "Invalid API key handling was audited and passes.",
+            "Failed to authenticate requests are covered by integration tests.",
+            "5-hour usage limit reached copy was updated in failure.rs.",
+            "Authentication required\nI verified that `/api/org` returns 401 when unauthenticated.",
+        ] {
+            assert!(
+                !standalone_auth_wall(prose),
+                "prose must not match standalone_auth_wall: {prose}"
+            );
+            assert!(
+                !standalone_usage_limit_wall(prose),
+                "prose must not match standalone_usage_limit_wall: {prose}"
+            );
+        }
     }
 }

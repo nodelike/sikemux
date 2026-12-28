@@ -270,7 +270,7 @@ impl ServeCore for Core {
 
     fn schedule_task_output_notice(self: &Arc<Self>, id: SessionId, delay: Duration) {
         let core = self.clone();
-        tokio::spawn(async move {
+        self.spawn(async move {
             tokio::time::sleep(delay).await;
             if let Some(session) = core.session(id) {
                 session::mark_task_output_noticed(&session);

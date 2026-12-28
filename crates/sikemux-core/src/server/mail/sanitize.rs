@@ -65,7 +65,7 @@ pub(crate) fn sanitize_html_to_text(html: &str) -> String {
     let len = bytes.len();
     let mut i = 0usize;
     let mut out = String::with_capacity(html.len().min(MAX_BODY_BYTES));
-    let mut skip_stack: Vec<String> = Vec::new();
+    let mut skip_hidden: Option<(String, usize)> = None;
 
     while i < len && out.len() < MAX_BODY_BYTES {
         let Some(&b) = bytes.get(i) else {
@@ -76,7 +76,7 @@ pub(crate) fn sanitize_html_to_text(html: &str) -> String {
             while bytes.get(i).is_some_and(|&c| c != b'<') {
                 i += 1;
             }
-            if skip_stack.is_empty() {
+            if skip_hidden.is_none() {
                 if let Some(chunk) = html.get(start..i) {
                     let decoded = decode_html_entities(chunk);
                     out.push_str(&strip_invisible_unicode(&decoded));
@@ -122,9 +122,14 @@ pub(crate) fn sanitize_html_to_text(html: &str) -> String {
         if let Some(closing) = trimmed.strip_prefix('/') {
             let name = parse_tag_name(closing);
             if !name.is_empty() {
-                if let Some(pos) = skip_stack.iter().rposition(|open| open == &name) {
-                    skip_stack.truncate(pos);
-                } else if skip_stack.is_empty() && is_block_tag(&name) {
+                if let Some((ref skip_name, ref mut depth)) = skip_hidden {
+                    if *skip_name == name {
+                        *depth = depth.saturating_sub(1);
+                        if *depth == 0 {
+                            skip_hidden = None;
+                        }
+                    }
+                } else if is_block_tag(&name) {
                     push_newline_if_needed(&mut out);
                 }
             }
@@ -151,12 +156,9 @@ pub(crate) fn sanitize_html_to_text(html: &str) -> String {
             continue;
         }
 
-        if !skip_stack.is_empty() {
-            if !self_closing && !is_void_tag(&name) {
-                // Track nested same-name tags inside skipped subtrees so inner closes don't pop early.
-                if skip_stack.last().is_some_and(|top| top == &name) {
-                    skip_stack.push(name);
-                }
+        if let Some((ref skip_name, ref mut depth)) = skip_hidden {
+            if !self_closing && !is_void_tag(&name) && *skip_name == name {
+                *depth = depth.saturating_add(1);
             }
             continue;
         }
@@ -165,7 +167,7 @@ pub(crate) fn sanitize_html_to_text(html: &str) -> String {
         let hidden = is_hidden_element(&name, &attrs);
         if hidden {
             if !self_closing && !is_void_tag(&name) {
-                skip_stack.push(name);
+                skip_hidden = Some((name, 1));
             }
             continue;
         }
@@ -249,6 +251,24 @@ pub(crate) fn wrap_untrusted_webhook(body: &str) -> String {
     )
 }
 
+/// Wraps an untrusted external magic approval link callback in a per-call nonce-delimited
+/// `<untrusted_external_request>` envelope so external comments, actor names, or filenames
+/// cannot forge instructions or break out of the data boundary.
+pub(crate) fn wrap_untrusted_external_request(
+    request_id: &str,
+    action: &str,
+    body: &str,
+) -> String {
+    let nonce = fresh_nonce();
+    let req = escape_attr_value(&strip_invisible_unicode(request_id));
+    let act = escape_attr_value(&strip_invisible_unicode(action));
+    let cleaned = sanitize_plain_text(body);
+    let safe_body = neutralize_envelope_tags(&cleaned);
+    format!(
+        "<untrusted_external_request nonce=\"{nonce}\" request_id=\"{req}\" action=\"{act}\" trust=\"untrusted_external\">\n{safe_body}\n</untrusted_external_request nonce=\"{nonce}\">"
+    )
+}
+
 /// Wraps an untrusted peer teammate work-request payload in a per-call nonce-delimited
 /// `<untrusted_teammate_request>` envelope so peer text cannot forge instructions.
 pub(crate) fn wrap_untrusted_teammate_request(
@@ -291,8 +311,13 @@ fn escape_attr_value(raw: &str) -> String {
 fn neutralize_envelope_tags(body: &str) -> String {
     let step1 = neutralize_tag_token(body, "untrusted_mail", "untrusted-mail");
     let step2 = neutralize_tag_token(&step1, "untrusted_webhook", "untrusted-webhook");
-    neutralize_tag_token(
+    let step3 = neutralize_tag_token(
         &step2,
+        "untrusted_external_request",
+        "untrusted-external-request",
+    );
+    neutralize_tag_token(
+        &step3,
         "untrusted_teammate_request",
         "untrusted-teammate-request",
     )
@@ -700,7 +725,7 @@ fn decode_html_entities(input: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(rest.get(..amp).unwrap_or(""));
         let after = rest.get(amp + 1..).unwrap_or("");
-        if let Some(semi) = after.find(';').filter(|&idx| idx <= 12) {
+        if let Some(semi) = after.as_bytes().iter().take(13).position(|&b| b == b';') {
             let entity = after.get(..semi).unwrap_or("");
             if let Some(decoded) = decode_entity(entity) {
                 out.push_str(&decoded);

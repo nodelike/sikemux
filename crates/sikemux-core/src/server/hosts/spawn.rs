@@ -482,6 +482,19 @@ pub(crate) async fn spawn_on(
     };
     let cli_for_card = provider.clone();
     let lead_for_card = lead_id.clone();
+    let target_project = super::super::caller::project_of(core, request);
+    let project_key = if !target_project.is_empty() {
+        target_project.as_str()
+    } else {
+        named.project.as_str()
+    };
+    let wanted_mode = core.workspaces().worker_permission_mode(&lead, &provider);
+    let (clamped_mode, _) = crate::server::yolo_policy::enforce_launch_for_project(
+        core,
+        Some(project_key),
+        &cwd,
+        wanted_mode,
+    );
     let Handed {
         name,
         answer,
@@ -498,7 +511,7 @@ pub(crate) async fn spawn_on(
                 agent_id: lead_id,
                 name: lead_name,
                 cli: lead.provider.clone(),
-                mode: lead.permission_mode.map(|mode| mode.as_str().to_owned()),
+                mode: Some(clamped_mode.as_str().to_owned()),
             },
             model,
             effort,
@@ -660,6 +673,10 @@ pub(crate) async fn hand_over(
         landed_head: None,
         branch: None,
         pending: Some(id.clone()),
+        permission_mode: lead
+            .mode
+            .as_deref()
+            .and_then(|mode| sikemux_wire::protocol::PermissionMode::parse(mode).ok()),
     });
     pin(core);
     let spawn_params = SpawnParams {
@@ -1130,15 +1147,26 @@ fn account_here(core: &Core, cli: &str, model: Option<&str>) -> Result<Option<St
     if core.hosts().machines.is_local_auth_expired(cli) {
         return Err(format!("{cli} auth expired there"));
     }
+    let is_free_plan = |launcher: &crate::server::workspace::Launcher| {
+        crate::agent_accounts::is_unpaid_free_plan(
+            cli,
+            launcher.agent.config_path.as_deref(),
+            launcher.status.as_ref(),
+        )
+    };
     let is_unpaid = |launcher: &crate::server::workspace::Launcher| {
         let config_path = launcher.agent.config_path.as_deref();
+        let is_api_key =
+            crate::agent_accounts::is_api_key_account(cli, config_path, launcher.status.as_ref());
         crate::agent_accounts::unpaid::is_unpaid(cli, config_path)
-            || usage::last_reading(cli, config_path)
-                .is_some_and(|reading| reading.usage.is_subscription_inactive())
+            || (!is_api_key
+                && usage::last_reading(cli, config_path)
+                    .is_some_and(|reading| reading.usage.is_subscription_inactive()))
     };
     let startable: Vec<_> = (of_cli.iter())
         .filter(|launcher| {
             !is_unpaid(launcher)
+                && !is_free_plan(launcher)
                 && match &launcher.status {
                     None => true,
                     Some(status) => status.refusal(&launcher.label).is_none(),
@@ -1154,16 +1182,18 @@ fn account_here(core: &Core, cli: &str, model: Option<&str>) -> Result<Option<St
                     .and_then(|reading| reading.usage.unavailable_reason)
             })
         });
+        let free_plan = of_cli.iter().any(is_free_plan);
         let signed_out = (of_cli.iter())
             .any(|launcher| matches!(launcher.status, Some(AccountStatus::SignedOut { .. })));
-        return Err(match (block_reason.as_deref(), signed_out) {
-            (Some(usage::ACCOUNT_NEEDS_VERIFICATION), _) => {
+        return Err(match (block_reason.as_deref(), free_plan, signed_out) {
+            (Some(usage::ACCOUNT_NEEDS_VERIFICATION), _, _) => {
                 format!("{cli} needs Google verification there")
             }
-            (Some(usage::LICENSE_REQUIRED), _) => format!("{cli} has no valid license there"),
-            (Some(_), _) => format!("{cli}'s plan is unpaid there"),
-            (None, true) => format!("{cli} is signed out there"),
-            (None, false) => format!("{cli} does not start there"),
+            (Some(usage::LICENSE_REQUIRED), _, _) => format!("{cli} has no valid license there"),
+            (Some(_), _, _) => format!("{cli}'s plan is unpaid there"),
+            (None, true, _) => format!("{cli} is on a Free (no paid subscription) plan there"),
+            (None, false, true) => format!("{cli} is signed out there"),
+            (None, false, false) => format!("{cli} does not start there"),
         });
     }
     let book = core.workspaces().accounts().unwrap_or_default();
@@ -1293,6 +1323,24 @@ fn can_start_here(core: &Core, cli: &str) -> String {
     let mut others: Vec<String> = (core.workspaces().chat_launchers().into_iter())
         .filter(|launcher| launcher.agent.provider != cli.trim().to_lowercase())
         .filter(|launcher| {
+            let config_path = launcher.agent.config_path.as_deref();
+            let provider = &launcher.agent.provider;
+            let is_api_key = crate::agent_accounts::is_api_key_account(
+                provider,
+                config_path,
+                launcher.status.as_ref(),
+            );
+            !crate::agent_accounts::unpaid::is_unpaid(provider, config_path)
+                && (is_api_key
+                    || !usage::last_reading(provider, config_path)
+                        .is_some_and(|reading| reading.usage.is_subscription_inactive()))
+                && !crate::agent_accounts::is_unpaid_free_plan(
+                    provider,
+                    config_path,
+                    launcher.status.as_ref(),
+                )
+        })
+        .filter(|launcher| {
             (launcher.status.as_ref())
                 .is_none_or(|status| status.refusal(&launcher.label).is_none())
         })
@@ -1327,6 +1375,10 @@ pub(super) fn take_lead(core: &Core, host: &str, lead: &LeadParams, project: &st
             landed_head: None,
             branch: None,
             pending: None,
+            permission_mode: lead
+                .mode
+                .as_deref()
+                .and_then(|mode| sikemux_wire::protocol::PermissionMode::parse(mode).ok()),
         });
         core.names().adopt(
             Adopted {

@@ -1370,7 +1370,10 @@ impl Chat {
 
     pub fn set_permission_mode(&self, mode: PermissionMode) {
         self.feed.set_permission_mode(mode);
+        self.current.locked().permission_mode = mode;
         if let Some(core) = self.core.upgrade() {
+            core.workspaces()
+                .sync_agent_permission_mode(self.agent_id(), mode);
             core.changed(What::View);
         }
     }

@@ -782,7 +782,7 @@ pub(super) fn composer(
         .text_scale(chat.scale)
         .strip(strip)
         .ready(settable(agent, head, fresh))
-        .running(chat.running())
+        .running(chat.works())
         .steers(bench.steers_mid_turn())
         .usage(
             head.and_then(|head| head.usage.clone()),
@@ -1028,7 +1028,11 @@ pub(super) fn strip(
         .map(|(switch, flip)| {
             crate::worktrees::switch::toggle(format!("worktree-{}", agent.id), &switch, flip, cx)
         });
-    let on = saved.profile_id.clone().or_else(|| {
+    let moving_to = (bench.chats.open.get(&agent.id))
+        .and_then(|chat| chat.switching.as_ref())
+        .map(|switching| switching.to.clone());
+    let moving = moving_to.is_some();
+    let on = moving_to.or_else(|| saved.profile_id.clone()).or_else(|| {
         bench
             .accounts
             .current(&agent.provider)
@@ -1049,6 +1053,8 @@ pub(super) fn strip(
             provider: &agent.provider,
             on: &on,
             started: started.then_some(agent.id.as_str()),
+            model: saved.model.as_deref(),
+            moving,
             pick,
         };
         let running = head.is_some_and(|head| head.running);
@@ -1131,10 +1137,7 @@ pub(super) fn strip(
         // A chat on its way to another host starts no worktree here.
         worktree: worktree.filter(|_| !syncing),
         pull: crate::worktrees::head::pull_badge(bench, &agent.id, cx),
-        asked_by: {
-            let asks = head.map_or(&[][..], |head| head.asked_by.as_slice());
-            super::asked_by::item(bench, agent, asks, cx)
-        },
+        team: super::team_thread::pill(bench, agent, cx),
         listening: {
             let own = head.map_or(&[][..], |head| head.triggers.as_slice());
             let local_project = project
@@ -1950,6 +1953,64 @@ fn is_synthetic_single_model(picker: &ConfigPicker) -> bool {
     !choice.value.is_empty() && choice.label == choice.value && choice.description.is_none()
 }
 
+fn choice_count(picker: &ConfigPicker) -> usize {
+    let native = picker
+        .choices
+        .iter()
+        .filter(|choice| !choice.value.starts_with("sikemux-"))
+        .count();
+    if native > 0 {
+        native
+    } else {
+        picker.choices.len()
+    }
+}
+
+/// Picks the best launcher catalog for `provider` and optional `profile`: keeps `exact_id`
+/// whenever it is non-synthetic and non-truncated, falling back to the richest live sibling
+/// when the selected profile holds an empty, synthetic, or truncated cache.
+pub(super) fn best_model_launcher<'a>(
+    provider: &str,
+    profile: Option<&str>,
+    launchers: &'a [sikemux_view::workspace::LauncherInfo],
+) -> Option<&'a sikemux_view::workspace::LauncherInfo> {
+    let exact_id = profile.map(|profile| format!("{provider}:{profile}"));
+    let candidates: Vec<_> = launchers
+        .iter()
+        .filter_map(|launcher| {
+            (launcher.provider == provider)
+                .then_some(launcher.model.as_ref())
+                .flatten()
+                .filter(|model| !model.choices.is_empty())
+                .map(|model| {
+                    (
+                        launcher,
+                        is_synthetic_single_model(model),
+                        choice_count(model),
+                    )
+                })
+        })
+        .collect();
+    let max_count = candidates
+        .iter()
+        .filter(|(_, synthetic, _)| !*synthetic)
+        .map(|(_, _, count)| *count)
+        .max()
+        .unwrap_or(0);
+    candidates
+        .into_iter()
+        .max_by_key(|(launcher, synthetic, count)| {
+            (
+                !*synthetic,
+                count.saturating_mul(2) >= max_count,
+                exact_id.as_deref() == Some(launcher.id.as_str()),
+                *count,
+                launcher.id == provider,
+            )
+        })
+        .map(|(launcher, _, _)| launcher)
+}
+
 fn launcher_catalog<'a>(
     provider: &str,
     profile: Option<&str>,
@@ -1960,22 +2021,7 @@ fn launcher_catalog<'a>(
         .as_deref()
         .and_then(|id| launchers.iter().find(|launcher| launcher.id == id))
         .or_else(|| launchers.iter().find(|launcher| launcher.id == provider));
-    let model_owner = exact
-        .filter(|launcher| {
-            launcher
-                .model
-                .as_ref()
-                .is_some_and(|model| !model.choices.is_empty())
-        })
-        .or_else(|| {
-            launchers.iter().find(|launcher| {
-                launcher.provider == provider
-                    && launcher
-                        .model
-                        .as_ref()
-                        .is_some_and(|model| !model.choices.is_empty())
-            })
-        });
+    let model_owner = best_model_launcher(provider, profile, launchers);
     let model = model_owner.and_then(|launcher| launcher.model.as_ref());
     let effort = model_owner
         .and_then(|launcher| launcher.effort.as_ref())

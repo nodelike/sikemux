@@ -286,11 +286,9 @@ impl Tailscale {
         }
         if sync_listener && core.remote().tailnet_only() {
             if let Some(core_arc) = core.arc() {
-                if tokio::runtime::Handle::try_current().is_ok() {
-                    tokio::spawn(async move {
-                        crate::server::remote::sync_tailnet_listener(&core_arc).await;
-                    });
-                }
+                core.spawn(async move {
+                    crate::server::remote::sync_tailnet_listener(&core_arc).await;
+                });
             }
         }
         if changed {
@@ -446,6 +444,19 @@ impl Tailscale {
     ) {
         self.shares
             .record_host_blocked_hint(core, execution_id, local_port, dns_name, hint);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_test_active_share(
+        &self,
+        execution_id: &str,
+        project: &str,
+        task_id: &str,
+        label: &str,
+        local_port: u16,
+    ) {
+        self.shares
+            .seed_test_active_share(execution_id, project, task_id, label, local_port);
     }
 }
 

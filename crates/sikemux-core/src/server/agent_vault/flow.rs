@@ -22,7 +22,8 @@ use crate::server::workspace_state::WorkspaceParts;
 use crate::server::{Core, CoreError, CoreResult};
 
 use super::crypto::{
-    generate_totp, mask_value, normalize_domain, parse_op_ref, parse_vault_ref, redaction_tokens,
+    candidate_domain_matches, generate_totp, mask_value, normalize_domain, parse_op_ref,
+    parse_vault_ref, redaction_tokens,
 };
 use super::store::StoredEntry;
 
@@ -226,6 +227,7 @@ pub(crate) async fn submit_request(
             fields: params.fields,
             document,
             subtitle: None,
+            agent_readable: Some(params.agent_readable.unwrap_or(false)),
         };
         let mut store = core.agent_vault().store.locked();
         if params.ephemeral {
@@ -259,8 +261,16 @@ pub(crate) async fn submit_request(
             .map(|f| f.key.as_str())
             .collect::<Vec<_>>()
             .join(", ");
+        let read_hint = if summary.agent_readable {
+            format!(
+                " Marked agentReadable: you may call vault_read with vault:{} to read its non-secret fields and extracted text.",
+                summary.id
+            )
+        } else {
+            " Raw values are never shown.".to_owned()
+        };
         let note = format!(
-            "The person saved '{}' ({}) to Vault as vault:{}. Available fields: [{}]. Use vault:{}.<field> with vault_fill / browser_type / browser_upload; raw values are never shown.",
+            "The person saved '{}' ({}) to Vault as vault:{}. Available fields: [{}]. Use vault:{}.<field> with vault_fill / browser_type / browser_upload.{read_hint}",
             summary.title,
             summary.category.as_str(),
             summary.id,
@@ -414,6 +424,56 @@ pub(crate) fn targets_document_file(entry: &StoredEntry, field_key: Option<&str>
     }
 }
 
+pub(crate) fn entry_allows_domain(entry: &StoredEntry, norm_domain: &str) -> bool {
+    if entry.domains.is_empty() {
+        return true;
+    }
+    if norm_domain.is_empty() {
+        return false;
+    }
+    entry
+        .domains
+        .iter()
+        .any(|pattern| candidate_domain_matches(pattern, norm_domain))
+}
+
+fn enforce_entry_domains(
+    core: &Core,
+    entry: &StoredEntry,
+    actor: &str,
+    norm_domain: &str,
+    tool: &str,
+) -> CoreResult<()> {
+    if entry_allows_domain(entry, norm_domain) {
+        return Ok(());
+    }
+    {
+        let mut store = core.agent_vault().store.locked();
+        store.record_audit(
+            &entry.id,
+            &entry.title,
+            entry.category,
+            Vec::new(),
+            actor,
+            (!norm_domain.is_empty()).then(|| norm_domain.to_owned()),
+            tool,
+            entry.delivery_mode,
+            VaultAuditStatus::Denied,
+        );
+    }
+    core.changed(What::Read(Topic::Vault));
+    let target = if norm_domain.is_empty() {
+        "this page".to_owned()
+    } else {
+        norm_domain.to_owned()
+    };
+    Err(CoreError::from(format!(
+        "vault entry '{}' is restricted to [{}] and cannot be filled on {target}",
+        entry.title,
+        entry.domains.join(", ")
+    )))
+}
+
 pub(crate) fn approval_reason(entry: &StoredEntry, domain: &str) -> Option<String> {
     if entry.category != VaultCategory::Payments {
         return None;
@@ -463,6 +523,7 @@ pub(crate) async fn resolve_for_browser(
         .map(|named| format!("@{}", named.name))
         .unwrap_or_else(|| real_agent_id.to_owned());
     let norm_domain = normalize_domain(&params.domain);
+    enforce_entry_domains(core, &entry, &actor, &norm_domain, &params.tool)?;
 
     let is_doc_file = targets_document_file(&entry, parsed.field_key.as_deref());
     if params.for_upload || is_doc_file {
@@ -545,6 +606,9 @@ pub(crate) async fn resolve_for_browser(
             }
             result.map_err(CoreError::from)?
         };
+        core.space()
+            .taint()
+            .mark_private(real_agent_id, &format!("vault:{}", entry.id));
         core.changed(What::Read(Topic::Vault));
         return Ok(VaultResolvedBrowser::File {
             staged_path: staged.0.to_string_lossy().into_owned(),
@@ -639,6 +703,9 @@ pub(crate) async fn resolve_for_browser(
             VaultAuditStatus::Filled,
         );
     }
+    core.space()
+        .taint()
+        .mark_private(real_agent_id, &format!("vault:{}", entry.id));
     core.changed(What::Read(Topic::Vault));
 
     Ok(VaultResolvedBrowser::Text {
@@ -887,6 +954,9 @@ async fn resolve_credentials_for_browser(
             VaultAuditStatus::Filled,
         );
     }
+    core.space()
+        .taint()
+        .mark_private(agent_id, &format!("vault:{}", entry.id));
     core.changed(What::Read(Topic::Vault));
 
     Ok(VaultResolvedBrowser::Credentials {

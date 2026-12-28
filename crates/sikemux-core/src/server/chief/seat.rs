@@ -156,6 +156,7 @@ async fn make(core: &Arc<Core>, project: &ProjectInfo, chief: String) -> CoreRes
         .name_chief(&chief, &core.workspaces().project_of(&project.path));
     let chosen = Launch {
         agent_id: chief,
+        project: Some(project.id.clone()),
         launcher,
         cwd: project.path.clone(),
         permission_mode: None,
@@ -258,7 +259,6 @@ fn greeting(core: &Core, project: &ProjectInfo, chief: &str) -> Option<String> {
 }
 
 pub(crate) fn person_wrote(core: &Core, agent_id: &str) {
-    super::super::sign_in_asks::moved_on(core, agent_id);
     if !is_chief(core, agent_id) {
         let Some(chief) = chief_over(core, agent_id) else {
             return;

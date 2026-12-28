@@ -632,7 +632,7 @@ impl Page {
         if let Some(id) = &item.call {
             let (_, call) = bench.call_at(id)?;
             let hint = match call.is_work_request() || call.is_org_project_request() {
-                true => crate::calls::reply_hint(call, &[]).into(),
+                true => crate::calls::reply_hint(call).into(),
                 false => t!("Answer @{name}…", name = call.asker.name),
             };
             return Some((reply::owner(id), hint));
@@ -769,7 +769,10 @@ pub(crate) fn band(
                     .truncate()
                     .text_color(t.warn)
                     .font_features(crate::theme::tabular())
-                    .child(t!("{count} need you", count = waiting)),
+                    .child(match waiting {
+                        1 => t!("1 needs you").to_owned(),
+                        _ => t!("{count} need you", count = waiting),
+                    }),
             )
         })
         .into_any_element()

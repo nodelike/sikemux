@@ -53,6 +53,8 @@ pub(super) fn new_card(core: &Core, id: u64, adding: Adding, maker: Option<Strin
         stage: adding.stage,
         trust_tier: adding.trust_tier,
         external_blocker: adding.external_blocker,
+        external_blockers: Vec::new(),
+        wait_barriers: Vec::new(),
         baton_history: adding.baton_history,
         active_asks: Vec::new(),
         status_before_ask: None,
@@ -638,6 +640,9 @@ pub fn change_card(
     if effects.pause_triggers {
         let _ = (core.board_above().work_pause_triggers)(core, project, id);
     }
+    if !effects.cancel_trigger_ids.is_empty() {
+        (core.board_above().triggers_cancel_ids)(core, &effects.cancel_trigger_ids);
+    }
     if let Some((kind, is_agent, agent_id, to_group)) = effects.baton_hop {
         (core.board_above().baton_hop)(
             core,
@@ -652,8 +657,9 @@ pub fn change_card(
 }
 
 #[derive(Default)]
-struct ChangeSideEffects {
+pub(super) struct ChangeSideEffects {
     pause_triggers: bool,
+    pub(super) cancel_trigger_ids: Vec<u64>,
     baton_hop: Option<(
         sikemux_view::work::BatonHopKind,
         bool,
@@ -671,8 +677,9 @@ pub(super) fn change_in(
     by: &By,
     id: u64,
     changes: Changes,
-) -> Result<(Value, Vec<Notice>), String> {
-    change_in_with_side_effects(core, state, project, by, id, changes).map(|(res, _)| res)
+) -> Result<(Value, Vec<Notice>, Vec<u64>), String> {
+    change_in_with_side_effects(core, state, project, by, id, changes)
+        .map(|((view, notices), effects)| (view, notices, effects.cancel_trigger_ids))
 }
 
 fn actor_label(core: &Core, by: &By) -> String {
@@ -998,6 +1005,7 @@ fn change_in_with_side_effects(
         ),
         None => false,
     };
+    let mut cancel_trigger_ids = Vec::new();
     match changes.drop {
         Some(Dropping::Drop { why, instead }) => {
             card.active_asks.clear();
@@ -1008,10 +1016,22 @@ fn change_in_with_side_effects(
                 why,
                 instead,
             });
+            for tid in barriers::collect_card_chaser_triggers(card) {
+                if !cancel_trigger_ids.contains(&tid) {
+                    cancel_trigger_ids.push(tid);
+                }
+            }
         }
         Some(Dropping::Undrop) => card.dropped = None,
         None if changes.status.is_some() => card.dropped = None,
         None => {}
+    }
+    if card.status == CardStatus::Done {
+        for tid in barriers::collect_card_chaser_triggers(card) {
+            if !cancel_trigger_ids.contains(&tid) {
+                cancel_trigger_ids.push(tid);
+            }
+        }
     }
     if changes.opened {
         card.opened_at = Some(now);
@@ -1077,6 +1097,7 @@ fn change_in_with_side_effects(
         (view, notices),
         ChangeSideEffects {
             pause_triggers,
+            cancel_trigger_ids,
             baton_hop: emitted_baton_hop,
         },
     ))

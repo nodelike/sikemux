@@ -249,14 +249,26 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
     {
         return Err(reason);
     }
+    let parsed_mode = plan
+        .mode
+        .as_deref()
+        .map(PermissionMode::parse)
+        .transpose()?;
+    let project = core.workspaces().project_of(&plan.cwd);
+    let has_local_project = core.workspaces().project_by_path_or_id(&project).is_some();
+    let effective_mode = match parsed_mode {
+        Some(mode) => Some(crate::server::workspace::clamp_for_provider(
+            &plan.provider,
+            mode,
+        )),
+        None if !has_local_project => Some(PermissionMode::WorkspaceWrite),
+        None => None,
+    };
     let lead = Lead {
         provider: String::new(),
         launch: None,
         launcher: plan.launcher.clone(),
-        permission_mode: plan
-            .mode
-            .as_deref()
-            .and_then(|mode| PermissionMode::parse(mode).ok()),
+        permission_mode: effective_mode,
     };
     let (mut launch, launcher) = core.workspaces().worker_launch(
         &lead,
@@ -274,18 +286,15 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
         saved::same_account(&plan.provider, &launch, saved)?;
         launch.resume_id = Some(saved.session_id.clone());
     }
-    if let Some(mode) = plan
-        .mode
-        .as_ref()
-        .filter(|_| plan.lead_cli == plan.provider)
-    {
-        launch.permission_mode = PermissionMode::parse(mode)?;
-    }
-    let (clamped_mode, _) =
-        crate::server::yolo_policy::enforce_launch(core, &launch.cwd, launch.permission_mode);
-    launch.permission_mode = clamped_mode;
     let project = core.workspaces().project_of(&launch.cwd);
-    clamp_org_project_permission(core, &project, &launch.cwd, &mut launch.permission_mode);
+    let (clamped_mode, clamp_reason) = crate::server::yolo_policy::enforce_launch_for_project(
+        core,
+        Some(&project),
+        &launch.cwd,
+        launch.permission_mode,
+    );
+    launch.permission_mode = clamped_mode;
+    let clamp_notice = clamp_notice(clamped_mode, clamp_reason.as_deref());
     let dynamic_tail = plan.dynamic_tail.or_else(|| {
         super::context::compute_spawn_context_sync(
             core,
@@ -310,10 +319,12 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
     );
     launch.agent_id = plan.agent_id.clone();
     let model = launch.model.clone();
-    let chat = chat::begin_worker(core, launch, &plan.lead_id, launcher).map_err(|error| {
-        core.names().forget(&plan.agent_id);
-        error.to_string()
-    })?;
+    let chat = chat::begin_worker(core, launch, &plan.lead_id, launcher, clamp_notice).map_err(
+        |error| {
+            core.names().forget(&plan.agent_id);
+            error.to_string()
+        },
+    )?;
     if let Some(title) = plan.title {
         chat.feed.set_title(&title);
         super::super::workspace::retitle(core, &plan.agent_id, Some(title), false);
@@ -485,15 +496,14 @@ pub(super) fn start(
         launch.effort = was.effort.clone();
         launch.permission_mode = was.permission_mode.min(launch.permission_mode);
     }
-    let (clamped_mode, _) =
-        crate::server::yolo_policy::enforce_launch(core, &launch.cwd, launch.permission_mode);
-    launch.permission_mode = clamped_mode;
-    clamp_org_project_permission(
+    let (clamped_mode, clamp_reason) = crate::server::yolo_policy::enforce_launch_for_project(
         core,
-        &target_project,
+        Some(&target_project),
         &launch.cwd,
-        &mut launch.permission_mode,
+        launch.permission_mode,
     );
+    launch.permission_mode = clamped_mode;
+    let clamp_notice = clamp_notice(clamped_mode, clamp_reason.as_deref());
     if let Some(effort) = effort_param(params, &provider)? {
         launch.effort = Some(effort);
     } else if let Some(role_effort) = resolved_role
@@ -550,10 +560,11 @@ pub(super) fn start(
     launch.agent_id = agent_id.clone();
     let model = launch.model.clone();
     let paid_by = launch.model_provider.clone();
-    let chat = chat::begin_worker(core, launch, &lead_id, launcher).map_err(|error| {
-        core.names().forget(&agent_id);
-        error.to_string()
-    })?;
+    let chat =
+        chat::begin_worker(core, launch, &lead_id, launcher, clamp_notice).map_err(|error| {
+            core.names().forget(&agent_id);
+            error.to_string()
+        })?;
     if let Some(tree) = &checkout.0 {
         let owner_project_id = project_info
             .as_ref()
@@ -692,26 +703,39 @@ pub(crate) fn target_project_cwd(
     }
 }
 
+fn clamp_notice(clamped_mode: PermissionMode, reason: Option<&str>) -> Option<Value> {
+    let reason = reason?;
+    let subtitle = match clamped_mode {
+        PermissionMode::Auto => "Running in Auto approval mode.",
+        _ => "Running in standard approval mode.",
+    };
+    Some(sikemux_fold::update::notice(
+        "warning",
+        reason,
+        Some(subtitle),
+    ))
+}
+
 /// Clamps viewer or inactive org-project spawns to `WorkspaceWrite` whether looked up by path or id.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn clamp_org_project_permission(
     core: &Core,
     project_key: &str,
     cwd: &Path,
     permission_mode: &mut PermissionMode,
-) {
-    let project = core
-        .workspaces()
-        .project_by_path_or_id(project_key)
-        .or_else(|| {
-            let from_cwd = core.workspaces().project_of(cwd);
-            core.workspaces().project_by_path_or_id(&from_cwd)
-        });
-    if project
-        .and_then(|p| p.org_project)
-        .is_some_and(|link| link.is_viewer() || !link.is_active())
-    {
-        *permission_mode = PermissionMode::WorkspaceWrite;
+) -> Option<String> {
+    if *permission_mode <= PermissionMode::WorkspaceWrite {
+        return None;
     }
+    let reason =
+        crate::server::yolo_policy::org_project_clamp_reason(core, Some(project_key), cwd)?;
+    eprintln!(
+        "sikemux core: clamped worker permission mode from {} to {} ({reason})",
+        permission_mode.as_str(),
+        PermissionMode::WorkspaceWrite.as_str()
+    );
+    *permission_mode = PermissionMode::WorkspaceWrite;
+    Some(reason)
 }
 
 /// Moves a new worker off its lead's account when smart accounts place it elsewhere or that

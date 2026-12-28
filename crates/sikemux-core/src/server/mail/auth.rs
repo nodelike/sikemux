@@ -47,6 +47,12 @@ pub enum MailBackend {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         vault_entry_id: Option<String>,
     },
+    MicrosoftGraph {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_mcp_server_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vault_entry_id: Option<String>,
+    },
     ImapSmtp {
         imap_host: String,
         #[serde(default = "default_imap_port")]
@@ -123,6 +129,9 @@ pub(crate) enum ResolvedAuth {
     GmailBearer {
         access_token: String,
     },
+    MicrosoftGraphBearer {
+        access_token: String,
+    },
     ImapSmtpPassword {
         username: String,
         password: String,
@@ -185,6 +194,10 @@ pub(crate) fn load_accounts(core: &Core, data_dir: Option<&Path>) -> Vec<MailAcc
                 remote_mcp_server_id,
                 ..
             }
+            | MailBackend::MicrosoftGraph {
+                remote_mcp_server_id,
+                ..
+            }
             | MailBackend::ImapSmtp {
                 remote_mcp_server_id,
                 ..
@@ -192,7 +205,7 @@ pub(crate) fn load_accounts(core: &Core, data_dir: Option<&Path>) -> Vec<MailAcc
         })
         .collect();
 
-    // Prefer live connected multi-account Gmail instances from RemoteMcpManager (PR 1).
+    // Prefer live connected multi-account Gmail & Outlook instances from RemoteMcpManager.
     let mut discovered_remote = Vec::new();
     if let Some(Provided(plugins)) = core.config().plugins {
         for connected in plugins.remote_mail_accounts(None) {
@@ -203,27 +216,46 @@ pub(crate) fn load_accounts(core: &Core, data_dir: Option<&Path>) -> Vec<MailAcc
                     &connected.slug
                 },
             );
-            discovered_remote.push(MailAccount {
-                id: format!("gmail:{}", connected.plugin_id),
-                alias,
-                backend: MailBackend::Gmail {
-                    remote_mcp_server_id: Some(connected.plugin_id),
-                    vault_entry_id: None,
-                },
-                space_scope: map_space_scope(&connected.space_scope),
-                self_addresses: Vec::new(),
-            });
+            let is_outlook = connected.plugin_id == "mcp.outlook"
+                || connected.plugin_id.starts_with("mcp.outlook:");
+            if is_outlook {
+                discovered_remote.push(MailAccount {
+                    id: format!("outlook:{}", connected.plugin_id),
+                    alias,
+                    backend: MailBackend::MicrosoftGraph {
+                        remote_mcp_server_id: Some(connected.plugin_id),
+                        vault_entry_id: None,
+                    },
+                    space_scope: map_space_scope(&connected.space_scope),
+                    self_addresses: Vec::new(),
+                });
+            } else {
+                discovered_remote.push(MailAccount {
+                    id: format!("gmail:{}", connected.plugin_id),
+                    alias,
+                    backend: MailBackend::Gmail {
+                        remote_mcp_server_id: Some(connected.plugin_id),
+                        vault_entry_id: None,
+                    },
+                    space_scope: map_space_scope(&connected.space_scope),
+                    self_addresses: Vec::new(),
+                });
+            }
         }
     }
     if discovered_remote.is_empty() {
         if let Some(dir) = data_dir {
-            discovered_remote = discover_remote_mcp_gmail_accounts(dir);
+            discovered_remote = discover_remote_mcp_mail_accounts(dir);
         }
     }
 
     for discovered in discovered_remote {
         let server_id = match &discovered.backend {
             MailBackend::Gmail {
+                remote_mcp_server_id,
+                ..
+            }
+            | MailBackend::MicrosoftGraph {
                 remote_mcp_server_id,
                 ..
             } => remote_mcp_server_id.clone(),
@@ -260,7 +292,7 @@ fn accounts_path(data_dir: &Path) -> PathBuf {
     data_dir.join(ACCOUNTS_FILE)
 }
 
-fn discover_remote_mcp_gmail_accounts(data_dir: &Path) -> Vec<MailAccount> {
+fn discover_remote_mcp_mail_accounts(data_dir: &Path) -> Vec<MailAccount> {
     let path = data_dir.join("plugins").join("remote_mcp.json");
     let Ok(bytes) = std::fs::read(&path) else {
         return Vec::new();
@@ -285,7 +317,18 @@ fn discover_remote_mcp_gmail_accounts(data_dir: &Path) -> Vec<MailAccount> {
             || slug.starts_with("gmail_")
             || slug.starts_with("gmail-")
             || name.contains("gmail");
-        if !is_gmail {
+
+        let preset_is_outlook = server.preset.as_deref().is_some_and(|p| {
+            p.eq_ignore_ascii_case("outlook") || p.eq_ignore_ascii_case("mcp.outlook")
+        });
+        let id_is_outlook = server.id == "mcp.outlook" || server.id.starts_with("mcp.outlook:");
+        let is_outlook = preset_is_outlook
+            || id_is_outlook
+            || slug == "outlook"
+            || slug.starts_with("outlook_")
+            || slug.starts_with("outlook-");
+
+        if !is_gmail && !is_outlook {
             continue;
         }
         let raw_label = server
@@ -304,16 +347,29 @@ fn discover_remote_mcp_gmail_accounts(data_dir: &Path) -> Vec<MailAccount> {
             })
             .unwrap_or(&server.slug);
         let alias = sanitize_alias(raw_label);
-        out.push(MailAccount {
-            id: format!("gmail:{}", server.id),
-            alias,
-            backend: MailBackend::Gmail {
-                remote_mcp_server_id: Some(server.id.clone()),
-                vault_entry_id: None,
-            },
-            space_scope: map_space_scope(&server.space_scope),
-            self_addresses: Vec::new(),
-        });
+        if is_outlook {
+            out.push(MailAccount {
+                id: format!("outlook:{}", server.id),
+                alias,
+                backend: MailBackend::MicrosoftGraph {
+                    remote_mcp_server_id: Some(server.id.clone()),
+                    vault_entry_id: None,
+                },
+                space_scope: map_space_scope(&server.space_scope),
+                self_addresses: Vec::new(),
+            });
+        } else {
+            out.push(MailAccount {
+                id: format!("gmail:{}", server.id),
+                alias,
+                backend: MailBackend::Gmail {
+                    remote_mcp_server_id: Some(server.id.clone()),
+                    vault_entry_id: None,
+                },
+                space_scope: map_space_scope(&server.space_scope),
+                self_addresses: Vec::new(),
+            });
+        }
     }
     out
 }
@@ -426,6 +482,53 @@ pub(crate) async fn resolve_auth(
                 account.alias
             ))
         }
+        MailBackend::MicrosoftGraph {
+            remote_mcp_server_id,
+            vault_entry_id,
+        } => {
+            if let Some(token) = core
+                .mail()
+                .resolve_provider_token(&account.id, remote_mcp_server_id.as_deref())
+            {
+                return Ok(ResolvedAuth::MicrosoftGraphBearer {
+                    access_token: token,
+                });
+            }
+            if let (Some(server_id), Some(Provided(plugins))) =
+                (remote_mcp_server_id.as_deref(), core.config().plugins)
+            {
+                match plugins.remote_fresh_access_token(server_id).await {
+                    Ok(token) if !token.trim().is_empty() => {
+                        return Ok(ResolvedAuth::MicrosoftGraphBearer {
+                            access_token: token,
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(err) if vault_entry_id.is_none() => {
+                        return Err(format!(
+                            "Could not obtain OAuth access token for Outlook account `{}`: {}",
+                            account.alias, err.message
+                        ));
+                    }
+                    Err(_) => {}
+                }
+            }
+            if let Some(entry_id) = vault_entry_id.as_deref() {
+                let entry = read_vault_entry(core, entry_id)?;
+                if let Some(token) = field_value(
+                    &entry,
+                    &["access_token", "oauth_token", "bearer_token", "token"],
+                ) {
+                    return Ok(ResolvedAuth::MicrosoftGraphBearer {
+                        access_token: token,
+                    });
+                }
+            }
+            Err(format!(
+                "No OAuth access token is available for Outlook account `{}`. Sign in to Outlook Mail in Settings -> Connectors or configure a Vault token.",
+                account.alias
+            ))
+        }
         MailBackend::ImapSmtp {
             vault_entry_id,
             use_xoauth2,
@@ -505,6 +608,10 @@ pub(crate) async fn force_refresh_gmail_token(
             remote_mcp_server_id,
             ..
         }
+        | MailBackend::MicrosoftGraph {
+            remote_mcp_server_id,
+            ..
+        }
         | MailBackend::ImapSmtp {
             remote_mcp_server_id,
             ..
@@ -552,6 +659,39 @@ pub(crate) fn account_summary(core: &Core, account: &MailAccount) -> MailAccount
                 .is_some();
             (
                 "gmail".to_owned(),
+                false,
+                true,
+                has_override || has_remote || has_vault,
+            )
+        }
+        MailBackend::MicrosoftGraph {
+            remote_mcp_server_id,
+            vault_entry_id,
+        } => {
+            let has_override = core
+                .mail()
+                .resolve_provider_token(&account.id, remote_mcp_server_id.as_deref())
+                .is_some();
+            let has_remote = remote_mcp_server_id.as_deref().is_some_and(|sid| {
+                core.config().plugins.is_some_and(|Provided(plugins)| {
+                    plugins
+                        .remote_mail_accounts(None)
+                        .iter()
+                        .any(|a| a.plugin_id == sid)
+                })
+            });
+            let has_vault = vault_entry_id
+                .as_deref()
+                .and_then(|id| read_vault_entry(core, id).ok())
+                .and_then(|e| {
+                    field_value(
+                        &e,
+                        &["access_token", "oauth_token", "bearer_token", "token"],
+                    )
+                })
+                .is_some();
+            (
+                "microsoft_graph".to_owned(),
                 false,
                 true,
                 has_override || has_remote || has_vault,

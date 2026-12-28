@@ -865,6 +865,11 @@ async fn a_chat_out_of_accounts_says_so_and_takes_one_the_person_picks() {
     let history = tempfile::tempdir().expect("history");
     let mut launch = account_launch("agent-m", history.path(), "personal,work");
     launch.fallbacks = vec![account("work", "Work")];
+    let gate = history.path().join("starting");
+    launch.env.insert(
+        "FAKE_ACP_START_GATE".into(),
+        gate.to_string_lossy().into_owned(),
+    );
     client.acp_start(launch).await.expect("start");
 
     client
@@ -889,6 +894,7 @@ async fn a_chat_out_of_accounts_says_so_and_takes_one_the_person_picks() {
     assert!(!head.running);
     assert_eq!(chat.turns_ended(), 1, "{:?}", chat.ends);
 
+    std::fs::write(&gate, "").expect("gate");
     client
         .ask(ask::AcpSwitchAccount {
             agent_id: "agent-m".into(),
@@ -896,6 +902,16 @@ async fn a_chat_out_of_accounts_says_so_and_takes_one_the_person_picks() {
         })
         .await
         .expect("switch");
+    // The move shows while the agent is still starting on the account.
+    let moving = chat
+        .until(|chat| {
+            chat.parts().any(
+                |part| matches!(part, ChatPart::Account { moved, .. } if moved.label == "Spare"),
+            )
+        })
+        .await;
+    assert!(!moving.ready(), "{:?}", moving.head());
+    std::fs::remove_file(&gate).expect("open the gate");
     until_answered(&mut chat, "account spare").await;
 }
 

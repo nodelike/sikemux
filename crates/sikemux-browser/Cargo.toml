@@ -5,6 +5,10 @@ edition = "2021"
 publish = false
 description = "The browser engine: tabs, their pages and the agents' tools, with no UI toolkit"
 
+[features]
+# Lets the film put a captured login on a page without a sign-in. Never on in a release.
+stage = []
+
 [dependencies]
 base64.workspace = true
 rquickjs = { version = "0.15", default-features = false, features = ["std", "futures", "disable-assertions"] }
@@ -17,6 +21,7 @@ sikemux-process = { path = "../sikemux-process" }
 tokio = { version = "1", features = ["rt", "sync", "time", "io-util", "net"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
+zeroize = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "gzip", "stream"] }
 
 [dev-dependencies]

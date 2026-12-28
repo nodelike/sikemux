@@ -16,7 +16,7 @@
 //! the web console's Open in Sikemux does.
 //! `sikemux://theme?data=<base64url>` asks the person to save and wear a theme from the web editor.
 //! `sikemux://server?url=<origin>` asks the person to add a company's own Sikemux server.
-//! `sikemux://join#<token>` accepts an org invite on the signed-in account.
+//! `sikemux://join[?server=<origin>]#<token>` accepts an org invite on the matching server.
 
 use std::path::PathBuf;
 
@@ -112,24 +112,6 @@ fn id_link(kind: &str, link: &str) -> Option<String> {
     )
 }
 
-/// The invite token a `sikemux://join#<token>` (or `?token=`) link carries.
-fn join_link(link: &str) -> Option<String> {
-    let url = Url::parse(link).ok()?;
-    if url.scheme() != "sikemux" || url.host_str() != Some("join") {
-        return None;
-    }
-    let raw = url
-        .fragment()
-        .filter(|part| !part.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            url.query_pairs()
-                .find(|(key, _)| key == "token")
-                .map(|(_, value)| value.into_owned())
-        })?;
-    crate::pairing::valid_invite_token(&raw).then_some(raw)
-}
-
 /// Takes what the system hands this app to open: each `sikemux://` link, such as one clicked
 /// in another app, brings the window to the front for it, and files and folders, such as
 /// from Finder's Open With, open as `sikemux open` would; a start with nothing to open, as
@@ -195,8 +177,15 @@ pub fn follow(bench: &mut Workbench, link: &str, cx: &mut Context<Workbench>) {
     if let Some(id) = id_link("project", link) {
         return open_org_project(bench, &id, cx);
     }
-    if let Some(token) = join_link(link) {
-        return bench.join_org_by_token(token, cx);
+    match sikemux_accounts::discovery::parse_join_deep_link(link) {
+        Ok(Some(join)) => {
+            let server = join
+                .server
+                .or_else(|| Some(sikemux_accounts::CLOUD_API_ORIGIN.to_owned()));
+            return bench.join_org_by_token(join.token, server, cx);
+        }
+        Err(error) => return bench.notify(toast::error(error.to_string()), cx),
+        Ok(None) => {}
     }
     if let Some(repo) = crate::mod_install::link(link) {
         return bench.offer_repo_mod(repo, cx);

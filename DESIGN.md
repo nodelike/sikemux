@@ -25,22 +25,34 @@ made for other apps.
   wears it; those are chips.
 - A page or list with nothing in it shows `ui::EmptyState`: a small framed icon, what is so, one
   line on why, and the one thing to do. A search with no match and a loading line stay one line.
-- An ask's options are bordered boxes that show their whole reason under the label. The chosen one
-  takes an accent edge and wash, the asker's own wears the `Pick` tag, and Space opens only what
-  the options do not say.
+- An ask reads top to bottom: who, the question, what is attached, the context and the case
+  against, then the choices. Its options are bordered boxes that show their whole reason under the
+  label. Only the filled radio marks the chosen one, and the asker's own wears the `Pick` tag. No
+  ask shows its keys.
+- Once something is written, an ask's composer holds an outlined `Ask in chat`, which leaves the
+  ask open, and a filled `Answer`, and the buttons over it fold away.
 - One dimmer, `theme::scrim()`, lies over the window. A dialog opened over another takes its
   place, and closing it brings the first one back; the window never darkens twice.
-- There are no tabs over the workbench. The top bar is 36 tall: the window buttons, back and
-  forward, open space that drags the window, and the status chips. The rail says what is open.
+- The top bar is 36 tall: the window buttons, back and forward, open space that drags the window,
+  and the status chips. The rail says what is open, so there are no tabs over the workbench until
+  the person turns on Tabs in the top bar in Settings.
+- Turned on, the open space holds the project's open chats, terminals and files in one line. Tabs
+  narrow to 140 before the line scrolls, then fade at the edge. `×` ends an agent as End does, and
+  `@Chief`'s tab has none. A chat's tab drags as its rail row does, and along the line to reorder.
+  Settings, Swarm and Devices show no tabs.
 - A tab is live in one window at a time. The others show a quiet card in its place: a window icon,
   "Open in another window", the tab's name, then Bring here and Focus window. A chat or project
   live in another window wears a small grey window icon on its rail row.
 - A window opened on one project or workspace names it in a small chip after back and forward,
   whose ✕ shows everything again. With one plain window none of this is drawn.
-- A chat's header is 44 tall: its title and `@handle`, then Share, `⋯` and Desk, the same
-  in a split. The title opens the recent chats and leads with the project only when both
+- A chat's header is 44 tall: its title and `@handle`, then Share, `⋯`, Terminal and Desk, the
+  same in a split. The title opens the recent chats and leads with the project only when both
   rails are shut; it gives way first, then the handle, never the buttons. Everything about the
-  chat that is not Share or Desk sits in `⋯`, Switch to TUI first.
+  chat that is not Share, Terminal or Desk sits in `⋯`, Switch to TUI first.
+- Terminal in a chat's header opens one on that chat's Desk, as ⌘T does for the chat in front,
+  the only one whose tooltip names the key. While the Desk is shown alone the header is out of
+  sight, so the button stands on the Desk's strip, left of Show desk alone. It is left out
+  wherever the project runs no terminal of its own on this host.
 - `@Chief`'s header reads its S, "Chief of staff", `@Chief`, then the mark and name of what it is
   the chief of, marked as the rail marks it: the org's logo or letter, the green folder, or the
   workspace's icon. Short of room the role goes first and whole. With both rails shut the name
@@ -57,7 +69,8 @@ made for other apps.
 - A chat dragged from the rail over the stage shows one accent-tinted zone that says what letting
   go does: open on the left or right, open here, or swap in here. Over the composer it goes in
   the draft instead. Two chats is the most a split takes, so Desk in a split takes the place of the
-  other chat, with Undo.
+  other chat, with Undo. A terminal opened there brings the Desk the same way, holding the
+  terminal alone.
 - A project's row shows three agents' faces at most, then `+N`. An agent's row says one thing about
   how it stands: on a live call, making sound, its turn's mark, asleep until a time, or what it
   runs in the background, the first that holds. Its hover card says the rest, such as how long it
@@ -75,12 +88,22 @@ made for other apps.
 - The terminal app's rail follows a project's name with its org's first letter on a chip, faint
   once access is over, then how many repositories it has when there are several and there is
   room. The name comes first, and a project no org holds has no chip.
+- The right rail's chats come in three folding sections, PINNED, OPEN and RECENT, each a group
+  label with its hairline and chevron (and its count when folded), shown only when it has rows.
+  PINNED and OPEN start open, RECENT folded. Open sections list from the top in that order;
+  folded ones dock at the foot, just over the page icons, in the same order, and the rows above
+  scroll under them, never past them. Folding glides a heading down to the foot as its rows
+  close; opening lifts it back up as its rows come in. A filter opens every section that matches.
 - Plan limits live behind the bar-graph icon at the right end of the right rail's footer, never as
   a rail section. The icon wears the page icons' ink and never shows a level or a colour of its
-  own. Its popover lists one row per account: the agent, a masked email, then Session and Week as
-  a percent over the time to its refill, with no meters or bars. A model's own limit shows there
-  only as a red dot before the week from 90%. Header, rows and footer share one margin on both
-  sides. Accounts without limits wait behind a plain "N more accounts".
+  own. Its popover lists one row per account: the agent's icon, then the account, then Session
+  and Week as a percent over the time to its refill, with no meters or bars. A model's own limit
+  shows there only as a red dot before the week from 90%. Header, rows and footer share one
+  margin on both sides. Accounts without limits wait behind a plain "N more accounts".
+- An account goes by the name its agent gives for it and a masked email, "Sam · sam•••e@acme.com",
+  beside the agent's own icon and never a face. With no such name the masked email stands alone;
+  the agent's name shows only when neither is known. Percents beside an account are of the limit
+  the chat's own model spends, and say "used" or "left".
 - Pressing a row turns the popover to that account, with "All accounts" as the way back: its
   plan and whether new chats start there, every limit with the hour it refills, then on a sunken
   ground at the foot the resets it holds. Timed windows refill; a reset refills one now. A used
@@ -100,7 +123,8 @@ made for other apps.
 - Amber on a link means the internet can open it, and nothing else. While any is open the top bar
   wears an amber `Public` chip, whose popover ends it in one click.
 - ⌘T opens a terminal on the Desk of the chat in front, else in the project; New terminal always
-  means the project, so it drops its ⌘T hint while a chat is in front.
+  means the project, so it drops its ⌘T hint while a chat is in front. Terminal in a Desk's + and
+  in an empty Desk's list names ⌘T.
 - A terminal pane is the terminal alone. Two quiet things may float on it: Ask on a failed
   line, and `reading ×` while an agent may read it.
 - A command an agent suggests for a terminal is a card with one button: Run here, Paste over
@@ -120,6 +144,8 @@ made for other apps.
   sit in `⋯`.
 - A Desk page shows one notice under its bar: the page's own dialog or sign-in, then a handover,
   then an older version, then who sent it. The rest wait behind a dim "1 more notice".
+- A key at the end of a Desk page's address offers to save the login just used there: lit while
+  it waits, quiet once Vault holds one for the site. Its card hangs from the page's top right.
 - A starred artifact has a filled amber star everywhere; one that isn't has the outline.
 - The Swarm opens on its map, a graph that lays itself out: a round node for each agent, its mark
   inside a ring in the colour of its state, and `@Name` over its chat's title under it. Titles go
@@ -159,6 +185,21 @@ made for other apps.
 - Work's STATE column is one plain label. Standing work that is watching or paused stays
   quiet (secondary and tertiary ink, no accent); its Triggers, Playbook and Runs show only
   when they hold something, so finite work wears none of that chrome.
+- A team thread (a teammate's agent and the person's working in a session of its own) opens as
+  a desk tab, never in the chat on the left: their face and name, the project, one Work state
+  label and `Turn n of max` over that session's own chat, its ask as the row any chat lists it
+  in but without the asker the header already names, and a steer box with Stop while it runs.
+  Paused and escalated threads trade the box for one line saying to resume, and a thread the
+  core will not let the person steer for the core's reason. The composer shows open threads as
+  one quiet line in its strip, `Mina · running` or
+  `3 team threads · 1 needs you` (warn ink only then), and opens the one that matters most.
+- How far a teammate's agents may reach the person's is one ladder everywhere, Work's Team
+  section and Settings → Team alike: `Off`, `Manual`, `Active`, `Active + Workers`, each saying
+  what it allows over it. A first request is Decline or Allow (Manual) instead. An org policy
+  that turns it off disables the ladder and says why; a rung above the org's ceiling says so in
+  a toast instead of moving. A paused teammate lights no rung and says `Paused`. The Team
+  section's cap counts teammates, not threads. Pause on it stops every teammate's agent on that
+  project at once; one Resume brings them back.
 - A project is a name and a place to work; repositories are something it may have. With none,
   nothing about git shows: no Changes row in the tree, no worktree switch, and Changes itself is
   one calm line with a way to attach one, never a warning. With one, git reads as it always has.

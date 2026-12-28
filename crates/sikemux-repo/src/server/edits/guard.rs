@@ -89,7 +89,7 @@ pub fn in_project(core: &Core, dir: &Path) -> Result<bool, String> {
     Ok(super::footer::is_managed_repo(
         dir,
         &target_common,
-        &core.workspaces().project_paths(),
+        &core.workspaces().project_and_repo_paths(),
         Some(&data_dir),
     ))
 }

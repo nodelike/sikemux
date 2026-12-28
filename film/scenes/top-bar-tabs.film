@@ -1,0 +1,44 @@
+# The top bar with its tabs off, as it starts, then on, with a few things open and with many.
+stage 1440 900
+window 1440 900
+replies replies.json
+prefer themeId aura-noir
+project storefront shop-site
+patch site-fix.diff
+chat Flint
+title "Fix the rounding in cart totals"
+chat Maple
+title "Bundle the storefront"
+chat Wren
+title "Cart totals a cent off"
+say "Some orders come out a cent off at checkout. Find out why and fix it properly, with a test."
+open src/cart.mjs
+open terminal
+settle 12
+settings Appearance "Text and layout"
+settle 2
+snap setting-off
+key escape
+settle 2
+snap tabs-off
+prefer topBarTabs true
+settle 2
+snap tabs-on
+settings Appearance "Text and layout"
+settle 2
+snap setting-on
+key escape
+chat Otter
+title "Check the refund totals for orders paid with a gift card"
+chat Juno
+title "Search results page"
+chat Pike
+title "Rename the checkout steps"
+chat Sable
+title "Windows build"
+chat Moss
+title "Posts feed"
+chat Lark
+title "Devices page"
+settle 4
+snap tabs-many

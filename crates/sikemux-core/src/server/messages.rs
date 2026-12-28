@@ -384,6 +384,12 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
     {
         return result;
     }
+    if core.space().taint().external_chat(&from).is_some() || from.starts_with("a2a-") {
+        return Err(
+            "Blocked by external A2A ChatTaint sandbox: isolated A2A sessions may only send outbound peer A2A replies (`<teammate>#@<agent>`)."
+                .into(),
+        );
+    }
     super::hosts::peers::find(core, &to).await;
     let found = {
         let (core, request, answers) = (core.clone(), request.clone(), answers.clone());
@@ -814,6 +820,7 @@ pub(crate) async fn try_send_peer_a2a(
     let message = sikemux_accounts::peer::PeerAgentMessage {
         message_id: format!("a2a-msg-{}", uuid::Uuid::now_v7()),
         thread_id: ctx.thread_id.clone(),
+        kind: sikemux_accounts::peer::PeerAgentMessageKind::Chat,
         from_org: resolved.target.org.clone(),
         from_org_slug,
         from_member: String::new(),
@@ -824,6 +831,7 @@ pub(crate) async fn try_send_peer_a2a(
         project: resolved.project_binding.clone(),
         project_name,
         body: text,
+        work: None,
         reply_to: None,
         hop: ctx.hop,
         max_hops: Some(ctx.max_hops),
@@ -836,6 +844,7 @@ pub(crate) async fn try_send_peer_a2a(
         &resolved.target,
         message.clone(),
         Some(Path::new(&resolved.bound_folder)),
+        Some(from),
         true,
     )
     .await

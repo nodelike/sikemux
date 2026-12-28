@@ -664,7 +664,7 @@ pub(crate) struct FailedRun {
 /// Tells the agent its run died, so a crashed dev server does not go unnoticed
 /// while the agent works on something else.
 pub(crate) fn tell_agent_run_failed(core: &Core, run: FailedRun) {
-    let (Some(core), Ok(runtime)) = (core.arc(), tokio::runtime::Handle::try_current()) else {
+    let (Some(core), Some(runtime)) = (core.arc(), core.runtime()) else {
         return;
     };
     runtime.spawn(async move {
@@ -826,5 +826,172 @@ mod tests {
         assert!(restarts_sikemux("pkill sikemux-core; echo done"));
         assert!(restarts_sikemux("echo hi && killall Sikemux"));
         assert!(restarts_sikemux("kill $(pgrep sikemux-host)"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn sandboxed_process_start_allows_loopback_listen_agent_bin_and_shots_locks_while_blocking_egress(
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let data_dir = tempfile::tempdir().unwrap();
+        let data_root = sikemux_process::files::real_path(data_dir.path()).unwrap();
+        let agent_bin = data_root.join("agent-bin");
+        let agent_hook = data_root.join("agent-hook");
+        std::fs::create_dir_all(&agent_bin).unwrap();
+        std::fs::create_dir_all(&agent_hook).unwrap();
+        std::fs::write(data_root.join("vault.json"), "{\"secret\":\"no\"}\n").unwrap();
+        let fake_git = agent_bin.join("git");
+        std::fs::write(&fake_git, "#!/bin/sh\necho shim-ok\n").unwrap();
+        std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(agent_hook.join("hook.json"), "{\"ok\":true}\n").unwrap();
+
+        let core = Arc::new(Core::new(Default::default(), Some(&data_root)).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let project = sikemux_process::files::real_path(dir.path())
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        // Mark agent tainted so `prepare_containment` activates macOS Seatbelt WorkspaceWrite +
+        // LoopbackProxyOnly, matching the dogfood path reported in Tasks #4165 and #4167.
+        let agent_id = "agent-sandbox-loopback-regression";
+        core.space().taint().mark_private(agent_id, "vault:test");
+
+        let real_cache_dir = sikemux_process::paths::cache_dir().unwrap();
+        let real_shots_dir = real_cache_dir.join("shots");
+        let shots_sandbox_parent = real_cache_dir.join("shots-sandbox");
+        std::fs::create_dir_all(&shots_sandbox_parent).unwrap();
+        std::fs::set_permissions(
+            &shots_sandbox_parent,
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+
+        struct RemoveDirOnDrop(std::path::PathBuf);
+        impl Drop for RemoveDirOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let expected_hash =
+            crate::server::launching::sandbox_shots_workspace_hash(std::path::Path::new(&project));
+        let expected_leaf = shots_sandbox_parent.join(&expected_hash);
+        let sibling_leaf =
+            shots_sandbox_parent.join(format!("sibling-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&sibling_leaf).unwrap();
+        std::fs::set_permissions(&sibling_leaf, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _cleanup_own_leaf = RemoveDirOnDrop(expected_leaf.clone());
+        let _cleanup_sibling_leaf = RemoveDirOnDrop(sibling_leaf.clone());
+
+        let py = format!(
+            "\
+import errno, os, shutil, socket, subprocess
+s4 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s4.bind(('127.0.0.1', 0))
+s4.listen(1)
+s4.close()
+s6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+try:
+    s6.bind(('::1', 0))
+    s6.listen(1)
+except OSError as e:
+    assert e.errno == errno.EADDRNOTAVAIL, f'unexpected IPv6 loopback bind error: {{e}}'
+finally:
+    s6.close()
+se = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+se.settimeout(2)
+egress_blocked = False
+try:
+    se.connect(('1.1.1.1', 80))
+except OSError as e:
+    egress_blocked = (e.errno == errno.EPERM)
+finally:
+    se.close()
+assert egress_blocked, 'external egress must fail with EPERM'
+out = subprocess.check_output(['git'], env=dict(os.environ, PATH={agent_bin:?} + ':/usr/bin:/bin'), text=True).strip()
+assert out == 'shim-ok', f'unexpected shim output: {{out}}'
+assert 'ok' in open({agent_hook_file:?}).read(), 'agent-hook must remain readable'
+vault_blocked = False
+try:
+    open({vault:?}).read()
+except OSError as e:
+    vault_blocked = (e.errno == errno.EPERM)
+assert vault_blocked, 'data_dir vault.json must remain EPERM'
+
+shots_home = os.environ.get('SIKEMUX_SHOTS_HOME', '').strip()
+assert shots_home, 'SIKEMUX_SHOTS_HOME must be injected under WorkspaceWrite containment'
+assert not os.path.islink(shots_home), f'SIKEMUX_SHOTS_HOME must not be a symlink: {{shots_home}}'
+real_shots = os.path.realpath({real_shots:?})
+resolved_shots_home = os.path.realpath(shots_home)
+resolved_expected_leaf = os.path.realpath({expected_leaf:?})
+assert resolved_shots_home == resolved_expected_leaf, (
+    f'SIKEMUX_SHOTS_HOME must match per-workspace shots-sandbox leaf: got {{resolved_shots_home}}, want {{resolved_expected_leaf}}'
+)
+assert resolved_shots_home != real_shots and not resolved_shots_home.startswith(real_shots + os.sep), (
+    f'SIKEMUX_SHOTS_HOME must be isolated from host shots cache: {{shots_home}}'
+)
+isolated_lock = os.path.join(shots_home, 'bins', '.locks', 'regression.lock')
+os.makedirs(os.path.dirname(isolated_lock), exist_ok=True)
+with open(isolated_lock, 'w') as f:
+    f.write('ok')
+shutil.rmtree(os.path.join(shots_home, 'bins'), ignore_errors=True)
+
+real_shots_blocked = False
+try:
+    if os.path.exists({real_shots:?}):
+        with open(os.path.join({real_shots:?}, 'sandbox-eperm-probe.lock'), 'w') as f:
+            f.write('pwn')
+    else:
+        os.makedirs({real_shots:?})
+except OSError as e:
+    real_shots_blocked = (e.errno == errno.EPERM)
+assert real_shots_blocked, 'writing to host <cache_dir>/shots must fail with EPERM'
+
+sibling_blocked = False
+try:
+    with open(os.path.join({sibling_leaf:?}, 'cross-project-pwn.lock'), 'w') as f:
+        f.write('pwn')
+except OSError as e:
+    sibling_blocked = (e.errno == errno.EPERM)
+assert sibling_blocked, 'writing to sibling <cache_dir>/shots-sandbox/<other> must fail with EPERM'
+
+parent_blocked = False
+try:
+    os.makedirs(os.path.join({shots_sandbox_parent:?}, 'parent-pwn'))
+except OSError as e:
+    parent_blocked = (e.errno == errno.EPERM)
+assert parent_blocked, 'creating sibling dirs in <cache_dir>/shots-sandbox must fail with EPERM'
+print('SANDBOX_REGRESSION_PASS', flush=True)
+",
+            agent_bin = agent_bin.to_string_lossy(),
+            agent_hook_file = agent_hook.join("hook.json").to_string_lossy(),
+            vault = data_root.join("vault.json").to_string_lossy(),
+            real_shots = real_shots_dir.to_string_lossy(),
+            expected_leaf = expected_leaf.to_string_lossy(),
+            sibling_leaf = sibling_leaf.to_string_lossy(),
+            shots_sandbox_parent = shots_sandbox_parent.to_string_lossy(),
+        );
+        let probe_script = dir.path().join("probe.py");
+        std::fs::write(&probe_script, py).unwrap();
+        let command = "/usr/bin/python3 probe.py && sleep 5";
+
+        let request = HarnessRequest {
+            id: "sandbox-regression".to_owned(),
+            project: project.clone(),
+            agent_id: Some(agent_id.to_owned()),
+            method: "process.start".to_owned(),
+            params: json!({
+                "label": "sandbox-regression",
+                "command": command,
+                "readyWhen": "SANDBOX_REGRESSION_PASS",
+            }),
+        };
+        let answer = process_start(&core, &request, false).await.unwrap();
+        let execution_id = answer["executionId"].as_str().unwrap().to_owned();
+        let _ = stop_run(&core, &execution_id).await;
+
+        assert_eq!(answer["ready"], json!(true), "answer: {answer}");
     }
 }

@@ -49,15 +49,19 @@ pub(crate) fn park_in_line(
             check: None,
             watch: None,
             mail: None,
+            external_request: None,
             webhook_filter: None,
             stopped: None,
             set: Some(learned(core, Some(agent_id))),
             held: Vec::new(),
+            held_prompts: Vec::new(),
             dropped: 0,
             from_github: false,
             timezone: None,
             cloud_id: None,
             scope_id: None,
+            wait_chaser: false,
+            remaining_fires: None,
         };
         state.triggers.push(trigger.clone());
         trigger
@@ -99,15 +103,19 @@ pub(crate) fn park_for_thing(
             check: None,
             watch: None,
             mail: None,
+            external_request: None,
             webhook_filter: None,
             stopped: None,
             set: Some(learned(core, Some(agent_id))),
             held: Vec::new(),
+            held_prompts: Vec::new(),
             dropped: 0,
             from_github: false,
             timezone: None,
             cloud_id: None,
             scope_id: None,
+            wait_chaser: false,
+            remaining_fires: None,
         };
         state.triggers.push(trigger.clone());
         trigger
@@ -133,7 +141,7 @@ pub(crate) fn in_use_freed(
         "{label} is free for you now. Call hold with \"{name}\" to take it: Sikemux keeps it for you {} s, then hands it to the next in line.",
         super::super::line::ROOM_KEPT_MS / 1000
     );
-    tokio::spawn(fire(
+    core.spawn(fire(
         core.clone(),
         Firing {
             trigger,
@@ -157,7 +165,7 @@ pub(crate) fn line_turn_came(core: &Arc<Core>, agent_id: &str, cwd: &str, comman
         "Your turn for `{command}` came on this host. Run it again now, in {cwd}: the host keeps room for it for {} s, then gives the room to the next in line.",
         super::super::line::ROOM_KEPT_MS / 1000
     );
-    tokio::spawn(fire(
+    core.spawn(fire(
         core.clone(),
         Firing {
             trigger,
@@ -258,15 +266,19 @@ fn watch_after_push(core: &Arc<Core>, watch: ci::CiWatch) {
                     check: None,
                     watch: None,
                     mail: None,
+                    external_request: None,
                     webhook_filter: None,
                     stopped: None,
                     set: None,
                     held: Vec::new(),
+                    held_prompts: Vec::new(),
                     dropped: 0,
                     from_github: false,
                     timezone: None,
                     cloud_id: None,
                     scope_id: None,
+                    wait_chaser: false,
+                    remaining_fires: None,
                 });
             }
             (None, _) => {}
@@ -384,6 +396,67 @@ pub(crate) fn delivered(core: &Arc<Core>, delivery: HookDelivery) -> Result<(), 
         .as_ref()
         .is_some_and(|filter| !filter.matches(&delivery.headers, &delivery.body))
     {
+        return Ok(());
+    }
+    if let Some(watch) = trigger.external_request.clone() {
+        if trigger.stopped.is_some() {
+            return Ok(());
+        }
+        let outcome =
+            super::super::external_requests::process_callback(core, trigger.id, &watch, &delivery);
+        if outcome.ignored {
+            return Ok(());
+        }
+        if outcome.terminal {
+            let (mut firing_trigger, in_flight) =
+                match take_for_firing(core, |kept| kept.id == trigger.id) {
+                    Some(taken) => taken,
+                    None => (trigger.clone(), None),
+                };
+            firing_trigger.prompt = outcome.prompt;
+            let firing = Firing {
+                trigger: firing_trigger,
+                late: None,
+                last: true,
+                request: None,
+                in_flight,
+            };
+            tokio::spawn(fire(core.clone(), firing));
+            return Ok(());
+        }
+        if let Some(updated) = outcome.updated_watch {
+            let updated_title = updated.wait_label();
+            core.triggers().change(|state| {
+                if let Some(kept) = state.triggers.iter_mut().find(|k| k.id == trigger.id) {
+                    kept.external_request = Some(updated);
+                    kept.title = updated_title;
+                }
+            });
+        }
+        if trigger.paused.is_some() {
+            core.triggers().change(|state| {
+                let Some(kept) = state.triggers.iter_mut().find(|k| k.id == trigger.id) else {
+                    return;
+                };
+                kept.held_prompts.push(outcome.prompt);
+                if kept.held_prompts.len() > MAX_HELD_REQUESTS {
+                    kept.held_prompts.remove(0);
+                    kept.dropped += 1;
+                }
+            });
+            return Ok(());
+        }
+        let guard = core.triggers().begin_firing(core, &trigger);
+        let mut firing_trigger = trigger.clone();
+        firing_trigger.prompt = outcome.prompt;
+        let firing = Firing {
+            trigger: firing_trigger,
+            late: None,
+            last: false,
+            request: None,
+            in_flight: guard,
+        };
+        tokio::spawn(fire(core.clone(), firing));
         return Ok(());
     }
     if trigger.paused.is_some() && trigger.stopped.is_none() && trigger.work_id.is_none() {

@@ -21,6 +21,20 @@ function run(command, args) {
   return result;
 }
 
+function parseSemver(version) {
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/.exec(version ?? "");
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function sameMajorAtLeast(actual, minimum) {
+  const a = parseSemver(actual);
+  const b = parseSemver(minimum);
+  if (!a || !b || a[0] !== b[0]) return false;
+  if (a[1] !== b[1]) return a[1] > b[1];
+  return a[2] >= b[2];
+}
+
 const lockfile = "Cargo.lock";
 const observedWarnings = new Set();
 const rust = run("cargo", ["audit", "--file", lockfile, "--json"]);
@@ -31,10 +45,46 @@ try {
   process.stderr.write(rust.stderr);
   throw new Error(`cargo audit did not return a JSON report for ${lockfile}`);
 }
-if (rustReport.vulnerabilities?.found) {
+const patchedRules = policy.patchedRustAdvisories ?? {};
+const matchedPatched = new Set();
+const unpatchedVulnerabilities = [];
+for (const entry of rustReport.vulnerabilities?.list ?? []) {
+  const id = entry.advisory?.id ?? "unknown";
+  const packageName = entry.package?.name ?? "unknown";
+  const packageVersion = entry.package?.version ?? "unknown";
+  const rule = patchedRules[id];
+  const expires = rule ? new Date(`${rule.expires}T00:00:00Z`) : null;
+  const covered =
+    Boolean(rule) &&
+    Number.isFinite(expires?.valueOf()) &&
+    expires >= new Date() &&
+    packageName === rule.package &&
+    sameMajorAtLeast(packageVersion, rule.minVersion);
+  if (covered) {
+    matchedPatched.add(id);
+  } else {
+    unpatchedVulnerabilities.push(`${id} (${packageName}@${packageVersion})`);
+  }
+}
+if (
+  unpatchedVulnerabilities.length > 0 ||
+  (rustReport.vulnerabilities?.found &&
+    (rustReport.vulnerabilities?.list?.length ?? 0) === 0)
+) {
+  const detail =
+    unpatchedVulnerabilities.length > 0
+      ? `: ${unpatchedVulnerabilities.join(", ")}`
+      : "";
   throw new Error(
-    `cargo audit found ${rustReport.vulnerabilities.count} vulnerable package(s) in ${lockfile}`,
+    `cargo audit found ${unpatchedVulnerabilities.length || rustReport.vulnerabilities.count} vulnerable package(s) in ${lockfile}${detail}`,
   );
+}
+for (const [id, rule] of Object.entries(patchedRules)) {
+  if (!matchedPatched.has(id)) {
+    console.warn(
+      `advisory: ${id} (${rule.package}>=${rule.minVersion}) is now recognized by RustSec; remove it from patchedRustAdvisories`,
+    );
+  }
 }
 const yankedWarnings = [];
 for (const [kind, entries] of Object.entries(rustReport.warnings ?? {})) {

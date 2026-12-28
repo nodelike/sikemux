@@ -929,6 +929,72 @@ struct LiveBackend<'a> {
     upload_from: Value,
     default_tab: Option<String>,
     taint: Option<Mutex<DriveTaint>>,
+    nav_policy: Option<crate::manager::TabRedirectPolicy>,
+}
+
+fn sanitize_and_inject_drive_params(
+    method: &str,
+    params: &mut Value,
+    upload_from: &Value,
+    default_tab: Option<&str>,
+    nav_policy: Option<&crate::manager::TabRedirectPolicy>,
+    taint: Option<&Mutex<DriveTaint>>,
+) {
+    // Strip server-internal fields before dispatch so drive JS can never spoof policies or roots.
+    if let Value::Object(map) = params {
+        map.remove("_navPolicy");
+        map.remove("_preserveNavPolicy");
+        map.remove("_taint");
+        map.remove("uploadFrom");
+    }
+    if method == "browser.upload" {
+        put(params, "uploadFrom", upload_from.clone());
+    }
+    if let Some(default_tab) = default_tab {
+        let opens_new = method == "browser.navigate"
+            && params.get("newTab").and_then(Value::as_bool) == Some(true);
+        if !opens_new && params.get("tabId").is_none() {
+            put(params, "tabId", json!(default_tab));
+        }
+    }
+    if method == "browser.navigate" {
+        let mut effective = nav_policy.cloned();
+        let is_tainted = taint.is_some_and(|lock| {
+            let state = lock.locked();
+            state.read_private && state.read_untrusted
+        });
+        if is_tainted {
+            let allowed_hosts: Vec<String> = params
+                .get("url")
+                .and_then(Value::as_str)
+                .and_then(|raw| url::Url::parse(raw.trim()).ok())
+                .and_then(|parsed| match parsed.host() {
+                    Some(url::Host::Domain(domain)) => {
+                        let host = domain.trim_end_matches('.').to_ascii_lowercase();
+                        (!host.is_empty()).then_some(host)
+                    }
+                    _ => None,
+                })
+                .into_iter()
+                .collect();
+            let tainted_policy = crate::manager::TabRedirectPolicy {
+                https_only: true,
+                block_all_external: allowed_hosts.is_empty(),
+                allowed_hosts,
+                block_private_ips: true,
+                max_query_or_fragment_len: Some(256),
+            };
+            effective = Some(match effective {
+                Some(existing) => existing.combine_strictest(&tainted_policy),
+                None => tainted_policy,
+            });
+        }
+        if let Some(policy) = effective {
+            put(params, "_navPolicy", policy.to_internal_param());
+        }
+        // browser.drive must never erase or weaken an existing tab's TabRedirectPolicy.
+        put(params, "_preserveNavPolicy", json!(true));
+    }
 }
 
 impl<'a> DriveBackend for LiveBackend<'a> {
@@ -937,19 +1003,18 @@ impl<'a> DriveBackend for LiveBackend<'a> {
         method: String,
         mut params: Value,
     ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + 'b>> {
-        if method == "browser.upload" {
-            put(&mut params, "uploadFrom", self.upload_from.clone());
-        }
-        if let Some(default_tab) = self.default_tab.as_deref() {
-            let opens_new = method == "browser.navigate"
-                && params.get("newTab").and_then(Value::as_bool) == Some(true);
-            if !opens_new && params.get("tabId").is_none() {
-                put(&mut params, "tabId", json!(default_tab));
-            }
-        }
+        sanitize_and_inject_drive_params(
+            &method,
+            &mut params,
+            &self.upload_from,
+            self.default_tab.as_deref(),
+            self.nav_policy.as_ref(),
+            self.taint.as_ref(),
+        );
         Box::pin(async move {
             let tab_hint = requested_tab(&params).map(str::to_owned);
-            let mut acting = ActingGuard::new(self.manager, self.agent_id);
+            let mut acting = ActingGuard::new(self.manager, self.agent_id)
+                .watching(only_watches(&method, &params));
             if !manages_own_acting(&method, &params) {
                 let reloading = self
                     .manager
@@ -986,11 +1051,20 @@ impl<'a> DriveBackend for LiveBackend<'a> {
                 }
             };
             drop(acting);
-            let secrets = self.manager.blind_secrets_for(self.agent_id, None);
+            let scope_tab = super::redaction_scope_tab(
+                self.manager,
+                self.agent_id,
+                &method,
+                tab_hint.as_deref(),
+                &outcome,
+            );
+            let secrets = self
+                .manager
+                .blind_secrets_for(self.agent_id, scope_tab.as_deref());
             let mut outcome = outcome;
             match &mut outcome {
-                Ok(val) => redact_value(val, &secrets),
-                Err(err) => *err = redact_text(err, &secrets),
+                Ok(val) => redact_value_preexpanded(val, &secrets),
+                Err(err) => *err = redact_text_preexpanded(err, &secrets),
             }
             outcome
         })
@@ -1046,6 +1120,16 @@ impl<'a> DriveBackend for LiveBackend<'a> {
     }
 
     fn check_navigate(&self, url: &str) -> Result<(), String> {
+        if let Some(policy) = &self.nav_policy {
+            let parsed = url::Url::parse(url.trim()).map_err(|_| {
+                format!("Blocked by browser navigation policy: invalid URL `{url}`")
+            })?;
+            if !policy.allows(&parsed) {
+                return Err(format!(
+                    "Blocked by browser navigation policy: `{url}` is not permitted under the active egress/taint policy."
+                ));
+            }
+        }
         let Some(taint) = &self.taint else {
             return Ok(());
         };
@@ -1104,6 +1188,9 @@ pub(super) async fn run_tool(
         .get("_taint")
         .and_then(DriveTaint::from_param)
         .map(Mutex::new);
+    let nav_policy = params
+        .get("_navPolicy")
+        .and_then(crate::manager::TabRedirectPolicy::from_internal_param);
     let backend = LiveBackend {
         manager,
         agent_id,
@@ -1117,6 +1204,7 @@ pub(super) async fn run_tool(
             .unwrap_or_else(|| json!([project])),
         default_tab: requested_tab(params).map(str::to_owned),
         taint,
+        nav_policy,
     };
     let mut out = run_drive(&backend, script, Duration::from_millis(timeout_ms)).await;
     if let (Some(taint_lock), Some(obj)) = (&backend.taint, out.as_object_mut()) {

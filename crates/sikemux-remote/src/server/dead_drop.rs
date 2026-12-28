@@ -157,6 +157,7 @@ mod tests {
         PeerAgentMessage {
             message_id: "msg_01".into(),
             thread_id: "thr_01".into(),
+            kind: sikemux_accounts::peer::PeerAgentMessageKind::Chat,
             reply_to: None,
             from_org: "org_a".into(),
             from_org_slug: Some("alpha".into()),
@@ -168,6 +169,7 @@ mod tests {
             project: ProjectBinding::ProjectUid("proj:01".into()),
             project_name: Some("Launch".into()),
             body,
+            work: None,
             hop: 1,
             turn: 1,
             max_hops: Some(2),

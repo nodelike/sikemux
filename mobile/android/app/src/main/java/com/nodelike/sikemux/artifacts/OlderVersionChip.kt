@@ -21,23 +21,14 @@ import com.nodelike.sikemux.design.SikemuxSpace
 import com.nodelike.sikemux.design.SikemuxTheme
 
 @Composable
-internal fun ArtifactContextChip(
+internal fun OlderVersionChip(
+    version: Long,
     hasLinkedCall: Boolean,
-    olderVersion: Long? = null,
 ) {
     val palette = SikemuxTheme.palette
     val shape = RoundedCornerShape(SikemuxRadius.chip)
-    val isOlder = olderVersion != null
-    val label =
-        when {
-            olderVersion != null && hasLinkedCall -> "Commenting on v$olderVersion, ask stays open"
-            olderVersion != null -> "Commenting on v$olderVersion"
-            hasLinkedCall -> "On this artifact, ask stays open"
-            else -> "On this artifact"
-        }
-    val ink = if (isOlder) palette.warn else palette.secondary
-    val fill = if (isOlder) palette.warn.copy(alpha = OLDER_FILL_ALPHA) else palette.raised
-    val stroke = if (isOlder) palette.warn.copy(alpha = OLDER_STROKE_ALPHA) else palette.border
+    val label = if (hasLinkedCall) "Commenting on v$version, ask stays open" else "Commenting on v$version"
+    val ink = palette.warn
 
     Row(
         modifier =
@@ -51,13 +42,11 @@ internal fun ArtifactContextChip(
             modifier =
                 Modifier
                     .clip(shape)
-                    .background(fill)
-                    .border(1.dp, stroke, shape)
+                    .background(ink.copy(alpha = OLDER_FILL_ALPHA))
+                    .border(1.dp, ink.copy(alpha = OLDER_STROKE_ALPHA), shape)
                     .padding(horizontal = SikemuxSpace.s2, vertical = 3.dp),
         ) {
-            if (isOlder) {
-                BrandMark(vector = PhoneIcons.History, size = 12.dp, tint = ink)
-            }
+            BrandMark(vector = PhoneIcons.History, size = 12.dp, tint = ink)
             Text(
                 text = label,
                 style = SikemuxTheme.typography.ui(11.5f, FontWeight.Medium).copy(fontFeatureSettings = "tnum"),

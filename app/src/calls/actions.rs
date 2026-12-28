@@ -6,7 +6,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use gpui_kit::{App, Context, Window};
 use sikemux_calls::call;
 use sikemux_view::calls::{
-    AnswerCallParams, CallAnswer, CallClient, CallState, PersonCall, SnoozeCallParams,
+    AnswerCallParams, BatchAnswerCallsParams, CallAnswer, CallClient, CallState, PersonCall,
+    SnoozeCallParams,
 };
 use sikemux_view::device::DeviceView;
 
@@ -609,6 +610,45 @@ impl Workbench {
         .detach();
     }
 
+    /// Resolves a homogeneous batch of pending approvals on `place` via `answerCallsBatch`
+    /// (`Peer::App`). Surface errors via toast without changing call state on pre-flight rejection.
+    #[allow(dead_code)]
+    pub(crate) fn answer_calls_batch(
+        &mut self,
+        place: Place,
+        params: BatchAnswerCallsParams,
+        cx: &mut Context<Self>,
+    ) {
+        let asked = Target::new(&self.asks, place).request_typed::<call::AnswerCallsBatch>(params);
+        cx.spawn(async move |bench, cx| {
+            let outcome = asked.await;
+            bench
+                .update(cx, |bench, cx| match outcome {
+                    Ok(result) => {
+                        if result.failed > 0 {
+                            bench.notify(
+                                toast::error(format!(
+                                    "Resolved {} approval(s); {} failed.",
+                                    result.succeeded, result.failed
+                                )),
+                                cx,
+                            );
+                        } else if result.succeeded > 0 {
+                            bench.notify(
+                                toast::info(format!("Resolved {} approval(s).", result.succeeded)),
+                                cx,
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        bench.notify(toast::error(error), cx);
+                    }
+                })
+                .ok();
+        })
+        .detach();
+    }
+
     /// Snoozes call `id` until `until`, or unsnoozes it immediately with none.
     pub(crate) fn snooze_call(&mut self, id: &str, until: Option<u64>, cx: &mut Context<Self>) {
         let Some((place, _)) = self.call_at(id) else {
@@ -699,6 +739,11 @@ fn optimistic_answered(call: &PersonCall, params: &AnswerCallParams, at: u64) ->
         options: Vec::new(),
         note: text(&params.note),
         words: text(&params.words),
+        edited_fields: params
+            .edited_fields
+            .as_ref()
+            .map(sikemux_view::calls::ApprovalEdits::edited_field_names)
+            .unwrap_or_default(),
         by: CallClient::App,
         at,
         waited_ms: at.saturating_sub(call.raised_at),

@@ -559,23 +559,13 @@ pub(crate) fn words(card: &SignInCard) -> String {
 }
 
 pub(crate) fn dismiss(core: &Core, card: &SignInCardParams) {
-    skip(core, |held| held.id == card.id);
-}
-
-/// The person wrote to `agent` with its card still open.
-pub(crate) fn moved_on(core: &Core, agent: &str) {
-    if waiting(core, agent).is_some() {
-        skip(core, |held| held.agent_id == agent);
-    }
-}
-
-fn skip(core: &Core, which: impl Fn(&SignInCard) -> bool) {
     chief::change_lines(core, KEY, |update| {
-        let Some(mut card) = card_of(update).filter(|card| card.open() && which(card)) else {
+        let Some(mut held) = card_of(update).filter(|held| held.open() && held.id == card.id)
+        else {
             return false;
         };
-        card.skipped = true;
-        *update = sikemux_fold::update::sign_in_notice(card);
+        held.skipped = true;
+        *update = sikemux_fold::update::sign_in_notice(held);
         true
     });
     tell(core);

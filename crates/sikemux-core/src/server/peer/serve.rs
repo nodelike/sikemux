@@ -174,20 +174,6 @@ async fn answer(
                     .await;
                     join::send(writer, &frame).await.ok()?;
                 }
-                PeerSay::WorkRequest { id, request } => {
-                    let frame = super::super::peer_work::handle_work_request(
-                        core, &ticket, from, id, *request,
-                    )
-                    .await;
-                    join::send(writer, &frame).await.ok()?;
-                }
-                PeerSay::WorkStatus { id, status } => {
-                    let frame = super::super::peer_work::handle_work_status(
-                        core, &ticket, from, id, *status,
-                    )
-                    .await;
-                    join::send(writer, &frame).await.ok()?;
-                }
                 PeerSay::TicketV2 { .. } => {
                     return Some(refused("cannot switch a v1 session to PeerTicketV2"));
                 }
@@ -286,7 +272,11 @@ async fn answer_v2(
                         Err(refusal) => return Some(refused(refusal.reason())),
                     }
                 }
-                PeerSay::AgentMessage { id, message } => {
+                PeerSay::AgentMessage { id, mut message } => {
+                    // The ticket's org was made canonical above; the sender's header names the same org raw.
+                    if server.canonical_org_id(&message.from_org) == ticket.from_org {
+                        message.from_org = ticket.from_org.clone();
+                    }
                     let frame = super::super::peer_a2a::handle_agent_message(
                         core, &ticket, from, id, *message,
                     )
@@ -308,9 +298,7 @@ async fn answer_v2(
                 | PeerSay::CancelForwardedAsk { .. }
                 | PeerSay::ForwardedAskReply { .. }
                 | PeerSay::GiveItem { .. }
-                | PeerSay::CancelGivenItem { .. }
-                | PeerSay::WorkRequest { .. }
-                | PeerSay::WorkStatus { .. } => {
+                | PeerSay::CancelGivenItem { .. } => {
                     return Some(refused("unsupported frame on PeerTicketV2 A2A session"));
                 }
             },

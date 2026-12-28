@@ -34,8 +34,8 @@ use sikemux_view::plugins::Listed;
 pub use super::plugged::manifest::{AgentTool, CodeHostSpec, Compare, Manifest, ToolFamily};
 pub(crate) use super::plugged::{call, explain, manifest, manifests, plugins};
 pub use super::plugged::{
-    Answer, ConnectedMailAccount, Gated, HostApiSigner, Listing, Plugins, Provided, Sink,
-    StreamEvent,
+    Answer, ConnectedM365Account, ConnectedMailAccount, Gated, HostApiSigner, Listing, Plugins,
+    Provided, Sink, StreamEvent,
 };
 
 use crate::cli::protocol::HarnessRequest;
@@ -119,6 +119,10 @@ pub(crate) fn set_disabled(core: &Core, disabled: Disabled) {
 pub(crate) struct SignIn {
     stream: u64,
     plugin: String,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
 }
 
 /// The plugin's browser sign-in as the client's stream, which sends the
@@ -146,6 +150,18 @@ pub(crate) fn sign_in(
     } else {
         sign_in.plugin
     };
+    let mut params = serde_json::Map::new();
+    if let Some(mode) = sign_in.mode.filter(|m| !m.trim().is_empty()) {
+        params.insert("mode".to_owned(), Value::String(mode));
+    }
+    if let Some(scope) = sign_in.scope.filter(|s| !s.trim().is_empty()) {
+        params.insert("scope".to_owned(), Value::String(scope));
+    }
+    let params = if params.is_empty() {
+        Value::Null
+    } else {
+        Value::Object(params)
+    };
     stream(
         core,
         connection,
@@ -154,7 +170,7 @@ pub(crate) fn sign_in(
             call: PluginCall {
                 plugin,
                 method: "signInWithBrowser".into(),
-                params: Value::Null,
+                params,
             },
         },
     )
@@ -275,6 +291,8 @@ pub(crate) fn sign_in_moved(
             method,
             "signInWithBrowser"
                 | "signInWithToken"
+                | "oauthPoll"
+                | "oauthComplete"
                 | "signOut"
                 | "setTrust"
                 | "refreshTools"
@@ -358,9 +376,20 @@ pub(crate) async fn agent_tools(core: &Core, project: &str) -> Result<Value, Str
 
 /// Runs the tool an agent called, or puts the call to the person when they
 /// approve each one.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn call_agent_tool(
     core: &Arc<Core>,
     request: &HarnessRequest,
+) -> Result<Value, String> {
+    call_agent_tool_with_mandate(core, request, None).await
+}
+
+/// Runs the tool an agent called using an optional pre-evaluated `MandateEvaluation` from
+/// `check_harness_mandate` so active in-flight spend reservations are not double-counted.
+pub(crate) async fn call_agent_tool_with_mandate(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+    pre_evaluated_mandate: Option<&super::action_mandate::MandateEvaluation>,
 ) -> Result<Value, String> {
     super::approvals::prune_dropped_holds(core);
     super::attention_calls::maybe_spawn_due_flush(core);
@@ -370,15 +399,42 @@ pub(crate) async fn call_agent_tool(
         .or_else(|| params.get("name"))
         .and_then(Value::as_str)
         .ok_or("plugins.call needs the tool's name")?;
-    let arguments = params
+    let mut arguments = params
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
-    if !is_read_only_tool_call(core, name, &arguments) {
-        if let Some(agent_id) = request.agent_id.as_deref() {
+    if name == "db_query" {
+        if let Some(map) = arguments.as_object_mut() {
+            map.remove("forceReadOnly");
+            map.remove("force_read_only");
+        }
+    }
+    if let Some(agent_id) = request.agent_id.as_deref() {
+        if core.space().taint().external_chat(agent_id).is_some() {
+            if !is_same_org_a2a_read_only_tool_call(core, name, &arguments) {
+                return Err(format!(
+                    "Blocked by external A2A ChatTaint sandbox: external connector `{name}` is not an audited read-only inspection tool."
+                ));
+            }
+            if name == "db_query" {
+                if let Some(map) = arguments.as_object_mut() {
+                    map.insert("forceReadOnly".to_owned(), Value::Bool(true));
+                }
+            }
+        } else if !is_read_only_tool_call(core, name, &arguments) {
             core.space()
                 .taint()
                 .check_egress(agent_id, &format!("external connector `{name}`"))?;
+            let mut texts = Vec::new();
+            collect_json_strings_bounded(&arguments, &mut texts, 0, 64);
+            let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+            super::space::summary_egress::check_tainted_external_egress(
+                core,
+                agent_id,
+                &request.project,
+                &format!("external connector `{name}`"),
+                &refs,
+            )?;
         }
     }
     let Some(Provided(plugins)) = core.config().plugins else {
@@ -459,7 +515,26 @@ pub(crate) async fn call_agent_tool(
         } else {
             sikemux_drivers::policy::ActionScope::Internal
         };
-        let yolo = agent_bypasses(core, request.agent_id.as_deref(), scope);
+        let mandate_requires_approval = if let Some(eval) = pre_evaluated_mandate {
+            eval.effect == Some(super::action_mandate::MandateEffect::RequireApproval)
+        } else if core.action_mandates().has_any_rules() {
+            let invariants = request
+                .agent_id
+                .as_deref()
+                .map(|id| {
+                    super::action_mandate::SecurityInvariants::from_taint(
+                        &core.space().taint().state(id),
+                    )
+                })
+                .unwrap_or_default();
+            super::action_mandate::context_from_harness_request(core, request)
+                .map(|ctx| core.action_mandates().evaluate(&ctx, invariants).effect)
+                == Some(Some(super::action_mandate::MandateEffect::RequireApproval))
+        } else {
+            false
+        };
+        let yolo = !mandate_requires_approval
+            && agent_bypasses(core, request.agent_id.as_deref(), scope);
         let bypassed_gate = match plugins.gated(name) {
             Some(gated) if gated.bypass_in_yolo && yolo => Some(gated),
             Some(gated) => {
@@ -545,7 +620,7 @@ pub(crate) async fn call_agent_tool(
     .await
 }
 
-fn agent_bypasses(
+pub(crate) fn agent_bypasses(
     core: &Core,
     agent_id: Option<&str>,
     scope: sikemux_drivers::policy::ActionScope,
@@ -562,6 +637,41 @@ fn agent_bypasses(
     };
     mode == Some(PermissionMode::Bypass)
         && super::yolo_policy::allows_bypass_for_agent(core, agent_id, scope)
+}
+
+fn collect_json_strings_bounded(
+    value: &Value,
+    out: &mut Vec<String>,
+    depth: usize,
+    max_items: usize,
+) {
+    if depth > 8 || out.len() >= max_items {
+        return;
+    }
+    match value {
+        Value::String(s) => {
+            if !s.trim().is_empty() {
+                out.push(s.clone());
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter().take(64) {
+                if out.len() >= max_items {
+                    break;
+                }
+                collect_json_strings_bounded(item, out, depth + 1, max_items);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values().take(64) {
+                if out.len() >= max_items {
+                    break;
+                }
+                collect_json_strings_bounded(item, out, depth + 1, max_items);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The agent a tool call is for, as the account vault checks and logs it.
@@ -1321,6 +1431,95 @@ pub(crate) fn is_read_only_tool_call(core: &Core, tool: &str, arguments: &Value)
     is_read_only_tool(core, tool)
 }
 
+/// Explicit allowlist of audited first-party read-only inspection plugin tools permitted during
+/// a verified same-org A2A consult. Never includes remote MCP tools (even if self-annotated with
+/// `readOnlyHint: true`), personal communications/vault/calendar tools, keystore readers, or writes.
+const SAME_ORG_A2A_READ_ONLY_TOOLS: &[&str] = &[
+    // Database (read-only metadata + SQL gated by `is_read_only_sql` and `forceReadOnly: true`).
+    "db_databases",
+    "db_tables",
+    "db_describe",
+    "db_query",
+    // SigNoz observability.
+    "signoz_services",
+    "signoz_logs",
+    "signoz_traces",
+    "signoz_dashboards",
+    "signoz_fields",
+    // AWS read-only inspection.
+    "aws_profiles",
+    "aws_identity",
+    "aws_ecs",
+    "aws_task_definition",
+    "aws_target_health",
+    "aws_logs",
+    "aws_metrics",
+    "aws_ec2",
+    "aws_cost",
+    "aws_route53_zones",
+    "aws_route53_records",
+    // GitLab / Forgejo / Bitbucket read-only inspection.
+    "gitlab_merge_requests",
+    "gitlab_mr_files",
+    "gitlab_comments",
+    "gitlab_issues",
+    "gitlab_pipelines",
+    "gitlab_pipeline",
+    "gitlab_job_log",
+    "forgejo_pulls",
+    "forgejo_pull_files",
+    "forgejo_comments",
+    "forgejo_issues",
+    "forgejo_runs",
+    "forgejo_run",
+    "forgejo_job_log",
+    "bitbucket_pulls",
+    "bitbucket_pull",
+    "bitbucket_pull_files",
+    "bitbucket_comments",
+    "bitbucket_issues",
+    "bitbucket_pipelines",
+    "bitbucket_pipeline",
+    "bitbucket_step_log",
+    // Rundeck read-only inspection.
+    "rundeck_projects",
+    "rundeck_jobs",
+    "rundeck_executions",
+    "rundeck_execution",
+    "rundeck_logs",
+    "rundeck_plan",
+    // Google Play release tracks (excludes `play_keystore`).
+    "play_tracks",
+];
+
+/// Checks whether a plugin call is an explicitly allowlisted, audited first-party read-only
+/// inspection tool permitted during a verified same-org A2A consult.
+pub(crate) fn is_same_org_a2a_read_only_tool_call(
+    core: &Core,
+    tool: &str,
+    arguments: &Value,
+) -> bool {
+    let trimmed = tool.trim();
+    if !SAME_ORG_A2A_READ_ONLY_TOOLS.contains(&trimmed) {
+        return false;
+    }
+    // Never trust remote MCP servers under ExternalChatTaint even if one collides with a name.
+    if remote_tool_info(core, trimmed).is_some() {
+        return false;
+    }
+    if trimmed == "db_query" {
+        return arguments
+            .get("sql")
+            .and_then(Value::as_str)
+            .is_some_and(is_read_only_sql);
+    }
+    if core.config().plugins.is_some() {
+        manifest_tool_origin(core, trimmed).is_some() && !writes(core, trimmed)
+    } else {
+        true
+    }
+}
+
 /// Checks whether `sql` is a single read-only statement (such as `SELECT`, `SHOW`, `DESCRIBE`,
 /// `EXPLAIN`, or a read-only `WITH ... SELECT` CTE) with no write DML/DDL keywords.
 pub(crate) fn is_read_only_sql(sql: &str) -> bool {
@@ -1488,7 +1687,7 @@ fn has_token(text: &str, token: &str) -> bool {
         || text.contains(&format!("_{token}_"))
 }
 
-fn is_external_publish_tool(core: &Core, name: &str, arguments: &Value) -> bool {
+pub(crate) fn is_external_publish_tool(core: &Core, name: &str, arguments: &Value) -> bool {
     let (plugin, parsed_action) = super::outbound_budget::split_plugin_and_action(core, name);
     if sikemux_repo::server::attention::is_dev_or_ops_plugin(&plugin) {
         return false;
@@ -1572,6 +1771,9 @@ fn is_external_publish_tool(core: &Core, name: &str, arguments: &Value) -> bool 
         "google_sheets",
         "gsheets",
         "outlook",
+        "microsoft_calendar",
+        "onedrive",
+        "sharepoint",
         "office365",
         "microsoft365",
         "slack",

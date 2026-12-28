@@ -42,16 +42,10 @@ pub(super) fn live_from(rows: &[ChatRow], work: &LiveRows) -> Option<usize> {
 
 /// Whether the row is text the agent wrote, which running work never reaches back past.
 fn replies(message: &ChatMessage) -> bool {
-    let says =
-        |part: &ChatPart| matches!(part, ChatPart::Text { text, .. } if !text.trim().is_empty());
-    let runs = |part: &ChatPart| {
-        matches!(
-            part,
-            ChatPart::Tool { tool, gif: None, .. }
-                if tool.status.is_none_or(sikemux_view::chat::ToolStatus::running)
-        )
-    };
-    message.parts.iter().any(says) && !message.parts.iter().any(runs)
+    message
+        .parts
+        .iter()
+        .any(|part| matches!(part, ChatPart::Text { text, .. } if !text.trim().is_empty()))
 }
 
 /// Parts tucked while an agent is actively streaming in `Quiet` mode until the reader clicks the
@@ -2833,24 +2827,8 @@ pub(super) fn part(
                 .as_ref()
                 .filter(|_| moved.reason == MoveReason::Limit)
                 .map(|from| t!("{from} reached its usage limit", from = from));
-            let face = looks
-                .bench
-                .upgrade()
-                .and_then(|bench| {
-                    let bench = bench.read(cx);
-                    let profile = crate::accounts::named(bench, &looks.provider, &moved.label)?;
-                    let picture = bench.accounts.avatar(profile);
-                    Some(
-                        crate::accounts::face(picture, &looks.provider, 14., cx).into_any_element(),
-                    )
-                })
-                .unwrap_or_else(|| {
-                    ui::icon(Icon::User, 12.)
-                        .text_color(looks.quiet)
-                        .into_any_element()
-                });
             notice_box(looks)
-                .child(face)
+                .child(ui::mark(&looks.provider, 14., cx))
                 .child(div().flex_none().child(t!("Moved to")))
                 .child(notice_name(moved.label.clone(), false, looks))
                 .children(why.map(notice_summary))

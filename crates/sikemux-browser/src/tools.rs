@@ -67,8 +67,9 @@ use page_ops::*;
 pub(crate) use page_ops::{active, call, eval, screenshot, wait_page_helper};
 use preview_audit::*;
 pub use vault::{
-    is_vault_ref, redact_text, redact_value, AgentProfileInfo, ResolveProfile, ResolveVault,
-    ResolvedAgentProfile, VaultResolved,
+    expand_secret_variants, is_vault_ref, redact_text, redact_text_preexpanded, redact_value,
+    redact_value_preexpanded, AgentProfileInfo, ResolveProfile, ResolveVault, ResolvedAgentProfile,
+    VaultResolved,
 };
 
 use crate::manager::{remove_staged_file, StagedFilesGuard};
@@ -91,6 +92,8 @@ pub(crate) struct ActingGuard<'a> {
     manager: &'a BrowserManager,
     agent_id: &'a str,
     marks: Vec<(String, u64)>,
+    /// The call only watches the page, so the person's own paste or AutoFill still counts as theirs.
+    watching: bool,
 }
 
 impl<'a> ActingGuard<'a> {
@@ -99,12 +102,21 @@ impl<'a> ActingGuard<'a> {
             manager,
             agent_id,
             marks: Vec::new(),
+            watching: false,
         }
     }
 
+    pub(crate) fn watching(mut self, watching: bool) -> Self {
+        self.watching = watching;
+        self
+    }
+
     pub(crate) fn mark_tab(&mut self, tab_id: Option<&str>) {
-        if let Some(mark) = self.manager.mark_acting_tab(self.agent_id, tab_id) {
-            self.marks.push(mark);
+        if let Some((tab, mark)) = self.manager.mark_acting_tab(self.agent_id, tab_id) {
+            if !self.watching {
+                self.manager.mark_agent_input(&tab, mark);
+            }
+            self.marks.push((tab, mark));
         }
     }
 }
@@ -118,6 +130,11 @@ impl Drop for ActingGuard<'_> {
     }
 }
 
+/// A wait that runs no script of the agent's cannot touch the page's fields.
+pub(crate) fn only_watches(method: &str, params: &Value) -> bool {
+    method == "browser.wait" && params.get("script").is_none()
+}
+
 pub(crate) fn manages_own_acting(method: &str, params: &Value) -> bool {
     match method {
         "browser.drive"
@@ -125,6 +142,7 @@ pub(crate) fn manages_own_acting(method: &str, params: &Value) -> bool {
         | "browser.handoff"
         | "browser.tab.close"
         | "browser.page"
+        | "browser.pdf"
         | BROWSER_PICTURE_METHOD => true,
         "browser.record" => params.get("stop").and_then(Value::as_bool) == Some(true),
         _ => false,
@@ -147,7 +165,8 @@ pub fn execute_with_host(
     let has_target = manager.tab_view(agent_id, req_tab).is_ok();
     let acts_on_a_tab = brings_the_desk_out(&request.method, has_target);
     let bg = is_background_call(&request.method, &request.params, manager, agent_id);
-    let mut acting = ActingGuard::new(manager, agent_id);
+    let mut acting = ActingGuard::new(manager, agent_id)
+        .watching(only_watches(&request.method, &request.params));
     if acts_on_a_tab {
         if !bg {
             manager.announce_acting(agent_id);
@@ -195,12 +214,120 @@ pub fn execute_with_host(
             map.entry("downloads").or_insert(json!(saved));
         }
     }
-    let secrets = manager.blind_secrets_for(agent_id, None);
+    let scope_tab = redaction_scope_tab(manager, agent_id, &request.method, req_tab, &result);
+    let secrets = manager.blind_secrets_for(agent_id, scope_tab.as_deref());
     match &mut result {
-        Ok(val) => redact_value(val, &secrets),
-        Err(err) => *err = redact_text(err, &secrets),
+        Ok(val) => redact_value_preexpanded(val, &secrets),
+        Err(err) => *err = redact_text_preexpanded(err, &secrets),
     }
     result
+}
+
+pub(crate) fn redaction_scope_tab(
+    manager: &BrowserManager,
+    agent_id: &str,
+    method: &str,
+    req_tab: Option<&str>,
+    result: &Result<Value, String>,
+) -> Option<String> {
+    if matches!(method, "browser.handoff" | "browser.drive") {
+        return None;
+    }
+    if let Ok(Value::Object(map)) = result {
+        if map.contains_key("tabs") || map.contains_key("openedTabs") {
+            return None;
+        }
+        if let Some(id) = map
+            .get("tabId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            return Some(id.to_owned());
+        }
+    }
+    req_tab
+        .map(str::to_owned)
+        .or_else(|| manager.active_tab_id(agent_id))
+}
+
+pub(crate) fn validate_pdf_export_output(
+    agent_id: &str,
+    project: &str,
+    raw_output: &str,
+) -> Result<PathBuf, String> {
+    if agent_id.starts_with("remote:") {
+        return Err(
+            "saving a PDF to a local path is not supported on a remote browser home".into(),
+        );
+    }
+    let dest = sikemux_process::files::confine_output_path_for(project, raw_output, "PDF export")?;
+    let is_pdf = dest
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"));
+    if !is_pdf {
+        return Err("PDF export outputPath must end with .pdf".into());
+    }
+    Ok(dest)
+}
+
+pub(crate) fn validate_pdf_export_source(source: &std::path::Path) -> Result<PathBuf, String> {
+    if !source.is_absolute() {
+        return Err(format!("{} is not an absolute path", source.display()));
+    }
+    if !sikemux_pages::is_artifact_source(source) {
+        return Err(format!(
+            "PDF export source {} must be an .html, .htm, .md, or .markdown file",
+            source.display()
+        ));
+    }
+    let canonical = sikemux_process::files::real_path(source).map_err(|error| {
+        format!(
+            "PDF export source {} is unavailable: {error}",
+            source.display()
+        )
+    })?;
+    if !canonical.is_file() {
+        return Err(format!(
+            "PDF export source {} is not a regular file",
+            canonical.display()
+        ));
+    }
+    if !sikemux_pages::is_artifact_source(&canonical) {
+        return Err(format!(
+            "PDF export source {} resolves to {} which is not an .html, .htm, .md, or .markdown file",
+            source.display(),
+            canonical.display()
+        ));
+    }
+    Ok(canonical)
+}
+
+pub(crate) fn prepare_pdf_export_html(html: &str) -> String {
+    sikemux_pages::network_closed(&sikemux_pages::prepare(html), &[])
+}
+
+fn write_confined_pdf(
+    agent_id: &str,
+    project: &str,
+    raw_output: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    let dest = validate_pdf_export_output(agent_id, project, raw_output)?;
+    if let Some(parent) = dest.parent() {
+        if !parent.exists() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                format!(
+                    "could not create PDF output folder {}: {error}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+    let verified = validate_pdf_export_output(agent_id, project, raw_output)?;
+    sikemux_process::files::write_atomic(&verified, bytes, false)
+        .map_err(|error| format!("could not save PDF to {}: {error}", verified.display()))?;
+    Ok(verified)
 }
 
 fn requested_tab(params: &Value) -> Option<&str> {
@@ -318,6 +445,7 @@ async fn run(
                     Some(id) => id.to_owned(),
                     None => resolve_tab(manager, agent_id, None)?.0,
                 };
+                manager.guard_signing_in(&id)?;
                 if !release_lock {
                     crate::person::leave_be(&id)?;
                 } else {
@@ -364,6 +492,7 @@ async fn run(
                         )
                     })?,
                 };
+                manager.guard_signing_in(&id)?;
                 if !release_lock {
                     crate::person::leave_be(&id)?;
                 } else {
@@ -397,6 +526,7 @@ async fn run(
                     Some(id) => id.to_owned(),
                     None => resolve_tab(manager, agent_id, None)?.0,
                 };
+                manager.guard_signing_in(&id)?;
                 manager.release_person_lock(&id);
                 let page = manager.page(agent_id, &id);
                 return Ok(json!({
@@ -438,6 +568,7 @@ async fn run(
                 Some(id) => id.to_owned(),
                 None => resolve_tab(manager, agent_id, None)?.0,
             };
+            manager.guard_signing_in(&id)?;
             let closed = manager.close_tab(agent_id, &id).is_ok();
             let mut result = tabs(manager, agent_id);
             if !closed {
@@ -526,6 +657,13 @@ async fn run(
                     note = Some("your tab on this site was used rather than opening another; close tabs you are done with");
                 }
             }
+            let redirect_policy = params
+                .get("_navPolicy")
+                .and_then(crate::manager::TabRedirectPolicy::from_internal_param);
+            let preserve_policy = params
+                .get("_preserveNavPolicy")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let mut acting = ActingGuard::new(manager, agent_id);
             let mut closed = None;
             let mut tabs_changed = false;
@@ -543,13 +681,14 @@ async fn run(
                     .map(|resolved| resolved.tab_profile.clone())
                     .unwrap_or_default();
                 let tab_id = manager
-                    .open_tab_in_profile(
+                    .open_tab_in_profile_with_policy(
                         agent_id,
                         Some(&url),
                         Viewport::preset("desktop"),
                         activate,
                         background,
                         tab_profile,
+                        redirect_policy,
                     )
                     .await
                     .map_err(|error| error.to_string())?;
@@ -557,6 +696,11 @@ async fn run(
                 tab_id
             } else {
                 let tab_id = target_id.unwrap_or_default();
+                if preserve_policy {
+                    manager.preserve_or_tighten_tab_redirect_policy(&tab_id, redirect_policy);
+                } else {
+                    manager.set_tab_redirect_policy(&tab_id, redirect_policy);
+                }
                 if explicit_bg == Some(false)
                     && manager.active_tab_id(agent_id).as_deref() != Some(tab_id.as_str())
                 {
@@ -571,7 +715,9 @@ async fn run(
                     .page(agent_id, &tab_id)
                     .map(|page| page.url)
                     .unwrap_or_default();
+                manager.guard_signing_in(&tab_id)?;
                 crate::person::leave_be(&tab_id)?;
+                manager.drop_login_capture_for_agent_action(&tab_id);
                 acting.mark_tab(Some(&tab_id));
                 if !crate::address::same_site(&current, &wanted) {
                     manager.hand_back(agent_id, &tab_id);
@@ -661,10 +807,12 @@ async fn run(
             }
             let part = text_part(params)?;
             if let Some(selector) = text("selector") {
-                let (_, view) = target_tab(manager, agent_id, req_tab)?;
+                let (tab_id, view) = target_tab(manager, agent_id, req_tab)?;
+                manager.guard_signing_in(&tab_id)?;
                 return call(&view, "extract", &[json!(selector), part]).await;
             }
             let (tab_id, _) = target_tab(manager, agent_id, req_tab)?;
+            manager.guard_signing_in(&tab_id)?;
             let full_text = params.get("fullText").and_then(Value::as_bool) == Some(true);
             let mut result =
                 read_state(manager, agent_id, &tab_id, "full", full_text, part, true).await?;
@@ -677,11 +825,14 @@ async fn run(
         }
         "browser.find" => {
             let query = text("query").ok_or("query is required")?;
-            let (_, view) = target_tab(manager, agent_id, req_tab)?;
+            let (tab_id, view) = target_tab(manager, agent_id, req_tab)?;
+            manager.guard_signing_in(&tab_id)?;
             call(&view, "find", &[json!(query), json!(text("role"))]).await
         }
         "browser.click" => {
             let (tab_id, view) = target_tab(manager, agent_id, req_tab)?;
+            manager.guard_signing_in(&tab_id)?;
+            manager.drop_login_capture_for_agent_action(&tab_id);
             let (x, y, mut result) = target(&view, params, "index", "x", "y").await?;
             let may_navigate = result
                 .as_object_mut()
@@ -778,6 +929,8 @@ async fn run(
                 return Err(format!("pass between 1 and {MAX_UPLOAD_FILES} files"));
             }
             let (tab_id, view) = target_tab(manager, agent_id, req_tab)?;
+            manager.guard_signing_in(&tab_id)?;
+            manager.drop_login_capture_for_agent_action(&tab_id);
             let page_url = manager
                 .page(agent_id, &tab_id)
                 .map(|page| page.url)
@@ -907,6 +1060,8 @@ async fn run(
         }
         "browser.drag" => {
             let (tab_id, view) = target_tab(manager, agent_id, req_tab)?;
+            manager.guard_signing_in(&tab_id)?;
+            manager.drop_login_capture_for_agent_action(&tab_id);
             let (from_x, from_y, from) =
                 target(&view, params, "fromIndex", "fromX", "fromY").await?;
             let (to_x, to_y, to) = target(&view, params, "toIndex", "toX", "toY").await?;
@@ -955,6 +1110,8 @@ async fn run(
                 .unwrap_or(false);
             let replace = params.get("replace").and_then(Value::as_bool) == Some(true);
             let (tab_id, view) = target_tab(manager, agent_id, req_tab)?;
+            manager.guard_signing_in(&tab_id)?;
+            manager.drop_login_capture_for_agent_action(&tab_id);
             let (value, blind_ref, blind_masked, blind_sensitive) = if is_vault_ref(&raw_text) {
                 let resolver = vault.ok_or("Vault blind-fill is unavailable on this host")?;
                 let page_url = manager
@@ -1148,6 +1305,8 @@ async fn run(
         "browser.press" => {
             let key = text("key").ok_or("key is required")?;
             let (tab_id, view) = target_tab(manager, agent_id, req_tab)?;
+            manager.guard_signing_in(&tab_id)?;
+            manager.drop_login_capture_for_agent_action(&tab_id);
             let is_enter = plain_enter(&key);
             let before_seq = manager.nav_seq(&tab_id);
             native::key(&view, &key).await?;
@@ -1231,6 +1390,8 @@ async fn run(
                 }
                 return Err("no dialog is open in this tab".into());
             };
+            manager.guard_signing_in(&tab_id)?;
+            manager.drop_login_capture_for_agent_action(&tab_id);
             if let Some(auth) = dialog.auth {
                 let mut blind_refs: Vec<String> = Vec::new();
                 let creds = if !accept {
@@ -1346,7 +1507,7 @@ async fn run(
                         if !password.is_empty() {
                             let encoded = base64::engine::general_purpose::STANDARD
                                 .encode(format!("{username}:{password}"));
-                            manager.record_blind_secrets(&tab_id, &[password.clone(), encoded]);
+                            manager.record_raw_blind_secrets(&tab_id, &[password.clone(), encoded]);
                         }
                         Some((username, password))
                     } else {
@@ -1404,6 +1565,7 @@ async fn run(
                 Some(_) => return Err("since must be \"navigation\"".into()),
             };
             let (tab_id, view) = target_tab(manager, agent_id, req_tab)?;
+            manager.guard_signing_in(&tab_id)?;
             let passed = |key: &str| params.get(key).cloned().unwrap_or(Value::Null);
             let mut result = read_records(
                 &view,
@@ -1440,6 +1602,8 @@ async fn run(
             let script = text("script").ok_or("script is required")?;
             let started = Instant::now();
             let (tab_id, view) = target_tab(manager, agent_id, req_tab)?;
+            manager.guard_signing_in(&tab_id)?;
+            manager.drop_login_capture_for_agent_action(&tab_id);
             manager
                 .wait_until_loaded(agent_id, &tab_id, LOAD_TIMEOUT)
                 .await;
@@ -1464,7 +1628,8 @@ async fn run(
             })
         }
         "browser.console" => {
-            let (_, view) = target_tab(manager, agent_id, req_tab)?;
+            let (tab_id, view) = target_tab(manager, agent_id, req_tab)?;
+            manager.guard_signing_in(&tab_id)?;
             read_records(
                 &view,
                 "console",
@@ -1501,6 +1666,7 @@ async fn run(
                 })
                 .transpose()?;
             let (tab_id, view) = target_tab(manager, agent_id, req_tab)?;
+            manager.guard_signing_in(&tab_id)?;
             if let Some(fixed) = held {
                 manager
                     .resize_viewport(agent_id, &tab_id, fixed)
@@ -1600,7 +1766,8 @@ async fn run(
             _ => crate::recording::start(manager, agent_id, req_tab, text("path")).await,
         },
         "browser.annotate" => {
-            let (_, view) = target_tab(manager, agent_id, req_tab)?;
+            let (tab_id, view) = target_tab(manager, agent_id, req_tab)?;
+            manager.guard_signing_in(&tab_id)?;
             let clear = params.get("clear").and_then(Value::as_bool) == Some(true);
             let placing = ["index", "x", "text"]
                 .iter()
@@ -1651,6 +1818,7 @@ async fn run(
                 if let Some(dialog) = manager.dialog(&tab_id) {
                     return Err(native::dialog_blocked_error(&dialog));
                 }
+                manager.guard_signing_in(&tab_id)?;
                 let mut result = report(manager, agent_id, &tab_id, params, false).await?;
                 put(&mut result, "note", json!("a fixed wait; a condition such as text, selector, url, networkIdle, script or stable waits only as long as it takes"));
                 return Ok(result);
@@ -1671,6 +1839,7 @@ async fn run(
             if limit < asked && waited.get("met").and_then(Value::as_bool) == Some(false) {
                 put(&mut waited, "cappedAtMs", json!(limit));
             }
+            manager.guard_signing_in(&tab_id)?;
             merge(
                 waited,
                 report(manager, agent_id, &tab_id, params, false).await?,
@@ -1742,6 +1911,64 @@ async fn run(
                 "mimeType": "image/jpeg",
                 "data": base64::engine::general_purpose::STANDARD.encode(&image),
             }))
+        }
+        "browser.pdf" => {
+            let raw_output = text("outputPath")
+                .or_else(|| text("output"))
+                .ok_or("outputPath is required")?;
+            let _ = validate_pdf_export_output(agent_id, project, &raw_output)?;
+
+            if let Some(raw_source) = text("path").filter(|p| !p.trim().is_empty()) {
+                let source = validate_pdf_export_source(std::path::Path::new(&raw_source))?;
+                let roots = allowed_page_roots(project, Some(agent_id), &source);
+                let width = params
+                    .get("width")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(PAGE_PREVIEW_WIDTH)
+                    .clamp(240, 1600);
+                let written_in = source.parent().unwrap_or(&source).to_path_buf();
+                let source_for_build = source.clone();
+                let built = tokio::task::spawn_blocking(move || {
+                    let root_refs: Vec<&std::path::Path> =
+                        roots.iter().map(PathBuf::as_path).collect();
+                    sikemux_pages::build_report(&source_for_build, None, Some(&root_refs))
+                })
+                .await
+                .map_err(|error| error.to_string())??;
+                let prepared = prepare_pdf_export_html(&built.html);
+                let preview_page = manager.temporary_page(
+                    &format!("pdf-{}.html", agent_id.replace(':', "-")),
+                    prepared,
+                    Some(&written_in),
+                )?;
+                let bytes = manager
+                    .export_page_pdf(agent_id, preview_page.url(), width as f64)
+                    .await?;
+                let dest = write_confined_pdf(agent_id, project, &raw_output, &bytes)?;
+                Ok(json!({
+                    "path": dest.to_string_lossy(),
+                    "source": source.to_string_lossy(),
+                    "mimeType": "application/pdf",
+                    "bytes": bytes.len(),
+                    "width": width,
+                }))
+            } else {
+                let (tab_id, _) = target_tab(manager, agent_id, req_tab)?;
+                manager
+                    .wait_until_loaded(agent_id, &tab_id, LOAD_TIMEOUT)
+                    .await;
+                let bytes = manager.export_pdf(agent_id, &tab_id).await?;
+                let dest = write_confined_pdf(agent_id, project, &raw_output, &bytes)?;
+                let page = manager.page(agent_id, &tab_id).unwrap_or_default();
+                Ok(json!({
+                    "tabId": tab_id,
+                    "url": page.url,
+                    "title": page.title,
+                    "path": dest.to_string_lossy(),
+                    "mimeType": "application/pdf",
+                    "bytes": bytes.len(),
+                }))
+            }
         }
         "browser.page" => {
             let source = std::path::PathBuf::from(text("path").ok_or("path is required")?);

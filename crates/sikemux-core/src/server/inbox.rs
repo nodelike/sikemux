@@ -243,6 +243,15 @@ impl Turns {
         });
     }
 
+    /// The chat moved to another account, so what the one before refused no longer holds it.
+    pub(crate) fn moved(&self, agent_id: &str) {
+        self.change(|turns| {
+            if let Some(turn) = turns.get_mut(agent_id) {
+                turn.problem = None;
+            }
+        });
+    }
+
     pub(crate) fn committed(&self, agent_id: &str) {
         self.change(|turns| {
             if let Some(turn) = turns.get_mut(agent_id) {

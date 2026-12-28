@@ -32,7 +32,6 @@ pub mod card;
 mod chrome;
 mod derive;
 pub(crate) mod limits;
-pub(crate) mod marble;
 pub mod menu;
 pub(crate) mod numbers;
 pub mod palette;
@@ -42,15 +41,17 @@ pub(crate) mod retitle;
 pub mod review;
 pub mod rows;
 pub(crate) mod searched;
+mod sections;
 pub mod settled;
 pub mod setup;
 pub(crate) mod tags;
 pub(crate) mod terminal_pages;
 pub(crate) mod tree;
 
-pub(crate) use agent_row::project_agents_list;
+pub(crate) use agent_row::{counts, project_agents_list};
 pub(crate) use chrome::{faded, page_header, page_header_with, rail_empty, EDGE_FADE};
 pub(crate) use derive::{chief_id, project_agents, DerivedAgents, ProjectAgents};
+pub(crate) use sections::Sections;
 
 use agent_row::{agent_row, team_rows, RowDraw, RowSurface};
 use chrome::{files_header, header, other_host, out_of_sight, pages, scope_switch};
@@ -58,8 +59,10 @@ use derive::{derive_agents, tree_key, Fold};
 use recent_row::{older_when_seen, other_hosts_line, recent_row};
 
 const PINNED: &str = "pinned";
+const OPEN: &str = "open";
 const BATONS: &str = "batons";
-const RECENT: &str = "recent";
+/// Recent starts folded, so its key is kept once the person opens it.
+pub(crate) const RECENT: &str = "recent-open";
 const SNOOZED: &str = "snoozed";
 
 pub fn tab_rail(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
@@ -222,7 +225,8 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
         .filter(|recent| !tagged && (!recent.pinned || bench.rails.all_projects))
         .map(|recent| recent_row(bench, recent, cx))
         .collect();
-    if bench.has_older() && !recent.is_empty() && !bench.rails.folded(RECENT) {
+    let recent_count = recent.len();
+    if bench.has_older() && !recent.is_empty() && shows(bench, RECENT) {
         recent.push(older_when_seen(bench, cx));
     }
     if !tagged {
@@ -266,6 +270,68 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
             rail_empty(Icon::Agent, t!("No chats yet"), press, cx)
         }
     });
+    let mut all = Vec::new();
+    if !pinned.is_empty() {
+        all.push(section(
+            t!("Pinned"),
+            PINNED,
+            pinned.len(),
+            pinned,
+            bench,
+            cx,
+        ));
+    }
+    if !rows.is_empty() {
+        let total = rows.len();
+        let glide = bench.rails.glide.borrow();
+        let skip = usize::from(copy.is_some());
+        let open = div().on_children_prepainted(glide.keep_origin()).child(
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .gap(SPACE_0)
+                .children(copy)
+                .children(rows)
+                .on_children_prepainted(glide.keep_items(skip)),
+        );
+        all.push(section(
+            t!("Open"),
+            OPEN,
+            total,
+            vec![open.into_any_element()],
+            bench,
+            cx,
+        ));
+    }
+    if !recent.is_empty() {
+        let total = (project.and_then(|project| bench.recent_total(project)))
+            .map_or(recent_count, |total| total.max(recent_count));
+        all.push(section(t!("Recent"), RECENT, total, recent, bench, cx));
+    }
+    let tail_first = !all
+        .iter()
+        .any(|section| section.open && section.key != RECENT);
+    let batons_first = tail_first && snoozed.is_empty();
+    let tail = (!snoozed.is_empty() || !batons.is_empty()).then(|| {
+        div()
+            .flex_none()
+            .when(!snoozed.is_empty(), |tail| {
+                tail.child(
+                    folding(Group::new(t!("Snoozed"), ""), SNOOZED, bench, cx)
+                        .when(tail_first, Group::first)
+                        .children(snoozed),
+                )
+            })
+            .when(!batons.is_empty(), |tail| {
+                tail.child(
+                    folding(Group::new(t!("Batons"), ""), BATONS, bench, cx)
+                        .when(batons_first, Group::first)
+                        .children(batons),
+                )
+            })
+            .into_any_element()
+    });
     page_body()
         .child(header(bench, cx))
         .children(tags::pill(bench, cx))
@@ -301,75 +367,65 @@ fn agents_page(bench: &Workbench, cx: &mut Context<Workbench>) -> AnyElement {
                 )
                 .child(div().mt(SPACE_2).child(scope_switch(bench, cx))),
         )
-        .child(
-            faded(
-                div()
-                    .id("tab-rail-scroll")
-                    .track_scroll(&bench.rails.scroll)
-                    .on_scroll(cx.listener(|bench, _, _, cx| bench.hold_card(cx)))
-                    .size_full()
-                    .pt(px(EDGE_FADE))
-                    .px(SPACE_2H)
-                    .pb(px(EDGE_FADE))
-                    .overflow_y_scroll()
-                    .children(empty)
-                    .when(!pinned.is_empty(), |scroll| {
-                        scroll
-                            .child(
-                                folding(Group::new(t!("Pinned"), ""), PINNED, bench, cx)
-                                    .first()
-                                    .children(pinned),
-                            )
-                            .when(!quiet, |scroll| {
-                                scroll.child(
-                                    div()
-                                        .flex_none()
-                                        .h(px(1.))
-                                        .mx(SPACE_2)
-                                        .my(SPACE_2)
-                                        .bg(Tokens::get(cx).border),
-                                )
-                            })
-                    })
-                    .child({
-                        let glide = bench.rails.glide.borrow();
-                        let skip = usize::from(copy.is_some());
-                        div().on_children_prepainted(glide.keep_origin()).child(
-                            div()
-                                .relative()
-                                .flex()
-                                .flex_col()
-                                .gap(SPACE_0)
-                                .children(copy)
-                                .children(rows)
-                                .on_children_prepainted(glide.keep_items(skip)),
-                        )
-                    })
-                    .when(!snoozed.is_empty(), |scroll| {
-                        scroll.child(
-                            folding(Group::new(t!("Snoozed"), ""), SNOOZED, bench, cx)
-                                .children(snoozed),
-                        )
-                    })
-                    .when(!batons.is_empty(), |scroll| {
-                        scroll.child(
-                            folding(Group::new(t!("Batons"), ""), BATONS, bench, cx)
-                                .children(batons),
-                        )
-                    })
-                    .when(!recent.is_empty(), |scroll| {
-                        scroll.child(
-                            folding(Group::new(t!("Recent"), ""), RECENT, bench, cx)
-                                .total(project.and_then(|project| bench.recent_total(project)))
-                                .children(recent),
-                        )
-                    }),
-                cx,
-            )
-            .children(unseen.chip(true, cx))
-            .children(unseen.chip(false, cx)),
-        )
+        .child(sections::list(
+            bench.rails.sections.clone(),
+            bench.rails.scroll.clone(),
+            div()
+                .id("tab-rail-scroll")
+                .track_scroll(&bench.rails.scroll)
+                .on_scroll(cx.listener(|bench, _, _, cx| bench.hold_card(cx)))
+                .size_full()
+                .pt(px(EDGE_FADE))
+                .px(SPACE_2H)
+                .pb(px(EDGE_FADE))
+                .overflow_y_scroll(),
+            empty,
+            all,
+            tail,
+            RECENT,
+            [unseen.chip(true, cx), unseen.chip(false, cx)]
+                .into_iter()
+                .flatten()
+                .collect(),
+        ))
         .into_any_element()
+}
+
+/// Whether the rail lists the rows of section `key`: unfolded, or opened by a filter.
+pub(super) fn shows(bench: &Workbench, key: &str) -> bool {
+    !bench.rails.folded(key) || !bench.filter_text().is_empty()
+}
+
+/// A section of the rail's list that docks at its foot when folded.
+fn section(
+    label: impl Into<gpui_kit::SharedString>,
+    key: &'static str,
+    total: usize,
+    rows: Vec<AnyElement>,
+    bench: &Workbench,
+    cx: &mut Context<Workbench>,
+) -> sections::Section {
+    let open = shows(bench, key);
+    let heading = Group::new(label, "")
+        .folds(
+            !open,
+            cx.listener(move |bench, _, _, cx| {
+                // A filter opens every section; folding them then would only change what
+                // clearing it shows.
+                if !bench.filter_text().is_empty() {
+                    return;
+                }
+                bench.rails.sections.moving(key, bench.rails.folded(key));
+                bench.fold_group(key, cx)
+            }),
+        )
+        .total(Some(total));
+    sections::Section {
+        key,
+        heading,
+        rows,
+        open,
+    }
 }
 
 pub(crate) fn folding(

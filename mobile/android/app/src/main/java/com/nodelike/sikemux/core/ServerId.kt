@@ -29,7 +29,7 @@ value class ServerId(
          * and fragments.
          */
         fun canonicalOrigin(raw: String): String? {
-            val trimmed = raw.trim().trimEnd('/')
+            val trimmed = raw.trim()
             val uri = trimmed.takeIf { it.isNotEmpty() }?.let { runCatching { URI(it) }.getOrNull() }
             return uri?.let(::formatValidOrigin)
         }
@@ -47,8 +47,8 @@ value class ServerId(
         private fun hasCleanOriginParts(uri: URI): Boolean {
             val path = uri.rawPath.orEmpty()
             val cleanPath = path.isEmpty() || path == "/"
-            val noExtras = uri.rawUserInfo.isNullOrEmpty() && uri.rawQuery.isNullOrEmpty()
-            return cleanPath && noExtras && uri.rawFragment.isNullOrEmpty()
+            val noUserInfo = uri.rawUserInfo == null && uri.rawAuthority?.contains('@') != true
+            return cleanPath && noUserInfo && uri.rawQuery == null && uri.rawFragment == null
         }
 
         fun fromOrigin(
@@ -129,6 +129,112 @@ object ServerInviteUri {
             }
         }
         return result
+    }
+
+    private fun decodeComponent(value: String): String =
+        runCatching { URLDecoder.decode(value, "UTF-8") }.getOrDefault(value)
+}
+
+@Immutable
+data class OrgJoinInvite(
+    val token: String,
+    val serverOrigin: String? = null,
+    val serverId: ServerId = ServerId.CLOUD,
+) {
+    fun rpcServerOrigin(targetServerId: ServerId = serverId): String? =
+        if (targetServerId.isCloud) ServerId.CLOUD_ORIGIN else serverOrigin
+}
+
+@Immutable
+sealed interface OrgJoinParseResult {
+    @Immutable
+    data class Valid(
+        val invite: OrgJoinInvite,
+    ) : OrgJoinParseResult
+
+    data object InvalidServer : OrgJoinParseResult
+
+    data object InvalidToken : OrgJoinParseResult
+}
+
+object OrgJoinUri {
+    private val ALLOWED_SCHEMES = setOf("sikemux", "sikemux-dev")
+    private const val TOKEN_LENGTH = 43
+
+    /**
+     * Parses `sikemux://join[?server=<encoded-origin>]#<token>` (or `?token=<token>`).
+     * Returns `null` when [raw] is not a join link; returns [OrgJoinParseResult.InvalidServer]
+     * whenever `?server=` is present but malformed/insecure/conflicting so a self-hosted invite
+     * never silently falls back to Cloud.
+     */
+    fun parse(
+        raw: String,
+        defaultCloudOrigin: String = ServerId.CLOUD_ORIGIN,
+    ): OrgJoinParseResult? {
+        val uri = raw.trim().takeIf { it.isNotEmpty() }?.let { runCatching { URI(it) }.getOrNull() } ?: return null
+        val isJoinLink =
+            uri.scheme?.lowercase() in ALLOWED_SCHEMES &&
+                uri.host?.lowercase() == "join"
+        if (!isJoinLink) return null
+
+        val params = parseQueryPairs(uri.rawQuery)
+        val canonicalServer = parseServerParam(params) ?: return OrgJoinParseResult.InvalidServer
+        val token = extractToken(uri.fragment, params) ?: return OrgJoinParseResult.InvalidToken
+        val origin = canonicalServer.origin
+        val serverId =
+            if (origin != null) {
+                ServerId.fromOrigin(origin, defaultCloudOrigin) ?: return OrgJoinParseResult.InvalidServer
+            } else {
+                ServerId.CLOUD
+            }
+        val normalizedOrigin = if (serverId.isCloud) null else origin
+        return OrgJoinParseResult.Valid(
+            OrgJoinInvite(token = token, serverOrigin = normalizedOrigin, serverId = serverId),
+        )
+    }
+
+    fun isValidInviteToken(token: String): Boolean =
+        token.length == TOKEN_LENGTH &&
+            token.all { ch ->
+                ch in '0'..'9' || ch in 'A'..'Z' || ch in 'a'..'z' || ch == '-' || ch == '_'
+            }
+
+    private data class ParsedServerParam(
+        val origin: String?,
+    )
+
+    private fun parseServerParam(params: List<Pair<String, String>>): ParsedServerParam? {
+        var resolved: String? = null
+        for ((key, value) in params) {
+            if (key != "server") continue
+            val canonical = value.trim().takeIf { it.isNotEmpty() }?.let(ServerId::canonicalOrigin) ?: return null
+            if (resolved != null && resolved != canonical) return null
+            resolved = canonical
+        }
+        return ParsedServerParam(resolved)
+    }
+
+    private fun extractToken(
+        fragment: String?,
+        params: List<Pair<String, String>>,
+    ): String? {
+        val fromFragment = fragment?.takeIf { it.isNotEmpty() }
+        val fromQuery = params.firstOrNull { it.first == "token" }?.second?.takeIf { it.isNotEmpty() }
+        val candidate = fromFragment ?: fromQuery ?: return null
+        return candidate.takeIf(::isValidInviteToken)
+    }
+
+    private fun parseQueryPairs(rawQuery: String?): List<Pair<String, String>> {
+        if (rawQuery.isNullOrBlank()) return emptyList()
+        val pairs = ArrayList<Pair<String, String>>()
+        for (segment in rawQuery.split('&')) {
+            if (segment.isBlank()) continue
+            val eq = segment.indexOf('=')
+            val key = decodeComponent(if (eq >= 0) segment.substring(0, eq) else segment)
+            val value = if (eq >= 0) decodeComponent(segment.substring(eq + 1)) else ""
+            pairs.add(key to value)
+        }
+        return pairs
     }
 
     private fun decodeComponent(value: String): String =

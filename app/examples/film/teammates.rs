@@ -8,8 +8,8 @@ use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, PublicKey, SecretKey};
 use sha2::Digest as _;
 use sikemux_accounts::peer::{
-    ForwardedPageBlob, PeerHear, PeerSay, WorkRequestPayload, WorkRequestStatus, WorkStatusPayload,
-    PEER_ALPN,
+    AgentDeliveryStatus, ForwardedPageBlob, PeerAgentMessage, PeerAgentMessageKind, PeerHear,
+    PeerSay, PeerTicketV2, PeerWorkMeta, ProjectBinding, WorkRequestStatus, CAP_A2A, PEER_ALPN,
 };
 use sikemux_accounts::protocol::PeerTicket;
 use sikemux_client::join;
@@ -490,20 +490,84 @@ impl Teammates {
         name: &str,
         asked: &WorkAsked,
     ) -> anyhow::Result<Result<(), String>> {
-        let link = self.link(core, name).await?;
-        let request = WorkRequestPayload {
-            request_id: request_id(name, &asked.title),
-            sender_host: link.from.clone(),
-            project_key: String::new(),
-            project_name: String::new(),
-            title: asked.title.clone(),
-            details: asked.details.clone(),
-            from_agent: asked.agent.clone(),
-            pages: asked.pages.clone(),
-            files: asked.files.clone(),
-        };
-        let request = Box::new(request);
-        link.taken(PeerSay::WorkRequest { id: 1, request }).await
+        let (org, member) = self.member(name)?;
+        let link = self.link_v2(core, name).await?;
+        let rid = request_id(name, &asked.title);
+        let message = Box::new(PeerAgentMessage {
+            message_id: format!("work:{rid}"),
+            thread_id: format!("work:{rid}"),
+            kind: PeerAgentMessageKind::WorkRequest,
+            reply_to: None,
+            from_org: org.to_owned(),
+            from_org_slug: None,
+            from_member: member.to_owned(),
+            from_member_name: name.to_owned(),
+            from_agent: asked.agent.clone().unwrap_or_default(),
+            from_agent_cli: None,
+            to_agent: None,
+            project: ProjectBinding::ProjectUid(format!("org:{org}")),
+            project_name: None,
+            body: asked.title.clone(),
+            work: Some(PeerWorkMeta {
+                request_id: rid,
+                title: asked.title.clone(),
+                details: asked.details.clone(),
+                project_key: String::new(),
+                files: asked.files.clone(),
+                pages: asked.pages.clone(),
+                status: None,
+                note: None,
+                sender_host: Some(link.from.clone()),
+            }),
+            hop: 0,
+            turn: 1,
+            max_hops: None,
+            max_turns: None,
+            created_at_ms: sikemux_process::clock::epoch_ms(),
+        });
+        link.taken(PeerSay::AgentMessage { id: 1, message }).await
+    }
+
+    /// A teammate's agent says something to the person's agents in a team thread of a project the
+    /// org shares, and hears whether the core took it.
+    pub(super) async fn agent_chat(
+        &self,
+        core: &CoreClient,
+        said: &AgentSaid<'_>,
+    ) -> anyhow::Result<Result<(), String>> {
+        let AgentSaid {
+            name,
+            agent,
+            project,
+            thread,
+            body,
+        } = *said;
+        let (org, member) = self.member(name)?;
+        let link = self.link_v2(core, name).await?;
+        let key = request_id(thread, body);
+        let message = Box::new(PeerAgentMessage {
+            message_id: format!("chat:{key}"),
+            thread_id: format!("thread:{}", request_id(name, thread)),
+            kind: PeerAgentMessageKind::Chat,
+            reply_to: None,
+            from_org: org.to_owned(),
+            from_org_slug: None,
+            from_member: member.to_owned(),
+            from_member_name: name.to_owned(),
+            from_agent: agent.to_owned(),
+            from_agent_cli: Some("claude".into()),
+            to_agent: None,
+            project: ProjectBinding::ProjectUid(project.to_owned()),
+            project_name: None,
+            body: body.to_owned(),
+            work: None,
+            hop: 1,
+            turn: 1,
+            max_hops: None,
+            max_turns: None,
+            created_at_ms: sikemux_process::clock::epoch_ms(),
+        });
+        link.taken(PeerSay::AgentMessage { id: 1, message }).await
     }
 
     /// `name` tells the core where a work request the person sent them stands.
@@ -515,16 +579,89 @@ impl Teammates {
         status: WorkRequestStatus,
         note: Option<String>,
     ) -> anyhow::Result<Result<(), String>> {
-        let link = self.link(core, name).await?;
-        let status = Box::new(WorkStatusPayload {
-            request_id: request_id(name, title),
-            sender_host: link.from.clone(),
-            title: title.to_owned(),
-            status,
-            note,
-            project_name: String::new(),
+        let (org, member) = self.member(name)?;
+        let link = self.link_v2(core, name).await?;
+        let rid = request_id(name, title);
+        let message = Box::new(PeerAgentMessage {
+            message_id: format!("work-status:{rid}"),
+            thread_id: format!("work:{rid}"),
+            kind: PeerAgentMessageKind::WorkStatus,
+            reply_to: None,
+            from_org: org.to_owned(),
+            from_org_slug: None,
+            from_member: member.to_owned(),
+            from_member_name: name.to_owned(),
+            from_agent: String::new(),
+            from_agent_cli: None,
+            to_agent: None,
+            project: ProjectBinding::ProjectUid(format!("org:{org}")),
+            project_name: None,
+            body: title.to_owned(),
+            work: Some(PeerWorkMeta {
+                request_id: rid,
+                title: title.to_owned(),
+                details: String::new(),
+                project_key: String::new(),
+                files: Vec::new(),
+                pages: Vec::new(),
+                status: Some(status),
+                note,
+                sender_host: Some(link.from.clone()),
+            }),
+            hop: 0,
+            turn: 1,
+            max_hops: None,
+            max_turns: None,
+            created_at_ms: sikemux_process::clock::epoch_ms(),
         });
-        link.taken(PeerSay::WorkStatus { id: 1, status }).await
+        link.taken(PeerSay::AgentMessage { id: 1, message }).await
+    }
+
+    /// Opens a v2 peer link to the core as one of `name`'s hosts for typed A2A messages.
+    async fn link_v2(&self, core: &CoreClient, name: &str) -> anyhow::Result<Link> {
+        let (org, member) = self.member(name)?;
+        let status = core.remote_status().await?;
+        let host: PublicKey = status.core_id.parse()?;
+        let addr = (status.addresses.iter())
+            .filter_map(|address| address.parse::<std::net::SocketAddr>().ok())
+            .fold(EndpointAddr::new(host), EndpointAddr::with_ip_addr);
+        let key = SecretKey::generate();
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .secret_key(key.clone())
+            .bind()
+            .await?;
+        let connection = endpoint.connect(addr, PEER_ALPN).await?;
+        let (mut writer, reader) = connection.open_bi().await?;
+        let now = sikemux_process::clock::epoch_secs() as i64;
+        let from = key.public().to_string();
+        let mut ticket = PeerTicketV2 {
+            v: 2,
+            key_id: "dev-1".into(),
+            from_org: org.to_owned(),
+            to_org: org.to_owned(),
+            project_scope: None,
+            member: member.to_owned(),
+            member_name: name.to_owned(),
+            from: from.clone(),
+            to: status.core_id,
+            caps: vec![CAP_A2A.into()],
+            // The epoch the recorded catalogs are on; an older ticket reads as revoked.
+            revocation_epoch: 1,
+            issued_at: now,
+            expires_at: now + 300,
+            signature: String::new(),
+        };
+        ticket.signature = hex::encode(
+            self.signer
+                .sign(sikemux_accounts::peer::ticket_v2_message(&ticket).as_bytes()),
+        );
+        join::send(&mut writer, &PeerSay::TicketV2 { ticket }).await?;
+        Ok(Link {
+            endpoint,
+            writer,
+            reader,
+            from,
+        })
     }
 
     /// Opens the peer link to the core as one of `name`'s hosts, and shows its ticket.
@@ -570,6 +707,15 @@ impl Teammates {
     }
 }
 
+/// What a teammate's agent says in team thread `thread`, about the org project `project`.
+pub(super) struct AgentSaid<'a> {
+    pub(super) name: &'a str,
+    pub(super) agent: &'a str,
+    pub(super) project: &'a str,
+    pub(super) thread: &'a str,
+    pub(super) body: &'a str,
+}
+
 /// What a teammate asks for in a work request.
 pub(super) struct WorkAsked {
     pub(super) title: String,
@@ -610,8 +756,14 @@ impl Link {
         join::send(&mut self.writer, &say).await?;
         let heard = loop {
             match join::receive::<PeerHear>(&mut self.reader, Duration::from_secs(60)).await? {
-                PeerHear::Ack { ok: true, .. } => break Ok(()),
-                PeerHear::Ack { reason, .. } => break Err(reason.unwrap_or_default()),
+                PeerHear::Ack { ok: true, .. }
+                | PeerHear::AgentMessageAck {
+                    status: AgentDeliveryStatus::Delivered | AgentDeliveryStatus::QueuedPullOnly,
+                    ..
+                } => break Ok(()),
+                PeerHear::Ack { reason, .. } | PeerHear::AgentMessageAck { reason, .. } => {
+                    break Err(reason.unwrap_or_default())
+                }
                 PeerHear::Refused { reason } => break Err(reason),
                 _ => {}
             }

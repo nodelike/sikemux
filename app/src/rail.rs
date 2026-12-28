@@ -122,6 +122,7 @@ impl Rails {
             folded_teams: HashSet::new(),
             folded_teams_rev: 0,
             folded_groups: Vec::new(),
+            sections: Rc::default(),
             seen: Default::default(),
             derived: Default::default(),
             numbers: Default::default(),
@@ -163,7 +164,8 @@ impl Rails {
     }
 
     pub(crate) fn folded(&self, group: &str) -> bool {
-        self.folded_groups.iter().any(|folded| folded == group)
+        let kept = self.folded_groups.iter().any(|folded| folded == group);
+        kept != (group == crate::agents::RECENT)
     }
 }
 
@@ -203,8 +205,11 @@ pub struct Rails {
     /// The leads whose teams the agent rail folds away.
     pub(crate) folded_teams: std::collections::HashSet<String>,
     pub(crate) folded_teams_rev: u64,
-    /// The rail groups folded away, by key, such as `pinned`.
+    /// The rail groups folded away, by key, such as `pinned`; Recent starts folded, so its key
+    /// says it was opened.
     pub(crate) folded_groups: Vec<String>,
+    /// Where the tab rail's sections were last drawn, as they move between its top and foot.
+    pub(crate) sections: Rc<crate::agents::Sections>,
     /// The agent rows the rail drew last, for telling the rows that have just arrived.
     pub(crate) seen: std::cell::RefCell<crate::agents::RailSeen>,
     pub(crate) derived: std::cell::RefCell<Option<crate::agents::DerivedAgents>>,

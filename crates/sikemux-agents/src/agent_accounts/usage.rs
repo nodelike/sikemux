@@ -346,6 +346,11 @@ pub fn last_reading(provider: &str, config_path: Option<&str>) -> Option<Reading
         .cloned()
 }
 
+/// Records `usage` as the account's latest reading without asking its CLI.
+pub fn remember(provider: &str, config_path: Option<&str>, usage: Usage) {
+    note_reading(&key(provider, config_path), &usage);
+}
+
 /// Why the account's latest lookup failed, while that failure is remembered.
 pub fn last_problem(provider: &str, config_path: Option<&str>) -> Option<String> {
     match usage_cache().locked().get(&key(provider, config_path)) {

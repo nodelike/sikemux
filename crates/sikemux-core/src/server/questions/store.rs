@@ -1,3 +1,4 @@
+use super::wording::Wording;
 use super::*;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -138,7 +139,12 @@ impl Question {
 
     /// It as a call to the person.
     pub(super) fn call(&self) -> PersonCall {
-        let (options, pick) = call_options(&self.choices);
+        let (mut options, pick) = call_options(&self.choices);
+        // What an approval holds is shown as it was written.
+        let wording = match self.approval {
+            Some(_) => Wording::whole(&self.text),
+            None => Wording::of(&self.text, &mut options, pick.as_deref()),
+        };
         PersonCall {
             id: self.id.clone(),
             project: self.project.clone(),
@@ -161,13 +167,13 @@ impl Question {
             link: self.link.clone(),
             tab: self.tab.clone(),
             front: self.front.clone(),
-            question: self.text.clone(),
+            question: wording.question,
             headline: String::new(),
-            context: None,
+            context: wording.context,
             assumption: None,
             options,
             pick,
-            against: None,
+            against: wording.against,
             evidence: Vec::new(),
             opened: self.opened.clone(),
             action: self
@@ -194,6 +200,10 @@ impl Question {
             task_id: self.task_id,
             work_id: self.work_id.clone(),
             org_project_request: None,
+            approval_preview: self
+                .approval
+                .as_ref()
+                .and_then(|approval| approval.preview().cloned()),
         }
     }
 
@@ -914,6 +924,16 @@ impl Questions {
             state.unpicked.extend(notes);
             self.changed(&mut state);
         }
+    }
+
+    /// Returns the pending approval attached to an open question, if any.
+    pub(crate) fn approval_of(&self, id: &str) -> Option<Approval> {
+        let state = self.state.locked();
+        state
+            .open
+            .iter()
+            .find(|question| question.id == id && question.asks_person())
+            .and_then(|question| question.approval.clone())
     }
 
     /// The person typed into the terminal of an agent that asked them

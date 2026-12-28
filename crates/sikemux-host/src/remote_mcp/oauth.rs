@@ -245,6 +245,98 @@ struct BrokerTokensResponse {
     scope: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffMode {
+    Mobile,
+    Web,
+    Poll,
+}
+
+impl HandoffMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mobile => "mobile",
+            Self::Web => "web",
+            Self::Poll => "poll",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "mobile" | "ios" | "android" => Some(Self::Mobile),
+            "web" => Some(Self::Web),
+            "poll" | "handoff" | "direct" => Some(Self::Poll),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BrokerHandoffResponse {
+    handoff_id: String,
+    state: String,
+    poll_token: String,
+    expires_in: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BrokerHandoffPollResponse {
+    status: String,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    iss: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    error_description: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct BrokerHandoffSession {
+    pub provider: String,
+    pub broker_origin: String,
+    pub handoff_id: String,
+    pub state: String,
+    pub poll_token: String,
+    pub code_verifier: String,
+    pub redirect_uri: String,
+    pub resource: String,
+    pub client_id: String,
+    pub issuer: Option<String>,
+    pub iss_parameter_supported: bool,
+    pub send_resource: bool,
+    pub expires_at_unix: u64,
+    pub auth_url: String,
+    pub mode: HandoffMode,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HandoffPollOutcome {
+    Pending,
+    Ready {
+        code: String,
+        iss: Option<String>,
+    },
+    Error {
+        error: String,
+        error_description: Option<String>,
+    },
+    Expired,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectCallbackParams {
+    pub code: Option<String>,
+    pub state: Option<String>,
+    pub iss: Option<String>,
+    pub error: Option<String>,
+    pub error_description: Option<String>,
+}
+
 pub fn keychain_account(server_id: &str) -> String {
     format!("mcp:{server_id}")
 }
@@ -991,6 +1083,378 @@ pub async fn run_brokered_oauth(
     Ok((bundle, landed))
 }
 
+fn collect_broker_scopes(
+    default_scopes: &[String],
+    preset_scopes: &[&str],
+    extra_scopes: Option<&str>,
+) -> Vec<String> {
+    let mut scopes = BTreeSet::new();
+    if preset_scopes.is_empty() {
+        for scope in default_scopes {
+            if !scope.is_empty() {
+                scopes.insert(scope.clone());
+            }
+        }
+    } else {
+        for scope in preset_scopes {
+            if !scope.is_empty() {
+                scopes.insert((*scope).to_owned());
+            }
+        }
+    }
+    if let Some(extra) = extra_scopes {
+        for scope in extra.split_whitespace() {
+            if !scope.is_empty() {
+                scopes.insert(scope.to_owned());
+            }
+        }
+    }
+    scopes.into_iter().collect()
+}
+
+/// Starts a broker-assisted OAuth handoff that does not bind a local loopback port, allowing
+/// mobile (iOS/Android) and web clients to sign in directly via the broker callback URL.
+pub async fn start_brokered_handoff(
+    http: &Client,
+    provider: &str,
+    mcp_url: &Url,
+    preset_scopes: &[&str],
+    extra_scopes: Option<&str>,
+    mode: HandoffMode,
+    signer: Option<&dyn HostApiSigner>,
+) -> Result<BrokerHandoffSession, String> {
+    let origin = broker_origin(signer);
+    let config_url = validate_endpoint_url(&format!("{origin}/v1/oauth/broker/{provider}/config"))?;
+    let config: BrokerConfigResponse =
+        fetch_broker_json(http, Method::GET, &config_url, None, signer).await?;
+
+    let handoff_url =
+        validate_endpoint_url(&format!("{origin}/v1/oauth/broker/{provider}/handoff"))?;
+    let handoff_body =
+        serde_json::to_vec(&json!({ "mode": mode.as_str() })).map_err(|error| error.to_string())?;
+    let handoff: BrokerHandoffResponse =
+        fetch_broker_json(http, Method::POST, &handoff_url, Some(handoff_body), signer).await?;
+
+    let verifier = random_urlsafe(32)?;
+    let challenge = pkce_s256(&verifier);
+    let resource = canonical_resource_uri(mcp_url);
+    let scopes = collect_broker_scopes(&config.default_scopes, preset_scopes, extra_scopes);
+
+    let mut auth_url = validate_endpoint_url(&config.authorization_endpoint)?;
+    {
+        let mut query = auth_url.query_pairs_mut();
+        query.append_pair("response_type", "code");
+        query.append_pair("client_id", &config.client_id);
+        query.append_pair("redirect_uri", &config.redirect_uri);
+        query.append_pair("code_challenge", &challenge);
+        query.append_pair("code_challenge_method", "S256");
+        query.append_pair("state", &handoff.state);
+        if config.send_resource {
+            query.append_pair("resource", &resource);
+        }
+        if !scopes.is_empty() {
+            let joined = scopes.join(" ");
+            query.append_pair("scope", &joined);
+        }
+        for param in &config.extra_auth_params {
+            query.append_pair(&param.key, &param.value);
+        }
+    }
+
+    Ok(BrokerHandoffSession {
+        provider: provider.to_owned(),
+        broker_origin: origin,
+        handoff_id: handoff.handoff_id,
+        state: handoff.state,
+        poll_token: handoff.poll_token,
+        code_verifier: verifier,
+        redirect_uri: config.redirect_uri,
+        resource,
+        client_id: config.client_id,
+        issuer: config.issuer,
+        iss_parameter_supported: config.iss_parameter_supported,
+        send_resource: config.send_resource,
+        expires_at_unix: now_unix().saturating_add(handoff.expires_in),
+        auth_url: auth_url.to_string(),
+        mode,
+    })
+}
+
+/// Polls the OAuth broker once for completion of a mobile/web handoff session.
+pub async fn poll_brokered_handoff(
+    http: &Client,
+    session: &BrokerHandoffSession,
+    signer: Option<&dyn HostApiSigner>,
+) -> Result<HandoffPollOutcome, String> {
+    if now_unix() >= session.expires_at_unix {
+        return Ok(HandoffPollOutcome::Expired);
+    }
+    let poll_url = validate_endpoint_url(&format!(
+        "{}/v1/oauth/broker/{}/handoff/{}/poll",
+        session.broker_origin, session.provider, session.handoff_id
+    ))?;
+    let body = serde_json::to_vec(&json!({ "pollToken": session.poll_token }))
+        .map_err(|error| error.to_string())?;
+    let mut headers = HeaderMap::new();
+    headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    attach_broker_auth(&mut headers, signer, &Method::POST, &poll_url, &body)?;
+    let (_, mut response) =
+        send_pinned(http, Method::POST, &poll_url, &headers, &[], Some(body)).await?;
+    let status = response.status();
+    const MAX_POLL_BODY_BYTES: usize = 64 * 1024;
+    if let Some(cl) = response.content_length() {
+        if cl > MAX_POLL_BODY_BYTES as u64 {
+            return Err(format!(
+                "OAuth broker poll response exceeds maximum size ({cl} > {MAX_POLL_BODY_BYTES} bytes)"
+            ));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| format!("failed reading OAuth broker poll response: {error}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MAX_POLL_BODY_BYTES {
+            return Err(format!(
+                "OAuth broker poll response exceeds maximum size (>{MAX_POLL_BODY_BYTES} bytes)"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(HandoffPollOutcome::Expired);
+    }
+    if !status.is_success() {
+        if let Ok(err_json) = serde_json::from_str::<Value>(&text) {
+            if let Some(msg) = err_json
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+            {
+                return Err(msg.to_owned());
+            }
+        }
+        return Err(format!(
+            "OAuth broker poll returned HTTP {status}: {}",
+            short_body(&text)
+        ));
+    }
+    let polled: BrokerHandoffPollResponse = serde_json::from_str::<Value>(&text)
+        .and_then(serde_json::from_value)
+        .map_err(|error| format!("invalid OAuth broker poll response: {error}"))?;
+    match polled.status.as_str() {
+        "pending" => Ok(HandoffPollOutcome::Pending),
+        "ready" => {
+            let code = polled
+                .code
+                .filter(|c| !c.is_empty())
+                .ok_or_else(|| "OAuth broker handoff ready response missing code".to_owned())?;
+            Ok(HandoffPollOutcome::Ready {
+                code,
+                iss: polled.iss,
+            })
+        }
+        "error" => Ok(HandoffPollOutcome::Error {
+            error: polled.error.unwrap_or_else(|| "oauth_failed".to_owned()),
+            error_description: polled.error_description,
+        }),
+        other => Err(format!("unexpected OAuth broker poll status `{other}`")),
+    }
+}
+
+/// Validates callback issuer (when supported) and exchanges a handoff authorization code with PKCE.
+pub async fn exchange_brokered_handoff_code(
+    http: &Client,
+    session: &BrokerHandoffSession,
+    code: &str,
+    iss: Option<&str>,
+    signer: Option<&dyn HostApiSigner>,
+) -> Result<TokenBundle, String> {
+    if session.iss_parameter_supported {
+        if let Some(expected_issuer) = session.issuer.as_deref() {
+            match iss {
+                Some(actual) if issuer_matches(expected_issuer, actual) => {}
+                Some(actual) => {
+                    return Err(format!(
+                        "OAuth callback issuer mismatch: expected {expected_issuer}, got {actual}"
+                    ));
+                }
+                None => {
+                    return Err("OAuth callback omitted required `iss` parameter".to_owned());
+                }
+            }
+        }
+    }
+    let exchange_url = validate_endpoint_url(&format!(
+        "{}/v1/oauth/broker/{}/exchange",
+        session.broker_origin, session.provider
+    ))?;
+    let mut payload = serde_json::Map::new();
+    payload.insert("code".into(), json!(code));
+    payload.insert("codeVerifier".into(), json!(session.code_verifier));
+    payload.insert("redirectUri".into(), json!(session.redirect_uri));
+    if session.send_resource {
+        payload.insert("resource".into(), json!(session.resource));
+    }
+    let body = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
+    let tokens: BrokerTokensResponse =
+        fetch_broker_json(http, Method::POST, &exchange_url, Some(body), signer).await?;
+    let expires_at_unix = tokens
+        .expires_in
+        .map(|secs| now_unix().saturating_add(secs));
+    Ok(TokenBundle {
+        access_token: tokens.access_token,
+        refresh_token: tokens.refresh_token,
+        expires_at_unix,
+        scope: tokens.scope,
+        token_endpoint: None,
+        revocation_endpoint: None,
+        client_id: Some(session.client_id.clone()),
+        client_secret: None,
+        resource: session.send_resource.then(|| session.resource.clone()),
+        issuer: session.issuer.clone(),
+        broker_provider: Some(session.provider.clone()),
+        broker_origin: Some(session.broker_origin.clone()),
+        mode: TokenMode::OAuth,
+    })
+}
+
+/// Runs a broker-assisted mobile/web OAuth flow over a `StreamSink` without opening any local
+/// loopback listener.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_brokered_handoff_oauth(
+    http: &Client,
+    server_name: &str,
+    provider: &str,
+    mcp_url: &Url,
+    preset_scopes: &[&str],
+    extra_scopes: Option<&str>,
+    mode: HandoffMode,
+    signer: Option<&dyn HostApiSigner>,
+    sink: &StreamSink,
+) -> Result<TokenBundle, String> {
+    let session = start_brokered_handoff(
+        http,
+        provider,
+        mcp_url,
+        preset_scopes,
+        extra_scopes,
+        mode,
+        signer,
+    )
+    .await?;
+
+    if sink
+        .send(json!({
+            "url": session.auth_url,
+            "mode": mode.as_str(),
+            "handoffId": session.handoff_id,
+            "expiresAtUnix": session.expires_at_unix,
+        }))
+        .is_err()
+    {
+        return Err("sign-in was cancelled".into());
+    }
+
+    let deadline = tokio::time::Instant::now() + SIGN_IN_TIMEOUT;
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("{server_name} sign-in timed out"));
+        }
+        match poll_brokered_handoff(http, &session, signer).await? {
+            HandoffPollOutcome::Pending => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            HandoffPollOutcome::Ready { code, iss } => {
+                return exchange_brokered_handoff_code(
+                    http,
+                    &session,
+                    &code,
+                    iss.as_deref(),
+                    signer,
+                )
+                .await;
+            }
+            HandoffPollOutcome::Error {
+                error,
+                error_description,
+            } => {
+                let detail = error_description
+                    .as_deref()
+                    .filter(|d| !d.is_empty())
+                    .map(|d| format!("{error}: {d}"))
+                    .unwrap_or(error);
+                return Err(format!("{server_name} OAuth failed ({detail})"));
+            }
+            HandoffPollOutcome::Expired => {
+                return Err(format!(
+                    "{server_name} sign-in session expired; start sign-in again"
+                ));
+            }
+        }
+    }
+}
+
+/// Extracts OAuth callback parameters from either a full callback URL (`callbackUrl`) or direct
+/// JSON fields (`code`, `state`, `iss`, `error`, `errorDescription`).
+pub fn parse_direct_callback_params(params: &Value) -> Result<DirectCallbackParams, String> {
+    if let Some(raw_url) = params
+        .get("callbackUrl")
+        .or_else(|| params.get("target"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if raw_url.len() > 8192 {
+            return Err("callback URL is too long".into());
+        }
+        let parsed = Url::parse(raw_url)
+            .or_else(|_| Url::parse(&format!("https://callback.local{raw_url}")))
+            .map_err(|error| format!("invalid OAuth callback URL: {error}"))?;
+        let mut out = DirectCallbackParams {
+            code: None,
+            state: None,
+            iss: None,
+            error: None,
+            error_description: None,
+        };
+        for (k, v) in parsed.query_pairs() {
+            let val = v.trim();
+            if val.is_empty() {
+                continue;
+            }
+            match k.as_ref() {
+                "code" => out.code = Some(val.to_owned()),
+                "state" => out.state = Some(val.to_owned()),
+                "iss" => out.iss = Some(val.to_owned()),
+                "error" => out.error = Some(val.to_owned()),
+                "error_description" => out.error_description = Some(val.to_owned()),
+                _ => {}
+            }
+        }
+        return Ok(out);
+    }
+
+    let get = |key: &str| {
+        params
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    Ok(DirectCallbackParams {
+        code: get("code"),
+        state: get("state"),
+        iss: get("iss"),
+        error: get("error"),
+        error_description: get("errorDescription").or_else(|| get("error_description")),
+    })
+}
+
 async fn resolve_client_identity(
     http: &Client,
     auth_server: &AuthServerMetadata,
@@ -1067,6 +1531,24 @@ pub async fn refresh_tokens_with_secret(
         payload.insert("refreshToken".into(), json!(refresh_token));
         if let Some(resource) = &current.resource {
             payload.insert("resource".into(), json!(resource));
+        }
+        if provider.eq_ignore_ascii_case("microsoft") {
+            if let Some(scope) = current
+                .scope
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let has_offline = scope
+                    .split_whitespace()
+                    .any(|token| token.eq_ignore_ascii_case("offline_access"));
+                let forwarded = if has_offline {
+                    scope.to_owned()
+                } else {
+                    format!("offline_access {scope}")
+                };
+                payload.insert("scope".into(), json!(forwarded));
+            }
         }
         let body = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
         let refreshed: BrokerTokensResponse =

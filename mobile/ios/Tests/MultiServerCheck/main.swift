@@ -4,6 +4,7 @@ import Foundation
 struct MultiServerCheck {
     static func main() throws {
         try checkServerIdAndInvites()
+        try checkOrgJoinLinks()
         try checkAuthConfigDecoding()
         try checkOidcPkceAndSessionDecoder()
         print("ok")
@@ -34,7 +35,11 @@ struct MultiServerCheck {
         expect(ServerId.canonicalOrigin("javascript:alert(1)") == nil, "rejects javascript scheme")
         expect(ServerId.canonicalOrigin("file:///etc/passwd") == nil, "rejects file scheme")
         expect(ServerId.canonicalOrigin("https://u:p@sikemux.fernhill.example") == nil, "rejects credentials")
+        expect(ServerId.canonicalOrigin("https://@sikemux.fernhill.example") == nil, "rejects empty userinfo")
         expect(ServerId.canonicalOrigin("https://sikemux.fernhill.example/path") == nil, "rejects paths")
+        expect(ServerId.canonicalOrigin("https://sikemux.fernhill.example///") == nil, "rejects repeated slashes")
+        expect(ServerId.canonicalOrigin("https://sikemux.fernhill.example?") == nil, "rejects empty query")
+        expect(ServerId.canonicalOrigin("https://sikemux.fernhill.example#") == nil, "rejects empty fragment")
 
         expect(ServerId.fromOrigin("https://api.sikemux.com") == .cloud, "default origin maps to .cloud")
         let fernhill = ServerId.fromOrigin("https://sikemux.fernhill.example")
@@ -62,6 +67,93 @@ struct MultiServerCheck {
             ServerInviteLink.extractServerOrigin(from: shareURL) == "https://sikemux.fernhill.example",
             "extractServerOrigin reads valid ?server="
         )
+    }
+
+    private static func checkOrgJoinLinks() throws {
+        let token = String(repeating: "A", count: 43)
+        let swishxId = ServerId.fromOrigin("https://api.sikemux.swishx.com")!
+
+        let cloudBare = OrgJoinInvite(token: token, serverOrigin: nil, serverId: .cloud)
+        expect(
+            OrgJoinLink.parse("sikemux://join#\(token)") == .valid(cloudBare),
+            "cloud join link parses without server origin"
+        )
+        expect(
+            cloudBare.rpcServerOrigin() == ServerId.cloudOrigin,
+            "cloud join sends explicit cloud origin so self-hosted primary never receives it"
+        )
+        expect(
+            OrgJoinLink.parse("sikemux://join?server=https%3A%2F%2Fapi.sikemux.com%2F#\(token)")
+                == .valid(cloudBare),
+            "explicit cloud server normalizes to cloud invite"
+        )
+        let swishxInvite = OrgJoinInvite(
+            token: token,
+            serverOrigin: "https://api.sikemux.swishx.com",
+            serverId: swishxId
+        )
+        expect(
+            OrgJoinLink.parse("sikemux://join?server=https%3A%2F%2Fapi.sikemux.swishx.com%2F#\(token)")
+                == .valid(swishxInvite),
+            "self-hosted join link preserves canonical origin and derived ServerId"
+        )
+        expect(
+            swishxInvite.rpcServerOrigin() == "https://api.sikemux.swishx.com",
+            "self-hosted join sends canonical self-hosted origin"
+        )
+        expect(
+            OrgJoinLink.parse("sikemux-dev://join?server=http%3A%2F%2Flocalhost%3A8787&token=\(token)")
+                == .valid(
+                    OrgJoinInvite(
+                        token: token,
+                        serverOrigin: "http://localhost:8787",
+                        serverId: ServerId.fromOrigin("http://localhost:8787")!
+                    )
+                ),
+            "dev loopback join link parses query token"
+        )
+
+        expect(
+            OrgJoinLink.parse("sikemux://join?server=http%3A%2F%2Fapi.sikemux.swishx.com#\(token)") == .invalidServer,
+            "rejects non-loopback http server origin"
+        )
+        expect(
+            OrgJoinLink.parse("sikemux://join?server=javascript%3Aalert(1)#\(token)") == .invalidServer,
+            "rejects javascript scheme in server origin"
+        )
+        expect(
+            OrgJoinLink.parse("sikemux://join?server=https%3A%2F%2Fu%3Ap%40api.sikemux.swishx.com#\(token)")
+                == .invalidServer,
+            "rejects userinfo in server origin"
+        )
+        expect(
+            OrgJoinLink.parse("sikemux://join?server=https%3A%2F%2Fapi.sikemux.swishx.com%2Fevil#\(token)")
+                == .invalidServer,
+            "rejects path injection in server origin"
+        )
+        expect(
+            OrgJoinLink.parse("sikemux://join?server=#\(token)") == .invalidServer,
+            "rejects empty server param rather than falling back to cloud"
+        )
+        expect(
+            OrgJoinLink.parse(
+                "sikemux://join?server=https%3A%2F%2Fa.example&server=https%3A%2F%2Fb.example#\(token)"
+            ) == .invalidServer,
+            "rejects conflicting server params"
+        )
+        expect(
+            OrgJoinLink.parse("sikemux://join?server=https%3A%2F%2Fapi.sikemux.swishx.com#short") == .invalidToken,
+            "rejects malformed join token"
+        )
+        expect(
+            OrgJoinLink.parse("sikemux://join#%20\(token)") == .invalidToken,
+            "rejects leading whitespace in fragment token"
+        )
+        expect(
+            OrgJoinLink.parse("sikemux://join?token=\(token)%20") == .invalidToken,
+            "rejects trailing whitespace in query token"
+        )
+        expect(OrgJoinLink.parse("sikemux://servers") == nil, "ignores non-join links")
     }
 
     private static func checkAuthConfigDecoding() throws {

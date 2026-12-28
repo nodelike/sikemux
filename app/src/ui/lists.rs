@@ -7,9 +7,10 @@ use gpui_kit::base::{Button as BaseButton, Selectable};
 use gpui_kit::component::button::{Button as KitButton, ButtonVariants};
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu};
 use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    div, px, Anchor, AnyElement, App, ClickEvent, Context, ElementId, FontWeight,
-    InteractiveElement, IntoElement, ParentElement, RenderOnce, SharedString,
+    div, px, relative, Anchor, AnyElement, App, ClickEvent, Context, ElementId, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, RenderOnce, Role, SharedString,
     StatefulInteractiveElement, Styled, Window,
 };
 use smallvec::SmallVec;
@@ -387,6 +388,8 @@ pub struct Group {
     fold: Option<(bool, OnClick)>,
     total: Option<usize>,
     counted: bool,
+    heading_only: bool,
+    turned: Option<f32>,
     rows: SmallVec<[AnyElement; 8]>,
 }
 
@@ -401,6 +404,8 @@ impl Group {
             fold: None,
             total: None,
             counted: false,
+            heading_only: false,
+            turned: None,
             rows: SmallVec::new(),
         }
     }
@@ -436,6 +441,18 @@ impl Group {
     /// How many rows it has in all, when it holds only some of them; folded, it says that.
     pub fn total(mut self, total: Option<usize>) -> Self {
         self.total = total;
+        self
+    }
+
+    /// Only its heading, for a group whose rows are drawn, and folded, apart from it.
+    pub fn heading_only(mut self) -> Self {
+        self.heading_only = true;
+        self
+    }
+
+    /// Its chevron turned to `angle`, for a heading whose turn is driven along with a move.
+    pub fn turned(mut self, angle: f32) -> Self {
+        self.turned = Some(angle);
         self
     }
 }
@@ -474,22 +491,34 @@ impl RenderOnce for Group {
             .children(self.actions)
             .when_some(self.fold, |heading, (folded, toggle)| {
                 heading
+                    .role(Role::Button)
+                    .aria_label(self.label.clone())
+                    .aria_expanded(!folded)
                     .hover(move |style| style.bg(t.surface_hover))
                     .clicks(move |event, window, cx| toggle(event, window, cx))
-                    .child(motion::turn(
-                        format!("group-fold-{}", self.label),
-                        motion::fold_angle(!folded),
-                        motion::LANE_FOLD,
-                        icon(Icon::Chevron, 11.).text_color(t.text_tertiary),
-                    ))
+                    .child(match self.turned {
+                        Some(angle) => icon(Icon::Chevron, 11.)
+                            .text_color(t.text_tertiary)
+                            .with_transformation(gpui_kit::Transformation::rotate(
+                                gpui_kit::Radians(angle),
+                            ))
+                            .into_any_element(),
+                        None => motion::turn(
+                            format!("group-fold-{}", self.label),
+                            motion::fold_angle(!folded),
+                            motion::LANE_FOLD,
+                            icon(Icon::Chevron, 11.).text_color(t.text_tertiary),
+                        )
+                        .into_any_element(),
+                    })
             });
         div()
             .flex()
             .flex_col()
             .when(!self.first, |group| group.mt(SPACE_4))
-            .child(heading)
+            .child(heading.test_support())
             .when(!folded, |group| group.children(self.toolbar))
-            .when(empty && !folded, |group| {
+            .when(empty && !folded && !self.heading_only, |group| {
                 group.child(
                     div().p(SPACE_3).child(
                         text(self.empty, TEXT_XS, FontWeight::NORMAL)
@@ -730,6 +759,7 @@ impl RenderOnce for Tab {
                             text(self.label, TEXT_XS, FontWeight::MEDIUM)
                                 .min_w_0()
                                 .max_w(px(label_most))
+                                .line_height(relative(super::LABEL_LINE))
                                 .overflow_hidden()
                                 .text_ellipsis()
                                 .when(self.italic, |label| label.italic()),

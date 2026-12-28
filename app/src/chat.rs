@@ -52,7 +52,6 @@ use crate::{motion, syntax, theme, ui};
 
 mod announce;
 mod app;
-mod asked_by;
 mod attach;
 mod cards;
 pub mod changes;
@@ -105,11 +104,13 @@ mod shown;
 pub(crate) mod sign_in_card;
 mod stretch;
 mod subagent;
+mod switching;
 mod trace;
 pub(crate) use shown::{turn_picture, turn_picture_held};
 pub(crate) mod bug_cards;
 pub(crate) mod status;
 mod team;
+pub(crate) mod team_thread;
 pub(crate) mod terminal_card;
 mod tools;
 pub(crate) mod vault_cards;
@@ -240,9 +241,16 @@ pub struct Chats {
     /// Recently visited chats ordered oldest-to-newest; the newest `WARM_CHAT_LIMIT` stay
     /// attached across project switches instead of detaching after `CHAT_RESTS_AFTER`.
     pub(crate) warm_lru: Vec<String>,
+    /// Team threads open on a desk, by thread id.
+    pub(crate) team: HashMap<String, team_thread::Open>,
 }
 
 impl Chats {
+    /// Whether an open team thread holds session chat `agent`.
+    pub(crate) fn held_by_team(&self, agent: &str) -> bool {
+        (self.team.values()).any(|open| open.session() == Some(agent))
+    }
+
     /// Whether what `agent`'s chat streams belongs in this window.
     pub(crate) fn hears(&self, agent: &str) -> bool {
         (self.open.get(agent)).is_some_and(|chat| !chat.resting)
@@ -326,6 +334,7 @@ pub struct Chat {
     pub(crate) outside: bool,
     ask_rows: usize,
     pub(crate) move_failed: bool,
+    pub(crate) switching: Option<switching::Switching>,
     /// A sign-in just sent the chat's failed turn again, until its core says how that went.
     pub(crate) resuming: bool,
 }
@@ -527,6 +536,7 @@ impl Chat {
             outside: false,
             ask_rows: 0,
             move_failed: false,
+            switching: None,
             resuming: false,
         }
     }
@@ -543,6 +553,7 @@ impl Chat {
         if self.ready() {
             self.awaits_agent = false;
         }
+        self.follow_switch();
         let running = self.running();
         let editable = self.state.as_ref().is_some_and(|head| {
             head.capabilities.editing && head.connection == ChatConnection::Ready && !head.running
@@ -575,8 +586,11 @@ impl Chat {
         let live = self.live_work(held.as_ref(), cx);
         let turn = (self.state.as_ref())
             .and_then(|head| head.turn.as_ref())
-            .filter(|_| !self.is_new(cx));
-        let doing = self.activity();
+            .filter(|_| !self.is_new(cx) && self.switching.is_none());
+        let doing = match self.starts_after_move(cx) {
+            true => Some(status::Doing::said(t!("Starting agent"))),
+            false => self.activity(),
+        };
         // Work the reader opened folds again once it is over or another message takes over.
         let from = live.as_ref().map(|live| live.from.clone());
         let (was_work, was_open) = {
@@ -609,10 +623,13 @@ impl Chat {
         self.working.update(cx, |working, cx| {
             working.set(live, doing.clone().filter(|_| !named), waits, cx)
         });
-        let doing = doing.map(|doing| match self.shows_running_call(cx) {
-            true => doing.without_what(),
-            false => doing,
-        });
+        let doing =
+            doing.map(
+                |doing| match self.switching.is_none() && self.shows_running_call(cx) {
+                    true => doing.without_what(),
+                    false => doing,
+                },
+            );
         let step = doing.as_ref().map(status::Doing::whole);
         self.activity_line.update(cx, |activity, cx| {
             activity.set_turn(turn, cx);

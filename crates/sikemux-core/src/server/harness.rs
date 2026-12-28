@@ -51,6 +51,7 @@ use crate::skills;
 
 mod code_mode;
 pub(crate) mod deliverables;
+mod doc;
 mod inspect;
 mod methods;
 mod opened;
@@ -480,10 +481,16 @@ pub(crate) fn note_output(core: &Arc<Core>, id: SessionId) {
     let Some((execution_id, project)) = pending else {
         return;
     };
-    let core = core.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(OUTPUT_EVENT_GAP).await;
+    let Some(runtime) = core.runtime() else {
         core.harness().change(|state| {
+            state.output_pending.remove(&execution_id);
+        });
+        return;
+    };
+    let core_arc = core.clone();
+    runtime.spawn(async move {
+        tokio::time::sleep(OUTPUT_EVENT_GAP).await;
+        core_arc.harness().change(|state| {
             state.output_pending.remove(&execution_id);
             state
                 .journals
@@ -801,22 +808,81 @@ async fn dispatch(
         ));
     }
     core.harness().renumbered_once(&request)?;
+    if request.method.starts_with("browser.") {
+        if let Value::Object(map) = &mut request.params {
+            map.remove("_navPolicy");
+            map.remove("_preserveNavPolicy");
+        }
+    }
     if let Some(agent_id) = request.agent_id.as_deref() {
-        core.space().taint().check_external_chat_tool(
+        if let Some(ext_taint) = core.space().taint().external_chat(agent_id) {
+            let verified_same_org_consult =
+                super::peer_a2a::is_verified_same_org_a2a_consult(core, &ext_taint);
+            let read_only_plugin = if verified_same_org_consult && request.method == "plugins.call"
+            {
+                let tool = request
+                    .params
+                    .get("tool")
+                    .or_else(|| request.params.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let args = request.params.get("arguments").unwrap_or(&Value::Null);
+                super::plugins::is_same_org_a2a_read_only_tool_call(core, tool, args)
+            } else {
+                false
+            };
+            core.space().taint().check_external_chat_tool_with_access(
+                agent_id,
+                &request.project,
+                &request.method,
+                &request.params,
+                super::space::taint::ExternalChatToolAccess {
+                    verified_same_org_consult,
+                    read_only_plugin,
+                },
+            )?;
+        }
+        check_egress_taint_in_project(
+            core,
             agent_id,
-            &request.project,
+            Some(&request.project),
             &request.method,
             &request.params,
         )?;
-        check_egress_taint(core, agent_id, &request.method, &request.params)?;
+        if request.method == "browser.navigate" {
+            if let Some(url) = request.params.get("url").and_then(Value::as_str) {
+                if let Some(nav_policy) = build_browser_nav_policy(core, agent_id, url) {
+                    set_param(&mut request.params, "_navPolicy", nav_policy);
+                }
+            }
+        } else if request.method == "browser.drive" {
+            if let Some(nav_policy) =
+                build_browser_drive_nav_policy(core, agent_id, Some(&request.project))
+            {
+                set_param(&mut request.params, "_navPolicy", nav_policy);
+            }
+        }
     }
+    let mut matched_mandate = super::action_mandate::check_harness_mandate(
+        core,
+        &request,
+        super::auto_classifier::has_builtin_human_approval(core, &request),
+    )?
+    .map(|res| super::action_mandate::MandateReservationGuard::new(core.clone(), res));
     super::evidence_gate::check_harness_gate(
         core,
         request.agent_id.as_deref(),
         &request.method,
         &request.params,
     )?;
-    if let Gate::AskPerson(why) = super::auto_classifier::gate_harness_call(core, &request).await? {
+    let pre_evaluated_mandate = matched_mandate
+        .as_ref()
+        .and_then(|g| g.evaluation())
+        .cloned();
+    if let Gate::AskPerson(why) =
+        super::auto_classifier::gate_harness_call(core, &request, pre_evaluated_mandate.as_ref())
+            .await?
+    {
         return match request.method.as_str() {
             "agent.spawn" => super::approvals::propose_spawn(core, &request, &why),
             _ => super::approvals::propose_push(core, request, &why).await,
@@ -847,6 +913,16 @@ async fn dispatch(
         None
     };
     if let Some(answered) = super::hosts::record::tool_write(core, &request).await {
+        if let Some(guard) = matched_mandate.take() {
+            match &answered {
+                Ok(val) if !is_pending_approval_envelope(val) => {
+                    guard.commit_auto(request.agent_id.as_deref());
+                }
+                _ => {
+                    guard.release();
+                }
+            }
+        }
         if let Some(call_id) = wal_call_id.as_deref() {
             core.tool_wal().settle(call_id, &answered);
         }
@@ -1008,6 +1084,9 @@ async fn dispatch(
         "task.claim" => {
             DispatchOutcome::Pending(Box::pin(async move { board::claim(core, &request).await }))
         }
+        "task.wait" => DispatchOutcome::Pending(Box::pin(async move {
+            super::work::tool_task_wait(core, &request).await
+        })),
         "task.update" if request.params.get("asked").is_some() => {
             DispatchOutcome::Ready(super::now::asks::done(core, &request))
         }
@@ -1062,11 +1141,25 @@ async fn dispatch(
         "trigger.remove" => {
             DispatchOutcome::Ready(super::triggers::remove_by_agent(core, &request))
         }
-        "mail.accounts" | "mail.search" | "mail.thread" | "mail.message" => {
+        "mail.accounts" | "mail.search" | "mail.thread" | "mail.message" | "mail.attachment" => {
             DispatchOutcome::Pending(Box::pin(mail_dispatch(core, request)))
         }
         "mail.draft" | "mail.label" | "mail.send" => {
             DispatchOutcome::Pending(Box::pin(mail_dispatch(core, request)))
+        }
+        "request.create" | "request.list" | "request.revoke" => {
+            DispatchOutcome::Pending(Box::pin(async move {
+                super::external_requests::handle(core, request).await
+            }))
+        }
+        "microsoft.accounts" | "microsoft.calendar.events" | "microsoft.calendar.create" => {
+            DispatchOutcome::Pending(Box::pin(microsoft_dispatch(core, request)))
+        }
+        "microsoft.files.list" | "microsoft.files.read" => {
+            DispatchOutcome::Pending(Box::pin(microsoft_dispatch(core, request)))
+        }
+        "web.search" | "web.fetch" => {
+            DispatchOutcome::Pending(Box::pin(web_dispatch(core, request)))
         }
         "line.hold" => DispatchOutcome::Ready(super::line::hold_tool(core, &request)),
         "git.commit" => DispatchOutcome::Pending(Box::pin(async move {
@@ -1148,9 +1241,13 @@ async fn dispatch(
             core,
             &request.params,
         )),
-        "plugins.call" => DispatchOutcome::Pending(Box::pin(async move {
-            super::plugins::call_agent_tool(core, &request).await
-        })),
+        "plugins.call" => {
+            let pre_mandate = pre_evaluated_mandate.clone();
+            DispatchOutcome::Pending(Box::pin(async move {
+                super::plugins::call_agent_tool_with_mandate(core, &request, pre_mandate.as_ref())
+                    .await
+            }))
+        }
         "plugins.signin" => DispatchOutcome::Pending(Box::pin(async move {
             super::sign_in_asks::tool(core, &request).await
         })),
@@ -1201,9 +1298,23 @@ async fn dispatch(
         "vault.request" => DispatchOutcome::Pending(Box::pin(async move {
             super::agent_vault::tool_request(core, &request).await
         })),
+        "vault.read" => DispatchOutcome::Pending(Box::pin(async move {
+            super::agent_vault::tool_read(core, &request).await
+        })),
         "vault.fill" => {
             DispatchOutcome::Pending(Box::pin(super::agent_vault::tool_fill(core, request)))
         }
+        "doc.read" => {
+            DispatchOutcome::Pending(Box::pin(
+                async move { doc::tool_read(core, &request).await },
+            ))
+        }
+        "doc.write" => {
+            DispatchOutcome::Pending(Box::pin(
+                async move { doc::tool_write(core, &request).await },
+            ))
+        }
+        "browser.pdf" => DispatchOutcome::Pending(Box::pin(forward(core, request))),
         "bug.diagnose" => DispatchOutcome::Ready(super::bug_reports::tool_diagnose(core, &request)),
         "bug.report" => DispatchOutcome::Pending(Box::pin(async move {
             super::bug_reports::tool_report(core, &request).await
@@ -1276,6 +1387,9 @@ async fn dispatch(
         "org.project.access" => DispatchOutcome::Pending(Box::pin(async move {
             super::org_ops::tool_project_access(core, &request).await
         })),
+        "stakeholder.contacts" => DispatchOutcome::Pending(Box::pin(async move {
+            super::org_ops::tool_contacts(core, &request).await
+        })),
         "sikemux.drive" => {
             DispatchOutcome::Pending(Box::pin(
                 async move { code_mode::run(core, &request).await },
@@ -1336,7 +1450,28 @@ async fn dispatch(
                 map.remove("_driveTaint");
             }
         }
+        if let Some(nav_url) = nav_url_for_taint.as_deref() {
+            let tab_id = value.get("tabId").and_then(Value::as_str).or_else(|| {
+                params_for_receipt
+                    .as_ref()
+                    .and_then(|p| p.get("tabId"))
+                    .and_then(Value::as_str)
+            });
+            core.hosts()
+                .browser_routes
+                .record_tab_url(agent_for_taint.as_deref(), tab_id, nav_url);
+        }
+        if let Some(guard) = matched_mandate.take() {
+            if !is_pending_approval_envelope(value) {
+                guard.commit_auto(agent_for_taint.as_deref());
+            } else {
+                guard.release();
+            }
+        }
     } else if let Err(error) = &mut outcome {
+        if let Some(guard) = matched_mandate.take() {
+            guard.release();
+        }
         core.bug_reports()
             .record_tool_failure(&method_for_taint, error);
         if let Some(agent_id) = agent_for_taint.as_deref() {
@@ -1516,20 +1651,280 @@ fn record_visual_verification_receipt(
     board::verifier::record(core, project, new);
 }
 
+/// Resolves fail-closed Vault navigation domains + secret tokens for `agent_id` under taint.
+///
+/// Fails closed (`vault_domains = Vec::new()`) whenever:
+/// - `read_personal_vault && read_untrusted` is active (Vault secrets already read under taint),
+/// - `read_orgs` spans more than one org (mixed-org taint),
+/// - the workspace's org boundary disagrees with `taint.read_orgs`, or
+/// - a Home workspace (`boundary_org.is_none()`) has non-empty `taint.read_orgs`.
+pub(crate) fn resolve_vault_navigation_context(
+    core: &Core,
+    agent_id: &str,
+    project_hint: Option<&str>,
+    taint: &super::space::taint::TaintState,
+) -> (Vec<String>, Vec<String>) {
+    if !taint.is_lethal_trifecta() {
+        return (Vec::new(), Vec::new());
+    }
+    let vault_secret_tokens = core.agent_vault().sensitive_secret_tokens();
+    if taint.read_personal_vault && taint.read_untrusted {
+        return (Vec::new(), vault_secret_tokens);
+    }
+    if taint.read_orgs.len() > 1 {
+        return (Vec::new(), vault_secret_tokens);
+    }
+    let workspace_folder = core
+        .chats()
+        .get(agent_id)
+        .map(|chat| chat.launch.cwd.to_string_lossy().into_owned())
+        .or_else(|| {
+            core.workspaces()
+                .agent(agent_id)
+                .map(|agent| agent.cwd.to_string_lossy().into_owned())
+        })
+        .or_else(|| {
+            project_hint
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned)
+        });
+    let boundary_org = workspace_folder
+        .as_deref()
+        .and_then(|folder| super::shares::boundary_org_id(core, folder));
+
+    if let Some(ref org_id) = boundary_org {
+        if taint.read_orgs.iter().any(|read| read != org_id) {
+            return (Vec::new(), vault_secret_tokens);
+        }
+    } else if !taint.read_orgs.is_empty() {
+        // Home workspace read Org data: fail closed instead of shedding into Personal or Org Vault.
+        return (Vec::new(), vault_secret_tokens);
+    }
+
+    let org_shed = core.host_mode().is_org_shed() || boundary_org.is_some();
+    let vault_domains = core
+        .agent_vault()
+        .saved_navigation_domains(org_shed, boundary_org.as_deref());
+    (vault_domains, vault_secret_tokens)
+}
+
+/// Builds an internal `_navPolicy` descriptor enforced inside `sikemux-browser`'s `may_load`
+/// navigation delegate so HTTP 3xx / meta-refresh / JS redirects cannot bounce tainted or
+/// policy-restricted tabs to attacker origins, HTTP downgrades, or SSRF/IMDS hosts.
+pub(crate) fn build_browser_nav_policy(
+    core: &Core,
+    agent_id: &str,
+    raw_url: &str,
+) -> Option<Value> {
+    let org_policy = super::yolo_policy::resolve_for_agent(core, agent_id).unwrap_or_default();
+    let taint = core.space().taint().state(agent_id);
+    if taint.is_lethal_trifecta() || taint.external_chat.is_some() {
+        let parsed = url::Url::parse(raw_url.trim()).ok();
+        let host = parsed
+            .as_ref()
+            .and_then(|u| match u.host() {
+                Some(url::Host::Domain(domain)) => {
+                    Some(domain.trim_end_matches('.').to_ascii_lowercase())
+                }
+                _ => None,
+            })
+            .filter(|h| !h.is_empty());
+        let allowed_hosts: Vec<String> = host.into_iter().collect();
+        return Some(json!({
+            "httpsOnly": true,
+            "blockAllExternal": allowed_hosts.is_empty(),
+            "allowedHosts": allowed_hosts,
+            "blockPrivateIps": true,
+            "maxQueryOrFragmentLen": 256,
+        }));
+    }
+    match org_policy.egress_mode {
+        sikemux_drivers::policy::EgressMode::Offline => Some(json!({
+            "httpsOnly": false,
+            "blockAllExternal": true,
+            "allowedHosts": [],
+            "blockPrivateIps": true,
+        })),
+        sikemux_drivers::policy::EgressMode::AllowlistOnly => Some(json!({
+            "httpsOnly": false,
+            "blockAllExternal": false,
+            "allowedHosts": org_policy.allowed_egress_domains,
+            "blockPrivateIps": true,
+        })),
+        sikemux_drivers::policy::EgressMode::Standard => None,
+    }
+}
+
+/// Builds the session-level `_navPolicy` injected into `browser.drive` so every `tab.goto`,
+/// `browser.open`, and `browser.download` inside the script enforces the active org egress
+/// and taint boundaries without allowing JS to spoof, clear, or weaken tab policies.
+pub(crate) fn build_browser_drive_nav_policy(
+    core: &Core,
+    agent_id: &str,
+    project_hint: Option<&str>,
+) -> Option<Value> {
+    let org_policy = super::yolo_policy::resolve_for_agent(core, agent_id).unwrap_or_default();
+    let taint = core.space().taint().state(agent_id);
+    if taint.external_chat.is_some() || (taint.read_personal_vault && taint.read_untrusted) {
+        return Some(json!({
+            "httpsOnly": true,
+            "blockAllExternal": true,
+            "allowedHosts": [],
+            "blockPrivateIps": true,
+            "maxQueryOrFragmentLen": 256,
+        }));
+    }
+    if taint.is_lethal_trifecta() {
+        let mut allowed_hosts: Vec<String> = Vec::new();
+        if org_policy.egress_mode != sikemux_drivers::policy::EgressMode::Offline {
+            for origin in &taint.allowed_origins {
+                let parsed = url::Url::parse(origin)
+                    .or_else(|_| url::Url::parse(&format!("https://{origin}")))
+                    .ok();
+                if let Some(url::Host::Domain(domain)) = parsed.as_ref().and_then(url::Url::host) {
+                    let host = domain.trim_end_matches('.').to_ascii_lowercase();
+                    if !host.is_empty() && !allowed_hosts.contains(&host) {
+                        allowed_hosts.push(host);
+                    }
+                }
+            }
+            let (vault_domains, _) =
+                resolve_vault_navigation_context(core, agent_id, project_hint, &taint);
+            for pattern in vault_domains {
+                let clean = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
+                if !clean.is_empty() && !allowed_hosts.contains(&clean) {
+                    allowed_hosts.push(clean);
+                }
+            }
+            if org_policy.egress_mode == sikemux_drivers::policy::EgressMode::AllowlistOnly {
+                allowed_hosts.retain(|host| {
+                    org_policy.allowed_egress_domains.iter().any(|allowed| {
+                        let a = allowed.trim().trim_end_matches('.').to_ascii_lowercase();
+                        if let Some(suffix) = a.strip_prefix("*.") {
+                            host == suffix || host.ends_with(&format!(".{suffix}"))
+                        } else {
+                            host == &a
+                        }
+                    })
+                });
+            }
+        }
+        return Some(json!({
+            "httpsOnly": true,
+            "blockAllExternal": allowed_hosts.is_empty(),
+            "allowedHosts": allowed_hosts,
+            "blockPrivateIps": true,
+            "maxQueryOrFragmentLen": 256,
+        }));
+    }
+    match org_policy.egress_mode {
+        sikemux_drivers::policy::EgressMode::Offline => Some(json!({
+            "httpsOnly": false,
+            "blockAllExternal": true,
+            "allowedHosts": [],
+            "blockPrivateIps": true,
+        })),
+        sikemux_drivers::policy::EgressMode::AllowlistOnly => Some(json!({
+            "httpsOnly": false,
+            "blockAllExternal": false,
+            "allowedHosts": org_policy.allowed_egress_domains,
+            "blockPrivateIps": true,
+        })),
+        sikemux_drivers::policy::EgressMode::Standard => None,
+    }
+}
+
+#[cfg(test)]
 fn check_egress_taint(
     core: &Core,
     agent_id: &str,
     method: &str,
     params: &Value,
 ) -> Result<(), String> {
+    check_egress_taint_in_project(core, agent_id, None, method, params)
+}
+
+fn check_egress_taint_in_project(
+    core: &Core,
+    agent_id: &str,
+    project_hint: Option<&str>,
+    method: &str,
+    params: &Value,
+) -> Result<(), String> {
+    let project = project_hint.unwrap_or("");
     match method {
         "browser.navigate" => {
             if let Some(url) = params.get("url").and_then(Value::as_str) {
                 let org_policy =
                     super::yolo_policy::resolve_for_agent(core, agent_id).unwrap_or_default();
                 let taint = core.space().taint().state(agent_id);
-                super::egress_proxy::check_browser_url_policy(url, &org_policy, &taint, true)?;
-                core.space().taint().check_navigate(agent_id, url)?;
+                let (vault_domains, vault_secret_tokens) =
+                    resolve_vault_navigation_context(core, agent_id, project_hint, &taint);
+                super::egress_proxy::check_browser_url_policy_with_vault(
+                    url,
+                    &org_policy,
+                    &taint,
+                    true,
+                    &vault_domains,
+                    &vault_secret_tokens,
+                )?;
+                core.space().taint().check_navigate_with_vault(
+                    agent_id,
+                    url,
+                    &vault_domains,
+                    &vault_secret_tokens,
+                )?;
+                if !super::space::taint::is_local_url(url) {
+                    super::space::summary_egress::check_tainted_external_egress(
+                        core,
+                        agent_id,
+                        project,
+                        "browser.navigate",
+                        &[url],
+                    )?;
+                }
+            }
+        }
+        "browser.type" => {
+            let tab_id = params.get("tabId").and_then(Value::as_str);
+            let active_url = core.hosts().browser_routes.url_for(Some(agent_id), tab_id);
+            let is_local = active_url
+                .as_deref()
+                .is_some_and(super::space::taint::is_local_url);
+            if !is_local {
+                if let Some(text) = params.get("text").and_then(Value::as_str) {
+                    super::space::summary_egress::check_tainted_external_egress(
+                        core,
+                        agent_id,
+                        project,
+                        "browser.type",
+                        &[text],
+                    )?;
+                }
+            }
+        }
+        "browser.upload" => {
+            if super::space::summary_egress::is_summary_only_active(
+                core,
+                Some(agent_id),
+                project,
+                None,
+            )
+            .map_err(|reason| {
+                format!("browser.upload blocked by SummaryOnlyEgressGate: {reason}")
+            })? {
+                let tab_id = params.get("tabId").and_then(Value::as_str);
+                let active_url = core.hosts().browser_routes.url_for(Some(agent_id), tab_id);
+                let is_local = active_url
+                    .as_deref()
+                    .is_some_and(super::space::taint::is_local_url);
+                if !is_local {
+                    return Err(
+                        "browser.upload blocked by SummaryOnlyEgressGate: uploading local files to an external site is disallowed while a summary-only policy is active."
+                            .to_owned(),
+                    );
+                }
             }
         }
         "browser.evaluate" | "browser.drive" => {
@@ -1538,6 +1933,20 @@ fn check_egress_taint(
                     super::yolo_policy::resolve_for_agent(core, agent_id).unwrap_or_default();
                 let taint = core.space().taint().state(agent_id);
                 super::egress_proxy::scan_browser_script_urls(script, &org_policy, &taint)?;
+                let tab_id = params.get("tabId").and_then(Value::as_str);
+                let active_url = core.hosts().browser_routes.url_for(Some(agent_id), tab_id);
+                let is_local = active_url
+                    .as_deref()
+                    .is_some_and(super::space::taint::is_local_url);
+                if !is_local {
+                    super::space::summary_egress::check_tainted_external_egress(
+                        core,
+                        agent_id,
+                        project,
+                        method,
+                        &[script],
+                    )?;
+                }
             }
         }
         "plugins.call" => {
@@ -1553,8 +1962,39 @@ fn check_egress_taint(
                     .check_egress(agent_id, &format!("external connector `{tool}`"))?;
             }
         }
+        "browser.pdf" => {
+            core.space().taint().check_egress(agent_id, "browser.pdf")?;
+        }
         "mail.send" => {
-            core.space().taint().check_egress(agent_id, "mail_send")?;
+            let vault_secrets = core.agent_vault().sensitive_secret_tokens();
+            core.space().taint().check_mail_egress(
+                agent_id,
+                "mail_send",
+                params,
+                &vault_secrets,
+                true,
+            )?;
+        }
+        "mail.draft" => {
+            let vault_secrets = core.agent_vault().sensitive_secret_tokens();
+            core.space().taint().check_mail_egress(
+                agent_id,
+                "mail_draft",
+                params,
+                &vault_secrets,
+                false,
+            )?;
+            core.space().taint().check_egress(agent_id, "mail.draft")?;
+        }
+        "request.create" => {
+            core.space()
+                .taint()
+                .check_egress(agent_id, "external_request_create")?;
+        }
+        "microsoft.calendar.create" => {
+            core.space()
+                .taint()
+                .check_egress(agent_id, "microsoft_calendar_create")?;
         }
         "project.apply" | "project.undo" | "org.apply"
             if core.space().taint().state(agent_id).read_untrusted =>
@@ -1565,9 +2005,35 @@ fn check_egress_taint(
         }
         "org.project.access"
             if core.space().taint().state(agent_id).read_untrusted
+                && (matches!(
+                    params.get("op").and_then(Value::as_str),
+                    Some("request_access" | "request_repo" | "apply" | "set_metadata")
+                ) || (params.get("op").and_then(Value::as_str) == Some("contacts")
+                    && matches!(
+                        params.get("contactOp").and_then(Value::as_str),
+                        Some("upsert" | "delete")
+                    ))) =>
+        {
+            return Err(format!(
+                "Blocked by untrusted-taint guard: this session read untrusted content and cannot run `{method}`."
+            ));
+        }
+        "stakeholder.contacts"
+            if core.space().taint().state(agent_id).read_untrusted
                 && matches!(
                     params.get("op").and_then(Value::as_str),
-                    Some("request_access" | "request_repo" | "apply")
+                    Some("upsert" | "delete")
+                ) =>
+        {
+            return Err(format!(
+                "Blocked by untrusted-taint guard: this session read untrusted content and cannot run `{method}`."
+            ));
+        }
+        "task.wait"
+            if core.space().taint().state(agent_id).read_untrusted
+                && matches!(
+                    params.get("op").and_then(Value::as_str),
+                    Some("add" | "settle" | "delegate" | "chase")
                 ) =>
         {
             return Err(format!(
@@ -1671,6 +2137,19 @@ fn record_taint_with_tool(
             }
             core.space().taint().mark_untrusted(agent_id, method);
         }
+        "browser.pdf" => {
+            if outcome.is_some_and(is_local_browser_outcome) {
+                return;
+            }
+            core.space().taint().mark_untrusted(agent_id, method);
+        }
+        "vault.read" => {
+            if let Some(val) = outcome {
+                super::agent_vault::record_read_taint(core, agent_id, val);
+            } else {
+                core.space().taint().mark_private(agent_id, "vault:read");
+            }
+        }
         "browser.drive" => {
             if let Some(drive_taint) = outcome.and_then(|val| val.get("_driveTaint")) {
                 if let Some(origins) = drive_taint.get("cleanOrigins").and_then(Value::as_array) {
@@ -1697,7 +2176,15 @@ fn record_taint_with_tool(
             }
             core.space().taint().mark_untrusted(agent_id, method);
         }
-        "mail.search" | "mail.thread" | "mail.message" => {
+        "mail.search"
+        | "mail.thread"
+        | "mail.message"
+        | "mail.attachment"
+        | "microsoft.calendar.events"
+        | "microsoft.files.list"
+        | "microsoft.files.read"
+        | "web.search"
+        | "web.fetch" => {
             core.space().taint().mark_untrusted(agent_id, method);
         }
         // Another computer wrote what a terminal over SSH shows.
@@ -1771,6 +2258,13 @@ pub(super) fn handing(
             }
         }
     }
+    if spawn {
+        if let Some(thread_id) = super::swarm_safety::a2a_thread_of_agent(core, from) {
+            for agent in &reached {
+                super::swarm_safety::bind_a2a_thread(core, agent, &thread_id);
+            }
+        }
+    }
     let mark = work.or_else(|| (spawn && core.names().for_person(from)).then_some(true));
     if let Some(mark) = mark {
         for agent in &reached {
@@ -1783,6 +2277,7 @@ pub(super) fn handing(
     for agent in &reached {
         core.space().taint().inherit_untrusted(from, agent);
         core.space().taint().inherit_external_chat(from, agent);
+        core.space().taint().inherit_summary_only(from, agent);
     }
     answer
 }
@@ -1955,6 +2450,14 @@ pub(super) fn is_quiet_page_agent(core: &Core, agent_id: &str) -> bool {
 
 async fn mail_dispatch(core: &Arc<Core>, request: HarnessRequest) -> Result<Value, String> {
     super::mail::dispatch_tool(core, &request).await
+}
+
+async fn microsoft_dispatch(core: &Arc<Core>, request: HarnessRequest) -> Result<Value, String> {
+    super::m365::dispatch_tool(core, &request).await
+}
+
+async fn web_dispatch(core: &Arc<Core>, request: HarnessRequest) -> Result<Value, String> {
+    super::web::dispatch_tool(core, &request).await
 }
 
 /// Opens what the tool names on the agent's desk, each kind with what the window needs of it.

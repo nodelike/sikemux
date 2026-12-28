@@ -129,6 +129,7 @@ impl BrowserManager {
             (view, removed_facts, no_tabs_left)
         };
         crate::recording::cancel_for_tab(self, agent_id, tab_id, no_tabs_left);
+        self.login_on_tab_closed(tab_id, former_display_desk.as_deref().or(Some(agent_id)));
         drop(removed_facts);
         if let Some(view) = view {
             view.close();
@@ -181,7 +182,9 @@ impl BrowserManager {
             for tab_id in &tab_ids {
                 pins.remove(tab_id);
                 self.streams.drop_tab(tab_id);
-                if let Some(desk) = map.remove(tab_id) {
+                let former_desk = map.remove(tab_id);
+                self.login_on_tab_closed(tab_id, former_desk.as_deref().or(Some(agent_id)));
+                if let Some(desk) = former_desk {
                     affected_desks.insert(desk);
                 }
                 crate::person::release_person_lock(tab_id);

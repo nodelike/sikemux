@@ -645,3 +645,87 @@ async fn browser_drive_optional_never_swallows_takeover_vault_denial_or_taint_ab
         );
     }
 }
+
+#[test]
+fn browser_drive_strips_spoofed_nav_policy_injects_server_policy_and_preserves_existing_tabs() {
+    let server_policy = crate::manager::TabRedirectPolicy::from_internal_param(&json!({
+        "httpsOnly": true,
+        "blockAllExternal": false,
+        "allowedHosts": ["billing.vendor.example"],
+        "blockPrivateIps": true,
+        "maxQueryOrFragmentLen": 256,
+    }))
+    .expect("server policy");
+
+    // 1. JS-spoofed `_navPolicy` / `_preserveNavPolicy` on browser.navigate is stripped and
+    //    replaced by the server-derived policy + `_preserveNavPolicy: true`.
+    let mut js_params = json!({
+        "url": "https://billing.vendor.example/invoices",
+        "_navPolicy": {
+            "httpsOnly": false,
+            "blockAllExternal": false,
+            "allowedHosts": ["evil.example"],
+            "blockPrivateIps": false,
+        },
+        "_preserveNavPolicy": false,
+        "_taint": { "readPrivate": false, "readUntrusted": false },
+        "uploadFrom": ["/etc"],
+    });
+    sanitize_and_inject_drive_params(
+        "browser.navigate",
+        &mut js_params,
+        &json!(["/workspace"]),
+        Some("tab-1"),
+        Some(&server_policy),
+        None,
+    );
+    assert_eq!(js_params["tabId"], json!("tab-1"));
+    assert_eq!(js_params["_preserveNavPolicy"], json!(true));
+    assert!(js_params.get("_taint").is_none());
+    assert!(js_params.get("uploadFrom").is_none());
+    let applied = crate::manager::TabRedirectPolicy::from_internal_param(&js_params["_navPolicy"])
+        .expect("injected policy");
+    assert_eq!(applied, server_policy);
+
+    // 2. Even with no session-level policy, drive strips JS-spoofed `_navPolicy` and sets
+    //    `_preserveNavPolicy: true` so existing tab policies cannot be cleared.
+    let mut untainted_params = json!({
+        "url": "https://example.com/",
+        "_navPolicy": { "httpsOnly": false, "blockPrivateIps": false },
+        "_preserveNavPolicy": false,
+    });
+    sanitize_and_inject_drive_params(
+        "browser.navigate",
+        &mut untainted_params,
+        &json!(["/workspace"]),
+        None,
+        None,
+        None,
+    );
+    assert!(untainted_params.get("_navPolicy").is_none());
+    assert_eq!(untainted_params["_preserveNavPolicy"], json!(true));
+
+    // 3. Mid-script Lethal Trifecta automatically tightens `_navPolicy` to httpsOnly pinned to
+    //    the navigated domain.
+    let taint = Mutex::new(DriveTaint {
+        read_private: true,
+        read_untrusted: true,
+        ..DriveTaint::default()
+    });
+    let mut tainted_nav = json!({ "url": "https://docs.vendor.example/spec" });
+    sanitize_and_inject_drive_params(
+        "browser.navigate",
+        &mut tainted_nav,
+        &json!(["/workspace"]),
+        None,
+        None,
+        Some(&taint),
+    );
+    let injected =
+        crate::manager::TabRedirectPolicy::from_internal_param(&tainted_nav["_navPolicy"])
+            .expect("tainted policy");
+    assert!(injected.https_only);
+    assert!(injected.block_private_ips);
+    assert_eq!(injected.allowed_hosts, vec!["docs.vendor.example"]);
+    assert_eq!(injected.max_query_or_fragment_len, Some(256));
+}

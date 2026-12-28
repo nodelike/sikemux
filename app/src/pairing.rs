@@ -644,23 +644,47 @@ impl Workbench {
             t!("Join org"),
             "",
             move |bench, entered, _, cx| {
-                let Some(token) = extract_invite_token(&entered) else {
-                    bench.notify(
-                        crate::toast::error(t!(
-                            "Paste a full org invite link, including what follows the #."
-                        )),
-                        cx,
-                    );
-                    return;
+                let (token, server) = match extract_invite_link(&entered) {
+                    Ok(Some(found)) => found,
+                    Ok(None) => {
+                        bench.notify(
+                            crate::toast::error(t!(
+                                "Paste a full org invite link, including what follows the #."
+                            )),
+                            cx,
+                        );
+                        return;
+                    }
+                    Err(error) => {
+                        bench.notify(crate::toast::error(error), cx);
+                        return;
+                    }
                 };
-                bench.join_org_by_token(token, cx);
+                bench.join_org_by_token(token, server, cx);
             },
             cx,
         );
         cx.notify();
     }
 
-    pub fn join_org_by_token(&mut self, token: String, cx: &mut Context<Self>) {
+    pub fn join_org_by_token(
+        &mut self,
+        token: String,
+        server: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(origin) = server {
+            if let Some(existing) = self.servers.by_origin(&origin).cloned() {
+                if crate::servers::signed_in(&existing) {
+                    self.send_join_org(token, Some(existing.server_url), cx);
+                } else {
+                    self.sign_in_to_server_for_join(&existing.server_id, token, cx);
+                }
+            } else {
+                self.offer_server_for_join(origin, token, cx);
+            }
+            return;
+        }
         if self
             .this_view()
             .and_then(|view| view.account.as_deref())
@@ -672,8 +696,17 @@ impl Workbench {
             );
             return;
         }
-        let asked =
-            Target::here(&self.asks).request_typed::<call::AccountJoinOrg>(JoinOrgParams { token });
+        self.send_join_org(token, None, cx);
+    }
+
+    pub(crate) fn send_join_org(
+        &mut self,
+        token: String,
+        server: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let asked = Target::here(&self.asks)
+            .request_typed::<call::AccountJoinOrg>(JoinOrgParams { token, server });
         cx.spawn(async move |this, cx| {
             let result = asked.await;
             let _ = this.update(cx, |bench, cx| match result {
@@ -840,33 +873,61 @@ impl Workbench {
     }
 }
 
-pub(crate) fn valid_invite_token(token: &str) -> bool {
-    token.len() == 43
-        && token
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-}
-
-fn extract_invite_token(input: &str) -> Option<String> {
+fn extract_invite_link(input: &str) -> Result<Option<(String, Option<String>)>, String> {
     let trimmed = input.trim();
-    if valid_invite_token(trimmed) {
-        return Some(trimmed.to_owned());
+    if sikemux_accounts::discovery::valid_invite_token(trimmed) {
+        return Ok(Some((trimmed.to_owned(), None)));
     }
-    if let Some((_, fragment)) = trimmed.rsplit_once('#') {
-        let candidate = fragment.trim();
-        if valid_invite_token(candidate) {
-            return Some(candidate.to_owned());
+    match sikemux_accounts::discovery::parse_join_deep_link(trimmed) {
+        Ok(Some(join)) => {
+            let server = join
+                .server
+                .or_else(|| Some(sikemux_accounts::CLOUD_API_ORIGIN.to_owned()));
+            return Ok(Some((join.token, server)));
         }
+        Err(error) => return Err(error.to_string()),
+        Ok(None) => {}
     }
-    if let Ok(url) = url::Url::parse(trimmed) {
-        if let Some((_, value)) = url.query_pairs().find(|(key, _)| key == "token") {
-            let candidate = value.trim();
-            if valid_invite_token(candidate) {
-                return Some(candidate.to_owned());
-            }
+    let token = trimmed
+        .rsplit_once('#')
+        .map(|(_, fragment)| fragment)
+        .filter(|candidate| sikemux_accounts::discovery::valid_invite_token(candidate))
+        .map(str::to_owned)
+        .or_else(|| {
+            let url = url::Url::parse(trimmed).ok()?;
+            url.query_pairs()
+                .find(|(key, _)| key == "token")
+                .map(|(_, value)| value.into_owned())
+                .filter(|candidate| sikemux_accounts::discovery::valid_invite_token(candidate))
+        });
+    let Some(token) = token else {
+        return Ok(None);
+    };
+    let server = if let Ok(url) = url::Url::parse(trimmed) {
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err("Org invite link must not contain credentials.".to_owned());
         }
-    }
-    None
+        let host = url
+            .host_str()
+            .ok_or_else(|| "Org invite link has an invalid server URL: missing host".to_owned())?
+            .to_ascii_lowercase();
+        let origin_raw = match url.port() {
+            Some(port) => format!("{}://{host}:{port}", url.scheme()),
+            None => format!("{}://{host}", url.scheme()),
+        };
+        let canonical = sikemux_accounts::canonical_origin(&origin_raw)
+            .map_err(|error| format!("Org invite link has an invalid server URL: {error}"))?;
+        let is_cloud = canonical == sikemux_accounts::CLOUD_API_ORIGIN
+            || canonical == "https://app.sikemux.com";
+        if is_cloud {
+            Some(sikemux_accounts::CLOUD_API_ORIGIN.to_owned())
+        } else {
+            Some(canonical)
+        }
+    } else {
+        None
+    };
+    Ok(Some((token, server)))
 }
 
 static ADD_ACCOUNT_GEN: AtomicU64 = AtomicU64::new(1);
@@ -977,6 +1038,71 @@ mod add_account_tests {
         assert_eq!(
             settle_add_account_note(&baseline, Some("fold-current"), &after),
             Some("Acme added to your account".into())
+        );
+    }
+
+    #[test]
+    fn extracts_self_hosted_and_cloud_invite_links() {
+        let token = "a".repeat(43);
+
+        assert_eq!(
+            super::extract_invite_link(&token).unwrap(),
+            Some((token.clone(), None))
+        );
+        assert_eq!(
+            super::extract_invite_link(&format!("sikemux://join#{token}")).unwrap(),
+            Some((
+                token.clone(),
+                Some(sikemux_accounts::CLOUD_API_ORIGIN.into())
+            ))
+        );
+        assert_eq!(
+            super::extract_invite_link(&format!("https://app.sikemux.com/join#{token}")).unwrap(),
+            Some((
+                token.clone(),
+                Some(sikemux_accounts::CLOUD_API_ORIGIN.into())
+            ))
+        );
+        assert_eq!(
+            super::extract_invite_link(&format!("https://app.sikemux.swishx.com/join#{token}"))
+                .unwrap(),
+            Some((token.clone(), Some("https://app.sikemux.swishx.com".into())))
+        );
+        assert_eq!(
+            super::extract_invite_link(&format!("http://localhost:5173/join#{token}")).unwrap(),
+            Some((token.clone(), Some("http://localhost:5173".into())))
+        );
+        assert_eq!(
+            super::extract_invite_link(&format!(
+                "sikemux://join?server=https%3A%2F%2Fapp.sikemux.swishx.com#{token}"
+            ))
+            .unwrap(),
+            Some((token.clone(), Some("https://app.sikemux.swishx.com".into())))
+        );
+        assert!(super::extract_invite_link(&format!(
+            "sikemux://join?server=http%3A%2F%2Fevil.example#{token}"
+        ))
+        .is_err());
+        assert!(
+            super::extract_invite_link(&format!("http://app.sikemux.swishx.com/join#{token}"))
+                .is_err(),
+            "remote http:// web invite link must error rather than fall back to primary()"
+        );
+        assert!(super::extract_invite_link(&format!(
+            "https://user:pass@app.sikemux.swishx.com/join#{token}"
+        ))
+        .is_err());
+        assert!(super::extract_invite_link(&format!(
+            "https://user@app.sikemux.swishx.com/join#{token}"
+        ))
+        .is_err());
+        assert!(super::extract_invite_link(&format!(
+            "https://:pass@app.sikemux.swishx.com/join#{token}"
+        ))
+        .is_err());
+        assert!(
+            super::extract_invite_link(&format!("javascript:alert(1)#{token}")).is_err(),
+            "non-http(s) URL with invite fragment must error"
         );
     }
 }

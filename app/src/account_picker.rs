@@ -2,20 +2,20 @@
 //! there, even in the middle of a turn, to the accounts the core says can take it; one that has
 //! not simply starts there, on any signed in.
 
-use std::sync::Arc;
-
 use gpui_kit::base::Button as BaseButton;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, relative, Anchor, AnyElement, App, Context, Image, InteractiveElement, IntoElement,
+    div, px, relative, Anchor, AnyElement, App, Context, InteractiveElement, IntoElement,
     ParentElement, SharedString, StatefulInteractiveElement, Styled,
 };
 use sikemux_calls::agent_accounts::ChatAccounts;
 use sikemux_view::agent_accounts::AccountStatus;
+use sikemux_view::agent_accounts::Identity;
 use sikemux_view::agent_accounts::Profile;
 use std::rc::Rc;
 
 use crate::accounts;
+use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::theme::{Tokens, SPACE_1H, TEXT_XS};
 use crate::ui;
@@ -31,6 +31,10 @@ pub struct Chat<'a> {
     pub provider: &'a str,
     pub on: &'a str,
     pub started: Option<&'a str>,
+    /// What it runs, for how much of each account's plan is left to it.
+    pub model: Option<&'a str>,
+    /// It is on its way to `on`.
+    pub moving: bool,
     pub pick: Pick,
 }
 
@@ -48,6 +52,8 @@ pub fn picker(
         provider,
         on,
         started,
+        model,
+        moving,
         pick,
     } = chat;
     let t = Tokens::get(cx).clone();
@@ -69,17 +75,19 @@ pub fn picker(
                 .cloned()
         },
     );
-    let name = |profile: &Profile, status: Option<&AccountStatus>| profile.shown_name(status);
-    let label = name(
-        &current,
-        accounts::status(bench, &current).and_then(|status| status.as_ref().ok()),
-    );
+    let who = |profile: &Profile| accounts::who(bench, &Place::This, profile);
+    let others: Vec<Identity> = (profiles.iter())
+        .filter(|profile| profile.id != current.id)
+        .map(|profile| who(profile))
+        .collect();
+    let on_now = who(&current);
+    let label = on_now.short(&others);
     let about = match (&none_because, running) {
         (Some(why), _) => why.clone(),
         (None, true) => {
             t!("Moving stops this turn and carries it on in the other account").to_owned()
         }
-        (None, false) => label.clone(),
+        (None, false) => on_now.label(),
     };
     let ink = match started {
         Some(_) => t.text_tertiary,
@@ -87,23 +95,18 @@ pub fn picker(
     };
     let trigger = BaseButton::new(SharedString::from(format!("account-picker-{key}")))
         .accessibility_label(t!("Account"))
-        .disabled(disabled)
+        .disabled(disabled || moving)
         .h(px(24.))
         .min_w_0()
         .max_w(px(200.))
         .gap(SPACE_1H)
         .text_size(crate::theme::ui_text(TEXT_XS))
         .text_color(ink)
-        .when(!disabled, |trigger| {
+        .when(!disabled && !moving, |trigger| {
             trigger.hover(move |style| style.text_color(t.text_primary))
         })
         .tooltip(ui::tooltip(about))
-        .child(accounts::face(
-            bench.accounts.avatar(&current),
-            provider,
-            16.,
-            cx,
-        ))
+        .child(ui::mark(provider, 14., cx))
         .child(
             div()
                 .min_w_0()
@@ -114,16 +117,18 @@ pub fn picker(
                 .child(label),
         )
         .child(ui::icon(Icon::ChevronDown, 10.).text_color(t.text_tertiary));
+    if moving {
+        return Some(trigger.into_any_element());
+    }
     if disabled {
         return Some(trigger.opacity(0.45).into_any_element());
     }
     let rows: Vec<Row> = movable
         .iter()
-        .map(|(profile, status)| Row {
+        .map(|(profile, _)| Row {
             profile: profile.clone(),
-            name: name(profile, status.as_ref()),
-            picture: bench.accounts.avatar(profile),
-            used: accounts::used(bench, profile),
+            name: who(profile).label(),
+            used: accounts::used(bench, profile, model),
         })
         .collect();
     let on = current.id;
@@ -137,7 +142,6 @@ pub fn picker(
                 for Row {
                     profile,
                     name,
-                    picture,
                     used,
                 } in &rows
                 {
@@ -145,7 +149,6 @@ pub fn picker(
                     let item = accounts::popup_item(
                         profile,
                         name,
-                        picture.clone(),
                         *used,
                         here,
                         smart.as_deref() == Some(profile.id.as_str()),
@@ -171,7 +174,6 @@ pub fn picker(
 struct Row {
     profile: Profile,
     name: String,
-    picture: Arc<Image>,
     used: Option<f64>,
 }
 

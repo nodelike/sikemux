@@ -70,6 +70,16 @@ const REMOTE_FREEZE_WAIT: Duration = Duration::from_secs(6);
 /// caller times out and retries into a duplicate.
 const SPAWN_QUEUE_WAIT: Duration = Duration::from_secs(30);
 const ESCAPE: &[u8] = b"\x1b";
+pub(crate) const DEFAULT_A2A_THREAD_SPEND_CAP_USD: f64 = 1.00;
+pub(crate) const DEFAULT_A2A_HOURLY_SPEND_CAP_USD: f64 = 5.00;
+const A2A_HOURLY_WINDOW_MS: u64 = 60 * 60 * 1000;
+const A2A_BUCKET_MS: u64 = 60 * 1000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct A2ASpendCapError {
+    pub(crate) reason: String,
+    pub(crate) transient_hourly: bool,
+}
 
 #[derive(Default)]
 pub(crate) struct SwarmSafety {
@@ -103,6 +113,12 @@ struct State {
     work_spend_usd: HashMap<(String, u64), f64>,
     work_budget_max_usd: HashMap<(String, u64), f64>,
     work_budget_tripped: HashSet<(String, u64)>,
+    a2a_agent_thread: HashMap<String, String>,
+    a2a_thread_spend_usd: HashMap<String, f64>,
+    /// Minute-bucketed rolling hourly A2A USD spend (`(epoch_minute, usd)`) — at most 61 buckets.
+    a2a_hourly_buckets: VecDeque<(u64, f64)>,
+    a2a_thread_cap_usd: Option<f64>,
+    a2a_hourly_cap_usd: Option<f64>,
     soft_warn_tripped: bool,
     hard_limit_tripped: bool,
     last_summary_sig: Option<SummarySig>,
@@ -512,6 +528,124 @@ pub(crate) fn is_frozen(core: &Core) -> bool {
 
 pub(crate) fn is_a2a_blocked(core: &Core) -> bool {
     core.swarm_safety().is_a2a_blocked()
+}
+
+fn prune_a2a_hourly_locked(state: &mut State, now: u64) {
+    let cutoff_min = now.saturating_sub(A2A_HOURLY_WINDOW_MS) / A2A_BUCKET_MS;
+    while state
+        .a2a_hourly_buckets
+        .front()
+        .is_some_and(|&(minute, _)| minute < cutoff_min)
+    {
+        state.a2a_hourly_buckets.pop_front();
+    }
+}
+
+fn record_a2a_hourly_bucket_locked(state: &mut State, now: u64, delta_usd: f64) -> f64 {
+    prune_a2a_hourly_locked(state, now);
+    let minute = now / A2A_BUCKET_MS;
+    if let Some(last) = state.a2a_hourly_buckets.back_mut() {
+        if last.0 == minute {
+            last.1 += delta_usd;
+        } else if let Some(existing) = state
+            .a2a_hourly_buckets
+            .iter_mut()
+            .find(|(m, _)| *m == minute)
+        {
+            existing.1 += delta_usd;
+        } else {
+            state.a2a_hourly_buckets.push_back((minute, delta_usd));
+        }
+    } else {
+        state.a2a_hourly_buckets.push_back((minute, delta_usd));
+    }
+    state.a2a_hourly_buckets.iter().map(|(_, usd)| *usd).sum()
+}
+
+fn effective_a2a_caps(state: &State) -> (f64, f64) {
+    (
+        state
+            .a2a_thread_cap_usd
+            .unwrap_or(DEFAULT_A2A_THREAD_SPEND_CAP_USD),
+        state
+            .a2a_hourly_cap_usd
+            .unwrap_or(DEFAULT_A2A_HOURLY_SPEND_CAP_USD),
+    )
+}
+
+/// Binds an isolated A2A coordination session agent id to its `thread_id` so every USD spend
+/// delta is metered against both per-thread and rolling hourly A2A caps.
+pub(crate) fn bind_a2a_thread(core: &Core, agent_id: &str, thread_id: &str) {
+    if agent_id.is_empty() || thread_id.is_empty() {
+        return;
+    }
+    core.swarm_safety()
+        .state
+        .locked()
+        .a2a_agent_thread
+        .insert(agent_id.to_owned(), thread_id.to_owned());
+}
+
+pub(crate) fn a2a_thread_of_agent(core: &Core, agent_id: &str) -> Option<String> {
+    core.swarm_safety()
+        .state
+        .locked()
+        .a2a_agent_thread
+        .get(agent_id)
+        .cloned()
+}
+
+/// Checks whether admitting another external A2A turn on `thread_id` would exceed either the
+/// per-thread spend cap or the rolling hourly A2A spend cap.
+pub(crate) fn check_a2a_spend_cap(core: &Core, thread_id: &str) -> Result<(), A2ASpendCapError> {
+    let now = epoch_ms();
+    let mut state = core.swarm_safety().state.locked();
+    prune_a2a_hourly_locked(&mut state, now);
+    let (thread_cap, hourly_cap) = effective_a2a_caps(&state);
+    let thread_spend = state
+        .a2a_thread_spend_usd
+        .get(thread_id)
+        .copied()
+        .unwrap_or(0.0);
+    if thread_cap > 0.0 && thread_spend + 1e-9 >= thread_cap {
+        return Err(A2ASpendCapError {
+            reason: format!("A2A thread spend cap reached (${thread_spend:.2} / ${thread_cap:.2})"),
+            transient_hourly: false,
+        });
+    }
+    let hourly_spend: f64 = state.a2a_hourly_buckets.iter().map(|(_, usd)| *usd).sum();
+    if hourly_cap > 0.0 && hourly_spend + 1e-9 >= hourly_cap {
+        return Err(A2ASpendCapError {
+            reason: format!("A2A hourly spend cap reached (${hourly_spend:.2} / ${hourly_cap:.2})"),
+            transient_hourly: true,
+        });
+    }
+    Ok(())
+}
+
+/// Returns `(thread_spend_usd, rolling_hourly_a2a_spend_usd)` for `thread_id`.
+pub(crate) fn a2a_spend_snapshot(core: &Core, thread_id: &str) -> (f64, f64) {
+    let now = epoch_ms();
+    let mut state = core.swarm_safety().state.locked();
+    prune_a2a_hourly_locked(&mut state, now);
+    let thread_spend = state
+        .a2a_thread_spend_usd
+        .get(thread_id)
+        .copied()
+        .unwrap_or(0.0);
+    let hourly_spend: f64 = state.a2a_hourly_buckets.iter().map(|(_, usd)| *usd).sum();
+    (thread_spend, hourly_spend)
+}
+
+#[cfg(test)]
+pub(crate) fn set_a2a_spend_caps_for_test(
+    core: &Core,
+    thread_cap_usd: Option<f64>,
+    hourly_cap_usd: Option<f64>,
+) {
+    let mut state = core.swarm_safety().state.locked();
+    state.a2a_thread_cap_usd = thread_cap_usd;
+    state.a2a_hourly_cap_usd = hourly_cap_usd;
 }
 
 #[cfg(test)]
@@ -1101,61 +1235,110 @@ fn record_spend_delta(core: &Arc<Core>, agent_id: &str, project: &str, delta_usd
     let now = epoch_ms();
     let prefs = core.preferences().get();
     let mut trigger_freeze: Option<(f64, f64)> = None;
+    let mut stop_a2a_agents: Vec<String> = Vec::new();
+    let mut is_a2a_session = false;
     let mut topic_changed = false;
 
     {
         let mut state = core.swarm_safety().state.locked();
-        prune_spend_locked(&mut state, now);
-        if state.spend_events.len() >= MAX_SPEND_EVENTS {
-            state.spend_events.pop_front();
-        }
-        state.spend_events.push_back(SpendEvent {
-            at_ms: now,
-            project: project.to_owned(),
-            agent_id: agent_id.to_owned(),
-            usd: delta_usd,
-        });
-        state.session_spend_usd += delta_usd;
-        *state
-            .project_session_spend
-            .entry(project.to_owned())
-            .or_default() += delta_usd;
-        *state
-            .agent_session_spend
-            .entry(agent_id.to_owned())
-            .or_default() += delta_usd;
-        if let Some(work_key) = state.agent_work.get(agent_id).cloned() {
-            let spent = {
-                let entry = state.work_spend_usd.entry(work_key.clone()).or_default();
+        if let Some(thread_id) = state
+            .a2a_agent_thread
+            .get(agent_id)
+            .cloned()
+            .or_else(|| agent_id.starts_with("a2a-").then(|| agent_id.to_owned()))
+        {
+            // Keep isolated A2A spend completely separate from the owner's local swarm session
+            // spend and global freeze breaker so external A2A chatter can never freeze local work.
+            is_a2a_session = true;
+            let thread_spend = {
+                let entry = state
+                    .a2a_thread_spend_usd
+                    .entry(thread_id.clone())
+                    .or_default();
                 *entry += delta_usd;
                 *entry
             };
-            if state
-                .work_budget_max_usd
-                .get(&work_key)
-                .is_some_and(|cap| *cap > 0.0 && spent >= *cap)
-            {
-                state.work_budget_tripped.insert(work_key);
+            let hourly_spend = record_a2a_hourly_bucket_locked(&mut state, now, delta_usd);
+            let (thread_cap, hourly_cap) = effective_a2a_caps(&state);
+            if hourly_cap > 0.0 && hourly_spend + 1e-9 >= hourly_cap {
+                stop_a2a_agents.extend(state.a2a_agent_thread.keys().cloned());
+                if !stop_a2a_agents.iter().any(|id| id == agent_id) {
+                    stop_a2a_agents.push(agent_id.to_owned());
+                }
+            } else if thread_cap > 0.0 && thread_spend + 1e-9 >= thread_cap {
+                stop_a2a_agents.extend(
+                    state
+                        .a2a_agent_thread
+                        .iter()
+                        .filter(|(_, tid)| *tid == &thread_id)
+                        .map(|(aid, _)| aid.clone()),
+                );
+                if !stop_a2a_agents.iter().any(|id| id == agent_id) {
+                    stop_a2a_agents.push(agent_id.to_owned());
+                }
             }
-        }
+        } else {
+            prune_spend_locked(&mut state, now);
+            if state.spend_events.len() >= MAX_SPEND_EVENTS {
+                state.spend_events.pop_front();
+            }
+            state.spend_events.push_back(SpendEvent {
+                at_ms: now,
+                project: project.to_owned(),
+                agent_id: agent_id.to_owned(),
+                usd: delta_usd,
+            });
+            state.session_spend_usd += delta_usd;
+            *state
+                .project_session_spend
+                .entry(project.to_owned())
+                .or_default() += delta_usd;
+            *state
+                .agent_session_spend
+                .entry(agent_id.to_owned())
+                .or_default() += delta_usd;
+            if let Some(work_key) = state.agent_work.get(agent_id).cloned() {
+                let spent = {
+                    let entry = state.work_spend_usd.entry(work_key.clone()).or_default();
+                    *entry += delta_usd;
+                    *entry
+                };
+                if state
+                    .work_budget_max_usd
+                    .get(&work_key)
+                    .is_some_and(|cap| *cap > 0.0 && spent >= *cap)
+                {
+                    state.work_budget_tripped.insert(work_key);
+                }
+            }
 
-        let breaker_spend = (state.session_spend_usd - state.breaker_baseline_usd).max(0.0);
-        if let Some(warn) = prefs.swarm_spend_warn_usd {
-            if breaker_spend >= warn && !state.soft_warn_tripped {
-                state.soft_warn_tripped = true;
+            let breaker_spend = (state.session_spend_usd - state.breaker_baseline_usd).max(0.0);
+            if let Some(warn) = prefs.swarm_spend_warn_usd {
+                if breaker_spend >= warn && !state.soft_warn_tripped {
+                    state.soft_warn_tripped = true;
+                    topic_changed = true;
+                }
+            }
+            if let Some(limit) = prefs.swarm_spend_limit_usd {
+                if breaker_spend >= limit && !state.hard_limit_tripped {
+                    state.hard_limit_tripped = true;
+                    topic_changed = true;
+                    trigger_freeze = Some((breaker_spend, limit));
+                }
+            }
+            if delta_usd >= 0.005 {
                 topic_changed = true;
             }
         }
-        if let Some(limit) = prefs.swarm_spend_limit_usd {
-            if breaker_spend >= limit && !state.hard_limit_tripped {
-                state.hard_limit_tripped = true;
-                topic_changed = true;
-                trigger_freeze = Some((breaker_spend, limit));
+    }
+
+    if is_a2a_session {
+        for aid in stop_a2a_agents {
+            if let Some(chat) = core.chats().get(&aid) {
+                let _ = super::chat::stop_turn(&chat);
             }
         }
-        if delta_usd >= 0.005 {
-            topic_changed = true;
-        }
+        return;
     }
 
     if let Some((spent, limit)) = trigger_freeze {
@@ -1204,6 +1387,7 @@ fn evaluate_spend_after_config(core: &Arc<Core>) {
             }
         }
     };
+
     if let Some((spent, limit)) = trigger_freeze {
         let detail = format!("Session spend ${spent:.2} reached hard ceiling ${limit:.2}");
         freeze_local(core, FreezeReason::SpendLimit, Some(detail.clone()), true);

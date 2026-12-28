@@ -3,9 +3,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
+pub(crate) use sikemux_agents::sessions::asked::detect_secret_category;
 use sikemux_agents::sessions::asked::{
-    detect_secret_category, is_high_entropy_key, is_known_secret_key, is_secret_token_char,
-    SecretCategory,
+    is_high_entropy_key, is_known_secret_key, is_secret_token_char, SecretCategory,
 };
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
@@ -26,7 +26,8 @@ pub(crate) enum ExternalTaintScope {
 }
 
 /// Mechanical Internal-only sandbox state attached to any agent receiving an external same-org
-/// peer agent-to-agent message. Cleared only on explicit local human input or answer.
+/// peer agent-to-agent message. When `permanent` is true (all isolated per-thread A2A sessions),
+/// taint is locked from birth and can never be cleared by local prompts, answers, or turn resets.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ExternalChatTaint {
@@ -37,6 +38,18 @@ pub(crate) struct ExternalChatTaint {
     pub(crate) thread_id: String,
     pub(crate) peer_member: String,
     pub(crate) marked_at: u64,
+    #[serde(default)]
+    pub(crate) permanent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) trust_level: Option<sikemux_view::peer_a2a::A2ATrustLevel>,
+}
+
+/// Live authorization context computed by core before checking an `ExternalChatTaint` tool call.
+/// Defaults to fail-closed (`false` / `false`) when omitted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExternalChatToolAccess {
+    pub(crate) verified_same_org_consult: bool,
+    pub(crate) read_only_plugin: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +71,12 @@ pub(crate) struct TaintState {
     pub(crate) read_personal_vault: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) external_chat: Option<ExternalChatTaint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) read_summary_only_scopes: Vec<String>,
+    /// Bounded recent confidential source excerpts read from `summary_only` scopes so
+    /// `SummaryOnlyEgressGate` can detect verbatim copy-paste across egress boundaries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) summary_only_excerpts: Vec<String>,
     #[serde(default)]
     pub(crate) updated_at: u64,
 }
@@ -105,7 +124,10 @@ impl TaintRegistry {
         let mut sessions = self.sessions.locked();
         let entry = sessions.entry(agent_id.to_owned()).or_default();
         entry.read_private = true;
-        if source.starts_with("vault:") {
+        if (source.starts_with("vault:") || source.starts_with("vault_"))
+            && !source.starts_with("vault:org:")
+            && !source.starts_with("vault_org:")
+        {
             entry.read_personal_vault = true;
         }
         push_unique(&mut entry.private_sources, source);
@@ -135,6 +157,74 @@ impl TaintRegistry {
         let mut sessions = self.sessions.locked();
         let entry = sessions.entry(agent_id.to_owned()).or_default();
         push_unique(&mut entry.read_orgs, &canonical);
+        entry.updated_at = epoch_ms();
+        self.bump_epoch();
+    }
+
+    pub(crate) fn mark_summary_only(&self, agent_id: &str, scope_key: &str) {
+        self.mark_summary_only_with_excerpt(agent_id, scope_key, None);
+    }
+
+    pub(crate) fn mark_summary_only_with_excerpt(
+        &self,
+        agent_id: &str,
+        scope_key: &str,
+        excerpt: Option<&str>,
+    ) {
+        let trimmed = scope_key.trim();
+        if agent_id.is_empty() || trimmed.is_empty() {
+            return;
+        }
+        let mut sessions = self.sessions.locked();
+        let entry = sessions.entry(agent_id.to_owned()).or_default();
+        push_unique(&mut entry.read_summary_only_scopes, trimmed);
+        if let Some(raw) = excerpt.map(str::trim).filter(|s| s.len() >= 32) {
+            let clipped: String = raw.chars().take(2_048).collect();
+            if !entry.summary_only_excerpts.iter().any(|e| e == &clipped) {
+                entry.summary_only_excerpts.push(clipped);
+                if entry.summary_only_excerpts.len() > 8 {
+                    let overflow = entry.summary_only_excerpts.len() - 8;
+                    entry.summary_only_excerpts.drain(..overflow);
+                }
+            }
+        }
+        entry.updated_at = epoch_ms();
+        self.bump_epoch();
+    }
+
+    pub(crate) fn inherit_summary_only(&self, from_agent: &str, to_agent: &str) {
+        if from_agent.is_empty() || to_agent.is_empty() || from_agent == to_agent {
+            return;
+        }
+        let (scopes, excerpts) = {
+            let sessions = self.sessions.locked();
+            match sessions.get(from_agent) {
+                Some(state)
+                    if !state.read_summary_only_scopes.is_empty()
+                        || !state.summary_only_excerpts.is_empty() =>
+                {
+                    (
+                        state.read_summary_only_scopes.clone(),
+                        state.summary_only_excerpts.clone(),
+                    )
+                }
+                _ => return,
+            }
+        };
+        let mut sessions = self.sessions.locked();
+        let entry = sessions.entry(to_agent.to_owned()).or_default();
+        for scope in &scopes {
+            push_unique(&mut entry.read_summary_only_scopes, scope);
+        }
+        for ex in excerpts {
+            if !entry.summary_only_excerpts.iter().any(|e| e == &ex) {
+                entry.summary_only_excerpts.push(ex);
+            }
+        }
+        if entry.summary_only_excerpts.len() > 8 {
+            let overflow = entry.summary_only_excerpts.len() - 8;
+            entry.summary_only_excerpts.drain(..overflow);
+        }
         entry.updated_at = epoch_ms();
         self.bump_epoch();
     }
@@ -296,6 +386,9 @@ impl TaintRegistry {
         }
         let mut sessions = self.sessions.locked();
         if let Some(entry) = sessions.get_mut(agent_id) {
+            if entry.external_chat.as_ref().is_some_and(|t| t.permanent) {
+                return;
+            }
             entry.read_untrusted = false;
             entry.untrusted_sources.clear();
             entry.updated_at = epoch_ms();
@@ -309,12 +402,15 @@ impl TaintRegistry {
         }
         let mut sessions = self.sessions.locked();
         if let Some(entry) = sessions.get_mut(agent_id) {
-            entry.read_untrusted = false;
-            entry.untrusted_sources.clear();
+            let permanent_external = entry.external_chat.as_ref().is_some_and(|t| t.permanent);
             entry.read_private = false;
             entry.private_sources.clear();
             entry.read_personal_vault = false;
-            entry.external_chat = None;
+            if !permanent_external {
+                entry.read_untrusted = false;
+                entry.untrusted_sources.clear();
+                entry.external_chat = None;
+            }
             entry.updated_at = epoch_ms();
             self.bump_epoch();
         }
@@ -372,7 +468,12 @@ impl TaintRegistry {
                 .get(from_agent)
                 .and_then(|state| state.external_chat.clone())
         };
-        if let Some(taint) = taint {
+        if let Some(mut taint) = taint {
+            // Permanent ExternalChatTaint belongs exclusively to isolated `a2a-*` sessions
+            // and must never propagate `permanent: true` onto local agents like `@Chief`.
+            if !to_agent.starts_with("a2a-") {
+                taint.permanent = false;
+            }
             self.mark_external_chat(to_agent, taint);
         }
     }
@@ -383,6 +484,9 @@ impl TaintRegistry {
         }
         let mut sessions = self.sessions.locked();
         if let Some(entry) = sessions.get_mut(agent_id) {
+            if entry.external_chat.as_ref().is_some_and(|t| t.permanent) {
+                return;
+            }
             if entry.external_chat.take().is_some() {
                 entry.updated_at = epoch_ms();
                 self.bump_epoch();
@@ -402,6 +506,7 @@ impl TaintRegistry {
 
     /// Mechanical Internal-only ceiling enforced on every MCP tool dispatch while `agent_id`
     /// carries an active `ExternalChatTaint`.
+    #[cfg(test)]
     pub(crate) fn check_external_chat_tool(
         &self,
         agent_id: &str,
@@ -409,12 +514,34 @@ impl TaintRegistry {
         method: &str,
         params: &serde_json::Value,
     ) -> Result<(), String> {
+        self.check_external_chat_tool_with_access(
+            agent_id,
+            request_project,
+            method,
+            params,
+            ExternalChatToolAccess::default(),
+        )
+    }
+
+    pub(crate) fn check_external_chat_tool_with_access(
+        &self,
+        agent_id: &str,
+        request_project: &str,
+        method: &str,
+        params: &serde_json::Value,
+        access: ExternalChatToolAccess,
+    ) -> Result<(), String> {
         let Some(taint) = self.external_chat(agent_id) else {
+            if agent_id.starts_with("a2a-") {
+                return Err(format!(
+                    "Blocked by external A2A ChatTaint sandbox: isolated A2A session `{agent_id}` is missing ExternalChatTaint (fail closed on `{method}`)."
+                ));
+            }
             return Ok(());
         };
-        let bound = normalize_folder(&taint.bound_folder);
-        let req_folder = normalize_folder(request_project);
-        if !req_folder.is_empty() && !folder_within(req_folder, bound) {
+        if !request_project.trim().is_empty()
+            && !is_folder_within(request_project, &taint.bound_folder)
+        {
             return Err(format!(
                 "Blocked by external A2A ChatTaint sandbox: tool `{method}` targets project outside bound project."
             ));
@@ -432,13 +559,65 @@ impl TaintRegistry {
                     .into(),
             );
         }
-        if matches!(
-            method,
-            "memory.list" | "memory.add" | "memory.update" | "decision.keep"
-        ) {
+        if method.starts_with("request.") {
+            return Err(
+                "Blocked by external A2A ChatTaint sandbox: External approval link access is hard-blocked during external peer turns."
+                    .into(),
+            );
+        }
+        if method.starts_with("microsoft.") || method.starts_with("m365.") {
+            return Err(
+                "Blocked by external A2A ChatTaint sandbox: Microsoft 365 access is hard-blocked during external peer turns."
+                    .into(),
+            );
+        }
+        if method.starts_with("web.") {
+            return Err(
+                "Blocked by external A2A ChatTaint sandbox: Web fetch/search access is hard-blocked during external peer turns."
+                    .into(),
+            );
+        }
+        if matches!(method, "memory.add" | "memory.update" | "decision.keep") {
             return Err(format!(
-                "Blocked by external A2A ChatTaint sandbox: `{method}` (personal memory / org rules) is hard-blocked during external peer turns."
+                "Blocked by external A2A ChatTaint sandbox: `{method}` (memory/rule writes) is hard-blocked during external peer turns."
             ));
+        }
+        if method == "memory.list" {
+            if !access.verified_same_org_consult {
+                return Err(
+                    "Blocked by external A2A ChatTaint sandbox: `memory.list` is hard-blocked outside verified same-org A2A consults."
+                        .into(),
+                );
+            }
+            let scope = params
+                .get("scope")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .unwrap_or("all");
+            if !matches!(scope, "" | "all" | "project") {
+                return Err(format!(
+                    "Blocked by external A2A ChatTaint sandbox: `memory.list` scope `{scope}` is hard-blocked during external peer turns; only bound-project memory is permitted."
+                ));
+            }
+            return Ok(());
+        }
+        if method == "research.read.source" {
+            if !access.verified_same_org_consult {
+                return Err(
+                    "Blocked by external A2A ChatTaint sandbox: `research.read.source` is hard-blocked outside verified same-org A2A consults."
+                        .into(),
+                );
+            }
+            return Ok(());
+        }
+        if method == "plugins.call" {
+            if access.verified_same_org_consult && access.read_only_plugin {
+                return Ok(());
+            }
+            return Err(
+                "Blocked by external A2A ChatTaint sandbox: `plugins.call` is restricted to verified read-only inspection plugins during same-org A2A consults."
+                    .into(),
+            );
         }
         if method.starts_with("browser.")
             || method.starts_with("outside.")
@@ -448,13 +627,14 @@ impl TaintRegistry {
             || method.starts_with("mod.")
             || method.starts_with("project.")
             || method.starts_with("org.")
+            || method.starts_with("stakeholder.")
             || method.starts_with("research.")
             || matches!(
                 method,
-                "plugins.call"
-                    | "plugins.signin"
+                "plugins.signin"
                     | "skills.manage"
                     | "page.share"
+                    | "doc.write"
                     | "bug.report"
                     | "agent.account"
                     | "agent.hire"
@@ -462,6 +642,7 @@ impl TaintRegistry {
                     | "agent.stop"
                     | "trigger.add"
                     | "trigger.remove"
+                    | "task.wait"
                     | "process.stop"
                     | "theme.set"
                     | "line.hold"
@@ -515,26 +696,20 @@ impl TaintRegistry {
             ));
         }
 
-        if method == "agent.list"
-            && params
-                .get("allProjects")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
-        {
-            return Err(
-                "Blocked by external A2A ChatTaint sandbox: cross-project agent.list (`allProjects: true`) is hard-blocked."
-                    .into(),
-            );
+        if matches!(method, "agent.list" | "agent.read" | "agent.spawn") {
+            return Err(format!(
+                "Blocked by external A2A ChatTaint sandbox: `{method}` is hard-blocked during external peer turns."
+            ));
         }
 
-        if matches!(method, "agent.spawn" | "agent.read" | "agent.send") {
+        if method == "agent.send" {
             if let Some(target_project) = params
                 .get("project")
                 .and_then(serde_json::Value::as_str)
                 .map(normalize_folder)
                 .filter(|p| !p.is_empty())
             {
-                if !folder_within(target_project, bound) {
+                if !is_folder_within(target_project, &taint.bound_folder) {
                     return Err(format!(
                         "Blocked by external A2A ChatTaint sandbox: `{method}` cannot target another project outside the bound project."
                     ));
@@ -546,31 +721,30 @@ impl TaintRegistry {
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|h| !h.trim().is_empty())
             {
-                return Err(format!(
-                    "Blocked by external A2A ChatTaint sandbox: `{method}` cannot target remote hosts."
-                ));
+                return Err(
+                    "Blocked by external A2A ChatTaint sandbox: `agent.send` cannot target remote hosts."
+                        .into(),
+                );
             }
-            if method == "agent.spawn" {
-                if params
-                    .get("mode")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|m| m.eq_ignore_ascii_case("terminal"))
-                {
-                    return Err(
-                        "Blocked by external A2A ChatTaint sandbox: spawning unconstrained terminal agents is hard-blocked."
-                            .into(),
-                    );
-                }
-                if params
-                    .get("permissionMode")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|m| m.eq_ignore_ascii_case("bypass"))
-                {
-                    return Err(
-                        "Blocked by external A2A ChatTaint sandbox: bypass permission mode is hard-blocked."
-                            .into(),
-                    );
-                }
+            if params
+                .get("answers")
+                .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
+            {
+                return Err(
+                    "Blocked by external A2A ChatTaint sandbox: `agent.send` cannot answer local agent questions."
+                        .into(),
+                );
+            }
+            let target = params
+                .get("to")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if !is_outbound_peer_a2a_handle(target) {
+                return Err(
+                    "Blocked by external A2A ChatTaint sandbox: `agent.send` to local agents is hard-blocked; only outbound peer A2A replies (`<teammate>#@<agent>`) are allowed."
+                        .into(),
+                );
             }
         }
 
@@ -658,7 +832,18 @@ impl TaintRegistry {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn check_navigate(&self, agent_id: &str, url: &str) -> Result<(), String> {
+        self.check_navigate_with_vault(agent_id, url, &[], &[])
+    }
+
+    pub(crate) fn check_navigate_with_vault(
+        &self,
+        agent_id: &str,
+        url: &str,
+        vault_domains: &[String],
+        vault_secret_tokens: &[String],
+    ) -> Result<(), String> {
         let state = self.state(agent_id);
         if state.external_chat.is_some() {
             return Err(format!(
@@ -671,6 +856,13 @@ impl TaintRegistry {
         if !state.is_lethal_trifecta() {
             return Ok(());
         }
+        if state.read_personal_vault && state.read_untrusted {
+            return Err(format!(
+                "Blocked by Vault secret egress taint: session read Vault secret data ({}) and untrusted input ({}). Outbound navigation to `{url}` is hard-blocked.",
+                state.private_sources.join(", "),
+                state.untrusted_sources.join(", "),
+            ));
+        }
         if state
             .allowed_origins
             .iter()
@@ -678,7 +870,55 @@ impl TaintRegistry {
         {
             return Ok(());
         }
+        if is_vault_allowed_navigation_url(url, vault_domains, vault_secret_tokens)? {
+            return Ok(());
+        }
         self.check_egress(agent_id, &format!("external URL `{url}`"))
+    }
+
+    /// Hard-block gate for `mail_send` / `mail_reply` / `mail_draft`.
+    ///
+    /// - External A2A ChatTaint: always hard-blocked.
+    /// - Personal Vault secret exposure + untrusted taint: always hard-blocked.
+    /// - Outbound payload containing a Vault secret value, `vault:...` blind-fill reference, or
+    ///   detected credential/API key: always hard-blocked.
+    /// - Tainted `mail_send` using mutable remote `draftId`: hard-blocked when
+    ///   `forbid_draft_id_when_tainted` is true so recipient/subject/body are frozen in the card.
+    /// - Ordinary untrusted-input / non-Vault Lethal-Trifecta taint: allowed through so `mail_send`
+    ///   routes to its mandatory human approval card with explicit `tainted_egress` provenance.
+    pub(crate) fn check_mail_egress(
+        &self,
+        agent_id: &str,
+        target: &str,
+        params: &serde_json::Value,
+        vault_secret_tokens: &[String],
+        forbid_draft_id_when_tainted: bool,
+    ) -> Result<(), String> {
+        let state = self.state(agent_id);
+        if state.external_chat.is_some() {
+            return Err(format!(
+                "Blocked by external A2A ChatTaint sandbox: outbound network egress to {target} is hard-blocked during external peer turns."
+            ));
+        }
+        if state.read_personal_vault && state.read_untrusted {
+            return Err(format!(
+                "Blocked by Vault secret egress taint: session read Vault secret data ({}) and untrusted input ({}). Outbound {target} is hard-blocked.",
+                state.private_sources.join(", "),
+                state.untrusted_sources.join(", "),
+            ));
+        }
+        if forbid_draft_id_when_tainted
+            && (state.read_untrusted || state.is_lethal_trifecta())
+            && params
+                .get("draftId")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|id| !id.trim().is_empty())
+        {
+            return Err(format!(
+                "Blocked tainted {target}: sending by mutable `draftId` is not allowed while the session is tainted. Pass explicit inline `to`, `subject`, and `body` so the exact message is scanned and frozen in the approval card."
+            ));
+        }
+        check_mail_payload_for_secrets(params, vault_secret_tokens)
     }
 
     pub(crate) fn check_egress(&self, agent_id: &str, target: &str) -> Result<(), String> {
@@ -827,12 +1067,51 @@ pub(crate) fn is_shell_network_egress(cmd: &str) -> bool {
     false
 }
 
+/// Returns true only for a single outbound same-org peer A2A target (`<teammate>#@<agent>` or
+/// `<teammate>#<agent>`), rejecting local agents, `team`, multi-recipient lists, and numeric refs.
+fn is_outbound_peer_a2a_handle(target: &str) -> bool {
+    let trimmed = target.trim();
+    if trimmed.is_empty() || trimmed.contains(',') {
+        return false;
+    }
+    let Some((person_raw, rest)) = trimmed.split_once('#') else {
+        return false;
+    };
+    let person_part = person_raw.trim().trim_start_matches('@').trim();
+    if person_part.is_empty() || person_part.contains('/') {
+        return false;
+    }
+    let rest = rest.trim();
+    if rest.starts_with('@') {
+        return true;
+    }
+    !rest.is_empty() && !rest.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn normalize_folder(path: &str) -> &str {
     let trimmed = path.trim();
     if trimmed == "/" {
         return trimmed;
     }
     trimmed.trim_end_matches('/')
+}
+
+pub(crate) fn is_folder_within(candidate: &str, bound: &str) -> bool {
+    let cand = normalize_folder(candidate);
+    let bnd = normalize_folder(bound);
+    if folder_within(cand, bnd) {
+        return true;
+    }
+    if cand.is_empty() || bnd.is_empty() {
+        return false;
+    }
+    let (Ok(canon_cand), Ok(canon_bound)) = (
+        sikemux_process::files::real_path(cand),
+        sikemux_process::files::real_path(bnd),
+    ) else {
+        return false;
+    };
+    canon_cand == canon_bound || canon_cand.starts_with(&canon_bound)
 }
 
 fn folder_within(candidate: &str, bound: &str) -> bool {
@@ -1283,6 +1562,506 @@ fn is_two_label_public_or_shared_suffix(suffix: &str) -> bool {
             | "onrender.com"
             | "railway.app"
     )
+}
+
+const MAX_VAULT_NAV_PATH_LEN: usize = 256;
+const MAX_VAULT_NAV_PATH_SEGMENT_LEN: usize = 96;
+const MAX_VAULT_NAV_QUERY_LEN: usize = 256;
+const MAX_VAULT_NAV_QUERY_PARAMS: usize = 8;
+const MAX_VAULT_NAV_PARAM_VALUE_LEN: usize = 128;
+const MAX_VAULT_NAV_FRAGMENT_LEN: usize = 256;
+const OPAQUE_EXFIL_PARAM_MIN_LEN: usize = 48;
+
+const MULTI_TENANT_HOSTING_SUFFIXES: &[&str] = &[
+    "amazonaws.com",
+    "appspot.com",
+    "cloudfront.net",
+    "github.io",
+    "gitlab.io",
+    "vercel.app",
+    "netlify.app",
+    "pages.dev",
+    "workers.dev",
+    "azurewebsites.net",
+    "herokuapp.com",
+    "web.app",
+    "firebaseapp.com",
+    "fly.dev",
+    "onrender.com",
+    "railway.app",
+];
+
+fn is_multi_tenant_hosting_domain(host: &str) -> bool {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    MULTI_TENANT_HOSTING_SUFFIXES
+        .iter()
+        .any(|suffix| lower == *suffix || lower.ends_with(&format!(".{suffix}")))
+}
+
+fn check_mail_payload_for_secrets(
+    params: &serde_json::Value,
+    vault_secret_tokens: &[String],
+) -> Result<(), String> {
+    let mut fields: Vec<&str> = Vec::new();
+    for key in ["subject", "body", "html", "inReplyTo", "references"] {
+        if let Some(s) = params.get(key).and_then(serde_json::Value::as_str) {
+            if !s.trim().is_empty() {
+                fields.push(s);
+            }
+        }
+    }
+    for key in ["to", "cc", "bcc"] {
+        match params.get(key) {
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => fields.push(s),
+            Some(serde_json::Value::Array(arr)) => {
+                for item in arr {
+                    if let Some(s) = item.as_str().filter(|s| !s.trim().is_empty()) {
+                        fields.push(s);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for text in fields {
+        if contains_vault_blind_fill_ref(text) {
+            return Err(
+                "Blocked mail_send: outbound email payload contains a Vault blind-fill reference (`vault:...`), which cannot be sent over email."
+                    .into(),
+            );
+        }
+        if contains_literal_vault_secret(text, vault_secret_tokens) {
+            return Err(
+                "Blocked mail_send: outbound email payload contains a saved Vault secret value."
+                    .into(),
+            );
+        }
+        if let Some(category) = detect_secret_category(text) {
+            return Err(format!(
+                "Blocked mail_send: outbound email payload appears to contain a secret or credential ({}).",
+                category.as_str()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn contains_vault_blind_fill_ref(text: &str) -> bool {
+    text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '`' | ',' | ';'
+            )
+    })
+    .any(|raw| {
+        let candidate = raw.trim_matches(['.', ':', '!', '?']);
+        crate::server::agent_vault::crypto::parse_vault_ref(candidate).is_some()
+    })
+}
+
+fn contains_literal_vault_secret(text: &str, vault_secret_tokens: &[String]) -> bool {
+    vault_secret_tokens
+        .iter()
+        .any(|token| token.chars().count() >= 6 && text.contains(token.as_str()))
+}
+
+/// Checks whether `raw_url` is an HTTPS URL whose host strictly matches a saved Vault entry
+/// (exact host or safe non-public-suffix wildcard, never subdomain spoofing or HTTP) AND carries
+/// no query-string, path, or fragment secret exfiltration payload.
+pub(crate) fn is_vault_allowed_navigation_url(
+    raw_url: &str,
+    vault_domains: &[String],
+    vault_secret_tokens: &[String],
+) -> Result<bool, String> {
+    if vault_domains.is_empty() {
+        return Ok(false);
+    }
+    let Ok(parsed) = url::Url::parse(raw_url.trim()) else {
+        return Ok(false);
+    };
+    if parsed.scheme() != "https" {
+        return Ok(false);
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(
+            "Blocked tainted browser navigation: URL embedded credentials are not allowed.".into(),
+        );
+    }
+    if parsed.port().is_some_and(|port| port != 443) {
+        return Ok(false);
+    }
+    let host = match parsed.host() {
+        Some(url::Host::Domain(domain)) => domain,
+        Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) | None => return Ok(false),
+    };
+    if host.parse::<std::net::IpAddr>().is_ok() || is_local_host(host) {
+        return Ok(false);
+    }
+    if !vault_domains
+        .iter()
+        .any(|pattern| vault_host_matches(pattern, host))
+    {
+        return Ok(false);
+    }
+    check_tainted_url_for_exfiltration(&parsed, vault_secret_tokens)?;
+    Ok(true)
+}
+
+fn normalize_vault_domain_pattern(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let (wildcard, rest) = match trimmed.strip_prefix("*.") {
+        Some(tail) => (true, tail),
+        None => (false, trimmed.as_str()),
+    };
+    let host = if !wildcard && rest.contains("://") {
+        let parsed = url::Url::parse(rest).ok()?;
+        match parsed.host() {
+            Some(url::Host::Domain(domain)) => domain.trim_end_matches('.').to_owned(),
+            _ => return None,
+        }
+    } else {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+        if authority.contains('@') || authority.starts_with('[') || authority.ends_with(']') {
+            return None;
+        }
+        authority
+            .split(':')
+            .next()
+            .unwrap_or(authority)
+            .trim()
+            .trim_end_matches('.')
+            .to_owned()
+    };
+    if host.is_empty()
+        || host.contains('*')
+        || host.parse::<std::net::IpAddr>().is_ok()
+        || is_local_host(&host)
+    {
+        return None;
+    }
+    if !matches!(url::Host::parse(&host), Ok(url::Host::Domain(_))) {
+        return None;
+    }
+    let cleaned = if wildcard {
+        host
+    } else {
+        host.strip_prefix("www.")
+            .filter(|tail| tail.contains('.'))
+            .unwrap_or(&host)
+            .to_owned()
+    };
+    if cleaned.is_empty() || !cleaned.contains('.') {
+        return None;
+    }
+    if wildcard {
+        // Reject overly broad wildcards over bare public or multi-tenant cloud hosting suffixes
+        // (including 3-label suffixes like `*.s3.amazonaws.com` or `*.execute-api.amazonaws.com`).
+        if is_multi_tenant_hosting_domain(&cleaned) {
+            return None;
+        }
+        let site = registrable_site(&cleaned)?;
+        if cleaned != site && !cleaned.ends_with(&format!(".{site}")) {
+            return None;
+        }
+        Some(format!("*.{cleaned}"))
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn vault_host_matches(saved_pattern: &str, target_host: &str) -> bool {
+    let Some(pattern) = normalize_vault_domain_pattern(saved_pattern) else {
+        return false;
+    };
+    let target = target_host
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if target.is_empty() || is_local_host(&target) {
+        return false;
+    }
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        let matches_suffix = target == suffix || target.ends_with(&format!(".{suffix}"));
+        if !matches_suffix {
+            return false;
+        }
+        return match (registrable_site(&target), registrable_site(suffix)) {
+            (Some(t), Some(s)) => t == s,
+            _ => false,
+        };
+    }
+    if target == pattern {
+        return true;
+    }
+    // Allow `www.<exact>` alias for a saved exact host without matching arbitrary subdomains.
+    target
+        .strip_prefix("www.")
+        .is_some_and(|stripped| stripped == pattern)
+}
+
+fn is_secret_query_param_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "password"
+            | "passwd"
+            | "pwd"
+            | "secret"
+            | "api_key"
+            | "apikey"
+            | "token"
+            | "access_token"
+            | "auth_token"
+            | "auth"
+            | "session"
+            | "session_id"
+            | "sid"
+            | "private_key"
+            | "client_secret"
+            | "bearer"
+            | "jwt"
+            | "credential"
+            | "credentials"
+            | "ssn"
+            | "card_number"
+            | "card"
+            | "cvc"
+            | "cvv"
+            | "totp"
+            | "otp"
+    )
+}
+
+fn looks_like_opaque_exfil_value(val: &str) -> bool {
+    let trimmed = val.trim();
+    if trimmed.is_empty() || is_standard_uuid(trimmed) {
+        return false;
+    }
+    if trimmed.len() >= OPAQUE_EXFIL_PARAM_MIN_LEN && !trimmed.contains(char::is_whitespace) {
+        return true;
+    }
+    is_high_entropy_key(trimmed)
+}
+
+fn is_standard_uuid(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(idx, &b)| {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            b == b'-'
+        } else {
+            b.is_ascii_hexdigit()
+        }
+    })
+}
+
+fn contains_external_url_value(val: &str) -> bool {
+    let lower = val.trim().to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("//")
+        || lower.contains("://")
+}
+
+fn percent_decode_once(input: &str, plus_as_space: bool) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'%' {
+            if let (Some(&hi), Some(&lo)) = (bytes.get(i + 1), bytes.get(i + 2)) {
+                if let (Some(h), Some(l)) = (hex_nibble(hi), hex_nibble(lo)) {
+                    out.push((h << 4) | l);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        if plus_as_space && b == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(b);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+const MAX_PERCENT_DECODE_PASSES: usize = 8;
+
+/// Decodes nested percent-encoding until fixpoint (bounded at `MAX_PERCENT_DECODE_PASSES`).
+/// Fails closed if the input still changes after the bound so deeply nested encoding cannot
+/// smuggle secrets past tainted-URL checks.
+fn percent_decode_iterative(input: &str, plus_as_space: bool) -> Result<String, String> {
+    let mut current = input.to_owned();
+    for pass in 0..MAX_PERCENT_DECODE_PASSES {
+        let next = percent_decode_once(&current, pass == 0 && plus_as_space);
+        if next == current {
+            return Ok(current);
+        }
+        current = next;
+    }
+    if percent_decode_once(&current, false) != current {
+        return Err(
+            "Blocked tainted browser navigation: URL contains excessive nested percent-encoding."
+                .into(),
+        );
+    }
+    Ok(current)
+}
+
+fn has_secret_or_vault_payload(text: &str, vault_secret_tokens: &[String]) -> bool {
+    contains_literal_vault_secret(text, vault_secret_tokens)
+        || contains_vault_blind_fill_ref(text)
+        || detect_secret_category(text).is_some()
+}
+
+fn check_tainted_url_for_exfiltration(
+    parsed: &url::Url,
+    vault_secret_tokens: &[String],
+) -> Result<(), String> {
+    let path = parsed.path();
+    let decoded_path = percent_decode_iterative(path, false)?;
+    if path.len() > MAX_VAULT_NAV_PATH_LEN || decoded_path.len() > MAX_VAULT_NAV_PATH_LEN {
+        return Err(format!(
+            "Blocked tainted browser navigation: URL path exceeds {MAX_VAULT_NAV_PATH_LEN} bytes while session is tainted."
+        ));
+    }
+    if has_secret_or_vault_payload(path, vault_secret_tokens)
+        || has_secret_or_vault_payload(&decoded_path, vault_secret_tokens)
+    {
+        return Err(
+            "Blocked tainted browser navigation: URL path appears to contain a secret or credential."
+                .into(),
+        );
+    }
+    for segment in path.split('/').filter(|seg| !seg.is_empty()) {
+        let decoded_seg = percent_decode_iterative(segment, false)?;
+        if segment.len() > MAX_VAULT_NAV_PATH_SEGMENT_LEN
+            || decoded_seg.len() > MAX_VAULT_NAV_PATH_SEGMENT_LEN
+            || has_secret_or_vault_payload(segment, vault_secret_tokens)
+            || has_secret_or_vault_payload(&decoded_seg, vault_secret_tokens)
+            || looks_like_opaque_exfil_value(segment)
+            || looks_like_opaque_exfil_value(&decoded_seg)
+        {
+            return Err(
+                "Blocked tainted browser navigation: URL path segment appears to carry secret or exfiltrated data."
+                    .into(),
+            );
+        }
+    }
+
+    if let Some(fragment) = parsed.fragment() {
+        let decoded_fragment = percent_decode_iterative(fragment, true)?;
+        if fragment.len() > MAX_VAULT_NAV_FRAGMENT_LEN
+            || decoded_fragment.len() > MAX_VAULT_NAV_FRAGMENT_LEN
+            || has_secret_or_vault_payload(fragment, vault_secret_tokens)
+            || has_secret_or_vault_payload(&decoded_fragment, vault_secret_tokens)
+            || contains_external_url_value(fragment)
+            || contains_external_url_value(&decoded_fragment)
+            || looks_like_opaque_exfil_value(fragment)
+            || looks_like_opaque_exfil_value(&decoded_fragment)
+        {
+            return Err(
+                "Blocked tainted browser navigation: URL fragment is suspiciously long or contains secret/exfiltrated data."
+                    .into(),
+            );
+        }
+        for pair in fragment.split('&').filter(|part| !part.is_empty()) {
+            let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
+            let key = percent_decode_iterative(raw_k, true)?;
+            let val = percent_decode_iterative(raw_v, true)?;
+            if (!val.trim().is_empty() && is_secret_query_param_key(&key))
+                || contains_external_url_value(raw_v)
+                || contains_external_url_value(&val)
+                || has_secret_or_vault_payload(&val, vault_secret_tokens)
+                || detect_secret_category(&format!("{key}={val}")).is_some()
+                || looks_like_opaque_exfil_value(&val)
+            {
+                return Err(
+                    "Blocked tainted browser navigation: URL fragment parameter appears to carry secret or exfiltrated data."
+                        .into(),
+                );
+            }
+        }
+    }
+
+    if let Some(raw_query) = parsed.query() {
+        let decoded_query = percent_decode_iterative(raw_query, true)?;
+        if raw_query.len() > MAX_VAULT_NAV_QUERY_LEN
+            || decoded_query.len() > MAX_VAULT_NAV_QUERY_LEN
+        {
+            return Err(format!(
+                "Blocked tainted browser navigation: URL query string exceeds {MAX_VAULT_NAV_QUERY_LEN} bytes while session is tainted."
+            ));
+        }
+        if has_secret_or_vault_payload(raw_query, vault_secret_tokens)
+            || has_secret_or_vault_payload(&decoded_query, vault_secret_tokens)
+        {
+            return Err(
+                "Blocked tainted browser navigation: URL query string appears to contain a secret or credential."
+                    .into(),
+            );
+        }
+        let mut param_count = 0usize;
+        for (key, value) in parsed.query_pairs() {
+            param_count += 1;
+            if param_count > MAX_VAULT_NAV_QUERY_PARAMS {
+                return Err(format!(
+                    "Blocked tainted browser navigation: URL carries more than {MAX_VAULT_NAV_QUERY_PARAMS} query parameters while session is tainted."
+                ));
+            }
+            let decoded_key = percent_decode_iterative(&key, false)?;
+            let decoded_val = percent_decode_iterative(&value, false)?;
+            if value.len() > MAX_VAULT_NAV_PARAM_VALUE_LEN
+                || decoded_val.len() > MAX_VAULT_NAV_PARAM_VALUE_LEN
+            {
+                return Err(format!(
+                    "Blocked tainted browser navigation: query parameter `{key}` exceeds {MAX_VAULT_NAV_PARAM_VALUE_LEN} bytes while session is tainted."
+                ));
+            }
+            if (!value.trim().is_empty() || !decoded_val.trim().is_empty())
+                && (is_secret_query_param_key(&key) || is_secret_query_param_key(&decoded_key))
+            {
+                return Err(format!(
+                    "Blocked tainted browser navigation: secret-bearing query parameter `{key}` is not allowed while session is tainted."
+                ));
+            }
+            if contains_external_url_value(&value) || contains_external_url_value(&decoded_val) {
+                return Err(format!(
+                    "Blocked tainted browser navigation: external URL in query parameter `{key}` is not allowed while session is tainted."
+                ));
+            }
+            if has_secret_or_vault_payload(&value, vault_secret_tokens)
+                || has_secret_or_vault_payload(&decoded_val, vault_secret_tokens)
+                || detect_secret_category(&format!("{key}={value}")).is_some()
+                || detect_secret_category(&format!("{decoded_key}={decoded_val}")).is_some()
+                || looks_like_opaque_exfil_value(&value)
+                || looks_like_opaque_exfil_value(&decoded_val)
+            {
+                return Err(format!(
+                    "Blocked tainted browser navigation: query parameter `{key}` appears to carry secret or exfiltrated data."
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

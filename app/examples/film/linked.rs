@@ -432,7 +432,7 @@ impl World {
         )?;
         std::fs::write(
             linked.claude.join(".claude.json"),
-            super::world::signed_in(name),
+            super::world::signed_in(name, None),
         )?;
         self.runtime
             .block_on(linked.client.call("forgetAgentStatus", json!({})))?;

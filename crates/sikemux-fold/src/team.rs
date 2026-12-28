@@ -86,9 +86,9 @@ impl Run {
         !self.rows.is_empty()
     }
 
-    fn add(&mut self, rows: &mut [Row], at: usize, touched: &mut Vec<usize>) {
+    fn add(&mut self, rows: &mut [Row], at: usize, now: Option<u64>, touched: &mut Vec<usize>) {
         if self.rows.len() >= MOST_ROWS {
-            self.close(rows, touched);
+            self.close(rows, now, touched);
         }
         let Some(row) = rows.get(at) else {
             return;
@@ -119,7 +119,7 @@ impl Run {
         clippy::indexing_slicing,
         reason = "a run holds only the places of rows `read` walked, all within `rows`"
     )]
-    fn close(&mut self, rows: &mut [Row], touched: &mut Vec<usize>) {
+    fn close(&mut self, rows: &mut [Row], now: Option<u64>, touched: &mut Vec<usize>) {
         let members = std::mem::take(&mut self.rows);
         let said = std::mem::take(&mut self.said);
         let agents = std::mem::take(&mut self.agents);
@@ -162,7 +162,18 @@ impl Run {
             latest,
             took,
         };
-        let v = members.iter().map(|at| rows[*at].v).max().unwrap_or(0);
+        let before_v = first
+            .checked_sub(1)
+            .and_then(|prev| rows.get(prev))
+            .filter(|row| row.msg.fold.is_some())
+            .map(|row| row.v);
+        let v = members
+            .iter()
+            .map(|at| rows[*at].v)
+            .chain(before_v)
+            .chain(now)
+            .max()
+            .unwrap_or(0);
         let mut line = Some(line);
         for at in members {
             let team = TeamFold {
@@ -185,42 +196,43 @@ fn put(row: &mut Row, team: Option<TeamFold>, v: u64, at: usize, touched: &mut V
 }
 
 /// Works out the runs from the one a change at `from` falls in, and gives the rows that moved.
-fn read(rows: &mut [Row], from: usize) -> Vec<usize> {
+fn read(rows: &mut [Row], from: usize, now: Option<u64>) -> Vec<usize> {
     let mut touched = Vec::new();
     let mut run = Run::default();
+    let clear_v = now.unwrap_or_default();
     for at in read_from(rows, from)..rows.len() {
         if rows.get(at).is_some_and(from_an_agent) {
-            run.add(rows, at, &mut touched);
+            run.add(rows, at, now, &mut touched);
         } else if run.is_open()
             && rows.get(at).is_some_and(silent_assistant)
             && run.absorb_silent(at)
         {
             continue;
         } else {
-            run.close(rows, &mut touched);
+            run.close(rows, now, &mut touched);
             if let Some(row) = rows.get_mut(at) {
-                put(row, None, 0, at, &mut touched);
+                put(row, None, clear_v, at, &mut touched);
             }
         }
     }
-    run.close(rows, &mut touched);
+    run.close(rows, now, &mut touched);
     touched
 }
 
 /// The folds of rows read on their own, such as an earlier page.
 pub(super) fn settle_page(rows: &mut [Row]) {
     if !rows.is_empty() {
-        read(rows, 0);
+        read(rows, 0, None);
     }
 }
 
 impl Fold {
     /// Works out the runs again from the first main row that changed.
-    pub(super) fn settle_team(&mut self, from: usize) {
+    pub(super) fn settle_team(&mut self, from: usize, now: Option<u64>) {
         if self.main.rows.is_empty() {
             return;
         }
-        for at in read(&mut self.main.rows, from) {
+        for at in read(&mut self.main.rows, from, now) {
             self.main.queue(at);
         }
     }

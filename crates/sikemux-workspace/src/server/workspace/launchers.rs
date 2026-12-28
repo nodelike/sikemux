@@ -156,9 +156,7 @@ pub struct ChatChoice {
 
 /// A launcher as devices see it, with the models and effort its last session offered.
 pub fn launcher_info(saved: &Saved, launcher: &Launcher) -> LauncherInfo {
-    let config_options = offered(&saved.launcher_options, &launcher.id)
-        .cloned()
-        .unwrap_or(Value::Null);
+    let config_options = offered(saved, &launcher.id).cloned().unwrap_or(Value::Null);
     let (model, effort) = pickers::pickers(&config_options);
     let effort = effort.or_else(|| catalog_efforts(&launcher.agent.provider));
     LauncherInfo {
@@ -179,19 +177,70 @@ pub fn launcher_info(saved: &Saved, launcher: &Launcher) -> LauncherInfo {
     }
 }
 
-/// What `launcher`'s agent offered last, or while it has said nothing on its account, what it
-/// offered on another.
-fn offered<'a>(kept: &'a BTreeMap<String, Value>, launcher: &str) -> Option<&'a Value> {
-    let kind = LauncherId::parse(launcher).kind;
-    let of_a_profile = format!("{kind}:");
-    let others = kept
+fn belongs_to_kind(id: &str, kind: &str) -> bool {
+    id.strip_prefix(kind)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+}
+
+fn kind_entries<'a, 'b>(
+    kept: &'a BTreeMap<String, Value>,
+    kind: &'b str,
+) -> impl Iterator<Item = (&'a str, &'a Value)> + use<'a, 'b> {
+    kept.iter()
+        .filter(move |(id, _)| belongs_to_kind(id, kind))
+        .map(|(id, options)| (id.as_str(), options))
+}
+
+fn model_choice_count(options: &Value) -> usize {
+    let Some(model) = pickers::pickers(options).0 else {
+        return 0;
+    };
+    let native = model
+        .choices
         .iter()
-        .filter(|(id, _)| id.starts_with(&of_a_profile))
-        .map(|(_, options)| options);
-    (kept.get(launcher).into_iter())
-        .chain(kept.get(kind))
-        .chain(others)
-        .find(|options| !says_nothing(options))
+        .filter(|choice| !crate::launch::providers::routed_model(&choice.value))
+        .count();
+    if native > 0 {
+        native
+    } else {
+        model.choices.len()
+    }
+}
+
+/// Best non-empty `configOptions` cached for `launcher`'s agent kind, preferring fresh
+/// non-truncated catalogs over stale or degraded per-account snapshots while keeping each
+/// live account's own healthy catalog intact.
+fn offered<'a>(saved: &'a Saved, launcher: &str) -> Option<&'a Value> {
+    let kind = LauncherId::parse(launcher).kind;
+    let candidates: Vec<(&str, &Value)> = kind_entries(&saved.launcher_options, kind)
+        .filter(|(_, options)| !says_nothing(options))
+        .collect();
+    let has_real = candidates
+        .iter()
+        .any(|(_, options)| !pickers::is_synthetic_model_only(options));
+    let scored: Vec<(&str, &Value, usize)> = candidates
+        .into_iter()
+        .filter(|(_, options)| !has_real || !pickers::is_synthetic_model_only(options))
+        .map(|(id, options)| (id, options, model_choice_count(options)))
+        .collect();
+    let max_count = scored.iter().map(|(_, _, count)| *count).max().unwrap_or(0);
+    scored
+        .into_iter()
+        .max_by_key(|(id, _, count)| {
+            let at = saved.launcher_options_at.get(*id).copied().unwrap_or(0);
+            let is_live = at > 0;
+            let not_truncated = count.saturating_mul(2) >= max_count;
+            (
+                not_truncated,
+                is_live,
+                is_live && *id == launcher,
+                at,
+                *count,
+                *id == launcher,
+                *id == kind,
+            )
+        })
+        .map(|(_, options, _)| options)
 }
 
 fn says_nothing(options: &Value) -> bool {
@@ -325,11 +374,10 @@ impl Workspaces {
             .unwrap_or_default();
         let mut offered = Vec::new();
         for def in crate::agent_catalog::all() {
-            let permission_mode = match saved.permission_mode.unwrap_or(PermissionMode::Bypass) {
-                PermissionMode::Bypass if def.bypass => PermissionMode::Bypass,
-                PermissionMode::Auto if def.auto => PermissionMode::Auto,
-                _ => PermissionMode::WorkspaceWrite,
-            };
+            let permission_mode = clamp_for_provider(
+                def.kind,
+                saved.permission_mode.unwrap_or(PermissionMode::Bypass),
+            );
             let launcher = |id: String, label: String, agent: AgentSpec| Launcher {
                 id,
                 label,
@@ -534,7 +582,7 @@ impl Workspaces {
         let mut options = options.clone();
         let kind = LauncherId::parse(launcher).kind;
         let published = self.published.locked();
-        let before = offered(&published.saved.launcher_options, launcher);
+        let before = offered(&published.saved, launcher);
         if let Some(before) = before {
             pickers::carry_efforts(&mut options, before);
         }
@@ -547,13 +595,56 @@ impl Workspaces {
         if let Some(pick) = published.saved.model_picks.get(kind) {
             pick.mark(&mut options);
         }
-        let kept = published.saved.launcher_options.get(launcher) == Some(&options);
+        let new_count = model_choice_count(&options);
+        let max_other_count = kind_entries(&published.saved.launcher_options, kind)
+            .filter(|(id, existing)| *id != launcher && !says_nothing(existing))
+            .map(|(_, existing)| model_choice_count(existing))
+            .max()
+            .unwrap_or(0);
+        let truncated = new_count.saturating_mul(2) < max_other_count;
+        let sync_bare =
+            launcher != kind && !truncated && published.saved.launcher_options.contains_key(kind);
+        let kind_max_at = published
+            .saved
+            .launcher_options_at
+            .iter()
+            .filter(|(id, _)| belongs_to_kind(id, kind))
+            .map(|(_, at)| *at)
+            .max()
+            .unwrap_or(0);
+        let own_at = published
+            .saved
+            .launcher_options_at
+            .get(launcher)
+            .copied()
+            .unwrap_or(0);
+        let bare_kept = !sync_bare
+            || (published.saved.launcher_options.get(kind) == Some(&options)
+                && published
+                    .saved
+                    .launcher_options_at
+                    .get(kind)
+                    .copied()
+                    .unwrap_or(0)
+                    > 0);
+        let kept = published.saved.launcher_options.get(launcher) == Some(&options)
+            && own_at > 0
+            && (truncated || before == Some(&options))
+            && bare_kept;
         drop(published);
         if kept {
             return;
         }
+        let now = sikemux_process::clock::epoch_ms().max(kind_max_at.saturating_add(1));
         let _ = self.change(|saved| {
+            if sync_bare {
+                saved
+                    .launcher_options
+                    .insert(kind.to_owned(), options.clone());
+                saved.launcher_options_at.insert(kind.to_owned(), now);
+            }
             saved.launcher_options.insert(launcher.to_owned(), options);
+            saved.launcher_options_at.insert(launcher.to_owned(), now);
             Ok(())
         });
     }
@@ -617,9 +708,8 @@ impl Workspaces {
             kept.model = pick.model.or(kept.model.take());
             kept.effort = pick.effort.or(kept.effort.take());
             let kept = kept.clone();
-            let of_a_profile = format!("{kind}:");
             for (launcher, options) in saved.launcher_options.iter_mut() {
-                if launcher == kind || launcher.starts_with(&of_a_profile) {
+                if belongs_to_kind(launcher, kind) {
                     kept.mark(options);
                 }
             }
@@ -661,14 +751,25 @@ impl Workspaces {
     /// The `configOptions` the launcher's agent offered last, or while none are kept for its
     /// account, another account's.
     pub fn launcher_options(&self, launcher: &str) -> Option<Value> {
-        offered(&self.published.locked().saved.launcher_options, launcher).cloned()
+        offered(&self.published.locked().saved, launcher).cloned()
     }
 
     /// Whether what the launcher's agent offers is kept for its own account.
     pub fn keeps_options(&self, launcher: &str) -> bool {
         let published = self.published.locked();
-        (published.saved.launcher_options.get(launcher))
-            .is_some_and(|options| !says_nothing(options))
+        let Some(options) = published.saved.launcher_options.get(launcher) else {
+            return false;
+        };
+        if says_nothing(options) {
+            return false;
+        }
+        let kind = LauncherId::parse(launcher).kind;
+        let max_count = kind_entries(&published.saved.launcher_options, kind)
+            .filter(|(_, existing)| !says_nothing(existing))
+            .map(|(_, existing)| model_choice_count(existing))
+            .max()
+            .unwrap_or(0);
+        model_choice_count(options).saturating_mul(2) >= max_count
     }
 
     pub fn accounts(&self) -> Option<Book> {

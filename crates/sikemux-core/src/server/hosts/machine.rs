@@ -806,6 +806,11 @@ pub(crate) fn mark_local_auth_expired(
         .any(|launcher| {
             launcher.agent.provider.eq_ignore_ascii_case(provider)
                 && launcher.agent.config_path.as_deref() != failed_config_path
+                && !crate::agent_accounts::is_unpaid_free_plan(
+                    &launcher.agent.provider,
+                    launcher.agent.config_path.as_deref(),
+                    launcher.status.as_ref(),
+                )
                 && matches!(launcher.status, Some(AccountStatus::Ready { .. }))
         });
     if !other_ready {
@@ -822,10 +827,18 @@ fn signed_in_clis_here(core: &Core, now: u64) -> Vec<CliRoom> {
         let cli = launcher.agent.provider.clone();
         let config_path = launcher.agent.config_path.as_deref();
         let reading = usage::last_reading(&cli, config_path);
+        let is_api_key =
+            crate::agent_accounts::is_api_key_account(&cli, config_path, launcher.status.as_ref());
         if unpaid::is_unpaid(&cli, config_path)
-            || reading
-                .as_ref()
-                .is_some_and(|reading| reading.usage.is_subscription_inactive())
+            || (!is_api_key
+                && reading
+                    .as_ref()
+                    .is_some_and(|reading| reading.usage.is_subscription_inactive()))
+            || crate::agent_accounts::is_unpaid_free_plan(
+                &cli,
+                config_path,
+                launcher.status.as_ref(),
+            )
         {
             continue;
         }
@@ -849,22 +862,26 @@ fn signed_in_clis_here(core: &Core, now: u64) -> Vec<CliRoom> {
             }
             continue;
         }
-        let room = reading
-            .and_then(|reading| {
-                let stale = now.saturating_sub(reading.read_at) >= READING_STALE_AFTER_MS;
-                let mut plan = reading
-                    .usage
-                    .windows
-                    .iter()
-                    .filter(|window| {
-                        window.scope.is_none() && !(stale && window.is_past_reset(now))
-                    })
-                    .map(|window| (100.0 - window.used_at(now)).clamp(0.0, 100.0).round() as u8)
-                    .peekable();
-                plan.peek()?;
-                plan.min()
-            })
-            .unwrap_or(100);
+        let room = if is_api_key {
+            100
+        } else {
+            reading
+                .and_then(|reading| {
+                    let stale = now.saturating_sub(reading.read_at) >= READING_STALE_AFTER_MS;
+                    let mut plan = reading
+                        .usage
+                        .windows
+                        .iter()
+                        .filter(|window| {
+                            window.scope.is_none() && !(stale && window.is_past_reset(now))
+                        })
+                        .map(|window| (100.0 - window.used_at(now)).clamp(0.0, 100.0).round() as u8)
+                        .peekable();
+                    plan.peek()?;
+                    plan.min()
+                })
+                .unwrap_or(100)
+        };
         best.entry(cli)
             .and_modify(|current| *current = (*current).max(room))
             .or_insert(room);

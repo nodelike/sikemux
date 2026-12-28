@@ -135,7 +135,11 @@ pub(crate) fn is_managed_checkout(
 
 pub fn in_managed_project(core: &Core, dir: &Path) -> bool {
     let data_dir = host_data_dir(core);
-    is_managed_checkout(dir, &core.workspaces().project_paths(), Some(&data_dir))
+    is_managed_checkout(
+        dir,
+        &core.workspaces().project_and_repo_paths(),
+        Some(&data_dir),
+    )
 }
 
 /// The footer of a commit the core makes by itself for `signers`, such as a land check's fix
@@ -558,12 +562,21 @@ pub fn known(core: &Core, dir: &Path, agent_id: &str) -> Option<Agent> {
     let chat = core.chats().get(agent_id);
     let cli = match &chat {
         Some(chat) => chat.provider().to_owned(),
-        None => core.all_sessions().iter().find_map(|session| {
-            let owner = session.owner();
-            (owner.agent_id.as_deref() == Some(agent_id))
-                .then(|| owner.agent_type.clone())
-                .flatten()
-        })?,
+        None => core
+            .all_sessions()
+            .iter()
+            .find_map(|session| {
+                let owner = session.owner();
+                (owner.agent_id.as_deref() == Some(agent_id))
+                    .then(|| owner.agent_type.clone())
+                    .flatten()
+            })
+            .or_else(|| {
+                core.workspaces()
+                    .agent(agent_id)
+                    .map(|agent| agent.provider)
+                    .filter(|provider| !provider.is_empty())
+            })?,
     };
     let name = core.names().name(agent_id).unwrap_or_else(|| cli.clone());
     Some(Agent {

@@ -1,4 +1,4 @@
-import { useAppUser } from "./auth/context.tsx";
+import { useAppUser, useAuthConfig } from "./auth/context.tsx";
 import type {
   BillingCatalog,
   Org,
@@ -60,8 +60,9 @@ export function StartPage({
   onJoined: Joined;
 }) {
   const { user } = useAppUser();
+  const selfHosted = useAuthConfig().provider === "oidc";
   const [naming, setNaming] = useState(false);
-  const { catalog, canBuy, problem } = usePrices(team);
+  const { catalog, canBuy, problem } = usePrices(team, selfHosted);
   const unit = catalog && priceOf(productOf(catalog, "team"), "month");
   const perSeat = unit && `${money(unit, { cents: false })} a seat a month.`;
   const preview = team === "preview";
@@ -74,9 +75,10 @@ export function StartPage({
   if (naming && !own)
     return (
       <Page narrow title="Name your org" sub="You can change it later.">
-        {preview ? (
+        {preview || selfHosted ? (
           <PreviewForm
             perSeat={perSeat}
+            selfHosted={selfHosted}
             onBack={() => setNaming(false)}
             onJoined={onJoined}
           />
@@ -146,9 +148,11 @@ export function StartPage({
             }
             name={offers.length > 0 ? "Start your own org" : "Start an org"}
             detail={
-              preview
-                ? "Free for up to 20 people in the preview."
-                : (perSeat ?? "Seats are paid by the month.")
+              selfHosted
+                ? "Covered by this server's license."
+                : preview
+                  ? "Free for up to 20 people in the preview."
+                  : (perSeat ?? "Seats are paid by the month.")
             }
             end={
               <Btn
@@ -204,7 +208,7 @@ export function StartPage({
 }
 
 /** Team's price, and whether the person may buy it, which only checkout needs to know. */
-function usePrices(team: TeamAccess) {
+function usePrices(team: TeamAccess, selfHosted: boolean) {
   const client = useClient();
   const [state, setState] = useState<{
     catalog?: BillingCatalog;
@@ -213,6 +217,7 @@ function usePrices(team: TeamAccess) {
   }>({ canBuy: false });
   const sold = team === "sold";
   useEffect(() => {
+    if (selfHosted) return;
     let current = true;
     void (async () => {
       try {
@@ -233,16 +238,18 @@ function usePrices(team: TeamAccess) {
     return () => {
       current = false;
     };
-  }, [client, sold]);
+  }, [client, sold, selfHosted]);
   return state;
 }
 
 function PreviewForm({
   perSeat,
+  selfHosted,
   onBack,
   onJoined,
 }: {
   perSeat?: string;
+  selfHosted: boolean;
   onBack: () => void;
   onJoined: Joined;
 }) {
@@ -276,8 +283,14 @@ function PreviewForm({
         />
       </Labelled>
       <p className="hint">
-        Free for up to 20 people in the preview.
-        {perSeat ? ` After that, ${perSeat}` : ""}
+        {selfHosted ? (
+          "Covered by this server's license."
+        ) : (
+          <>
+            Free for up to 20 people in the preview.
+            {perSeat ? ` After that, ${perSeat}` : ""}
+          </>
+        )}
       </p>
       <Problem>{action.problem}</Problem>
       <div className="form-acts">

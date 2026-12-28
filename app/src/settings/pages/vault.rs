@@ -71,6 +71,8 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
     ),
 ];
 
+const NEVER_SAVED: &str = n!("Never offer to save");
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Tab {
     #[default]
@@ -170,6 +172,19 @@ pub(in crate::settings) fn show_section(pages: &mut super::State, section: &'sta
     }
 }
 
+/// Opens the saved login `id` under Passwords & keys, or keeps it for when the page is made.
+pub(in crate::settings) fn show_entry(pages: &mut super::State, id: String, scope: VaultScope) {
+    match pages.vault.as_mut() {
+        Some(fields) => {
+            fields.tab = Tab::Secrets;
+            fields.scope = scope;
+            fields.selected = Some(id);
+            fields.revealed = None;
+        }
+        None => pages.vault_entry = Some((id, scope)),
+    }
+}
+
 pub struct Fields {
     pub(super) stale: bool,
     loading: bool,
@@ -179,6 +194,8 @@ pub struct Fields {
     _typing: Subscription,
     entries: Vec<VaultEntrySummary>,
     audit: Vec<VaultAuditEntry>,
+    /// The sites the person told the desk never to offer saving a login for.
+    never: Vec<String>,
     selected: Option<String>,
     revealed: Option<VaultEntryDetail>,
     revealing: bool,
@@ -229,16 +246,22 @@ pub(super) fn make(bench: &mut Workbench, window: &mut Window, cx: &mut Context<
             .take()
             .and_then(Tab::holding)
             .unwrap_or_default();
+        let (selected, scope) = pages.vault_entry.take().unzip();
         pages.vault = Some(Fields {
             stale: false,
             loading: true,
-            tab,
-            scope: VaultScope::Personal,
+            tab: if selected.is_some() {
+                Tab::Secrets
+            } else {
+                tab
+            },
+            scope: scope.unwrap_or_default(),
             search,
             _typing: typing,
             entries: Vec::new(),
             audit: Vec::new(),
-            selected: None,
+            never: Vec::new(),
+            selected,
             revealed: None,
             revealing: false,
             editor: None,
@@ -260,12 +283,17 @@ pub(super) fn read(bench: &mut Workbench, _window: &mut Window, cx: &mut Context
             entry_id: None,
             limit: Some(100),
         }));
+    let never_req = Target::here(&bench.asks).vault_never_list();
     cx.spawn(async move |bench, cx| {
         let entries = list_req.await;
         let audit = audit_req.await;
+        let never = never_req.await;
         let _ = bench.update(cx, |bench, cx| {
             change_fields(bench, cx, |fields, _| {
                 fields.loading = false;
+                if let Ok(never) = never {
+                    fields.never = never;
+                }
                 if let Ok(entries) = entries {
                     if let Some(sel) = &fields.selected {
                         if !entries.iter().any(|e| &e.id == sel) {
@@ -903,6 +931,7 @@ fn save_editor(bench: &mut Workbench, cx: &mut Context<Workbench>) {
             fields: field_inputs,
             document,
             subtitle: None,
+            agent_readable: None,
         })
     })();
 
@@ -1123,19 +1152,38 @@ pub(super) fn render(
             cx,
         )
     };
+    let never = |query: &str| {
+        let sites: Vec<&String> = (fields.never.iter())
+            .filter(|site| site.contains(query))
+            .collect();
+        (!sites.is_empty()).then(|| {
+            rows::section(
+                NEVER_SAVED,
+                None,
+                Some(t!("You can still add these logins by hand.").into()),
+                false,
+                render_never(&sites, this, cx),
+                cx,
+            )
+        })
+    };
     let mut shown = vec![rows::card(false, toolbar, cx)];
     if !searching {
         shown.push(draw(
             fields.tab,
             tab_content(fields, fields.tab, "", this, cx),
         ));
+        if fields.tab == Tab::Secrets {
+            shown.extend(never(""));
+        }
         return shown;
     }
-    let found: Vec<AnyElement> = Tab::ALL
+    let mut found: Vec<AnyElement> = Tab::ALL
         .into_iter()
         .filter(|tab| tab_has(fields, *tab, &query))
         .map(|tab| draw(tab, tab_content(fields, tab, &query, this, cx)))
         .collect();
+    found.extend(never(&query));
     if found.is_empty() {
         let typed = fields.search.read(cx).value().trim().to_owned();
         shown.push(rows::card(
@@ -1149,6 +1197,61 @@ pub(super) fn render(
     }
     shown.extend(found);
     shown
+}
+
+/// The sites the desk never offers to save a login for, each with a way back.
+fn render_never(sites: &[&String], this: &Entity<Workbench>, cx: &App) -> AnyElement {
+    let t = Tokens::get(cx).clone();
+    div()
+        .flex()
+        .flex_col()
+        .children(sites.iter().enumerate().map(|(at, site)| {
+            let (this, site) = (this.clone(), (*site).clone());
+            div()
+                .px(SPACE_4)
+                .py(SPACE_2)
+                .flex()
+                .items_center()
+                .gap(SPACE_3)
+                .when(at > 0, |row| {
+                    row.border_t(crate::theme::border()).border_color(t.border)
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(crate::theme::ui_text(TEXT_SM))
+                        .text_color(t.text_primary)
+                        .child(site.clone()),
+                )
+                .child(
+                    ui::Button::new(("vault-allow", at), t!("Allow again"), ui::Variant::Outline)
+                        .on_click(move |_, _, cx| {
+                            this.update(cx, |bench, cx| allow_again(bench, site.clone(), cx))
+                        }),
+                )
+        }))
+        .into_any_element()
+}
+
+fn allow_again(bench: &mut Workbench, site: String, cx: &mut Context<Workbench>) {
+    let asked = bench.never_save_login(site.clone(), false);
+    cx.spawn(async move |bench, cx| {
+        let answer = asked.await;
+        let _ = bench.update(cx, |bench, cx| match answer {
+            Ok(never) => {
+                change_fields(bench, cx, |fields, _| fields.never = never);
+                let allowed = t!(
+                    "Sikemux will offer to save logins on {site} again",
+                    site = site
+                );
+                bench.notify(toast::success(allowed), cx);
+            }
+            Err(error) => bench.notify(toast::error(error), cx),
+        });
+    })
+    .detach();
 }
 
 fn entry_matches(entry: &VaultEntrySummary, query: &str) -> bool {

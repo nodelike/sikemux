@@ -333,6 +333,7 @@ pub const PRESETS: &[Preset] = &[
         default_scopes: &[
             "https://www.googleapis.com/auth/gmail.readonly",
             "https://www.googleapis.com/auth/gmail.compose",
+            "https://www.googleapis.com/auth/gmail.modify",
             "https://www.googleapis.com/auth/userinfo.email",
         ],
     },
@@ -349,6 +350,7 @@ pub const PRESETS: &[Preset] = &[
         oauth_broker: Some("google"),
         default_scopes: &[
             "https://www.googleapis.com/auth/drive.file",
+            "https://www.googleapis.com/auth/drive.readonly",
             "https://www.googleapis.com/auth/userinfo.email",
         ],
     },
@@ -383,6 +385,7 @@ pub const PRESETS: &[Preset] = &[
         default_scopes: &[
             "https://www.googleapis.com/auth/documents",
             "https://www.googleapis.com/auth/drive.file",
+            "https://www.googleapis.com/auth/drive.readonly",
             "https://www.googleapis.com/auth/userinfo.email",
         ],
     },
@@ -400,7 +403,52 @@ pub const PRESETS: &[Preset] = &[
         default_scopes: &[
             "https://www.googleapis.com/auth/spreadsheets",
             "https://www.googleapis.com/auth/drive.file",
+            "https://www.googleapis.com/auth/drive.readonly",
             "https://www.googleapis.com/auth/userinfo.email",
+        ],
+    },
+    Preset {
+        slug: "outlook",
+        id: "mcp.outlook",
+        name: "Outlook Mail",
+        url: "https://graph.microsoft.com/v1.0/me/messages",
+        category: "issues",
+        summary: "Microsoft 365 Outlook Mail for reading, searching, drafting and sending email.",
+        icon_key: "outlook",
+        request_offline_access: true,
+        optional_auth: false,
+        oauth_broker: Some("microsoft"),
+        default_scopes: &["offline_access", "User.Read", "Mail.ReadWrite", "Mail.Send"],
+    },
+    Preset {
+        slug: "microsoft_calendar",
+        id: "mcp.microsoft_calendar",
+        name: "Microsoft Calendar",
+        url: "https://graph.microsoft.com/v1.0/me/calendar",
+        category: "issues",
+        summary: "Microsoft 365 Calendar for listing events, availability and scheduling meetings.",
+        icon_key: "microsoft_calendar",
+        request_offline_access: true,
+        optional_auth: false,
+        oauth_broker: Some("microsoft"),
+        default_scopes: &["offline_access", "User.Read", "Calendars.ReadWrite"],
+    },
+    Preset {
+        slug: "onedrive",
+        id: "mcp.onedrive",
+        name: "OneDrive & SharePoint",
+        url: "https://graph.microsoft.com/v1.0/me/drive",
+        category: "data",
+        summary: "Microsoft 365 OneDrive and SharePoint for browsing, searching and reading files.",
+        icon_key: "onedrive",
+        request_offline_access: true,
+        optional_auth: false,
+        oauth_broker: Some("microsoft"),
+        default_scopes: &[
+            "offline_access",
+            "User.Read",
+            "Files.ReadWrite",
+            "Sites.Read.All",
         ],
     },
     Preset {
@@ -464,6 +512,15 @@ pub fn lookup(named: &str) -> Option<&'static Preset> {
     if bare.eq_ignore_ascii_case("jira") || bare.eq_ignore_ascii_case("confluence") {
         return by_slug("atlassian");
     }
+    if bare.eq_ignore_ascii_case("microsoft_outlook") || bare.eq_ignore_ascii_case("outlook_mail") {
+        return by_slug("outlook");
+    }
+    if bare.eq_ignore_ascii_case("ms_calendar") || bare.eq_ignore_ascii_case("outlook_calendar") {
+        return by_slug("microsoft_calendar");
+    }
+    if bare.eq_ignore_ascii_case("sharepoint") || bare.eq_ignore_ascii_case("onedrive_sharepoint") {
+        return by_slug("onedrive");
+    }
     PRESETS.iter().find(|preset| {
         preset.id.eq_ignore_ascii_case(base)
             || preset.slug.eq_ignore_ascii_case(bare)
@@ -504,6 +561,16 @@ pub fn for_instance_id(id: &str) -> Option<&'static Preset> {
 
 pub fn is_google_preset(preset: &Preset) -> bool {
     preset.oauth_broker == Some("google")
+}
+
+pub fn is_microsoft_preset(preset: &Preset) -> bool {
+    preset.oauth_broker == Some("microsoft")
+}
+
+pub fn is_microsoft_graph_url(raw: &str) -> bool {
+    Url::parse(raw)
+        .ok()
+        .is_some_and(|u| u.scheme() == "https" && u.host_str() == Some("graph.microsoft.com"))
 }
 
 /// Returns `true` when `raw` looks like or embeds an email address (PII forbidden in UI labels).
@@ -594,7 +661,7 @@ pub fn sanitize_account_label(raw: &str) -> Result<String, String> {
 /// known non-DCR platforms (such as tenant-scoped Microsoft Agent 365 or extra Google Workspace MCPs).
 pub fn inferred_broker_for_url(url: &Url) -> Option<&'static str> {
     let host = url.host_str()?.to_ascii_lowercase();
-    if host.ends_with(".svc.cloud.microsoft") {
+    if host == "graph.microsoft.com" || host.ends_with(".svc.cloud.microsoft") {
         return Some("microsoft");
     }
     if host == "mcp.googleapis.com" || host.ends_with("mcp.googleapis.com") {
@@ -623,6 +690,7 @@ mod tests {
                 &[
                     "https://www.googleapis.com/auth/gmail.readonly",
                     "https://www.googleapis.com/auth/gmail.compose",
+                    "https://www.googleapis.com/auth/gmail.modify",
                     "https://www.googleapis.com/auth/userinfo.email",
                 ][..],
             ),
@@ -632,6 +700,7 @@ mod tests {
                 "https://drivemcp.googleapis.com/mcp/v1",
                 &[
                     "https://www.googleapis.com/auth/drive.file",
+                    "https://www.googleapis.com/auth/drive.readonly",
                     "https://www.googleapis.com/auth/userinfo.email",
                 ][..],
             ),
@@ -652,6 +721,7 @@ mod tests {
                 &[
                     "https://www.googleapis.com/auth/documents",
                     "https://www.googleapis.com/auth/drive.file",
+                    "https://www.googleapis.com/auth/drive.readonly",
                     "https://www.googleapis.com/auth/userinfo.email",
                 ][..],
             ),
@@ -662,6 +732,7 @@ mod tests {
                 &[
                     "https://www.googleapis.com/auth/spreadsheets",
                     "https://www.googleapis.com/auth/drive.file",
+                    "https://www.googleapis.com/auth/drive.readonly",
                     "https://www.googleapis.com/auth/userinfo.email",
                 ][..],
             ),
@@ -680,15 +751,23 @@ mod tests {
             );
         }
 
-        // Broad scopes must not appear in defaults.
+        // Broad unrestricted write/delete scopes must not appear in defaults.
         let gmail = by_id("mcp.gmail").unwrap();
-        assert!(!gmail
+        assert!(gmail
             .default_scopes
             .contains(&"https://www.googleapis.com/auth/gmail.modify"));
+        assert!(!gmail.default_scopes.contains(&"https://mail.google.com/"));
         let drive = by_id("mcp.google_drive").unwrap();
+        assert!(drive
+            .default_scopes
+            .contains(&"https://www.googleapis.com/auth/drive.readonly"));
         assert!(!drive
             .default_scopes
             .contains(&"https://www.googleapis.com/auth/drive"));
+        let sheets = by_id("mcp.google_sheets").unwrap();
+        assert!(sheets
+            .default_scopes
+            .contains(&"https://www.googleapis.com/auth/drive.readonly"));
         let cal = by_id("mcp.google_calendar").unwrap();
         assert!(!cal
             .default_scopes
@@ -715,5 +794,37 @@ mod tests {
         assert_eq!(sanitize_account_label("Client Ops").unwrap(), "Client Ops");
         assert!(sanitize_account_label("alice@company.io").is_err());
         assert!(sanitize_account_label("Work (alice@company.io)").is_err());
+    }
+
+    #[test]
+    fn microsoft_365_presets_and_graph_broker_inference() {
+        let outlook = by_id("mcp.outlook").expect("Outlook preset missing");
+        assert_eq!(outlook.oauth_broker, Some("microsoft"));
+        assert!(is_microsoft_preset(outlook));
+        assert!(is_microsoft_graph_url(outlook.url));
+        assert!(outlook.default_scopes.contains(&"Mail.ReadWrite"));
+        assert!(outlook.default_scopes.contains(&"Mail.Send"));
+
+        let cal = by_id("mcp.microsoft_calendar").expect("Microsoft Calendar preset missing");
+        assert_eq!(cal.oauth_broker, Some("microsoft"));
+        assert!(is_microsoft_graph_url(cal.url));
+        assert!(cal.default_scopes.contains(&"Calendars.ReadWrite"));
+
+        let drive = by_id("mcp.onedrive").expect("OneDrive preset missing");
+        assert_eq!(drive.oauth_broker, Some("microsoft"));
+        assert!(is_microsoft_graph_url(drive.url));
+        assert!(drive.default_scopes.contains(&"Files.ReadWrite"));
+        assert!(drive.default_scopes.contains(&"Sites.Read.All"));
+
+        assert_eq!(
+            inferred_broker_for_url(&Url::parse("https://graph.microsoft.com/v1.0/me").unwrap()),
+            Some("microsoft")
+        );
+        assert_eq!(lookup("sharepoint").map(|p| p.id), Some("mcp.onedrive"));
+        assert_eq!(lookup("outlook_mail").map(|p| p.id), Some("mcp.outlook"));
+        assert_eq!(
+            lookup("ms_calendar").map(|p| p.id),
+            Some("mcp.microsoft_calendar")
+        );
     }
 }

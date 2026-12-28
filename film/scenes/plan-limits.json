@@ -2,7 +2,7 @@
   "smart": false,
   "accounts": [
     {
-      "provider": "claude", "name": "Claude", "email": "edon.berisha@acme.dev", "picked": true, "tier": "Ultra",
+      "provider": "claude", "name": "Claude", "advertised": "Edon", "email": "edon.berisha@acme.dev", "picked": true, "tier": "Ultra",
       "windows": [
         { "lasts": "5h", "used": 18, "refillsInMinutes": 192 },
         { "lasts": "7d", "used": 52, "refillsInMinutes": 7320 },
@@ -13,7 +13,7 @@
         { "label": "Fable reset", "window": "Fable · 7d", "left": 1, "useByMinutes": 115200 }
       ]
     },
-    { "provider": "claude", "name": "Claude Studio", "email": "studio@acme.dev", "reason": "Subscription payment is past due" },
+    { "provider": "claude", "name": "Claude Studio", "advertised": "Acme Studio", "email": "studio@acme.dev", "reason": "Subscription payment is past due" },
     { "provider": "claude", "name": "Claude Side" },
     {
       "provider": "antigravity", "name": "Antigravity", "email": "edon.berisha@gmail.com", "picked": true, "tier": "AI Ultra 20x",
@@ -33,6 +33,6 @@
         { "scope": "Claude and GPT", "lasts": "7d", "used": 100, "refillsInMinutes": 6060 }
       ]
     },
-    { "provider": "codex", "name": "Codex", "email": "edon.berisha@acme.dev", "picked": true, "reason": "This account did not report subscription limits." }
+    { "provider": "codex", "name": "Codex", "advertised": "Edon Berisha", "email": "edon.berisha@acme.dev", "picked": true, "reason": "This account did not report subscription limits." }
   ]
 }

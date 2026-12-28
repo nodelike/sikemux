@@ -20,6 +20,7 @@ use super::{view_key, World};
 
 const HANDLER: &str = "sikemuxAnswer";
 const READY_HANDLER: &str = "sikemuxReady";
+const LOGIN_HANDLER: &str = "sikemuxLogin";
 const READY_SCRIPT: &str = "(() => { const h = window.webkit && window.webkit.messageHandlers && \
      window.webkit.messageHandlers.sikemuxReady; if (h) h.postMessage(1); })();";
 
@@ -38,6 +39,7 @@ const PAGE_POSTER: &str = "__sikemuxAnswer";
 thread_local! {
     static ANSWERS: RefCell<Option<Retained<Answers>>> = const { RefCell::new(None) };
     static READY: RefCell<Option<Retained<DocumentReady>>> = const { RefCell::new(None) };
+    static LOGIN: RefCell<Option<Retained<LoginMessage>>> = const { RefCell::new(None) };
     static WAITING: RefCell<HashMap<String, Waiting>> = RefCell::new(HashMap::new());
     /// WebKit tears a named world down once nothing holds it, and the element
     /// numbers the agent was given go with it.
@@ -148,6 +150,83 @@ fn ready_handler(mtm: MainThreadMarker) -> Retained<DocumentReady> {
     })
 }
 
+define_class!(
+    // SAFETY: a plain NSObject subclass that adds no dealloc and is only used on the
+    // main thread.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    struct LoginMessage;
+
+    // SAFETY: every NSObject subclass already conforms to NSObjectProtocol.
+    unsafe impl NSObjectProtocol for LoginMessage {}
+
+    // SAFETY: the method has the signature WebKit declares, and WebKit calls it on the
+    // main thread with the isolated helper world's login-capture message.
+    unsafe impl WKScriptMessageHandler for LoginMessage {
+        #[unsafe(method(userContentController:didReceiveScriptMessage:))]
+        fn received(&self, _controller: &WKUserContentController, message: &WKScriptMessage) {
+            // SAFETY: main thread, and WebKit keeps `message` alive for the call.
+            let (webview, body, frame_url, is_main_frame, is_private) = unsafe {
+                let Some(webview) = message.webView() else {
+                    return;
+                };
+                let body = message.body();
+                let Some(payload) = body.downcast_ref::<NSString>() else {
+                    return;
+                };
+                let frame = message.frameInfo();
+                let is_main_frame = frame.isMainFrame();
+                let req_url = frame
+                    .request()
+                    .URL()
+                    .and_then(|url| url.absoluteString())
+                    .map(|url| url.to_string())
+                    .unwrap_or_default();
+                let frame_url = if req_url.starts_with("https://") || req_url.starts_with("http://")
+                {
+                    req_url
+                } else {
+                    let origin = frame.securityOrigin();
+                    let proto = origin.protocol().to_string();
+                    let host = origin.host().to_string();
+                    if matches!(proto.as_str(), "https" | "http") && !host.is_empty() {
+                        format!("{proto}://{host}/")
+                    } else {
+                        req_url
+                    }
+                };
+                let is_private = !webview.configuration().websiteDataStore().isPersistent();
+                (
+                    webview,
+                    zeroize::Zeroizing::new(payload.to_string()),
+                    frame_url,
+                    is_main_frame,
+                    is_private,
+                )
+            };
+            if let Some(events) = super::events_for_view(&webview) {
+                events.login_message(frame_url, is_main_frame, is_private, body);
+            }
+        }
+    }
+);
+
+impl LoginMessage {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let handler = mtm.alloc::<LoginMessage>().set_ivars(());
+        // SAFETY: NSObject's `init` takes nothing and returns the object it was sent to.
+        unsafe { msg_send![super(handler), init] }
+    }
+}
+
+fn login_handler(mtm: MainThreadMarker) -> Retained<LoginMessage> {
+    LOGIN.with(|slot| {
+        slot.borrow_mut()
+            .get_or_insert_with(|| LoginMessage::new(mtm))
+            .clone()
+    })
+}
+
 fn helper_world(mtm: MainThreadMarker) -> Retained<WKContentWorld> {
     HELPER_WORLD.with(|slot| {
         slot.borrow_mut()
@@ -200,6 +279,15 @@ pub(super) fn listen(configuration: &WKWebViewConfiguration, mtm: MainThreadMark
                 &helper_world,
             );
         controller.addUserScript(&ready_script);
+        let login_script =
+            WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
+                WKUserScript::alloc(mtm),
+                &NSString::from_str(crate::LOGIN_SCRIPT),
+                WKUserScriptInjectionTime::AtDocumentStart,
+                false,
+                &helper_world,
+            );
+        controller.addUserScript(&login_script);
         let answers = answers(mtm);
         for world in [World::Page, World::Helper] {
             controller.addScriptMessageHandler_contentWorld_name(
@@ -213,6 +301,12 @@ pub(super) fn listen(configuration: &WKWebViewConfiguration, mtm: MainThreadMark
             ProtocolObject::from_ref(&*ready),
             &helper_world,
             &NSString::from_str(READY_HANDLER),
+        );
+        let login = login_handler(mtm);
+        controller.addScriptMessageHandler_contentWorld_name(
+            ProtocolObject::from_ref(&*login),
+            &helper_world,
+            &NSString::from_str(LOGIN_HANDLER),
         );
     }
 }

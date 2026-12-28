@@ -41,6 +41,8 @@ pub struct SeatFoldLink {
 #[serde(rename_all = "camelCase")]
 pub struct JoinOrgParams {
     pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

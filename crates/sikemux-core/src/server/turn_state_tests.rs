@@ -63,6 +63,10 @@ async fn a_turn_refused_for_its_account_keeps_its_remedies_while_the_agent_asks_
     let failed = turn.failed.expect("the refusal is kept");
     assert_eq!(failed.why, FailureKind::Payment);
     assert!(failed.can.contains(&Remedy::OtherAccount));
+
+    core.inbox().moved("agent");
+    let turn = now(&core, "agent").expect("the turn ended");
+    assert!(turn.failed.is_none(), "{turn:?}");
 }
 
 async fn trigger(core: &Arc<Core>, dir: &std::path::Path, params: Value) {

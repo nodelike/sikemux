@@ -64,7 +64,7 @@ pub struct Workbench {
     pub scope: crate::store::WindowScope,
     pub local_front: crate::store::LocalFront,
     /// Front optimistically applied locally while waiting for the core's `DeviceView` to confirm.
-    pub(crate) optimistic_front: Option<crate::fronts::Front>,
+    pub(crate) optimistic_front: Option<crate::fronts::OptimisticFront>,
     /// The window the tab in front is live in, when that is not this one.
     pub(crate) stage_elsewhere: Option<WindowId>,
     /// Until this window has first shown a tab.
@@ -131,6 +131,9 @@ pub struct Workbench {
     pub pin_move: Option<crate::drag::PinMove>,
     /// Where on the stage a chat being dragged would go.
     pub chat_aim: Option<crate::chat_drops::Aim>,
+    /// A tab being dragged along the top bar, and where it would land.
+    pub reorder: Option<crate::drag::Reorder>,
+    pub(crate) strip: crate::tabs::StripMotion,
     /// A chat of the agent rail being dragged, and the ghost that lives as long as its drag.
     pub chat_drag: Option<(WeakEntity<crate::drag::Ghost>, crate::drag::DraggedChat)>,
     /// The project or host in front, and the one in front before it.
@@ -526,6 +529,8 @@ impl Workbench {
             pin_move: None,
             chat_drag: None,
             chat_aim: None,
+            reorder: None,
+            strip: Default::default(),
             place: None,
             last_place: None,
             front_copy_noted: None,
@@ -888,16 +893,10 @@ impl Workbench {
         (self.reads.usage.iter()).find(|account| account.launcher == launcher)
     }
 
-    /// The most of any window of its plan the launcher's account has used.
-    pub fn usage_peak(&self, launcher: &str) -> Option<f64> {
-        let account = self.usage_of(launcher)?;
-        let usage = account.usage.as_ref()?;
-        let now = crate::ui::time::now_ms();
-        let stale = account.is_stale(now);
-        (usage.deciding())
-            .filter(|window| !(stale && window.is_past_reset(now)))
-            .map(|window| window.used_at(now))
-            .reduce(f64::max)
+    /// The most the launcher's account has used of any limit `model` counts against.
+    pub fn usage_peak(&self, launcher: &str, model: Option<&str>) -> Option<f64> {
+        self.usage_of(launcher)?
+            .used_for(model, crate::ui::time::now_ms())
     }
 
     /// Opens settings on `page`, as a link to one of them does.
@@ -948,8 +947,13 @@ impl Workbench {
         }
         let already_shown = self.strip().as_ref() == Some(&strip);
         if known {
-            self.pin_strip(self.chosen_host(), strip, tab);
-            self.optimistic_front = Some(wanted);
+            if same_as_core && !pending_front && self.store.read(cx).windows.len() <= 1 {
+                self.follow_core();
+                self.optimistic_front = None;
+            } else {
+                self.pin_strip(self.chosen_host(), strip, tab);
+                self.set_optimistic_front(wanted);
+            }
         }
         if (known && !already_shown) || force_front {
             self.view_rev = self.view_rev.wrapping_add(1);

@@ -15,7 +15,7 @@ exclude = ["patches/rustls-platform-verifier"]
 resolver = "2"
 
 [workspace.package]
-version = "0.6.9"
+version = "0.6.2"
 
 [workspace.dependencies]
 base64 = "0.22"
@@ -72,11 +72,8 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 
-# Keep sikemux-core at codegen-units = 1 so thin LTO does not duplicate async state machines
-# across 16 units; sikemux-gpui uses 4 to keep release runner builds parallel and within RAM.
-[profile.release.package.sikemux-gpui]
-codegen-units = 4
-strip = "symbols"
+# Keep both sikemux-core and sikemux-gpui at the inherited codegen-units = 1 so thin LTO
+# does not duplicate async state machines, serde visitors, and GPUI helpers across units.
 
 # Layout, input and drawing run every frame.
 [profile.release.package.gpui-pre]
@@ -119,8 +116,6 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.sikemux-grid]
 opt-level = 3
-[profile.release.package.sikemux-wire]
-opt-level = 3
 [profile.release.package.alacritty_terminal]
 opt-level = 3
 [profile.release.package.vte]
@@ -135,21 +130,11 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.memchr]
 opt-level = 3
-[profile.release.package.serde]
-opt-level = 3
-[profile.release.package.serde_core]
-opt-level = 3
 [profile.release.package.serde_json]
 opt-level = 3
 [profile.release.package.ryu]
 opt-level = 3
 [profile.release.package.zmij]
-opt-level = 3
-[profile.release.package.indexmap]
-opt-level = 3
-[profile.release.package.hashbrown]
-opt-level = 3
-[profile.release.package.tokio]
 opt-level = 3
 [profile.release.package.bytes]
 opt-level = 3
@@ -190,7 +175,20 @@ opt-level = 3
 [profile.release.package.crossbeam-utils]
 opt-level = 3
 
-# Git, SQLite, diffs and syntax highlighting stay at "s" (fast without C/loop-unroll bloat).
+# Git, SQLite, diffs, syntax highlighting, and heavily monomorphized generic/async
+# crates stay at "s" (fast without O3 loop-unroll and monomorphization bloat).
+[profile.release.package.tokio]
+opt-level = "s"
+[profile.release.package.serde]
+opt-level = "s"
+[profile.release.package.serde_core]
+opt-level = "s"
+[profile.release.package.hashbrown]
+opt-level = "s"
+[profile.release.package.indexmap]
+opt-level = "s"
+[profile.release.package.sikemux-wire]
+opt-level = "s"
 [profile.release.package.sikemux-git]
 opt-level = "s"
 [profile.release.package.git2]

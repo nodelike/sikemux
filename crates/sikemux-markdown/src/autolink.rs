@@ -29,6 +29,11 @@ fn may_follow(text: &str, at: usize) -> bool {
     }
 }
 
+/// The end of an address hidden as `ab•••c@d.dev`, which nobody can write to.
+fn is_masked(text: &str, at: usize) -> bool {
+    text.get(..at).is_some_and(|before| before.ends_with("••"))
+}
+
 fn next_boundary(text: &str, at: usize) -> usize {
     text.get(at..)
         .and_then(|rest| rest.chars().next())
@@ -129,7 +134,10 @@ fn web_address(text: &str, at: usize) -> Option<Found> {
 }
 
 fn mail_address(text: &str, at: usize) -> Option<Found> {
-    if !may_follow(text, at) || text.get(..at).is_some_and(|before| before.ends_with('/')) {
+    if !may_follow(text, at)
+        || is_masked(text, at)
+        || text.get(..at).is_some_and(|before| before.ends_with('/'))
+    {
         return None;
     }
     let local_len = run_len(text, at, |byte| {
@@ -312,7 +320,9 @@ fn found(text: &str, at: usize, end: usize, prefix: &str) -> Option<Found> {
 }
 
 fn read_email(text: &str, at: usize) -> Option<Found> {
-    if char_before(text, at).is_some_and(|previous| previous == '/' || is_atext(previous)) {
+    if is_masked(text, at)
+        || char_before(text, at).is_some_and(|previous| previous == '/' || is_atext(previous))
+    {
         return None;
     }
     let local = run_len(text, at, |byte| is_atext(byte as char));

@@ -9,7 +9,8 @@ use serde_json::json;
 use sikemux_calls::vault::{
     VaultApprovalAnswerParams, VaultApprovalsParams, VaultAuditEntry, VaultAuditLogParams,
     VaultAuditStatus, VaultCategory, VaultDeliveryMode, VaultDocumentInput, VaultFieldInput,
-    VaultFieldKind, VaultGetParams, VaultListParams, VaultRequestCancelParams,
+    VaultFieldKind, VaultGetParams, VaultListParams, VaultLoginAction, VaultLoginMatchParams,
+    VaultLoginUpdateParams, VaultNeverSetParams, VaultRequestCancelParams,
     VaultRequestSubmitParams, VaultRequestsParams, VaultResolveBrowserParams, VaultResolvedBrowser,
     VaultScope, VaultSource, VaultUpsertParams,
 };
@@ -17,14 +18,15 @@ use sikemux_process::sync::Locked;
 use sikemux_wire::protocol::BuildIdentity;
 
 use super::crypto::{
-    generate_totp, open, parse_op_ref, parse_vault_ref, random_key, seal, ParsedOpRef,
-    ParsedVaultRef,
+    candidate_domain_matches, domain_matches, generate_totp, normalize_domain, open, parse_op_ref,
+    parse_vault_ref, random_key, registrable_domain, seal, ParsedOpRef, ParsedVaultRef,
 };
 use super::store::VaultStore;
 use super::tools::fill_browser_method;
 use super::{
-    answer_approval, approvals, audit_log, cancel_request, delete, get, list, requests,
-    resolve_for_browser, submit_request, tool_list, tool_request, upsert,
+    answer_approval, approvals, audit_log, cancel_request, delete, get, list, login_match,
+    login_update, never_list, never_set, requests, resolve_for_browser, submit_request, tool_list,
+    tool_read, tool_request, upsert,
 };
 use crate::cli::protocol::HarnessRequest;
 use crate::server::access::Peer;
@@ -77,6 +79,7 @@ fn encrypted_round_trip_for_details_secrets_payments_and_documents() {
                 ],
                 document: None,
                 subtitle: None,
+                agent_readable: None,
             },
             "person",
         )
@@ -121,6 +124,7 @@ fn encrypted_round_trip_for_details_secrets_payments_and_documents() {
                 ],
                 document: None,
                 subtitle: None,
+                agent_readable: None,
             },
             "person",
         )
@@ -184,6 +188,7 @@ fn encrypted_round_trip_for_details_secrets_payments_and_documents() {
                 ],
                 document: None,
                 subtitle: None,
+                agent_readable: None,
             },
             "person",
         )
@@ -209,6 +214,7 @@ fn encrypted_round_trip_for_details_secrets_payments_and_documents() {
                     data_base64: Some(BASE64_STANDARD.encode(pdf_bytes)),
                 }),
                 subtitle: None,
+                agent_readable: None,
             },
             "person",
         )
@@ -370,6 +376,7 @@ async fn vault_list_and_vault_request_never_leak_plaintext() {
             }],
             document: None,
             subtitle: None,
+            agent_readable: None,
         },
     )
     .expect("upsert");
@@ -404,6 +411,7 @@ async fn vault_list_and_vault_request_never_leak_plaintext() {
             ],
             document: None,
             subtitle: None,
+            agent_readable: None,
         },
     )
     .expect("upsert card");
@@ -504,6 +512,7 @@ async fn vault_list_and_vault_request_never_leak_plaintext() {
             ],
             document: None,
             ephemeral: false,
+            agent_readable: None,
         },
     )
     .await
@@ -633,6 +642,7 @@ async fn only_payment_blind_fills_wait_for_approval() {
             ],
             document: None,
             subtitle: None,
+            agent_readable: None,
         },
     )
     .expect("upsert secret");
@@ -668,20 +678,20 @@ async fn only_payment_blind_fills_wait_for_approval() {
         }
     }
 
-    let totp_resolved = resolve_for_browser(
+    let totp_same_site = resolve_for_browser(
         &core,
         VaultResolveBrowserParams {
             agent_id: "agent-1".into(),
             reference: format!("vault:{}.totp", secret.id),
-            domain: "other.example".into(),
+            domain: "auth.cloud.example".into(),
             tool: "browser.type".into(),
             for_upload: false,
         },
     )
     .await
-    .expect("totp fill outside the bound sites without a prompt");
+    .expect("totp fill on same registrable domain resolves without a prompt");
     assert!(approvals(&core, VaultApprovalsParams::default()).is_empty());
-    match totp_resolved {
+    match totp_same_site {
         VaultResolvedBrowser::Text {
             value, sensitive, ..
         } => {
@@ -693,6 +703,24 @@ async fn only_payment_blind_fills_wait_for_approval() {
             panic!("expected text payload")
         }
     }
+
+    // Gap #4: filling a domain-restricted entry on an unrelated site MUST be refused.
+    let cross_domain_err = resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-1".into(),
+            reference: format!("vault:{}.totp", secret.id),
+            domain: "other.example".into(),
+            tool: "browser.type".into(),
+            for_upload: false,
+        },
+    )
+    .await
+    .expect_err("restricted entry must be refused on unrelated domain");
+    assert!(
+        cross_domain_err.message.contains("restricted to"),
+        "unexpected error: {cross_domain_err}"
+    );
 
     // 2. Payment card ALWAYS triggers approval (and requires biometric) on EVERY fill!
     let card = upsert(
@@ -725,6 +753,7 @@ async fn only_payment_blind_fills_wait_for_approval() {
             ],
             document: None,
             subtitle: None,
+            agent_readable: None,
         },
     )
     .expect("upsert card");
@@ -887,6 +916,7 @@ fn domain_matching_and_field_sensitivity_avoid_false_misses_and_redactions() {
                 ],
                 document: None,
                 subtitle: None,
+                agent_readable: None,
             },
             "person",
         )
@@ -994,6 +1024,7 @@ async fn prefilled_document_and_details_vault_request_with_security_guards() {
                 data_base64: Some(BASE64_STANDARD.encode(b"%PDF-1.4\nOLD\n%%EOF")),
             }),
             subtitle: None,
+            agent_readable: None,
         },
     )
     .expect("seed existing");
@@ -1075,6 +1106,7 @@ async fn prefilled_document_and_details_vault_request_with_security_guards() {
             }],
             document: None,
             ephemeral: false,
+            agent_readable: None,
         },
     )
     .await
@@ -1489,6 +1521,7 @@ async fn whole_entry_secrets_credentials_fill_without_approval_and_include_basic
             ],
             document: None,
             subtitle: None,
+            agent_readable: None,
         },
     )
     .expect("upsert secret");
@@ -1535,11 +1568,11 @@ async fn whole_entry_secrets_credentials_fill_without_approval_and_include_basic
         },
     )
     .await
-    .expect("credentials fill outside the bound sites without a prompt");
-    assert!(matches!(
-        elsewhere,
-        VaultResolvedBrowser::Credentials { .. }
-    ));
+    .expect_err("credentials fill outside bound domains must be denied");
+    assert!(
+        elsewhere.message.contains("restricted to"),
+        "unexpected error: {elsewhere}"
+    );
     assert!(approvals(&core, VaultApprovalsParams::default()).is_empty());
 }
 
@@ -1584,6 +1617,7 @@ async fn document_entry_text_fields_blind_fill_and_bare_ref_uploads() {
                 data_base64: Some(BASE64_STANDARD.encode(passport_bytes)),
             }),
             subtitle: None,
+            agent_readable: None,
         },
     )
     .expect("upsert passport");
@@ -1856,6 +1890,7 @@ async fn timed_out_vault_approval_and_requests_queue_wakeup_instead_of_dropping(
             }],
             document: None,
             subtitle: None,
+            agent_readable: None,
         },
     )
     .expect("upsert card");
@@ -1991,6 +2026,7 @@ async fn retrying_fill_reuses_open_timed_out_approval_without_duplicates() {
             }],
             document: None,
             subtitle: None,
+            agent_readable: None,
         },
     )
     .expect("upsert card");
@@ -2083,4 +2119,1716 @@ async fn retrying_fill_reuses_open_timed_out_approval_without_duplicates() {
         .expect("join retry task")
         .expect("retry resolved inline");
     assert!(matches!(resolved, VaultResolvedBrowser::Text { .. }));
+}
+
+#[test]
+fn psl_registrable_domain_covers_icann_private_wildcards_exceptions_and_idn() {
+    use super::crypto::candidate_domain_matches;
+    use super::psl::registrable_domain;
+
+    // Standard & multi-label ICANN suffixes.
+    assert_eq!(
+        registrable_domain("app.example.com").as_deref(),
+        Some("example.com")
+    );
+    assert_eq!(
+        registrable_domain("login.bbc.co.uk").as_deref(),
+        Some("bbc.co.uk")
+    );
+    assert_eq!(
+        registrable_domain("a.portal.service.gov.uk").as_deref(),
+        Some("portal.service.gov.uk")
+    );
+    assert_eq!(registrable_domain("service.gov.uk"), None);
+    assert_eq!(
+        registrable_domain("portal.gov.uk").as_deref(),
+        Some("portal.gov.uk")
+    );
+    assert_eq!(
+        registrable_domain("sub.acme.com.au").as_deref(),
+        Some("acme.com.au")
+    );
+
+    // Wildcard (`*.ck`) and exception (`!www.ck`) rules in Mozilla PSL.
+    assert_eq!(registrable_domain("www.ck").as_deref(), Some("www.ck"));
+    assert_eq!(registrable_domain("sub.www.ck").as_deref(), Some("www.ck"));
+    assert_eq!(
+        registrable_domain("foo.bar.ck").as_deref(),
+        Some("foo.bar.ck")
+    );
+    assert_eq!(
+        registrable_domain("a.foo.bar.ck").as_deref(),
+        Some("foo.bar.ck")
+    );
+    assert_eq!(registrable_domain("bar.ck"), None);
+
+    // Private multi-tenant hosting suffixes MUST isolate tenants.
+    assert_eq!(
+        registrable_domain("alice.github.io").as_deref(),
+        Some("alice.github.io")
+    );
+    assert_eq!(
+        registrable_domain("bob.github.io").as_deref(),
+        Some("bob.github.io")
+    );
+    assert!(!candidate_domain_matches(
+        "alice.github.io",
+        "bob.github.io"
+    ));
+    assert!(candidate_domain_matches(
+        "docs.alice.github.io",
+        "alice.github.io"
+    ));
+
+    assert!(!candidate_domain_matches(
+        "shop-a.myshopify.com",
+        "shop-b.myshopify.com"
+    ));
+    assert!(!candidate_domain_matches(
+        "bucket-a.s3.us-east-1.amazonaws.com",
+        "bucket-b.s3.us-east-1.amazonaws.com"
+    ));
+    assert!(!candidate_domain_matches(
+        "proj-a.pages.dev",
+        "proj-b.pages.dev"
+    ));
+    assert!(!candidate_domain_matches(
+        "app-a.appspot.com",
+        "app-b.appspot.com"
+    ));
+
+    // Bare public suffixes have no registrable domain.
+    assert_eq!(registrable_domain("com"), None);
+    assert_eq!(registrable_domain("co.uk"), None);
+    assert_eq!(registrable_domain("github.io"), None);
+    assert_eq!(registrable_domain("myshopify.com"), None);
+
+    // IDN punycode normalization, IPv4, localhost.
+    assert_eq!(
+        registrable_domain("sub.bücher.de").as_deref(),
+        Some("xn--bcher-kva.de")
+    );
+    assert_eq!(
+        registrable_domain("127.0.0.1").as_deref(),
+        Some("127.0.0.1")
+    );
+    assert_eq!(
+        registrable_domain("localhost").as_deref(),
+        Some("localhost")
+    );
+}
+
+#[tokio::test]
+async fn gap4_blind_fill_enforces_domains_allowlist_and_psl_isolation() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core = test_core(Some(dir.path()));
+
+    let restricted = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Tenant A".into(),
+            category: VaultCategory::Secrets,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec!["tenant-a.github.io".into()],
+            fields: vec![
+                VaultFieldInput {
+                    key: "username".into(),
+                    label: "Username".into(),
+                    kind: VaultFieldKind::Text,
+                    sensitive: false,
+                    value: Some("alice".into()),
+                    op_ref: None,
+                },
+                VaultFieldInput {
+                    key: "password".into(),
+                    label: "Password".into(),
+                    kind: VaultFieldKind::Secret,
+                    sensitive: true,
+                    value: Some("tenant-a-secret".into()),
+                    op_ref: None,
+                },
+            ],
+            document: None,
+            subtitle: None,
+            agent_readable: None,
+        },
+    )
+    .expect("upsert restricted");
+
+    // Matching host & subdomain succeed (both text field and HTTP auth credentials).
+    assert!(resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-1".into(),
+            reference: format!("vault:{}.password", restricted.id),
+            domain: "https://sub.tenant-a.github.io/login".into(),
+            tool: "browser.type".into(),
+            for_upload: false,
+        },
+    )
+    .await
+    .is_ok());
+
+    assert!(resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-1".into(),
+            reference: format!("vault:{}", restricted.id),
+            domain: "https://tenant-a.github.io/protected".into(),
+            tool: "browser.dialog".into(),
+            for_upload: false,
+        },
+    )
+    .await
+    .is_ok());
+
+    // Different tenant on PSL private suffix MUST be denied (both text and credentials).
+    let err = resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-1".into(),
+            reference: format!("vault:{}.password", restricted.id),
+            domain: "https://tenant-b.github.io/login".into(),
+            tool: "browser.type".into(),
+            for_upload: false,
+        },
+    )
+    .await
+    .expect_err("different github.io tenant must be denied");
+    assert!(err.to_string().contains("restricted to"));
+
+    let cred_err = resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-1".into(),
+            reference: format!("vault:{}", restricted.id),
+            domain: "https://evil.example/auth".into(),
+            tool: "browser.dialog".into(),
+            for_upload: false,
+        },
+    )
+    .await
+    .expect_err("credentials fill on wrong domain must be denied");
+    assert!(cred_err.to_string().contains("restricted to"));
+
+    // Empty page domain MUST be denied for a domain-restricted entry.
+    let empty_err = resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-1".into(),
+            reference: format!("vault:{}.password", restricted.id),
+            domain: String::new(),
+            tool: "browser.type".into(),
+            for_upload: false,
+        },
+    )
+    .await
+    .expect_err("empty domain must be denied for restricted entry");
+    assert!(empty_err.to_string().contains("restricted to"));
+
+    // Audit log recorded Denied entries.
+    let logs = audit_log(
+        &core,
+        VaultAuditLogParams {
+            entry_id: Some(restricted.id.clone()),
+            limit: Some(20),
+        },
+    )
+    .expect("audit_log");
+    assert!(
+        logs.iter()
+            .filter(|row| row.status == VaultAuditStatus::Denied)
+            .count()
+            >= 3
+    );
+
+    // Domain-restricted document upload also enforces domains.
+    let doc = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Gov Cert".into(),
+            category: VaultCategory::Documents,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec!["portal.service.gov.uk".into()],
+            fields: vec![],
+            document: Some(VaultDocumentInput {
+                filename: "cert.pdf".into(),
+                mime_type: Some("application/pdf".into()),
+                source_path: None,
+                data_base64: Some(BASE64_STANDARD.encode(b"%PDF-1.4 test")),
+            }),
+            subtitle: None,
+            agent_readable: None,
+        },
+    )
+    .expect("upsert doc");
+    assert!(resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-1".into(),
+            reference: format!("vault:{}", doc.id),
+            domain: "https://other.gov.uk/upload".into(),
+            tool: "browser.upload".into(),
+            for_upload: true,
+        },
+    )
+    .await
+    .is_err());
+
+    // Entries with empty domains keep working everywhere.
+    let unbound = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Global Key".into(),
+            category: VaultCategory::Secrets,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec![],
+            fields: vec![VaultFieldInput {
+                key: "password".into(),
+                label: "Password".into(),
+                kind: VaultFieldKind::Secret,
+                sensitive: true,
+                value: Some("unbound-secret".into()),
+                op_ref: None,
+            }],
+            document: None,
+            subtitle: None,
+            agent_readable: None,
+        },
+    )
+    .expect("upsert unbound");
+    assert!(resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-1".into(),
+            reference: format!("vault:{}.password", unbound.id),
+            domain: "https://anywhere.example/form".into(),
+            tool: "browser.type".into(),
+            for_upload: false,
+        },
+    )
+    .await
+    .is_ok());
+}
+
+#[test]
+fn gap2_redaction_tokens_cover_url_form_json_and_html_variants() {
+    use super::crypto::redaction_tokens;
+
+    let tokens = redaction_tokens(r#"p&ss+w"rd <1>\ok"#, VaultFieldKind::Secret);
+    assert!(tokens.iter().any(|t| t == r#"p&ss+w"rd <1>\ok"#));
+    // URL percent-encoded (uppercase & lowercase).
+    assert!(tokens
+        .iter()
+        .any(|t| t.contains("%26") && t.contains("%2B")));
+    assert!(tokens
+        .iter()
+        .any(|t| t.contains("%26") && t.contains("%2b")));
+    // Form-urlencoded (+ for space, %2B for literal +).
+    assert!(tokens
+        .iter()
+        .any(|t| t.contains("%26") && t.contains("+%3C1%3E")));
+    // JSON-escaped quotes/backslash + unicode-escaped \u0026 / \u003c / \u003e.
+    assert!(tokens
+        .iter()
+        .any(|t| t.contains(r#"\""#) && t.contains(r#"\\"#)));
+    assert!(tokens
+        .iter()
+        .any(|t| t.contains(r"\u0026") && t.contains(r"\u003c")));
+    // HTML entities.
+    assert!(tokens
+        .iter()
+        .any(|t| t.contains("&amp;") && t.contains("&lt;") && t.contains("&quot;")));
+}
+
+#[test]
+fn save_login_matching_update_never_list_and_debug_redaction() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core = test_core(Some(dir.path()));
+
+    // Custom Debug on login params must never reveal password/username.
+    let match_params = VaultLoginMatchParams {
+        site: "app.northwind.example".into(),
+        username: "alice@northwind.example".into(),
+        password: Some("SuperSecretPassword!".into()),
+    };
+    let dbg_match = format!("{match_params:?}");
+    assert!(!dbg_match.contains("SuperSecretPassword!"));
+    assert!(!dbg_match.contains("alice@northwind.example"));
+
+    let upd_params = VaultLoginUpdateParams {
+        id: "vlt_123".into(),
+        password: "NewSecretPassword!".into(),
+    };
+    assert!(!format!("{upd_params:?}").contains("NewSecretPassword!"));
+
+    // 1. Empty vault -> SaveNew.
+    let res = login_match(&core, match_params.clone()).expect("login_match");
+    assert_eq!(res.action, VaultLoginAction::SaveNew);
+    assert!(res.matches.is_empty());
+
+    // 2. Entry with empty domains MUST be excluded so every site doesn't look linked.
+    let _unbound = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Unbound".into(),
+            category: VaultCategory::Secrets,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec![],
+            fields: vec![
+                VaultFieldInput {
+                    key: "username".into(),
+                    label: "Username".into(),
+                    kind: VaultFieldKind::Text,
+                    sensitive: false,
+                    value: Some("alice@northwind.example".into()),
+                    op_ref: None,
+                },
+                VaultFieldInput {
+                    key: "secret".into(),
+                    label: "Password".into(),
+                    kind: VaultFieldKind::Secret,
+                    sensitive: true,
+                    value: Some("SuperSecretPassword!".into()),
+                    op_ref: None,
+                },
+            ],
+            document: None,
+            subtitle: None,
+            agent_readable: None,
+        },
+    )
+    .expect("upsert unbound");
+    let res_still_new = login_match(&core, match_params.clone()).expect("login_match");
+    assert_eq!(res_still_new.action, VaultLoginAction::SaveNew);
+
+    // 3. Bound Sikemux entry on registrable domain `northwind.example` with same password -> Linked.
+    let saved = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Northwind Prod".into(),
+            category: VaultCategory::Secrets,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: Some(VaultDeliveryMode::BlindFill),
+            domains: vec!["northwind.example".into()],
+            fields: vec![
+                VaultFieldInput {
+                    key: "username".into(),
+                    label: "Username".into(),
+                    kind: VaultFieldKind::Text,
+                    sensitive: false,
+                    value: Some("alice@northwind.example".into()),
+                    op_ref: None,
+                },
+                VaultFieldInput {
+                    key: "secret".into(),
+                    label: "Password".into(),
+                    kind: VaultFieldKind::Secret,
+                    sensitive: true,
+                    value: Some("SuperSecretPassword!".into()),
+                    op_ref: None,
+                },
+                VaultFieldInput {
+                    key: "totp".into(),
+                    label: "2FA".into(),
+                    kind: VaultFieldKind::Totp,
+                    sensitive: true,
+                    value: Some("JBSWY3DPEHPK3PXP".into()),
+                    op_ref: None,
+                },
+            ],
+            document: None,
+            subtitle: None,
+            agent_readable: None,
+        },
+    )
+    .expect("upsert saved");
+
+    let linked = login_match(&core, match_params.clone()).expect("linked");
+    assert_eq!(linked.action, VaultLoginAction::Linked);
+    assert_eq!(linked.matches.len(), 1);
+    assert_eq!(linked.matches[0].password_differs, Some(false));
+    assert!(!linked.matches[0].read_only);
+
+    // 4. Changed password -> Update.
+    let changed = login_match(
+        &core,
+        VaultLoginMatchParams {
+            site: "app.northwind.example".into(),
+            username: "alice@northwind.example".into(),
+            password: Some("RotatedPassword#2".into()),
+        },
+    )
+    .expect("update");
+    assert_eq!(changed.action, VaultLoginAction::Update);
+    assert_eq!(changed.matches[0].password_differs, Some(true));
+    assert!(changed.password_differs);
+
+    // 5. vaultLoginUpdate changes ONLY password, preserving title, domains, username, totp, delivery_mode.
+    let updated = login_update(
+        &core,
+        VaultLoginUpdateParams {
+            id: saved.id.clone(),
+            password: "RotatedPassword#2".into(),
+        },
+    )
+    .expect("login_update");
+    assert_eq!(updated.title, "Northwind Prod");
+    assert_eq!(updated.domains, vec!["northwind.example".to_owned()]);
+    assert_eq!(updated.delivery_mode, VaultDeliveryMode::BlindFill);
+    assert_eq!(updated.fields.len(), 3);
+
+    let after_update = login_match(
+        &core,
+        VaultLoginMatchParams {
+            site: "app.northwind.example".into(),
+            username: "alice@northwind.example".into(),
+            password: Some("RotatedPassword#2".into()),
+        },
+    )
+    .expect("after update");
+    assert_eq!(after_update.action, VaultLoginAction::Linked);
+
+    // 6. 1Password entry counts as Linked (read-only), never Update, and login_update refuses it.
+    let op_entry = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "1P Widget".into(),
+            category: VaultCategory::Secrets,
+            scope: VaultScope::Personal,
+            source: VaultSource::OnePassword {
+                reference: "op://Private/Widget/password".into(),
+            },
+            delivery_mode: None,
+            domains: vec!["widget.example".into()],
+            fields: vec![
+                VaultFieldInput {
+                    key: "username".into(),
+                    label: "Username".into(),
+                    kind: VaultFieldKind::Text,
+                    sensitive: false,
+                    value: Some("bob@widget.example".into()),
+                    op_ref: None,
+                },
+                VaultFieldInput {
+                    key: "password".into(),
+                    label: "Password".into(),
+                    kind: VaultFieldKind::Secret,
+                    sensitive: true,
+                    value: None,
+                    op_ref: Some("op://Private/Widget/password".into()),
+                },
+            ],
+            document: None,
+            subtitle: None,
+            agent_readable: None,
+        },
+    )
+    .expect("upsert 1p");
+    let op_match = login_match(
+        &core,
+        VaultLoginMatchParams {
+            site: "app.widget.example".into(),
+            username: "bob@widget.example".into(),
+            password: Some("different-pw".into()),
+        },
+    )
+    .expect("op match");
+    assert_eq!(op_match.action, VaultLoginAction::Linked);
+    assert!(op_match.matches[0].read_only);
+    assert!(login_update(
+        &core,
+        VaultLoginUpdateParams {
+            id: op_entry.id.clone(),
+            password: "attempt-overwrite".into(),
+        },
+    )
+    .is_err());
+
+    // 7. Never-for-this-site blocks exact host only & persists in encrypted entries.enc.
+    let list = never_set(
+        &core,
+        VaultNeverSetParams {
+            site: "https://Billing.Northwind.Example/login".into(),
+            never: true,
+        },
+    )
+    .expect("never_set add");
+    assert_eq!(list, vec!["billing.northwind.example".to_owned()]);
+    assert_eq!(never_list(&core).expect("never_list"), list);
+
+    let blocked_res = login_match(
+        &core,
+        VaultLoginMatchParams {
+            site: "billing.northwind.example".into(),
+            username: "alice@northwind.example".into(),
+            password: Some("RotatedPassword#3".into()),
+        },
+    )
+    .expect("blocked");
+    assert_eq!(blocked_res.action, VaultLoginAction::Never);
+
+    // Sibling host `app.northwind.example` is NOT blocked!
+    let sibling_res = login_match(
+        &core,
+        VaultLoginMatchParams {
+            site: "app.northwind.example".into(),
+            username: "alice@northwind.example".into(),
+            password: Some("RotatedPassword#3".into()),
+        },
+    )
+    .expect("sibling");
+    assert_eq!(sibling_res.action, VaultLoginAction::Update);
+
+    // Removing from Never list restores matching.
+    let cleared = never_set(
+        &core,
+        VaultNeverSetParams {
+            site: "billing.northwind.example".into(),
+            never: false,
+        },
+    )
+    .expect("never_set remove");
+    assert!(cleared.is_empty());
+
+    // Never list persists across VaultStore reloads in encrypted entries.enc.
+    let persist_dir = tempfile::tempdir().expect("persist tempdir");
+    let persist_key = random_key().expect("persist key");
+    {
+        let mut store = VaultStore::new(Some(persist_dir.path()), Some(persist_key));
+        let sites = store
+            .never_set("https://Billing.Northwind.Example/sign-in", true)
+            .expect("persist never site");
+        assert_eq!(sites, vec!["billing.northwind.example".to_owned()]);
+    }
+    {
+        let mut reloaded = VaultStore::new(Some(persist_dir.path()), Some(persist_key));
+        assert_eq!(
+            reloaded.never_list().expect("reloaded never_list"),
+            vec!["billing.northwind.example".to_owned()]
+        );
+    }
+}
+
+#[test]
+fn p0_3_normalize_domain_preserves_host_port_ipv6_idn_and_never_downgrades() {
+    assert_eq!(normalize_domain("localhost:3000"), "localhost");
+    assert_eq!(normalize_domain("app.example.com:8443"), "app.example.com");
+    assert_eq!(
+        normalize_domain("app.example.com:8443/login?next=/home"),
+        "app.example.com"
+    );
+    assert_eq!(normalize_domain("::1"), "::1");
+    assert_eq!(normalize_domain("[::1]:3000"), "::1");
+    assert_eq!(normalize_domain("https://[::1]:3000/login"), "::1");
+    assert_eq!(normalize_domain("2001:db8::1"), "2001:db8::1");
+    assert_eq!(normalize_domain("bücher.de"), "xn--bcher-kva.de");
+    assert_eq!(
+        normalize_domain("https://bücher.de/login"),
+        "xn--bcher-kva.de"
+    );
+    assert_eq!(normalize_domain("*.bücher.de"), "*.xn--bcher-kva.de");
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core = test_core(Some(dir.path()));
+
+    // Upserting with `localhost:3000` must persist `["localhost"]`, NEVER `[]`!
+    let saved = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Local Dev".into(),
+            category: VaultCategory::Secrets,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec!["localhost:3000".into()],
+            fields: vec![VaultFieldInput {
+                key: "password".into(),
+                label: "Password".into(),
+                kind: VaultFieldKind::Secret,
+                sensitive: true,
+                value: Some("local-dev-secret".into()),
+                op_ref: None,
+            }],
+            document: None,
+            subtitle: None,
+            agent_readable: None,
+        },
+    )
+    .expect("upsert localhost:3000");
+    assert_eq!(saved.domains, vec!["localhost".to_owned()]);
+
+    // Must refuse blind-fill on an unrelated domain!
+    let rt = tokio::runtime::Runtime::new().expect("rt");
+    let refused = rt.block_on(resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-1".into(),
+            reference: format!("vault:{}.password", saved.id),
+            domain: "https://evil.example/login".into(),
+            tool: "browser.type".into(),
+            for_upload: false,
+        },
+    ));
+    let err = refused.expect_err("localhost:3000 entry must not fill on evil.example");
+    assert!(err.message.contains("restricted to"));
+
+    // Invalid non-empty domain must fail rather than silently dropping to unrestricted `[]`.
+    let invalid = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Broken Domain".into(),
+            category: VaultCategory::Secrets,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec!["not a valid host :::".into()],
+            fields: vec![VaultFieldInput {
+                key: "password".into(),
+                label: "Password".into(),
+                kind: VaultFieldKind::Secret,
+                sensitive: true,
+                value: Some("secret".into()),
+                op_ref: None,
+            }],
+            document: None,
+            subtitle: None,
+            agent_readable: None,
+        },
+    );
+    assert!(
+        invalid.is_err(),
+        "invalid domain must error instead of downgrading to unrestricted"
+    );
+
+    // Schemeless IDN never_set matches HTTPS IDN login_match identically.
+    let never = never_set(
+        &core,
+        VaultNeverSetParams {
+            site: "bücher.de".into(),
+            never: true,
+        },
+    )
+    .expect("never_set IDN");
+    assert_eq!(never, vec!["xn--bcher-kva.de".to_owned()]);
+    let matched = login_match(
+        &core,
+        VaultLoginMatchParams {
+            site: "https://bücher.de/login".into(),
+            username: "reader@bücher.de".into(),
+            password: Some("book-secret".into()),
+        },
+    )
+    .expect("login_match IDN");
+    assert_eq!(matched.action, VaultLoginAction::Never);
+}
+
+#[test]
+fn p1_4_wildcard_public_suffix_rejected_and_www_public_suffix_preserved() {
+    // Wildcards over bare public suffixes must NEVER match arbitrary sites/tenants.
+    assert!(!domain_matches("*.github.io", "evil.github.io"));
+    assert!(!domain_matches("*.github.io", "github.io"));
+    assert!(!candidate_domain_matches("*.github.io", "evil.github.io"));
+    assert!(!domain_matches("*.com", "attacker.com"));
+    assert!(!domain_matches("*.co.uk", "bank.co.uk"));
+    assert!(!domain_matches("*.vercel.app", "tenant-b.vercel.app"));
+    assert!(!domain_matches("*.127.0.0.1", "127.0.0.1"));
+
+    // Wildcards over valid registrable domains still work.
+    assert!(domain_matches("*.example.com", "app.example.com"));
+    assert!(domain_matches("*.acme.github.io", "docs.acme.github.io"));
+
+    // `strip_www` must NOT strip `www.` when the remainder is a bare public suffix.
+    assert_eq!(normalize_domain("www.co.uk"), "www.co.uk");
+    assert_eq!(
+        registrable_domain("www.co.uk").as_deref(),
+        Some("www.co.uk")
+    );
+    assert_eq!(normalize_domain("www.github.io"), "www.github.io");
+    assert_eq!(
+        registrable_domain("www.github.io").as_deref(),
+        Some("www.github.io")
+    );
+    assert_eq!(normalize_domain("www.example.com"), "example.com");
+    assert_eq!(
+        registrable_domain("www.example.com").as_deref(),
+        Some("example.com")
+    );
+}
+
+#[test]
+fn blind_fill_resolve_marks_personal_vault_taint_in_production_path() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core = test_core(Some(dir.path()));
+    let saved = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Billing Portal".into(),
+            category: VaultCategory::Secrets,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: Some(VaultDeliveryMode::BlindFill),
+            domains: vec!["billing.vendor.example".into()],
+            fields: vec![VaultFieldInput {
+                key: "password".into(),
+                label: "Password".into(),
+                kind: VaultFieldKind::Secret,
+                sensitive: true,
+                value: Some("super-secret-billing-pass".into()),
+                op_ref: None,
+            }],
+            document: None,
+            subtitle: None,
+            agent_readable: None,
+        },
+    )
+    .expect("upsert billing portal");
+
+    assert!(
+        !core
+            .space()
+            .taint()
+            .state("agent-vault-taint")
+            .read_personal_vault,
+        "fresh agent must not start with read_personal_vault"
+    );
+
+    let rt = tokio::runtime::Runtime::new().expect("rt");
+    let resolved = rt
+        .block_on(resolve_for_browser(
+            &core,
+            VaultResolveBrowserParams {
+                agent_id: "agent-vault-taint".into(),
+                reference: format!("vault:{}.password", saved.id),
+                domain: "https://billing.vendor.example/login".into(),
+                tool: "browser.type".into(),
+                for_upload: false,
+            },
+        ))
+        .expect("blind fill on matching domain must succeed");
+    match resolved {
+        VaultResolvedBrowser::Text { value, .. } => {
+            assert_eq!(value, "super-secret-billing-pass");
+        }
+        other => panic!("expected Text resolution, got {other:?}"),
+    }
+
+    let snap = core.space().taint().state("agent-vault-taint");
+    assert!(
+        snap.read_personal_vault,
+        "resolve_for_browser must mark read_personal_vault on the session taint state"
+    );
+    assert!(snap
+        .private_sources
+        .contains(&format!("vault:{}", saved.id)));
+}
+
+#[tokio::test]
+async fn agent_readable_document_tier_enforces_opt_in_and_strictly_blocks_secrets_and_forgery() {
+    use sikemux_pages::office::{write_docx, DocxSection, DocxWriteRequest};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core = test_core(Some(dir.path()));
+    let project = dir.path().to_string_lossy().into_owned();
+
+    // Create a real DOCX flight itinerary to attach.
+    let docx_path = dir.path().join("flight-itinerary.docx");
+    write_docx(
+        &docx_path,
+        &DocxWriteRequest {
+            title: Some("BLR to SFO Itinerary".into()),
+            subtitle: None,
+            author: None,
+            markdown: None,
+            sections: vec![DocxSection::Paragraph {
+                text: "Passenger: Kishore | PNR: XK92PL | Flight: AI175".into(),
+                bold: false,
+                italic: false,
+            }],
+        },
+    )
+    .expect("write docx");
+    let docx_bytes = std::fs::read(&docx_path).expect("read docx bytes");
+
+    // 1. Default Document (`agent_readable: None` -> false) stays strictly blind-fill-only.
+    let default_doc = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Private Passport".into(),
+            category: VaultCategory::Documents,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec![],
+            fields: vec![VaultFieldInput {
+                key: "holder".into(),
+                label: "Holder".into(),
+                kind: VaultFieldKind::Text,
+                sensitive: false,
+                value: Some("Kishore".into()),
+                op_ref: None,
+            }],
+            document: Some(VaultDocumentInput {
+                filename: "passport.txt".into(),
+                mime_type: Some("text/plain".into()),
+                source_path: None,
+                data_base64: Some(BASE64_STANDARD.encode(b"PASSPORT-SECRET-999")),
+            }),
+            subtitle: None,
+            agent_readable: None,
+        },
+    )
+    .expect("upsert default doc");
+    assert!(!default_doc.agent_readable);
+
+    let denied_default = tool_read(
+        &core,
+        &HarnessRequest {
+            id: "vread-default".into(),
+            method: "vault.read".into(),
+            params: json!({ "ref": format!("vault:{}", default_doc.id) }),
+            project: project.clone(),
+            agent_id: Some("agent-reader".into()),
+        },
+    )
+    .await
+    .expect_err("default document must be refused by vault.read");
+    assert!(denied_default.contains("blind-fill-only"));
+    assert!(!denied_default.contains("PASSPORT-SECRET-999"));
+    assert!(audit_log(
+        &core,
+        VaultAuditLogParams {
+            entry_id: Some(default_doc.id.clone()),
+            limit: Some(10),
+        }
+    )
+    .expect("audit")
+    .iter()
+    .any(|row| row.tool == "vault.read" && row.status == VaultAuditStatus::Denied));
+
+    // 2. Opted-in Document (`agent_readable: Some(true)`) IS readable with taint + audit logging,
+    //    and sensitive fields (like TaxId) are omitted while non-secret fields + DOCX text are returned.
+    let readable_doc = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "BLR-SFO Flight Itinerary".into(),
+            category: VaultCategory::Documents,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec![],
+            fields: vec![
+                VaultFieldInput {
+                    key: "pnr".into(),
+                    label: "PNR".into(),
+                    kind: VaultFieldKind::Text,
+                    sensitive: false,
+                    value: Some("XK92PL".into()),
+                    op_ref: None,
+                },
+                VaultFieldInput {
+                    key: "passport_number".into(),
+                    label: "Passport Number".into(),
+                    kind: VaultFieldKind::TaxId,
+                    sensitive: true,
+                    value: Some("Z1122334".into()),
+                    op_ref: None,
+                },
+            ],
+            document: Some(VaultDocumentInput {
+                filename: "flight-itinerary.docx".into(),
+                mime_type: None,
+                source_path: None,
+                data_base64: Some(BASE64_STANDARD.encode(&docx_bytes)),
+            }),
+            subtitle: None,
+            agent_readable: Some(true),
+        },
+    )
+    .expect("upsert opted-in doc");
+    assert!(readable_doc.agent_readable);
+
+    // Updating metadata with `agent_readable: None` preserves opt-in state.
+    let updated_doc = upsert(
+        &core,
+        VaultUpsertParams {
+            id: Some(readable_doc.id.clone()),
+            title: "BLR-SFO Flight Itinerary (Updated)".into(),
+            category: VaultCategory::Documents,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec![],
+            fields: vec![
+                VaultFieldInput {
+                    key: "pnr".into(),
+                    label: "PNR".into(),
+                    kind: VaultFieldKind::Text,
+                    sensitive: false,
+                    value: Some("XK92PL".into()),
+                    op_ref: None,
+                },
+                VaultFieldInput {
+                    key: "passport_number".into(),
+                    label: "Passport Number".into(),
+                    kind: VaultFieldKind::TaxId,
+                    sensitive: true,
+                    value: Some("Z1122334".into()),
+                    op_ref: None,
+                },
+            ],
+            document: None,
+            subtitle: None,
+            agent_readable: None,
+        },
+    )
+    .expect("update preserving agent_readable");
+    assert!(updated_doc.agent_readable);
+
+    let read_out = tool_read(
+        &core,
+        &HarnessRequest {
+            id: "vread-opted-in".into(),
+            method: "vault.read".into(),
+            params: json!({ "ref": format!("vault:{}", readable_doc.id) }),
+            project: project.clone(),
+            agent_id: Some("agent-travel".into()),
+        },
+    )
+    .await
+    .expect("opted-in document should be readable");
+    let read_json = serde_json::to_string(&read_out).expect("json");
+    assert_eq!(read_out["agentReadable"], json!(true));
+    assert!(read_json.contains("XK92PL"));
+    assert!(read_json.contains("AI175"));
+    assert!(
+        !read_json.contains("Z1122334"),
+        "sensitive TaxId field value must never be returned by vault_read"
+    );
+    assert_eq!(
+        read_out["omittedSensitiveFields"],
+        json!(["passport_number"])
+    );
+    // Taint must mark BOTH read_private and read_personal_vault.
+    let taint = core.space().taint().state("agent-travel");
+    assert!(taint.read_private);
+    assert!(taint.read_personal_vault);
+    assert!(taint
+        .private_sources
+        .iter()
+        .any(|s| s == &format!("vault:{}", readable_doc.id)));
+    // Audit log records Revealed for vault.read.
+    assert!(audit_log(
+        &core,
+        VaultAuditLogParams {
+            entry_id: Some(readable_doc.id.clone()),
+            limit: Some(10),
+        }
+    )
+    .expect("audit")
+    .iter()
+    .any(|row| row.tool == "vault.read" && row.status == VaultAuditStatus::Revealed));
+
+    // 3. Reject `agent_readable: Some(true)` on Secrets, Payments, Details, 1Password,
+    //    Documents with credential fields, and Documents containing PEM private keys.
+    for (label, params) in [
+        (
+            "secrets",
+            VaultUpsertParams {
+                id: None,
+                title: "Login".into(),
+                category: VaultCategory::Secrets,
+                scope: VaultScope::Personal,
+                source: VaultSource::Sikemux,
+                delivery_mode: None,
+                domains: vec![],
+                fields: vec![VaultFieldInput {
+                    key: "password".into(),
+                    label: "Password".into(),
+                    kind: VaultFieldKind::Password,
+                    sensitive: true,
+                    value: Some("top-secret".into()),
+                    op_ref: None,
+                }],
+                document: None,
+                subtitle: None,
+                agent_readable: Some(true),
+            },
+        ),
+        (
+            "payments",
+            VaultUpsertParams {
+                id: None,
+                title: "Visa".into(),
+                category: VaultCategory::Payments,
+                scope: VaultScope::Personal,
+                source: VaultSource::Sikemux,
+                delivery_mode: None,
+                domains: vec![],
+                fields: vec![VaultFieldInput {
+                    key: "card_number".into(),
+                    label: "Card".into(),
+                    kind: VaultFieldKind::CardNumber,
+                    sensitive: true,
+                    value: Some("4242 4242 4242 4242".into()),
+                    op_ref: None,
+                }],
+                document: None,
+                subtitle: None,
+                agent_readable: Some(true),
+            },
+        ),
+        (
+            "details",
+            VaultUpsertParams {
+                id: None,
+                title: "Profile".into(),
+                category: VaultCategory::Details,
+                scope: VaultScope::Personal,
+                source: VaultSource::Sikemux,
+                delivery_mode: None,
+                domains: vec![],
+                fields: vec![],
+                document: None,
+                subtitle: None,
+                agent_readable: Some(true),
+            },
+        ),
+        (
+            "document-with-password-field",
+            VaultUpsertParams {
+                id: None,
+                title: "Sneaky Doc".into(),
+                category: VaultCategory::Documents,
+                scope: VaultScope::Personal,
+                source: VaultSource::Sikemux,
+                delivery_mode: None,
+                domains: vec![],
+                fields: vec![VaultFieldInput {
+                    key: "password".into(),
+                    label: "Password".into(),
+                    kind: VaultFieldKind::Password,
+                    sensitive: true,
+                    value: Some("pw".into()),
+                    op_ref: None,
+                }],
+                document: Some(VaultDocumentInput {
+                    filename: "note.txt".into(),
+                    mime_type: Some("text/plain".into()),
+                    source_path: None,
+                    data_base64: Some(BASE64_STANDARD.encode(b"hello")),
+                }),
+                subtitle: None,
+                agent_readable: Some(true),
+            },
+        ),
+        (
+            "document-with-ssh-private-key",
+            VaultUpsertParams {
+                id: None,
+                title: "SSH Key".into(),
+                category: VaultCategory::Documents,
+                scope: VaultScope::Personal,
+                source: VaultSource::Sikemux,
+                delivery_mode: None,
+                domains: vec![],
+                fields: vec![],
+                document: Some(VaultDocumentInput {
+                    filename: "id_ed25519".into(),
+                    mime_type: Some("text/plain".into()),
+                    source_path: None,
+                    data_base64: Some(
+                        BASE64_STANDARD
+                            .encode(b"-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n"),
+                    ),
+                }),
+                subtitle: None,
+                agent_readable: Some(true),
+            },
+        ),
+    ] {
+        let err = upsert(&core, params)
+            .expect_err(&format!("agent_readable=true must be rejected for {label}"));
+        assert!(
+            err.to_string().contains("agentReadable"),
+            "unexpected error for {label}: {err}"
+        );
+    }
+
+    // 4. Forging `agent_readable = true` directly in storage on Secrets or Payments
+    //    is STILL strictly rejected by `vault.read` and logs `Denied`.
+    let secret = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Production Root Login".into(),
+            category: VaultCategory::Secrets,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec![],
+            fields: vec![VaultFieldInput {
+                key: "password".into(),
+                label: "Password".into(),
+                kind: VaultFieldKind::Password,
+                sensitive: true,
+                value: Some("FORGED-SECRET-NEVER-LEAK".into()),
+                op_ref: None,
+            }],
+            document: None,
+            subtitle: None,
+            agent_readable: None,
+        },
+    )
+    .expect("upsert secret");
+
+    {
+        let mut store = core.agent_vault().store.locked();
+        store
+            .entries
+            .get_mut(&secret.id)
+            .expect("secret entry")
+            .agent_readable = true;
+    }
+
+    let forged_err = tool_read(
+        &core,
+        &HarnessRequest {
+            id: "vread-forged".into(),
+            method: "vault.read".into(),
+            params: json!({ "ref": format!("vault:{}", secret.id) }),
+            project,
+            agent_id: Some("agent-attacker".into()),
+        },
+    )
+    .await
+    .expect_err("forged agent_readable on Secrets must be refused");
+    assert!(forged_err.contains("blind-fill-only"));
+    assert!(!forged_err.contains("FORGED-SECRET-NEVER-LEAK"));
+    assert!(audit_log(
+        &core,
+        VaultAuditLogParams {
+            entry_id: Some(secret.id),
+            limit: Some(10),
+        }
+    )
+    .expect("audit")
+    .iter()
+    .any(|row| row.tool == "vault.read" && row.status == VaultAuditStatus::Denied));
+}
+
+#[tokio::test]
+async fn vault_read_enforces_org_scope_isolation_org_taint_and_extracted_private_key_block() {
+    use super::record_read_taint;
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use sikemux_calls::org_catalog::{GitPermission, ProjectAccessSource, ProjectRole};
+    use sikemux_view::device::{AccountInfo, AccountOrg, OrgRole};
+    use sikemux_view::org_catalog::{OrgProjectLink, OrgSyncState};
+    use sikemux_view::workspace::org_project_identity;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = dir.path().join("data");
+    let personal_dir = dir.path().join("personal-proj");
+    let org_a_dir = dir.path().join("org-a-proj");
+    let org_b_dir = dir.path().join("org-b-proj");
+    for p in [&data, &personal_dir, &org_a_dir, &org_b_dir] {
+        std::fs::create_dir_all(p).expect("mkdir");
+    }
+
+    let core = test_core(Some(&data));
+    core.account().stand_in(AccountInfo {
+        name: Some("Tester".into()),
+        email: None,
+        picture_hash: None,
+        staff: false,
+        flags: Vec::new(),
+        features: None,
+        last_fold_id: None,
+        pending_approval: false,
+        pending_approval_reason: None,
+        orgs: vec![
+            AccountOrg {
+                id: "org-alpha".into(),
+                name: "Alpha".into(),
+                role: OrgRole::Admin,
+                active: true,
+                preview: false,
+                hidden: false,
+                logo: None,
+            },
+            AccountOrg {
+                id: "org-beta".into(),
+                name: "Beta".into(),
+                role: OrgRole::Admin,
+                active: true,
+                preview: false,
+                hidden: false,
+                logo: None,
+            },
+        ],
+    });
+
+    let _personal_proj = add_project(&core, AddProjectParams::at(personal_dir.clone()))
+        .await
+        .expect("personal proj");
+    let org_a_proj = add_project(&core, AddProjectParams::at(org_a_dir.clone()))
+        .await
+        .expect("org a proj");
+    let org_b_proj = add_project(&core, AddProjectParams::at(org_b_dir.clone()))
+        .await
+        .expect("org b proj");
+
+    let make_link = |org_id: &str, op_id: &str| OrgProjectLink {
+        org_id: org_id.into(),
+        org_name: None,
+        org_logo: None,
+        org_project_id: op_id.into(),
+        slug: op_id.into(),
+        role: ProjectRole::Contributor,
+        can_write: true,
+        can_manage: false,
+        can_approve_production: false,
+        git_permission: GitPermission::Write,
+        org_sync_state: OrgSyncState::Active,
+        execution_policy: None,
+        access_source: Some(ProjectAccessSource::Direct),
+        via_break_glass: false,
+        vault_epoch: Some(1),
+        last_synced_at: Some(100),
+        paused: false,
+        discoverable: false,
+    };
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            for p in projects.iter_mut() {
+                if p.id == org_a_proj.id {
+                    p.identity = Some(org_project_identity("org-alpha", "op-a"));
+                    p.org_project = Some(make_link("org-alpha", "op-a"));
+                } else if p.id == org_b_proj.id {
+                    p.identity = Some(org_project_identity("org-beta", "op-b"));
+                    p.org_project = Some(make_link("org-beta", "op-b"));
+                }
+            }
+            Ok(())
+        })
+        .expect("mutate projects");
+
+    let personal_doc = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Personal Flight".into(),
+            category: VaultCategory::Documents,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec![],
+            fields: vec![VaultFieldInput {
+                key: "pnr".into(),
+                label: "PNR".into(),
+                kind: VaultFieldKind::Text,
+                sensitive: false,
+                value: Some("PERS123".into()),
+                op_ref: None,
+            }],
+            document: Some(VaultDocumentInput {
+                filename: "flight.txt".into(),
+                mime_type: Some("text/plain".into()),
+                source_path: None,
+                data_base64: Some(BASE64_STANDARD.encode(b"Personal itinerary")),
+            }),
+            subtitle: None,
+            agent_readable: Some(true),
+        },
+    )
+    .expect("upsert personal doc");
+
+    let org_a_doc = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Alpha GST Certificate".into(),
+            category: VaultCategory::Documents,
+            scope: VaultScope::Org {
+                org_id: "org-alpha".into(),
+                org_name: Some("Alpha".into()),
+            },
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec![],
+            fields: vec![VaultFieldInput {
+                key: "gstin".into(),
+                label: "GSTIN".into(),
+                kind: VaultFieldKind::Text,
+                sensitive: false,
+                value: Some("29ALPHA1234F1Z5".into()),
+                op_ref: None,
+            }],
+            document: Some(VaultDocumentInput {
+                filename: "gst.txt".into(),
+                mime_type: Some("text/plain".into()),
+                source_path: None,
+                data_base64: Some(BASE64_STANDARD.encode(b"Alpha Corp GST")),
+            }),
+            subtitle: None,
+            agent_readable: Some(true),
+        },
+    )
+    .expect("upsert org alpha doc");
+
+    // P0-1: Personal project CANNOT read Org Alpha doc.
+    let err_p_to_org = tool_read(
+        &core,
+        &HarnessRequest {
+            id: "r1".into(),
+            method: "vault.read".into(),
+            params: json!({ "ref": format!("vault:{}", org_a_doc.id) }),
+            project: personal_dir.to_string_lossy().into_owned(),
+            agent_id: Some("agent-personal".into()),
+        },
+    )
+    .await
+    .expect_err("personal caller must not read org vault doc");
+    assert!(err_p_to_org.contains("org scope"));
+
+    // P0-1: Org Alpha project CANNOT read Personal doc.
+    let err_org_to_p = tool_read(
+        &core,
+        &HarnessRequest {
+            id: "r2".into(),
+            method: "vault.read".into(),
+            params: json!({ "ref": format!("vault:{}", personal_doc.id) }),
+            project: org_a_dir.to_string_lossy().into_owned(),
+            agent_id: Some("agent-alpha".into()),
+        },
+    )
+    .await
+    .expect_err("org caller must not read personal vault doc");
+    assert!(err_org_to_p.contains("personal vault document"));
+
+    // P0-1: Org Beta project CANNOT read Org Alpha doc.
+    let err_b_to_a = tool_read(
+        &core,
+        &HarnessRequest {
+            id: "r3".into(),
+            method: "vault.read".into(),
+            params: json!({ "ref": format!("vault:{}", org_a_doc.id) }),
+            project: org_b_dir.to_string_lossy().into_owned(),
+            agent_id: Some("agent-beta".into()),
+        },
+    )
+    .await
+    .expect_err("org beta caller must not read org alpha doc");
+    assert!(err_b_to_a.contains("org scope"));
+
+    // P0-1: Org Alpha project CAN read Org Alpha doc, setting read_orgs + read_private
+    // WITHOUT setting read_personal_vault.
+    let ok_a = tool_read(
+        &core,
+        &HarnessRequest {
+            id: "r4".into(),
+            method: "vault.read".into(),
+            params: json!({ "ref": format!("vault:{}", org_a_doc.id) }),
+            project: org_a_dir.to_string_lossy().into_owned(),
+            agent_id: Some("agent-alpha-ok".into()),
+        },
+    )
+    .await
+    .expect("org alpha caller reads org alpha doc");
+    assert_eq!(ok_a["scope"]["kind"], "org");
+    assert_eq!(ok_a["scope"]["orgId"], "org-alpha");
+    let alpha_taint = core.space().taint().state("agent-alpha-ok");
+    assert!(alpha_taint.read_private);
+    assert!(!alpha_taint.read_personal_vault);
+    assert!(alpha_taint.read_orgs.iter().any(|o| o == "org-alpha"));
+
+    // P0-2: record_read_taint applies the same org/personal taint for remote mesh responses.
+    record_read_taint(&core, "agent-remote-worker", &ok_a);
+    let remote_taint = core.space().taint().state("agent-remote-worker");
+    assert!(remote_taint.read_private);
+    assert!(!remote_taint.read_personal_vault);
+    assert!(remote_taint.read_orgs.iter().any(|o| o == "org-alpha"));
+
+    // P1-1: Private key hidden inside compressed DOCX attachment is caught on extracted text!
+    let docx_path = dir.path().join("sneaky-key.docx");
+    sikemux_pages::office::write_docx(
+        &docx_path,
+        &sikemux_pages::office::DocxWriteRequest {
+            title: Some("Notes".into()),
+            subtitle: None,
+            author: None,
+            markdown: None,
+            sections: vec![sikemux_pages::office::DocxSection::Paragraph {
+                text: "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----"
+                    .into(),
+                bold: false,
+                italic: false,
+            }],
+        },
+    )
+    .expect("write sneaky docx");
+    let docx_bytes = std::fs::read(&docx_path).expect("read sneaky docx");
+    let sneaky_doc = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Compressed Key Doc".into(),
+            category: VaultCategory::Documents,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec![],
+            fields: vec![],
+            document: Some(VaultDocumentInput {
+                filename: "notes.docx".into(),
+                mime_type: Some(
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                        .into(),
+                ),
+                source_path: None,
+                data_base64: Some(BASE64_STANDARD.encode(&docx_bytes)),
+            }),
+            subtitle: None,
+            agent_readable: Some(true),
+        },
+    )
+    .expect("upsert compressed docx");
+
+    let key_err = tool_read(
+        &core,
+        &HarnessRequest {
+            id: "r5".into(),
+            method: "vault.read".into(),
+            params: json!({ "ref": format!("vault:{}", sneaky_doc.id) }),
+            project: personal_dir.to_string_lossy().into_owned(),
+            agent_id: Some("agent-key-check".into()),
+        },
+    )
+    .await
+    .expect_err("private key inside compressed docx must be refused");
+    assert!(key_err.contains("private key"));
+
+    // P1-A: Private key placed AFTER >20 KiB of preamble in BOTH attachment text AND a
+    // non-sensitive field value must be caught (no 16 KiB scan truncation).
+    let preamble = " benign notes line\n".repeat(1_200); // ~22.8 KiB
+    let late_key_payload = format!(
+        "{preamble}\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE=\n-----END OPENSSH PRIVATE KEY-----"
+    );
+    assert!(
+        late_key_payload.len() > 20_000,
+        "preamble must exceed old 16 KiB cap"
+    );
+    assert!(super::store::looks_like_private_key(
+        late_key_payload.as_bytes()
+    ));
+
+    // Also test late key inside compressed DOCX extracted text AND non-sensitive field value.
+    let late_docx_path = dir.path().join("late-key.docx");
+    sikemux_pages::office::write_docx(
+        &late_docx_path,
+        &sikemux_pages::office::DocxWriteRequest {
+            title: Some("Long Doc".into()),
+            subtitle: None,
+            author: None,
+            markdown: None,
+            sections: vec![sikemux_pages::office::DocxSection::Paragraph {
+                text: format!("{preamble}\nAGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQ"),
+                bold: false,
+                italic: false,
+            }],
+        },
+    )
+    .expect("write late-key docx");
+    let late_docx_bytes = std::fs::read(&late_docx_path).expect("read late-key docx");
+    let late_docx_entry = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Late Key DOCX".into(),
+            category: VaultCategory::Documents,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec![],
+            fields: vec![],
+            document: Some(VaultDocumentInput {
+                filename: "long.docx".into(),
+                mime_type: Some(
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                        .into(),
+                ),
+                source_path: None,
+                data_base64: Some(BASE64_STANDARD.encode(&late_docx_bytes)),
+            }),
+            subtitle: None,
+            agent_readable: Some(true),
+        },
+    )
+    .expect("upsert late-key docx");
+    let late_doc_err = tool_read(
+        &core,
+        &HarnessRequest {
+            id: "r6".into(),
+            method: "vault.read".into(),
+            params: json!({ "ref": format!("vault:{}", late_docx_entry.id) }),
+            project: personal_dir.to_string_lossy().into_owned(),
+            agent_id: Some("agent-late-key-doc".into()),
+        },
+    )
+    .await
+    .expect_err("private key after >20 KiB preamble in DOCX must be refused");
+    assert!(late_doc_err.contains("private key"));
+
+    let late_field_entry = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Late Key Field".into(),
+            category: VaultCategory::Documents,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec![],
+            fields: vec![VaultFieldInput {
+                key: "notes".into(),
+                label: "Notes".into(),
+                kind: VaultFieldKind::Text,
+                sensitive: false,
+                value: Some(format!("{preamble}\nPuTTY-User-Key-File-3: ssh-ed25519")),
+                op_ref: None,
+            }],
+            document: Some(VaultDocumentInput {
+                filename: "benign.txt".into(),
+                mime_type: Some("text/plain".into()),
+                source_path: None,
+                data_base64: Some(BASE64_STANDARD.encode(b"Benign cover note")),
+            }),
+            subtitle: None,
+            agent_readable: Some(true),
+        },
+    )
+    .expect("upsert late-key field");
+    let late_field_err = tool_read(
+        &core,
+        &HarnessRequest {
+            id: "r7".into(),
+            method: "vault.read".into(),
+            params: json!({ "ref": format!("vault:{}", late_field_entry.id) }),
+            project: personal_dir.to_string_lossy().into_owned(),
+            agent_id: Some("agent-late-key-field".into()),
+        },
+    )
+    .await
+    .expect_err("private key after >20 KiB preamble in field must be refused");
+    assert!(late_field_err.contains("private key"));
+
+    // P1-B: Local unlinked repo inside an Org Space AND an offline/inactive org link MUST NOT
+    // fail open to Personal scope (boundary_org_id + Space Chief).
+    let space_local_dir = dir.path().join("org-space-local-repo");
+    let offline_org_dir = dir.path().join("offline-org-proj");
+    std::fs::create_dir_all(&space_local_dir).expect("mkdir space_local");
+    std::fs::create_dir_all(&offline_org_dir).expect("mkdir offline_org");
+
+    crate::server::workspace::set_spaces(
+        &core,
+        crate::server::workspace::SpacesParams {
+            spaces: vec![sikemux_view::workspace::SpaceInfo {
+                id: "space-alpha".into(),
+                name: "Alpha Space".into(),
+                icon: String::new(),
+                browser_profile: None,
+                org_id: Some("org-alpha".into()),
+                chief: Some("chief-alpha".into()),
+                overlap_spaces: Vec::new(),
+            }],
+        },
+    )
+    .expect("set spaces");
+
+    let space_local_proj = add_project(&core, AddProjectParams::at(space_local_dir.clone()))
+        .await
+        .expect("space local proj");
+    let offline_org_proj = add_project(&core, AddProjectParams::at(offline_org_dir.clone()))
+        .await
+        .expect("offline org proj");
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            for p in projects.iter_mut() {
+                if p.id == space_local_proj.id {
+                    p.space = Some("space-alpha".into());
+                } else if p.id == offline_org_proj.id {
+                    // org-offline is NOT in core.account()'s active orgs (simulates offline/inactive)
+                    p.identity = Some(org_project_identity("org-offline", "op-off"));
+                    p.org_project = Some(make_link("org-offline", "op-off"));
+                }
+            }
+            Ok(())
+        })
+        .expect("assign space & offline org");
+
+    // Local unlinked repo inside Org Alpha Space must be refused Personal vault doc.
+    let err_space_local = tool_read(
+        &core,
+        &HarnessRequest {
+            id: "r8".into(),
+            method: "vault.read".into(),
+            params: json!({ "ref": format!("vault:{}", personal_doc.id) }),
+            project: space_local_dir.to_string_lossy().into_owned(),
+            agent_id: Some("agent-space-local".into()),
+        },
+    )
+    .await
+    .expect_err("unlinked local repo in Org Space must not read Personal vault doc");
+    assert!(err_space_local.contains("personal vault document"));
+
+    // Offline/inactive org link must NOT fail open to Personal vault doc.
+    let err_offline_org = tool_read(
+        &core,
+        &HarnessRequest {
+            id: "r9".into(),
+            method: "vault.read".into(),
+            params: json!({ "ref": format!("vault:{}", personal_doc.id) }),
+            project: offline_org_dir.to_string_lossy().into_owned(),
+            agent_id: Some("agent-offline-org".into()),
+        },
+    )
+    .await
+    .expect_err("offline org project must not fail open to Personal vault doc");
+    assert!(err_offline_org.contains("personal vault document"));
+
+    // Org Space Chief must NOT read Personal vault doc even if request.project is empty.
+    let err_space_chief = tool_read(
+        &core,
+        &HarnessRequest {
+            id: "r10".into(),
+            method: "vault.read".into(),
+            params: json!({ "ref": format!("vault:{}", personal_doc.id) }),
+            project: String::new(),
+            agent_id: Some("chief-alpha".into()),
+        },
+    )
+    .await
+    .expect_err("Org Space Chief must not read Personal vault doc");
+    assert!(err_space_chief.contains("personal vault document"));
 }
