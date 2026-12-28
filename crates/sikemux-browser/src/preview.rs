@@ -121,7 +121,13 @@ impl CardPool {
         if self.generation.load(Ordering::Acquire) != stamp {
             return;
         }
-        let views = std::mem::take(&mut *self.idle.locked());
+        let views = {
+            let mut idle = self.idle.locked();
+            if self.generation.load(Ordering::Acquire) != stamp {
+                return;
+            }
+            std::mem::take(&mut *idle)
+        };
         drop(views);
     }
 
@@ -307,6 +313,9 @@ enum LoadGate {
     /// Reusing the view for a new navigation via `Preview::load`.
     Loading {
         seq: u64,
+        /// True once `navigate_after` has run on the UI thread (`note_navigation`).
+        /// Until then, ignore late callbacks from the previous document.
+        armed: bool,
         target_is_blank: bool,
         /// Exact `WKNavigation` id returned by macOS `loadRequest`, once started on the UI thread.
         expected_nav: Option<usize>,
@@ -331,6 +340,7 @@ impl PreviewEvents {
         let seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
         *gate = LoadGate::Loading {
             seq,
+            armed: false,
             target_is_blank: is_blank_url(url),
             expected_nav: None,
             active_nav: None,
@@ -344,6 +354,7 @@ impl PreviewEvents {
         let mut gate = self.gate.locked();
         let LoadGate::Loading {
             seq: current_seq,
+            armed,
             expected_nav,
             active_nav,
             started,
@@ -355,6 +366,7 @@ impl PreviewEvents {
         if *current_seq != seq {
             return;
         }
+        *armed = true;
         *expected_nav = nav_id;
         if let Some(id) = nav_id {
             if *active_nav != Some(id) {
@@ -392,13 +404,15 @@ impl TabEvents for PreviewEvents {
             LoadGate::Initial => true,
             LoadGate::Parked => false,
             LoadGate::Loading {
+                armed,
                 target_is_blank,
                 expected_nav,
                 active_nav,
                 started,
                 ..
             } => {
-                *started
+                *armed
+                    && *started
                     && expected_nav.is_none()
                     && active_nav.is_none()
                     && (*target_is_blank || !is_blank_url(&load.url))
@@ -436,6 +450,7 @@ impl TabEvents for PreviewEvents {
         match event {
             DocumentEvent::Started { navigation, url } => {
                 if let LoadGate::Loading {
+                    armed,
                     target_is_blank,
                     expected_nav,
                     active_nav,
@@ -443,6 +458,9 @@ impl TabEvents for PreviewEvents {
                     ..
                 } = &mut *gate
                 {
+                    if !*armed {
+                        return;
+                    }
                     let matches = match *expected_nav {
                         Some(expected) if !*started => navigation == expected,
                         // Once the expected navigation started, allow a follow-on redirect
@@ -464,7 +482,9 @@ impl TabEvents for PreviewEvents {
                 let allow = match &*gate {
                     LoadGate::Initial => true,
                     LoadGate::Parked => false,
+                    LoadGate::Loading { armed: false, .. } => false,
                     LoadGate::Loading {
+                        armed: true,
                         expected_nav,
                         active_nav,
                         started,
@@ -485,7 +505,9 @@ impl TabEvents for PreviewEvents {
                 let allow = match &*gate {
                     LoadGate::Initial => true,
                     LoadGate::Parked => false,
+                    LoadGate::Loading { armed: false, .. } => false,
                     LoadGate::Loading {
+                        armed: true,
                         expected_nav,
                         active_nav,
                         started,
@@ -669,6 +691,75 @@ mod tests {
         assert!(receiver.borrow().is_none());
 
         events.document(DocumentEvent::Finished { navigation: 11 });
+        assert_eq!(*receiver.borrow(), Some(Ok(())));
+    }
+
+    #[test]
+    fn reused_preview_ignores_non_blank_callbacks_before_note_navigation() {
+        let (events, receiver) = test_events();
+        let prev_load_done = PageLoad {
+            started: false,
+            url: "http://127.0.0.1:4321/prev.html".to_owned(),
+            can_go_back: false,
+            can_go_forward: false,
+        };
+
+        // macOS path: non-blank callbacks from the previous document arrive between `begin_load`
+        // and `note_navigation(seq, Some(id))`.
+        let seq = events.begin_load("http://127.0.0.1:4321/next.html");
+        events.document(DocumentEvent::Started {
+            navigation: 150,
+            url: "http://127.0.0.1:4321/prev.html".to_owned(),
+        });
+        events.document(DocumentEvent::Failed {
+            navigation: 150,
+            url: Some("http://127.0.0.1:4321/prev.html".to_owned()),
+            error: "cancelled".to_owned(),
+            provisional: true,
+        });
+        events.document(DocumentEvent::Finished { navigation: 150 });
+        events.loaded(prev_load_done.clone());
+        assert!(receiver.borrow().is_none());
+
+        events.note_navigation(seq, Some(250));
+        events.document(DocumentEvent::Finished { navigation: 150 });
+        assert!(receiver.borrow().is_none());
+
+        events.document(DocumentEvent::Started {
+            navigation: 250,
+            url: "http://127.0.0.1:4321/next.html".to_owned(),
+        });
+        events.document(DocumentEvent::Finished { navigation: 250 });
+        assert_eq!(*receiver.borrow(), Some(Ok(())));
+
+        // Linux/Windows path: non-blank callbacks from the previous document arrive between
+        // `begin_load` and `note_navigation(seq, None)`.
+        let seq = events.begin_load("http://127.0.0.1:4321/next2.html");
+        events.document(DocumentEvent::Started {
+            navigation: 0,
+            url: "http://127.0.0.1:4321/prev.html".to_owned(),
+        });
+        events.document(DocumentEvent::Failed {
+            navigation: 0,
+            url: Some("http://127.0.0.1:4321/prev.html".to_owned()),
+            error: "cancelled".to_owned(),
+            provisional: true,
+        });
+        events.document(DocumentEvent::Finished { navigation: 0 });
+        events.loaded(prev_load_done.clone());
+        assert!(receiver.borrow().is_none());
+
+        events.note_navigation(seq, None);
+        // The pre-arm `Started` must not have left `started == true`.
+        events.document(DocumentEvent::Finished { navigation: 0 });
+        events.loaded(prev_load_done);
+        assert!(receiver.borrow().is_none());
+
+        events.document(DocumentEvent::Started {
+            navigation: 0,
+            url: "http://127.0.0.1:4321/next2.html".to_owned(),
+        });
+        events.document(DocumentEvent::Finished { navigation: 0 });
         assert_eq!(*receiver.borrow(), Some(Ok(())));
     }
 }
