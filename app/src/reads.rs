@@ -215,7 +215,10 @@ impl Read {
             Read::VaultRequests => (call::VaultRequests::METHOD, &[Topic::Vault]),
             Read::VaultApprovals => (call::VaultApprovals::METHOD, &[Topic::Vault]),
             Read::BugReports => (call::BugReportsPending::METHOD, &[Topic::BugReports]),
-            Read::TeamThreads => (call::A2AThreads::METHOD, &[Topic::Boards]),
+            Read::TeamThreads => (
+                call::A2AThreads::METHOD,
+                &[Topic::Boards, Topic::Account, Topic::SwarmSafety],
+            ),
             Read::TeamTrust => (call::A2ATrustList::METHOD, &[Topic::Boards, Topic::Account]),
         }
     }

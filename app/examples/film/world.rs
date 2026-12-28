@@ -959,10 +959,11 @@ impl World {
                 let name = step.text(0)?;
                 let posture = match step.text(1)? {
                     "off" => json!({ "status": "revoked" }),
+                    "paused" => json!({ "status": "paused" }),
                     "manual" => json!({ "status": "allowed", "level": "pull_only" }),
                     "active" => json!({ "status": "allowed", "level": "direct_chief" }),
                     "workers" => json!({ "status": "allowed", "level": "direct_worker" }),
-                    other => bail!("trust is off, manual, active or workers, not {other}"),
+                    other => bail!("trust is off, paused, manual, active or workers, not {other}"),
                 };
                 let teammates = (self.teammates.as_ref())
                     .context("only a scene on a recorded team has teammates to trust")?;

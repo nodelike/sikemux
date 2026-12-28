@@ -26,16 +26,33 @@ key cmd-alt-7
 settle 3
 move 720,150
 snap team-thread-work-day
-click "Maya's agent"
+click "Maya's agent, Waiting"
 settle 4
 move 720,150
 snap team-thread-day
+click "Pause"
+settle 3
+move 720,150
+snap team-thread-paused-day
+click "Resume"
+settle 8
 click "Steer this thread"
 type "Beside the form on desktop, folded into a drawer on phones."
 settle 1
 move 720,150
 snap team-thread-steer-day
+key enter
+settle 3
+move 720,150
+snap team-thread-running-day
+settle 9
+move 720,150
+snap team-thread-asks-day
 settings team
 settle 3
 move 720,150
 snap team-thread-settings-day
+trust Priya paused
+settle 3
+move 720,150
+snap team-thread-settings-paused-day

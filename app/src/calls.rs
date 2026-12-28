@@ -41,9 +41,9 @@ pub(crate) use page::{
     composer_column, next_deck_until, project_of, reply_hint, takes_files, waiting_on_desk, Foot,
     Page,
 };
-pub(crate) use popover::chip;
 pub use popover::InChat;
 use popover::*;
+pub(crate) use popover::{chip, RowOnDesk};
 pub(crate) use prose::{install, plain_line, plain_name, AskProse};
 
 /// Whether agent `agent`'s chat lists `call`, as the core places it.

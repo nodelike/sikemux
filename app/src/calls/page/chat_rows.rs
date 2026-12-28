@@ -111,6 +111,8 @@ pub(crate) fn chat_fold(
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum RowFrame {
     Own,
+    /// On its own under a header that already names the asker.
+    Unnamed,
     InBlock,
     LastInBlock,
 }
@@ -156,7 +158,10 @@ pub(crate) fn chat_row(
         .text_color(t.text_tertiary)
         .group_hover(CHAT_ROW, |style| style.opacity(0.))
         .child(prose::age(call));
-    let bell = (frame == RowFrame::Own).then(|| ui::icon(Icon::Bell, 12.).text_color(t.warn));
+    let alone = matches!(frame, RowFrame::Own | RowFrame::Unnamed);
+    let asker = (frame != RowFrame::Unnamed)
+        .then(|| list::asker_pill(call, through.target, through.bench, cx));
+    let bell = alone.then(|| ui::icon(Icon::Bell, 12.).text_color(t.warn));
     let headline = prose::plain_headline(call);
     let (tab_profile, tab_action) =
         match list::tab_row_controls(call, through.target, through.bench, "call-chat", t, cx) {
@@ -176,7 +181,7 @@ pub(crate) fn chat_row(
         .when(frame == RowFrame::LastInBlock, |row| {
             row.rounded_b(radius_4())
         })
-        .when(frame == RowFrame::Own, |row| {
+        .when(alone, |row| {
             row.rounded(radius_4())
                 .border(crate::theme::border())
                 .border_color(t.line)
@@ -191,7 +196,7 @@ pub(crate) fn chat_row(
                 .ok();
         })
         .children(bell)
-        .child(list::asker_pill(call, through.target, through.bench, cx))
+        .children(asker)
         .child(
             div()
                 .flex_1()

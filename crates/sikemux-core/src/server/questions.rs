@@ -346,6 +346,7 @@ fn open(
     let name = named
         .as_ref()
         .map(|named| named.name.clone())
+        .or_else(|| super::peer_a2a::session_name(core, agent_id))
         .unwrap_or_else(|| agent_id.to_owned());
     let project = named
         .map(|named| named.project)

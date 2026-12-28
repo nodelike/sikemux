@@ -35,7 +35,9 @@ pub(super) fn story_card(
     };
     let asker = &call.asker.agent_id;
     let in_view = chat.beside && asker == chat.of;
-    let open_chat = (!asker.is_empty() && !in_view).then(|| {
+    // A team thread's session has no chat of its own.
+    let has_chat = !asker.is_empty() && !asker.starts_with("a2a-");
+    let open_chat = (has_chat && !in_view).then(|| {
         let (bench, target) = (through.bench.clone(), through.target.clone());
         let (id, asker) = (call.id.clone(), asker.clone());
         Button::new(

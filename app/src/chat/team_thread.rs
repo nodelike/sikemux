@@ -14,6 +14,7 @@ use gpui_kit::{
 };
 use sikemux_calls::call;
 use sikemux_calls::peer_a2a::{A2AThreadControlParams, A2AThreadReplyParams, A2AThreadStopParams};
+use sikemux_view::calls::PersonCall;
 use sikemux_view::peer_a2a::{A2AThreadAction, A2AThreadState, A2AThreadSummary};
 use sikemux_view::teammates::Teammate;
 
@@ -23,6 +24,7 @@ use super::Chat;
 use crate::agents::rows::AgentRow;
 use crate::core::{ChatAsk, Target};
 use crate::desk::DeskItem;
+use crate::hosts::Place;
 use crate::icons::Icon;
 use crate::theme::{self, Tokens, SPACE_2, SPACE_3, SPACE_4, TEXT_2XS_H, TEXT_SM, TEXT_XS};
 use crate::toast;
@@ -109,20 +111,33 @@ fn same_folder(one: &str, other: &str) -> bool {
 }
 
 /// The open team threads on project `folder`, what needs the person first, then the newest.
-pub(crate) fn on_project<'a>(bench: &'a Workbench, folder: &str) -> Vec<&'a A2AThreadSummary> {
+pub(crate) fn on_project<'a>(
+    bench: &'a Workbench,
+    folder: &str,
+    cx: &App,
+) -> Vec<&'a A2AThreadSummary> {
     let mut shown: Vec<&A2AThreadSummary> = threads(bench)
         .iter()
         .filter(|thread| thread.state != A2AThreadState::Closed)
         .filter(|thread| same_folder(&thread.bound_folder, folder))
         .collect();
-    shown.sort_by_key(|thread| (standing(bench, thread), Reverse(thread.updated_at)));
+    shown.sort_by_key(|thread| (standing(bench, thread, cx), Reverse(thread.updated_at)));
     shown
 }
 
-fn standing(bench: &Workbench, thread: &A2AThreadSummary) -> Standing {
+/// The call the thread's session waits on the person with.
+fn call_of<'a>(
+    bench: &'a Workbench,
+    thread: &A2AThreadSummary,
+    cx: &App,
+) -> Option<&'a PersonCall> {
+    bench.waiting_call(&Place::This, thread.session_agent_id.as_deref()?, cx)
+}
+
+fn standing(bench: &Workbench, thread: &A2AThreadSummary, cx: &App) -> Standing {
     let asks_person = thread.session_agent_id.as_deref().is_some_and(|agent| {
         (bench.feeds.questions_outside_calls()).any(|question| question.asks(agent))
-    });
+    }) || call_of(bench, thread, cx).is_some();
     match thread.state {
         A2AThreadState::Closed => Standing::Done,
         A2AThreadState::Escalated => Standing::NeedsYou,
@@ -141,13 +156,13 @@ pub(super) fn pill(
     cx: &mut Context<Workbench>,
 ) -> Option<AnyElement> {
     let folder = crate::calls::project_of(bench, &agent.id)?;
-    let shown = on_project(bench, &folder);
+    let shown = on_project(bench, &folder, cx);
     let lead = *shown.first()?;
     let t = Tokens::get(cx).clone();
-    let lead_standing = standing(bench, lead);
+    let lead_standing = standing(bench, lead, cx);
     let needing = shown
         .iter()
-        .filter(|thread| standing(bench, thread) == Standing::NeedsYou)
+        .filter(|thread| standing(bench, thread, cx) == Standing::NeedsYou)
         .count();
     let running = shown.iter().any(|thread| thread.running);
     let label = match (shown.len(), needing) {
@@ -203,7 +218,7 @@ pub(crate) fn row(
     cx: &App,
 ) -> AnyElement {
     let t = Tokens::get(cx).clone();
-    let now = standing(bench, thread);
+    let now = standing(bench, thread, cx);
     let title = t!("{name}'s agent", name = first_name(&name(thread)));
     let (handle, desk, id) = (handle.clone(), desk.to_owned(), thread.thread_id.clone());
     div()
@@ -212,7 +227,7 @@ pub(crate) fn row(
             thread.thread_id
         )))
         .role(Role::Button)
-        .aria_label(SharedString::from(title.clone()))
+        .aria_label(SharedString::from(format!("{title}, {}", now.label())))
         .test_support()
         .h(px(34.))
         .px(px(6.))
@@ -378,10 +393,17 @@ pub(crate) fn threads_changed(bench: &mut Workbench, cx: &mut Context<Workbench>
     }
 }
 
-/// The desk tab for team thread `id` was closed.
-pub(crate) fn closed(bench: &mut Workbench, id: &str, _cx: &mut Context<Workbench>) {
-    if let Some(session) = bench.chats.team.remove(id).and_then(|open| open.session) {
-        let_go(bench, &session);
+/// Lets go of the open team threads no desk holds any more.
+pub(crate) fn release(bench: &mut Workbench, cx: &mut Context<Workbench>) {
+    let desks = bench.desks.read(cx);
+    let gone: Vec<String> = (bench.chats.team.keys())
+        .filter(|id| !desks.holds_team_thread(id))
+        .cloned()
+        .collect();
+    for id in gone {
+        if let Some(session) = bench.chats.team.remove(&id).and_then(|open| open.session) {
+            let_go(bench, &session);
+        }
     }
 }
 
@@ -526,7 +548,7 @@ pub(crate) fn pane(
     let Some(thread) = thread(bench, id).cloned() else {
         return quiet(t!("This team thread is closed.").to_owned(), &t);
     };
-    let now = standing(bench, &thread);
+    let now = standing(bench, &thread, cx);
     let first = first_name(&name(&thread)).to_owned();
     let open = bench.chats.team.get(id);
     let session = open.and_then(|open| open.session.as_deref());
@@ -582,19 +604,20 @@ pub(crate) fn pane(
         ))
         .child(
             div()
-                .flex_none()
+                .min_w_0()
+                .truncate()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.text_primary)
                 .child(name(&thread)),
         )
-        .children(project.map(|project| {
+        .child(
             div()
+                .flex_1()
                 .min_w_0()
                 .truncate()
                 .text_color(t.text_tertiary)
-                .child(format!("· {project}"))
-        }))
-        .child(div().flex_1())
+                .children(project.map(|project| format!("· {project}"))),
+        )
         .child(
             div()
                 .flex_none()
@@ -633,6 +656,9 @@ pub(crate) fn pane(
                     .cached(StyleRefinement::default().size_full()),
             )
             .into_any_element(),
+        None if thread.session_evicted && thread.blocked.is_some() => {
+            quiet(t!("This thread's session is resting.").to_owned(), &t)
+        }
         None if thread.session_evicted => quiet(
             t!("This thread's session is resting. Steer it to pick it back up.").to_owned(),
             &t,
@@ -656,7 +682,34 @@ pub(crate) fn pane(
         _ => None,
     };
 
+    let instead = |words: String| {
+        div()
+            .flex_none()
+            .m(SPACE_3)
+            .min_h(px(36.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(SPACE_2)
+            .text_size(theme::ui_text(TEXT_XS))
+            .text_color(t.text_tertiary)
+            .child(div().min_w_0().child(words))
+    };
     let foot: AnyElement = match (thread.state, open) {
+        (A2AThreadState::Active, _) if thread.blocked.is_some() => {
+            let id = id.to_owned();
+            instead(thread.blocked.clone().unwrap_or_default())
+                .when(thread.running, |foot| {
+                    foot.child(small(
+                        key("stop"),
+                        t!("Stop"),
+                        ui::Variant::Outline,
+                        cx,
+                        move |bench, _, cx| stop(bench, &id, cx),
+                    ))
+                })
+                .into_any_element()
+        }
         (A2AThreadState::Active, Some(open)) => {
             let act = |then: fn(&mut Workbench, &str, &mut Window, &mut Context<Workbench>)| {
                 let (this, id) = (cx.weak_entity(), id.to_owned());
@@ -684,17 +737,9 @@ pub(crate) fn pane(
         }
         (A2AThreadState::Active, None) => div().into_any_element(),
         (A2AThreadState::Closed, _) => div().into_any_element(),
-        (A2AThreadState::Paused | A2AThreadState::Escalated, _) => div()
-            .flex_none()
-            .m(SPACE_3)
-            .h(px(36.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(theme::ui_text(TEXT_XS))
-            .text_color(t.text_tertiary)
-            .child(t!("Resume the thread to steer it."))
-            .into_any_element(),
+        (A2AThreadState::Paused | A2AThreadState::Escalated, _) => {
+            instead(t!("Resume the thread to steer it.").to_owned()).into_any_element()
+        }
     };
 
     div()
@@ -704,7 +749,15 @@ pub(crate) fn pane(
         .bg(t.surface)
         .child(head)
         .child(body)
-        .children(asks.map(|card| div().flex_none().px(SPACE_3).child(card)))
+        .children(asks.map(|card| div().flex_none().px(SPACE_4).child(card)))
+        .children(call_of(bench, &thread, cx).map(|call| {
+            let row = crate::calls::RowOnDesk {
+                call: call.clone(),
+                desk: desk.to_owned(),
+                bench: cx.weak_entity(),
+            };
+            div().flex_none().px(SPACE_4).pt(SPACE_3).child(row)
+        }))
         .child(foot)
         .into_any_element()
 }

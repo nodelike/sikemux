@@ -16,7 +16,12 @@
   {
     "when": "drawer on phones",
     "steps": [
-      { "say": "Noted. I'll tell Maya's agent the summary folds into a drawer under 600px." }
+      { "tool": "Read", "input": { "file_path": "docs/checkout-brief.md" }, "result": "Direction A keeps the order summary beside the form.", "ms": 8000 },
+      { "say": "Noted. I'll tell Maya's agent the summary folds into a drawer on phones." },
+      { "ask": { "questions": [{ "question": "Should the drawer start open on phones?", "header": "Order drawer", "options": [
+        { "label": "Closed, with the total showing (recommended)", "description": "The form stays in view and the total is still one glance away" },
+        { "label": "Open", "description": "Every item shows first and the form starts further down" }
+      ] }] } }
     ]
   },
   {

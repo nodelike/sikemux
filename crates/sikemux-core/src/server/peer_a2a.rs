@@ -2444,11 +2444,62 @@ fn validated_isolated_agent_id(record: &PeerThreadRecord) -> String {
     isolated_agent_id(&key)
 }
 
+fn explicitly_bound(stored: &StoredPeerA2A, thread: &PeerThreadRecord) -> bool {
+    let key = format!("{}|{}", thread.scope_id, thread.project_scope);
+    stored.project_bindings.contains_key(&key)
+}
+
+/// How far the teammate behind `record`'s thread is trusted, or why the person cannot steer it
+/// now, in words for them.
+fn steer_trust(
+    core: &Core,
+    record: &PeerThreadRecord,
+    explicitly_bound: bool,
+) -> Result<A2ATrustLevel, String> {
+    if swarm_safety::is_a2a_blocked(core) {
+        return Err("The swarm is frozen or at its spend limit.".into());
+    }
+    let trust =
+        (core.harness().mailbox.asks.teammates).a2a_trust(&record.scope_id, &record.peer_member);
+    let level = match trust {
+        A2ATrustPosture::Allowed { level } => level,
+        A2ATrustPosture::Revoked => {
+            return Err("This teammate is off. Turn them on to steer.".into());
+        }
+        A2ATrustPosture::Paused => {
+            return Err("This teammate is paused. Turn them on to steer.".into());
+        }
+        A2ATrustPosture::Pending => {
+            return Err("This teammate is waiting for access. Allow them to steer.".into());
+        }
+    };
+    if yolo_policy::resolve_for_org(core, &record.org_id)
+        .is_some_and(|policy| !policy.effective_a2a_enabled())
+    {
+        return Err("Your org has turned off teammates' agents.".into());
+    }
+    authorize_bound_folder(core, &record.org_id, &record.bound_folder, explicitly_bound)
+        .map_err(|_| "Sharing is paused or off for this project.".to_owned())?;
+    swarm_safety::check_a2a_spend_cap(core, &record.thread_id).map_err(|cap| {
+        match cap.transient_hourly {
+            true => "Team threads reached their hourly spend limit.".to_owned(),
+            false => "This thread reached its spend limit.".to_owned(),
+        }
+    })?;
+    Ok(level)
+}
+
 fn summarize_thread(
     core: &Core,
     record: &PeerThreadRecord,
     queued_pull_count: usize,
 ) -> A2AThreadSummary {
+    let blocked = (record.state == A2AThreadState::Active)
+        .then(|| {
+            let bound = explicitly_bound(&core.peer().a2a.stored.locked(), record);
+            steer_trust(core, record, bound).err()
+        })
+        .flatten();
     let agent_id = validated_isolated_agent_id(record);
     let running = core.chats().at_work(&agent_id);
     let live = core.chats().get(&agent_id).is_some();
@@ -2480,7 +2531,23 @@ fn summarize_thread(
         running,
         session_evicted,
         spend_usd_cents: spend_usd_cents.into(),
+        blocked,
     }
+}
+
+/// What the person reads in place of the id of team thread session `agent_id`, which has no name
+/// of its own. A teammate known only by an address goes unnamed.
+pub(crate) fn session_name(core: &Core, agent_id: &str) -> Option<String> {
+    let stored = core.peer().a2a.stored.locked();
+    let thread =
+        (stored.threads.values()).find(|thread| validated_isolated_agent_id(thread) == agent_id)?;
+    let first = (thread.peer_name.as_deref())
+        .filter(|name| !name.contains('@'))
+        .and_then(|name| name.split_whitespace().next());
+    Some(first.map_or_else(
+        || "Team thread".to_owned(),
+        |name| format!("{name}'s thread"),
+    ))
 }
 
 /// Lists tracked same-org A2A threads, optionally filtered by local project path or org ID.
@@ -2680,50 +2747,13 @@ pub(crate) async fn thread_reply(
         };
         if thread.state != A2AThreadState::Active {
             return Err(match thread.state {
-                A2AThreadState::Closed => "cannot reply to a closed A2A thread".into(),
-                other => format!(
-                    "cannot reply to A2A thread in {:?} state; resume the thread first",
-                    other
-                ),
+                A2AThreadState::Closed => "This thread is closed.".into(),
+                _ => "Resume the thread to steer it.".into(),
             });
         }
-        let binding_key = format!("{}|{}", thread.scope_id, thread.project_scope);
-        let bound = stored.project_bindings.contains_key(&binding_key);
-        (thread.clone(), bound)
+        (thread.clone(), explicitly_bound(&stored, thread))
     };
-    if swarm_safety::is_a2a_blocked(core) {
-        return Err("host swarm is paused or at spend limit".into());
-    }
-    let trust_level = match core
-        .harness()
-        .mailbox
-        .asks
-        .teammates
-        .a2a_trust(&record.scope_id, &record.peer_member)
-    {
-        A2ATrustPosture::Allowed { level } => level,
-        A2ATrustPosture::Revoked => {
-            return Err("cannot reply to a revoked teammate's A2A thread".into());
-        }
-        A2ATrustPosture::Paused => {
-            return Err(
-                "cannot reply to a paused teammate's A2A thread; unpause the teammate first".into(),
-            );
-        }
-        A2ATrustPosture::Pending => {
-            return Err(
-                "cannot reply to an untrusted teammate's A2A thread; allow the teammate first"
-                    .into(),
-            );
-        }
-    };
-    if yolo_policy::resolve_for_org(core, &record.org_id)
-        .is_some_and(|policy| !policy.effective_a2a_enabled())
-    {
-        return Err("organization policy disables agent-to-agent coordination for this org".into());
-    }
-    authorize_bound_folder(core, &record.org_id, &record.bound_folder, explicitly_bound)?;
-    swarm_safety::check_a2a_spend_cap(core, thread_id).map_err(|cap| cap.reason)?;
+    let trust_level = steer_trust(core, &record, explicitly_bound)?;
 
     let now = epoch_ms();
     let project_name = record
@@ -4813,7 +4843,7 @@ mod tests {
         .await
         .expect_err("Pending peer must be blocked from thread_reply");
         assert!(
-            pending_err.contains("untrusted"),
+            pending_err.contains("waiting for access"),
             "unexpected Pending error: {pending_err}"
         );
 
@@ -4835,7 +4865,7 @@ mod tests {
         .await
         .expect_err("Paused peer must be blocked from thread_reply");
         assert!(
-            paused_peer_err.contains("paused teammate"),
+            paused_peer_err.contains("teammate is paused"),
             "unexpected Paused peer error: {paused_peer_err}"
         );
 
@@ -4857,7 +4887,7 @@ mod tests {
         .await
         .expect_err("Revoked peer must be blocked from thread_reply");
         assert!(
-            revoked_err.contains("revoked"),
+            revoked_err.contains("teammate is off"),
             "unexpected Revoked error: {revoked_err}"
         );
 
@@ -4918,7 +4948,7 @@ mod tests {
         .await
         .expect_err("Disabled org A2A policy must block thread_reply");
         assert!(
-            policy_err.contains("organization policy"),
+            policy_err.contains("Your org has turned off"),
             "unexpected org policy error: {policy_err}"
         );
         core.account().set_autonomy_policies(HashMap::new());
@@ -4936,7 +4966,7 @@ mod tests {
         .await
         .expect_err("Spend cap must block thread_reply");
         assert!(
-            cap_err.contains("spend cap") || cap_err.contains("budget") || cap_err.contains("$"),
+            cap_err.contains("spend limit"),
             "unexpected spend cap error: {cap_err}"
         );
     }
