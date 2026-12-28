@@ -271,8 +271,10 @@ pub fn generate_sbpl_profile(policy: &SandboxPolicy) -> Result<String, SandboxEr
             lines.push("(deny network-outbound)".to_owned());
             lines.push("(deny network-inbound)".to_owned());
             lines.push("(deny network-bind)".to_owned());
-            // Allow loopback TCP listeners (127.0.0.1 / ::1) for local dev/test servers while
-            // keeping external egress, UDP binds, and non-proxy outbound connections denied.
+            // Allow local TCP listeners for dev/test servers while keeping external egress, UDP
+            // binds, and non-proxy outbound connections denied. Note: Seatbelt's `"localhost:*"`
+            // predicate also admits `0.0.0.0` / `::` wildcard listeners since macOS lacks network
+            // namespace isolation.
             lines.push("(allow network-bind (local tcp \"localhost:*\"))".to_owned());
             lines.push("(allow network-inbound (local tcp \"localhost:*\"))".to_owned());
             // Allow local Unix IPC except container sockets denied explicitly below.

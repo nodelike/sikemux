@@ -837,11 +837,14 @@ mod tests {
         let data_dir = tempfile::tempdir().unwrap();
         let data_root = sikemux_process::files::real_path(data_dir.path()).unwrap();
         let agent_bin = data_root.join("agent-bin");
+        let agent_hook = data_root.join("agent-hook");
         std::fs::create_dir_all(&agent_bin).unwrap();
+        std::fs::create_dir_all(&agent_hook).unwrap();
         std::fs::write(data_root.join("vault.json"), "{\"secret\":\"no\"}\n").unwrap();
         let fake_git = agent_bin.join("git");
         std::fs::write(&fake_git, "#!/bin/sh\necho shim-ok\n").unwrap();
         std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(agent_hook.join("hook.json"), "{\"ok\":true}\n").unwrap();
 
         let core = Arc::new(Core::new(Default::default(), Some(&data_root)).unwrap());
         let dir = tempfile::tempdir().unwrap();
@@ -855,23 +858,23 @@ mod tests {
         let agent_id = "agent-sandbox-loopback-regression";
         core.space().taint().mark_private(agent_id, "vault:test");
 
-        let shots_lock = sikemux_process::paths::cache_dir()
-            .unwrap()
-            .join("shots/bins/.locks")
-            .join(format!("regression-{}.lock", std::process::id()));
-        let _ = std::fs::remove_file(&shots_lock);
+        let real_shots_dir = sikemux_process::paths::cache_dir().unwrap().join("shots");
 
         let py = format!(
             "\
-import errno, os, socket, subprocess
+import errno, os, shutil, socket, subprocess
 s4 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 s4.bind(('127.0.0.1', 0))
 s4.listen(1)
 s4.close()
 s6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
-s6.bind(('::1', 0))
-s6.listen(1)
-s6.close()
+try:
+    s6.bind(('::1', 0))
+    s6.listen(1)
+except OSError as e:
+    assert e.errno == errno.EADDRNOTAVAIL, f'unexpected IPv6 loopback bind error: {{e}}'
+finally:
+    s6.close()
 se = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 se.settimeout(2)
 egress_blocked = False
@@ -884,20 +887,43 @@ finally:
 assert egress_blocked, 'external egress must fail with EPERM'
 out = subprocess.check_output(['git'], env=dict(os.environ, PATH={agent_bin:?} + ':/usr/bin:/bin'), text=True).strip()
 assert out == 'shim-ok', f'unexpected shim output: {{out}}'
+assert 'ok' in open({agent_hook_file:?}).read(), 'agent-hook must remain readable'
 vault_blocked = False
 try:
     open({vault:?}).read()
 except OSError as e:
     vault_blocked = (e.errno == errno.EPERM)
 assert vault_blocked, 'data_dir vault.json must remain EPERM'
-os.makedirs(os.path.dirname({lock:?}), exist_ok=True)
-open({lock:?}, 'w').write('ok')
-os.remove({lock:?})
+
+shots_home = os.environ.get('SIKEMUX_SHOTS_HOME', '').strip()
+assert shots_home, 'SIKEMUX_SHOTS_HOME must be injected under WorkspaceWrite containment'
+real_shots = os.path.realpath({real_shots:?})
+resolved_shots_home = os.path.realpath(shots_home)
+assert resolved_shots_home != real_shots and not resolved_shots_home.startswith(real_shots + os.sep), (
+    f'SIKEMUX_SHOTS_HOME must be isolated from host shots cache: {{shots_home}}'
+)
+isolated_lock = os.path.join(shots_home, 'bins', '.locks', 'regression.lock')
+os.makedirs(os.path.dirname(isolated_lock), exist_ok=True)
+with open(isolated_lock, 'w') as f:
+    f.write('ok')
+shutil.rmtree(shots_home, ignore_errors=True)
+
+real_shots_blocked = False
+try:
+    if os.path.exists({real_shots:?}):
+        with open(os.path.join({real_shots:?}, 'sandbox-eperm-probe.lock'), 'w') as f:
+            f.write('pwn')
+    else:
+        os.makedirs({real_shots:?})
+except OSError as e:
+    real_shots_blocked = (e.errno == errno.EPERM)
+assert real_shots_blocked, 'writing to host <cache_dir>/shots must fail with EPERM'
 print('SANDBOX_REGRESSION_PASS', flush=True)
 ",
             agent_bin = agent_bin.to_string_lossy(),
+            agent_hook_file = agent_hook.join("hook.json").to_string_lossy(),
             vault = data_root.join("vault.json").to_string_lossy(),
-            lock = shots_lock.to_string_lossy(),
+            real_shots = real_shots_dir.to_string_lossy(),
         );
         let probe_script = dir.path().join("probe.py");
         std::fs::write(&probe_script, py).unwrap();
@@ -917,7 +943,6 @@ print('SANDBOX_REGRESSION_PASS', flush=True)
         let answer = process_start(&core, &request, false).await.unwrap();
         let execution_id = answer["executionId"].as_str().unwrap().to_owned();
         let _ = stop_run(&core, &execution_id).await;
-        let _ = std::fs::remove_file(&shots_lock);
 
         assert_eq!(answer["ready"], json!(true), "answer: {answer}");
     }

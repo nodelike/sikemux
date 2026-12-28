@@ -157,7 +157,9 @@ const tryGit = (cwd, ...args) => {
 };
 const store = resolve(here, git(here, "rev-parse", "--git-common-dir"));
 const commit = git(here, "rev-parse", "--verify", `${wanted}^{commit}`);
-const home = join(homedir(), "Library/Caches/com.nodelike.sikemux/shots");
+const home = process.env.SIKEMUX_SHOTS_HOME?.trim()
+  ? resolve(process.env.SIKEMUX_SHOTS_HOME.trim())
+  : join(homedir(), "Library/Caches/com.nodelike.sikemux/shots");
 const buildsRoot = join(home, "builds");
 const captureCheckout = join(home, "capture");
 const kept = join(home, "last", platform);

@@ -1378,6 +1378,25 @@ async fn prepare_containment(
         cwd
     };
     let workspace_root_str = workspace_root.to_string_lossy().into_owned();
+    // Point contained `scripts/shots.mjs` runs at a workspace-isolated temp directory rather than
+    // granting write access to the host-trusted `<cache_dir>/shots` binary cache.
+    if mode == sikemux_sandbox::SandboxMode::WorkspaceWrite {
+        let shots_home = sandbox_shots_home(&workspace_root)
+            .to_string_lossy()
+            .into_owned();
+        match target {
+            SpawnTarget::Task { request } => {
+                request
+                    .env
+                    .insert("SIKEMUX_SHOTS_HOME".to_owned(), shots_home);
+            }
+            SpawnTarget::Terminal(spawn) => {
+                spawn
+                    .env
+                    .insert("SIKEMUX_SHOTS_HOME".to_owned(), shots_home);
+            }
+        }
+    }
     let mut policy = match mode {
         sikemux_sandbox::SandboxMode::ReadOnly => {
             sikemux_sandbox::SandboxPolicy::read_only(workspace_root)
@@ -1396,19 +1415,52 @@ async fn prepare_containment(
     {
         policy = policy.with_extra_readable_root(mirror_dir);
     }
-    if mode == sikemux_sandbox::SandboxMode::WorkspaceWrite {
-        if let Some(cache_dir) = sikemux_process::paths::cache_dir() {
-            policy = policy.with_extra_writable_root(cache_dir.join("shots"));
-        }
-    }
     if let Some(account_dir) = core.config().data_dir.as_deref() {
         policy = policy.with_sikemux_account_dir(account_dir);
-        for runtime_subdir in ["agent-bin", "agent-zsh", "agent-hooks"] {
+        for runtime_subdir in ["agent-bin", "agent-zsh", "agent-hook", "agent-hooks"] {
             policy = policy.with_runtime_readonly_dir(account_dir.join(runtime_subdir));
         }
     }
 
     Ok((grant, Some(policy)))
+}
+
+fn sandbox_shots_home(workspace_root: &Path) -> PathBuf {
+    use sha2::{Digest, Sha256};
+
+    let canonical = sikemux_process::files::real_path(workspace_root)
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
+    let hash = hex::encode(digest.get(..8).unwrap_or(digest.as_slice()));
+    let temp_base = {
+        let candidate = std::env::temp_dir();
+        #[cfg(target_os = "macos")]
+        {
+            let allowed = [
+                Path::new("/tmp"),
+                Path::new("/private/tmp"),
+                Path::new("/var/folders"),
+                Path::new("/private/var/folders"),
+            ];
+            let resolved = sikemux_process::files::real_path(&candidate).unwrap_or(candidate);
+            if allowed.iter().any(|root| resolved.starts_with(root)) {
+                resolved
+            } else {
+                PathBuf::from("/tmp")
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = candidate;
+            // Linux bwrap mounts a fresh private `--tmpfs /tmp`.
+            PathBuf::from("/tmp")
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            candidate
+        }
+    };
+    temp_base.join(format!("sikemux-shots-{hash}"))
 }
 
 pub(crate) fn desired_sandbox_mode(

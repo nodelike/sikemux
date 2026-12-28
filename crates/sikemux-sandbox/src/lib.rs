@@ -57,7 +57,12 @@ pub struct SandboxPolicy {
     #[serde(default)]
     pub isolated_readable_parents: Vec<PathBuf>,
     /// Explicit read-only runtime shim directories inside denied app-data roots (e.g. `agent-bin`,
-    /// `agent-zsh`, `agent-hooks`) so PATH shims remain executable without exposing user state.
+    /// `agent-zsh`, `agent-hook`, `agent-hooks`) so PATH shims remain executable without exposing
+    /// user state.
+    ///
+    /// Security: these paths override `deny_read_paths`, so callers must only pass trusted
+    /// Sikemux-managed shim directories with zero secrets and never untrusted or user-controlled
+    /// paths.
     #[serde(default)]
     pub runtime_readonly_dirs: Vec<PathBuf>,
     pub deny_read_paths: Vec<PathBuf>,
