@@ -47,6 +47,11 @@ pub async fn unshelve(core: &Arc<Core>, agent_id: &str, session: Option<&str>) {
             .await;
     if let Ok(Some(feed)) = taken {
         core.chats().know_agents(core, agent_id, &feed);
+        if let Some(agent) = core.workspaces().agent(agent_id) {
+            let lock =
+                (core.chat_above().permission_policy_lock)(core, Some(&agent.project), &agent.cwd);
+            feed.set_permission_policy(lock);
+        }
         (core.chat_above().kept_feed_taken_up)(core, agent_id, &feed);
     }
 }
@@ -670,6 +675,8 @@ pub fn start_permission_mode_switch(
     agent_id: &str,
     mode: PermissionMode,
 ) -> CoreResult<PendingPermissionMode> {
+    (core.chat_above().enforce_permission_mode_switch)(core, agent_id, mode)
+        .map_err(CoreError::from)?;
     let chat = core.chats().running(agent_id)?;
     if chat.prompted() {
         return Err(CoreError::from(

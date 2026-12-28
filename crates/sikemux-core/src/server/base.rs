@@ -166,6 +166,7 @@ pub(super) fn workspace_above() -> WorkspaceAbove {
                 sikemux_drivers::policy::YoloDecision::Denied { reason } => Err(reason),
             }
         },
+        enforce_launch_permission_mode: super::yolo_policy::enforce_launch_for_project,
     }
 }
 
@@ -380,6 +381,12 @@ pub(super) fn chat_above() -> ChatAbove {
             );
         },
         permission_policy_lock: super::yolo_policy::permission_policy_lock,
+        enforce_permission_mode_switch: |core, agent_id, mode| {
+            match super::yolo_policy::enforce_mode_switch(core, agent_id, mode) {
+                sikemux_drivers::policy::YoloDecision::Allowed => Ok(()),
+                sikemux_drivers::policy::YoloDecision::Denied { reason } => Err(reason),
+            }
+        },
         enforce_config_mode_switch: |core, agent_id, config_id, value| {
             match super::yolo_policy::enforce_config_mode_switch(core, agent_id, config_id, value) {
                 sikemux_drivers::policy::YoloDecision::Allowed => Ok(()),

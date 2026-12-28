@@ -341,6 +341,34 @@ impl Chats {
             .collect()
     }
 
+    /// Sleeping chats' policy evaluation targets: `(agent_id, provider, launch_cwd, feed)`.
+    pub fn resting_policy_targets(&self) -> Vec<(String, String, Option<PathBuf>, Arc<Feed>)> {
+        (self.resting.locked().iter())
+            .map(|resting| {
+                (
+                    resting.agent_id.clone(),
+                    resting.provider.clone(),
+                    resting.launch.as_ref().map(|launch| launch.cwd.clone()),
+                    resting.feed.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// Updates a sleeping chat's stored launch permission mode when org policy clamps it.
+    pub fn update_resting_permission_mode(&self, agent_id: &str, mode: PermissionMode) {
+        if let Some(resting) = self
+            .resting
+            .locked()
+            .iter_mut()
+            .find(|resting| resting.agent_id == agent_id)
+        {
+            if let Some(launch) = resting.launch.as_mut() {
+                launch.permission_mode = mode;
+            }
+        }
+    }
+
     /// The feed the agent's chat kept while it slept, no longer kept apart, when it follows
     /// `session` if one is named. One that follows another session is let go of here, and
     /// stays on disk.

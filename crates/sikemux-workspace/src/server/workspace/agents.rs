@@ -726,7 +726,28 @@ pub fn create_agent(core: &Core, mut params: CreateAgentParams) -> CoreResult<Wo
         let id = (core.names()).returning_id(provider, session, core.open_agents());
         draft.insert("id".into(), Value::String(id));
     }
-    core.workspaces().put_agent_draft(params.agent)
+    if !draft.contains_key("id") {
+        let id = crate::server::names::new_agent_id();
+        draft.insert("id".into(), Value::String(id));
+    }
+    if !draft.contains_key("createdAt") {
+        draft.insert("createdAt".into(), epoch_ms().into());
+    }
+    let agent: WorkspaceAgent = serde_json::from_value(Value::Object(params.agent))
+        .map_err(|error| CoreError::from(format!("that is not an agent: {error}")))?;
+    let (clamped, reason) = (core.workspace_above().enforce_launch_permission_mode)(
+        core,
+        Some(&agent.project),
+        &agent.cwd,
+        agent.permission_mode,
+        &agent.provider,
+    );
+    if clamped != agent.permission_mode {
+        return Err(CoreError::from(reason.unwrap_or_else(|| {
+            "Organization policy does not allow that permission mode.".to_owned()
+        })));
+    }
+    core.workspaces().put_agent(agent)
 }
 
 pub trait AgentPatchExt: Sized {
@@ -773,14 +794,47 @@ pub(super) fn tidy_tags(tags: Vec<String>) -> Vec<String> {
 }
 
 /// Changes some of an agent's fields; a null one is cleared.
-pub fn update_agent(core: &Core, params: UpdateAgentParams) -> CoreResult<WorkspaceAgent> {
+pub fn update_agent(core: &Core, mut params: UpdateAgentParams) -> CoreResult<WorkspaceAgent> {
     let own_look = params.patch.title.is_some() || params.patch.buddy.is_some();
     if own_look && core.workspaces().is_chief(&params.agent_id) {
         return Err("@Chief keeps its title and mark".into());
     }
     if let Some(mode) = params.patch.permission_mode {
-        (core.workspace_above().enforce_permission_mode_switch)(core, &params.agent_id, mode)
-            .map_err(crate::server::CoreError::from)?;
+        if let Some(existing) = core.workspaces().agent(&params.agent_id) {
+            let target_provider = params
+                .patch
+                .provider
+                .as_deref()
+                .unwrap_or(&existing.provider);
+            let (clamped, reason) = (core.workspace_above().enforce_launch_permission_mode)(
+                core,
+                Some(&existing.project),
+                &existing.cwd,
+                mode,
+                target_provider,
+            );
+            if clamped != mode {
+                return Err(CoreError::from(reason.unwrap_or_else(|| {
+                    "Organization policy does not allow that permission mode.".to_owned()
+                })));
+            }
+        } else {
+            (core.workspace_above().enforce_permission_mode_switch)(core, &params.agent_id, mode)
+                .map_err(crate::server::CoreError::from)?;
+        }
+    } else if let Some(target_provider) = params.patch.provider.as_deref() {
+        if let Some(existing) = core.workspaces().agent(&params.agent_id) {
+            let (clamped, _) = (core.workspace_above().enforce_launch_permission_mode)(
+                core,
+                Some(&existing.project),
+                &existing.cwd,
+                existing.permission_mode,
+                target_provider,
+            );
+            if clamped != existing.permission_mode {
+                params.patch.permission_mode = Some(clamped);
+            }
+        }
     }
     core.workspaces()
         .edit_agent(&params.agent_id, |agent| params.patch.apply(agent))

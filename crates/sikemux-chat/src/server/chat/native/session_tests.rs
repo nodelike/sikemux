@@ -3869,3 +3869,251 @@ async fn steered_slash_command_and_multiple_steers_behind_command_preserve_fifo_
 
     handle.abort();
 }
+static CLAMP_CANCEL_CALLED: AtomicBool = AtomicBool::new(false);
+static CLAMP_STOP_CALLED: AtomicBool = AtomicBool::new(false);
+static CLAMP_PROMPT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static CLAMP_STEER_CALLED: AtomicBool = AtomicBool::new(false);
+static CLAMP_FINISH_CANCEL: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+struct FailingClampBackend {
+    sink: Sink,
+    mode_fail: bool,
+    active_turn: Option<u64>,
+}
+
+impl Backend for FailingClampBackend {
+    type Reply = Value;
+
+    async fn start(
+        _launch: &ChatLaunch,
+        _brief: Option<&str>,
+        sink: Sink,
+    ) -> Result<(Self, Opened), String> {
+        Ok((
+            Self {
+                sink,
+                mode_fail: true,
+                active_turn: None,
+            },
+            Opened {
+                session_id: "hermes-nonreloadable".into(),
+                capabilities: json!({ "loadSession": false }),
+                setup: json!({}),
+            },
+        ))
+    }
+
+    async fn prompt(&mut self, turn: u64, _prompt: Prompt) -> Result<(), String> {
+        CLAMP_PROMPT_COUNT.fetch_add(1, Ordering::AcqRel);
+        if turn == 1 {
+            // Leave turn 1 running until cancelled.
+            self.active_turn = Some(turn);
+            return Ok(());
+        }
+        self.sink.end_turn(
+            turn,
+            TurnEnd::Completed(json!({ "stopReason": "end_turn" })),
+        );
+        Ok(())
+    }
+
+    fn steer(
+        &mut self,
+        _prompt: Prompt,
+    ) -> impl std::future::Future<Output = Result<Steered, String>> + Send + 'static {
+        CLAMP_STEER_CALLED.store(true, Ordering::Release);
+        std::future::ready(Ok(Steered::Injected))
+    }
+
+    async fn cancel(&mut self) -> Result<(), String> {
+        CLAMP_CANCEL_CALLED.store(true, Ordering::Release);
+        if let Some(turn) = self.active_turn.take() {
+            let sink = self.sink.clone();
+            tokio::spawn(async move {
+                CLAMP_FINISH_CANCEL.notified().await;
+                sink.end_turn(
+                    turn,
+                    TurnEnd::Completed(json!({ "stopReason": "cancelled" })),
+                );
+            });
+        }
+        Ok(())
+    }
+
+    async fn set_permission_mode(&mut self, _mode: PermissionMode) -> Result<(), String> {
+        if self.mode_fail {
+            return Err("Hermes cannot reload HERMES_YOLO_MODE without restart".into());
+        }
+        Ok(())
+    }
+
+    async fn set_config(&mut self, _config_id: &str, _value: &str) -> Result<Value, String> {
+        Ok(Value::Null)
+    }
+
+    async fn stop_task(&mut self, _task_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn rewind(&mut self, _message_id: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    async fn closed(&self) -> String {
+        std::future::pending().await
+    }
+
+    async fn stop(self) {
+        CLAMP_STOP_CALLED.store(true, Ordering::Release);
+    }
+
+    fn reloadable(&self) -> bool {
+        false
+    }
+
+    fn pid(&self) -> u32 {
+        1
+    }
+
+    async fn release(self) -> Result<(Value, super::super::process::Released), String> {
+        Err("unused".into())
+    }
+
+    fn adopt(
+        _launch: &ChatLaunch,
+        _sink: Sink,
+        _state: Value,
+        _agent: (Process, Writer, Lines),
+    ) -> Result<Self, String> {
+        Err("unused".into())
+    }
+
+    fn responder(&self, _reply: Self::Reply) -> Respond {
+        Box::new(|_| {})
+    }
+}
+
+#[tokio::test]
+async fn mid_turn_clamp_cancels_blocks_steer_and_rebinds_fail_closed_on_backend_error() {
+    CLAMP_CANCEL_CALLED.store(false, Ordering::Release);
+    CLAMP_STOP_CALLED.store(false, Ordering::Release);
+    CLAMP_PROMPT_COUNT.store(0, Ordering::Release);
+    CLAMP_STEER_CALLED.store(false, Ordering::Release);
+
+    let launch = ChatLaunch {
+        agent_id: "agent-hermes-clamp".to_owned(),
+        provider: "hermes".to_owned(),
+        program: std::path::PathBuf::from("hermes"),
+        args: Vec::new(),
+        env: std::collections::BTreeMap::new(),
+        cwd: std::path::PathBuf::from("/tmp"),
+        permission_mode: PermissionMode::Bypass,
+        model: None,
+        model_provider: None,
+        effort: None,
+        resume_id: Some("hermes-nonreloadable".to_owned()),
+        mcp_servers: Vec::new(),
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    let (chat, mut rx) = Chat::for_test(launch.clone(), true);
+
+    let driver = chat.clone();
+    let driver_task = tokio::spawn(async move {
+        // Start turn 1 in Bypass.
+        let _ = driver.send(ChatCommand::Prompt {
+            message_id: Some("m1".to_owned()),
+            text: "first turn".to_owned(),
+            paths: Vec::new(),
+            context: Vec::new(),
+            shown: false,
+            whose: Whose::of(true),
+        });
+        while !driver.prompted() {
+            tokio::task::yield_now().await;
+        }
+        // Policy tightens mid-turn -> ClampPermissionMode cancels turn 1 immediately.
+        let _ = driver.send(ChatCommand::ClampPermissionMode {
+            mode: PermissionMode::WorkspaceWrite,
+        });
+        while !CLAMP_CANCEL_CALLED.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+        // Steer & letter sent while cancel is in flight and pending_permission_mode is set
+        // must be rejected without touching the Bypass backend.
+        let (steer_tx, steer_rx) = tokio::sync::oneshot::channel();
+        let _ = driver.send(ChatCommand::Steer {
+            text: "sneak in".to_owned(),
+            paths: Vec::new(),
+            context: Vec::new(),
+            shown: false,
+            whose: Whose::of(true),
+            reply: steer_tx,
+        });
+        let (letter_tx, letter_rx) = tokio::sync::oneshot::channel();
+        let _ = driver.send(ChatCommand::Letter {
+            text: "agent letter".to_owned(),
+            paths: Vec::new(),
+            person: false,
+            reply: letter_tx,
+        });
+        let steer_res = steer_rx.await.expect("steer reply");
+        assert_eq!(
+            steer_res,
+            Ok(Steered::PromptRequired),
+            "steer must defer via PromptRequired while pending_permission_mode is active"
+        );
+        let letter_res = letter_rx.await.expect("letter reply");
+        assert_eq!(
+            letter_res,
+            Delivery::Refused,
+            "letter must be refused while pending_permission_mode is active"
+        );
+        // Now let turn 1 finish cancelling so session applies the pending clamp fail-closed.
+        CLAMP_FINISH_CANCEL.notify_one();
+    });
+
+    let outcome = run::<FailingClampBackend>(
+        chat.clone(),
+        launch,
+        &mut rx,
+        Begin::Start {
+            rebind: None,
+            notice: None,
+        },
+    )
+    .await
+    .expect("session should break fail-closed with Outcome::Rebind");
+
+    let _ = driver_task.await;
+    assert!(
+        CLAMP_CANCEL_CALLED.load(Ordering::Acquire),
+        "mid-turn ClampPermissionMode must cancel the running Bypass turn"
+    );
+    assert!(
+        !CLAMP_STEER_CALLED.load(Ordering::Acquire),
+        "steer/letter must not reach backend while pending_permission_mode is active"
+    );
+    assert!(
+        CLAMP_STOP_CALLED.load(Ordering::Acquire),
+        "failed backend.set_permission_mode on clamp must stop the old Bypass process"
+    );
+    assert_eq!(
+        CLAMP_PROMPT_COUNT.load(Ordering::Acquire),
+        1,
+        "no second prompt may execute in the unclamped Bypass backend"
+    );
+    let rebind = match outcome {
+        Outcome::Rebind(rebind) => rebind,
+        _ => panic!("expected Outcome::Rebind fail-closed when set_permission_mode errors"),
+    };
+    assert_eq!(
+        rebind.launch.permission_mode,
+        PermissionMode::WorkspaceWrite
+    );
+    assert!(
+        rebind.launch.resume_id.is_none(),
+        "non-reloadable backend (e.g. Hermes !can_load) must restart fresh without resume_id"
+    );
+}

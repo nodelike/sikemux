@@ -936,6 +936,10 @@ pub async fn run<B: Backend>(
 
     let (stalled_tx, mut stalled_rx) = mpsc::unbounded_channel::<u64>();
     let telling = sink(false);
+    let initial_pending_mode = {
+        let feed_mode = chat.feed.permission_mode();
+        (feed_mode < launch.permission_mode).then_some(feed_mode)
+    };
     let mut running = Running {
         chat,
         launch: &launch,
@@ -945,175 +949,200 @@ pub async fn run<B: Backend>(
         stalled: stalled_tx,
         broken: broken_rx,
         sink: telling,
-        pending_permission_mode: None,
+        pending_permission_mode: initial_pending_mode,
     };
     rotation::runs_on(&running.chat, running.footing());
-    running.opened(replay).await;
     let mut deferred = VecDeque::new();
     let mut pending_permission_sync: Option<tokio::time::Instant> = None;
-    let end = loop {
-        if !running.chat.prompted() {
-            running.apply_pending_permission_mode().await;
-        }
-        if !running.chat.prompted() && deferred.is_empty() && commands.is_empty() {
-            running.ready_rotation(commands).await;
-            if !running.chat.working()
-                && !running.chat.prompted()
-                && deferred.is_empty()
-                && commands.is_empty()
-            {
-                running.compact_over_cap().await;
-            }
-        }
-        let woke = if let Some(command) = deferred.pop_front() {
-            Woke::Command(Some(command))
-        } else {
-            running.rest();
-            // What the agent already said is taken in before the next command,
-            // so a turn's failure or end is never cut off by letting go of the
-            // agent.
-            let retry_at = running
-                .state
-                .network_retry_wait
-                .as_ref()
-                .map(|wait| wait.next_at);
-            let sync_at = pending_permission_sync
-                .filter(|_| !running.chat.prompted() && running.backend.needs_permission_sync());
-            tokio::select! {
-                biased;
-                Some(reason) = running.broken.recv() => Woke::Broken(reason),
-                Some(failed) = failed_rx.recv() => Woke::Failed(failed),
-                Some(stalled) = stalled_rx.recv() => Woke::Stalled(stalled),
-                Some(settled) = settled_rx.recv() => Woke::Settled(settled),
-                reason = running.backend.closed() => Woke::Closed(reason),
-                command = commands.recv() => Woke::Command(command),
-                () = async {
-                    match sync_at {
-                        Some(at) => tokio::time::sleep_until(at).await,
-                        None => std::future::pending().await,
-                    }
-                } => Woke::SyncPermissionMode,
-                () = async {
-                    match retry_at {
-                        Some(at) => tokio::time::sleep_until(at).await,
-                        None => std::future::pending().await,
-                    }
-                } => Woke::RetryNetwork,
-            }
-        };
-        running.chat.at_rest.store(false, Ordering::Release);
-        let next = match woke {
-            Woke::Command(Some(ChatCommand::SetPermissionMode { mut mode, reply })) => {
-                let mut replies = vec![reply];
-                while matches!(
-                    deferred.front(),
-                    Some(ChatCommand::SetPermissionMode { .. })
-                ) {
-                    if let Some(ChatCommand::SetPermissionMode {
-                        mode: newer,
-                        reply: newer_reply,
-                    }) = deferred.pop_front()
-                    {
-                        mode = newer;
-                        replies.push(newer_reply);
-                    }
+    let end = match running.opened(replay).await {
+        ControlFlow::Break(end) => end,
+        ControlFlow::Continue(()) => loop {
+            if !running.chat.prompted() {
+                if let ControlFlow::Break(end) = running.apply_pending_permission_mode(None).await {
+                    break end;
                 }
-                if deferred.is_empty() {
-                    while let Ok(queued) = commands.try_recv() {
-                        match queued {
-                            ChatCommand::SetPermissionMode {
-                                mode: newer,
-                                reply: newer_reply,
-                            } => {
-                                mode = newer;
-                                replies.push(newer_reply);
-                            }
-                            other => {
-                                deferred.push_back(other);
-                                break;
-                            }
-                        }
-                    }
-                }
-                running.set_permission_mode(mode, replies).await;
-                pending_permission_sync = running
-                    .backend
-                    .needs_permission_sync()
-                    .then(|| tokio::time::Instant::now() + PERMISSION_SYNC_DEBOUNCE);
-                ControlFlow::Continue(())
             }
-            Woke::SyncPermissionMode => {
-                if !running.chat.prompted() && deferred.is_empty() && commands.is_empty() {
-                    pending_permission_sync = None;
-                    if running.backend.needs_permission_sync() {
-                        match running.backend.sync_permission_mode().await {
-                            Ok(()) => running.chat.note_agent(running.backend.pid()),
-                            Err(error) => {
-                                eprintln!("sikemux core: deferred permission sync failed: {error}");
-                            }
-                        }
-                    }
-                }
-                ControlFlow::Continue(())
-            }
-            Woke::Command(Some(ChatCommand::HandOver { reply })) => {
-                return Ok(running.hand_over(reply).await);
-            }
-            Woke::Command(Some(ChatCommand::TakeHandoff)) => {
-                if running.chat.working()
-                    || running.chat.prompted()
-                    || running.chat.feed.has_queued()
-                    || !deferred.is_empty()
-                    || !commands.is_empty()
+            if !running.chat.prompted() && deferred.is_empty() && commands.is_empty() {
+                running.ready_rotation(commands).await;
+                if !running.chat.working()
+                    && !running.chat.prompted()
+                    && deferred.is_empty()
+                    && commands.is_empty()
                 {
-                    running.chat.meter.compaction_failed();
-                } else if running.backend.supports_handoff() {
-                    match running.take_note(commands).await {
-                        Ok(note) => {
-                            running.chat.rotation.note_handoff(note);
-                            running.chat.meter.compaction_over();
+                    running.compact_over_cap().await;
+                }
+            }
+            let woke = if let Some(command) = deferred.pop_front() {
+                Woke::Command(Some(command))
+            } else {
+                running.rest();
+                // What the agent already said is taken in before the next command,
+                // so a turn's failure or end is never cut off by letting go of the
+                // agent.
+                let retry_at = running
+                    .state
+                    .network_retry_wait
+                    .as_ref()
+                    .map(|wait| wait.next_at);
+                let sync_at = pending_permission_sync.filter(|_| {
+                    !running.chat.prompted()
+                        && running.pending_permission_mode.is_none()
+                        && running.backend.needs_permission_sync()
+                });
+                tokio::select! {
+                    biased;
+                    Some(reason) = running.broken.recv() => Woke::Broken(reason),
+                    Some(failed) = failed_rx.recv() => Woke::Failed(failed),
+                    Some(stalled) = stalled_rx.recv() => Woke::Stalled(stalled),
+                    Some(settled) = settled_rx.recv() => Woke::Settled(settled),
+                    reason = running.backend.closed() => Woke::Closed(reason),
+                    command = commands.recv() => Woke::Command(command),
+                    () = async {
+                        match sync_at {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending().await,
                         }
-                        Err(error) => {
-                            running.chat.meter.compaction_failed();
-                            eprintln!("sikemux core: no handoff note was taken: {error}");
+                    } => Woke::SyncPermissionMode,
+                    () = async {
+                        match retry_at {
+                            Some(at) => tokio::time::sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    } => Woke::RetryNetwork,
+                }
+            };
+            running.chat.at_rest.store(false, Ordering::Release);
+            let next = match woke {
+                Woke::Command(Some(ChatCommand::SetPermissionMode { mut mode, reply })) => {
+                    let mut replies = vec![reply];
+                    while matches!(
+                        deferred.front(),
+                        Some(ChatCommand::SetPermissionMode { .. })
+                    ) {
+                        if let Some(ChatCommand::SetPermissionMode {
+                            mode: newer,
+                            reply: newer_reply,
+                        }) = deferred.pop_front()
+                        {
+                            mode = newer;
+                            replies.push(newer_reply);
                         }
                     }
-                } else if running.backend.supports_compact() {
-                    if let Err(error) = running.compact_backend().await {
+                    if deferred.is_empty() {
+                        while let Ok(queued) = commands.try_recv() {
+                            match queued {
+                                ChatCommand::SetPermissionMode {
+                                    mode: newer,
+                                    reply: newer_reply,
+                                } => {
+                                    mode = newer;
+                                    replies.push(newer_reply);
+                                }
+                                other => {
+                                    deferred.push_back(other);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let flow = running.set_permission_mode(mode, replies).await;
+                    if flow.is_continue() {
+                        pending_permission_sync = running
+                            .backend
+                            .needs_permission_sync()
+                            .then(|| tokio::time::Instant::now() + PERMISSION_SYNC_DEBOUNCE);
+                    }
+                    flow
+                }
+                Woke::SyncPermissionMode => {
+                    if !running.chat.prompted()
+                        && running.pending_permission_mode.is_none()
+                        && deferred.is_empty()
+                        && commands.is_empty()
+                    {
+                        pending_permission_sync = None;
+                        if running.current_mode_denied_by_policy() {
+                            running
+                                .enforce_clamped_mode(PermissionMode::WorkspaceWrite, None)
+                                .await
+                        } else {
+                            if running.backend.needs_permission_sync() {
+                                match running.backend.sync_permission_mode().await {
+                                    Ok(()) => running.chat.note_agent(running.backend.pid()),
+                                    Err(error) => {
+                                        eprintln!(
+                                            "sikemux core: deferred permission sync failed: {error}"
+                                        );
+                                    }
+                                }
+                            }
+                            ControlFlow::Continue(())
+                        }
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                }
+                Woke::Command(Some(ChatCommand::HandOver { reply })) => {
+                    return Ok(running.hand_over(reply).await);
+                }
+                Woke::Command(Some(ChatCommand::TakeHandoff)) => {
+                    if running.chat.working()
+                        || running.chat.prompted()
+                        || running.chat.feed.has_queued()
+                        || !deferred.is_empty()
+                        || !commands.is_empty()
+                    {
+                        running.chat.meter.compaction_failed();
+                    } else if running.backend.supports_handoff() {
+                        match running.take_note(commands).await {
+                            Ok(note) => {
+                                running.chat.rotation.note_handoff(note);
+                                running.chat.meter.compaction_over();
+                            }
+                            Err(error) => {
+                                running.chat.meter.compaction_failed();
+                                eprintln!("sikemux core: no handoff note was taken: {error}");
+                            }
+                        }
+                    } else if running.backend.supports_compact() {
+                        if let Err(error) = running.compact_backend().await {
+                            running.chat.meter.compaction_failed();
+                            eprintln!("sikemux core: an idle chat was not compacted: {error}");
+                        }
+                    } else {
+                        running.chat.meter.compaction_failed();
+                    }
+                    ControlFlow::Continue(())
+                }
+                Woke::Command(Some(ChatCommand::Compact)) => {
+                    if running.chat.working()
+                        || running.chat.prompted()
+                        || running.chat.feed.has_queued()
+                        || !deferred.is_empty()
+                        || !commands.is_empty()
+                    {
+                        running.chat.meter.compaction_failed();
+                    } else if let Err(error) = running.compact_backend().await {
                         running.chat.meter.compaction_failed();
                         eprintln!("sikemux core: an idle chat was not compacted: {error}");
                     }
-                } else {
-                    running.chat.meter.compaction_failed();
+                    ControlFlow::Continue(())
                 }
-                ControlFlow::Continue(())
-            }
-            Woke::Command(Some(ChatCommand::Compact)) => {
-                if running.chat.working()
-                    || running.chat.prompted()
-                    || running.chat.feed.has_queued()
-                    || !deferred.is_empty()
-                    || !commands.is_empty()
-                {
-                    running.chat.meter.compaction_failed();
-                } else if let Err(error) = running.compact_backend().await {
-                    running.chat.meter.compaction_failed();
-                    eprintln!("sikemux core: an idle chat was not compacted: {error}");
+                Woke::Command(Some(command)) => {
+                    running.command(command, commands, &mut deferred).await
                 }
-                ControlFlow::Continue(())
+                Woke::Command(None) => ControlFlow::Break(Outcome::Ended(SessionEnd::Requested)),
+                Woke::Closed(reason) => ControlFlow::Break(running.stopped(false, reason).await),
+                Woke::Broken(reason) => ControlFlow::Break(running.stopped(true, reason).await),
+                Woke::Failed(failed) => running.failed(failed).await,
+                Woke::Settled(settled) => running.settled(settled),
+                Woke::Stalled(stalled) => running.stalled(stalled).await,
+                Woke::RetryNetwork => running.execute_network_retry(false).await,
+            };
+            if let ControlFlow::Break(end) = next {
+                break end;
             }
-            Woke::Command(Some(command)) => running.command(command, commands, &mut deferred).await,
-            Woke::Command(None) => ControlFlow::Break(Outcome::Ended(SessionEnd::Requested)),
-            Woke::Closed(reason) => ControlFlow::Break(running.stopped(false, reason).await),
-            Woke::Broken(reason) => ControlFlow::Break(running.stopped(true, reason).await),
-            Woke::Failed(failed) => running.failed(failed).await,
-            Woke::Settled(settled) => running.settled(settled),
-            Woke::Stalled(stalled) => running.stalled(stalled).await,
-            Woke::RetryNetwork => running.execute_network_retry(false).await,
-        };
-        if let ControlFlow::Break(end) = next {
-            break end;
-        }
+        },
     };
     running.tell_reach();
     running.backend.stop().await;
@@ -1144,13 +1173,19 @@ enum Summarise {
 impl<B: Backend> Running<'_, B> {
     /// Waits out a stop asked before this core took the chat over, and sends the prompt the
     /// agent was started again to carry on with.
-    async fn opened(&mut self, replay: Option<Replay>) {
+    async fn opened(&mut self, replay: Option<Replay>) -> ControlFlow<Outcome> {
         if let Some(turn) = self.state.stopping.filter(|turn| *turn == self.state.turn) {
             if self.chat.prompted() {
                 stall_later(turn, &self.stalled);
             }
         }
         if let Some(mut replay) = replay {
+            if let ControlFlow::Break(outcome) = self
+                .apply_pending_permission_mode(Some(replay.clone()))
+                .await
+            {
+                return ControlFlow::Break(outcome);
+            }
             if replay.announce {
                 self.take_calm_reports(&mut replay);
                 self.show(&replay);
@@ -1158,8 +1193,12 @@ impl<B: Backend> Running<'_, B> {
             if !crate::server::chat::prompt::is_command(&replay.text) {
                 self.rotate_if_due().await;
             }
-            self.send(replay).await;
+            return self.send(replay).await;
         }
+        if !self.chat.prompted() {
+            return self.apply_pending_permission_mode(None).await;
+        }
+        ControlFlow::Continue(())
     }
 
     /// The session the chat runs on now, and its model and account.
@@ -1202,8 +1241,22 @@ impl<B: Backend> Running<'_, B> {
         rotation::readied(&self.chat, &session, note);
     }
 
+    fn current_mode_denied_by_policy(&self) -> bool {
+        let mode = self.chat.feed.permission_mode();
+        self.chat.core.upgrade().is_some_and(|core| {
+            (core.chat_above().enforce_permission_mode_switch)(&core, self.chat.agent_id(), mode)
+                .is_err()
+        })
+    }
+
     async fn compact_backend(&mut self) -> Result<(), String> {
         if self.backend.needs_permission_sync() {
+            if self.current_mode_denied_by_policy() {
+                self.pending_permission_mode = Some(PermissionMode::WorkspaceWrite);
+                return Err(
+                    "Organization policy restricted this chat's permission mode.".to_owned(),
+                );
+            }
             self.backend.sync_permission_mode().await?;
             self.chat.note_agent(self.backend.pid());
         }
@@ -1400,6 +1453,9 @@ impl<B: Backend> Running<'_, B> {
                         self.chat.meter.compaction_over();
                         return Summarise::Cancelled;
                     }
+                    Some(ChatCommand::ClampPermissionMode { mode }) => {
+                        self.pending_permission_mode = Some(mode);
+                    }
                     Some(ChatCommand::Steer {
                         text,
                         paths,
@@ -1590,8 +1646,16 @@ impl<B: Backend> Running<'_, B> {
 
     /// Starts the next turn with `replay`, which is kept to go again should the agent be
     /// started again under the chat, or says why it could not start.
-    async fn send(&mut self, mut replay: Replay) {
-        self.apply_pending_permission_mode().await;
+    async fn send(&mut self, mut replay: Replay) -> ControlFlow<Outcome> {
+        if let ControlFlow::Break(outcome) = self
+            .apply_pending_permission_mode(Some(Replay {
+                announce: false,
+                ..replay.clone()
+            }))
+            .await
+        {
+            return ControlFlow::Break(outcome);
+        }
         self.state.turn += 1;
         self.chat.begin_turn();
         let mut pending_mem_rev: Option<(u64, u64)> = None;
@@ -1685,14 +1749,19 @@ impl<B: Backend> Running<'_, B> {
             }
         }
         let prompt_res = if self.backend.needs_permission_sync() {
-            match self.backend.sync_permission_mode().await {
-                Ok(()) => {
-                    self.chat.note_agent(self.backend.pid());
-                    self.backend
-                        .prompt(self.state.turn, Prompt::from(&replay))
-                        .await
+            if self.current_mode_denied_by_policy() {
+                self.pending_permission_mode = Some(PermissionMode::WorkspaceWrite);
+                Err("Organization policy restricted this chat's permission mode.".to_owned())
+            } else {
+                match self.backend.sync_permission_mode().await {
+                    Ok(()) => {
+                        self.chat.note_agent(self.backend.pid());
+                        self.backend
+                            .prompt(self.state.turn, Prompt::from(&replay))
+                            .await
+                    }
+                    Err(error) => Err(error),
                 }
-                Err(error) => Err(error),
             }
         } else {
             self.backend
@@ -1715,7 +1784,7 @@ impl<B: Backend> Running<'_, B> {
         });
         if let Err(error) = prompt_res {
             if sounds_offline(&error) && self.schedule_network_retry(false) {
-                return;
+                return ControlFlow::Continue(());
             }
             if sounds_offline(&error) {
                 self.fail_network_permanently(Failure::lost_connection(error), None);
@@ -1723,6 +1792,7 @@ impl<B: Backend> Running<'_, B> {
                 self.chat.fail_turn(error_message(error));
             }
         }
+        ControlFlow::Continue(())
     }
 
     fn network_retry_policy(&self) -> NetworkRetryPolicy {
@@ -1879,6 +1949,15 @@ impl<B: Backend> Running<'_, B> {
                 })));
             }
         }
+        if let ControlFlow::Break(outcome) = self
+            .apply_pending_permission_mode(Some(Replay {
+                announce: false,
+                ..prompt.clone()
+            }))
+            .await
+        {
+            return ControlFlow::Break(outcome);
+        }
         self.sink.update(
             &self.state.session_id,
             crate::acp::failure::retrying(
@@ -1891,6 +1970,14 @@ impl<B: Backend> Running<'_, B> {
         self.chat.clear_open_tools();
         self.state.turn += 1;
         if self.backend.needs_permission_sync() {
+            if self.current_mode_denied_by_policy() {
+                self.pending_permission_mode = Some(PermissionMode::WorkspaceWrite);
+                self.state.network_retry_active = None;
+                self.chat.fail_turn(error_message(
+                    "Organization policy restricted this chat's permission mode.".to_owned(),
+                ));
+                return ControlFlow::Continue(());
+            }
             if let Err(error) = self.backend.sync_permission_mode().await {
                 self.state.network_retry_active = None;
                 self.chat.fail_turn(error_message(error));
@@ -2301,9 +2388,11 @@ impl<B: Backend> Running<'_, B> {
                 return self.switch_account(account, moved).await;
             }
             ChatCommand::SetPermissionMode { mode, reply } => {
-                self.set_permission_mode(mode, vec![reply]).await
+                return self.set_permission_mode(mode, vec![reply]).await;
             }
-            ChatCommand::ClampPermissionMode { mode } => self.clamp_permission_mode(mode).await,
+            ChatCommand::ClampPermissionMode { mode } => {
+                return self.clamp_permission_mode(mode).await;
+            }
             ChatCommand::SetConfig {
                 config_id,
                 value,
@@ -2376,7 +2465,7 @@ impl<B: Backend> Running<'_, B> {
         person: bool,
         reply: tokio::sync::oneshot::Sender<Delivery>,
     ) {
-        if self.state.network_retry_wait.is_some() {
+        if self.state.network_retry_wait.is_some() || self.pending_permission_mode.is_some() {
             let _ = reply.send(Delivery::Refused);
             return;
         }
@@ -2515,8 +2604,7 @@ impl<B: Backend> Running<'_, B> {
                 }
             }
         }
-        self.send(replay).await;
-        ControlFlow::Continue(())
+        self.send(replay).await
     }
 
     /// Takes the conversation back to before the person's message `message_id` and sends
@@ -2584,8 +2672,7 @@ impl<B: Backend> Running<'_, B> {
         self.show(&replay);
         self.chat.start_prompted();
         drop(editing);
-        self.send(replay).await;
-        ControlFlow::Continue(())
+        self.send(replay).await
     }
 
     /// Moves the chat to `account`, once the running turn has stopped. Asked for the account
@@ -2672,47 +2759,144 @@ impl<B: Backend> Running<'_, B> {
         &mut self,
         mode: PermissionMode,
         replies: Vec<tokio::sync::oneshot::Sender<Result<(), String>>>,
-    ) {
-        let result = if self.chat.prompted() {
-            Err("Stop the current turn before changing permissions".into())
-        } else {
-            self.backend.set_permission_mode(mode).await
+    ) -> ControlFlow<Outcome> {
+        let send_all = |replies: Vec<tokio::sync::oneshot::Sender<Result<(), String>>>,
+                        result: Result<(), String>| {
+            for reply in replies {
+                let _ = reply.send(result.clone());
+            }
         };
+        if self.chat.prompted() {
+            send_all(
+                replies,
+                Err("Stop the current turn before changing permissions".into()),
+            );
+            return ControlFlow::Continue(());
+        }
+        // Re-check policy inside the session loop so a queued SetPermissionMode cannot race
+        // past a live ClampPermissionMode and re-escalate.
+        if let Some(core) = self.chat.core.upgrade() {
+            if let Err(reason) = (core.chat_above().enforce_permission_mode_switch)(
+                &core,
+                self.chat.agent_id(),
+                mode,
+            ) {
+                send_all(replies, Err(reason));
+                return ControlFlow::Continue(());
+            }
+        }
+        if self
+            .pending_permission_mode
+            .is_some_and(|pending| mode > pending)
+        {
+            send_all(
+                replies,
+                Err("Organization policy restricted this chat's permission mode.".into()),
+            );
+            return ControlFlow::Continue(());
+        }
+        let result = self.backend.set_permission_mode(mode).await;
         if result.is_ok() {
+            if let Some(core) = self.chat.core.upgrade() {
+                if let Err(reason) = (core.chat_above().enforce_permission_mode_switch)(
+                    &core,
+                    self.chat.agent_id(),
+                    mode,
+                ) {
+                    let feed_mode = self.chat.feed.permission_mode();
+                    let clamped = if feed_mode < mode {
+                        feed_mode
+                    } else {
+                        PermissionMode::WorkspaceWrite
+                    };
+                    send_all(replies, Err(reason));
+                    return self.enforce_clamped_mode(clamped, None).await;
+                }
+            }
             self.pending_permission_mode = None;
             self.chat.note_agent(self.backend.pid());
             self.chat.set_permission_mode(mode);
         }
-        for reply in replies {
-            let _ = reply.send(result.clone());
-        }
+        send_all(replies, result);
+        ControlFlow::Continue(())
     }
 
-    async fn clamp_permission_mode(&mut self, mode: PermissionMode) {
+    async fn clamp_permission_mode(&mut self, mode: PermissionMode) -> ControlFlow<Outcome> {
+        self.pending_permission_mode = Some(mode);
         if self.chat.prompted() {
-            self.pending_permission_mode = Some(mode);
-            return;
+            // Cancel the active turn immediately so a subprocess running in native Bypass cannot
+            // keep auto-executing tools locally while waiting for turn end.
+            self.state.stopping = Some(self.state.turn);
+            let sent = self.backend.cancel().await;
+            self.chat.cancel_sent(sent, self.state.turn, &self.stalled);
+            return ControlFlow::Continue(());
         }
-        self.pending_permission_mode = None;
-        if let Err(error) = self.backend.set_permission_mode(mode).await {
-            eprintln!(
-                "sikemux core: failed to sync clamped permission mode {} for {}: {error}",
-                mode.as_str(),
-                self.chat.agent_id(),
-            );
-        }
+        self.enforce_clamped_mode(mode, None).await
     }
 
-    async fn apply_pending_permission_mode(&mut self) {
-        let Some(mode) = self.pending_permission_mode.take() else {
-            return;
+    async fn apply_pending_permission_mode(
+        &mut self,
+        replay: Option<Replay>,
+    ) -> ControlFlow<Outcome> {
+        let Some(mode) = self.pending_permission_mode else {
+            return ControlFlow::Continue(());
         };
-        if let Err(error) = self.backend.set_permission_mode(mode).await {
-            eprintln!(
-                "sikemux core: failed to apply deferred clamped permission mode {} for {}: {error}",
-                mode.as_str(),
-                self.chat.agent_id(),
-            );
+        self.enforce_clamped_mode(mode, replay).await
+    }
+
+    async fn enforce_clamped_mode(
+        &mut self,
+        mode: PermissionMode,
+        replay: Option<Replay>,
+    ) -> ControlFlow<Outcome> {
+        self.pending_permission_mode = Some(mode);
+        let apply_res = match self.backend.set_permission_mode(mode).await {
+            Ok(()) if self.backend.needs_permission_sync() => {
+                self.backend.sync_permission_mode().await
+            }
+            other => other,
+        };
+        match apply_res {
+            Ok(()) => {
+                self.pending_permission_mode = None;
+                self.chat.note_agent(self.backend.pid());
+                ControlFlow::Continue(())
+            }
+            Err(error) => {
+                eprintln!(
+                    "sikemux core: failed to apply clamped permission mode {} for {}: {error}; restarting backend fail-closed",
+                    mode.as_str(),
+                    self.chat.agent_id(),
+                );
+                let mut launch = self.chat.relaunch(self.launch).unwrap_or_else(|| {
+                    let mut fallback = self.chat.current_launch();
+                    fallback.resume_id = None;
+                    fallback
+                });
+                launch.permission_mode = mode;
+                if !self.state.reloadable {
+                    launch.resume_id = None;
+                }
+                let notice = Some(sikemux_fold::update::notice(
+                    "warning",
+                    "Restarted agent to enforce organization permission policy",
+                    Some(&format!(
+                        "The running agent could not switch to {} in place, so Sikemux restarted it to enforce policy.",
+                        mode.as_str()
+                    )),
+                ));
+                ControlFlow::Break(Outcome::Rebind(Box::new(Rebind {
+                    launch,
+                    replay,
+                    exhausted: Vec::new(),
+                    signed_in_again: false,
+                    poisoned_recovered: false,
+                    catalog_restarted: false,
+                    mcp_restarted: false,
+                    network_retry: None,
+                    notice,
+                })))
+            }
         }
     }
 
@@ -2722,6 +2906,17 @@ impl<B: Backend> Running<'_, B> {
         value: String,
         reply: tokio::sync::oneshot::Sender<Result<Value, String>>,
     ) {
+        if let Some(core) = self.chat.core.upgrade() {
+            if let Err(reason) = (core.chat_above().enforce_config_mode_switch)(
+                &core,
+                self.chat.agent_id(),
+                &config_id,
+                &value,
+            ) {
+                let _ = reply.send(Err(reason));
+                return;
+            }
+        }
         let blocked = self.chat.prompted() && !(B::EFFORT_MID_TURN && self.is_effort(&config_id));
         let mut result = if blocked {
             Err("Stop the current turn before changing the model".into())
@@ -2808,7 +3003,10 @@ impl<B: Backend> Running<'_, B> {
         whose: Whose,
         reply: tokio::sync::oneshot::Sender<Result<Steered, String>>,
     ) {
-        if !self.chat.prompted() || self.state.network_retry_wait.is_some() {
+        if !self.chat.prompted()
+            || self.state.network_retry_wait.is_some()
+            || self.pending_permission_mode.is_some()
+        {
             let _ = reply.send(Ok(Steered::PromptRequired));
             return;
         }
@@ -2843,10 +3041,7 @@ impl<B: Backend> Running<'_, B> {
             .wait_for_compaction(Some(&mut prompt), commands, deferred)
             .await
         {
-            Summarise::Ready => {
-                self.send(prompt).await;
-                ControlFlow::Continue(())
-            }
+            Summarise::Ready => self.send(prompt).await,
             Summarise::Cancelled => {
                 self.chat.finish_turn(turn_answer(StopReason::Cancelled));
                 ControlFlow::Continue(())

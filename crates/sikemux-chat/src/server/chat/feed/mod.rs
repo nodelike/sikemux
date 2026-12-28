@@ -135,6 +135,8 @@ pub struct FeedState {
     history: Option<HistoryState>,
     start: Option<ChatStart>,
     permission_mode: PermissionMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    permission_policy: Option<sikemux_view::org_catalog::PermissionPolicyLock>,
     title: Option<String>,
     reach: Option<(String, Reach)>,
     #[serde(default)]
@@ -472,7 +474,7 @@ impl Feed {
                 config_options,
                 status: None,
                 permission_mode: state.permission_mode,
-                permission_policy: None,
+                permission_policy: state.permission_policy,
                 title: state.title,
                 cost_usd: None,
                 closed: false,
@@ -529,6 +531,7 @@ impl Feed {
             history,
             start: inner.start.clone(),
             permission_mode: inner.permission_mode,
+            permission_policy: inner.permission_policy.clone(),
             title: inner.title.clone(),
             reach: inner.reach.clone(),
             queued: std::mem::take(&mut inner.queued),
@@ -1357,14 +1360,22 @@ impl Feed {
         self.flush_locked(&mut inner);
     }
 
-    /// Returns the active session-mode config option id advertised by this chat, if any.
-    pub fn session_mode_id(&self) -> Option<String> {
+    /// Returns all session-mode config option ids (`category == "mode"`) advertised by this chat.
+    pub fn session_mode_ids(&self) -> Vec<String> {
         let inner = self.inner.locked();
         inner
             .config_options
             .as_ref()
-            .and_then(sikemux_fold::pickers::session_mode)
-            .map(|picker| picker.id)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|row| {
+                row.get("category")
+                    .and_then(Value::as_str)
+                    .is_some_and(|category| category.trim().eq_ignore_ascii_case("mode"))
+            })
+            .filter_map(|row| row.get("id").and_then(Value::as_str).map(str::to_owned))
+            .collect()
     }
 
     pub fn set_changing_mode(&self, changing: bool) {

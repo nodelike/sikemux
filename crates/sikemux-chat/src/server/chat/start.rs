@@ -708,6 +708,13 @@ pub fn adopt(
     // Known before the tool endpoint is taken up, so the agent's next call is not refused.
     sikemux_agents::callers::started(live.agent.pid, &live.launch.agent_id);
     let feed = Feed::restored(live.launch.agent_id.clone(), live.feed);
+    let project_key = core
+        .workspaces()
+        .agent(&live.launch.agent_id)
+        .map(|agent| agent.project);
+    let lock =
+        (core.chat_above().permission_policy_lock)(core, project_key.as_deref(), &live.launch.cwd);
+    feed.set_permission_policy(lock);
     let registry::Inserted {
         chat,
         queue,

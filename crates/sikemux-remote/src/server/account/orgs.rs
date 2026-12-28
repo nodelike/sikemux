@@ -249,14 +249,19 @@ fn now_unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// Verifies `record`'s Ed25519 signature (when present or required) and checks expiry and offline
-/// grace staleness at `now_secs`.
-pub fn verify_policy_record(
+/// Cryptographic portion of policy verification, safe to cache across calls while the policy
+/// record and signing keys remain unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SigVerification {
+    SignedValid,
+    UnsignedAllowed,
+    Tampered { reason: String },
+}
+
+pub(crate) fn verify_policy_signature(
     record: &OrgAutonomyPolicyRecord,
     keys: Option<&PolicySigningKeys>,
-    reachable: bool,
-    now_secs: i64,
-) -> PolicyVerification {
+) -> SigVerification {
     let sig_text = record
         .policy_signature
         .as_deref()
@@ -271,10 +276,10 @@ pub fn verify_policy_record(
     let requires_sig =
         keys.is_some_and(|configured| configured.has_explicit_key_for_org(&record.org_id));
 
-    let signed = match sig_text {
+    match sig_text {
         Some(raw_sig) => {
             let Some(signature) = decode_fixed_bytes::<64>(raw_sig) else {
-                return PolicyVerification::Tampered {
+                return SigVerification::Tampered {
                     reason: "policy signature is malformed".into(),
                 };
             };
@@ -285,7 +290,7 @@ pub fn verify_policy_record(
                     TrustedKeys::for_this_build().get(id).copied()
                 });
             let Some(public_key) = public_key else {
-                return PolicyVerification::Tampered {
+                return SigVerification::Tampered {
                     reason: match key_id {
                         Some(id) => format!("unknown policy signing key \"{id}\""),
                         None => "no trusted public key configured to verify signed policy".into(),
@@ -297,20 +302,33 @@ pub fn verify_policy_record(
                 .verify(&message, &signature)
                 .is_err()
             {
-                return PolicyVerification::Tampered {
+                return SigVerification::Tampered {
                     reason: "Ed25519 policy signature verification failed".into(),
                 };
             }
-            true
+            SigVerification::SignedValid
         }
         None => {
             if requires_sig {
-                return PolicyVerification::Tampered {
+                return SigVerification::Tampered {
                     reason: "org policy is missing required Ed25519 signature".into(),
                 };
             }
-            false
+            SigVerification::UnsignedAllowed
         }
+    }
+}
+
+fn verify_policy_freshness(
+    record: &OrgAutonomyPolicyRecord,
+    sig: SigVerification,
+    reachable: bool,
+    now_secs: i64,
+) -> PolicyVerification {
+    let signed = match sig {
+        SigVerification::SignedValid => true,
+        SigVerification::UnsignedAllowed => false,
+        SigVerification::Tampered { reason } => return PolicyVerification::Tampered { reason },
     };
 
     if let Some(issued_at) = record.issued_at {
@@ -359,6 +377,18 @@ pub fn verify_policy_record(
     } else {
         PolicyVerification::UnsignedAllowed
     }
+}
+
+/// Verifies `record`'s Ed25519 signature (when present or required) and checks expiry and offline
+/// grace staleness at `now_secs`.
+pub fn verify_policy_record(
+    record: &OrgAutonomyPolicyRecord,
+    keys: Option<&PolicySigningKeys>,
+    reachable: bool,
+    now_secs: i64,
+) -> PolicyVerification {
+    let sig = verify_policy_signature(record, keys);
+    verify_policy_freshness(record, sig, reachable, now_secs)
 }
 
 fn load_env_signing_keys() -> Option<PolicySigningKeys> {
@@ -931,8 +961,22 @@ pub fn autonomy_policy_verified(
     let Some(record) = record else {
         return (None, reachable, PolicyVerification::UnsignedAllowed);
     };
+    let generation = server.account.policy_cache_gen();
     let keys = resolve_signing_keys_on(core, &server);
-    let verification = verify_policy_record(&record, keys.as_ref(), reachable, now_unix_secs());
+    let sig = if let Some(cached) =
+        server
+            .account
+            .cached_sig_verification(&raw_org_id, generation, &keys)
+    {
+        cached
+    } else {
+        let computed = verify_policy_signature(&record, keys.as_ref());
+        server
+            .account
+            .store_sig_verification(&raw_org_id, generation, keys, computed.clone());
+        computed
+    };
+    let verification = verify_policy_freshness(&record, sig, reachable, now_unix_secs());
     if matches!(
         verification,
         PolicyVerification::Valid | PolicyVerification::UnsignedAllowed

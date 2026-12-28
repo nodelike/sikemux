@@ -565,6 +565,12 @@ pub fn evaluate_launch_mode(
     supports_auto: bool,
 ) -> (PermissionMode, Option<String>) {
     let Some(policy) = policy else {
+        if mode == PermissionMode::Auto && !supports_auto {
+            return (
+                PermissionMode::WorkspaceWrite,
+                Some("This agent does not support Auto Mode; using Safe approval mode.".to_owned()),
+            );
+        }
         return (mode, None);
     };
     if let Some(reason) = policy.fail_closed_reason() {
@@ -586,12 +592,20 @@ pub fn evaluate_launch_mode(
         );
     }
 
-    if policy.auto_mode_policy == AutoModePolicy::Disabled && mode == PermissionMode::Auto {
-        let subject = policy.subject();
-        return (
-            PermissionMode::WorkspaceWrite,
-            Some(format!("{subject} disables Auto Mode.")),
-        );
+    if mode == PermissionMode::Auto {
+        if policy.auto_mode_policy == AutoModePolicy::Disabled {
+            let subject = policy.subject();
+            return (
+                PermissionMode::WorkspaceWrite,
+                Some(format!("{subject} disables Auto Mode.")),
+            );
+        }
+        if !supports_auto {
+            return (
+                PermissionMode::WorkspaceWrite,
+                Some("This agent does not support Auto Mode; using Safe approval mode.".to_owned()),
+            );
+        }
     }
 
     if mode == PermissionMode::Bypass {
@@ -619,12 +633,14 @@ pub fn evaluate_launch_mode(
     (mode, None)
 }
 
-/// Checks whether switching an existing agent to `mode` is permitted by `policy`.
+/// Checks whether switching an existing agent to `mode` is permitted by `policy` and
+/// the provider's `supports_auto` capability.
 pub fn evaluate_mode_switch(
     policy: Option<&OrgAutonomyPolicy>,
     mode: PermissionMode,
+    supports_auto: bool,
 ) -> YoloDecision {
-    let (clamped, reason) = evaluate_launch_mode(policy, mode, true);
+    let (clamped, reason) = evaluate_launch_mode(policy, mode, supports_auto);
     if clamped != mode {
         return YoloDecision::Denied {
             reason: reason.unwrap_or_else(|| {
@@ -1560,6 +1576,24 @@ mod tests {
         assert_eq!(
             evaluate_launch_mode(Some(&yolo_disabled), PermissionMode::Bypass, false).0,
             PermissionMode::WorkspaceWrite
+        );
+
+        // Requesting Auto directly on a provider with supports_auto == false must clamp/deny to
+        // WorkspaceWrite both when no org policy applies and when org policy allows Auto.
+        assert_eq!(
+            evaluate_launch_mode(None, PermissionMode::Auto, false).0,
+            PermissionMode::WorkspaceWrite
+        );
+        assert_eq!(
+            evaluate_launch_mode(Some(&yolo_disabled), PermissionMode::Auto, false).0,
+            PermissionMode::WorkspaceWrite
+        );
+        assert!(!evaluate_mode_switch(None, PermissionMode::Auto, false).is_allowed());
+        assert!(
+            !evaluate_mode_switch(Some(&yolo_disabled), PermissionMode::Auto, false).is_allowed()
+        );
+        assert!(
+            evaluate_mode_switch(Some(&yolo_disabled), PermissionMode::Auto, true).is_allowed()
         );
     }
 
