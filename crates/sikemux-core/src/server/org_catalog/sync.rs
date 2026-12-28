@@ -185,15 +185,7 @@ pub(crate) fn org_ids_match(a: &str, b: &str) -> bool {
         sikemux_accounts::OrgRef::parse(a),
         sikemux_accounts::OrgRef::parse(b),
     ) {
-        (Some(ra), Some(rb)) => {
-            if ra.org_id != rb.org_id {
-                return false;
-            }
-            if !a.contains('/') || !b.contains('/') {
-                return true;
-            }
-            ra.server_id == rb.server_id
-        }
+        (Some(ra), Some(rb)) => ra.org_id == rb.org_id && ra.server_id == rb.server_id,
         _ => false,
     }
 }
@@ -545,6 +537,7 @@ pub(crate) struct RevokedOrgProject {
     pub project_folder: String,
     pub repo_paths: Vec<PathBuf>,
     pub whole_org_revoked: bool,
+    pub preserve_local_triggers: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1035,7 +1028,9 @@ fn find_cross_org_candidates(
         {
             return false;
         }
-        if require_non_stub && is_empty_managed_stub_with_context(project, is_managed, stub_ctx) {
+        if require_non_stub
+            && is_empty_managed_stub_with_context(project, None, is_managed, stub_ctx)
+        {
             return false;
         }
         true
@@ -1166,7 +1161,12 @@ fn is_unambiguous_cross_org_rebind(
                 && p.org_project.as_ref().is_some_and(|l| {
                     org_ids_match(&l.org_id, canonical_org) && l.org_project_id == other.id
                 })
-                && !is_empty_managed_stub_with_context(p, is_managed, stub_ctx)
+                && !is_empty_managed_stub_with_context(
+                    p,
+                    Some(other.name.as_str()),
+                    is_managed,
+                    stub_ctx,
+                )
         });
         if already_linked_non_stub
             || kept_separate_from_org_project(candidate, canonical_org, &other.id)
@@ -1224,6 +1224,7 @@ fn rebind_project_across_org(
             project_folder: existing.path.to_string_lossy().into_owned(),
             repo_paths: old_repo_paths,
             whole_org_revoked: false,
+            preserve_local_triggers: true,
         });
         outcome.rebound_projects.push(ReboundOrgProject {
             project_id: existing.id.clone(),
@@ -1350,7 +1351,12 @@ pub(crate) fn reconcile_org_catalog_with_hints(
                         existing.path.clone(),
                         existing.org_project.as_ref().map(|l| l.org_sync_state),
                         existing.org_project.as_ref().is_some_and(|l| l.paused),
-                        is_empty_managed_stub_with_context(existing, &is_managed, stub_ctx),
+                        is_empty_managed_stub_with_context(
+                            existing,
+                            Some(cproj.name.as_str()),
+                            &is_managed,
+                            stub_ctx,
+                        ),
                     )
                 })
             else {
@@ -1552,6 +1558,7 @@ pub(crate) fn reconcile_org_catalog_with_hints(
                     project_folder: existing.path.to_string_lossy().into_owned(),
                     repo_paths,
                     whole_org_revoked: false,
+                    preserve_local_triggers: false,
                 });
             }
             outcome.projects_updated += 1;
@@ -1864,6 +1871,7 @@ pub(crate) fn reconcile_org_catalog_with_hints(
                 project_folder: project.path.to_string_lossy().into_owned(),
                 repo_paths,
                 whole_org_revoked: false,
+                preserve_local_triggers: false,
             });
             outcome.projects_revoked += 1;
             outcome.changed = true;
@@ -1891,8 +1899,15 @@ fn collect_project_repo_paths(
     paths
 }
 
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RevokeRemovedOrgsOutcome {
+    pub revoked: Vec<RevokedOrgProject>,
+    pub hints_cleared: usize,
+}
+
 /// Revokes org-linked projects belonging to orgs that are no longer present in `active_orgs`
-/// (scoped to orgs whose server is currently signed in so offline servers never false-revoke).
+/// (scoped to orgs whose server is currently signed in so offline servers never false-revoke),
+/// and clears any stale `org_match_hint` pointing to an org no longer in `active_orgs`.
 #[cfg(test)]
 pub(crate) fn revoke_removed_orgs(
     projects: &mut [ProjectInfo],
@@ -1907,6 +1922,7 @@ pub(crate) fn revoke_removed_orgs(
         |_| false,
         now_ms,
     )
+    .revoked
     .into_iter()
     .map(|rev| (rev.org_id, rev.org_project_id))
     .collect()
@@ -1918,9 +1934,17 @@ pub(crate) fn revoke_removed_orgs_detailed(
     org_server_signed_in: impl Fn(&str) -> bool,
     is_managed: impl Fn(&Path) -> bool,
     now_ms: u64,
-) -> Vec<RevokedOrgProject> {
-    let mut revoked = Vec::new();
+) -> RevokeRemovedOrgsOutcome {
+    let mut outcome = RevokeRemovedOrgsOutcome::default();
     for project in projects.iter_mut() {
+        if project.org_match_hint.as_ref().is_some_and(|hint| {
+            !active_orgs
+                .iter()
+                .any(|active| org_ids_match(active, &hint.org_id))
+        }) {
+            project.org_match_hint = None;
+            outcome.hints_cleared += 1;
+        }
         let Some(link) = project.org_project.as_mut() else {
             continue;
         };
@@ -1944,26 +1968,32 @@ pub(crate) fn revoke_removed_orgs_detailed(
             link.paused = false;
             link.last_synced_at = Some(now_ms);
             let repo_paths = collect_project_repo_paths(project, &is_managed);
-            revoked.push(RevokedOrgProject {
+            outcome.revoked.push(RevokedOrgProject {
                 org_id,
                 org_project_id,
                 project_folder: project.path.to_string_lossy().into_owned(),
                 repo_paths,
                 whole_org_revoked: true,
+                preserve_local_triggers: false,
             });
         }
     }
-    revoked
+    outcome
 }
 
-/// Context describing agents, chat-history presence, saved chats, and board/memory state for
-/// [`is_empty_managed_stub_with_context`] so a stub whose only agent is an untouched empty default
-/// chat (zero messages / no `chat-history`) still qualifies for automatic absorption.
+/// Context describing agents, chat-history presence, drafts, pins, clones, saved chats, and
+/// board/memory state for [`is_empty_managed_stub_with_context`] so a stub whose only agent is
+/// an untouched empty default chat still qualifies for automatic absorption without risking
+/// user data loss.
 #[derive(Default)]
 pub(crate) struct StubCheckContext<'a> {
     pub agents: Option<&'a [WorkspaceAgent]>,
     pub agents_with_history: Option<&'a HashSet<String>>,
+    pub agents_with_drafts: Option<&'a HashSet<String>>,
+    pub pinned_agents: Option<&'a HashSet<String>>,
     pub projects_with_saved_chats: Option<&'a HashSet<String>>,
+    pub projects_with_pinned_chats: Option<&'a HashSet<String>>,
+    pub projects_with_active_clones: Option<&'a HashSet<String>>,
     pub projects_with_board_or_memory: Option<&'a HashSet<String>>,
 }
 
@@ -1971,7 +2001,11 @@ pub(crate) struct StubCheckContext<'a> {
 pub(crate) struct StubCheckInputs {
     pub agents: Vec<WorkspaceAgent>,
     pub agents_with_history: HashSet<String>,
+    pub agents_with_drafts: HashSet<String>,
+    pub pinned_agents: HashSet<String>,
     pub projects_with_saved_chats: HashSet<String>,
+    pub projects_with_pinned_chats: HashSet<String>,
+    pub projects_with_active_clones: HashSet<String>,
     pub projects_with_board_or_memory: HashSet<String>,
 }
 
@@ -1999,15 +2033,15 @@ pub(crate) fn agent_has_chat_history(core: &Core, agent_id: &str) -> bool {
 
 pub(crate) fn project_has_board_entries(core: &Core, project: &ProjectInfo) -> bool {
     let folder = project.path.to_string_lossy();
-    let has_cards = {
+    let has_board = {
         let state = core.boards().state.locked();
-        state.of(&folder).is_some_and(|b| !b.cards.is_empty())
+        state.of(&folder).is_some_and(|b| b.has_content())
             || project
                 .identity
                 .as_deref()
-                .is_some_and(|id| state.of(id).is_some_and(|b| !b.cards.is_empty()))
+                .is_some_and(|id| state.of(id).is_some_and(|b| b.has_content()))
     };
-    if has_cards {
+    if has_board {
         return true;
     }
     if !board::goal::all_decisions(core, &folder).is_empty() {
@@ -2037,10 +2071,44 @@ impl StubCheckInputs {
             .filter(|agent| agent_has_chat_history(core, &agent.id))
             .map(|agent| agent.id.clone())
             .collect();
+        let agents_with_drafts: HashSet<String> = view
+            .agents
+            .iter()
+            .filter(|agent| {
+                core.drafts()
+                    .chat_draft(&agent.id)
+                    .is_some_and(|draft| !draft.text.is_empty() || draft.extra.is_some())
+            })
+            .map(|agent| agent.id.clone())
+            .collect();
+        let pinned_agents: HashSet<String> = view
+            .agents
+            .iter()
+            .filter(|agent| {
+                view.pinned.iter().any(|pin| {
+                    pin.session_id == agent.id
+                        || (pin.provider == agent.provider
+                            && agent.resume_id.as_deref() == Some(pin.session_id.as_str()))
+                })
+            })
+            .map(|agent| agent.id.clone())
+            .collect();
         let projects_with_saved_chats: HashSet<String> = view
             .projects
             .iter()
             .filter(|project| !project.saved_chats.is_empty())
+            .map(|project| project.id.clone())
+            .collect();
+        let projects_with_pinned_chats: HashSet<String> = view
+            .projects
+            .iter()
+            .filter(|project| view.pinned.iter().any(|pin| pin.project == project.path))
+            .map(|project| project.id.clone())
+            .collect();
+        let projects_with_active_clones: HashSet<String> = view
+            .projects
+            .iter()
+            .filter(|project| core.clones().of(&project.id).is_some())
             .map(|project| project.id.clone())
             .collect();
         let projects_with_board_or_memory: HashSet<String> = view
@@ -2052,7 +2120,11 @@ impl StubCheckInputs {
         Self {
             agents: view.agents,
             agents_with_history,
+            agents_with_drafts,
+            pinned_agents,
             projects_with_saved_chats,
+            projects_with_pinned_chats,
+            projects_with_active_clones,
             projects_with_board_or_memory,
         }
     }
@@ -2061,7 +2133,11 @@ impl StubCheckInputs {
         StubCheckContext {
             agents: Some(&self.agents),
             agents_with_history: Some(&self.agents_with_history),
+            agents_with_drafts: Some(&self.agents_with_drafts),
+            pinned_agents: Some(&self.pinned_agents),
             projects_with_saved_chats: Some(&self.projects_with_saved_chats),
+            projects_with_pinned_chats: Some(&self.projects_with_pinned_chats),
+            projects_with_active_clones: Some(&self.projects_with_active_clones),
             projects_with_board_or_memory: Some(&self.projects_with_board_or_memory),
         }
     }
@@ -2085,42 +2161,63 @@ pub(crate) fn is_empty_managed_stub(
     project: &ProjectInfo,
     is_managed: impl Fn(&Path) -> bool,
 ) -> bool {
-    is_empty_managed_stub_with_context(project, is_managed, &StubCheckContext::default())
+    is_empty_managed_stub_with_context(project, None, is_managed, &StubCheckContext::default())
 }
 
-fn agent_is_untouched_default_chat(
-    agent: &WorkspaceAgent,
-    agents_with_history: Option<&HashSet<String>>,
-) -> bool {
-    let has_history = agents_with_history.is_some_and(|set| set.contains(&agent.id));
+fn agent_is_untouched_default_chat(agent: &WorkspaceAgent, ctx: &StubCheckContext<'_>) -> bool {
+    let has_history = ctx
+        .agents_with_history
+        .is_some_and(|set| set.contains(&agent.id));
+    let has_draft = ctx
+        .agents_with_drafts
+        .is_some_and(|set| set.contains(&agent.id));
+    let is_pinned = ctx.pinned_agents.is_some_and(|set| set.contains(&agent.id));
     !agent.terminal
         && !agent.renamed
+        && !agent.titled
+        && !agent.keep_alive
         && agent.resume_id.is_none()
         && agent.worktree.is_none()
         && !has_history
+        && !has_draft
+        && !is_pinned
 }
 
 /// Like [`is_empty_managed_stub`], also qualifying a managed stub whose sole agent is an
-/// untouched empty default chat (zero messages, no `chat-history`, no provider resume session,
-/// and no board cards/decisions or memories).
+/// untouched empty default chat (zero messages, no `chat-history`, no unsent draft, no provider
+/// resume session, no custom title/pin/keep-alive, no board/memory/research entries, no custom
+/// attached folders/repos, and no active clone).
 pub(crate) fn is_empty_managed_stub_with_context(
     project: &ProjectInfo,
+    expected_name: Option<&str>,
     is_managed: impl Fn(&Path) -> bool,
     ctx: &StubCheckContext<'_>,
 ) -> bool {
     if !is_managed(&project.path)
         || project.space_home
+        || project.pinned
+        || project.cloning.is_some()
+        || !project.attached_folders.is_empty()
         || !project.saved_chats.is_empty()
+        || expected_name.is_some_and(|want| project.name != want)
         || ctx
             .projects_with_saved_chats
+            .is_some_and(|set| set.contains(&project.id))
+        || ctx
+            .projects_with_pinned_chats
+            .is_some_and(|set| set.contains(&project.id))
+        || ctx
+            .projects_with_active_clones
             .is_some_and(|set| set.contains(&project.id))
         || ctx
             .projects_with_board_or_memory
             .is_some_and(|set| set.contains(&project.id))
         || project.repos.iter().any(|repo| {
-            repo.path
-                .as_deref()
-                .is_some_and(|p| p.starts_with(&project.path))
+            repo.org_repo_id.is_none()
+                || repo
+                    .path
+                    .as_deref()
+                    .is_some_and(|p| p.starts_with(&project.path))
         })
     {
         return false;
@@ -2139,7 +2236,7 @@ pub(crate) fn is_empty_managed_stub_with_context(
                         .chief
                         .as_deref()
                         .is_none_or(|chief_id| chief_id == only.id)
-                        && agent_is_untouched_default_chat(only, ctx.agents_with_history)
+                        && agent_is_untouched_default_chat(only, ctx)
                         && project.agents <= 1
                 }
                 _ => false,
@@ -2209,9 +2306,14 @@ pub(crate) fn connect_local_project_with_context(
         .collect();
     if !conflicting.is_empty() {
         let all_stubs = conflicting.iter().all(|idx| {
-            projects
-                .get(*idx)
-                .is_some_and(|p| is_empty_managed_stub_with_context(p, &is_managed, stub_ctx))
+            projects.get(*idx).is_some_and(|p| {
+                is_empty_managed_stub_with_context(
+                    p,
+                    Some(cproj.name.as_str()),
+                    &is_managed,
+                    stub_ctx,
+                )
+            })
         });
         if !all_stubs {
             return Err(CoreError::from(format!(
@@ -2245,6 +2347,7 @@ pub(crate) fn connect_local_project_with_context(
                 project_folder: target.path.to_string_lossy().into_owned(),
                 repo_paths: old_repo_paths,
                 whole_org_revoked: false,
+                preserve_local_triggers: true,
             });
             let old_org_identity = org_project_identity(&old_link.org_id, &old_link.org_project_id);
             if !kept_separate_from_org_project(target, &old_link.org_id, &old_link.org_project_id) {
@@ -2339,6 +2442,7 @@ pub(crate) fn keep_project_local(
         project_folder: project.path.to_string_lossy().into_owned(),
         repo_paths,
         whole_org_revoked: false,
+        preserve_local_triggers: false,
     };
     let org_identity = org_project_identity(&link.org_id, &link.org_project_id);
     if !project.kept_separate.contains(&org_identity) {
@@ -2624,11 +2728,12 @@ pub(crate) async fn purge_revoked_org_project(core: &Arc<Core>, revoked: &Revoke
         .await;
     }
 
-    // 5. Org triggers & cached catalog entry.
+    // 5. Org triggers & cached catalog entry (preserving local folder triggers on in-place rebind).
     core.triggers().purge_org_project(
         &revoked.project_folder,
         &revoked.org_id,
         &revoked.org_project_id,
+        revoked.preserve_local_triggers,
     );
     super::super::triggers::cloud::revoke_org_project_trigger_keys(
         core,
@@ -2936,6 +3041,10 @@ pub(crate) fn rebind_migrated_org_spaces(
         return false;
     }
 
+    let Ok(_still) = core.workspaces().standing_still() else {
+        return false;
+    };
+
     let mut pairs: Vec<(String, String, Vec<&ReboundOrgProject>)> = Vec::new();
     for entry in rebound_projects {
         if org_ids_match(&entry.old_org_id, &entry.new_org_id) {
@@ -3038,7 +3147,10 @@ pub(crate) fn rebind_migrated_org_spaces(
                 let Some(dup_space) = spaces.get(*dup_idx) else {
                     continue;
                 };
-                if !dup_space.id.starts_with("space-org-") {
+                if !dup_space.id.starts_with("space-org-")
+                    || dup_space.browser_profile.is_some()
+                    || !dup_space.overlap_spaces.is_empty()
+                {
                     continue;
                 }
                 let dup_id = dup_space.id.clone();
@@ -3047,17 +3159,32 @@ pub(crate) fn rebind_migrated_org_spaces(
                 let stub_ctx = stub_inputs.as_context();
                 let workspaces = core.workspaces();
 
-                let dup_has_other_real_projects = projects.iter().any(|project| {
-                    !project.space_home
-                        && project.space.as_deref() == Some(dup_id.as_str())
-                        && !migrated_from_old.contains(&project.id)
-                        && !is_empty_managed_stub_with_context(
-                            project,
-                            |path| workspaces.is_managed_project(path),
-                            &stub_ctx,
-                        )
+                // Any project in `dup_space` belonging to `new_org_id` (including projects
+                // migrated on an earlier incremental pass) moves into the rebound Space.
+                // Refuse to prune if `dup_space` holds any non-stub custom/unlinked/other-org
+                // project.
+                let dup_has_other_custom_projects = projects.iter().any(|project| {
+                    if project.space_home || project.space.as_deref() != Some(dup_id.as_str()) {
+                        return false;
+                    }
+                    if migrated_from_old.contains(&project.id) {
+                        return false;
+                    }
+                    if project
+                        .org_project
+                        .as_ref()
+                        .is_some_and(|link| org_ids_match(&link.org_id, &new_org_id))
+                    {
+                        return false;
+                    }
+                    !is_empty_managed_stub_with_context(
+                        project,
+                        None,
+                        |path| workspaces.is_managed_project(path),
+                        &stub_ctx,
+                    )
                 });
-                if dup_has_other_real_projects {
+                if dup_has_other_custom_projects {
                     continue;
                 }
 
@@ -3070,8 +3197,14 @@ pub(crate) fn rebind_migrated_org_spaces(
                 if memory::space_has_entries(core, &dup_id, home_folder.as_deref()) {
                     continue;
                 }
-                if dup_home.is_some_and(|home| !home.saved_chats.is_empty())
-                    || stub_inputs.projects_with_saved_chats.contains(&home_id)
+                if dup_home.is_some_and(|home| {
+                    !home.saved_chats.is_empty()
+                        || !home.attached_folders.is_empty()
+                        || home.pinned
+                        || home.cloning.is_some()
+                }) || stub_inputs.projects_with_saved_chats.contains(&home_id)
+                    || stub_inputs.projects_with_pinned_chats.contains(&home_id)
+                    || stub_inputs.projects_with_active_clones.contains(&home_id)
                 {
                     continue;
                 }
@@ -3089,12 +3222,8 @@ pub(crate) fn rebind_migrated_org_spaces(
                             && dup_home.is_none_or(|home| {
                                 home.chief.as_deref().is_none_or(|c| c == only.id)
                             });
-                        (chief_ok
-                            && agent_is_untouched_default_chat(
-                                only,
-                                Some(&stub_inputs.agents_with_history),
-                            ))
-                        .then(|| vec![only.id.clone()])
+                        (chief_ok && agent_is_untouched_default_chat(only, &stub_ctx))
+                            .then(|| vec![only.id.clone()])
                     }
                     _ => None,
                 };
@@ -3129,6 +3258,7 @@ pub(crate) fn rebind_migrated_org_spaces(
         }
     }
 
+    drop(_still);
     if any_changed {
         board::rekey(core);
         memory::rekey(core, &[]);
@@ -3143,7 +3273,7 @@ async fn apply_reconcile_side_effects(
     absorbed_repos: Vec<AbsorbedRepo>,
     absorbed_stubs: Vec<(String, PathBuf)>,
     rebound_projects: Vec<ReboundOrgProject>,
-    revoked_details: Vec<RevokedOrgProject>,
+    mut revoked_details: Vec<RevokedOrgProject>,
     renamed_identities: Vec<(String, String)>,
     any_changed: bool,
 ) {
@@ -3172,13 +3302,31 @@ async fn apply_reconcile_side_effects(
         }
     }
 
-    for revoked in &revoked_details {
-        purge_revoked_org_project(core, revoked).await;
-    }
-
+    // Rekey boards & memory immediately before awaiting async purge I/O so a crash mid-purge
+    // can never leave rebound projects pointing at un-rekeyed stores.
     if any_changed || absorbed_any {
         super::super::board::rekey(core);
         super::super::memory::rekey(core, &renamed_identities);
+    }
+
+    // If a project was revoked and immediately rebound in place during the same sync pass
+    // (e.g. leaving Cloud org + joining Self-Hosted org on one tick), preserve its local
+    // folder triggers across every purge entry for that project.
+    let preserved_folders: HashSet<String> = revoked_details
+        .iter()
+        .filter(|rev| rev.preserve_local_triggers)
+        .map(|rev| rev.project_folder.clone())
+        .collect();
+    if !preserved_folders.is_empty() {
+        for rev in &mut revoked_details {
+            if preserved_folders.contains(&rev.project_folder) {
+                rev.preserve_local_triggers = true;
+            }
+        }
+    }
+
+    for revoked in &revoked_details {
+        purge_revoked_org_project(core, revoked).await;
     }
 
     let spaces_rebound = rebind_migrated_org_spaces(core, &rebound_projects);
@@ -3308,6 +3456,43 @@ pub(crate) async fn sync_all(
     let known_identities = collect_in_memory_identities(core);
     let now_ms = epoch_ms();
 
+    // Revoke removed orgs (and clear stale cross-server match hints) BEFORE reconciling
+    // `target_orgs` so Cloud -> Self-Hosted cutovers auto-rebind on the very first sync tick.
+    if only_org.is_none() {
+        let still = core.workspaces().standing_still();
+        if still.is_ok() {
+            let active_set: HashSet<String> = shown_orgs.into_iter().map(|org| org.id).collect();
+            super::requests::settle_removed_org_project_request_asks(core, &active_set);
+            let workspaces = core.workspaces();
+            let org_revoked = workspaces.mutate_projects(|projects, _, _| {
+                Ok(revoke_removed_orgs_detailed(
+                    projects,
+                    &active_set,
+                    |org_id| {
+                        core.servers()
+                            .for_org_str(org_id)
+                            .map(|(server, _)| server)
+                            .unwrap_or_else(|| core.servers().primary())
+                            .account
+                            .shown()
+                            .is_some()
+                    },
+                    |path| workspaces.is_managed_project(path),
+                    now_ms,
+                ))
+            })?;
+            if !org_revoked.revoked.is_empty() {
+                summary.projects_revoked += org_revoked.revoked.len();
+                revoked_details.extend(org_revoked.revoked);
+                any_changed = true;
+            }
+            if org_revoked.hints_cleared > 0 {
+                any_changed = true;
+            }
+        }
+        drop(still);
+    }
+
     for org_id in &target_orgs {
         let (_, raw_org, canonical_org) = super::resolve_org_server(core, org_id)?;
         let cached_etag = if use_etag {
@@ -3404,36 +3589,6 @@ pub(crate) async fn sync_all(
         any_changed |= outcome.changed;
     }
 
-    let still = core.workspaces().standing_still();
-    if only_org.is_none() && still.is_ok() {
-        let active_set: HashSet<String> = shown_orgs.into_iter().map(|org| org.id).collect();
-        super::requests::settle_removed_org_project_request_asks(core, &active_set);
-        let workspaces = core.workspaces();
-        let org_revoked = workspaces.mutate_projects(|projects, _, _| {
-            Ok(revoke_removed_orgs_detailed(
-                projects,
-                &active_set,
-                |org_id| {
-                    core.servers()
-                        .for_org_str(org_id)
-                        .map(|(server, _)| server)
-                        .unwrap_or_else(|| core.servers().primary())
-                        .account
-                        .shown()
-                        .is_some()
-                },
-                |path| workspaces.is_managed_project(path),
-                now_ms,
-            ))
-        })?;
-        if !org_revoked.is_empty() {
-            summary.projects_revoked += org_revoked.len();
-            revoked_details.extend(org_revoked);
-            any_changed = true;
-        }
-    }
-
-    drop(still);
     apply_reconcile_side_effects(
         core,
         created_dirs,
@@ -4409,6 +4564,7 @@ mod tests {
                 project_folder: proj.path.to_string_lossy().into_owned(),
                 repo_paths: vec![proj.path.clone()],
                 whole_org_revoked: true,
+                preserve_local_triggers: false,
             },
         )
         .await;
@@ -6062,8 +6218,16 @@ mod tests {
         core.org_catalog_sync()
             .store_cached(ee_org.into(), ee_catalog.clone(), None, 2_000);
 
-        // Pass 1: Columbus is Revoked -> rebounds; Studio is still Active on Cloud -> Work stays on cloud_org!
+        // Pass 1: Columbus is Revoked -> rebounds and moves into dup_space; Studio is still Active
+        // on Cloud -> Work stays on cloud_org and dup_space is NOT pruned.
         reconcile_cached_local(&core, Some(ee_org)).await.unwrap();
+        assert_eq!(
+            core.workspaces()
+                .project_info(&columbus.id)
+                .and_then(|p| p.space),
+            Some(dup_space_id.clone()),
+            "Pass 1 moves rebound Columbus into dup_space while Work still has active Cloud Studio"
+        );
         assert_eq!(
             core.workspaces()
                 .space_info(&work_space_id)
@@ -6076,22 +6240,56 @@ mod tests {
             "duplicate org Space must not be pruned while Work is still bound to old org"
         );
 
-        // Reset Columbus back to Work + Revoked and mark Studio Revoked too, then test negative
-        // guard: if dup_space_id's Space @Chief HAS real chat-history, dup_space_id is NOT pruned!
+        // Negative guard 1: if dup_space has a custom browser_profile set, refuse to prune even
+        // when Studio revokes and migrates on Pass 2 (keep Columbus in dup_space — NO manual reset!).
+        {
+            let mut sp = core.workspaces().spaces();
+            if let Some(dup) = sp.iter_mut().find(|s| s.id == dup_space_id) {
+                dup.browser_profile = Some("profile-custom".into());
+            }
+            set_spaces(&core, SpacesParams { spaces: sp }).unwrap();
+        }
         core.workspaces()
             .mutate_projects(|projects, _, _| {
-                if let Some(p) = projects.iter_mut().find(|p| p.id == columbus.id) {
-                    let mut revoked = build_org_link(cloud_org, &cloud_columbus, 1_000);
-                    revoked.org_sync_state = OrgSyncState::Revoked;
-                    p.space = Some(work_space_id.clone());
-                    p.identity = Some(org_project_identity(cloud_org, "op-cloud-columbus"));
-                    p.org_project = Some(revoked);
-                    p.kept_separate.clear();
-                }
                 if let Some(p) = projects.iter_mut().find(|p| p.id == studio.id) {
                     if let Some(link) = p.org_project.as_mut() {
                         link.org_sync_state = OrgSyncState::Revoked;
                     }
+                }
+                Ok(())
+            })
+            .unwrap();
+        reconcile_cached_local(&core, Some(ee_org)).await.unwrap();
+        assert!(
+            core.workspaces().space_info(&dup_space_id).is_some(),
+            "duplicate Space with custom browser_profile must NEVER be pruned"
+        );
+        assert_eq!(
+            core.workspaces()
+                .space_info(&work_space_id)
+                .and_then(|s| s.org_id),
+            Some(cloud_org.into()),
+            "Work Space must stay on old org when duplicate Space has custom browser_profile"
+        );
+
+        // Negative guard 2: clear browser_profile, reset only Studio back to Revoked in Work
+        // (leaving Columbus in dup_space!), and add real chat-history on dup_space @Chief.
+        {
+            let mut sp = core.workspaces().spaces();
+            if let Some(dup) = sp.iter_mut().find(|s| s.id == dup_space_id) {
+                dup.browser_profile = None;
+            }
+            set_spaces(&core, SpacesParams { spaces: sp }).unwrap();
+        }
+        core.workspaces()
+            .mutate_projects(|projects, _, _| {
+                if let Some(p) = projects.iter_mut().find(|p| p.id == studio.id) {
+                    let mut revoked = build_org_link(cloud_org, &cloud_studio, 1_000);
+                    revoked.org_sync_state = OrgSyncState::Revoked;
+                    p.space = Some(work_space_id.clone());
+                    p.identity = Some(org_project_identity(cloud_org, "op-cloud-studio"));
+                    p.org_project = Some(revoked);
+                    p.kept_separate.clear();
                 }
                 Ok(())
             })
@@ -6117,19 +6315,11 @@ mod tests {
             "Work Space must not duplicate org_id when duplicate Space could not be pruned"
         );
 
-        // Now remove the history file so dup_space_id only has an untouched 0-message @Chief,
-        // and simulate full clean cutover via both reconcile (Revoked) and connect_project:
+        // True incremental Pass 2: remove dup_history (so dup_space only holds Pass-1 Columbus +
+        // untouched 0-message @Chief), and migrate Studio WITHOUT resetting Columbus back to Work!
         std::fs::remove_file(&dup_history).unwrap();
         core.workspaces()
             .mutate_projects(|projects, _, _| {
-                if let Some(p) = projects.iter_mut().find(|p| p.id == columbus.id) {
-                    let mut revoked = build_org_link(cloud_org, &cloud_columbus, 1_000);
-                    revoked.org_sync_state = OrgSyncState::Revoked;
-                    p.space = Some(work_space_id.clone());
-                    p.identity = Some(org_project_identity(cloud_org, "op-cloud-columbus"));
-                    p.org_project = Some(revoked);
-                    p.kept_separate.clear();
-                }
                 if let Some(p) = projects.iter_mut().find(|p| p.id == studio.id) {
                     let mut revoked = build_org_link(cloud_org, &cloud_studio, 1_000);
                     revoked.org_sync_state = OrgSyncState::Revoked;
@@ -6142,8 +6332,17 @@ mod tests {
             })
             .unwrap();
 
-        // Reconcile EE catalog: both projects rebind in place, Work Space rebinds org_id -> ee_org,
-        // duplicate empty Space (and its untouched Space @Chief) is pruned!
+        // Confirm Columbus is still in dup_space before Pass 2 runs.
+        assert_eq!(
+            core.workspaces()
+                .project_info(&columbus.id)
+                .and_then(|p| p.space),
+            Some(dup_space_id.clone()),
+            "Columbus must remain in dup_space from Pass 1 (true incremental migration)"
+        );
+
+        // Pass 2 reconcile: Studio rebounds, Work Space rebinds org_id -> ee_org, BOTH Columbus
+        // (from Pass 1 in dup_space) and Studio move into Work, and empty dup_space is pruned!
         reconcile_cached_local(&core, Some(ee_org)).await.unwrap();
 
         let spaces = core.workspaces().spaces();
@@ -6258,6 +6457,652 @@ mod tests {
         assert!(
             core.workspaces().space_info(&dup_v3_space_id).is_none(),
             "empty duplicate space-org-* Space must be pruned on connect_project cutover"
+        );
+    }
+
+    #[test]
+    fn org_ids_match_rejects_bare_cloud_vs_self_hosted_same_raw_id() {
+        assert!(org_ids_match("org_123", "org_123"));
+        assert!(org_ids_match("org_123", "cloud/org_123"));
+        assert!(org_ids_match("cloud/org_123", "org_123"));
+        assert!(org_ids_match(
+            "srv_abcdef0123456789/org_123",
+            "srv_abcdef0123456789/org_123"
+        ));
+        assert!(
+            !org_ids_match("org_123", "srv_abcdef0123456789/org_123"),
+            "bare Cloud org ID must never collide with Self-Hosted org of same raw ID"
+        );
+        assert!(
+            !org_ids_match("srv_abcdef0123456789/org_123", "org_123"),
+            "Self-Hosted org ID must never collide with bare Cloud org of same raw ID"
+        );
+        assert!(!org_ids_match(
+            "srv_abcdef0123456789/org_123",
+            "srv_1111222233334444/org_123"
+        ));
+    }
+
+    #[test]
+    fn revoke_removed_orgs_clears_stale_cross_server_match_hints_on_disconnect() {
+        let cloud_org = "org_cloud_swishx";
+        let ee_org = "srv_ee00112233445566/org_ee_swishx";
+        let hint = OrgMatchHint {
+            org_id: ee_org.into(),
+            org_project_id: "op-ee-1".into(),
+            org_project_name: "Columbus".into(),
+            org_project_slug: "columbus".into(),
+            matched_repo_identity: Some("github.com/swishx/columbus".into()),
+        };
+
+        let cloud_cproj = catalog_project(
+            "op-cloud-1",
+            "columbus",
+            "Columbus",
+            OrgProjectStatus::Active,
+            ProjectRole::Lead,
+            ProjectAccessSource::Direct,
+            vec![],
+        );
+
+        let mut projects = vec![
+            ProjectInfo {
+                id: "p-active-cloud".into(),
+                name: "Columbus".into(),
+                path: PathBuf::from("/tmp/columbus"),
+                org_project: Some(build_org_link(cloud_org, &cloud_cproj, 1_000)),
+                org_match_hint: Some(hint.clone()),
+                ..ProjectInfo::default()
+            },
+            ProjectInfo {
+                id: "p-unlinked".into(),
+                name: "Local".into(),
+                path: PathBuf::from("/tmp/local"),
+                org_match_hint: Some(hint),
+                ..ProjectInfo::default()
+            },
+        ];
+
+        // EE server disconnected -> only cloud_org remains in active_orgs.
+        let active_orgs: HashSet<String> = [cloud_org.to_owned()].into_iter().collect();
+        let outcome = revoke_removed_orgs_detailed(
+            &mut projects,
+            &active_orgs,
+            |org| org == cloud_org,
+            |_| false,
+            2_000,
+        );
+        assert!(outcome.revoked.is_empty());
+        assert_eq!(outcome.hints_cleared, 2);
+        assert!(
+            projects[0].org_match_hint.is_none(),
+            "stale cross-server hint on active Cloud project must clear when EE disconnects"
+        );
+        assert!(
+            projects[1].org_match_hint.is_none(),
+            "stale hint on unlinked project must clear when hinted org disconnects"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn empty_stub_guards_block_absorption_when_user_data_present() {
+        use crate::server::memory::research::{save_topic_card_conn, SaveCardRequest};
+        use crate::server::memory::sources::{ingest_source_conn, IngestSourceRequest};
+        use crate::server::ServerCore;
+        use sikemux_view::workspace::{AttachedFolder, PinnedChat};
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+
+        let stub_id = "stub-guarded".to_owned();
+        let stub_dir = core.workspaces().project_dir(&stub_id);
+        std::fs::create_dir_all(&stub_dir).unwrap();
+        let stub_identity = org_project_identity("org_ee", "op-studio");
+        let stub_cproj = catalog_project(
+            "op-studio",
+            "ee-studio",
+            "EE Studio",
+            OrgProjectStatus::Active,
+            ProjectRole::Lead,
+            ProjectAccessSource::Direct,
+            vec![],
+        );
+
+        let base_stub = ProjectInfo {
+            id: stub_id.clone(),
+            name: "EE Studio".into(),
+            path: stub_dir.clone(),
+            identity: Some(stub_identity.clone()),
+            org_project: Some(build_org_link("org_ee", &stub_cproj, 1_000)),
+            ..ProjectInfo::default()
+        };
+        let workspaces = core.workspaces();
+        let is_managed = |p: &Path| workspaces.is_managed_project(p);
+
+        // Baseline: truly empty managed stub qualifies.
+        assert!(is_empty_managed_stub_with_context(
+            &base_stub,
+            Some("EE Studio"),
+            is_managed,
+            &StubCheckContext::default(),
+        ));
+
+        // 1. Attached folder blocks absorption.
+        let mut with_folder = base_stub.clone();
+        with_folder.attached_folders.push(AttachedFolder {
+            id: "af-1".into(),
+            name: "docs".into(),
+            path: dir.path().join("docs"),
+        });
+        assert!(!is_empty_managed_stub_with_context(
+            &with_folder,
+            Some("EE Studio"),
+            is_managed,
+            &StubCheckContext::default(),
+        ));
+
+        // 2. Manually attached non-org repo (org_repo_id == None) outside project.path blocks absorption.
+        let mut with_custom_repo = base_stub.clone();
+        with_custom_repo.repos.push(AttachedRepo {
+            id: "manual-repo".into(),
+            name: "custom".into(),
+            path: Some(dir.path().join("outside-repo")),
+            primary: false,
+            identity: Some("github.com/user/custom".into()),
+            git: None,
+            code_host: None,
+            org_repo_id: None,
+            remote_url: None,
+            repo_slug: None,
+            provider: None,
+            default_branch: None,
+            suggested_local_path: None,
+            existing_project: None,
+        });
+        assert!(!is_empty_managed_stub_with_context(
+            &with_custom_repo,
+            Some("EE Studio"),
+            is_managed,
+            &StubCheckContext::default(),
+        ));
+
+        // 3. Pinned project or custom renamed stub blocks absorption.
+        let mut pinned_proj = base_stub.clone();
+        pinned_proj.pinned = true;
+        assert!(!is_empty_managed_stub_with_context(
+            &pinned_proj,
+            Some("EE Studio"),
+            is_managed,
+            &StubCheckContext::default(),
+        ));
+        let mut renamed_proj = base_stub.clone();
+        renamed_proj.name = "My Custom Name".into();
+        assert!(!is_empty_managed_stub_with_context(
+            &renamed_proj,
+            Some("EE Studio"),
+            is_managed,
+            &StubCheckContext::default(),
+        ));
+
+        // Register stub + untouched agent in live Core to test draft, titled, keep_alive, pinned,
+        // topic_card, and sources guards via `StubCheckInputs::collect`.
+        core.workspaces()
+            .mutate_projects(|projects, _, _| {
+                projects.push(base_stub.clone());
+                Ok(())
+            })
+            .unwrap();
+        let agent_id = "agent-stub-default".to_owned();
+        let agent_draft = serde_json::json!({
+            "id": agent_id,
+            "provider": "claude",
+            "project": stub_id,
+            "cwd": stub_dir.to_string_lossy(),
+            "title": "claude",
+            "permissionMode": "bypass",
+            "createdAt": 1,
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        core.workspaces().put_agent_draft(agent_draft).unwrap();
+        let stub_now = core.workspaces().project_info(&stub_id).unwrap();
+
+        // Untouched 0-message chat still qualifies.
+        let inputs = StubCheckInputs::collect(&core);
+        assert!(is_empty_managed_stub_with_context(
+            &stub_now,
+            Some("EE Studio"),
+            is_managed,
+            &inputs.as_context(),
+        ));
+
+        // 4. Unsent chat draft blocks absorption.
+        core.drafts()
+            .set(
+                &sikemux_view::chat::chat_draft_key(&agent_id),
+                "Work in progress prompt".into(),
+                None,
+            )
+            .unwrap();
+        let inputs_draft = StubCheckInputs::collect(&core);
+        assert!(
+            !is_empty_managed_stub_with_context(
+                &stub_now,
+                Some("EE Studio"),
+                is_managed,
+                &inputs_draft.as_context(),
+            ),
+            "unsent chat draft must block stub absorption"
+        );
+        core.drafts()
+            .set(
+                &sikemux_view::chat::chat_draft_key(&agent_id),
+                String::new(),
+                None,
+            )
+            .unwrap();
+
+        // 5. Agent titled / keep_alive / pinned chat block absorption.
+        let mut titled_agents = StubCheckInputs::collect(&core);
+        titled_agents.agents[0].titled = true;
+        assert!(!is_empty_managed_stub_with_context(
+            &stub_now,
+            Some("EE Studio"),
+            is_managed,
+            &titled_agents.as_context(),
+        ));
+        let mut keep_alive_agents = StubCheckInputs::collect(&core);
+        keep_alive_agents.agents[0].keep_alive = true;
+        assert!(!is_empty_managed_stub_with_context(
+            &stub_now,
+            Some("EE Studio"),
+            is_managed,
+            &keep_alive_agents.as_context(),
+        ));
+        core.workspaces()
+            .pin(PinnedChat {
+                provider: "claude".into(),
+                session_id: agent_id.clone(),
+                title: "Pinned stub chat".into(),
+                project: stub_dir.clone(),
+            })
+            .unwrap();
+        let inputs_pinned = StubCheckInputs::collect(&core);
+        assert!(
+            !is_empty_managed_stub_with_context(
+                &stub_now,
+                Some("EE Studio"),
+                is_managed,
+                &inputs_pinned.as_context(),
+            ),
+            "pinned chat on stub must block absorption"
+        );
+        core.workspaces().set_pinned(Vec::new()).unwrap();
+
+        // 6. SQLite `topic_card` row blocks absorption via `memory::project_has_entries`.
+        {
+            let mut db = core.memory().db().locked();
+            save_topic_card_conn(
+                db.connection_mut(),
+                &SaveCardRequest {
+                    store_key: stub_identity.clone(),
+                    project_key: Some(stub_identity.clone()),
+                    org_id: Some("org_ee".into()),
+                    card_id: None,
+                    topic_key: Some("architecture".into()),
+                    title: Some("Architecture".into()),
+                    triggers: vec!["arch".into()],
+                    add_claims: vec!["Claim 1".into()],
+                    add_constraints: Vec::new(),
+                    add_dead_ends: Vec::new(),
+                    sources: Vec::new(),
+                    markdown: None,
+                    base_version: None,
+                    retire: false,
+                    op_id: None,
+                    origin_host_id: None,
+                    created_by: "person".into(),
+                },
+                1_000,
+            )
+            .unwrap();
+        }
+        let inputs_card = StubCheckInputs::collect(&core);
+        assert!(
+            !is_empty_managed_stub_with_context(
+                &stub_now,
+                Some("EE Studio"),
+                is_managed,
+                &inputs_card.as_context(),
+            ),
+            "SQLite topic_card row must block stub absorption"
+        );
+
+        // 7. SQLite `sources` row blocks `memory::space_has_entries` too.
+        let space_id = "space-org-org_ee";
+        assert!(!memory::space_has_entries(&core, space_id, None));
+        {
+            let mut db = core.memory().db().locked();
+            ingest_source_conn(
+                db.connection_mut(),
+                &IngestSourceRequest {
+                    store_key: format!("space:{space_id}"),
+                    org_id: Some("org_ee".into()),
+                    kind: "note".into(),
+                    title: "Research Note".into(),
+                    author: None,
+                    canonical_url: None,
+                    published_at: None,
+                    raw_text: "Important research source body".into(),
+                    trust_class: None,
+                    topics: Vec::new(),
+                    metadata: serde_json::json!({}),
+                    agent_id: None,
+                    caller_space_id: None,
+                    caller_org_id: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        }
+        assert!(
+            memory::space_has_entries(&core, space_id, None),
+            "SQLite sources row must be detected by memory::space_has_entries"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cross_org_rebind_preserves_local_triggers_board_settings_topic_cards_and_sources() {
+        use crate::server::board_state::BoardParts;
+        use crate::server::memory::research::{
+            load_topic_card_by_topic_key_conn, save_topic_card_conn, SaveCardRequest,
+        };
+        use crate::server::memory::sources::{
+            ingest_source_conn, list_sources, IngestSourceRequest,
+        };
+        use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+        use crate::server::ServerCore;
+        use sikemux_calls::board::{BoardSettingsParams, Landing};
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let repo_dir = dir.path().join("ee-studio");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+
+        let cloud_org = "org_cloud_swishx";
+        let ee_org = "srv_ee00112233445566/org_ee_swishx";
+        let old_identity = org_project_identity(cloud_org, "op-cloud-studio");
+        let new_identity = org_project_identity(ee_org, "op-ee-studio");
+
+        let real_proj = add_project(&core, AddProjectParams::at(repo_dir.clone()))
+            .await
+            .unwrap();
+        let real_folder = real_proj.path.to_string_lossy().into_owned();
+
+        let cloud_cproj = catalog_project(
+            "op-cloud-studio",
+            "ee-studio",
+            "EE Studio",
+            OrgProjectStatus::Active,
+            ProjectRole::Lead,
+            ProjectAccessSource::Direct,
+            vec![(
+                "r-cloud-1",
+                "swishx/ee-studio",
+                "https://github.com/swishx/ee-studio.git",
+            )],
+        );
+        let ee_cproj = catalog_project(
+            "op-ee-studio",
+            "ee-studio",
+            "EE Studio",
+            OrgProjectStatus::Active,
+            ProjectRole::Lead,
+            ProjectAccessSource::Direct,
+            vec![(
+                "r-ee-1",
+                "swishx/ee-studio",
+                "git@github.com:swishx/ee-studio.git",
+            )],
+        );
+
+        let stub_id = "stub-with-empty-board".to_owned();
+        let stub_dir = core.workspaces().project_dir(&stub_id);
+        std::fs::create_dir_all(&stub_dir).unwrap();
+
+        core.workspaces()
+            .mutate_projects(|projects, _, _| {
+                if let Some(p) = projects.iter_mut().find(|p| p.id == real_proj.id) {
+                    let mut revoked = build_org_link(cloud_org, &cloud_cproj, 1_000);
+                    revoked.org_sync_state = OrgSyncState::Revoked;
+                    p.identity = Some(old_identity.clone());
+                    p.org_project = Some(revoked);
+                    p.repos = vec![AttachedRepo {
+                        id: "org-repo-r-cloud-1".into(),
+                        name: "ee-studio".into(),
+                        path: Some(real_proj.path.clone()),
+                        primary: true,
+                        identity: Some("github.com/swishx/ee-studio".into()),
+                        git: None,
+                        code_host: None,
+                        org_repo_id: Some("r-cloud-1".into()),
+                        remote_url: Some("https://github.com/swishx/ee-studio.git".into()),
+                        repo_slug: Some("swishx/ee-studio".into()),
+                        provider: Some(GitProvider::Github),
+                        default_branch: Some("main".into()),
+                        suggested_local_path: None,
+                        existing_project: None,
+                    }];
+                }
+                projects.push(ProjectInfo {
+                    id: stub_id.clone(),
+                    name: "EE Studio".into(),
+                    path: stub_dir.clone(),
+                    identity: Some(new_identity.clone()),
+                    org_project: Some(build_org_link(ee_org, &ee_cproj, 1_500)),
+                    repos: vec![AttachedRepo {
+                        id: "org-repo-r-ee-1".into(),
+                        name: "ee-studio".into(),
+                        path: Some(real_proj.path.clone()),
+                        primary: true,
+                        identity: Some("github.com/swishx/ee-studio".into()),
+                        git: None,
+                        code_host: None,
+                        org_repo_id: Some("r-ee-1".into()),
+                        remote_url: Some("git@github.com:swishx/ee-studio.git".into()),
+                        repo_slug: Some("swishx/ee-studio".into()),
+                        provider: Some(GitProvider::Github),
+                        default_branch: Some("main".into()),
+                        suggested_local_path: None,
+                        existing_project: None,
+                    }],
+                    ..ProjectInfo::default()
+                });
+                Ok(())
+            })
+            .unwrap();
+        crate::server::board::rekey(&core);
+        crate::server::memory::rekey(&core, &[]);
+
+        // Seed custom Board.settings on the real project AND materialize an empty default Board
+        // under the stub's `new_identity` key (which previously dropped `real.settings` on fold!).
+        crate::server::board::person_settings(
+            &core,
+            BoardSettingsParams {
+                project: real_folder.clone(),
+                landing: Some(Landing::Person),
+                spend_ceiling: Some(Some(42)),
+                ..BoardSettingsParams::default()
+            },
+        )
+        .await
+        .unwrap();
+        {
+            let mut bstate = core.boards().state.locked();
+            bstate.boards.insert(
+                new_identity.clone(),
+                sikemux_board::server::board::Board::empty(
+                    &new_identity,
+                    &stub_dir.to_string_lossy(),
+                ),
+            );
+        }
+
+        // Seed a local project trigger on `real_folder`.
+        crate::server::triggers::add_own(
+            &core,
+            crate::server::triggers::AddTriggerParams {
+                wakes: crate::server::triggers::TriggerWakes::Project {
+                    project: real_folder.clone(),
+                },
+                when: crate::server::triggers::TriggerOn::Every { seconds: 600 },
+                title: Some("Local nightly build check".into()),
+                prompt: "check local build".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            crate::server::triggers::for_playbook(&core, &real_folder).len(),
+            1
+        );
+
+        // Seed SQLite-only `topic_card` AND `sources` under `old_identity` (with ZERO Held
+        // rules/knowledge/decisions, verifying SQLite rekey works even when `state.held` has no
+        // entry for `old_identity`!).
+        {
+            let mut db = core.memory().db().locked();
+            save_topic_card_conn(
+                db.connection_mut(),
+                &SaveCardRequest {
+                    store_key: old_identity.clone(),
+                    project_key: Some(old_identity.clone()),
+                    org_id: Some(cloud_org.into()),
+                    card_id: None,
+                    topic_key: Some("deploy-pipeline".into()),
+                    title: Some("Deploy Pipeline".into()),
+                    triggers: vec!["deploy".into()],
+                    add_claims: vec!["Always run migrations first".into()],
+                    add_constraints: Vec::new(),
+                    add_dead_ends: Vec::new(),
+                    sources: Vec::new(),
+                    markdown: None,
+                    base_version: None,
+                    retire: false,
+                    op_id: None,
+                    origin_host_id: None,
+                    created_by: "person".into(),
+                },
+                1_000,
+            )
+            .unwrap();
+            ingest_source_conn(
+                db.connection_mut(),
+                &IngestSourceRequest {
+                    store_key: old_identity.clone(),
+                    org_id: Some(cloud_org.into()),
+                    kind: "doc".into(),
+                    title: "Runbook".into(),
+                    author: None,
+                    canonical_url: None,
+                    published_at: None,
+                    raw_text: "Production cutover runbook details".into(),
+                    trust_class: None,
+                    topics: vec!["deploy".into()],
+                    metadata: serde_json::json!({}),
+                    agent_id: None,
+                    caller_space_id: None,
+                    caller_org_id: None,
+                },
+                1_000,
+            )
+            .unwrap();
+        }
+
+        // Execute reconciliation -> collapses empty stub, rebinds real project in place, rekeys
+        // board & SQLite research BEFORE purge, and preserves local triggers!
+        let mut ee_catalog = catalog_response(2, vec![ee_cproj]);
+        ee_catalog.org_id = ee_org.into();
+        core.org_catalog_sync()
+            .store_cached(ee_org.into(), ee_catalog, None, 2_000);
+        reconcile_cached_local(&core, Some(ee_org)).await.unwrap();
+
+        // 1. Local trigger MUST survive in-place cross-org rebind.
+        assert_eq!(
+            crate::server::triggers::for_playbook(&core, &real_folder).len(),
+            1,
+            "local project triggers must survive in-place cross-org rebind"
+        );
+
+        // 2. Custom Board.settings MUST survive stub collapse over stub's empty Board.
+        let settings_after = crate::server::board::settings_of(&core, &real_folder);
+        assert_eq!(
+            settings_after.landing,
+            Landing::Person,
+            "Board.settings.landing must survive stub collapse"
+        );
+        assert_eq!(
+            settings_after.spend_ceiling,
+            Some(42),
+            "Board.settings.spend_ceiling must survive stub collapse"
+        );
+
+        // 3. SQLite `topic_card` MUST rekey cleanly onto `new_identity` + `ee_org` (with FTS5 intact).
+        {
+            let db = core.memory().db().locked();
+            let card = load_topic_card_by_topic_key_conn(
+                db.connection(),
+                &new_identity,
+                "deploy-pipeline",
+            )
+            .unwrap()
+            .expect("topic_card must be rekeyed onto new EE identity");
+            assert_eq!(card.store_key, new_identity);
+            assert_eq!(card.org_id.as_deref(), Some(ee_org));
+            assert!(
+                load_topic_card_by_topic_key_conn(
+                    db.connection(),
+                    &old_identity,
+                    "deploy-pipeline"
+                )
+                .unwrap()
+                .is_none(),
+                "old identity must not retain duplicate topic_card"
+            );
+            let scopes = vec![(new_identity.clone(), Some(ee_org.to_owned()))];
+            let hits = crate::server::memory::research::search_topic_cards_scoped_conn(
+                db.connection(),
+                &scopes,
+                "migrations",
+                5,
+            )
+            .unwrap();
+            assert_eq!(
+                hits.len(),
+                1,
+                "FTS5 index must still match rekeyed topic_card"
+            );
+        }
+
+        // 4. SQLite `sources` MUST rekey cleanly onto `new_identity` + `ee_org`.
+        let sources_after =
+            list_sources(&core, &new_identity, Some(ee_org), None, false, 10).unwrap();
+        assert_eq!(
+            sources_after.len(),
+            1,
+            "SQLite sources must rekey onto new EE identity and org_id"
+        );
+        assert_eq!(sources_after[0].title, "Runbook");
+        let old_sources =
+            list_sources(&core, &old_identity, Some(cloud_org), None, false, 10).unwrap();
+        assert!(
+            old_sources.is_empty(),
+            "old identity must not retain orphaned sources"
         );
     }
 }

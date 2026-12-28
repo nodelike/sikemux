@@ -29,6 +29,9 @@ pub fn rekey(core: &Core) {
         };
         board.project = key.clone();
         match state.boards.get_mut(key) {
+            Some(into) if into.is_empty_default() => {
+                *into = board;
+            }
             Some(into) => into.fold(board),
             None => {
                 state.boards.insert(key.clone(), board);
@@ -78,6 +81,9 @@ pub fn rename_project(core: &Core, old_folder: &str, new_folder: &str) {
                 board.project = new_key.clone();
                 board.folder = new_folder.to_owned();
                 match state.boards.get_mut(&new_key) {
+                    Some(into) if into.is_empty_default() => {
+                        *into = board;
+                    }
                     Some(into) => into.fold(board),
                     None => {
                         state.boards.insert(new_key.clone(), board);
@@ -98,6 +104,9 @@ pub fn rename_project(core: &Core, old_folder: &str, new_folder: &str) {
                 board.project = new_key.clone();
                 board.folder = new_folder.to_owned();
                 match state.boards.get_mut(&new_key) {
+                    Some(into) if into.is_empty_default() => {
+                        *into = board;
+                    }
                     Some(into) => into.fold(board),
                     None => {
                         state.boards.insert(new_key.clone(), board);
@@ -152,7 +161,12 @@ fn placed(_core: &Core, state: &mut State) {
 }
 
 impl Board {
-    /// Takes in `other`'s cards and decisions, numbered after its own.
+    fn is_empty_default(&self) -> bool {
+        !self.has_content() && self.shared_children.is_none() && !self.share_paused
+    }
+
+    /// Takes in `other`'s cards, decisions, receipts, audits, and non-default settings, numbered
+    /// after its own.
     pub(super) fn fold(&mut self, other: Board) {
         let offset = self.next.saturating_sub(1);
         let card = |id: u64| id + offset;
@@ -163,7 +177,11 @@ impl Board {
             self.cards.push(taken);
         }
         self.next = self.next.max(other.next + offset);
+        if self.settings == sikemux_calls::board::BoardSettings::default() {
+            self.settings = other.settings;
+        }
         self.decided.fold(other.decided, card);
+        self.audits.fold(other.audits, card);
         self.receipts.fold(other.receipts, card);
         self.places.take();
     }
@@ -252,5 +270,29 @@ mod tests {
         home.settings.shared_with = Some("org".into());
         home.merge(Board::default(), &HashSet::new());
         assert_eq!(home.settings.shared_with.as_deref(), Some("org"));
+    }
+
+    #[test]
+    fn fold_into_empty_stub_board_preserves_settings_and_audits() {
+        let mut stub = Board::empty("orgproj:new/1", "/managed/stub");
+        assert!(stub.is_empty_default());
+
+        let mut real = Board::empty("orgproj:old/1", "/repo/real");
+        real.settings.auto = true;
+        real.settings.slots = 4;
+        real.settings.spend_ceiling = Some(25);
+        real.audits = serde_json::from_value(serde_json::json!({
+            "every": { "kind": "every", "seconds": 3600 },
+            "nextAt": 9_000,
+            "runs": [{ "card": 1, "at": 1_000, "head": "abc", "commits": 2 }]
+        }))
+        .unwrap();
+
+        stub.fold(real);
+        assert!(stub.settings.auto);
+        assert_eq!(stub.settings.slots, 4);
+        assert_eq!(stub.settings.spend_ceiling, Some(25));
+        assert!(!stub.audits.is_none());
+        assert!(stub.audits.has_card(1));
     }
 }
