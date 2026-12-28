@@ -716,6 +716,9 @@ async fn recheck(
             }
             core.changed(What::View);
             core.changed(What::Read(Topic::AgentStatus));
+            if checked.account.is_some() {
+                core.changed(What::Read(Topic::Usage));
+            }
         }
         checked
     })
@@ -808,11 +811,20 @@ pub(super) async fn check_launchers(core: &Arc<Core>) {
         .into_iter()
         .filter_map(|launcher| {
             let program = launcher.program?;
-            let cached = status::cached(
+            let known = status::known(
                 &launcher.agent.provider,
                 launcher.agent.config_path.as_deref(),
             );
-            if cached.is_some_and(|cached| !cached.is_signed_out()) {
+            let needs_account = crate::agent_catalog::agent(&launcher.agent.provider)
+                .is_some_and(|agent| agent.accounts)
+                && known
+                    .as_ref()
+                    .is_none_or(|(checked, _)| checked.account.is_none());
+            if !needs_account
+                && known
+                    .as_ref()
+                    .is_some_and(|(checked, _)| !checked.status.is_signed_out())
+            {
                 return None;
             }
             let core = core.clone();
@@ -1360,18 +1372,21 @@ fn include_account_usage(has_accounts: bool, has_usage: bool) -> bool {
 
 /// Who the agent says the account is, asked of its own files when its sign-in was not checked yet.
 fn signed_in_as(provider: &str, agent: &str, config_path: Option<&str>) -> Identity {
-    let known = status::known(provider, config_path)
-        .and_then(|(checked, _)| checked.account)
-        .and_then(Result::ok);
-    let status = known.unwrap_or_else(|| {
-        let (name, email) = status::person(provider, config_path);
-        status::AccountStatus {
-            signed_in: true,
-            name,
-            email,
-            ..Default::default()
+    if let Some((checked, _)) = status::known(provider, config_path) {
+        if let Some(Ok(status)) = checked.account {
+            return Identity::new(agent.to_owned(), Some(&status));
         }
-    });
+        if checked.status.is_signed_out() {
+            return Identity::new(agent.to_owned(), None);
+        }
+    }
+    let (name, email) = status::person(provider, config_path);
+    let status = status::AccountStatus {
+        signed_in: true,
+        name,
+        email,
+        ..Default::default()
+    };
     Identity::new(agent.to_owned(), Some(&status))
 }
 
@@ -2215,5 +2230,35 @@ mod tests {
                 "Grok must stay visible when cached reading exists (problem={problem:?})"
             );
         }
+    }
+
+    #[test]
+    fn signed_in_as_uses_local_email_when_account_not_checked_and_hides_signed_out() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cli_dir = dir.path().join("antigravity-cli");
+        std::fs::create_dir_all(&cli_dir).expect("cli dir");
+        std::fs::write(dir.path().join(".sikemux-account"), "").expect("marker");
+        std::fs::write(
+            cli_dir.join("antigravity-oauth-token"),
+            r#"{"id_token_email":"member@example.com"}"#,
+        )
+        .expect("token");
+        let path = dir.path().to_string_lossy().into_owned();
+
+        status::forget(Some("antigravity"), Some(&path));
+        let before_check = signed_in_as("antigravity", "Antigravity", Some(&path));
+        assert_eq!(before_check.email.as_deref(), Some("member@example.com"));
+
+        // Remembered sign-out must not leak local email from files.
+        status::remember(
+            "antigravity",
+            Some(&path),
+            status::AgentStatus::signed_out(),
+        );
+        let signed_out = signed_in_as("antigravity", "Antigravity", Some(&path));
+        assert_eq!(signed_out.email, None);
+        assert_eq!(signed_out.name, None);
+
+        status::forget(Some("antigravity"), Some(&path));
     }
 }

@@ -1102,6 +1102,7 @@ pub(crate) async fn run_core(
     if let Some(data_dir) = config.data_dir.as_deref() {
         crate::agent_accounts::usage::keep_readings_in(data_dir.join("plan-limits.json"));
         crate::agent_accounts::unpaid::keep_in(data_dir.join("unpaid-accounts.json"));
+        crate::sessions::antigravity::keep_names_in(data_dir.join("antigravity-names.json"));
         let startup = core.clone();
         sikemux_base::runtime::spawn_task(async move {
             workspace::refresh_launchers(startup.clone()).await;

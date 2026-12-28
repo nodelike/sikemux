@@ -594,3 +594,129 @@ async fn a_refused_sign_in_is_not_asked_for_its_name_on_every_check() {
     assert_eq!(ask("new").await.as_deref(), Some("Sam Park"));
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn keychain_backed_antigravity_name_resolves_and_persists_across_restarts() {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache_file = dir.path().join("antigravity-names.json");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1/userinfo", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut asked = [0u8; 2048];
+        let _ = socket.read(&mut asked).await;
+        let body =
+            r#"{"email":"alex.primary@example.com","name":"Alex Mercer","given_name":"Alex"}"#;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = socket.write_all(reply.as_bytes()).await;
+    });
+
+    // First run (e.g. macOS default account whose token lives only in Keychain):
+    // reads the token once, resolves the display name, and persists it by normalized email.
+    let store = Mutex::new(KeptNames::default());
+    load_names_in(&store, cache_file.clone());
+    let token_reads = AtomicUsize::new(0);
+    let resolved = account_name_with(&store, &endpoint, "Alex.Primary@example.com", || async {
+        token_reads.fetch_add(1, Ordering::SeqCst);
+        Some("keychain-token".to_owned())
+    })
+    .await;
+    assert_eq!(resolved.as_deref(), Some("Alex Mercer"));
+    assert_eq!(token_reads.load(Ordering::SeqCst), 1);
+    server.await.unwrap();
+
+    // Repeat call with different email casing hits memory without reading token or network.
+    let cached = account_name_with(&store, &endpoint, "alex.primary@example.com", || async {
+        token_reads.fetch_add(1, Ordering::SeqCst);
+        Some("should-not-be-read".to_owned())
+    })
+    .await;
+    assert_eq!(cached.as_deref(), Some("Alex Mercer"));
+    assert_eq!(token_reads.load(Ordering::SeqCst), 1);
+
+    // Simulated restart: fresh store loads persisted names and skips both Keychain and network.
+    let restarted = Mutex::new(KeptNames::default());
+    load_names_in(&restarted, cache_file);
+    assert_eq!(
+        cached_name_in(&restarted, "alex.primary@example.com").as_deref(),
+        Some("Alex Mercer")
+    );
+    let after_restart = account_name_with(
+        &restarted,
+        &endpoint,
+        "alex.primary@example.com",
+        || async {
+            token_reads.fetch_add(1, Ordering::SeqCst);
+            Some("should-not-be-read".to_owned())
+        },
+    )
+    .await;
+    assert_eq!(after_restart.as_deref(), Some("Alex Mercer"));
+    assert_eq!(token_reads.load(Ordering::SeqCst), 1);
+
+    // A different signed-in email never inherits the cached name.
+    assert_eq!(cached_name_in(&restarted, "other@example.com"), None);
+}
+
+#[tokio::test]
+async fn userinfo_falls_back_to_given_name_and_never_persists_nameless() {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache_file = dir.path().join("antigravity-names.json");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1/userinfo", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let replies = [
+            (
+                "200 OK",
+                r#"{"email":"given@example.com","name":"   ","given_name":"Jordan"}"#,
+            ),
+            ("401 Unauthorized", r#"{"error":"invalid_token"}"#),
+        ];
+        for (status, body) in replies {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut asked = [0u8; 2048];
+            let _ = socket.read(&mut asked).await;
+            let reply = format!(
+                "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+
+    let store = Mutex::new(KeptNames::default());
+    load_names_in(&store, cache_file.clone());
+    assert_eq!(
+        kept_name_in(&store, &endpoint, "tok-1", "given@example.com")
+            .await
+            .as_deref(),
+        Some("Jordan")
+    );
+    assert_eq!(
+        kept_name_in(&store, &endpoint, "tok-expired", "nameless@example.com").await,
+        None
+    );
+    server.await.unwrap();
+
+    // Only resolved names are persisted; transient failures are not saved to disk.
+    let persisted = read_kept_names(&cache_file);
+    assert_eq!(
+        persisted.get("given@example.com").map(String::as_str),
+        Some("Jordan")
+    );
+    assert!(!persisted.contains_key("nameless@example.com"));
+}

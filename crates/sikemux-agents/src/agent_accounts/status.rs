@@ -852,9 +852,29 @@ async fn antigravity_email(config_path: Option<&str>) -> Option<String> {
         .flatten()
 }
 
+fn antigravity_person(config_path: Option<&str>) -> (Option<String>, Option<String>) {
+    if let Ok(Some(added)) = antigravity::added(config_path) {
+        if !added.signed_in() {
+            return (None, None);
+        }
+    }
+    let Some(gemini_dir) = (match config_path.map(str::trim).filter(|path| !path.is_empty()) {
+        Some(folder) => Some(sikemux_process::paths::account_dir(folder)),
+        None => sikemux_process::paths::home().map(|home| home.join(".gemini")),
+    }) else {
+        return (None, None);
+    };
+    let email = antigravity_email_in(&gemini_dir);
+    let name = email
+        .as_deref()
+        .and_then(crate::sessions::antigravity::cached_name);
+    (name, email)
+}
+
 /// The name and email an agent keeps in its own files, for those that tell no one else.
 pub fn person(provider: &str, config_path: Option<&str>) -> (Option<String>, Option<String>) {
     match AgentKind::from_name(provider) {
+        Some(AgentKind::Antigravity) => antigravity_person(config_path),
         Some(AgentKind::Grok) => super::plan_limits::grok_person(config_path),
         Some(AgentKind::Opencode) => (None, crate::sessions::opencode::account_email()),
         _ => (None, None),
@@ -892,7 +912,12 @@ async fn ask_account(
             let keyed = account.as_deref() == Some("apiKey");
             let (name, email) = match kind {
                 AgentKind::Antigravity if !keyed => {
-                    let email = antigravity_email(config_path).await;
+                    let email = match antigravity_email(config_path).await {
+                        Some(email) => Some(email),
+                        None => {
+                            crate::sessions::antigravity::oauth_account_email(config_path).await
+                        }
+                    };
                     let name = match &email {
                         Some(email) => {
                             crate::sessions::antigravity::account_name(config_path, email).await
