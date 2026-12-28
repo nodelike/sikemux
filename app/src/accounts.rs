@@ -637,13 +637,13 @@ pub fn move_chat(
     let asked = Target::here(&bench.asks).request_typed::<call::MoveChatAccount>(params);
     let name = label(bench, profile);
     let agent = agent.to_owned();
-    bench.switch_begins(&agent, &profile.id, &name, cx);
+    let switch = bench.switch_begins(&agent, &profile.id, &name, cx);
     redraw(bench, cx);
     cx.spawn(async move |bench, cx| {
         let answer = asked.await;
         let _ = bench.update(cx, |bench, cx| {
             bench.accounts.forget_takers();
-            bench.switch_answered(&agent, answer.is_ok(), cx);
+            bench.switch_answered(&agent, switch, answer.is_ok(), cx);
             if let Err(why) = answer {
                 let note = crate::toast::error(t!(
                     "The chat stayed off {name}: {why}",
@@ -866,8 +866,8 @@ pub fn usage<'a>(bench: &'a Workbench, profile: &Profile) -> Option<&'a AccountU
     bench.usage_of(&launcher_of(bench, profile))
 }
 
-/// The most the account has used of any limit `model` counts against, or of any at all when the
-/// model is not known, as the core last read it.
+/// The most the account has used of any limit `model` counts against, or of its plan-wide ones
+/// when the model is not known, as the core last read it.
 pub fn used(bench: &Workbench, profile: &Profile, model: Option<&str>) -> Option<f64> {
     bench.usage_peak(&launcher_of(bench, profile), model)
 }

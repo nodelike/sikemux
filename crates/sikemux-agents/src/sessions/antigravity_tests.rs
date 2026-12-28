@@ -567,3 +567,30 @@ async fn google_names_only_the_account_it_was_asked_about() {
     assert_eq!(other, None);
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn a_refused_sign_in_is_not_asked_for_its_name_on_every_check() {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1/userinfo", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let body = r#"{"email":"expired@example.com","name":"Sam Park"}"#;
+        for status in ["401 Unauthorized", "200 OK"] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut asked = [0u8; 2048];
+            let _ = socket.read(&mut asked).await;
+            let reply = format!(
+                "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+    let ask = |token| kept_name_at(&endpoint, token, "expired@example.com");
+    assert_eq!(ask("old").await, None);
+    assert_eq!(ask("old").await, None);
+    assert_eq!(ask("new").await.as_deref(), Some("Sam Park"));
+    server.await.unwrap();
+}

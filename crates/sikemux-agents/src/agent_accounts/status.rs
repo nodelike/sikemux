@@ -589,7 +589,8 @@ fn parse_claude_status(text: &str) -> Option<AccountStatus> {
         name: None,
         email: text_of("email"),
         plan: text_of("subscriptionType"),
-        organization: text_of("orgName"),
+        // A personal account's organisation is named after its whole email.
+        organization: text_of("orgName").filter(|name| !name.contains('@')),
         method: method.map(|method| {
             if method == "claude.ai" {
                 "subscription".into()
@@ -608,15 +609,20 @@ fn claude_account_name(config: &Value) -> Option<String> {
     ["displayName", "fullName"]
         .into_iter()
         .filter_map(|key| account.get(key).and_then(Value::as_str))
-        .map(str::trim)
-        .find(|name| !name.is_empty())
-        .map(str::to_owned)
+        .find_map(advertised_name)
 }
 
-/// A team account goes by its organisation. A personal one's organisation is named after its email.
+/// A name an agent or its backend gives an account, when it is fit to draw on one line.
+pub(crate) fn advertised_name(given: &str) -> Option<String> {
+    let name = given.trim();
+    (!name.is_empty() && name.len() <= 100 && !name.contains(char::is_control))
+        .then(|| name.to_owned())
+}
+
+/// A team account goes by its organisation.
 fn team_name(status: &AccountStatus) -> Option<String> {
     let team = matches!(status.plan.as_deref(), Some("team" | "enterprise"));
-    (status.organization.clone()).filter(|organization| team && !organization.contains('@'))
+    status.organization.clone().filter(|_| team)
 }
 
 fn parse_codex_status(result: &Value) -> AccountStatus {
@@ -634,7 +640,7 @@ fn parse_codex_status(result: &Value) -> AccountStatus {
     });
     AccountStatus {
         signed_in: account.is_some(),
-        name: text_of("workspaceName"),
+        name: text_of("workspaceName").and_then(|name| advertised_name(&name)),
         email: text_of("email"),
         plan: text_of("planType"),
         organization: None,
@@ -698,8 +704,8 @@ fn codex_person_in(home: &Path, email: &str) -> Option<String> {
         .decode(token.split('.').nth(1)?)
         .ok()?;
     let claims: Value = serde_json::from_slice(&claims).ok()?;
-    let name = claims.get("name")?.as_str()?.trim();
-    (claims.get("email")?.as_str() == Some(email) && !name.is_empty()).then(|| name.to_owned())
+    (claims.get("email")?.as_str() == Some(email)).then_some(())?;
+    advertised_name(claims.get("name")?.as_str()?)
 }
 
 #[derive(serde::Deserialize)]

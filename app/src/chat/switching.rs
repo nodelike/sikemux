@@ -1,5 +1,6 @@
 //! A chat on its way to another account: shown from the click, until its agent runs there.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use gpui_kit::{App, Context};
@@ -11,7 +12,12 @@ use crate::workbench::Workbench;
 /// How long after the core took the move the chat may still say it is moving.
 const LONGEST: Duration = Duration::from_secs(30);
 
+static BEGUN: AtomicU64 = AtomicU64::new(1);
+
 pub(crate) struct Switching {
+    /// Tells this move from an earlier one of the same chat, whose answer or time limit may
+    /// still come.
+    id: u64,
     /// The account it goes to.
     pub(super) to: String,
     pub(super) name: String,
@@ -27,6 +33,7 @@ pub(crate) struct Switching {
 impl Switching {
     fn new(to: &str, name: &str, running: bool, failed: bool) -> Self {
         Self {
+            id: BEGUN.fetch_add(1, Ordering::Relaxed),
             to: to.to_owned(),
             name: name.to_owned(),
             works: running || failed,
@@ -89,26 +96,37 @@ impl Workbench {
         to: &str,
         name: &str,
         cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        let chat = self.chats.open.get_mut(agent)?;
+        let failed = (chat.state.as_ref()).is_some_and(|head| head.failure.is_some());
+        let switching = Switching::new(to, name, chat.running(), failed);
+        let id = switching.id;
+        chat.switching = Some(switching);
+        self.redraw_switch(agent, cx);
+        Some(id)
+    }
+
+    /// The core took the move `id`, or kept the chat where it was.
+    pub(crate) fn switch_answered(
+        &mut self,
+        agent: &str,
+        id: Option<u64>,
+        taken: bool,
+        cx: &mut Context<Self>,
     ) {
         let Some(chat) = self.chats.open.get_mut(agent) else {
             return;
         };
-        let failed = (chat.state.as_ref()).is_some_and(|head| head.failure.is_some());
-        chat.switching = Some(Switching::new(to, name, chat.running(), failed));
-        self.redraw_switch(agent, cx);
-    }
-
-    /// The core took the move, or kept the chat where it was.
-    pub(crate) fn switch_answered(&mut self, agent: &str, taken: bool, cx: &mut Context<Self>) {
-        let Some(chat) = self.chats.open.get_mut(agent) else {
+        let Some(switching) = chat.switching.as_mut().filter(|it| Some(it.id) == id) else {
             return;
         };
-        match chat.switching.as_mut() {
-            Some(switching) if taken => switching.taken = true,
-            _ => chat.switching = None,
+        let id = switching.id;
+        switching.taken = taken;
+        if !taken {
+            chat.switching = None;
         }
         chat.follow_switch();
-        if let Some(to) = (chat.switching.as_ref()).map(|switching| switching.to.clone()) {
+        if chat.switching.is_some() {
             let agent = agent.to_owned();
             cx.spawn(async move |bench, cx| {
                 cx.background_executor().timer(LONGEST).await;
@@ -116,7 +134,7 @@ impl Workbench {
                     let Some(chat) = bench.chats.open.get_mut(&agent) else {
                         return;
                     };
-                    if (chat.switching.as_ref()).is_some_and(|switching| switching.to == to) {
+                    if (chat.switching.as_ref()).is_some_and(|switching| switching.id == id) {
                         chat.switching = None;
                         bench.redraw_switch(&agent, cx);
                     }
