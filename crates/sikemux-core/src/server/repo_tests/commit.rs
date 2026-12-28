@@ -1973,4 +1973,41 @@ async fn secondary_attached_repo_worktree_commits_with_marker_syncs_and_pushes()
         git_in(&secondary_remote, &["rev-parse", "refs/heads/feat/ee-lead"]).trim(),
         rebased_lead
     );
+
+    // 4. footer::known() falls back to workspace agent provider when no live chat or terminal exists.
+    core.workspaces()
+        .put_agent_draft(
+            serde_json::from_value(serde_json::json!({
+                "id": "dormant",
+                "title": "antigravity",
+                "provider": "antigravity",
+                "project": project.id,
+                "cwd": secondary,
+                "permissionMode": "bypass",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    core.workspaces()
+        .put_agent_draft(
+            serde_json::from_value(serde_json::json!({
+                "id": "providerless",
+                "title": "unknown",
+                "provider": "",
+                "project": project.id,
+                "cwd": secondary,
+                "permissionMode": "bypass",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(core.chats().get("dormant").is_none());
+    let dormant = crate::server::edits::footer::known(&core, &secondary, "dormant")
+        .expect("workspace agent provider fallback must resolve agent without live chat");
+    assert_eq!(dormant.cli, "antigravity");
+    assert_eq!(dormant.chat, "dormant");
+    assert!(
+        crate::server::edits::footer::known(&core, &secondary, "providerless").is_none(),
+        "empty workspace provider must not produce a known agent"
+    );
 }
