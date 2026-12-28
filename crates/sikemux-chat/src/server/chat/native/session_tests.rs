@@ -3044,6 +3044,19 @@ async fn rapid_permission_mode_switches_coalesce_and_sync_before_prompt() {
             Ok(())
         }
 
+        fn supports_compact(&self) -> bool {
+            true
+        }
+
+        async fn compact(&mut self) -> Result<(), String> {
+            LOG.get()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .push(format!("compact:{:?}:{:?}", self.launched, self.requested));
+            Ok(())
+        }
+
         async fn set_config(&mut self, _config_id: &str, _value: &str) -> Result<Value, String> {
             Ok(Value::Null)
         }
@@ -3162,6 +3175,56 @@ async fn rapid_permission_mode_switches_coalesce_and_sync_before_prompt() {
             "set:Bypass".to_owned(),
             "sync:Bypass".to_owned(),
             "prompt:Bypass:Bypass".to_owned(),
+        ]
+    );
+
+    // Wait for the turn to settle, switch back to WorkspaceWrite, and immediately trigger
+    // Compact: sync_permission_mode must flush BEFORE backend.compact() runs.
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if !chat.prompted() && !chat.working() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("turn settled");
+
+    let (tx4, rx4) = tokio::sync::oneshot::channel();
+    chat.send(ChatCommand::SetPermissionMode {
+        mode: PermissionMode::WorkspaceWrite,
+        reply: tx4,
+    })
+    .unwrap();
+    chat.send(ChatCommand::Compact).unwrap();
+    rx4.await.unwrap().expect("r4");
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.starts_with("compact:"))
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("compact ran");
+
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            "set:Bypass".to_owned(),
+            "sync:Bypass".to_owned(),
+            "prompt:Bypass:Bypass".to_owned(),
+            "set:WorkspaceWrite".to_owned(),
+            "sync:WorkspaceWrite".to_owned(),
+            "compact:WorkspaceWrite:WorkspaceWrite".to_owned(),
         ]
     );
 

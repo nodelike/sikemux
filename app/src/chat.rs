@@ -226,6 +226,12 @@ pub enum Press {
     Pick,
 }
 
+static NEXT_MODE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn next_mode_generation() -> u64 {
+    NEXT_MODE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct OptimisticMode {
     pub(crate) mode: PermissionMode,
@@ -252,7 +258,6 @@ pub struct Chats {
     /// Team threads open on a desk, by thread id.
     pub(crate) team: HashMap<String, team_thread::Open>,
     pub(crate) optimistic_modes: HashMap<String, OptimisticMode>,
-    pub(crate) mode_generation: u64,
 }
 
 impl Chats {

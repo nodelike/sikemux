@@ -554,6 +554,17 @@ impl ChatAsk {
             | ChatAsk::LeftOut { agent, .. } => agent,
         }
     }
+
+    /// Agent id whose pending permission-mode switch must settle before this request hits the wire.
+    pub(super) fn mode_barrier_agent(&self) -> Option<&str> {
+        match self {
+            ChatAsk::Prompt { agent, .. }
+            | ChatAsk::Edit { agent, .. }
+            | ChatAsk::Steer { agent, .. }
+            | ChatAsk::Restart { agent, .. } => Some(agent.as_str()),
+            _ => None,
+        }
+    }
 }
 
 pub struct Link {

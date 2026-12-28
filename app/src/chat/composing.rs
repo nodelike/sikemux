@@ -1928,9 +1928,17 @@ impl Workbench {
         self.chats
             .open
             .get(agent)
+            .filter(|chat| chat.mark.is_some())
             .and_then(|chat| chat.state.as_ref())
             .map(|head| head.permission_mode)
             .or_else(|| self.saved_agent(agent).map(|saved| saved.permission_mode))
+            .or_else(|| {
+                self.chats
+                    .open
+                    .get(agent)
+                    .and_then(|chat| chat.state.as_ref())
+                    .map(|head| head.permission_mode)
+            })
     }
 
     pub(crate) fn reconcile_optimistic_mode(&mut self, agent: &str) -> bool {
@@ -1954,8 +1962,7 @@ impl Workbench {
     /// Whether the agent asks before it acts, flipped optimistically in UI and
     /// reconciled with the core in strict per-agent click order.
     pub fn switch_mode(&mut self, agent: &str, mode: PermissionMode, cx: &mut Context<Self>) {
-        self.chats.mode_generation = self.chats.mode_generation.wrapping_add(1);
-        let generation = self.chats.mode_generation;
+        let generation = crate::chat::next_mode_generation();
         self.chats.optimistic_modes.insert(
             agent.to_owned(),
             crate::chat::OptimisticMode {
