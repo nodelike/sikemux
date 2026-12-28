@@ -256,7 +256,7 @@ pub fn who(bench: &Workbench, place: &Place, profile: &Profile) -> Identity {
         .then(|| usage(bench, profile))
         .flatten();
     if let Some(read) = read {
-        who.name = who.name.or_else(|| read.name.clone());
+        who.name_or(read.name.as_deref());
         who.email = who.email.or_else(|| read.email.clone());
     }
     who

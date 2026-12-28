@@ -106,19 +106,20 @@ made for other apps.
 - The bar-graph icon at the right end of the rail's footer opens every account's limits, on every
   rail page; pressing a row in the section opens the same popover on that account. The icon wears
   the page icons' ink and never shows a level or a colour of its own.
-  Its popover lists one row per account: the agent's icon, the account with a quiet chevron,
-  its plan, then a line for every limit it has: its name, a tick meter, the percent used and the
-  time left to its refill, with the hour it refills in the line's tooltip. The lines start under the
-  icon, never indented to the name. Meters are quiet ink,
-  amber from 70% and red from 90%, and share one set of columns. An account that holds resets says
-  how many are left under its meters, with their kinds and the first one's last day. Header, rows
-  and footer share one margin on both sides. Accounts without limits wait behind a plain "N more
-  accounts".
+  Its popover lists one row per account: the agent's icon, the account with a quiet chevron, its
+  plan, then a line for every limit it has: its name, a tick meter, the percent used and the time
+  left to its refill, with the hour it refills in the line's tooltip. The lines start under the
+  icon, never indented to the name. Meters are quiet ink, amber from 70% and red from 90%, and are
+  all one length on one pair of edges: names, percents and times take only the room they need, a
+  name too long is cut, and the meters have all the rest. An account that holds resets says how many
+  are left under its meters, with their kinds and the first one's last day. Header, rows and footer
+  share one margin on both sides. Accounts without limits wait behind a plain "N more accounts".
 - An account goes by the name its agent gives for it and a masked email, "Sam · sam…e@acme.com",
   beside the agent's own icon and never a face. With no such name the masked email stands alone;
   the agent's name shows only when neither is known. A signed-out account keeps the name and email
-  it last had, so it says which one to sign in to. Percents beside an account are of the limit
-  the chat's own model spends, and say "used" or "left".
+  it last had, so it says which one to sign in to. The plan limits and the composer's account
+  picker use a person's first name alone, so the email has room; a team's name stays whole.
+  Percents beside an account are of the limit the chat's own model spends, and say "used" or "left".
 - Pressing a row turns the popover to that account, with "All accounts" as the way back: its
   plan and whether new chats start there, every limit on the same one line, a little taller, then
   on a sunken ground at the foot the resets it holds, one line each. Timed windows refill; a reset

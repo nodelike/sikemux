@@ -24,6 +24,8 @@ struct Account {
     name: String,
     /// The name its agent gives for the account.
     advertised: Option<String>,
+    /// The team it belongs to.
+    organization: Option<String>,
     /// Never signed in when it has none.
     email: Option<String>,
     /// Signed out since, so its name and email are the last ones known.
@@ -126,7 +128,7 @@ pub(super) fn staged(listed: &serde_json::Value) -> anyhow::Result<StagedAccount
             name: account.advertised,
             email: account.email,
             plan: None,
-            organization: None,
+            organization: account.organization,
             method: Some("subscription".to_owned()),
             sessions: None,
         });
