@@ -27,7 +27,10 @@ pub(super) type WatchGenerations = Arc<Mutex<HashMap<(Option<String>, Seat), u64
 pub(super) type FailedWatches = Arc<Mutex<HashSet<Seat>>>;
 
 pub(super) fn read_device_view(view: &str) -> Option<Box<DeviceView>> {
-    serde_json::from_str::<Box<DeviceView>>(view)
+    // Route through Value so DeviceView reuses the existing from_value deserializer
+    // instead of duplicating a full StrRead deserializer tree for every view type.
+    serde_json::from_str::<Value>(view)
+        .and_then(serde_json::from_value::<Box<DeviceView>>)
         .map_err(|error| eprintln!("sikemux: the core's device view is unreadable: {error}"))
         .ok()
 }

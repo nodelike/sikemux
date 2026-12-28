@@ -183,7 +183,7 @@ async fn run(
                 {
                     let client = client.clone();
                     let manifest_dir = home.manifest_dir.clone();
-                    tokio::spawn(async move {
+                    sikemux_base::runtime::spawn_task(async move {
                         if let Err(error) = client
                             .call(
                                 "configureAgentManifests",
@@ -199,7 +199,7 @@ async fn run(
                 }
                 {
                     let client = client.clone();
-                    tokio::spawn(async move {
+                    sikemux_base::runtime::spawn_task(async move {
                         if let Err(error) = client.ask(ask::RegisterWindow).await {
                             eprintln!(
                                 "sikemux: the core would not hand this window its calls: {error}"
@@ -209,7 +209,7 @@ async fn run(
                 }
                 {
                     let client = client.clone();
-                    tokio::spawn(async move {
+                    sikemux_base::runtime::spawn_task(async move {
                         if let Ok(status) = client.remote_status().await {
                             let _ = remote_init_tx.send(status);
                         }
@@ -293,7 +293,7 @@ async fn run(
                                         read(&client, key, watch, (&current, &failed), &updates);
                                     }
                                     if let Some(linked) = linked.clone() {
-                                        tokio::spawn(async move {
+                                        sikemux_base::runtime::spawn_task(async move {
                                             linked.network_changed().await;
                                         });
                                     }
@@ -368,7 +368,7 @@ async fn run(
                                 }
                                 if let Some(linked) = linked.clone() {
                                     let (host, updates) = (host.clone(), updates.clone());
-                                    tokio::spawn(async move {
+                                    sikemux_base::runtime::spawn_task(async move {
                                         let Ok(client) = linked.client(&host).await else {
                                             return;
                                         };
@@ -440,7 +440,7 @@ async fn run(
                             Some(Ask::WindowClosed(window)) => watches.close_window(window),
                             Some(Ask::RegisterWindow) => {
                                 let client = client.clone();
-                                tokio::spawn(async move {
+                                sikemux_base::runtime::spawn_task(async move {
                                     if let Err(error) = client.ask(ask::RegisterWindow).await {
                                         eprintln!("sikemux: the core would not hand this window its calls: {error}");
                                     }
@@ -448,7 +448,7 @@ async fn run(
                             }
                             Some(Ask::OnScreen { agent_ids, focused }) => {
                                 let client = client.clone();
-                                tokio::spawn(async move {
+                                sikemux_base::runtime::spawn_task(async move {
                                     report("tell the core which agent is on screen", client.ask(ask::PublishOnScreen { agent_ids, focused }).await);
                                 });
                             }
@@ -456,7 +456,7 @@ async fn run(
                             Some(Ask::WindowOpenClosed(call_id)) => client.window_open_closed(call_id),
                             Some(Ask::Answer { seat, params }) => {
                                 let (client, updates) = (client.clone(), updates.clone());
-                                tokio::spawn(async move {
+                                sikemux_base::runtime::spawn_task(async move {
                                     let _ = updates.send(seat.hand(match client.call(seat.read.method(), params).await {
                                         Ok(value) => Update::Read(Place::This, seat.read, value),
                                         Err(error) => Update::Refused(Place::This, seat.read, error.to_string()),
@@ -472,7 +472,7 @@ async fn run(
                                 Ask::Stream { stream, method, parts } => {
                                     streamed.insert(stream, parts.clone());
                                     let linked = linked.clone();
-                                    tokio::spawn(async move {
+                                    sikemux_base::runtime::spawn_task(async move {
                                         if let Err(error) = call_linked(&linked, &host, method.name, method.params).await {
                                             let error = json!({ "category": "call", "message": error.message });
                                             let _ = parts.send(Part { items: Vec::new(), done: true, error: Some(error) });
@@ -481,7 +481,7 @@ async fn run(
                                 }
                                 Ask::Call(method) => {
                                     let (linked, updates) = (linked.clone(), updates.clone());
-                                    tokio::spawn(async move {
+                                    sikemux_base::runtime::spawn_task(async move {
                                         if let Err(error) = call_linked(&linked, &host, method.name, method.params).await {
                                             let _ = updates.send(Update::Failed(error.into()));
                                         }
@@ -489,7 +489,7 @@ async fn run(
                                 }
                                 Ask::Answer { seat, params } => {
                                     let (linked, updates) = (linked.clone(), updates.clone());
-                                    tokio::spawn(async move {
+                                    sikemux_base::runtime::spawn_task(async move {
                                         let answer = call_linked(&linked, &host, seat.read.method(), params).await;
                                         let place = Place::Account(host);
                                         let _ = updates.send(seat.hand(match answer {
@@ -500,7 +500,7 @@ async fn run(
                                 }
                                 Ask::Request(method, reply) => {
                                     let linked = linked.clone();
-                                    tokio::spawn(async move {
+                                    sikemux_base::runtime::spawn_task(async move {
                                         let _ = reply.send(call_linked(&linked, &host, method.name, method.params).await);
                                     });
                                 }
@@ -511,7 +511,7 @@ async fn run(
                                         waiting_terminals.entry(host.clone()).or_default().push((session, ask));
                                         if let (true, Some(linked)) = (first, linked.clone()) {
                                             let reached = reached_tx.clone();
-                                            tokio::spawn(async move {
+                                            sikemux_base::runtime::spawn_task(async move {
                                                 match linked.client(&host).await {
                                                     Ok(client) => drop(reached.send((host, client))),
                                                     Err(error) => eprintln!("sikemux: {host}'s terminals are out of reach: {error}"),
@@ -522,7 +522,7 @@ async fn run(
                                 },
                                 Ask::StartChat(chat) => {
                                     let (linked, updates) = (linked.clone(), updates.clone());
-                                    tokio::spawn(async move {
+                                    sikemux_base::runtime::spawn_task(async move {
                                         let client = match &linked {
                                             Some(linked) => linked.client(&host).await.ok(),
                                             None => None,
@@ -535,7 +535,7 @@ async fn run(
                                 }
                                 Ask::Chat(ask) => {
                                     let (linked, updates) = (linked.clone(), updates.clone());
-                                    tokio::spawn(async move {
+                                    sikemux_base::runtime::spawn_task(async move {
                                         let Some(client) = (match &linked {
                                             Some(linked) => linked.client(&host).await.ok(),
                                             None => None,
@@ -549,7 +549,7 @@ async fn run(
                                             return;
                                         };
                                         let (told, mut heard) = mpsc::unbounded_channel();
-                                        let forward = tokio::spawn(async move {
+                                        let forward = sikemux_base::runtime::spawn_task(async move {
                                             while let Some(update) = heard.recv().await {
                                                 let _ = updates.send(update);
                                             }
@@ -564,7 +564,7 @@ async fn run(
                             Some(Ask::Stream { stream, method, parts }) => {
                                 streamed.insert(stream, parts.clone());
                                 let client = client.clone();
-                                tokio::spawn(async move {
+                                sikemux_base::runtime::spawn_task(async move {
                                     if let Err(error) = client.call(method.name, method.params).await {
                                         let error = json!({ "category": "call", "message": error.to_string() });
                                         let _ = parts.send(Part { items: Vec::new(), done: true, error: Some(error) });
@@ -573,14 +573,14 @@ async fn run(
                             }
                             Some(Ask::Request(method, reply)) => {
                                 let client = client.clone();
-                                tokio::spawn(async move {
+                                sikemux_base::runtime::spawn_task(async move {
                                     let answer = client.call(method.name, method.params).await;
                                     let _ = reply.send(answer.map_err(CallError::from));
                                 });
                             }
                             Some(Ask::Detection { detection, reply }) => {
                                 let client = client.clone();
-                                tokio::spawn(async move {
+                                sikemux_base::runtime::spawn_task(async move {
                                     let (method, params) = match detection {
                                         Detection::List => ("agentManifests", json!({})),
                                         Detection::Reload => ("reloadAgentManifests", json!({})),
@@ -592,7 +592,7 @@ async fn run(
                             }
                             Some(Ask::Chat(ask)) => {
                                 let (client, updates) = (client.clone(), updates.clone());
-                                tokio::spawn(async move { chat(&client, ask, &updates).await });
+                                sikemux_base::runtime::spawn_task(async move { chat(&client, ask, &updates).await });
                             }
                             Some(Ask::Call(method)) => {
                                 let (client, updates, handing_over, stopping) = (
@@ -601,7 +601,7 @@ async fn run(
                                     handing_over.clone(),
                                     stopping.clone(),
                                 );
-                                tokio::spawn(async move {
+                                sikemux_base::runtime::spawn_task(async move {
                                     if let Err(error) = client.call(method.name, method.params).await {
                                         if should_report_call_error(
                                             &error,
@@ -618,7 +618,7 @@ async fn run(
                             Some(Ask::StartChat(chat)) => {
                                 let (begun, heard) = oneshot::channel();
                                 beginnings.push(Beginning { launcher: chat.launcher.clone(), begun });
-                                tokio::spawn(open_chat_on(client.clone(), chat, Some(heard), updates.clone()));
+                                sikemux_base::runtime::spawn_task(open_chat_on(client.clone(), chat, Some(heard), updates.clone()));
                             }
                             Some(Ask::StartCore) => {}
                             Some(Ask::Shutdown) => {
@@ -631,7 +631,7 @@ async fn run(
                             }
                             Some(Ask::Spawn { spawn, started }) => {
                                 let client = client.clone();
-                                tokio::spawn(async move {
+                                sikemux_base::runtime::spawn_task(async move {
                                     let launch = LaunchIdentity {
                                         version: client.hello().build.version.clone(),
                                         cli_executable: cli_paths::cli_executable_path(),
@@ -643,7 +643,7 @@ async fn run(
                             }
                             Some(Ask::Remote(ask)) => {
                                 let (client, updates) = (client.clone(), updates.clone());
-                                tokio::spawn(async move {
+                                sikemux_base::runtime::spawn_task(async move {
                                     let status = match ask {
                                         RemoteAsk::Status => client.remote_status().await,
                                         RemoteAsk::Enable(enabled) => client.set_remote_access(enabled).await,

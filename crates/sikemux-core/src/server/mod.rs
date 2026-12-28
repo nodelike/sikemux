@@ -1103,7 +1103,7 @@ pub(crate) async fn run_core(
         crate::agent_accounts::usage::keep_readings_in(data_dir.join("plan-limits.json"));
         crate::agent_accounts::unpaid::keep_in(data_dir.join("unpaid-accounts.json"));
         let startup = core.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             workspace::refresh_launchers(startup.clone()).await;
             agent_accounts::check_launchers(&startup).await;
         });
@@ -1119,27 +1119,42 @@ pub(crate) async fn run_core(
     let mut background = core.start_parts();
     if let Some(data_dir) = config.data_dir.clone() {
         background.extend([
-            tokio::spawn(usage::serve(core.clone(), data_dir.clone())),
-            tokio::spawn(harness::page_index::serve(core.clone(), data_dir.clone())),
-            tokio::spawn(crate::cloud_state::serve(core.clone(), data_dir.clone())),
-            tokio::spawn(harness::pages::serve_uploads(core.clone(), data_dir)),
+            sikemux_base::runtime::spawn_task(usage::serve(core.clone(), data_dir.clone())),
+            sikemux_base::runtime::spawn_task(harness::page_index::serve(
+                core.clone(),
+                data_dir.clone(),
+            )),
+            sikemux_base::runtime::spawn_task(crate::cloud_state::serve(
+                core.clone(),
+                data_dir.clone(),
+            )),
+            sikemux_base::runtime::spawn_task(harness::pages::serve_uploads(
+                core.clone(),
+                data_dir,
+            )),
         ]);
         merge_projects::watch_expiry(&core);
     }
     background.extend([
-        tokio::spawn(poll_sessions(core.clone())),
-        tokio::spawn(sweep(core.clone())),
-        tokio::spawn(network_watch::run(core.clone())),
-        tokio::spawn(agent_accounts::follow_custom_agents(core.clone())),
+        sikemux_base::runtime::spawn_task(poll_sessions(core.clone())),
+        sikemux_base::runtime::spawn_task(sweep(core.clone())),
+        sikemux_base::runtime::spawn_task(network_watch::run(core.clone())),
+        sikemux_base::runtime::spawn_task(agent_accounts::follow_custom_agents(core.clone())),
     ]);
     if core.host_mode().is_org_shed() {
         if let Some(bind_addr) = core.host_mode().health_bind() {
-            background.push(tokio::spawn(shed_health::serve(core.clone(), bind_addr)));
+            background.push(sikemux_base::runtime::spawn_task(shed_health::serve(
+                core.clone(),
+                bind_addr,
+            )));
         }
     }
     #[cfg(unix)]
     if let Some(starter) = config.ends_with {
-        background.push(tokio::spawn(end_with(core.clone(), starter)));
+        background.push(sikemux_base::runtime::spawn_task(end_with(
+            core.clone(),
+            starter,
+        )));
     }
     let watchdog = watchdog::start(
         tokio::runtime::Handle::current(),
@@ -1166,7 +1181,7 @@ pub(crate) async fn run_core(
                     eprintln!("sikemux core: turned away another user's connection");
                 }
                 Ok(stream) => {
-                    tokio::spawn(connection::serve_local(core.clone(), stream));
+                    sikemux_base::runtime::spawn_task(connection::serve_local(core.clone(), stream));
                 }
                 Err(error) => {
                     eprintln!("sikemux core: accept failed: {error}");
