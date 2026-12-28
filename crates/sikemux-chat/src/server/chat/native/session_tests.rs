@@ -3320,6 +3320,7 @@ impl Backend for CompactingSteerBackend {
     }
 
     async fn cancel(&mut self) -> Result<(), String> {
+        self.compacting.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -3533,6 +3534,338 @@ async fn steers_during_compaction_wait_render_immediately_and_preserve_order() {
         vec![trigger_text, msg1, msg2],
         "steered messages must appear once in exact send order with zero duplicates"
     );
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn edit_waiting_on_compaction_holds_message_waiting_and_releases_cleanly() {
+    let dispatched = Arc::new(std::sync::Mutex::new(Vec::<Prompt>::new()));
+    let compact_started = Arc::new(tokio::sync::Notify::new());
+    let compact_release = Arc::new(tokio::sync::Notify::new());
+    let mut launch = antigravity_launch();
+    launch.agent_id = "agent-compact-edit-guard".to_owned();
+    COMPACTING_STEER_HARNESS.lock().unwrap().insert(
+        launch.agent_id.clone(),
+        (
+            dispatched.clone(),
+            compact_started.clone(),
+            compact_release.clone(),
+        ),
+    );
+
+    let (chat, mut rx) = Chat::for_test(launch.clone(), true);
+    let chat_run = chat.clone();
+    let handle = tokio::spawn(async move {
+        run::<CompactingSteerBackend>(
+            chat_run,
+            launch,
+            &mut rx,
+            Begin::Start {
+                rebind: None,
+                notice: None,
+            },
+        )
+        .await
+    });
+
+    // 1. Compaction starts while idle; an edit enters `wait_for_compaction` and holds
+    //    `message_waiting` so mailbox delivery backs off instead of busy-spinning.
+    let started = compact_started.notified();
+    tokio::pin!(started);
+    started.as_mut().enable();
+    cap::summarising(&chat);
+    let _ = chat.send(ChatCommand::Compact);
+    tokio::time::timeout(std::time::Duration::from_secs(2), started)
+        .await
+        .expect("compaction started");
+
+    let (edit_tx, edit_rx) = tokio::sync::oneshot::channel();
+    let _ = chat.send(ChatCommand::Edit {
+        message_id: "m1".to_owned(),
+        text: "edited while compacting".to_owned(),
+        paths: Vec::new(),
+        context: Vec::new(),
+        reply: edit_tx,
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if chat.message_waiting() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("Running::edit must hold message_waiting while waiting on compaction");
+    assert!(!chat.prompted());
+
+    // Cancelling compaction aborts the edit and drops the RAII guard cleanly.
+    let _ = chat.send(ChatCommand::Cancel);
+    let cancelled = tokio::time::timeout(std::time::Duration::from_secs(2), edit_rx)
+        .await
+        .expect("edit replied on cancel")
+        .expect("edit oneshot ok");
+    assert!(cancelled.is_err());
+    assert!(
+        !chat.message_waiting(),
+        "RAII guard must clear message_waiting when edit exits early"
+    );
+
+    // 2. Start a second compaction, edit again, let compaction finish, and verify the edit
+    //    starts its turn, drops message_waiting, and a subsequent letter delivers cleanly.
+    let started2 = compact_started.notified();
+    tokio::pin!(started2);
+    started2.as_mut().enable();
+    cap::summarising(&chat);
+    let _ = chat.send(ChatCommand::Compact);
+    tokio::time::timeout(std::time::Duration::from_secs(2), started2)
+        .await
+        .expect("second compaction started");
+
+    let (edit2_tx, edit2_rx) = tokio::sync::oneshot::channel();
+    let _ = chat.send(ChatCommand::Edit {
+        message_id: "m2".to_owned(),
+        text: "edited after compaction".to_owned(),
+        paths: Vec::new(),
+        context: Vec::new(),
+        reply: edit2_tx,
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if chat.message_waiting() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("second edit holds message_waiting");
+
+    compact_release.notify_one();
+    let edited = tokio::time::timeout(std::time::Duration::from_secs(2), edit2_rx)
+        .await
+        .expect("second edit replied")
+        .expect("second edit oneshot ok");
+    assert_eq!(edited, Ok(()));
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if !dispatched.lock().unwrap().is_empty() && !chat.working() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("edit turn finished");
+    assert!(!chat.message_waiting());
+
+    let (letter_tx, letter_rx) = tokio::sync::oneshot::channel();
+    let _ = chat.send(ChatCommand::Letter {
+        text: "waiting mailbox trigger".to_owned(),
+        paths: Vec::new(),
+        person: false,
+        reply: letter_tx,
+    });
+    let delivered = tokio::time::timeout(std::time::Duration::from_secs(2), letter_rx)
+        .await
+        .expect("mailbox letter replied after edit finished")
+        .expect("letter oneshot ok");
+    assert_eq!(delivered, Delivery::NewTurn);
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if dispatched.lock().unwrap().len() == 2 && !chat.working() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("mailbox letter turn dispatched");
+
+    let texts: Vec<String> = dispatched
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|prompt| prompt.text.clone())
+        .collect();
+    assert_eq!(
+        texts,
+        vec!["edited after compaction", "waiting mailbox trigger"]
+    );
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn steered_slash_command_and_multiple_steers_behind_command_preserve_fifo_order() {
+    let dispatched = Arc::new(std::sync::Mutex::new(Vec::<Prompt>::new()));
+    let compact_started = Arc::new(tokio::sync::Notify::new());
+    let compact_release = Arc::new(tokio::sync::Notify::new());
+    let mut launch = antigravity_launch();
+    launch.agent_id = "agent-compact-slash-fifo".to_owned();
+    COMPACTING_STEER_HARNESS.lock().unwrap().insert(
+        launch.agent_id.clone(),
+        (
+            dispatched.clone(),
+            compact_started.clone(),
+            compact_release.clone(),
+        ),
+    );
+
+    let (chat, mut rx) = Chat::for_test(launch.clone(), true);
+    let chat_run = chat.clone();
+    let handle = tokio::spawn(async move {
+        run::<CompactingSteerBackend>(
+            chat_run,
+            launch,
+            &mut rx,
+            Begin::Start {
+                rebind: None,
+                notice: None,
+            },
+        )
+        .await
+    });
+
+    // Part A: Steering a slash command behind a normal pending prompt queues it as its own turn
+    // (never concatenating "\n\n/clear"), and any follow-up steer stays behind it in FIFO order.
+    let started = compact_started.notified();
+    tokio::pin!(started);
+    started.as_mut().enable();
+    cap::summarising(&chat);
+    let _ = chat.send(ChatCommand::Compact);
+    tokio::time::timeout(std::time::Duration::from_secs(2), started)
+        .await
+        .expect("compaction 1 started");
+
+    let (letter_tx, letter_rx) = tokio::sync::oneshot::channel();
+    let _ = chat.send(ChatCommand::Letter {
+        text: "Watch nightly.yml dispatch".to_owned(),
+        paths: Vec::new(),
+        person: false,
+        reply: letter_tx,
+    });
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), letter_rx)
+            .await
+            .expect("trigger letter replied")
+            .unwrap(),
+        Delivery::NewTurn
+    );
+
+    for text in ["/clear", "start fresh on X"] {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = chat.send(ChatCommand::Steer {
+            text: text.to_owned(),
+            paths: Vec::new(),
+            context: Vec::new(),
+            shown: false,
+            whose: Whose::PERSON,
+            reply: tx,
+        });
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+                .await
+                .expect("steer replied")
+                .unwrap()
+                .unwrap(),
+            Steered::Injected
+        );
+    }
+
+    compact_release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if dispatched.lock().unwrap().len() == 3 && !chat.working() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("part A turns completed");
+
+    let part_a: Vec<String> = dispatched
+        .lock()
+        .unwrap()
+        .drain(..)
+        .map(|prompt| prompt.text)
+        .collect();
+    assert_eq!(
+        part_a,
+        vec!["Watch nightly.yml dispatch", "/clear", "start fresh on X"]
+    );
+
+    // Part B: Multiple steers behind a pending slash command execute in strict FIFO order.
+    let started2 = compact_started.notified();
+    tokio::pin!(started2);
+    started2.as_mut().enable();
+    cap::summarising(&chat);
+    let _ = chat.send(ChatCommand::Compact);
+    tokio::time::timeout(std::time::Duration::from_secs(2), started2)
+        .await
+        .expect("compaction 2 started");
+
+    let _ = chat.send(ChatCommand::Prompt {
+        message_id: Some("m-review".to_owned()),
+        text: "/review".to_owned(),
+        paths: Vec::new(),
+        context: Vec::new(),
+        shown: false,
+        whose: Whose::PERSON,
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if chat.prompted() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("/review entered wait_for_compaction");
+
+    for text in ["first", "second", "third"] {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = chat.send(ChatCommand::Steer {
+            text: text.to_owned(),
+            paths: Vec::new(),
+            context: Vec::new(),
+            shown: false,
+            whose: Whose::PERSON,
+            reply: tx,
+        });
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+                .await
+                .expect("steer replied behind /review")
+                .unwrap()
+                .unwrap(),
+            Steered::Injected
+        );
+    }
+
+    compact_release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if dispatched.lock().unwrap().len() == 4 && !chat.working() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("part B turns completed");
+
+    let part_b: Vec<String> = dispatched
+        .lock()
+        .unwrap()
+        .drain(..)
+        .map(|prompt| prompt.text)
+        .collect();
+    assert_eq!(part_b, vec!["/review", "first", "second", "third"]);
 
     handle.abort();
 }

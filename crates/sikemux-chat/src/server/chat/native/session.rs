@@ -608,14 +608,7 @@ enum Sent {
 }
 
 fn after_turn(chat: Arc<Chat>, command: ChatCommand) {
-    tokio::spawn(async move {
-        tokio::select! {
-            () = chat.turn_ended() => {
-                let _ = chat.send(command);
-            }
-            () = chat.commands.closed() => {}
-        }
-    });
+    chat.queue_after_turn(command);
 }
 
 /// A chat's brief as context handed over with its first message, titled by its first line.
@@ -1412,7 +1405,10 @@ impl<B: Backend> Running<'_, B> {
                                 if !shown {
                                     self.chat.record_prompt(None, &text, &paths, &context, whose);
                                 }
-                                if crate::server::chat::prompt::is_command(&pending.text) {
+                                if crate::server::chat::prompt::is_command(&pending.text)
+                                    || crate::server::chat::prompt::is_command(&text)
+                                    || self.chat.has_after_turn()
+                                {
                                     after_turn(
                                         self.chat.clone(),
                                         ChatCommand::Prompt {
@@ -2527,6 +2523,7 @@ impl<B: Backend> Running<'_, B> {
             let _ = reply.send(Err("Stop the current turn before editing a message".into()));
             return ControlFlow::Continue(());
         }
+        let editing = self.chat.hold_editing();
         match self.wait_for_compaction(None, commands, deferred).await {
             Summarise::Ready => {}
             Summarise::Cancelled => {
@@ -2573,6 +2570,7 @@ impl<B: Backend> Running<'_, B> {
         self.take_calm_reports(&mut replay);
         self.show(&replay);
         self.chat.start_prompted();
+        drop(editing);
         self.send(replay).await;
         ControlFlow::Continue(())
     }
