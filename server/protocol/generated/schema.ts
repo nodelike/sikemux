@@ -3763,6 +3763,20 @@ export const schema = {
         },
         createdAt: { type: "string", format: "date-time" },
         expiresAt: { type: "string", format: "date-time" },
+        teamIds: {
+          description:
+            "The groups whoever accepts it joins; omitted when it gives none, or the server doesn't keep them.",
+          type: "array",
+          maxItems: 100,
+          items: { $ref: "#/$defs/OrgTeamId" },
+        },
+        projectGrants: {
+          description:
+            "The projects it opens to whoever accepts it, besides what its groups open; omitted when it gives none, or the server doesn't keep them.",
+          type: "array",
+          maxItems: 100,
+          items: { $ref: "#/$defs/OrgInviteProjectGrant" },
+        },
       },
       required: ["id", "role", "invitedBy", "createdAt", "expiresAt"],
       additionalProperties: false,
@@ -3777,6 +3791,20 @@ export const schema = {
           type: "string",
           minLength: 3,
           maxLength: 320,
+        },
+        teamIds: {
+          description:
+            "Groups whoever accepts it joins, each once. Refused where a group is kept by the org's identity provider.",
+          type: "array",
+          maxItems: 100,
+          items: { $ref: "#/$defs/OrgTeamId" },
+        },
+        projectGrants: {
+          description:
+            "Projects to open to whoever accepts it, each once, besides what its groups open. Refused when it gives more than the sender may give.",
+          type: "array",
+          maxItems: 100,
+          items: { $ref: "#/$defs/OrgInviteProjectGrant" },
         },
       },
       required: ["role"],
@@ -3816,6 +3844,17 @@ export const schema = {
         orgName: { type: ["string", "null"], minLength: 1, maxLength: 64 },
       },
       required: ["orgName"],
+      additionalProperties: false,
+    },
+    OrgInviteProjectGrant: {
+      description:
+        "A project an invite opens on its own, and what whoever accepts it may do there.",
+      type: "object",
+      properties: {
+        projectId: { $ref: "#/$defs/OrgProjectId" },
+        role: { $ref: "#/$defs/OrgProjectRole" },
+      },
+      required: ["projectId", "role"],
       additionalProperties: false,
     },
     OrgInviteToken: {
@@ -4025,6 +4064,17 @@ export const schema = {
       },
       required: ["ruleAdding", "asking", "dailyQuestions"],
       additionalProperties: false,
+    },
+    OrgProjectId: {
+      description: "An org project's id, a UUID in lowercase.",
+      type: "string",
+      pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    },
+    OrgProjectRole: {
+      description:
+        "What someone may do in an org project. lead: manage it. contributor: work in it. viewer: look only.",
+      type: "string",
+      enum: ["lead", "contributor", "viewer"],
     },
     OrgRename: {
       type: "object",

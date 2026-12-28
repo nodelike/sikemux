@@ -2063,6 +2063,12 @@ pub struct OrgInvite {
     pub invited_by: Option<String>,
     pub created_at: String,
     pub expires_at: String,
+    /// The groups whoever accepts it joins; omitted when it gives none, or the server doesn't keep them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub team_ids: Option<Vec<OrgTeamId>>,
+    /// The projects it opens to whoever accepts it, besides what its groups open; omitted when it gives none, or the server doesn't keep them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_grants: Option<Vec<OrgInviteProjectGrant>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2072,6 +2078,12 @@ pub struct OrgInviteCreate {
     /// Email the invite to this address. Omit to make a shareable link without sending mail.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
+    /// Groups whoever accepts it joins, each once. Refused where a group is kept by the org's identity provider.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub team_ids: Option<Vec<OrgTeamId>>,
+    /// Projects to open to whoever accepts it, each once, besides what its groups open. Refused when it gives more than the sender may give.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_grants: Option<Vec<OrgInviteProjectGrant>>,
 }
 
 /// A new or resent invite. When created with an email, Sikemux emails the link as well; the link is shown only now and works once, for 7 days.
@@ -2098,6 +2110,14 @@ pub struct OrgInviteList {
 #[serde(rename_all = "camelCase")]
 pub struct OrgInvitePreview {
     pub org_name: Option<String>,
+}
+
+/// A project an invite opens on its own, and what whoever accepts it may do there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgInviteProjectGrant {
+    pub project_id: OrgProjectId,
+    pub role: OrgProjectRole,
 }
 
 /// The secret an invite link carries: 32 random bytes in unpadded base64url. The server keeps only its hash.
@@ -2242,6 +2262,23 @@ pub struct OrgPolicy {
     /// Whether teammates' agents may ask yours about a task.
     pub asking: bool,
     pub daily_questions: OrgDailyQuestions,
+}
+
+/// An org project's id, a UUID in lowercase.
+pub type OrgProjectId = String;
+
+/// What someone may do in an org project. lead: manage it. contributor: work in it. viewer: look only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum OrgProjectRole {
+    #[serde(rename = "lead")]
+    Lead,
+    #[serde(rename = "contributor")]
+    Contributor,
+    #[serde(rename = "viewer")]
+    Viewer,
+    /// A value added after this build, which it cannot act on.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3416,6 +3453,7 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "OrgInviteId" => through::<OrgInviteId>(json),
         "OrgInviteList" => through::<OrgInviteList>(json),
         "OrgInvitePreview" => through::<OrgInvitePreview>(json),
+        "OrgInviteProjectGrant" => through::<OrgInviteProjectGrant>(json),
         "OrgInviteToken" => through::<OrgInviteToken>(json),
         "OrgJoin" => through::<OrgJoin>(json),
         "OrgJoinedVia" => through::<OrgJoinedVia>(json),
@@ -3431,6 +3469,8 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "OrgOfferList" => through::<OrgOfferList>(json),
         "OrgPlan" => through::<OrgPlan>(json),
         "OrgPolicy" => through::<OrgPolicy>(json),
+        "OrgProjectId" => through::<OrgProjectId>(json),
+        "OrgProjectRole" => through::<OrgProjectRole>(json),
         "OrgRename" => through::<OrgRename>(json),
         "OrgRepoRequest" => through::<OrgRepoRequest>(json),
         "OrgRepoRequestCreate" => through::<OrgRepoRequestCreate>(json),

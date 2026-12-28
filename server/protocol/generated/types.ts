@@ -2043,12 +2043,20 @@ export interface OrgInvite {
   invitedBy: string | null;
   createdAt: string;
   expiresAt: string;
+  /** The groups whoever accepts it joins; omitted when it gives none, or the server doesn't keep them. */
+  teamIds?: OrgTeamId[];
+  /** The projects it opens to whoever accepts it, besides what its groups open; omitted when it gives none, or the server doesn't keep them. */
+  projectGrants?: OrgInviteProjectGrant[];
 }
 
 export interface OrgInviteCreate {
   role: OrgRole;
   /** Email the invite to this address. Omit to make a shareable link without sending mail. */
   email?: string;
+  /** Groups whoever accepts it joins, each once. Refused where a group is kept by the org's identity provider. */
+  teamIds?: OrgTeamId[];
+  /** Projects to open to whoever accepts it, each once, besides what its groups open. Refused when it gives more than the sender may give. */
+  projectGrants?: OrgInviteProjectGrant[];
 }
 
 /** A new or resent invite. When created with an email, Sikemux emails the link as well; the link is shown only now and works once, for 7 days. */
@@ -2069,6 +2077,12 @@ export interface OrgInviteList {
 /** What an invite link says before anyone signs in. Only a live invite names its org; a used, revoked, expired or unknown link answers null, so the answer tells nothing more. */
 export interface OrgInvitePreview {
   orgName: string | null;
+}
+
+/** A project an invite opens on its own, and what whoever accepts it may do there. */
+export interface OrgInviteProjectGrant {
+  projectId: OrgProjectId;
+  role: OrgProjectRole;
 }
 
 /** The secret an invite link carries: 32 random bytes in unpadded base64url. The server keeps only its hash. */
@@ -2172,6 +2186,17 @@ export interface OrgPolicy {
   asking: boolean;
   dailyQuestions: OrgDailyQuestions;
 }
+
+/** An org project's id, a UUID in lowercase. */
+export type OrgProjectId = string;
+
+/** What someone may do in an org project. lead: manage it. contributor: work in it. viewer: look only. */
+export type OrgProjectRole = "lead" | "contributor" | "viewer";
+export const orgProjectRoleValues: readonly OrgProjectRole[] = [
+  "lead",
+  "contributor",
+  "viewer",
+];
 
 export interface OrgRename {
   name: OrgName;
@@ -4243,6 +4268,7 @@ export interface Definitions {
   OrgInviteId: OrgInviteId;
   OrgInviteList: OrgInviteList;
   OrgInvitePreview: OrgInvitePreview;
+  OrgInviteProjectGrant: OrgInviteProjectGrant;
   OrgInviteToken: OrgInviteToken;
   OrgJoin: OrgJoin;
   OrgJoinedVia: OrgJoinedVia;
@@ -4258,6 +4284,8 @@ export interface Definitions {
   OrgOfferList: OrgOfferList;
   OrgPlan: OrgPlan;
   OrgPolicy: OrgPolicy;
+  OrgProjectId: OrgProjectId;
+  OrgProjectRole: OrgProjectRole;
   OrgRename: OrgRename;
   OrgRepoRequest: OrgRepoRequest;
   OrgRepoRequestCreate: OrgRepoRequestCreate;
