@@ -3,7 +3,7 @@
 
 use std::cmp::Reverse;
 
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
@@ -27,11 +27,14 @@ use crate::toast;
 use crate::ui::{self, Clicks};
 use crate::workbench::Workbench;
 
+/// How many lines the reply box grows to before it scrolls.
+const STEER_LINES: usize = 6;
+
 /// What an open team thread keeps between draws: the session chat it holds and its reply box.
 pub(crate) struct Open {
     session: Option<String>,
     provider: String,
-    reply: Entity<InputState>,
+    reply: Entity<TextareaState>,
     _sending: Subscription,
 }
 
@@ -152,6 +155,7 @@ pub(super) fn pill(
             lead_standing.label().to_lowercase()
         ),
         (count, 0) => t!("{count} team threads", count = count),
+        (count, 1) => t!("{count} team threads · 1 needs you", count = count),
         (count, need) => t!(
             "{count} team threads · {need} need you",
             count = count,
@@ -275,10 +279,15 @@ pub(crate) fn open(
     cx: &mut Context<Workbench>,
 ) {
     if !bench.chats.team.contains_key(id) {
-        let reply = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Steer this thread")));
+        let reply = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, STEER_LINES)
+                .submit_on_enter(true)
+                .placeholder(t!("Steer this thread"))
+        });
         let sends = id.to_owned();
         let sending = cx.subscribe_in(&reply, window, move |bench, _, event, window, cx| {
-            if let InputEvent::PressEnter { .. } = event {
+            if let InputEvent::PressEnter { shift: false, .. } = event {
                 send(bench, &sends, window, cx);
             }
         });
@@ -654,9 +663,10 @@ pub(crate) fn pane(
                 .m(SPACE_3)
                 .pl(SPACE_3)
                 .pr(px(6.))
-                .h(px(36.))
+                .py(px(5.))
+                .min_h(px(36.))
                 .flex()
-                .items_center()
+                .items_end()
                 .gap(px(6.))
                 .rounded(theme::radius_2())
                 .border(theme::border())
@@ -667,7 +677,7 @@ pub(crate) fn pane(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(Input::new(&open.reply).appearance(false).bordered(false)),
+                        .child(Textarea::new(&open.reply).appearance(false)),
                 )
                 .when(thread.running, |foot| {
                     foot.child(small(key("stop"), t!("Stop"), ui::Variant::Ghost, cx, {
