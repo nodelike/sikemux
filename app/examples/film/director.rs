@@ -310,6 +310,28 @@ impl Director {
         });
     }
 
+    /// Keeps this Mac's own load and alerts out of the picture.
+    fn seed_calm(&mut self) {
+        let Some(bench) = self.bench.clone() else {
+            return;
+        };
+        self.cx.update(|cx| {
+            bench.update(cx, |bench, _| {
+                let Some(view) = bench.feeds.this.view.as_mut() else {
+                    return;
+                };
+                let busy = view.load.as_ref().is_some_and(|load| load.overloaded);
+                if busy || !view.alerts.is_empty() {
+                    let view = std::sync::Arc::make_mut(view);
+                    if let Some(load) = view.load.as_mut() {
+                        load.overloaded = false;
+                    }
+                    view.alerts.clear();
+                }
+            });
+        });
+    }
+
     /// Shows the scene's servers over the core's, which knows none but the film's own, with
     /// their orgs on the person's account and on the projects of a space linked to one.
     fn seed_servers(&mut self) {
@@ -602,6 +624,7 @@ impl Director {
             self.seed_least();
             self.seed_calls();
             self.seed_servers();
+            self.seed_calm();
             #[cfg(feature = "drive")]
             self.seed_limits();
             self.apply()?;
@@ -615,6 +638,7 @@ impl Director {
             self.pump()?;
             // Again, since what the core says in between puts its own back.
             self.seed_servers();
+            self.seed_calm();
             self.cx
                 .update_window(self.window, |_, window, cx| window.draw(cx).clear(cx))
                 .map_err(|error| anyhow!("{error}"))?;

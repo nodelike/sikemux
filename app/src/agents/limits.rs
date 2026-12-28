@@ -943,7 +943,7 @@ fn caps(text: &'static str, cx: &App) -> Div {
         .text_color(Tokens::get(cx).text_tertiary)
 }
 
-fn header(columns: Columns, cx: &App) -> Div {
+fn header(columns: &Columns, cx: &App) -> Div {
     let t = Tokens::get(cx);
     div()
         .flex_none()
@@ -989,7 +989,7 @@ fn list(
         .gap(px(1.))
         .children(
             rows.iter()
-                .map(|(agent, shown)| account(view, agent, shown, columns, cx)),
+                .map(|(agent, shown)| account(view, agent, shown, &columns, cx)),
         )
         .when(more, |list| {
             list.when(!bare, |list| {
@@ -1011,7 +1011,7 @@ fn list(
     div()
         .flex()
         .flex_col()
-        .child(header(columns, cx))
+        .child(header(&columns, cx))
         .child(list)
         .child(footer(view, agents, rest.len(), bare, cx))
 }
@@ -1098,25 +1098,35 @@ fn meter(used: Option<f64>, t: &Tokens) -> impl IntoElement {
     ticks(used, t).flex_1().min_w_0().h(px(METER))
 }
 
-/// A limit's name, cut short in its model's name so that its 5h or week always shows.
-fn limit_name(name: &str, size: f32, ink: Hsla) -> Div {
-    let (model, every) = name.split_at(name.rfind(" · ").unwrap_or(name.len()));
-    let part = |text: &str| ui::text(text.to_owned(), size, FontWeight::NORMAL);
-    div()
-        .min_w_0()
-        .flex()
-        .text_color(ink)
-        .child(part(model).min_w_0().truncate())
-        .when(!every.is_empty(), |name| {
-            name.child(part(every).flex_none().whitespace_nowrap())
-        })
+/// A limit's name as its model's name and how often it refills, as in " · week".
+fn split_name(name: &str) -> (&str, &str) {
+    name.split_at(name.rfind(" · ").unwrap_or(name.len()))
+}
+
+/// `model` cut in its middle to fit, keeping its last word, which tells it from its siblings.
+fn cut_model(model: &str, mut fits: impl FnMut(&str) -> bool) -> String {
+    let joint = |letter: char| matches!(letter, '-' | ' ' | '.');
+    let (head, last) = model.split_at(model.rfind(['-', ' ']).map_or(0, |at| at + 1));
+    let cut = |head: &str, last: &str| {
+        let head = head.trim_end_matches(joint);
+        (!head.is_empty()).then(|| format!("{head}…{last}"))
+    };
+    let mut longest = |text: &str, last: &str| {
+        (text.char_indices().rev())
+            .filter_map(|(at, _)| cut(text.split_at(at).0, last))
+            .find(|short| fits(short))
+    };
+    longest(head, last)
+        .or_else(|| longest(model, ""))
+        .unwrap_or_else(|| "…".into())
 }
 
 /// The columns the popover's lines share, so that every meter is the same length and starts and
 /// ends in the same places. Names, percents and times take what they need; the meter has the rest.
-#[derive(Clone, Copy)]
 struct Columns {
     label: f32,
+    /// The models whose names are too long to stand whole, with what they are cut to.
+    cut: Vec<(String, String)>,
     percent: f32,
     when: f32,
 }
@@ -1130,11 +1140,27 @@ impl Columns {
             f32::from(ui::text_width(&text.into(), size, weight, window, cx)).ceil()
         };
         let percent = wide("100%".into(), size.max(TEXT_2XS), FontWeight::MEDIUM) + BEFORE_PERCENT;
+        // Every line of a model leaves room for the longest ending, so all are cut alike.
+        let names = || (accounts.iter()).flat_map(|shown| shown.limits().into_iter());
+        let ending = (names())
+            .map(|(name, _)| wide(split_name(&name).1.to_owned(), size, FontWeight::NORMAL))
+            .fold(0., f32::max);
+        let most = scaled(LABEL_MOST * size, cx);
+        let mut cut: Vec<(String, String)> = Vec::new();
         let mut label = 0_f32;
         let mut when = wide("0h 00m".into(), size, FontWeight::NORMAL);
         for shown in accounts {
             for (name, limit) in shown.limits() {
-                label = label.max(wide(name, size, FontWeight::NORMAL));
+                let (model, every) = split_name(&name);
+                let room = most - if every.is_empty() { 0. } else { ending };
+                let known = cut.iter().any(|(whole, _)| whole == model);
+                if !known && wide(model.to_owned(), size, FontWeight::NORMAL) > room {
+                    let short = cut_model(model, |text| {
+                        wide(text.to_owned(), size, FontWeight::NORMAL) <= room
+                    });
+                    cut.push((model.to_owned(), short));
+                }
+                label = label.max(wide(shorten(&cut, &name), size, FontWeight::NORMAL));
                 if let Reading::Used(_, Some(time)) | Reading::Old(time) = shown.reading(limit, now)
                 {
                     when = when.max(wide(time, size, FontWeight::NORMAL));
@@ -1147,16 +1173,26 @@ impl Columns {
             label = label.max(resets.map_or(0., |count| wide(count, size, FontWeight::MEDIUM)));
         }
         let when = when + BEFORE_WHEN;
-        let label = label.min(scaled(LABEL_MOST * size, cx)) + AFTER_LABEL;
+        let label = label.min(most) + AFTER_LABEL;
         let room = scaled(WIDTH, cx) - 2. * f32::from(theme::border()) - 2. * SIDE;
         let rest = room - percent - when;
         // Whole ticks, and half a pixel over so that rounding never costs a meter its last.
         let meter = ((rest - label - 0.5) / 4.).floor() * 4. + 0.5;
         Self {
             label: rest - meter,
+            cut,
             percent,
             when,
         }
+    }
+}
+
+/// `name` with its model as `cut` has it.
+fn shorten(cut: &[(String, String)], name: &str) -> String {
+    let (model, every) = split_name(name);
+    match cut.iter().find(|(whole, _)| whole == model) {
+        Some((_, short)) => format!("{short}{every}"),
+        None => name.to_owned(),
     }
 }
 
@@ -1186,7 +1222,7 @@ fn metered(
     window: &UsageWindow,
     shown: &Shown,
     now: u64,
-    (line, columns): (LimitLine, Columns),
+    (line, columns): (LimitLine, &Columns),
     cx: &App,
 ) -> impl IntoElement {
     let t = Tokens::get(cx);
@@ -1219,7 +1255,11 @@ fn metered(
                 .flex_none()
                 .w(px(columns.label))
                 .pr(px(AFTER_LABEL))
-                .child(limit_name(&name, size, ink)),
+                .child(
+                    ui::text(shorten(&columns.cut, &name), size, FontWeight::NORMAL)
+                        .whitespace_nowrap()
+                        .text_color(ink),
+                ),
         )
         .child(meter(used, t))
         .child(cell(
@@ -1286,7 +1326,7 @@ fn resets_left(id: String, label: f32, shown: &Shown, now: u64, cx: &App) -> Opt
 
 /// An account's row: whose it is over a meter for each limit and the resets it holds. Pressing it
 /// turns the popover to the account.
-fn account(view: &View, agent: &Agent, shown: &Shown, columns: Columns, cx: &App) -> AnyElement {
+fn account(view: &View, agent: &Agent, shown: &Shown, columns: &Columns, cx: &App) -> AnyElement {
     let t = Tokens::get(cx);
     let key = shown.key(agent.provider);
     let id = |part: &str| format!("plan-limits-{part}-{key}");
@@ -1563,7 +1603,7 @@ fn limits(view: &View, shown: &Shown, window: &mut Window, cx: &App) -> Div {
                         window,
                         shown,
                         view.now,
-                        (LimitLine::Page, columns),
+                        (LimitLine::Page, &columns),
                         cx,
                     )
                 }),
