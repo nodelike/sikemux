@@ -643,6 +643,12 @@ impl Desks {
         }
     }
 
+    /// Whether any agent's desk holds team thread `id`.
+    pub(crate) fn holds_team_thread(&self, id: &str) -> bool {
+        (self.items.values().flatten())
+            .any(|item| matches!(item, DeskItem::TeamThread(held) if held == id))
+    }
+
     fn forget(&mut self, agent: &str) {
         self.close_find_for(agent);
         self.strips.remove(agent);

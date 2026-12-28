@@ -72,7 +72,7 @@ pub(crate) fn teammates_block(
         .then(|| (list.shared_by.iter()).map(|org| shared_note(org, &t)))
         .into_iter()
         .flatten();
-    let threads = crate::chat::team_thread::on_project(bench, &list.project);
+    let threads = crate::chat::team_thread::on_project(bench, &list.project, cx);
     let asks = (list.asked.is_some() || !threads.is_empty())
         .then(|| teammates(bench, agent, list.asked.as_ref(), &threads, handle, cx));
     let notes: Vec<Div> = notes.collect();
@@ -88,18 +88,18 @@ pub(crate) fn teammates_block(
     })
 }
 
-fn cap(words: &str, count: usize, t: &Tokens, cx: &App) -> Div {
+fn cap(words: &str, count: Option<usize>, t: &Tokens, cx: &App) -> Div {
     div()
         .h(px(22.))
         .flex()
         .items_center()
         .gap(SPACE_2)
         .child(ui::caps(words, cx))
-        .child(
+        .children(count.map(|count| {
             ui::caps(&count.to_string(), cx)
                 .text_color(t.text_disabled)
-                .font_features(theme::tabular()),
-        )
+                .font_features(theme::tabular())
+        }))
         .child(div().flex_1().h(px(1.)).bg(t.line))
 }
 
@@ -196,7 +196,7 @@ fn teammates(
         let open = open_teammates.contains(&tm.person.member);
         teammate_group_row(bench, agent, tm, &member_asks, open, handle, cx)
     });
-    let count = threads.len() + people.len();
+    let count = (!people.is_empty()).then_some(people.len());
     div()
         .child(cap(t!("Team"), count, &t, cx).children(pause))
         .child(
@@ -556,22 +556,20 @@ fn rung_tips() -> Vec<SharedString> {
     ]
 }
 
-fn rung_of(posture: A2ATrustPosture) -> usize {
+/// The rung `posture` stands on; a paused teammate stands on none, so Off can still be chosen.
+fn rung_of(posture: A2ATrustPosture) -> Option<usize> {
     match posture {
         A2ATrustPosture::Allowed { level } => {
-            1 + LEVELS.iter().position(|it| *it == level).unwrap_or(0)
+            Some(1 + LEVELS.iter().position(|it| *it == level).unwrap_or(0))
         }
-        A2ATrustPosture::Pending | A2ATrustPosture::Paused | A2ATrustPosture::Revoked => 0,
+        A2ATrustPosture::Pending | A2ATrustPosture::Revoked => Some(0),
+        A2ATrustPosture::Paused => None,
     }
 }
 
 fn rung_name(posture: A2ATrustPosture) -> &'static str {
-    match rung_of(posture) {
-        1 => t!("Manual"),
-        2 => t!("Active"),
-        3 => t!("Active + Workers"),
-        _ => t!("Off"),
-    }
+    (rung_of(posture).and_then(|rung| rung_names().get(rung).copied()))
+        .unwrap_or_else(|| t!("Paused"))
 }
 
 fn posture_at(rung: usize) -> A2ATrustPosture {
@@ -680,14 +678,18 @@ pub(crate) fn posture_controls(
     div()
         .flex_none()
         .child(
-            ui::Segmented::words(SharedString::from(format!("{key}-reach")), words, at)
-                .tips(rung_tips())
-                .disabled_because((!reach.org_allows).then_some(t!("Off by org policy")))
-                .on_select(move |rung, _, cx| {
-                    if *rung != at {
-                        choose(posture_at(*rung), cx);
-                    }
-                }),
+            ui::Segmented::words(
+                SharedString::from(format!("{key}-reach")),
+                words,
+                at.unwrap_or(usize::MAX),
+            )
+            .tips(rung_tips())
+            .disabled_because((!reach.org_allows).then_some(t!("Off by org policy")))
+            .on_select(move |rung, _, cx| {
+                if Some(*rung) != at {
+                    choose(posture_at(*rung), cx);
+                }
+            }),
         )
         .into_any_element()
 }

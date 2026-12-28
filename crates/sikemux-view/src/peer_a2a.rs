@@ -129,6 +129,9 @@ pub struct A2AThreadSummary {
     pub session_evicted: bool,
     #[serde(default)]
     pub spend_usd_cents: u64,
+    /// Why an active thread takes no steering now, in words for the person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
 }
 
 /// Native folded chat feed for an isolated per-thread A2A coordination session.

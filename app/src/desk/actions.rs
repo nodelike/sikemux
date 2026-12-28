@@ -377,6 +377,9 @@ impl Workbench {
             }
             (departed, sim_ended)
         });
+        if !departed.is_empty() {
+            crate::chat::team_thread::release(self, cx);
+        }
         for agent in &departed {
             self.sims.update(cx, |sims, _| sims.let_go_device(agent));
             self.desktop.evict_agent(agent);
@@ -1153,11 +1156,7 @@ impl Workbench {
     pub(crate) fn close_desk_item(&mut self, agent: &str, item: DeskItem, cx: &mut Context<Self>) {
         let closing = match &item {
             DeskItem::File(path) => vec![crate::editor::FileKey::new(self.place(), path)],
-            DeskItem::Terminal { .. } => Vec::new(),
-            DeskItem::TeamThread(id) => {
-                crate::chat::team_thread::closed(self, id, cx);
-                Vec::new()
-            }
+            DeskItem::Terminal { .. } | DeskItem::TeamThread(_) => Vec::new(),
             DeskItem::Mod(id) => {
                 if let Some((core, _)) = self.home_of(agent) {
                     core.call_typed::<call::CloseDeskMod>(DeskModParams {
@@ -1195,6 +1194,7 @@ impl Workbench {
                         },
                     );
                 }
+                crate::chat::team_thread::release(bench, cx);
                 bench.shut_empty_desk(&agent, cx);
             },
             cx,

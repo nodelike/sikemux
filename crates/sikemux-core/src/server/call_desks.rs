@@ -9,7 +9,8 @@ use sikemux_view::calls::PersonCall;
 
 /// Names on each call the chats that show it, the one that opens it first: an agent no agent
 /// started shows its own, a worker's is on the desk of the lead at the top, and its project's
-/// chief shows every one. A closed lead still counts as one, so a worker shows a call only when
+/// chief shows every one. A team thread's session has no chat, so without a chief its project's
+/// top chats show its calls. A closed lead still counts as one, so a worker shows a call only when
 /// nobody above it is open.
 pub(crate) fn place<'a>(core: &Core, calls: impl IntoIterator<Item = &'a mut PersonCall>) {
     let mut calls = calls.into_iter().peekable();
@@ -48,6 +49,9 @@ pub(crate) fn place<'a>(core: &Core, calls: impl IntoIterator<Item = &'a mut Per
             } else if let Some(any_open) = above.open.iter().next() {
                 shown_in.push(any_open.clone());
             }
+        }
+        if shown_in.is_empty() && call.asker.agent_id.starts_with("a2a-") {
+            shown_in = above.top_chats_in(&call.project);
         }
         if shown_in.is_empty() {
             let open = (chains.iter().flat_map(|chain| chain.iter().rev()))
@@ -100,6 +104,25 @@ impl<'a> Above<'a> {
         (self.core.names().leads_of(agent).into_iter().next())
             .or_else(|| self.leads.get(agent).cloned())
             .or_else(|| self.core.hosts().team.get(agent)?.parent)
+    }
+
+    /// The open agents of the project at `path` that no agent started, in a steady order.
+    fn top_chats_in(&self, path: &str) -> Vec<String> {
+        let workspaces = self.core.workspaces();
+        let Some(project) = (workspaces.projects().into_iter())
+            .find(|project| project.path.to_string_lossy() == path)
+        else {
+            return Vec::new();
+        };
+        let mut chats: Vec<String> = (self.open.iter())
+            .filter(|id| {
+                (workspaces.agent(id)).is_some_and(|agent| agent.project == project.id)
+                    && self.chain(id).len() == 1
+            })
+            .cloned()
+            .collect();
+        chats.sort();
+        chats
     }
 
     /// The agent at the top of `chain`, when it is open.

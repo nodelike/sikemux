@@ -170,6 +170,19 @@ async fn with_no_chief_the_highest_lead_open_shows_it() {
     assert_eq!(team.desks(&call), ["chief"]);
 }
 
+/// Opening a team thread's ask said the chat did not open: no open chat listed it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_team_threads_ask_shows_on_its_projects_top_chats() {
+    let team = Team::new().await;
+    team.open("chat", None);
+    team.open("other", None);
+    team.open("worker", Some("chat"));
+    let call = team.raise("a2a-thread");
+    assert_eq!(team.desks(&call), ["chat", "other"]);
+    team.chief();
+    assert_eq!(team.desks(&call), ["chief"]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn proof_badge_is_not_attached_to_asks() {
     use crate::server::board::verifier::{self, NewReceipt};
