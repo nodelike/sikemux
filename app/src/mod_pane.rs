@@ -9,8 +9,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    div, AnyElement, App, AppContext, Context, IntoElement, ParentElement, Render, SharedString,
-    Styled, WeakEntity, Window,
+    div, AnyElement, App, AppContext, Context, FocusHandle, InteractiveElement, IntoElement,
+    ParentElement, Render, SharedString, Styled, WeakEntity, Window,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -70,6 +70,7 @@ pub struct ModPane {
     /// The mod's id, its folder's name.
     pub id: String,
     pub core: Target,
+    focus: FocusHandle,
     /// The folder of the project of the agent whose desk the page last showed on.
     project: Option<String>,
     /// The agent whose desk the page last showed on.
@@ -101,10 +102,16 @@ pub struct ModPane {
 }
 
 impl ModPane {
-    pub fn new(id: String, core: Target, bench: WeakEntity<Workbench>) -> Self {
+    pub fn new(
+        id: String,
+        core: Target,
+        bench: WeakEntity<Workbench>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             id,
             core,
+            focus: cx.focus_handle(),
             project: None,
             desk: None,
             bench,
@@ -123,6 +130,10 @@ impl ModPane {
             change: None,
             undo_failed: None,
         }
+    }
+
+    pub(crate) fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
     }
 
     /// Whether the page shows on the desk of `agent`.
@@ -788,6 +799,7 @@ impl Render for ModPane {
         }
         let drawn: AnyElement = match (&self.page, &self.problem) {
             (_, Some(problem)) => div()
+                .track_focus(&self.focus)
                 .size_full()
                 .flex()
                 .items_center()
@@ -801,11 +813,16 @@ impl Render for ModPane {
                 SharedString::from(format!("mod-{}", self.id)),
                 &page.surface,
             )
+            .track_focus(&self.focus)
             .size_full()
             .into_any_element(),
-            (None, None) => div().size_full().into_any_element(),
+            (None, None) => div()
+                .track_focus(&self.focus)
+                .size_full()
+                .into_any_element(),
         };
         div()
+            .key_context("ModPane")
             .size_full()
             .flex()
             .flex_col()
@@ -843,7 +860,7 @@ impl Workbench {
         for id in open {
             let bench = cx.weak_entity();
             let pane = (self.mod_panes.entry(id.clone()))
-                .or_insert_with(|| cx.new(|_| ModPane::new(id.clone(), core.clone(), bench)))
+                .or_insert_with(|| cx.new(|cx| ModPane::new(id.clone(), core.clone(), bench, cx)))
                 .clone();
             let desks: Vec<&String> = (showing.iter())
                 .filter(|(_, shown)| *shown == id)

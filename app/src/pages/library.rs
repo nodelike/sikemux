@@ -107,6 +107,7 @@ impl Kind {
 /// being read and its view, and the gallery's measured width.
 pub(crate) struct Library {
     pub(crate) focus: FocusHandle,
+    reader_focus: FocusHandle,
     scope: Scope,
     kind: Option<Kind>,
     search: Entity<InputState>,
@@ -130,6 +131,7 @@ impl Library {
         });
         Self {
             focus: cx.focus_handle(),
+            reader_focus: cx.focus_handle(),
             scope: Scope::All,
             kind: None,
             search,
@@ -903,6 +905,7 @@ fn reader(bench: &Workbench, id: &str, cx: &mut Context<Workbench>) -> AnyElemen
         ),
         (Some(view), None) => {
             gpui_native_view::native_view(SharedString::from("library-reader"), &view.surface)
+                .track_focus(&lib.reader_focus)
                 .size_full()
                 .into_any_element()
         }
