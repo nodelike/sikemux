@@ -973,14 +973,26 @@ fn context_line(strip: Strip, full_width: bool, cx: &App) -> impl IntoElement {
             )
             .into_any_element()
     });
-    let mut places = div().min_w_0().flex().items_center().gap(SPACE_1H);
-    let named = [sync.or(host), project, branch].into_iter().flatten();
-    for (at, part) in named.enumerate() {
-        places = places
-            .when(at > 0, |places| places.child(slash(&t)))
-            .child(part);
-    }
+    // A menu's own frame keeps its full width, so each name sits in one that may shrink.
+    let shrinks = |part: AnyElement| div().min_w_0().child(part);
+    // The branch gives up its room well before any other name does.
+    let branch = branch.map(|part| shrinks(part).flex_shrink(100.));
+    let places = [sync.or(host), project].into_iter().flatten().map(shrinks);
+    let places = places.chain(branch).enumerate().flat_map(|(at, part)| {
+        let slash = (at > 0).then(|| slash(&t).mx(SPACE_1H).into_any_element());
+        slash.into_iter().chain([part.into_any_element()])
+    });
+    let marks = [strip.worktree, strip.pull].into_iter().flatten();
     let picked = strip.account.is_some().then_some(strip.picked).flatten();
+    let smart = picked.map(|why| {
+        div()
+            .id("composer-smart-pick")
+            .child(ui::caps(t!("Smart pick"), cx))
+            .tooltip(ui::tooltip(why))
+            .into_any_element()
+    });
+    let counts = [strip.team, strip.listening, smart].into_iter().flatten();
+    // One flat row, so every name on it shortens against all the others.
     div()
         .w_full()
         .when(!full_width, |line| line.max_w(super::column::composer(cx)))
@@ -991,29 +1003,11 @@ fn context_line(strip: Strip, full_width: bool, cx: &App) -> impl IntoElement {
         .pr(SPACE_3)
         .flex()
         .items_center()
-        .gap_x(SPACE_4)
-        .child(places)
-        .children(strip.worktree)
-        .children(strip.pull)
-        .child(
-            div()
-                .ml_auto()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap_x(SPACE_4)
-                .children(strip.team)
-                .children(strip.listening)
-                .children(picked.map(|why| {
-                    div()
-                        .id("composer-smart-pick")
-                        .flex_none()
-                        .child(ui::caps(t!("Smart pick"), cx))
-                        .tooltip(ui::tooltip(why))
-                }))
-                // The picker's own frame keeps its full width, so this one lets its name shorten.
-                .children(strip.account.map(|account| div().min_w_0().child(account))),
-        )
+        .children(places)
+        .children(marks.map(|mark| div().flex_none().ml(SPACE_4).child(mark)))
+        .child(div().flex_1())
+        .children(counts.map(|count| div().flex_none().ml(SPACE_4).child(count)))
+        .children(strip.account.map(|account| shrinks(account).ml(SPACE_4)))
         .on_children_prepainted(|bounds, _, cx| {
             let strip = bounds.iter().map(|part| f32::from(part.size.width)).sum();
             Drawn::keep(cx, |drawn| Drawn { strip, ..drawn });
@@ -1063,7 +1057,7 @@ fn host_sync(sync: HostSync, t: &Tokens, cx: &App) -> AnyElement {
 }
 
 /// The thin slash between the host, project and branch in the line under the box.
-fn slash(t: &Tokens) -> impl IntoElement {
+fn slash(t: &Tokens) -> impl IntoElement + Styled {
     ui::text("/", TEXT_SM, FontWeight::NORMAL)
         .flex_none()
         .text_color(t.border_strong)
