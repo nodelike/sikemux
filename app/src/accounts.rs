@@ -1709,6 +1709,32 @@ fn sign_in_for_chain(
     }
 }
 
+/// Whether the agent `kind` signs in on a page in the browser, with nothing to answer in a
+/// terminal.
+pub fn signs_in_by_page(kind: &str) -> bool {
+    matches!(
+        AgentKind::from_name(kind),
+        Some(AgentKind::Claude | AgentKind::Codex | AgentKind::Grok | AgentKind::Antigravity)
+    )
+}
+
+/// Signs the agent `kind` in on this host on its browser page, for a screen that draws how it
+/// goes itself. Gives the account it signs in.
+pub fn sign_in_by_page(
+    bench: &mut Workbench,
+    kind: &str,
+    cx: &mut Context<Workbench>,
+) -> Option<String> {
+    let place = Place::This;
+    read_on(bench, &place, cx);
+    let id = (bench.accounts.current(kind))
+        .map_or_else(|| harness_signing_id(kind), |profile| profile.id.clone());
+    dismiss_failure_on(bench, &place, &id);
+    let profile = bench.accounts.profile_or_synthetic(&place, &id)?;
+    begin_sign_in(bench, &place, profile, false, None, cx);
+    Some(id)
+}
+
 /// The install a chain waited on is over: it carries on to the sign-in, straight to the chat
 /// when the harness came up signed in, and ends where the install failed.
 pub fn chain_installed(

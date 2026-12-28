@@ -1,4 +1,5 @@
 use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     div, px, relative, AnyElement, App, Context, Div, Entity, FontWeight, Hsla, InteractiveElement,
     IntoElement, MouseButton, ParentElement, Role, SharedString, StatefulInteractiveElement,
@@ -7,12 +8,13 @@ use gpui_kit::{
 use sikemux_view::agent_accounts::{CliStatus as AgentStatus, FREE_MODELS};
 
 use super::layout::{
-    dots_anchor, dots_seed, luminance_fit, sized_mark, Room, LABEL_LINE, LEAST_DENSITY_FIT,
-    MARK_BOX, MARK_TO_NAME, TILES_ACROSS,
+    dots_anchor, dots_seed, luminance_fit, sized_mark, tile_brand, Room, LABEL_LINE,
+    LEAST_DENSITY_FIT, MARK_BOX, MARK_TO_NAME, TILES_ACROSS,
 };
-use super::nav::{go, keep_press, keyed_tile, listed_agents, run_step};
+use super::nav::{choose, go, keep_press, keyed_tile, listed_agents, run_step, start_agent};
+use super::running::{self, Going};
 use super::{welcome_in, Stop, Welcome};
-use crate::agents::setup::{self, Doing, Found, Sheet};
+use crate::agents::setup::{Doing, Found};
 use crate::theme::{self, Tokens};
 use crate::ui::{self, Clicks};
 use crate::workbench::Workbench;
@@ -51,7 +53,8 @@ const DENSITY_RUNNING: Density = Density {
 pub(super) struct TileState {
     word: &'static str,
     ink: Hsla,
-    pub(super) action: Option<(&'static str, Sheet)>,
+    /// What its button says, and the command that runs when there is one.
+    pub(super) action: Option<(&'static str, Option<String>)>,
     density: Density,
     running: bool,
     pub(super) sentence: String,
@@ -75,15 +78,23 @@ pub(super) fn tile_state(bench: &Workbench, agent: &Found, t: &Tokens) -> TileSt
         running: true,
         sentence,
     };
-    match bench.agent_setup.underway(&agent.kind) {
-        Some(Doing::Installing) => {
+    let going = running::going(bench).filter(|(kind, _)| *kind == agent.kind);
+    match going.map(|(_, going)| going) {
+        Some(Going::Installing) => {
             let word = match agent.status {
                 AgentStatus::Broken { .. } => t!("Reinstalling…"),
+                _ if running::signs_in(agent) => t!("Installing, sign-in comes next"),
                 _ => t!("Installing…"),
             };
             return running(word, t!("Downloading {agent}…", agent = label));
         }
-        Some(Doing::SigningIn) => {
+        Some(Going::OnPage) => {
+            return running(
+                t!("Finish signing in in your browser"),
+                t!("Sign in on the page that opened in your browser.").to_owned(),
+            );
+        }
+        Some(Going::Asking) => {
             return running(
                 t!("Waiting for sign-in…"),
                 t!("Finish in the terminal below, or the browser if one opened.").to_owned(),
@@ -91,26 +102,25 @@ pub(super) fn tile_state(bench: &Workbench, agent: &Found, t: &Tokens) -> TileSt
         }
         None => {}
     }
-    let next = setup::next_step(bench, agent);
-    let failure = bench
-        .agent_setup
-        .failure(&agent.kind)
-        .filter(|_| !setup::usable(&agent.status));
-    if let Some(doing) = failure {
+    let next = running::next(bench, agent);
+    if let Some(doing) = running::trouble(bench, agent) {
         let (word, sentence) = match doing {
             Doing::Installing => (
                 t!("Install failed"),
-                t!("The installer stopped. Its output is on the right.").to_owned(),
+                t!(
+                    "{agent} did not install. Try again, or choose another agent.",
+                    agent = label
+                ),
             ),
             Doing::SigningIn => (
-                t!("Signed out"),
-                t!("Sign-in stopped. Its output is on the right.").to_owned(),
+                t!("Sign-in did not finish"),
+                t!("Sign-in did not finish. Try again, or choose another agent.").to_owned(),
             ),
         };
         return TileState {
             word,
             ink: t.warn,
-            action: next.map(|(_, sheet)| (t!("Try again"), sheet)),
+            action: next.map(|(_, command)| (t!("Try again"), command)),
             density: DENSITY_FAILED,
             running: false,
             sentence,
@@ -136,7 +146,10 @@ pub(super) fn tile_state(bench: &Workbench, agent: &Found, t: &Tokens) -> TileSt
             t!("Won't start"),
             DENSITY_FAILED,
             match next {
-                Some(_) => t!("{agent} won't start. Return reinstalls it.", agent = label),
+                Some(_) => t!(
+                    "{agent} won't start. Reinstall it, or choose another agent.",
+                    agent = label
+                ),
                 None => t!(
                     "{agent} won't start. Reinstall it yourself, then Check again.",
                     agent = label
@@ -183,7 +196,7 @@ pub(super) fn tile_state(bench: &Workbench, agent: &Found, t: &Tokens) -> TileSt
     TileState {
         word,
         ink: match &agent.status {
-            AgentStatus::Ready { .. } => t.live,
+            AgentStatus::Ready { .. } | AgentStatus::Unknown => t.live,
             AgentStatus::Broken { .. } => t.warn,
             _ => t.text_secondary,
         },
@@ -194,12 +207,28 @@ pub(super) fn tile_state(bench: &Workbench, agent: &Found, t: &Tokens) -> TileSt
     }
 }
 
+/// The line round a tile.
+#[derive(Clone, Copy, PartialEq)]
+enum Marked {
+    No,
+    /// It starts the first chat.
+    Chosen,
+    /// The arrow keys are on it.
+    Keyed,
+}
+
+/// The least height that keeps a tile's mark clear of its two lines.
+fn least_height(room: Room) -> f32 {
+    let labels = (room.fit(30., 16.) + room.fit(17., 13.)) * LABEL_LINE;
+    room.fit(40., 10.) * 2. + labels + MARK_TO_NAME + room.fit(40., 20.) * MARK_BOX
+}
+
 #[allow(clippy::too_many_arguments)]
 fn agent_tile(
     bench: &Workbench,
     agent: &Found,
     at: usize,
-    keyed: bool,
+    marked: Marked,
     room: Room,
     size: (f32, f32),
     spans: bool,
@@ -209,8 +238,11 @@ fn agent_tile(
     let t = Tokens::get(cx).clone();
     let welcome_fade = welcome_in(bench).map_or(1., |welcome| welcome.fade.get());
     let state = tile_state(bench, agent, &t);
-    let brand = theme::brand(&agent.kind, cx);
-    let busy = bench.agent_setup.busy();
+    let going_here = running::going(bench)
+        .filter(|(kind, _)| *kind == agent.kind)
+        .map(|(_, going)| going);
+    let brand = tile_brand(&agent.kind, cx);
+    let busy = running::busy(bench);
     let (edge, left) = (room.fit(40., 10.), room.fit(44., 14.));
     let (name_size, word_size) = (room.fit(30., 16.), room.fit(17., 13.));
     let note = on_free_models(agent).then(|| t!("Free models may keep your prompts"));
@@ -245,10 +277,19 @@ fn agent_tile(
         mark_bottom: edge + slot_height,
         label_right: left + widest,
         label_height: edge + labels,
-        pill_width: pill_label.filter(|_| !spans).map_or(0., |label| {
-            room.fit(36., 10.) + label.len() as f32 * pill_size * 0.6 + room.fit(28., 20.)
-        }),
-        pill_bottom: pill_label.map_or(0., |_| room.fit(36., 8.) + room.fit(34., 26.)),
+        pill_width: if spans {
+            0.
+        } else if state.running {
+            room.fit(36., 10.) + room.fit(200., 170.)
+        } else {
+            pill_label.map_or(0., |label| {
+                room.fit(36., 10.) + label.len() as f32 * pill_size * 0.6 + room.fit(28., 20.)
+            })
+        },
+        pill_bottom: match state.running || pill_label.is_some() {
+            true => room.fit(36., 8.) + room.fit(34., 26.),
+            false => 0.,
+        },
         running: state.running,
     };
     let said = match note {
@@ -261,32 +302,53 @@ fn agent_tile(
     };
     let pill = state.action.map(|(label, _)| {
         let this = this.clone();
+        ui::Button::new(
+            SharedString::from(format!("welcome-step-{}", agent.kind)),
+            label,
+            ui::Variant::Outline,
+        )
+        .solid(t.text_primary.opacity(0.09), t.text_primary.opacity(0.14))
+        .sized(room.fit(34., 26.), room.fit(14., 10.), pill_size)
+        .disabled(busy)
+        .on_click(move |_, window, cx| {
+            this.update(cx, |bench, cx| {
+                go(bench, Stop::Row(at), window, cx);
+                run_step(bench, at, cx);
+            })
+        })
+    });
+    let controls = running::controls(bench, agent, room, this, cx);
+    let corner = (pill.is_some() || !controls.is_empty()).then(|| {
         div()
             .absolute()
             .top(px(room.fit(36., 8.)))
             .right(px(room.fit(36., 10.)))
-            .child(
-                ui::Button::new(
-                    SharedString::from(format!("welcome-step-{}", agent.kind)),
-                    label,
-                    ui::Variant::Outline,
-                )
-                .solid(t.text_primary.opacity(0.09), t.text_primary.opacity(0.14))
-                .sized(room.fit(34., 26.), room.fit(14., 10.), pill_size)
-                .disabled(busy)
-                .on_click(move |_, window, cx| {
-                    this.update(cx, |bench, cx| {
-                        go(bench, Stop::Row(at), window, cx);
-                        run_step(bench, at, cx);
-                    })
-                }),
-            )
+            .max_w(px(size.0 - left - slot_width - room.fit(36., 10.) - 12.))
+            .min_h(px(room.fit(34., 26.)))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_end()
+            .gap_x(px(room.fit(14., 10.)))
+            .gap_y(px(2.))
+            .children(controls)
+            .children(pill)
+    });
+    let spins = state.running && going_here != Some(Going::Installing);
+    let bar = (going_here == Some(Going::Installing)).then(|| {
+        let width = if spans { room.pane_width() } else { size.0 };
+        div()
+            .absolute()
+            .left_0()
+            .bottom_0()
+            .child(ui::sign_in::sliding_bar("welcome-install", width, cx))
     });
     let picked = this.clone();
     div()
         .id(SharedString::from(format!("welcome-agent-{}", agent.kind)))
         .role(Role::Button)
         .aria_label(SharedString::from(screen_reader))
+        .test_support()
         .relative()
         .flex_1()
         .min_w_0()
@@ -302,7 +364,10 @@ fn agent_tile(
         .bg(t.surface_sunken)
         .on_mouse_down(MouseButton::Left, keep_press)
         .clicks(move |_, window, cx| {
-            picked.update(cx, |bench, cx| go(bench, Stop::Row(at), window, cx))
+            picked.update(cx, |bench, cx| {
+                go(bench, Stop::Row(at), window, cx);
+                choose(bench, at, cx);
+            })
         })
         .children((field > 0.).then(|| {
             ui::grain::wall_dots(dots, cx)
@@ -333,6 +398,10 @@ fn agent_tile(
                         .line_height(relative(LABEL_LINE))
                         .whitespace_nowrap()
                         .text_color(state.ink)
+                        .flex()
+                        .items_center()
+                        .gap(px(room.fit(8., 6.)))
+                        .children(spins.then(|| ui::sign_in::spinner("welcome-signing-in", cx)))
                         .child(state.word),
                 )
                 .children(note.map(|note| {
@@ -344,14 +413,18 @@ fn agent_tile(
                         .child(note)
                 })),
         )
-        .children(pill)
-        .when(keyed, |tile| {
+        .children(corner)
+        .children(bar)
+        .when(marked != Marked::No, |tile| {
             tile.child(
                 div()
                     .absolute()
                     .inset_0()
                     .border_2()
-                    .border_color(t.border_selected),
+                    .border_color(match marked {
+                        Marked::Keyed => t.border_selected,
+                        _ => t.accent,
+                    }),
             )
         })
         .into_any_element()
@@ -364,20 +437,24 @@ fn agents_grid(
     room: Room,
     this: &Entity<Workbench>,
     cx: &mut Context<Workbench>,
-) -> Div {
+) -> AnyElement {
     let t = Tokens::get(cx).clone();
     let listed = listed_agents(bench);
     let keyed = keyed_tile(bench, welcome)
         .map(|(row, _)| row)
         .filter(|_| keyboard);
     let row_count = listed.len().div_ceil(TILES_ACROSS).max(1);
+    let chosen = start_agent(bench).map(|agent| agent.kind.clone());
     let size = (
         (room.pane_width() - 1.) / TILES_ACROSS as f32,
-        (room.height - (row_count - 1) as f32) / row_count as f32,
+        ((room.height - (row_count - 1) as f32) / row_count as f32).max(least_height(room)),
     );
     let mut grid = div()
+        .id("welcome-agents")
         .flex_1()
         .min_h_0()
+        .overflow_y_scroll()
+        .track_scroll(&welcome.scroll)
         .flex()
         .flex_col()
         .gap(px(1.))
@@ -387,16 +464,18 @@ fn agents_grid(
             bench.agent_setup.found.is_none().then(|| {
                 ui::shimmer::shimmer("welcome-agents-looking", t!("Looking on your PATH…"))
             });
-        return grid.child(
-            div()
-                .flex_1()
-                .bg(t.surface_sunken)
-                .flex()
-                .items_center()
-                .pl(px(room.list_edge()))
-                .text_size(theme::ui_text(room.fit(16., 13.)))
-                .children(looking),
-        );
+        return grid
+            .child(
+                div()
+                    .flex_1()
+                    .bg(t.surface_sunken)
+                    .flex()
+                    .items_center()
+                    .pl(px(room.list_edge()))
+                    .text_size(theme::ui_text(room.fit(16., 13.)))
+                    .children(looking),
+            )
+            .into_any_element();
     }
     for (row, agents) in listed.chunks(TILES_ACROSS).enumerate() {
         let spans = agents.len() < TILES_ACROSS;
@@ -409,7 +488,11 @@ fn agents_grid(
                     bench,
                     agent,
                     at,
-                    keyed == Some(at),
+                    match (keyed == Some(at), chosen.as_ref() == Some(&agent.kind)) {
+                        (true, _) => Marked::Keyed,
+                        (false, true) => Marked::Chosen,
+                        (false, false) => Marked::No,
+                    },
                     room,
                     size,
                     spans,
@@ -418,9 +501,25 @@ fn agents_grid(
                 )
             })
             .collect();
-        grid = grid.child(div().flex_1().min_h_0().flex().gap(px(1.)).children(tiles));
+        let strip = (agents.iter()).find_map(|agent| running::strip(bench, agent, room, this, cx));
+        grid = grid.child(
+            div()
+                .flex_1()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h(px(least_height(room)))
+                        .flex()
+                        .gap(px(1.))
+                        .children(tiles),
+                )
+                .children(strip),
+        );
     }
-    grid
+    grid.into_any_element()
 }
 
 pub(super) fn agents_pane(

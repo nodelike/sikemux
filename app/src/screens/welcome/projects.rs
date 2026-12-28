@@ -1,14 +1,17 @@
+use std::f32::consts::FRAC_PI_2;
+
 use gpui_kit::base::{ScrollbarMode, ScrollbarThumbStyle};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
-    div, px, relative, transparent_black, AnyElement, App, Context, Div, Entity, FontWeight, Hsla,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled,
+    div, px, radians, relative, transparent_black, AnyElement, App, Context, Div, Entity,
+    FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, Role,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Transformation,
 };
 
-use super::layout::{Room, NAME_SHARE};
+use super::layout::{Room, HEAD_LINE, LABEL_LINE, NAME_SHARE};
 use super::nav::{activate, go, keep_press, toggle, visible_rows};
 use super::{Candidate, Stop, Welcome};
 use crate::icons::Icon;
@@ -166,18 +169,13 @@ fn project_list(
             t!("Reading your agents' history…"),
         )));
     } else if rows.is_empty() {
-        let words = match (welcome.filter.is_empty(), welcome.scan_failed) {
-            (false, _) => Some(t!("Nothing here matches. Type a whole path to add it.")),
-            (true, true) => Some(t!("Couldn't read your agents' history. Add a folder.")),
-            (true, false) => Some(t!(
-                "No projects found. Type a path above or choose a folder."
-            )),
-        };
-        rows.extend(words.map(|words| note(words.into_any_element())));
+        let words = t!("Nothing here matches. Type a whole path to add it.");
+        rows.push(note(words.into_any_element()));
     }
     let inset = room.list_inset();
     let overflows =
-        rows.len() as f32 * room.row_height() + inset * 2. + room.list_top() > room.height;
+        rows.len() as f32 * room.row_height() + inset * 2. + room.list_top() + room.pinned_height()
+            > room.height;
     let thumb_ink = t.border_strong;
     div()
         .relative()
@@ -217,6 +215,111 @@ fn project_list(
         })
 }
 
+/// The heading of a last page, and the line under it.
+pub(super) fn head(title: &'static str, words: &'static str, room: Room, t: &Tokens) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(px(room.head_gap()))
+        .child(
+            div()
+                .text_size(theme::ui_text(room.head_size()))
+                .line_height(relative(HEAD_LINE))
+                .font_weight(FontWeight::SEMIBOLD)
+                .letter_spacing(-0.015)
+                .text_color(t.text_primary)
+                .child(title),
+        )
+        .child(
+            div()
+                .text_size(theme::ui_text(room.sub_size()))
+                .line_height(relative(LABEL_LINE))
+                .text_color(t.text_secondary)
+                .child(words),
+        )
+}
+
+/// The box a last page's field is typed in.
+pub(super) fn field_box(room: Room, t: &Tokens) -> Div {
+    div()
+        .min_w_0()
+        .h(px(room.fit(48., 32.)))
+        .px(px(room.fit(16., 10.)))
+        .flex()
+        .items_center()
+        .rounded(px(room.fit(9., 6.)))
+        .bg(t.surface_raised)
+        .text_size(theme::ui_text(room.fit(15., 13.)))
+}
+
+/// The row pinned to the bottom of a last page.
+pub(super) fn pinned(
+    id: &'static str,
+    stop: Stop,
+    lit: Option<Stop>,
+    room: Room,
+    this: &Entity<Workbench>,
+    t: &Tokens,
+) -> Stateful<Div> {
+    let this = this.clone();
+    let hovered = t.surface_sunken.blend(t.surface_hover);
+    div()
+        .id(id)
+        .role(Role::Button)
+        .flex_none()
+        .h(px(room.pinned_height()))
+        .px(px(room.list_edge()))
+        .flex()
+        .items_center()
+        .gap(px(room.fit(14., 9.)))
+        .border_t(theme::border())
+        .border_color(t.border)
+        .cursor_pointer()
+        .map(|row| match lit == Some(stop) {
+            true => row.bg(t.surface_sunken.blend(t.surface_chosen)),
+            false => row.hover(move |row| row.bg(hovered)),
+        })
+        .on_mouse_down(MouseButton::Left, keep_press)
+        .clicks(move |_, window, cx| {
+            this.update(cx, |bench, cx| {
+                go(bench, stop, window, cx);
+                activate(bench, false, window, cx);
+            })
+        })
+}
+
+fn start_new(lit: Option<Stop>, room: Room, this: &Entity<Workbench>, t: &Tokens) -> AnyElement {
+    pinned("welcome-new-project", Stop::Fresh, lit, room, this, t)
+        .aria_label(SharedString::from(t!("Start a new project")))
+        .test_support()
+        .child(ui::icon(Icon::Plus, room.fit(20., 15.)).text_color(t.accent))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_size(theme::ui_text(room.fit(17., 13.5)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text_primary)
+                        .child(t!("Start a new project")),
+                )
+                .child(
+                    div()
+                        .text_size(theme::ui_text(room.fit(14., 12.)))
+                        .text_color(t.text_tertiary)
+                        .child(t!("Just a name. No folder needed.")),
+                ),
+        )
+        .child(
+            ui::icon(Icon::ChevronDown, room.fit(16., 13.))
+                .with_transformation(Transformation::rotate(radians(-FRAC_PI_2)))
+                .text_color(t.text_tertiary),
+        )
+        .into_any_element()
+}
+
 pub(super) fn projects_pane(
     welcome: &Welcome,
     lit: Option<Stop>,
@@ -251,35 +354,33 @@ pub(super) fn projects_pane(
         .child(
             div()
                 .flex_none()
-                .pt(px(room.fit(40., 12.)))
-                .pb(px(room.fit(20., 8.)))
+                .pt(px(room.head_top()))
+                .pb(px(room.head_bottom()))
                 .px(px(room.list_edge()))
                 .flex()
                 .flex_col()
                 .gap(px(room.fit(8., 4.)))
                 .on_mouse_down(MouseButton::Left, keep_press)
+                .child(head(
+                    t!("Import projects"),
+                    t!("Folders your agents have already worked in."),
+                    room,
+                    &t,
+                ))
                 .child(
                     div()
+                        .mt(px(room.fit(10., 4.)))
                         .flex()
                         .items_center()
                         .gap(px(room.fit(10., 8.)))
                         .child(
-                            div()
+                            field_box(room, &t)
                                 .flex_1()
-                                .min_w_0()
-                                .h(px(room.fit(48., 32.)))
-                                .px(px(room.fit(16., 10.)))
-                                .flex()
-                                .items_center()
-                                .rounded(px(room.fit(9., 6.)))
-                                .bg(t.surface_raised)
                                 .map(|field| match typing {
                                     true => field
                                         .font_family(theme::mono_font())
                                         .text_size(theme::ui_text(room.fit(15., 12.5))),
-                                    false => field
-                                        .font_family(theme::ui_font())
-                                        .text_size(theme::ui_text(room.fit(15., 13.))),
+                                    false => field.font_family(theme::ui_font()),
                                 })
                                 .children(welcome.path.as_ref().map(|path| {
                                     div().flex_1().min_w_0().child(
@@ -298,4 +399,5 @@ pub(super) fn projects_pane(
                 })),
         )
         .child(list)
+        .child(start_new(lit, room, this, &t))
 }

@@ -2,13 +2,16 @@
 
 mod agents;
 mod layout;
+mod naming;
 mod nav;
 mod poster;
 mod projects;
+mod running;
 mod start;
 mod team;
 
 pub use nav::{opened, take_keys};
+pub use running::strip_room;
 pub use team::signed_in;
 
 use std::cell::Cell;
@@ -26,11 +29,14 @@ use sikemux_view::sessions::FoundProject;
 
 use self::agents::agents_pane;
 use self::layout::{ease_out, progress, Room, APPEAR_MILLIS, RESOLVE_MILLIS, STEP_MILLIS};
+use self::naming::naming_pane;
 use self::nav::{key_down, step, step_row};
 use self::poster::{agents_poster, poster, privacy, projects_poster, start_poster, team_poster};
 use self::projects::projects_pane;
+use self::running::Work;
 use self::start::start_pane;
 use self::team::team_pane;
+use crate::new_project::Making;
 use crate::screens::experience::Experience;
 use crate::theme::{self, Tokens};
 use crate::ui;
@@ -54,9 +60,16 @@ enum Stage {
 #[derive(Clone, Copy, PartialEq)]
 enum Stop {
     Row(usize),
-    Anyway,
     Field,
     Browse,
+    /// On to naming a new project, and back to the folders found.
+    Fresh,
+    List,
+    Name,
+    Attach,
+    Code,
+    Repos,
+    Folder,
     Local,
     Back,
     Recheck,
@@ -113,6 +126,12 @@ pub struct Welcome {
     open_error: Option<String>,
     agent: Option<String>,
     chosen: Option<String>,
+    work: Work,
+    /// The project to start from its name, and whether it was asked for over the folders found.
+    making: Option<Making>,
+    fresh: bool,
+    /// One already made, whose chat did not start.
+    made: Option<String>,
     opening: bool,
     was_busy: bool,
     scan_failed: bool,
@@ -135,6 +154,7 @@ pub struct Welcome {
     /// The step this opened on, which has nothing before it.
     first: Stage,
     _typing: Option<Subscription>,
+    _naming: Option<Subscription>,
     _activation: Option<Subscription>,
 }
 
@@ -159,6 +179,10 @@ impl Welcome {
             open_error: None,
             agent: None,
             chosen: None,
+            work: Work::default(),
+            making: None,
+            fresh: false,
+            made: None,
             opening: false,
             was_busy: false,
             scan_failed: false,
@@ -175,8 +199,14 @@ impl Welcome {
             joined: None,
             first,
             _typing: None,
+            _naming: None,
             _activation: None,
         }
+    }
+
+    /// Whether the last page names a project rather than listing the folders found.
+    fn names(&self) -> bool {
+        self.fresh || (self.rows.is_empty() && !self.looking)
     }
 
     fn ticked(&self) -> impl Iterator<Item = &Candidate> {
@@ -220,6 +250,18 @@ fn welcome_in(bench: &Workbench) -> Option<&Welcome> {
         Experience::Welcome(welcome) => Some(welcome),
         _ => None,
     }
+}
+
+/// Whether the first run is up, which draws installs and sign-ins in its own tiles.
+pub fn is_up(bench: &Workbench) -> bool {
+    welcome_in(bench).is_some()
+}
+
+/// The project being named on the last page.
+pub fn making(bench: &mut Workbench) -> Option<&mut Making> {
+    let welcome = welcome_of(bench)?;
+    welcome.made = None;
+    welcome.making.as_mut()
 }
 
 fn redraw(bench: &Workbench, cx: &mut Context<Workbench>) {
@@ -295,6 +337,10 @@ pub fn render(
         Stage::Agents => (
             agents_poster(bench, welcome, lit, keyboard, room, this, cx),
             agents_pane(bench, welcome, keyboard, room, this, cx),
+        ),
+        Stage::Projects if welcome.names() => (
+            projects_poster(welcome, lit, room, this, &t),
+            naming_pane(welcome, lit, room, this, cx),
         ),
         Stage::Projects => (
             projects_poster(welcome, lit, room, this, &t),

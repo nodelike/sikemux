@@ -37,8 +37,8 @@ fn choices() -> [Choice; 2] {
         Choice {
             at: LOCAL,
             icon: Icon::Folder,
-            title: t!("Start locally on this host"),
-            words: t!("Bring folders you already work in. You can join a team later."),
+            title: t!("Start on your own"),
+            words: t!("Set up an agent, then start a project. You can join a team later."),
             action: t!("Start"),
         },
     ]

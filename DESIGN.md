@@ -219,8 +219,8 @@ made for other apps.
 - Finder and `+` rows name the repository only when there are several to tell apart. A few
   artifacts join the files of such a project; one with no folder searches its Library alone.
 - Home's branch chip counts instead with several repositories: `3/13 repos · 2 changed`.
-- New project asks for a name and offers no repository, a new one or existing ones, on one
-  small sheet. Settings keeps a project's repositories as rows under General. Main is a star,
+- New project asks only for a name on one small sheet. No code, a new repository or existing ones,
+  and the folder, wait behind Attach a folder or code. Settings keeps a project's repositories as rows under General. Main is a star,
   as in Changes; detaching leaves the folder alone, so it asks nothing and offers Undo.
 - An org's projects sit in the one PROJECTS list with the person's own; a small quiet org mark is
   the only difference. Only a project in the org's catalog wears it: any other keeps the green
@@ -228,8 +228,11 @@ made for other apps.
   never an error, and a project with none of it here opens like any other.
 - Get the code… is one small sheet: the main repository is ticked, the rest are offered, and two
   quiet rows under them link a folder already here or find code already on this host.
-- The first run asks one thing: sign in to your team, or start locally on this host, as two equal
-  tiles. A team's projects follow its sign-in, so nobody who joins one is asked for a folder.
+- The first run asks one thing: sign in to your team, or start on your own, as two equal tiles. A
+  team's projects follow its sign-in, so nobody who joins one is asked for a folder.
+- An agent installs and signs in inside its own tile, one at a time, and the first run goes on once
+  one is ready. Folders agents already worked in are offered next; with none, a project needs only a
+  name, and code stays behind Attach a folder or code.
 - What the org allows is one 40px line atop the project: read only, put away, no longer shared, or
   kept on the org's own host. It is said once, in secondary ink, and nothing is taken off this
   host for it. Work kept on the org's host hides what only runs here, such as New terminal.
