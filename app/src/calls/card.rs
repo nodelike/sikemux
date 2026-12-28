@@ -34,10 +34,7 @@ pub(super) fn asker_mark(bench: &Workbench, call: &PersonCall, size: f32, cx: &A
     if call.asker.chief {
         return ui::chief_mark(size);
     }
-    match bench.agent_by_id(&call.asker.agent_id) {
-        Some(agent) => agent.mark(size, cx),
-        None => ui::mark(&call.asker.cli, size, cx),
-    }
+    bench.agent_mark(&call.asker.agent_id, &call.asker.cli, size, cx)
 }
 
 /// What a card answers through: the core of its call, the cards' store and the window's store.
