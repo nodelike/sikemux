@@ -1,4 +1,4 @@
-# The rail's own Limits section with every harness: at rest, a row's tooltip, the popover a
+# The rail's own Limits section with every harness: at rest, the popover a
 # row opens, and the section folded away.
 stage 1440 900
 window 1440 900
@@ -14,9 +14,6 @@ say "hold 600000"
 limits plan-limits.json
 settle 15
 snap rail-limits
-move 1274,772
-settle 2
-snap rail-limits-hover
 click 1274,772
 move 700,300
 settle 2

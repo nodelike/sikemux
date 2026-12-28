@@ -572,7 +572,7 @@ struct RailMeter<'a> {
     main: &'a UsageWindow,
     /// The week, under a session's meter.
     week: Option<&'a UsageWindow>,
-    /// The fullest limit the row leaves to its tooltip, once nearly or wholly used.
+    /// The fullest limit the row leaves to the popover, once nearly or wholly used.
     hidden: Option<(String, &'a UsageWindow)>,
 }
 
@@ -645,7 +645,7 @@ fn rail_rows(
     let rows = accounts.into_iter().map(|(agent, shown, state, email)| {
         let row = rail_line(agent, shown, email, bench.rail_compact(), cx);
         match state {
-            Some(state) => rail_other(row, &view, agent, shown, state),
+            Some(state) => rail_other(row, &view, agent, shown, state, cx),
             None => rail_metered(row, &view, agent, shown, &columns, cx),
         }
     });
@@ -708,7 +708,6 @@ fn rail_line(
         .items_center()
         .gap(SPACE_2)
         .rounded(radius_2())
-        .hover(|row| row.bg(t.surface_hover))
         .child(ui::mark(agent.provider, MARK, cx))
         .child(
             ui::text(email, TEXT_XS_H, FontWeight::NORMAL)
@@ -720,7 +719,7 @@ fn rail_line(
 }
 
 /// An account's session as a meter with its week's, thinner, under it. Its other limits and its
-/// resets are left to the tooltip and the popover.
+/// resets are left to the popover.
 fn rail_metered(
     row: Stateful<Div>,
     view: &View,
@@ -780,7 +779,7 @@ fn rail_metered(
     let open_here = view.reveal.shown && view.reveal.opened.as_ref() == Some(&key);
     row.role(Role::Button)
         .aria_label(says.join(", "))
-        .tooltip(ui::tooltip(says.join("\n")))
+        .hover(|row| row.bg(t.surface_hover))
         .on_mouse_down(gpui_kit::MouseButton::Left, {
             let this = view.this.clone();
             move |_, _, cx| {
@@ -850,14 +849,15 @@ fn rail_other(
     agent: &Agent,
     shown: &Shown,
     state: RailState,
+    cx: &App,
 ) -> AnyElement {
+    let hover = Tokens::get(cx).surface_hover;
     let why = match shown.signed_out {
         true => t!("Signed out").to_owned(),
         false => (shown.no_limits_reason()).unwrap_or_else(|| state.words.to_string()),
     };
     let label = shown.who.label();
     row.aria_label(format!("{label}, {why}"))
-        .tooltip(ui::tooltip(format!("{label}\n{why}")))
         .child(
             ui::text(state.words, TEXT_2XS, state.weight)
                 .flex_none()
@@ -866,6 +866,7 @@ fn rail_other(
         )
         .when(shown.signed_out, |row| {
             row.role(Role::Button)
+                .hover(|row| row.bg(hover))
                 .clicks(sign_in(view, agent.provider, shown))
         })
         .test_support()
