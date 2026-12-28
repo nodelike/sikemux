@@ -128,25 +128,54 @@ async function resolveEcsCredentials(
     const response = await fetchImpl(url, {
       method: "GET",
       headers,
+      redirect: "error",
       signal: AbortSignal.timeout(timeoutMs),
     });
-    if (!response.ok) return null;
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      return null;
+    }
     return parseJsonCredentials(await response.json(), "ecs");
   } catch {
     return null;
   }
 }
 
+function decodeXmlEntities(value: string): string {
+  return value.replace(
+    /&(?:amp|lt|gt|quot|apos|#(\d+)|#x([0-9a-fA-F]+));/g,
+    (match, dec: string | undefined, hex: string | undefined) => {
+      if (dec) {
+        const cp = Number.parseInt(dec, 10);
+        return cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+      }
+      if (hex) {
+        const cp = Number.parseInt(hex, 16);
+        return cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+      }
+      switch (match) {
+        case "&amp;":
+          return "&";
+        case "&lt;":
+          return "<";
+        case "&gt;":
+          return ">";
+        case "&quot;":
+          return '"';
+        case "&apos;":
+          return "'";
+        default:
+          return match;
+      }
+    },
+  );
+}
+
 function extractXmlTag(xml: string, tag: string): string | null {
   const match = new RegExp(`<${tag}>([^<]+)</${tag}>`).exec(xml);
   const value = match?.[1]?.trim();
   if (!value) return null;
-  return value
-    .replaceAll("&amp;", "&")
-    .replaceAll("&lt;", "<")
-    .replaceAll("&gt;", ">")
-    .replaceAll("&quot;", '"')
-    .replaceAll("&apos;", "'");
+  return decodeXmlEntities(value);
 }
 
 async function resolveWebIdentityCredentials(
@@ -192,9 +221,13 @@ async function resolveWebIdentityCredentials(
         accept: "text/xml",
       },
       body,
+      redirect: "error",
       signal: AbortSignal.timeout(timeoutMs),
     });
-    if (!response.ok) return null;
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      return null;
+    }
     const xml = await response.text();
     const accessKeyId = extractXmlTag(xml, "AccessKeyId");
     const secretAccessKey = extractXmlTag(xml, "SecretAccessKey");
@@ -228,9 +261,13 @@ async function resolveImdsCredentials(
       headers: {
         "x-aws-ec2-metadata-token-ttl-seconds": IMDS_TOKEN_TTL_SECONDS,
       },
+      redirect: "error",
       signal: AbortSignal.timeout(timeoutMs),
     });
-    if (!tokenResponse.ok) return null;
+    if (!tokenResponse.ok) {
+      await tokenResponse.body?.cancel().catch(() => {});
+      return null;
+    }
     const imdsToken = (await tokenResponse.text()).trim();
     if (!imdsToken) return null;
 
@@ -239,10 +276,14 @@ async function resolveImdsCredentials(
       {
         method: "GET",
         headers: { "x-aws-ec2-metadata-token": imdsToken },
+        redirect: "error",
         signal: AbortSignal.timeout(timeoutMs),
       },
     );
-    if (!rolesResponse.ok) return null;
+    if (!rolesResponse.ok) {
+      await rolesResponse.body?.cancel().catch(() => {});
+      return null;
+    }
     const roleName = (await rolesResponse.text())
       .split(/\r?\n/)
       .map((line) => line.trim())
@@ -254,10 +295,14 @@ async function resolveImdsCredentials(
       {
         method: "GET",
         headers: { "x-aws-ec2-metadata-token": imdsToken },
+        redirect: "error",
         signal: AbortSignal.timeout(timeoutMs),
       },
     );
-    if (!credsResponse.ok) return null;
+    if (!credsResponse.ok) {
+      await credsResponse.body?.cancel().catch(() => {});
+      return null;
+    }
     return parseJsonCredentials(await credsResponse.json(), "imds");
   } catch {
     return null;
@@ -353,10 +398,10 @@ export function createAwsCredentialCache(
     if (!inflight) {
       const startedGen = generation;
       const previous = cached;
-      inflight = provider()
+      const pending = provider()
         .then((next) => {
           if (startedGen !== generation) {
-            return cached;
+            return inflight ?? cached;
           }
           if (next) {
             cached = next;
@@ -370,15 +415,21 @@ export function createAwsCredentialCache(
           return null;
         })
         .catch((error) => {
-          if (startedGen === generation && isUnexpired(previous)) {
+          if (startedGen !== generation) {
+            return inflight ?? cached;
+          }
+          if (isUnexpired(previous)) {
             cached = previous;
             return previous;
           }
           throw error;
         })
         .finally(() => {
-          inflight = null;
+          if (inflight === pending) {
+            inflight = null;
+          }
         });
+      inflight = pending;
     }
 
     return inflight;
