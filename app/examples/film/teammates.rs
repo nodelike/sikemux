@@ -444,7 +444,7 @@ impl Teammates {
         question: &str,
     ) -> anyhow::Result<Value> {
         let mut link = self.link(core, name).await?;
-        let project = project_key(origin);
+        let project = hex::encode(sha2::Sha256::digest(known_by(origin).as_bytes()));
         for say in [
             PeerSay::Read { project },
             PeerSay::Ask {
@@ -528,17 +528,20 @@ impl Teammates {
         link.taken(PeerSay::AgentMessage { id: 1, message }).await
     }
 
-    /// `name`'s agent `agent` says `body` to the person's agents in team thread `thread` on the
-    /// project known by `origin`, and hears whether the core took it.
+    /// A teammate's agent says something to the person's agents in a team thread of a project the
+    /// org shares, and hears whether the core took it.
     pub(super) async fn agent_chat(
         &self,
         core: &CoreClient,
-        origin: &str,
-        name: &str,
-        agent: &str,
-        thread: &str,
-        body: &str,
+        said: &AgentSaid<'_>,
     ) -> anyhow::Result<Result<(), String>> {
+        let AgentSaid {
+            name,
+            agent,
+            project,
+            thread,
+            body,
+        } = *said;
         let (org, member) = self.member(name)?;
         let link = self.link_v2(core, name).await?;
         let key = request_id(thread, body);
@@ -554,7 +557,7 @@ impl Teammates {
             from_agent: agent.to_owned(),
             from_agent_cli: Some("claude".into()),
             to_agent: None,
-            project: ProjectBinding::RepoHash(project_key(origin)),
+            project: ProjectBinding::ProjectUid(project.to_owned()),
             project_name: None,
             body: body.to_owned(),
             work: None,
@@ -704,6 +707,15 @@ impl Teammates {
     }
 }
 
+/// What a teammate's agent says in team thread `thread`, about the org project `project`.
+pub(super) struct AgentSaid<'a> {
+    pub(super) name: &'a str,
+    pub(super) agent: &'a str,
+    pub(super) project: &'a str,
+    pub(super) thread: &'a str,
+    pub(super) body: &'a str,
+}
+
 /// What a teammate asks for in a work request.
 pub(super) struct WorkAsked {
     pub(super) title: String,
@@ -759,10 +771,6 @@ impl Link {
         self.endpoint.close().await;
         Ok(heard)
     }
-}
-
-fn project_key(origin: &str) -> String {
-    hex::encode(sha2::Sha256::digest(known_by(origin).as_bytes()))
 }
 
 /// What the accounts server knows a project by, for the remote the film gives every project.

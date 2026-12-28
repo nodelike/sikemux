@@ -939,20 +939,19 @@ impl World {
                 })?;
             }
             "a2a" => {
-                let (name, agent, thread) = (step.text(0)?, step.text(1)?, step.text(2)?);
-                let body = step.text(3)?;
-                let (teammates, origin) = (self.teammates.as_ref())
-                    .zip(self.origin.as_deref())
+                let said = teammates::AgentSaid {
+                    name: step.text(0)?,
+                    agent: step.text(1)?,
+                    project: step.text(2)?,
+                    thread: step.text(3)?,
+                    body: step.text(4)?,
+                };
+                let teammates = (self.teammates.as_ref())
                     .context("only a scene on a recorded team has teammates' agents")?;
-                let said = self.runtime.block_on(teammates.agent_chat(
-                    &self.client,
-                    origin,
-                    name,
-                    agent,
-                    thread,
-                    body,
-                ))?;
-                if let Err(held) = said {
+                let name = said.name;
+                if let Err(held) =
+                    (self.runtime).block_on(teammates.agent_chat(&self.client, &said))?
+                {
                     eprintln!("film: the core held what {name}'s agent said: {held}");
                 }
             }
