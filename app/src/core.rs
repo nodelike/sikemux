@@ -549,6 +549,9 @@ async fn run(
                                     );
                                 }
                                 Ask::Chat(ask) => {
+                                    let mode_barrier = ask
+                                        .mode_barrier_agent()
+                                        .and_then(|agent| mode_queues.barrier(Some(&host), agent));
                                     let (linked, updates) = (linked.clone(), updates.clone());
                                     sikemux_base::runtime::spawn_task(async move {
                                         let Some(client) = (match &linked {
@@ -563,6 +566,9 @@ async fn run(
                                             );
                                             return;
                                         };
+                                        if let Some(barrier) = mode_barrier {
+                                            barrier.wait_settled().await;
+                                        }
                                         let (told, mut heard) = mpsc::unbounded_channel();
                                         let forward = sikemux_base::runtime::spawn_task(async move {
                                             while let Some(update) = heard.recv().await {
@@ -619,8 +625,16 @@ async fn run(
                                 );
                             }
                             Some(Ask::Chat(ask)) => {
+                                let mode_barrier = ask
+                                    .mode_barrier_agent()
+                                    .and_then(|agent| mode_queues.barrier(None, agent));
                                 let (client, updates) = (client.clone(), updates.clone());
-                                sikemux_base::runtime::spawn_task(async move { chat(&client, ask, &updates).await });
+                                sikemux_base::runtime::spawn_task(async move {
+                                    if let Some(barrier) = mode_barrier {
+                                        barrier.wait_settled().await;
+                                    }
+                                    chat(&client, ask, &updates).await;
+                                });
                             }
                             Some(Ask::Call(method)) => {
                                 let (client, updates, handing_over, stopping) = (

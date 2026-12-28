@@ -1410,5 +1410,50 @@ mod tests {
                 "optimistic entry must be cleared on rollback"
             );
         });
+
+        // 5. Disconnect (Update::Lost) clears any stuck in-flight optimistic override.
+        window.update(|_, cx| {
+            bench.update(cx, |bench, cx| {
+                bench.switch_mode("worker-1", PermissionMode::WorkspaceWrite, cx);
+                assert!(bench.chats.optimistic_modes.contains_key("worker-1"));
+            });
+        });
+        updates
+            .send(Update::Lost("connection dropped".into()))
+            .expect("lost");
+        settle(window);
+        window.update(|_, cx| {
+            assert!(
+                !bench
+                    .read(cx)
+                    .chats
+                    .optimistic_modes
+                    .contains_key("worker-1"),
+                "disconnect must clear in-flight optimistic overrides"
+            );
+        });
+
+        // 6. Stopped-but-open chat (mark == None with frozen head=Bypass) prefers saved DeviceView mode (Auto).
+        window.update(|_, cx| {
+            assert_eq!(
+                bench.read(cx).authoritative_permission_mode("worker-1"),
+                Some(PermissionMode::Bypass),
+                "live attached chat uses live ChatHead mode"
+            );
+        });
+        updates
+            .send(Update::Chat(
+                "worker-1".into(),
+                ChatNews::Attached(ChatAttached::Missing),
+            ))
+            .expect("stopped");
+        settle(window);
+        window.update(|_, cx| {
+            assert_eq!(
+                bench.read(cx).authoritative_permission_mode("worker-1"),
+                Some(PermissionMode::Auto),
+                "stopped open chat must prefer saved workspace mode over frozen ChatHead"
+            );
+        });
     }
 }

@@ -873,6 +873,38 @@ fn dispatch_update(store: &Entity<AppStore>, update: Update, cx: &mut App) {
                 let _ = bench.update(cx, |bench, cx| bench.apply(*update, cx));
             }
         }
+        update @ Update::Chat(_, crate::core::ChatNews::ModeSettled { .. }) => {
+            let benches = store.read(cx).windows.all_benches();
+            let mut iter = benches.into_iter().peekable();
+            let mut pending = Some(update);
+            while let Some((_, bench)) = iter.next() {
+                let update = if iter.peek().is_some() {
+                    match &pending {
+                        Some(Update::Chat(
+                            agent,
+                            crate::core::ChatNews::ModeSettled {
+                                generation,
+                                mode,
+                                error,
+                            },
+                        )) => Some(Update::Chat(
+                            agent.clone(),
+                            crate::core::ChatNews::ModeSettled {
+                                generation: *generation,
+                                mode: *mode,
+                                error: error.clone(),
+                            },
+                        )),
+                        _ => break,
+                    }
+                } else {
+                    pending.take()
+                };
+                if let Some(update) = update {
+                    let _ = bench.update(cx, |bench, cx| bench.apply(update, cx));
+                }
+            }
+        }
         update @ (Update::Chat(..) | Update::Terminal(..)) => {
             let latest: Vec<_> = (store.read(cx).windows.latest_first().into_iter())
                 .filter_map(|(_, entry)| entry.bench.upgrade())

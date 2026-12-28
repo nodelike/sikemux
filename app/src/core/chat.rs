@@ -1,6 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -15,25 +14,66 @@ use sikemux_linked::Linked;
 use sikemux_view::chat::ChatPage;
 use sikemux_view::layout::{At, OpenTab, PaneKind};
 use sikemux_wire::protocol::{ask, ChatAttachment, ChatMark, ErrorKind, PermissionMode};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 
 use super::target::CallError;
 use super::types::{ChatAsk, ChatAttached, ChatNews, NewChat, Update};
 
 const CHAT_NOT_RUNNING: &str = "This chat is not running";
-const MODE_WORKER_IDLE: Duration = Duration::from_secs(30);
+const MODE_SLOTS_PRUNE_AT: usize = 64;
 
 type ModeQueueKey = (Option<String>, String);
 type ModeSwitch = (PermissionMode, u64);
 
-/// Serializes and coalesces permission-mode switches per `(host, agent)` so rapid
-/// toggles never reorder on the wire and superseded intermediate clicks are skipped.
+#[derive(Default)]
+struct ModeState {
+    pending: Option<ModeSwitch>,
+    active: bool,
+}
+
+#[derive(Default)]
+pub(super) struct ModeBarrier {
+    state: Mutex<ModeState>,
+    settled: Notify,
+}
+
+impl ModeBarrier {
+    /// Waits until all permission-mode switches queued for this `(host, agent)` have settled.
+    pub(super) async fn wait_settled(&self) {
+        loop {
+            let notified = self.settled.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if !state.active && state.pending.is_none() {
+                    return;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active || state.pending.is_some()
+    }
+}
+
+/// Serializes and coalesces permission-mode switches per `(host, agent)` with a single-flight
+/// worker so rapid toggles never reorder or run concurrently, and dependent RPCs (`Prompt`,
+/// `Edit`, `Steer`, `Restart`) can barrier on settlement before hitting the wire.
 #[derive(Default)]
 pub(super) struct ModeQueues {
-    queues: HashMap<ModeQueueKey, mpsc::UnboundedSender<ModeSwitch>>,
+    slots: HashMap<ModeQueueKey, Arc<ModeBarrier>>,
 }
 
 impl ModeQueues {
+    pub(super) fn barrier(&self, host: Option<&str>, agent: &str) -> Option<Arc<ModeBarrier>> {
+        let key = (host.map(str::to_owned), agent.to_owned());
+        self.slots.get(&key).filter(|slot| slot.is_busy()).cloned()
+    }
+
     pub(super) fn enqueue_local(
         &mut self,
         client: Arc<CoreClient>,
@@ -42,29 +82,17 @@ impl ModeQueues {
         mode: PermissionMode,
         generation: u64,
     ) {
-        self.enqueue(
+        self.enqueue_with(
             None,
             agent.clone(),
             mode,
             generation,
-            move |mut rx| async move {
-                loop {
-                    let next = match tokio::time::timeout(MODE_WORKER_IDLE, rx.recv()).await {
-                        Ok(Some(item)) => Some(item),
-                        Ok(None) => None,
-                        Err(_) => {
-                            rx.close();
-                            rx.try_recv().ok()
-                        }
-                    };
-                    let Some((mut mode, mut generation)) = next else {
-                        break;
-                    };
-                    while let Ok(newer) = rx.try_recv() {
-                        mode = newer.0;
-                        generation = newer.1;
-                    }
-                    switch_mode(&client, agent.clone(), mode, generation, &updates).await;
+            move |mode, generation| {
+                let client = Arc::clone(&client);
+                let updates = updates.clone();
+                let agent = agent.clone();
+                async move {
+                    switch_mode(&client, agent, mode, generation, &updates).await;
                 }
             },
         );
@@ -79,40 +107,29 @@ impl ModeQueues {
         mode: PermissionMode,
         generation: u64,
     ) {
-        self.enqueue(
+        self.enqueue_with(
             Some(host.clone()),
             agent.clone(),
             mode,
             generation,
-            move |mut rx| async move {
-                loop {
-                    let next = match tokio::time::timeout(MODE_WORKER_IDLE, rx.recv()).await {
-                        Ok(Some(item)) => Some(item),
-                        Ok(None) => None,
-                        Err(_) => {
-                            rx.close();
-                            rx.try_recv().ok()
-                        }
-                    };
-                    let Some((mut mode, mut generation)) = next else {
-                        break;
-                    };
-                    while let Ok(newer) = rx.try_recv() {
-                        mode = newer.0;
-                        generation = newer.1;
-                    }
+            move |mode, generation| {
+                let linked = linked.clone();
+                let host = host.clone();
+                let updates = updates.clone();
+                let agent = agent.clone();
+                async move {
                     let client = match &linked {
                         Some(linked) => linked.client(&host).await.ok(),
                         None => None,
                     };
                     match client {
                         Some(client) => {
-                            switch_mode(&client, agent.clone(), mode, generation, &updates).await;
+                            switch_mode(&client, agent, mode, generation, &updates).await;
                         }
                         None => {
                             eprintln!("sikemux: {host}'s chats are out of reach");
                             let _ = updates.send(Update::Chat(
-                                agent.clone(),
+                                agent,
                                 ChatNews::ModeSettled {
                                     generation,
                                     mode,
@@ -126,27 +143,75 @@ impl ModeQueues {
         );
     }
 
-    fn enqueue<F, Fut>(
+    fn enqueue_with<F, Fut>(
         &mut self,
         host: Option<String>,
         agent: String,
         mode: PermissionMode,
         generation: u64,
-        spawn_worker: F,
+        run: F,
     ) where
-        F: FnOnce(mpsc::UnboundedReceiver<(PermissionMode, u64)>) -> Fut,
+        F: Fn(PermissionMode, u64) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
-        let key = (host, agent);
-        if let Some(tx) = self.queues.get(&key) {
-            if tx.send((mode, generation)).is_ok() {
-                return;
+        if self.slots.len() >= MODE_SLOTS_PRUNE_AT {
+            self.slots.retain(|_, slot| slot.is_busy());
+        }
+        let slot = self
+            .slots
+            .entry((host, agent))
+            .or_insert_with(|| Arc::new(ModeBarrier::default()))
+            .clone();
+        let should_spawn = {
+            let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.pending = Some((mode, generation));
+            if state.active {
+                false
+            } else {
+                state.active = true;
+                true
+            }
+        };
+        if !should_spawn {
+            return;
+        }
+        struct ActiveGuard {
+            slot: Arc<ModeBarrier>,
+            disarmed: bool,
+        }
+        impl Drop for ActiveGuard {
+            fn drop(&mut self) {
+                if !self.disarmed {
+                    let mut state = self.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.active = false;
+                    self.slot.settled.notify_waiters();
+                }
             }
         }
-        let (tx, rx) = mpsc::unbounded_channel();
-        let _ = tx.send((mode, generation));
-        self.queues.insert(key, tx);
-        tokio::spawn(spawn_worker(rx));
+        sikemux_base::runtime::spawn_task(async move {
+            let mut guard = ActiveGuard {
+                slot,
+                disarmed: false,
+            };
+            loop {
+                let next = {
+                    let mut state = guard.slot.state.lock().unwrap_or_else(|e| e.into_inner());
+                    match state.pending.take() {
+                        Some(item) => Some(item),
+                        None => {
+                            state.active = false;
+                            guard.disarmed = true;
+                            guard.slot.settled.notify_waiters();
+                            None
+                        }
+                    }
+                };
+                let Some((mode, generation)) = next else {
+                    break;
+                };
+                run(mode, generation).await;
+            }
+        });
     }
 }
 
@@ -164,20 +229,7 @@ pub(super) async fn switch_mode(
         })
         .await;
     let error = match switched {
-        Ok(()) => {
-            let _ = called::<call::UpdateAgent>(
-                client,
-                UpdateAgentParams::new(
-                    &agent,
-                    AgentPatch {
-                        permission_mode: Some(mode),
-                        ..AgentPatch::default()
-                    },
-                ),
-            )
-            .await;
-            None
-        }
+        Ok(()) => None,
         Err(error) if error.to_string().contains(CHAT_NOT_RUNNING) => called::<call::UpdateAgent>(
             client,
             UpdateAgentParams::new(
@@ -710,5 +762,116 @@ async fn attach(
 pub(super) fn report(what: &str, done: Result<(), ClientError>) {
     if let Err(error) = done {
         eprintln!("sikemux: the core refused to {what} a chat: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use sikemux_wire::protocol::PermissionMode;
+    use tokio::sync::Notify;
+
+    use super::ModeQueues;
+
+    #[tokio::test]
+    async fn mode_queues_single_flight_coalesces_and_barriers_prompt() {
+        let mut queues = ModeQueues::default();
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let executed = Arc::new(Mutex::new(Vec::<(PermissionMode, u64)>::new()));
+        let first_entered = Arc::new(Notify::new());
+        let release_first = Arc::new(Notify::new());
+
+        let make_runner = || {
+            let active = Arc::clone(&active);
+            let max_active = Arc::clone(&max_active);
+            let executed = Arc::clone(&executed);
+            let first_entered = Arc::clone(&first_entered);
+            let release_first = Arc::clone(&release_first);
+            move |mode: PermissionMode, generation: u64| {
+                let active = Arc::clone(&active);
+                let max_active = Arc::clone(&max_active);
+                let executed = Arc::clone(&executed);
+                let first_entered = Arc::clone(&first_entered);
+                let release_first = Arc::clone(&release_first);
+                async move {
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_active.fetch_max(now, Ordering::SeqCst);
+                    if generation == 1 {
+                        first_entered.notify_one();
+                        release_first.notified().await;
+                    } else {
+                        tokio::task::yield_now().await;
+                    }
+                    executed.lock().unwrap().push((mode, generation));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+        };
+
+        queues.enqueue_with(
+            None,
+            "agent-1".into(),
+            PermissionMode::Bypass,
+            1,
+            make_runner(),
+        );
+        first_entered.notified().await;
+
+        // Enqueue two rapid follow-ups while gen 1 is in flight; gen 2 (Auto) must coalesce into gen 3 (Safe).
+        queues.enqueue_with(
+            None,
+            "agent-1".into(),
+            PermissionMode::Auto,
+            2,
+            make_runner(),
+        );
+        queues.enqueue_with(
+            None,
+            "agent-1".into(),
+            PermissionMode::WorkspaceWrite,
+            3,
+            make_runner(),
+        );
+
+        // Prompt barrier must block until BOTH gen 1 and coalesced gen 3 have settled.
+        let barrier = queues
+            .barrier(None, "agent-1")
+            .expect("barrier must be active while mode switch is in flight");
+        let prompt_released = Arc::new(AtomicUsize::new(0));
+        let prompt_released_task = Arc::clone(&prompt_released);
+        let waiter = tokio::spawn(async move {
+            barrier.wait_settled().await;
+            prompt_released_task.store(1, Ordering::SeqCst);
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(
+            prompt_released.load(Ordering::SeqCst),
+            0,
+            "prompt must stay blocked behind pending mode switches"
+        );
+
+        release_first.notify_one();
+        waiter.await.expect("barrier waiter");
+        assert_eq!(prompt_released.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            max_active.load(Ordering::SeqCst),
+            1,
+            "at most one mode worker may run per (host, agent)"
+        );
+        assert_eq!(
+            *executed.lock().unwrap(),
+            vec![
+                (PermissionMode::Bypass, 1),
+                (PermissionMode::WorkspaceWrite, 3),
+            ],
+            "intermediate Auto switch must coalesce into final Safe switch before prompt releases"
+        );
+        assert!(
+            queues.barrier(None, "agent-1").is_none(),
+            "settled slot must not impose a barrier on subsequent prompts"
+        );
     }
 }

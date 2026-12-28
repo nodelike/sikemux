@@ -760,6 +760,21 @@ impl Backend for Acp {
             return Err("this agent cannot compact quietly".to_owned());
         }
         {
+            let turns = self.driver.turns.locked();
+            if !turns.native_compact {
+                return Err("this Antigravity version does not advertise /compact".to_owned());
+            }
+            if turns.unanswered > 0 || turns.unprompted {
+                return Err("the chat is working".to_owned());
+            }
+            if turns.compacting {
+                return Ok(());
+            }
+        }
+        if self.needs_antigravity_relaunch() {
+            self.relaunch(self.launch.permission_mode).await?;
+        }
+        {
             let mut turns = self.driver.turns.locked();
             if !turns.native_compact {
                 return Err("this Antigravity version does not advertise /compact".to_owned());
@@ -832,10 +847,14 @@ impl Backend for Acp {
 
     async fn set_permission_mode(&mut self, mode: PermissionMode) -> Result<(), String> {
         if self.driver.antigravity {
-            self.launch.permission_mode = mode;
-            if !self.needs_antigravity_relaunch() {
-                self.apply_approval_option(mode).await?;
+            if antigravity::launch_args(mode)
+                != antigravity::launch_args(self.launched_permission_mode)
+            {
+                self.launch.permission_mode = mode;
+                return Ok(());
             }
+            self.apply_approval_option(mode).await?;
+            self.launch.permission_mode = mode;
             return Ok(());
         }
         if let Some(mode_id) = permission_mode_id(&self.launch.provider, mode, &self.kept.setup)? {

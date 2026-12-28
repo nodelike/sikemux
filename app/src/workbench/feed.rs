@@ -101,8 +101,21 @@ impl Workbench {
         front.or(agents.first().copied()).cloned()
     }
 
+    fn clear_optimistic_modes(&mut self, cx: &mut Context<Self>) {
+        if self.chats.optimistic_modes.is_empty() {
+            return;
+        }
+        let agents: Vec<String> = self.chats.optimistic_modes.keys().cloned().collect();
+        self.chats.optimistic_modes.clear();
+        for agent in agents {
+            self.redraw_composer(&agent, cx);
+        }
+        self.parts.redraw_set(PartSet::AGENTS, cx);
+    }
+
     pub(crate) fn apply_connected(&mut self, version: String, first: bool, cx: &mut Context<Self>) {
         self.connection.connected(version);
+        self.chats.optimistic_modes.clear();
         if first && self.scope == crate::store::WindowScope::All {
             self.local_front.chosen_host = None;
         }
@@ -280,10 +293,12 @@ impl Workbench {
             }
             Update::Lost(reason) => {
                 self.connection.lose(reason);
+                self.clear_optimistic_modes(cx);
                 cx.notify();
             }
             Update::Stopped => {
                 self.connection.stop();
+                self.clear_optimistic_modes(cx);
                 cx.notify();
             }
             Update::Stuck(pid) => {

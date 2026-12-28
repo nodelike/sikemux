@@ -1060,7 +1060,7 @@ pub async fn run<B: Backend>(
                         }
                     }
                 } else if running.backend.supports_compact() {
-                    if let Err(error) = running.backend.compact().await {
+                    if let Err(error) = running.compact_backend().await {
                         running.chat.meter.compaction_failed();
                         eprintln!("sikemux core: an idle chat was not compacted: {error}");
                     }
@@ -1076,7 +1076,7 @@ pub async fn run<B: Backend>(
                     || !commands.is_empty()
                 {
                     running.chat.meter.compaction_failed();
-                } else if let Err(error) = running.backend.compact().await {
+                } else if let Err(error) = running.compact_backend().await {
                     running.chat.meter.compaction_failed();
                     eprintln!("sikemux core: an idle chat was not compacted: {error}");
                 }
@@ -1180,6 +1180,14 @@ impl<B: Backend> Running<'_, B> {
         rotation::readied(&self.chat, &session, note);
     }
 
+    async fn compact_backend(&mut self) -> Result<(), String> {
+        if self.backend.needs_permission_sync() {
+            self.backend.sync_permission_mode().await?;
+            self.chat.note_agent(self.backend.pid());
+        }
+        self.backend.compact().await
+    }
+
     /// Compacts an Antigravity chat that finished a turn at or past its cap while its
     /// prompt cache is still hot.
     async fn compact_over_cap(&mut self) {
@@ -1189,7 +1197,7 @@ impl<B: Backend> Running<'_, B> {
         if !cap::compact_over_cap(&core, &self.chat, sikemux_process::clock::epoch_ms()) {
             return;
         }
-        if let Err(error) = self.backend.compact().await {
+        if let Err(error) = self.compact_backend().await {
             self.chat.meter.compaction_failed();
             eprintln!("sikemux core: an Antigravity chat over cap was not compacted: {error}");
         }
@@ -1371,7 +1379,7 @@ impl<B: Backend> Running<'_, B> {
             return Summarise::Ready;
         }
         cap::summarising(&self.chat);
-        if let Err(error) = self.backend.compact().await {
+        if let Err(error) = self.compact_backend().await {
             eprintln!("sikemux core: the chat goes as it is, as it was not summarised: {error}");
             self.chat.meter.compaction_failed();
             return Summarise::Ready;
@@ -1514,17 +1522,21 @@ impl<B: Backend> Running<'_, B> {
                 }
             }
         }
-        if self.backend.needs_permission_sync() {
-            if let Err(error) = self.backend.sync_permission_mode().await {
-                self.chat.fail_turn(error_message(error));
-                return;
+        let prompt_res = if self.backend.needs_permission_sync() {
+            match self.backend.sync_permission_mode().await {
+                Ok(()) => {
+                    self.chat.note_agent(self.backend.pid());
+                    self.backend
+                        .prompt(self.state.turn, Prompt::from(&replay))
+                        .await
+                }
+                Err(error) => Err(error),
             }
-            self.chat.note_agent(self.backend.pid());
-        }
-        let prompt_res = self
-            .backend
-            .prompt(self.state.turn, Prompt::from(&replay))
-            .await;
+        } else {
+            self.backend
+                .prompt(self.state.turn, Prompt::from(&replay))
+                .await
+        };
         if let Some((old_rev, new_rev)) = pending_mem_rev {
             if prompt_res.is_ok() {
                 self.chat.set_seen_mem_rev(new_rev);

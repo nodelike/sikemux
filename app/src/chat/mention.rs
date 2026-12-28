@@ -701,10 +701,15 @@ impl Workbench {
                 Own::Fork => (saved.is_some() && head.is_some_and(|head| head.turned)).then(|| {
                     t!("Go on in a new chat that takes this one's words along").to_owned()
                 }),
-                Own::Yolo => yolo.map(|saved| match saved.permission_mode {
-                    PermissionMode::Bypass => t!("Ask before acting again").to_owned(),
-                    PermissionMode::WorkspaceWrite | PermissionMode::Auto => {
-                        t!("Act without asking").to_owned()
+                Own::Yolo => yolo.map(|saved| {
+                    match self
+                        .effective_permission_mode(agent)
+                        .unwrap_or(saved.permission_mode)
+                    {
+                        PermissionMode::Bypass => t!("Ask before acting again").to_owned(),
+                        PermissionMode::WorkspaceWrite | PermissionMode::Auto => {
+                            t!("Act without asking").to_owned()
+                        }
                     }
                 }),
             }?;
