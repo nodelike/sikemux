@@ -333,6 +333,7 @@ pub const PRESETS: &[Preset] = &[
         default_scopes: &[
             "https://www.googleapis.com/auth/gmail.readonly",
             "https://www.googleapis.com/auth/gmail.compose",
+            "https://www.googleapis.com/auth/gmail.modify",
             "https://www.googleapis.com/auth/userinfo.email",
         ],
     },
@@ -349,6 +350,7 @@ pub const PRESETS: &[Preset] = &[
         oauth_broker: Some("google"),
         default_scopes: &[
             "https://www.googleapis.com/auth/drive.file",
+            "https://www.googleapis.com/auth/drive.readonly",
             "https://www.googleapis.com/auth/userinfo.email",
         ],
     },
@@ -383,6 +385,7 @@ pub const PRESETS: &[Preset] = &[
         default_scopes: &[
             "https://www.googleapis.com/auth/documents",
             "https://www.googleapis.com/auth/drive.file",
+            "https://www.googleapis.com/auth/drive.readonly",
             "https://www.googleapis.com/auth/userinfo.email",
         ],
     },
@@ -400,6 +403,7 @@ pub const PRESETS: &[Preset] = &[
         default_scopes: &[
             "https://www.googleapis.com/auth/spreadsheets",
             "https://www.googleapis.com/auth/drive.file",
+            "https://www.googleapis.com/auth/drive.readonly",
             "https://www.googleapis.com/auth/userinfo.email",
         ],
     },
@@ -623,6 +627,7 @@ mod tests {
                 &[
                     "https://www.googleapis.com/auth/gmail.readonly",
                     "https://www.googleapis.com/auth/gmail.compose",
+                    "https://www.googleapis.com/auth/gmail.modify",
                     "https://www.googleapis.com/auth/userinfo.email",
                 ][..],
             ),
@@ -632,6 +637,7 @@ mod tests {
                 "https://drivemcp.googleapis.com/mcp/v1",
                 &[
                     "https://www.googleapis.com/auth/drive.file",
+                    "https://www.googleapis.com/auth/drive.readonly",
                     "https://www.googleapis.com/auth/userinfo.email",
                 ][..],
             ),
@@ -652,6 +658,7 @@ mod tests {
                 &[
                     "https://www.googleapis.com/auth/documents",
                     "https://www.googleapis.com/auth/drive.file",
+                    "https://www.googleapis.com/auth/drive.readonly",
                     "https://www.googleapis.com/auth/userinfo.email",
                 ][..],
             ),
@@ -662,6 +669,7 @@ mod tests {
                 &[
                     "https://www.googleapis.com/auth/spreadsheets",
                     "https://www.googleapis.com/auth/drive.file",
+                    "https://www.googleapis.com/auth/drive.readonly",
                     "https://www.googleapis.com/auth/userinfo.email",
                 ][..],
             ),
@@ -680,15 +688,23 @@ mod tests {
             );
         }
 
-        // Broad scopes must not appear in defaults.
+        // Broad unrestricted write/delete scopes must not appear in defaults.
         let gmail = by_id("mcp.gmail").unwrap();
-        assert!(!gmail
+        assert!(gmail
             .default_scopes
             .contains(&"https://www.googleapis.com/auth/gmail.modify"));
+        assert!(!gmail.default_scopes.contains(&"https://mail.google.com/"));
         let drive = by_id("mcp.google_drive").unwrap();
+        assert!(drive
+            .default_scopes
+            .contains(&"https://www.googleapis.com/auth/drive.readonly"));
         assert!(!drive
             .default_scopes
             .contains(&"https://www.googleapis.com/auth/drive"));
+        let sheets = by_id("mcp.google_sheets").unwrap();
+        assert!(sheets
+            .default_scopes
+            .contains(&"https://www.googleapis.com/auth/drive.readonly"));
         let cal = by_id("mcp.google_calendar").unwrap();
         assert!(!cal
             .default_scopes

@@ -17,7 +17,7 @@
     {"name": "memory", "description": "Persistent rules, knowledge, and decisions (memory_list first)."},
     {"name": "research", "description": "Save Topic Cards, ingest sources, read untrusted excerpts."},
     {"name": "trigger", "description": "Wake chat on timer, schedule+check, CI, process, agent, mail, webhook."},
-    {"name": "mail", "description": "Gmail/IMAP mail: read, draft, approval-gated send."},
+    {"name": "mail", "description": "Gmail/IMAP mail: read, attachments, draft, approval-gated send."},
     {"name": "vault", "description": "Encrypted secrets, TOTP, payments, docs (blind fill)."},
     {"name": "bug", "description": "Sikemux diagnostics; report only when asked."},
     {"name": "mod", "description": "Read or atomically edit project Mod collections with undo."},
@@ -1927,7 +1927,7 @@
       "name": "mail_message",
       "row": {"verb": "read", "kind": "read", "icon": "message", "target": ["message {messageId}"]},
       "method": "mail.message",
-      "description": "Read message.",
+      "description": "Read message and list attachment metadata.",
       "properties": {
         "account": {"type": "string", "maxLength": 128},
         "messageId": {"type": "string", "minLength": 1, "maxLength": 256}
@@ -1936,10 +1936,25 @@
       "gatewayOnly": true
     },
     {
+      "name": "mail_attachment",
+      "row": {"verb": "download", "kind": "read", "icon": "file", "target": ["{filename}", "attachment {attachmentId}"]},
+      "method": "mail.attachment",
+      "description": "Download an inbound message attachment into a sandboxed path (marks taint).",
+      "properties": {
+        "account": {"type": "string", "maxLength": 128},
+        "messageId": {"type": "string", "minLength": 1, "maxLength": 256},
+        "attachmentId": {"type": "string", "minLength": 1, "maxLength": 512},
+        "filename": {"type": "string", "maxLength": 256},
+        "destDir": {"type": "string", "maxLength": 512}
+      },
+      "required": ["messageId", "attachmentId"],
+      "gatewayOnly": true
+    },
+    {
       "name": "mail_draft",
       "row": {"verb": "draft", "kind": "edit", "icon": "message", "target": ["{subject}", "mail draft"]},
       "method": "mail.draft",
-      "description": "Save draft.",
+      "description": "Save draft (supports optional HTML and workspace attachments).",
       "properties": {
         "account": {"type": "string", "maxLength": 128},
         "draftId": {"type": "string", "maxLength": 256},
@@ -1960,8 +1975,15 @@
         },
         "subject": {"type": "string", "maxLength": 512},
         "body": {"type": "string", "maxLength": 65536},
+        "html": {"type": "string", "maxLength": 131072},
+        "attachments": {
+          "type": "array",
+          "maxItems": 10,
+          "items": {"type": "string", "minLength": 1, "maxLength": 1024}
+        },
         "threadId": {"type": "string", "maxLength": 256},
-        "inReplyTo": {"type": "string", "maxLength": 256}
+        "inReplyTo": {"type": "string", "maxLength": 256},
+        "references": {"type": "string", "maxLength": 1024}
       },
       "required": [],
       "gatewayOnly": true
@@ -1992,7 +2014,7 @@
       "name": "mail_send",
       "row": {"verb": "send", "kind": "edit", "icon": "message", "target": ["{subject}", "mail"]},
       "method": "mail.send",
-      "description": "Send (approval).",
+      "description": "Send (approval; supports optional HTML and workspace attachments).",
       "properties": {
         "account": {"type": "string", "maxLength": 128},
         "draftId": {"type": "string", "maxLength": 256},
@@ -2013,8 +2035,15 @@
         },
         "subject": {"type": "string", "maxLength": 512},
         "body": {"type": "string", "maxLength": 65536},
+        "html": {"type": "string", "maxLength": 131072},
+        "attachments": {
+          "type": "array",
+          "maxItems": 10,
+          "items": {"type": "string", "minLength": 1, "maxLength": 1024}
+        },
         "threadId": {"type": "string", "maxLength": 256},
-        "inReplyTo": {"type": "string", "maxLength": 256}
+        "inReplyTo": {"type": "string", "maxLength": 256},
+        "references": {"type": "string", "maxLength": 1024}
       },
       "required": [],
       "gatewayOnly": true

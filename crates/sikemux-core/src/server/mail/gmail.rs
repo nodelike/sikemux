@@ -10,7 +10,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::mime::{
-    build_rfc5322_message, normalize_message_id, AttachmentMeta, OutboundMessage, ParsedHeaders,
+    build_rfc5322_message, extract_filename_param, normalize_message_id, AttachmentMeta,
+    OutboundMessage, ParsedAttachment, ParsedHeaders,
 };
 use super::sanitize::{sanitize_html_to_text, sanitize_plain_text, strip_invisible_unicode};
 
@@ -36,6 +37,7 @@ pub(crate) struct GmailMessage {
     pub(crate) labels: Vec<String>,
     pub(crate) headers: ParsedHeaders,
     pub(crate) attachments: Vec<AttachmentMeta>,
+    pub(crate) inline_attachments: Vec<ParsedAttachment>,
 }
 
 #[derive(Clone, Debug)]
@@ -112,6 +114,8 @@ struct RawGmailMessage {
 #[serde(rename_all = "camelCase")]
 struct RawGmailPart {
     #[serde(default)]
+    part_id: String,
+    #[serde(default)]
     mime_type: String,
     #[serde(default)]
     filename: String,
@@ -132,6 +136,8 @@ struct RawGmailHeader {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawGmailBody {
+    #[serde(default)]
+    attachment_id: Option<String>,
     #[serde(default)]
     size: usize,
     #[serde(default)]
@@ -268,6 +274,7 @@ pub(crate) async fn get_message(
     message_id: &str,
     format: &str,
 ) -> Result<GmailMessage, String> {
+    validate_gmail_path_segment("messageId", message_id)?;
     let resp = client
         .get(format!("{GMAIL_API_BASE}/messages/{message_id}"))
         .bearer_auth(token)
@@ -278,6 +285,61 @@ pub(crate) async fn get_message(
     let resp = check_status(resp, "Gmail messages.get").await?;
     let raw: RawGmailMessage = read_json(resp, "Gmail message").await?;
     Ok(convert_gmail_message(raw))
+}
+
+pub(crate) async fn get_attachment(
+    client: &reqwest::Client,
+    token: &str,
+    message_id: &str,
+    attachment_id: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    validate_gmail_path_segment("messageId", message_id)?;
+    validate_gmail_path_segment("attachmentId", attachment_id)?;
+    let resp = client
+        .get(format!(
+            "{GMAIL_API_BASE}/messages/{message_id}/attachments/{attachment_id}"
+        ))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|error| format!("Gmail messages.attachments.get failed: {error}"))?;
+    let resp = check_status(resp, "Gmail messages.attachments.get").await?;
+    let body: RawGmailBody = read_json(resp, "Gmail attachment").await?;
+    if body.size > max_bytes {
+        return Err(format!(
+            "attachment exceeds maximum allowed download size ({} > {max_bytes} bytes)",
+            body.size
+        ));
+    }
+    let raw_data = body
+        .data
+        .as_deref()
+        .ok_or_else(|| "Gmail attachment response contained no data".to_owned())?;
+    let decoded = decode_gmail_base64_bytes(raw_data)
+        .ok_or_else(|| "Gmail attachment base64 decode failed".to_owned())?;
+    if decoded.len() > max_bytes {
+        return Err(format!(
+            "attachment exceeds maximum allowed download size ({} > {max_bytes} bytes)",
+            decoded.len()
+        ));
+    }
+    Ok(decoded)
+}
+
+fn validate_gmail_path_segment(field: &str, segment: &str) -> Result<(), String> {
+    let trimmed = segment.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains("..")
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(format!("invalid `{field}` value"));
+    }
+    Ok(())
 }
 
 pub(crate) async fn get_thread(
@@ -443,6 +505,7 @@ fn convert_gmail_message(raw: RawGmailMessage) -> GmailMessage {
     let mut plain_parts = Vec::new();
     let mut html_parts = Vec::new();
     let mut attachments = Vec::new();
+    let mut inline_attachments = Vec::new();
 
     if let Some(payload) = raw.payload {
         for h in &payload.headers {
@@ -453,6 +516,7 @@ fn convert_gmail_message(raw: RawGmailMessage) -> GmailMessage {
             &mut plain_parts,
             &mut html_parts,
             &mut attachments,
+            &mut inline_attachments,
             0,
         );
     }
@@ -479,7 +543,15 @@ fn convert_gmail_message(raw: RawGmailMessage) -> GmailMessage {
         labels: raw.label_ids,
         headers,
         attachments,
+        inline_attachments,
     }
+}
+
+#[cfg(test)]
+pub(crate) fn parse_gmail_message_json(value: Value) -> Result<GmailMessage, String> {
+    let raw: RawGmailMessage =
+        serde_json::from_value(value).map_err(|e| format!("decode raw gmail message: {e}"))?;
+    Ok(convert_gmail_message(raw))
 }
 
 fn collect_gmail_parts(
@@ -487,20 +559,73 @@ fn collect_gmail_parts(
     plain_parts: &mut Vec<String>,
     html_parts: &mut Vec<String>,
     attachments: &mut Vec<AttachmentMeta>,
+    inline_attachments: &mut Vec<ParsedAttachment>,
     depth: usize,
 ) {
     if depth > 8 {
         return;
     }
     let mime = part.mime_type.to_ascii_lowercase();
-    if !part.filename.is_empty() && mime != "text/plain" && mime != "text/html" {
-        attachments.push(AttachmentMeta {
-            filename: strip_invisible_unicode(&part.filename),
-            content_type: mime,
-            size_bytes: part.body.as_ref().map_or(0, |b| b.size),
-        });
+    let attachment_id = part
+        .body
+        .as_ref()
+        .and_then(|b| b.attachment_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let disp_header = part
+        .headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case("Content-Disposition"))
+        .map(|h| h.value.as_str())
+        .unwrap_or("");
+    let is_attachment_disp = disp_header
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("attachment");
+    let has_filename =
+        !part.filename.trim().is_empty() || extract_filename_param(disp_header).is_some();
+
+    let is_attachment = attachment_id.is_some()
+        || is_attachment_disp
+        || (has_filename && mime != "text/plain" && mime != "text/html");
+
+    if is_attachment {
+        let raw_name = if !part.filename.trim().is_empty() {
+            part.filename.clone()
+        } else {
+            extract_filename_param(disp_header).unwrap_or_else(|| "attachment".to_owned())
+        };
+        let filename = strip_invisible_unicode(&raw_name);
+        let id = match attachment_id {
+            Some(aid) => aid.to_owned(),
+            None if !part.part_id.trim().is_empty() => format!("part-{}", part.part_id.trim()),
+            None => format!("att-{}", attachments.len() + 1),
+        };
+        let inline_bytes = part
+            .body
+            .as_ref()
+            .and_then(|b| b.data.as_deref())
+            .and_then(decode_gmail_base64_bytes);
+        let size = inline_bytes
+            .as_ref()
+            .map_or_else(|| part.body.as_ref().map_or(0, |b| b.size), Vec::len);
+        let meta = AttachmentMeta {
+            id,
+            filename,
+            mime_type: if mime.is_empty() {
+                "application/octet-stream".to_owned()
+            } else {
+                mime
+            },
+            size,
+        };
+        attachments.push(meta.clone());
+        if let Some(data) = inline_bytes {
+            inline_attachments.push(ParsedAttachment { meta, data });
+        }
         return;
     }
+
     if let Some(data) = part.body.as_ref().and_then(|b| b.data.as_deref()) {
         if let Some(decoded) = decode_gmail_base64(data) {
             if mime == "text/html" {
@@ -511,15 +636,26 @@ fn collect_gmail_parts(
         }
     }
     for child in &part.parts {
-        collect_gmail_parts(child, plain_parts, html_parts, attachments, depth + 1);
+        collect_gmail_parts(
+            child,
+            plain_parts,
+            html_parts,
+            attachments,
+            inline_attachments,
+            depth + 1,
+        );
     }
 }
 
-fn decode_gmail_base64(raw: &str) -> Option<String> {
+fn decode_gmail_base64_bytes(raw: &str) -> Option<Vec<u8>> {
     let compact: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    let bytes = URL_SAFE_NO_PAD
+    URL_SAFE_NO_PAD
         .decode(compact.as_bytes())
         .or_else(|_| BASE64_STANDARD.decode(compact.as_bytes()))
-        .ok()?;
+        .ok()
+}
+
+fn decode_gmail_base64(raw: &str) -> Option<String> {
+    let bytes = decode_gmail_base64_bytes(raw)?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }

@@ -804,6 +804,11 @@ pub(crate) fn propose_mail_send(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let html = arguments
+        .get("html")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let format_list = |key: &str| -> Option<String> {
         match arguments.get(key) {
             Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
@@ -830,16 +835,48 @@ pub(crate) fn propose_mail_send(
     if let Some(cc) = format_list("cc") {
         lines.push(format!("Cc: {}", crate::text::clipped(&cc, 160)));
     }
+    if let Some(bcc) = format_list("bcc") {
+        lines.push(format!("Bcc: {}", crate::text::clipped(&bcc, 160)));
+    }
     if let Some(subj) = subject {
         lines.push(format!(
             "Subject: {}",
             crate::text::clipped(&crate::text::one_line(subj), 160)
         ));
     }
+    if let Some(Value::Array(atts)) = arguments.get("attachments") {
+        let names: Vec<String> = atts
+            .iter()
+            .filter_map(|item| {
+                let raw = item
+                    .as_str()
+                    .or_else(|| item.get("filename").and_then(Value::as_str))
+                    .or_else(|| item.get("path").and_then(Value::as_str))?;
+                let base = std::path::Path::new(raw)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(raw);
+                (!base.is_empty()).then(|| base.to_owned())
+            })
+            .collect();
+        if !names.is_empty() {
+            lines.push(format!(
+                "Attachments ({}): {}",
+                names.len(),
+                crate::text::clipped(&names.join(", "), 160)
+            ));
+        }
+    }
     if let Some(text) = body {
         lines.push(format!(
             "\n{}",
             crate::text::clipped(&crate::text::one_line(text), 260)
+        ));
+    } else if let Some(html_body) = html {
+        let fallback = super::mail::sanitize::sanitize_html_to_text(html_body);
+        lines.push(format!(
+            "\n[HTML] {}",
+            crate::text::clipped(&crate::text::one_line(&fallback), 250)
         ));
     }
 
@@ -1788,7 +1825,11 @@ pub(crate) async fn settle(
             let done = if plugin == "mail" && method == "mail.send" {
                 as_caller(
                     held.caller.clone(),
-                    super::mail::execute_approved_send(core, &held.arguments),
+                    super::mail::execute_approved_send(
+                        core,
+                        approval.agent_id.as_deref(),
+                        &held.arguments,
+                    ),
                 )
                 .await?
             } else if plugin == "external_request" && method == "request.create" {

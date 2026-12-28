@@ -457,6 +457,7 @@ fn is_non_evidence_tool_name(norm: &str, params: Option<&Value>) -> bool {
         | "mail.search"
         | "mail.thread"
         | "mail.message"
+        | "mail.attachment"
         | "workspace.inspect"
         | "events.wait"
         | "browser.wait"

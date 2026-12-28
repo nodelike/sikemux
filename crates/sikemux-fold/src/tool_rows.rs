@@ -1142,6 +1142,17 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
         },
     ),
     (
+        "mail_attachment",
+        Spec {
+            verb: "download",
+            kind: "read",
+            icon: "file",
+            target: &["{filename}", "attachment {attachmentId}"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
         "mail_draft",
         Spec {
             verb: "draft",

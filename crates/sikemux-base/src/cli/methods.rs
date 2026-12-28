@@ -106,6 +106,7 @@ pub const HARNESS_METHODS: &[&str] = &[
     "mail.search",
     "mail.thread",
     "mail.message",
+    "mail.attachment",
     "mail.draft",
     "mail.label",
     "mail.send",

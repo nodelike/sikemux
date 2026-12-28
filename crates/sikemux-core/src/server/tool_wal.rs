@@ -621,6 +621,7 @@ pub(crate) fn is_side_effecting_tool(core: Option<&Core>, method: &str, params: 
         | "mail.search"
         | "mail.thread"
         | "mail.message"
+        | "mail.attachment"
         | "project.offered"
         | "project.list"
         | "project.plan"
