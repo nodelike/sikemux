@@ -21,8 +21,12 @@ const HARNESS_TAGS: [&str; 8] = [
     "command-args",
 ];
 
-const LETTER_TAGS: [&str; 2] = ["agent-message", "question-answer"];
-const ENVELOPE_MARKERS: [&str; 6] = [
+/// A teammate's agent writing to one of the person's, from another host.
+const EXTERNAL_TAG: &str = "external-agent-message";
+const LETTER_TAGS: [&str; 3] = ["agent-message", "question-answer", EXTERNAL_TAG];
+const ENVELOPE_MARKERS: [&str; 8] = [
+    "<external-agent-message ",
+    "</external-agent-message>",
     "<agent-message ",
     "</agent-message>",
     "<question-answer ",
@@ -204,6 +208,19 @@ pub(super) fn agent_letters(text: &str) -> Option<Vec<AgentLetter>> {
                 attachments,
                 tree: None,
                 question_tree,
+                trigger: None,
+            }
+        } else if tag == EXTERNAL_TAG {
+            AgentLetter {
+                kind: LetterKind::Message,
+                name: format!("{} ({})", attribute("agent"), attribute("person")),
+                agent_id: String::new(),
+                cli: String::new(),
+                question: String::new(),
+                tree: Some(super::send::read(&body)),
+                question_tree: None,
+                text: body,
+                attachments: Vec::new(),
                 trigger: None,
             }
         } else {

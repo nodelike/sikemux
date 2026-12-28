@@ -1012,6 +1012,10 @@ pub(crate) fn unknown_agent_pill(
     let face = chip_face(format!("@{name}").into(), None, false, mark, cx)
         .flex_none()
         .text_size(theme::ui_text(size));
+    // A teammate's agent lives on their host, so there is no chat here to open.
+    if id.is_empty() {
+        return face.into_any_element();
+    }
     opens_agent(
         face,
         id,

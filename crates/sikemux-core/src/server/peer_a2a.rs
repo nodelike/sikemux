@@ -2461,7 +2461,9 @@ fn summarize_thread(
         peer_member: record.peer_member.clone(),
         peer_name: record.peer_name.clone(),
         project_scope: record.project_scope.clone(),
-        project_name: record.project_name.clone(),
+        project_name: Some(super::peer_send::project_key_and_name(core, &record.bound_folder).1)
+            .filter(|name| !name.is_empty())
+            .or_else(|| record.project_name.clone()),
         bound_folder: record.bound_folder.clone(),
         turns_seen: record.turns_seen,
         last_hop: record.last_hop,
