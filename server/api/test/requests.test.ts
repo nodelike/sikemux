@@ -620,4 +620,178 @@ describe("external magic approval links (/v1/requests)", () => {
       .executeTakeFirst();
     expect(gone).toBeUndefined();
   });
+
+  it("resets passcode failure count after lockout expires, supports non-ASCII upload downloads, carries upload caps across forwards, and serializes forward vs cascade revoke", async () => {
+    // 1. Passcode lockout expiry resets failure counter to 1 instead of re-locking immediately.
+    const lockedRes = await asHost(host, "/v1/requests", "POST", {
+      title: "Passcode lockout reset test",
+      passcode: "7788",
+      maxUploads: 0,
+    });
+    expect(lockedRes.status).toBe(201);
+    const lockedReq = await body(lockedRes, "ExternalRequestCreated");
+    expect(lockedReq.maxUploads).toBe(0);
+
+    // Exhaust 5 wrong attempts to trigger lockout (HTTP 429 on 5th).
+    for (let i = 0; i < 4; i++) {
+      expect(
+        (
+          await app.request(`/v1/requests/${lockedReq.token}`, {
+            headers: { "x-request-passcode": "0000" },
+          })
+        ).status,
+      ).toBe(403);
+    }
+    expect(
+      (
+        await app.request(`/v1/requests/${lockedReq.token}`, {
+          headers: { "x-request-passcode": "0000" },
+        })
+      ).status,
+    ).toBe(429);
+
+    // Even the correct passcode is rejected while locked.
+    expect(
+      (
+        await app.request(`/v1/requests/${lockedReq.token}`, {
+          headers: { "x-request-passcode": "7788" },
+        })
+      ).status,
+    ).toBe(429);
+
+    // Expire the lockout window in Postgres; a subsequent wrong attempt must get 403 (failures=1), NOT 429.
+    await database.db
+      .updateTable("external_requests")
+      .set({ passcode_locked_until: new Date(Date.now() - 1000) })
+      .where("id", "=", lockedReq.id)
+      .execute();
+
+    expect(
+      (
+        await app.request(`/v1/requests/${lockedReq.token}`, {
+          headers: { "x-request-passcode": "1111" },
+        })
+      ).status,
+    ).toBe(403);
+    const afterReset = await database.db
+      .selectFrom("external_requests")
+      .select(["passcode_failures", "passcode_locked_until"])
+      .where("id", "=", lockedReq.id)
+      .executeTakeFirstOrThrow();
+    expect(afterReset.passcode_failures).toBe(1);
+    expect(afterReset.passcode_locked_until).toBeNull();
+
+    // Correct passcode now unlocks cleanly and clears failures.
+    expect(
+      (
+        await app.request(`/v1/requests/${lockedReq.token}`, {
+          headers: { "x-request-passcode": "7788" },
+        })
+      ).status,
+    ).toBe(200);
+
+    // 2. Non-ASCII filename (macOS U+202F narrow no-break space + CJK) downloads cleanly without HTTP 500,
+    //    AND forwarding preserves upload_count so maxUploads cannot be multiplied across hops.
+    const uploadCapRes = await asHost(host, "/v1/requests", "POST", {
+      title: "Upload cap + Unicode filename test",
+      maxUploads: 1,
+      maxForwardDepth: 2,
+    });
+    expect(uploadCapRes.status).toBe(201);
+    const uploadCapReq = await body(uploadCapRes, "ExternalRequestCreated");
+
+    const fileBytes = Buffer.from("signed-pdf-bytes", "utf8");
+    const unicodeName = "Screenshot 2026-12-28 at 10.30\u202FAM 契約.png";
+    const upRes = await app.request(
+      `/v1/requests/${uploadCapReq.token}/respond`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          action: "upload",
+          upload: {
+            filename: unicodeName,
+            contentType: "image/png",
+            contentBase64: fileBytes.toString("base64"),
+          },
+        }),
+      },
+    );
+    expect(upRes.status).toBe(200);
+    const upResult = await body(upRes, "ExternalRequestRespondResult");
+    const uploadId = upResult.upload?.id;
+    expect(uploadId).toBeTruthy();
+
+    const dlRes = await asHost(
+      host,
+      `/v1/requests/${uploadCapReq.id}/uploads/${uploadId ?? ""}`,
+      "GET",
+    );
+    expect(dlRes.status).toBe(200);
+    const disposition = dlRes.headers.get("content-disposition") ?? "";
+    expect(disposition).toContain('attachment; filename="');
+    expect(disposition).toContain(
+      `filename*=UTF-8''${encodeURIComponent(unicodeName)}`,
+    );
+    expect(Buffer.from(await dlRes.arrayBuffer()).toString("utf8")).toBe(
+      "signed-pdf-bytes",
+    );
+
+    // Forward after hitting maxUploads=1 -> child inherits upload_count=1 and cannot upload more.
+    const fwdRes = await app.request(
+      `/v1/requests/${uploadCapReq.token}/forward`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ recipientLabel: "Second Reviewer" }),
+      },
+    );
+    expect(fwdRes.status).toBe(201);
+    const fwd = await body(fwdRes, "ExternalRequestForwardResult");
+    const childViewRes = await app.request(`/v1/requests/${fwd.token}`);
+    expect(childViewRes.status).toBe(200);
+    const childView = await body(childViewRes, "ExternalRequestView");
+    expect(childView.remainingUploads).toBe(0);
+
+    const extraUpRes = await app.request(`/v1/requests/${fwd.token}/respond`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        action: "upload",
+        upload: {
+          filename: "extra.txt",
+          contentType: "text/plain",
+          contentBase64: Buffer.from("nope").toString("base64"),
+        },
+      }),
+    });
+    expect(extraUpRes.status).toBe(409);
+
+    // 3. Concurrent forward + cascade revoke serialized on root_request_id: zero orphaned active children.
+    const raceRes = await asHost(host, "/v1/requests", "POST", {
+      title: "Forward vs cascade revoke race",
+      maxForwardDepth: 2,
+    });
+    const raceReq = await body(raceRes, "ExternalRequestCreated");
+    const [raceFwd, raceRevoke] = await Promise.all([
+      app.request(`/v1/requests/${raceReq.token}/forward`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ recipientLabel: "Concurrent Delegate" }),
+      }),
+      asHost(host, `/v1/requests/${raceReq.id}/revoke`, "POST", {
+        cascade: true,
+      }),
+    ]);
+    expect(raceRevoke.status).toBe(200);
+    expect([201, 410]).toContain(raceFwd.status);
+
+    const activeInChain = await database.db
+      .selectFrom("external_requests")
+      .select(["id", "status", "revoked_at"])
+      .where("root_request_id", "=", raceReq.id)
+      .where("revoked_at", "is", null)
+      .execute();
+    expect(activeInChain).toHaveLength(0);
+  });
 });

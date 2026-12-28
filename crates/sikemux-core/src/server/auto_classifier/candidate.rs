@@ -885,6 +885,8 @@ fn is_secret_field_name(key: &str) -> bool {
     [
         "password",
         "passcode",
+        "pagekey",
+        "page_key",
         "passwd",
         "secret",
         "token",

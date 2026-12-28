@@ -125,6 +125,9 @@ struct Trigger {
     set: Option<Learned>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     held: Vec<FiredRequest>,
+    /// Pre-sanitized callback prompts held while a chat is closed (e.g. external magic approval links).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    held_prompts: Vec<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
     dropped: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

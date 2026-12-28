@@ -1238,7 +1238,7 @@ export const schema = {
           maxLength: 64,
         },
         maxUploadBytes: { type: "integer", minimum: 1024, maximum: 10485760 },
-        maxUploads: { type: "integer", minimum: 1, maximum: 20 },
+        maxUploads: { type: "integer", minimum: 0, maximum: 20 },
         maxForwardDepth: { type: "integer", minimum: 0, maximum: 5 },
         hookId: {
           description:

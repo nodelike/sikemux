@@ -120,10 +120,22 @@ export function externalRequestRoutes({
           return new Response(null, { status: 499 });
         }
         if (!stream) throw notFound("That uploaded file is no longer stored.");
-        const safeFilename = upload.filename.replace(/["\\\r\n]/g, "_");
+        let asciiFilename = "";
+        for (const ch of upload.filename) {
+          const code = ch.charCodeAt(0);
+          asciiFilename +=
+            code >= 0x20 && code <= 0x7e && ch !== '"' && ch !== "\\"
+              ? ch
+              : "_";
+        }
+        asciiFilename = asciiFilename.trim() || "attachment";
+        const encodedFilename = encodeURIComponent(upload.filename).replace(
+          /[!'()*]/g,
+          (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+        );
         return c.body(stream, 200, {
           "content-type": "application/octet-stream",
-          "content-disposition": `attachment; filename="${safeFilename}"`,
+          "content-disposition": `attachment; filename="${asciiFilename}"; filename*=UTF-8''${encodedFilename}`,
           "x-content-type-options": "nosniff",
           "content-security-policy": "sandbox; default-src 'none'",
           "cache-control": "private, no-store",

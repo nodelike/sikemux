@@ -1342,6 +1342,7 @@ fn synthetic_trigger(delivery: &TriggerDelivery, spec: &SealedTriggerSpec) -> Tr
         stopped: None,
         set: None,
         held: Vec::new(),
+        held_prompts: Vec::new(),
         dropped: 0,
         from_github: false,
         timezone: None,

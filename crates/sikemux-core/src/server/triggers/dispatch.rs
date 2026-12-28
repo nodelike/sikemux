@@ -84,18 +84,30 @@ pub(crate) fn resume(core: &Arc<Core>) {
             trigger.paused = None;
             let dropped = std::mem::take(&mut trigger.dropped);
             let requests = std::mem::take(&mut trigger.held);
-            held.extend(
-                requests
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, request)| Firing {
-                        trigger: trigger.clone(),
-                        late: Some(Late::Held(if index == 0 { dropped } else { 0 })),
-                        last: false,
-                        request: Some(request),
-                        in_flight: None,
-                    }),
-            );
+            let sanitized_prompts = std::mem::take(&mut trigger.held_prompts);
+            let mut held_dropped = dropped;
+            held.extend(requests.into_iter().map(|request| {
+                let late_dropped = std::mem::take(&mut held_dropped);
+                Firing {
+                    trigger: trigger.clone(),
+                    late: Some(Late::Held(late_dropped)),
+                    last: false,
+                    request: Some(request),
+                    in_flight: None,
+                }
+            }));
+            held.extend(sanitized_prompts.into_iter().map(|sanitized_prompt| {
+                let late_dropped = std::mem::take(&mut held_dropped);
+                let mut firing_trigger = trigger.clone();
+                firing_trigger.prompt = sanitized_prompt;
+                Firing {
+                    trigger: firing_trigger,
+                    late: Some(Late::Held(late_dropped)),
+                    last: false,
+                    request: None,
+                    in_flight: None,
+                }
+            }));
             resumed.push(trigger.clone());
             if trigger.watch.is_some() {
                 return true;
@@ -810,6 +822,7 @@ pub(crate) fn kept_here(core: &Core, identity: &str, project_folder: &str, chief
                 stopped: item.stopped,
                 set: item.set,
                 held: Vec::new(),
+                held_prompts: Vec::new(),
                 dropped: 0,
                 from_github: item.from_github,
                 timezone: None,
@@ -934,6 +947,7 @@ mod tests {
             stopped: None,
             set: None,
             held: Vec::new(),
+            held_prompts: Vec::new(),
             dropped: 0,
             from_github: false,
             timezone: None,
