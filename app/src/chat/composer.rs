@@ -147,7 +147,7 @@ pub struct Composer {
     strip: Option<Strip>,
     ready: bool,
     running: bool,
-    steers: bool,
+    steers: Option<bool>,
     modes: Option<Modes>,
     pickers: Option<(Option<ConfigPicker>, Option<ConfigPicker>, Pick)>,
     /// The model menu, which before the chat starts also moves it to another agent or paying
@@ -226,7 +226,7 @@ impl Composer {
             strip: None,
             ready: false,
             running: false,
-            steers: true,
+            steers: Some(true),
             modes: None,
             pickers: None,
             model_menu: None,
@@ -333,9 +333,10 @@ impl Composer {
         self
     }
 
-    /// Sending while a turn runs steers into it, else it queues behind it.
-    pub fn steers(mut self, steers: bool) -> Self {
-        self.steers = steers;
+    /// Sending while a turn runs steers into it, else it queues behind it. With `None`, ⌘↵ does
+    /// the same as Return and Send says neither.
+    pub fn steers(mut self, steers: impl Into<Option<bool>>) -> Self {
+        self.steers = steers.into();
         self
     }
 
@@ -664,7 +665,7 @@ impl RenderOnce for Composer {
                     send(
                         stopping,
                         drafted,
-                        self.running.then_some(self.steers),
+                        self.steers.filter(|_| self.running),
                         (self.on_send, self.send_by_mouse),
                         self.on_stop,
                         job,

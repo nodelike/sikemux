@@ -769,7 +769,10 @@ pub(crate) fn band(
                     .truncate()
                     .text_color(t.warn)
                     .font_features(crate::theme::tabular())
-                    .child(t!("{count} need you", count = waiting)),
+                    .child(match waiting {
+                        1 => t!("1 needs you").to_owned(),
+                        _ => t!("{count} need you", count = waiting),
+                    }),
             )
         })
         .into_any_element()

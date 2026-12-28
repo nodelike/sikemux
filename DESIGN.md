@@ -176,7 +176,7 @@ made for other apps.
   when they hold something, so finite work wears none of that chrome.
 - A team thread (a teammate's agent and the person's working in a session of its own) opens as
   a desk tab, never in the chat on the left: their face and name, the project, one Work state
-  label and `Turn n of max` over that session's own chat, its asks, and a one-line steer box
+  label and `Turn n of max` over that session's own chat, its asks, and a steer box
   with Stop while it runs. Paused and escalated threads trade the box for one line saying to
   resume. The composer shows open threads as one quiet line in its strip, `Mina · running` or
   `3 team threads · 1 needs you` (warn ink only then), and opens the one that matters most.

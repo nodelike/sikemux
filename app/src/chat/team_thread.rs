@@ -2,8 +2,9 @@
 //! The desk pane shows that session's chat and steers it; the composer's pill says what is on.
 
 use std::cmp::Reverse;
+use std::rc::Rc;
 
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
@@ -16,6 +17,7 @@ use sikemux_calls::peer_a2a::{A2AThreadControlParams, A2AThreadReplyParams, A2AT
 use sikemux_view::peer_a2a::{A2AThreadAction, A2AThreadState, A2AThreadSummary};
 use sikemux_view::teammates::Teammate;
 
+use super::composer::{Act, Composer};
 use super::questions::{questions, Question};
 use super::Chat;
 use crate::agents::rows::AgentRow;
@@ -656,37 +658,28 @@ pub(crate) fn pane(
 
     let foot: AnyElement = match (thread.state, open) {
         (A2AThreadState::Active, Some(open)) => {
-            let sends = id.to_owned();
-            let stops = id.to_owned();
+            let act = |then: fn(&mut Workbench, &str, &mut Window, &mut Context<Workbench>)| {
+                let (this, id) = (cx.weak_entity(), id.to_owned());
+                Rc::new(move |window: &mut Window, cx: &mut App| {
+                    this.update(cx, |bench, cx| then(bench, &id, window, cx))
+                        .ok();
+                }) as Act
+            };
+            let composer = Composer::new(
+                &open.reply,
+                &open.provider,
+                "",
+                act(send),
+                act(|bench, id, _, cx| stop(bench, id, cx)),
+            )
+            .slim()
+            .full_width()
+            .running(thread.running)
+            .steers(None);
             div()
                 .flex_none()
-                .m(SPACE_3)
-                .pl(SPACE_3)
-                .pr(px(6.))
-                .py(px(5.))
-                .min_h(px(36.))
-                .flex()
-                .items_end()
-                .gap(px(6.))
-                .rounded(theme::radius_2())
-                .border(theme::border())
-                .border_color(t.line)
-                .bg(t.surface_composer)
-                .text_size(theme::ui_text(TEXT_SM))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Textarea::new(&open.reply).appearance(false)),
-                )
-                .when(thread.running, |foot| {
-                    foot.child(small(key("stop"), t!("Stop"), ui::Variant::Ghost, cx, {
-                        move |bench, _, cx| stop(bench, &stops, cx)
-                    }))
-                })
-                .child(small(key("send"), t!("Send"), ui::Variant::Primary, cx, {
-                    move |bench, window, cx| send(bench, &sends, window, cx)
-                }))
+                .pt(SPACE_3)
+                .child(composer)
                 .into_any_element()
         }
         (A2AThreadState::Active, None) => div().into_any_element(),
