@@ -2416,4 +2416,42 @@ async fn external_waits_strips_email_pii_urls_and_webhook_secret_tokens() {
     assert!(!w_jwt.label.contains("abc123"));
     assert!(!w_jwt.label.contains("<token>"));
     assert!(!w_jwt.label.contains("user:pass"));
+
+    // P1: Nested secret filter keys (`auth.header`, `header.x-api-key`, `set-cookie`),
+    // hyphenated secret suffixes (`webhook-key=...`, `client-password=...`), unsigned 3-part JWTs,
+    // 5-part JWEs, and dotted filter keys (`body.event`, `payload.type`) must never leak or become
+    // domains.
+    let mut nested_secret_hook = trigger(
+        9205,
+        json!({ "kind": "webhook", "url": "https://hooks.internal/nested" }),
+        json!({
+            "agentId": "worker-pii",
+            "title": "Partner callback webhook-key=topsecret.example client-password=hunter2.example eyJhbGciOiJub25lIn0.eyJzdWIiOiIxMjM0NTY3ODkwIn0. eyJhbGciOiJSU0EtT0FFUCIsImVuYyI6IkEyNTZHQ00ifQ.OKOawDo13gRp2ojaHV7LFpZcgV7T6DVZKTyKOMTYUmKoTCVJRgckCL9kiMT03JGe.48V1_ALb6US04U3b.5eym8TW_c8SuK0ltJ3rpYIzOeDQz7TALvtu6UG9oMo4vpzs9tX_EFShS8iB7j6jiSdiwkIr3ajwQzaBtQD_A.XFBoMYUZodetZdvTiFvSkQ",
+            "hookId": "h-nested"
+        }),
+    );
+    nested_secret_hook.external_request = None;
+    nested_secret_hook.webhook_filter = webhook_filter::WebhookFilter::parse(&json!({
+        "auth.header": "secret-auth.example",
+        "header.x-api-key": "secret-key.example",
+        "header.set-cookie": "session.example",
+        "body.event": "created",
+        "payload.type": "eyJhbGciOiJub25lIn0.eyJzdWIiOiIxMjM0NTY3ODkwIn0.",
+        "payload.jwe": "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..iv123456.ciphertext1234.tag12345"
+    }))
+    .unwrap();
+
+    core.triggers().state.locked().triggers = vec![nested_secret_hook];
+    let waits3 = external_waits(&core, &folder);
+    let w_nested = waits3.iter().find(|w| w.id == 9205).unwrap();
+    assert_eq!(w_nested.domain, None);
+    assert_eq!(w_nested.external_party.as_deref(), Some("Partner callback"));
+    assert!(!w_nested.label.contains("topsecret"));
+    assert!(!w_nested.label.contains("hunter2"));
+    assert!(!w_nested.label.contains("eyJ"));
+    assert!(!w_nested.label.contains("body.event"));
+    assert!(!w_nested.label.contains("payload.type"));
+    assert!(!w_nested.label.contains("secret-auth"));
+    assert!(!w_nested.label.contains("secret-key"));
+    assert!(!w_nested.label.contains("session.example"));
 }

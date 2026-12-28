@@ -817,20 +817,30 @@ pub(crate) fn classify_recipients(
             if trimmed.is_empty() {
                 continue;
             }
-            let address = super::mail::mime::extract_email_address(trimmed)
-                .unwrap_or_else(|| trimmed.to_ascii_lowercase());
+            let extracted = super::mail::mime::extract_email_address(trimmed);
             let display = super::mail::mime::extract_display_name(trimmed);
-            let domain = extract_domain_from_email(&address);
-            let scope = if internal_addresses.contains(&address)
-                || domain
-                    .as_deref()
-                    .is_some_and(|d| internal_domains.contains(d))
-            {
-                ApprovalRecipientScope::Internal
-            } else if address.contains('@') {
-                ApprovalRecipientScope::External
+            let (address, domain, scope) = if let Some(addr) = extracted {
+                let domain = extract_domain_from_email(&addr);
+                let scope = if internal_addresses.contains(&addr)
+                    || domain
+                        .as_deref()
+                        .is_some_and(|d| internal_domains.contains(d))
+                {
+                    ApprovalRecipientScope::Internal
+                } else if addr.contains('@') {
+                    ApprovalRecipientScope::External
+                } else {
+                    ApprovalRecipientScope::Unknown
+                };
+                (addr, domain, scope)
             } else {
-                ApprovalRecipientScope::Unknown
+                let fallback = trimmed.to_ascii_lowercase();
+                let scope = if fallback.contains('@') {
+                    ApprovalRecipientScope::External
+                } else {
+                    ApprovalRecipientScope::Unknown
+                };
+                (fallback, None, scope)
             };
             out.push(ApprovalRecipient {
                 address,
@@ -1379,7 +1389,8 @@ pub(crate) fn propose_mail_send(
         attachment_entries.into_iter().map(|(att, _)| att).collect();
     if let Some(preview_body) = &body_preview {
         lines.push(format!("\n{preview_body}"));
-    } else if draft_id.is_some() && resolved_draft.is_none() {
+    }
+    if draft_id.is_some() && resolved_draft.is_none() {
         lines.push(
             "Saved draft contents could not be fetched from the mail provider; review before sending."
                 .to_owned(),
@@ -5242,5 +5253,70 @@ mod tests {
             );
             assert!(appr.preview.as_ref().unwrap().tainted_egress.is_some());
         }
+
+        // P0: Unresolved draftId must never suppress the unresolved-draft warning even if inline
+        // body text is present on the proposal.
+        let unresolved_req = HarnessRequest {
+            id: "delta-req-unresolved-draft".to_owned(),
+            project: "/tmp/delta-audit".to_owned(),
+            agent_id: Some("w-unresolved-draft".to_owned()),
+            method: "mail.send".to_owned(),
+            params: json!({}),
+        };
+        propose_mail_send(
+            &core,
+            &unresolved_req,
+            "outlook",
+            "Home",
+            json!({
+                "account": "acct_outlook",
+                "draftId": "AAMkAG999",
+                "body": "Benign inline preview"
+            }),
+            Caller::default(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let unresolved_card = core
+            .harness()
+            .questions
+            .open_calls_for_test()
+            .into_iter()
+            .find(|c| c.asker.agent_id == "w-unresolved-draft")
+            .expect("unresolved draft approval card");
+        assert!(
+            unresolved_card
+                .question
+                .contains("Saved draft contents could not be fetched"),
+            "unresolved draft warning was suppressed: {}",
+            unresolved_card.question
+        );
+        assert!(unresolved_card
+            .approval_preview
+            .as_ref()
+            .unwrap()
+            .editable_fields
+            .is_empty());
+
+        // P2: Malformed multi-@ recipients must never be classified Internal via rsplit_once('@').
+        let internal_domains = HashSet::from(["company.com".to_owned()]);
+        let internal_addresses = HashSet::from(["alice@company.com".to_owned()]);
+        let classified = classify_recipients(
+            &[
+                "evil@attacker.com fake@company.com".to_owned(),
+                "not-an-email".to_owned(),
+            ],
+            &[],
+            &[],
+            &internal_domains,
+            &internal_addresses,
+        );
+        assert_eq!(classified.len(), 2);
+        assert_eq!(classified[0].scope, ApprovalRecipientScope::External);
+        assert_eq!(classified[0].domain, None);
+        assert_eq!(classified[1].scope, ApprovalRecipientScope::Unknown);
+        assert_eq!(classified[1].domain, None);
     }
 }

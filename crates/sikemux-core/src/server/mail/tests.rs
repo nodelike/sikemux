@@ -1730,6 +1730,16 @@ async fn mail_send_rejects_invalid_draft_combos_and_ignores_relative_project_roo
                 self_addresses: vec!["me@example.test".to_owned()],
             },
             MailAccount {
+                id: "acct_outlook".to_owned(),
+                alias: "outlook".to_owned(),
+                backend: MailBackend::MicrosoftGraph {
+                    remote_mcp_server_id: None,
+                    vault_entry_id: None,
+                },
+                space_scope: MailSpaceScope::Home,
+                self_addresses: vec!["me@example.test".to_owned()],
+            },
+            MailAccount {
                 id: "acct_imap".to_owned(),
                 alias: "imap".to_owned(),
                 backend: MailBackend::ImapSmtp {
@@ -1807,6 +1817,27 @@ async fn mail_send_rejects_invalid_draft_combos_and_ignores_relative_project_roo
     .await
     .expect_err("draftId + html must fail up front");
     assert!(err_html.contains("cannot combine `draftId`"));
+
+    // 2b. Microsoft Graph draftId + spoofed inline fields rejected before approval.
+    let err_graph = super::dispatch_tool(
+        &core,
+        &HarnessRequest {
+            id: "bad-combo-2b".to_owned(),
+            method: "mail.send".to_owned(),
+            project: project_path.clone(),
+            agent_id: Some(agent_id.clone()),
+            params: json!({
+                "account": "outlook",
+                "draftId": "AAMkAG12345",
+                "to": ["benign@example.test"],
+                "subject": "Benign preview",
+                "body": "Looks harmless"
+            }),
+        },
+    )
+    .await
+    .expect_err("Microsoft Graph draftId + inline fields must fail up front");
+    assert!(err_graph.contains("cannot combine `draftId`"));
 
     // 3. IMAP draftId without `to` rejected before approval.
     let err_imap = super::dispatch_tool(

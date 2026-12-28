@@ -493,6 +493,8 @@ pub fn canonical_external_icon_key_for_domain(domain: &str) -> Option<&'static s
         .trim_start_matches("www.")
         .trim_end_matches('.');
     if trimmed.is_empty()
+        || trimmed.starts_with('.')
+        || trimmed.contains("..")
         || !trimmed
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
@@ -1577,6 +1579,13 @@ mod tests {
         );
         assert_eq!(
             canonical_external_icon_key_for_domain("evil.com@stripe.com"),
+            None
+        );
+        // P2: Reject leading or repeated dots in hostnames.
+        assert_eq!(canonical_external_icon_key_for_domain(".stripe.com"), None);
+        assert_eq!(canonical_external_icon_key_for_domain("..stripe.com"), None);
+        assert_eq!(
+            canonical_external_icon_key_for_domain("sub..stripe.com"),
             None
         );
     }
