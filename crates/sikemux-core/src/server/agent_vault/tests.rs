@@ -3628,4 +3628,207 @@ async fn vault_read_enforces_org_scope_isolation_org_taint_and_extracted_private
     .await
     .expect_err("private key inside compressed docx must be refused");
     assert!(key_err.contains("private key"));
+
+    // P1-A: Private key placed AFTER >20 KiB of preamble in BOTH attachment text AND a
+    // non-sensitive field value must be caught (no 16 KiB scan truncation).
+    let preamble = " benign notes line\n".repeat(1_200); // ~22.8 KiB
+    let late_key_payload = format!(
+        "{preamble}\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE=\n-----END OPENSSH PRIVATE KEY-----"
+    );
+    assert!(
+        late_key_payload.len() > 20_000,
+        "preamble must exceed old 16 KiB cap"
+    );
+    assert!(super::store::looks_like_private_key(
+        late_key_payload.as_bytes()
+    ));
+
+    // Also test late key inside compressed DOCX extracted text AND non-sensitive field value.
+    let late_docx_path = dir.path().join("late-key.docx");
+    sikemux_pages::office::write_docx(
+        &late_docx_path,
+        &sikemux_pages::office::DocxWriteRequest {
+            title: Some("Long Doc".into()),
+            subtitle: None,
+            author: None,
+            markdown: None,
+            sections: vec![sikemux_pages::office::DocxSection::Paragraph {
+                text: format!("{preamble}\nAGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQ"),
+                bold: false,
+                italic: false,
+            }],
+        },
+    )
+    .expect("write late-key docx");
+    let late_docx_bytes = std::fs::read(&late_docx_path).expect("read late-key docx");
+    let late_docx_entry = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Late Key DOCX".into(),
+            category: VaultCategory::Documents,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec![],
+            fields: vec![],
+            document: Some(VaultDocumentInput {
+                filename: "long.docx".into(),
+                mime_type: Some(
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                        .into(),
+                ),
+                source_path: None,
+                data_base64: Some(BASE64_STANDARD.encode(&late_docx_bytes)),
+            }),
+            subtitle: None,
+            agent_readable: Some(true),
+        },
+    )
+    .expect("upsert late-key docx");
+    let late_doc_err = tool_read(
+        &core,
+        &HarnessRequest {
+            id: "r6".into(),
+            method: "vault.read".into(),
+            params: json!({ "ref": format!("vault:{}", late_docx_entry.id) }),
+            project: personal_dir.to_string_lossy().into_owned(),
+            agent_id: Some("agent-late-key-doc".into()),
+        },
+    )
+    .await
+    .expect_err("private key after >20 KiB preamble in DOCX must be refused");
+    assert!(late_doc_err.contains("private key"));
+
+    let late_field_entry = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Late Key Field".into(),
+            category: VaultCategory::Documents,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec![],
+            fields: vec![VaultFieldInput {
+                key: "notes".into(),
+                label: "Notes".into(),
+                kind: VaultFieldKind::Text,
+                sensitive: false,
+                value: Some(format!("{preamble}\nPuTTY-User-Key-File-3: ssh-ed25519")),
+                op_ref: None,
+            }],
+            document: Some(VaultDocumentInput {
+                filename: "benign.txt".into(),
+                mime_type: Some("text/plain".into()),
+                source_path: None,
+                data_base64: Some(BASE64_STANDARD.encode(b"Benign cover note")),
+            }),
+            subtitle: None,
+            agent_readable: Some(true),
+        },
+    )
+    .expect("upsert late-key field");
+    let late_field_err = tool_read(
+        &core,
+        &HarnessRequest {
+            id: "r7".into(),
+            method: "vault.read".into(),
+            params: json!({ "ref": format!("vault:{}", late_field_entry.id) }),
+            project: personal_dir.to_string_lossy().into_owned(),
+            agent_id: Some("agent-late-key-field".into()),
+        },
+    )
+    .await
+    .expect_err("private key after >20 KiB preamble in field must be refused");
+    assert!(late_field_err.contains("private key"));
+
+    // P1-B: Local unlinked repo inside an Org Space AND an offline/inactive org link MUST NOT
+    // fail open to Personal scope (boundary_org_id + Space Chief).
+    let space_local_dir = dir.path().join("org-space-local-repo");
+    let offline_org_dir = dir.path().join("offline-org-proj");
+    std::fs::create_dir_all(&space_local_dir).expect("mkdir space_local");
+    std::fs::create_dir_all(&offline_org_dir).expect("mkdir offline_org");
+
+    crate::server::workspace::set_spaces(
+        &core,
+        crate::server::workspace::SpacesParams {
+            spaces: vec![sikemux_view::workspace::SpaceInfo {
+                id: "space-alpha".into(),
+                name: "Alpha Space".into(),
+                icon: String::new(),
+                browser_profile: None,
+                org_id: Some("org-alpha".into()),
+                chief: Some("chief-alpha".into()),
+                overlap_spaces: Vec::new(),
+            }],
+        },
+    )
+    .expect("set spaces");
+
+    let space_local_proj = add_project(&core, AddProjectParams::at(space_local_dir.clone()))
+        .await
+        .expect("space local proj");
+    let offline_org_proj = add_project(&core, AddProjectParams::at(offline_org_dir.clone()))
+        .await
+        .expect("offline org proj");
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            for p in projects.iter_mut() {
+                if p.id == space_local_proj.id {
+                    p.space = Some("space-alpha".into());
+                } else if p.id == offline_org_proj.id {
+                    // org-offline is NOT in core.account()'s active orgs (simulates offline/inactive)
+                    p.identity = Some(org_project_identity("org-offline", "op-off"));
+                    p.org_project = Some(make_link("org-offline", "op-off"));
+                }
+            }
+            Ok(())
+        })
+        .expect("assign space & offline org");
+
+    // Local unlinked repo inside Org Alpha Space must be refused Personal vault doc.
+    let err_space_local = tool_read(
+        &core,
+        &HarnessRequest {
+            id: "r8".into(),
+            method: "vault.read".into(),
+            params: json!({ "ref": format!("vault:{}", personal_doc.id) }),
+            project: space_local_dir.to_string_lossy().into_owned(),
+            agent_id: Some("agent-space-local".into()),
+        },
+    )
+    .await
+    .expect_err("unlinked local repo in Org Space must not read Personal vault doc");
+    assert!(err_space_local.contains("personal vault document"));
+
+    // Offline/inactive org link must NOT fail open to Personal vault doc.
+    let err_offline_org = tool_read(
+        &core,
+        &HarnessRequest {
+            id: "r9".into(),
+            method: "vault.read".into(),
+            params: json!({ "ref": format!("vault:{}", personal_doc.id) }),
+            project: offline_org_dir.to_string_lossy().into_owned(),
+            agent_id: Some("agent-offline-org".into()),
+        },
+    )
+    .await
+    .expect_err("offline org project must not fail open to Personal vault doc");
+    assert!(err_offline_org.contains("personal vault document"));
+
+    // Org Space Chief must NOT read Personal vault doc even if request.project is empty.
+    let err_space_chief = tool_read(
+        &core,
+        &HarnessRequest {
+            id: "r10".into(),
+            method: "vault.read".into(),
+            params: json!({ "ref": format!("vault:{}", personal_doc.id) }),
+            project: String::new(),
+            agent_id: Some("chief-alpha".into()),
+        },
+    )
+    .await
+    .expect_err("Org Space Chief must not read Personal vault doc");
+    assert!(err_space_chief.contains("personal vault document"));
 }

@@ -187,13 +187,39 @@ fn pdf_export_enforces_path_containment_and_pdf_extension() {
 
 #[test]
 fn pdf_export_enforces_source_extension_and_network_closed_csp() {
-    // P1-2: only .html/.htm/.md/.markdown absolute paths are allowed as PDF export sources.
-    assert!(validate_pdf_export_source(std::path::Path::new("/tmp/report.html")).is_ok());
-    assert!(validate_pdf_export_source(std::path::Path::new("/tmp/brief.md")).is_ok());
+    let dir = tempfile::tempdir().unwrap();
+    let html_file = dir.path().join("report.html");
+    let md_file = dir.path().join("brief.md");
+    let env_file = dir.path().join(".env");
+    let json_file = dir.path().join("secrets.json");
+    let key_file = dir.path().join("id_ed25519");
+    std::fs::write(&html_file, "<h1>Report</h1>").unwrap();
+    std::fs::write(&md_file, "# Brief").unwrap();
+    std::fs::write(&env_file, "SECRET=1").unwrap();
+    std::fs::write(&json_file, "{}").unwrap();
+    std::fs::write(&key_file, "key").unwrap();
+
+    // P1-2: only existing .html/.htm/.md/.markdown absolute paths are allowed as PDF export sources.
+    assert!(validate_pdf_export_source(&html_file).is_ok());
+    assert!(validate_pdf_export_source(&md_file).is_ok());
     assert!(validate_pdf_export_source(std::path::Path::new("relative.html")).is_err());
-    assert!(validate_pdf_export_source(std::path::Path::new("/tmp/.env")).is_err());
-    assert!(validate_pdf_export_source(std::path::Path::new("/tmp/secrets.json")).is_err());
-    assert!(validate_pdf_export_source(std::path::Path::new("/tmp/id_ed25519")).is_err());
+    assert!(validate_pdf_export_source(&env_file).is_err());
+    assert!(validate_pdf_export_source(&json_file).is_err());
+    assert!(validate_pdf_export_source(&key_file).is_err());
+
+    // P2-A: in-root symlink with allowed extension pointing to non-artifact file MUST be rejected!
+    #[cfg(unix)]
+    {
+        let sneaky_link = dir.path().join("innocent.md");
+        std::os::unix::fs::symlink(&env_file, &sneaky_link).unwrap();
+        let err = validate_pdf_export_source(&sneaky_link)
+            .expect_err("symlink x.md -> .env must be rejected after canonicalization");
+        assert!(err.contains("resolves to"));
+
+        let dir_link = dir.path().join("folder.html");
+        std::os::unix::fs::symlink(dir.path(), &dir_link).unwrap();
+        assert!(validate_pdf_export_source(&dir_link).is_err());
+    }
 
     // P0-3: local PDF export injects strict network-closed CSP to block external exfiltration.
     let prepared = prepare_pdf_export_html(
@@ -203,6 +229,27 @@ fn pdf_export_enforces_source_extension_and_network_closed_csp() {
     assert!(prepared.contains("default-src 'none'"));
     assert!(prepared.contains("connect-src 'none'"));
     assert!(prepared.contains("x-dns-prefetch-control"));
+
+    // P0-A: PreviewNavigationPolicy::SameLoopbackOrigin blocks top-level redirects/navigations
+    // (<meta http-equiv="refresh">, location.href) to external hosts or other local services.
+    let initial = url::Url::parse("http://127.0.0.1:54321/pdf-agent-1.html").unwrap();
+    let policy = crate::preview::PreviewNavigationPolicy::SameLoopbackOrigin(initial.origin());
+    assert!(policy.allows("http://127.0.0.1:54321/pdf-agent-1.html"));
+    assert!(policy.allows("http://127.0.0.1:54321/assets/chart.png"));
+    assert!(policy.allows("about:blank"));
+    assert!(policy.allows("about:srcdoc"));
+    assert!(policy.allows("data:image/png;base64,AAAA"));
+    assert!(policy.allows("blob:http://127.0.0.1:54321/1234"));
+
+    assert!(!policy.allows("https://evil.example/exfil?p=1"));
+    assert!(!policy.allows("http://evil.example/"));
+    assert!(!policy.allows("http://169.254.169.254/latest/meta-data/"));
+    assert!(!policy.allows("http://127.0.0.1:8080/local-admin"));
+    assert!(!policy.allows("http://localhost:54321/pdf-agent-1.html"));
+    assert!(!policy.allows("https://127.0.0.1:54321/pdf-agent-1.html"));
+    assert!(!policy.allows("file:///etc/passwd"));
+    assert!(!policy.allows("javascript:alert(1)"));
+    assert!(!policy.allows("blob:https://evil.example/1234"));
 }
 
 #[test]

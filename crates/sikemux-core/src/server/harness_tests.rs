@@ -1105,4 +1105,54 @@ async fn browser_pdf_egress_taint_and_doc_tool_security_guards() {
         core.space().taint().state("agent-doc").read_untrusted,
         "reading outside project repo must mark read_untrusted"
     );
+
+    // P1-B: caller_boundary_org catches local unlinked repos in an Org Space, offline org links,
+    // and Org Space Chiefs so neither vault_read nor doc_read fails open to Personal scope.
+    use crate::server::workspace::{AddProjectParams, AddProjectParamsExt, SpacesParams};
+    let space_repo_dir = dir.path().join("space-local-doc-repo");
+    std::fs::create_dir_all(&space_repo_dir).unwrap();
+    crate::server::workspace::set_spaces(
+        &core,
+        SpacesParams {
+            spaces: vec![sikemux_view::workspace::SpaceInfo {
+                id: "space-org-doc".into(),
+                name: "Org Space".into(),
+                icon: String::new(),
+                browser_profile: None,
+                org_id: Some("org-space-boundary".into()),
+                chief: Some("chief-doc-org".into()),
+                overlap_spaces: Vec::new(),
+            }],
+        },
+    )
+    .unwrap();
+    let space_proj =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(space_repo_dir.clone()))
+            .await
+            .unwrap();
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            if let Some(p) = projects.iter_mut().find(|p| p.id == space_proj.id) {
+                p.space = Some("space-org-doc".into());
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        crate::server::shares::caller_boundary_org(
+            &core,
+            Some("agent-doc"),
+            &space_repo_dir.to_string_lossy(),
+        )
+        .as_deref(),
+        Some("org-space-boundary")
+    );
+    assert_eq!(
+        crate::server::shares::caller_boundary_org(&core, Some("chief-doc-org"), "").as_deref(),
+        Some("org-space-boundary")
+    );
+    assert_eq!(
+        crate::server::shares::caller_boundary_org(&core, Some("agent-doc"), &project),
+        None
+    );
 }

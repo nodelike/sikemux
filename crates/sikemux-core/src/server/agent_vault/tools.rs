@@ -646,18 +646,16 @@ pub(crate) async fn tool_read_local(
         core.host_mode().forbid_personal_scope("vault")?;
     }
 
-    // Strict Space/Org isolation: Personal agents can only read Personal vault docs; Org A agents
-    // can only read Org A vault docs (never Personal or Org B).
-    let caller_org = crate::server::shares::project_org(core, Path::new(&request.project))
-        .or_else(|| {
-            request
-                .agent_id
-                .as_deref()
-                .and_then(|id| core.workspaces().agent(id))
-                .and_then(|agent| crate::server::shares::project_org(core, &agent.cwd))
-        })
-        .map(|org| crate::server::space::taint::canonical_org_key(&org))
-        .filter(|org| !org.is_empty());
+    // Strict Space/Org isolation via `caller_boundary_org` (`boundary_org_id` + Space Chief):
+    // Personal agents can only read Personal vault docs; Org A agents (including local unlinked
+    // repos in Org A's Space and temporarily offline org links) can only read Org A vault docs.
+    let caller_org = crate::server::shares::caller_boundary_org(
+        core,
+        request.agent_id.as_deref(),
+        &request.project,
+    )
+    .map(|org| crate::server::space::taint::canonical_org_key(&org))
+    .filter(|org| !org.is_empty());
 
     match &entry.scope {
         VaultScope::Personal => {

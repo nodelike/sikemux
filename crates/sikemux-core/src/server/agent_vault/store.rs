@@ -1217,13 +1217,20 @@ pub(crate) fn is_credential_or_payment_field(kind: VaultFieldKind) -> bool {
     )
 }
 
+fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 pub(crate) fn looks_like_private_key(bytes: &[u8]) -> bool {
-    let sample_len = bytes.len().min(16_384);
-    let sample =
-        String::from_utf8_lossy(bytes.get(..sample_len).unwrap_or_default()).to_ascii_uppercase();
-    (sample.contains("-----BEGIN ") && sample.contains("PRIVATE KEY"))
-        || sample.contains("PUTTY-USER-KEY-FILE")
-        || sample.contains("AGE-SECRET-KEY-")
+    (contains_ascii_case_insensitive(bytes, b"-----BEGIN ")
+        && contains_ascii_case_insensitive(bytes, b"PRIVATE KEY"))
+        || contains_ascii_case_insensitive(bytes, b"PUTTY-USER-KEY-FILE")
+        || contains_ascii_case_insensitive(bytes, b"AGE-SECRET-KEY-")
 }
 
 /// Enforces that `agent_readable` may only ever be enabled on non-secret Sikemux `Documents`
