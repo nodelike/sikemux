@@ -2848,3 +2848,70 @@ fn p1_4_wildcard_public_suffix_rejected_and_www_public_suffix_preserved() {
         Some("example.com")
     );
 }
+
+#[test]
+fn blind_fill_resolve_marks_personal_vault_taint_in_production_path() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core = test_core(Some(dir.path()));
+    let saved = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Billing Portal".into(),
+            category: VaultCategory::Secrets,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: Some(VaultDeliveryMode::BlindFill),
+            domains: vec!["billing.vendor.example".into()],
+            fields: vec![VaultFieldInput {
+                key: "password".into(),
+                label: "Password".into(),
+                kind: VaultFieldKind::Secret,
+                sensitive: true,
+                value: Some("super-secret-billing-pass".into()),
+                op_ref: None,
+            }],
+            document: None,
+            subtitle: None,
+        },
+    )
+    .expect("upsert billing portal");
+
+    assert!(
+        !core
+            .space()
+            .taint()
+            .state("agent-vault-taint")
+            .read_personal_vault,
+        "fresh agent must not start with read_personal_vault"
+    );
+
+    let rt = tokio::runtime::Runtime::new().expect("rt");
+    let resolved = rt
+        .block_on(resolve_for_browser(
+            &core,
+            VaultResolveBrowserParams {
+                agent_id: "agent-vault-taint".into(),
+                reference: format!("vault:{}.password", saved.id),
+                domain: "https://billing.vendor.example/login".into(),
+                tool: "browser.type".into(),
+                for_upload: false,
+            },
+        ))
+        .expect("blind fill on matching domain must succeed");
+    match resolved {
+        VaultResolvedBrowser::Text { value, .. } => {
+            assert_eq!(value, "super-secret-billing-pass");
+        }
+        other => panic!("expected Text resolution, got {other:?}"),
+    }
+
+    let snap = core.space().taint().state("agent-vault-taint");
+    assert!(
+        snap.read_personal_vault,
+        "resolve_for_browser must mark read_personal_vault on the session taint state"
+    );
+    assert!(snap
+        .private_sources
+        .contains(&format!("vault:{}", saved.id)));
+}

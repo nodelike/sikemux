@@ -1818,11 +1818,12 @@ pub(crate) fn check_browser_url_policy_with_vault(
 
         if taint.is_lethal_trifecta()
             && !url_matches_allowed_origins(taint, parsed.as_str())
-            && !crate::server::space::taint::is_vault_allowed_navigation_url(
-                parsed.as_str(),
-                vault_domains,
-                vault_secret_tokens,
-            )?
+            && ((taint.read_personal_vault && taint.read_untrusted)
+                || !crate::server::space::taint::is_vault_allowed_navigation_url(
+                    parsed.as_str(),
+                    vault_domains,
+                    vault_secret_tokens,
+                )?)
         {
             return Err(format!(
                 "Lethal-Trifecta guard: blocked script/browser egress to `{host}` after reading private and untrusted data"

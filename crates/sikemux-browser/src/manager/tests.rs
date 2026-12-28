@@ -101,8 +101,52 @@ fn a_page_cannot_move_itself_or_a_frame_onto_an_app_origin() {
         "file:///etc/passwd",
         "about:config",
         "javascript:alert(1)",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://metadata.google.internal/computeMetadata/v1/",
     ] {
         assert!(!loads(refused), "{refused} should be refused");
+    }
+}
+
+#[test]
+fn tab_redirect_policy_blocks_cross_origin_downgrade_ssrf_and_exfil_redirects() {
+    let policy = TabRedirectPolicy::from_internal_param(&serde_json::json!({
+        "httpsOnly": true,
+        "blockAllExternal": false,
+        "allowedHosts": ["billing.vendor.example"],
+        "blockPrivateIps": true,
+        "maxQueryOrFragmentLen": 256,
+    }))
+    .expect("valid redirect policy");
+
+    for allowed in [
+        "https://billing.vendor.example/invoices/123",
+        "https://www.billing.vendor.example/login",
+        "about:blank",
+        "about:srcdoc",
+    ] {
+        assert!(
+            policy.allows(&Url::parse(allowed).unwrap()),
+            "expected same-origin HTTPS redirect `{allowed}` to be allowed"
+        );
+    }
+
+    for blocked in [
+        "https://evil.example/steal",
+        "https://evil.billing.vendor.example/steal",
+        "http://billing.vendor.example/downgrade",
+        "https://billing.vendor.example:8443/alt-port",
+        "https://user:pass@billing.vendor.example/creds",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://10.0.0.1/internal",
+        "https://billing.vendor.example/oauth?redirect_uri=https://evil.example/steal",
+        &format!("https://billing.vendor.example/cb?data={}", "x".repeat(300)),
+        "data:text/html,<script>alert(1)</script>",
+    ] {
+        assert!(
+            !policy.allows(&Url::parse(blocked).unwrap()),
+            "expected redirect target `{blocked}` to be blocked"
+        );
     }
 }
 

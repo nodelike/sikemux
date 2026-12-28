@@ -1366,6 +1366,9 @@ pub(crate) fn read_source_window(
 
 /// Reads a source window strictly when the source belongs to one of `allowed_scopes`
 /// `(store_key, expected_org_id)`, preventing cross-project or personal source leakage.
+/// When `trusted_only` is true, raw `ExternalUntrusted` sources are rejected (used during
+/// same-org A2A consults).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn read_source_window_in_scopes(
     core: &Core,
     source_id: &str,
@@ -1374,14 +1377,22 @@ pub(crate) fn read_source_window_in_scopes(
     char_offset: Option<usize>,
     window_chars: usize,
     agent_id: Option<&str>,
+    trusted_only: bool,
 ) -> Result<Option<SourceWindow>, String> {
     let mut last_err = None;
     for (store_key, expected_org) in allowed_scopes {
         let belongs = {
             let db = core.memory().db.locked();
             match get_source_conn(db.connection(), source_id, expected_org.as_deref()) {
-                Ok(Some(rec)) => rec.summary.store_key == *store_key,
-                Ok(None) => false,
+                Ok(Some(rec)) if rec.summary.store_key == *store_key => {
+                    if trusted_only && rec.summary.trust_class.is_untrusted() {
+                        return Err(format!(
+                            "Blocked by external A2A ChatTaint sandbox: source `{source_id}` is marked ExternalUntrusted and cannot be read during external peer turns."
+                        ));
+                    }
+                    true
+                }
+                Ok(_) => false,
                 Err(err) => {
                     last_err = Some(err);
                     false

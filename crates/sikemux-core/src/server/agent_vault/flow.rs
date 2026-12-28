@@ -597,6 +597,9 @@ pub(crate) async fn resolve_for_browser(
             }
             result.map_err(CoreError::from)?
         };
+        core.space()
+            .taint()
+            .mark_private(real_agent_id, &format!("vault:{}", entry.id));
         core.changed(What::Read(Topic::Vault));
         return Ok(VaultResolvedBrowser::File {
             staged_path: staged.0.to_string_lossy().into_owned(),
@@ -691,6 +694,9 @@ pub(crate) async fn resolve_for_browser(
             VaultAuditStatus::Filled,
         );
     }
+    core.space()
+        .taint()
+        .mark_private(real_agent_id, &format!("vault:{}", entry.id));
     core.changed(What::Read(Topic::Vault));
 
     Ok(VaultResolvedBrowser::Text {
@@ -939,6 +945,9 @@ async fn resolve_credentials_for_browser(
             VaultAuditStatus::Filled,
         );
     }
+    core.space()
+        .taint()
+        .mark_private(agent_id, &format!("vault:{}", entry.id));
     core.changed(What::Read(Topic::Vault));
 
     Ok(VaultResolvedBrowser::Credentials {

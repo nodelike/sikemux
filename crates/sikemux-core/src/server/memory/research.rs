@@ -2020,6 +2020,7 @@ pub(crate) async fn tool_read_source(
                 input.char_offset,
                 window_chars,
                 Some(&agent),
+                true,
             )? {
                 Some(win) => Ok(json!({
                     "sourceId": win.source_id,

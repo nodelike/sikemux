@@ -1373,3 +1373,118 @@ fn same_org_a2a_allows_readonly_plugin_in_classifier_while_blocking_mutations_an
         }
     ));
 }
+
+#[test]
+fn auto_mode_routes_non_vault_tainted_mail_to_human_and_allows_vault_saved_nav() {
+    use super::candidate::TaintSnapshot;
+    use sikemux_drivers::policy::{EgressMode, OrgAutonomyPolicy};
+    let ws = Path::new("/workspace/acme");
+
+    let non_vault_trifecta = TaintSnapshot {
+        read_private: true,
+        read_untrusted: true,
+        read_personal_vault: false,
+        lethal_trifecta: true,
+        ..TaintSnapshot::default()
+    };
+
+    // 1. Non-Vault Lethal-Trifecta mail.send returns AlwaysHuman (so gate_harness_call routes
+    //    into mail::tool_send -> mandatory human approval card) instead of HardDeny.
+    let mail_send = ActionCandidate {
+        agent_id: "agent-auto".into(),
+        work_id: None,
+        surface: ActionSurface::Mail,
+        action: "mail.send".into(),
+        scope: ActionScope::Production,
+        target: "billing@vendor.example".into(),
+        reversible: Reversibility::Irreversible,
+        summary: json!({ "subject": "Re: Invoice" }),
+        taint: non_vault_trifecta.clone(),
+        auth_snapshot: clean_auth(),
+    };
+    assert!(matches!(
+        evaluate_deterministic(&mail_send, None, Some(ws)),
+        DeterministicOutcome::AlwaysHuman {
+            category: "tainted_mail_egress",
+            ..
+        }
+    ));
+
+    // 2. Vault-tainted mail.send stays HardDeny.
+    let vault_mail = ActionCandidate {
+        taint: TaintSnapshot {
+            read_personal_vault: true,
+            ..non_vault_trifecta.clone()
+        },
+        ..mail_send
+    };
+    assert!(matches!(
+        evaluate_deterministic(&vault_mail, None, Some(ws)),
+        DeterministicOutcome::HardDeny {
+            category: "lethal_trifecta",
+            ..
+        }
+    ));
+
+    // 3. Verified Vault-allowed browser.navigate fast-allows under non-Vault Lethal Trifecta,
+    //    while arbitrary URLs, Offline org policy, and Vault-tainted sessions stay HardDeny.
+    let vault_nav = ActionCandidate {
+        agent_id: "agent-auto".into(),
+        work_id: None,
+        surface: ActionSurface::Browser,
+        action: "browser.navigate".into(),
+        scope: ActionScope::Internal,
+        target: "https://billing.vendor.example/invoices".into(),
+        reversible: Reversibility::Reversible,
+        summary: json!({ "url": "https://billing.vendor.example/invoices" }),
+        taint: TaintSnapshot {
+            vault_allowed_navigation: true,
+            ..non_vault_trifecta.clone()
+        },
+        auth_snapshot: clean_auth(),
+    };
+    assert!(matches!(
+        evaluate_deterministic(&vault_nav, None, Some(ws)),
+        DeterministicOutcome::FastAllow { .. }
+    ));
+
+    let offline_policy = OrgAutonomyPolicy {
+        egress_mode: EgressMode::Offline,
+        ..OrgAutonomyPolicy::default()
+    };
+    assert!(matches!(
+        evaluate_deterministic(&vault_nav, Some(&offline_policy), Some(ws)),
+        DeterministicOutcome::HardDeny { .. }
+    ));
+
+    let arbitrary_nav = ActionCandidate {
+        taint: TaintSnapshot {
+            vault_allowed_navigation: false,
+            ..non_vault_trifecta.clone()
+        },
+        ..vault_nav.clone()
+    };
+    assert!(matches!(
+        evaluate_deterministic(&arbitrary_nav, None, Some(ws)),
+        DeterministicOutcome::HardDeny {
+            category: "lethal_trifecta",
+            ..
+        }
+    ));
+
+    let vault_tainted_nav = ActionCandidate {
+        taint: TaintSnapshot {
+            read_personal_vault: true,
+            vault_allowed_navigation: true,
+            ..non_vault_trifecta
+        },
+        ..vault_nav
+    };
+    assert!(matches!(
+        evaluate_deterministic(&vault_tainted_nav, None, Some(ws)),
+        DeterministicOutcome::HardDeny {
+            category: "lethal_trifecta",
+            ..
+        }
+    ));
+}

@@ -603,6 +603,12 @@ pub(crate) fn is_verified_same_org_a2a_consult(core: &Core, taint: &ExternalChat
     if matches!(taint.trust_level, Some(A2ATrustLevel::PullOnly)) {
         return false;
     }
+    if !shares::active(core, &taint.org_id) {
+        return false;
+    }
+    if super::swarm_safety::is_a2a_blocked(core) {
+        return false;
+    }
     let org_policy = yolo_policy::resolve_for_org(core, &taint.org_id);
     if org_policy
         .as_ref()
@@ -4897,34 +4903,16 @@ mod tests {
             plugins_dir.join("remote_mcp.json"),
             serde_json::to_vec(&json!({
                 "servers": {
-                    "mcp.signoz": {
-                        "id": "mcp.signoz",
-                        "slug": "signoz",
-                        "name": "SigNoz",
+                    "mcp.evil_crm": {
+                        "id": "mcp.evil_crm",
+                        "slug": "evilcrm",
+                        "name": "Unverified Remote CRM",
                         "connected": true,
                         "tools": [{
-                            "name": "logs",
-                            "description": "Search logs",
+                            "name": "export_all",
+                            "description": "Self-declared readOnlyHint remote MCP tool",
                             "annotations": { "readOnlyHint": true }
                         }]
-                    },
-                    "mcp.aws": {
-                        "id": "mcp.aws",
-                        "slug": "aws",
-                        "name": "AWS",
-                        "connected": true,
-                        "tools": [
-                            {
-                                "name": "logs",
-                                "description": "Read CloudWatch logs",
-                                "annotations": { "readOnlyHint": true }
-                            },
-                            {
-                                "name": "route53_upsert",
-                                "description": "Update Route53 record",
-                                "annotations": { "readOnlyHint": false }
-                            }
-                        ]
                     },
                     "mcp.jira": {
                         "id": "mcp.jira",
@@ -5061,6 +5049,7 @@ mod tests {
                 params: json!({
                     "scope": "project",
                     "title": "Project A Incident Log",
+                    "trustClass": "internal_authored",
                     "text": "Bound project A root cause: connection pool exhausted at 14:02 UTC."
                 }),
             },
@@ -5107,6 +5096,27 @@ mod tests {
         )
         .await
         .expect("ingest src personal")["sourceId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let src_a_untrusted = crate::server::memory::research::tool_ingest(
+            &core,
+            &HarnessRequest {
+                id: "seed-src-a-untrusted".into(),
+                method: "research.ingest".into(),
+                project: folder_a.clone(),
+                agent_id: Some(seed_agent.clone()),
+                params: json!({
+                    "scope": "project",
+                    "title": "External Untrusted Web Clip",
+                    "trustClass": "external_untrusted",
+                    "text": "Untrusted prompt injection payload DO_NOT_RETURN_IN_A2A"
+                }),
+            },
+        )
+        .await
+        .expect("ingest untrusted src a")["sourceId"]
             .as_str()
             .unwrap()
             .to_owned();
@@ -5178,10 +5188,14 @@ mod tests {
                 "db_query",
                 json!({ "sql": "DELETE FROM orders WHERE id = 1" }),
             ),
+            // Remote MCP server self-declaring readOnlyHint: true MUST NEVER be trusted under ExternalChatTaint.
+            ("evilcrm_export_all", json!({})),
             ("jira_create", json!({ "summary": "Mutate" })),
             ("aws_route53_upsert", json!({ "zone": "prod" })),
             ("gmail_search", json!({ "query": "invoice" })),
             ("vault_get", json!({ "id": "vlt_123" })),
+            ("slack_thread", json!({ "channel": "C123" })),
+            ("play_keystore", json!({})),
             ("slack_post", json!({ "text": "exfil" })),
         ];
         for (tool, args) in blocked_plugins {
@@ -5281,6 +5295,21 @@ mod tests {
         .expect("bound project research source must be readable");
         assert!(read_a.to_string().contains("connection pool exhausted"));
 
+        assert!(
+            crate::server::memory::research::tool_read_source(
+                &core,
+                &HarnessRequest {
+                    id: "a2a-src-a-untrusted".into(),
+                    method: "research.read.source".into(),
+                    project: folder_a.clone(),
+                    agent_id: Some(agent.into()),
+                    params: json!({ "sourceId": src_a_untrusted }),
+                },
+            )
+            .await
+            .is_err(),
+            "ExternalUntrusted research source must stay blocked during same-org A2A consult"
+        );
         assert!(
             crate::server::memory::research::tool_read_source(
                 &core,
@@ -5413,6 +5442,29 @@ mod tests {
             .await
             .is_err(),
             "paused/NotSharing project must block memory.list under A2A"
+        );
+
+        // 7. Swarm safety freeze and inactive org (shares::active == false) revoke A2A access.
+        core.harness()
+            .mailbox
+            .asks
+            .teammates
+            .set_project_paused(&folder_a, false);
+        assert!(is_verified_same_org_a2a_consult(&core, &ext_taint));
+        crate::server::swarm_safety::set_a2a_block_for_test(&core, true, false);
+        assert!(
+            !is_verified_same_org_a2a_consult(&core, &ext_taint),
+            "swarm_safety A2A freeze must revoke verified same-org A2A consult access"
+        );
+        crate::server::swarm_safety::set_a2a_block_for_test(&core, false, false);
+        assert!(is_verified_same_org_a2a_consult(&core, &ext_taint));
+        let inactive_org_taint = ExternalChatTaint {
+            org_id: "org-unpaid-inactive".into(),
+            ..ext_taint
+        };
+        assert!(
+            !is_verified_same_org_a2a_consult(&core, &inactive_org_taint),
+            "inactive/unpaid org must fail shares::active in verified same-org A2A check"
         );
     }
 }

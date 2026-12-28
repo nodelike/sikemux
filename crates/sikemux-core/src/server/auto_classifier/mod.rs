@@ -492,6 +492,8 @@ pub(crate) async fn gate_harness_call(
         return Ok(Gate::Open);
     }
 
+    let policy = yolo_policy::resolve_for_agent(core, agent_id);
+    let taint = core.space().taint().state(agent_id);
     let read_only_plugin = if request.method == "plugins.call" {
         let tool = request
             .params
@@ -504,13 +506,14 @@ pub(crate) async fn gate_harness_call(
             .get("arguments")
             .cloned()
             .unwrap_or(Value::Null);
-        super::plugins::is_read_only_tool_call(core, tool, &args)
+        if taint.external_chat.is_some() {
+            super::plugins::is_same_org_a2a_read_only_tool_call(core, tool, &args)
+        } else {
+            super::plugins::is_read_only_tool_call(core, tool, &args)
+        }
     } else {
         false
     };
-
-    let policy = yolo_policy::resolve_for_agent(core, agent_id);
-    let taint = core.space().taint().state(agent_id);
     let auth_snapshot =
         capture_auth_snapshot(core, agent_id, PermissionMode::Auto, policy.as_ref());
 
@@ -527,6 +530,28 @@ pub(crate) async fn gate_harness_call(
     if let Some(ext_taint) = taint.external_chat.as_ref() {
         candidate.taint.external_chat_same_org_readonly =
             super::peer_a2a::is_verified_same_org_a2a_consult(core, ext_taint);
+    }
+    if request.method == "browser.navigate"
+        && taint.is_lethal_trifecta()
+        && !(taint.read_personal_vault && taint.read_untrusted)
+        && taint.external_chat.is_none()
+    {
+        if let Some(url) = request.params.get("url").and_then(Value::as_str) {
+            let (vault_domains, vault_secret_tokens) =
+                super::harness::resolve_vault_navigation_context(
+                    core,
+                    agent_id,
+                    Some(&request.project),
+                    &taint,
+                );
+            candidate.taint.vault_allowed_navigation =
+                super::space::taint::is_vault_allowed_navigation_url(
+                    url,
+                    &vault_domains,
+                    &vault_secret_tokens,
+                )
+                .unwrap_or(false);
+        }
     }
 
     let workspace_root = core

@@ -170,6 +170,73 @@ mod tests {
             write.err().map(|error| error.category),
             Some(sikemux_plugin_api::FailureCategory::own("query"))
         );
+        // Enable agent writes on the profile, then verify forceReadOnly still enforces query_guarded.
+        database
+            .call(
+                &ctx,
+                "setAgentWrites",
+                json!({ "database": "Shop", "on": true }),
+            )
+            .await
+            .unwrap();
+        let forced_write = database
+            .call(
+                &ctx,
+                "agentQuery",
+                json!({
+                    "database": "Shop",
+                    "sql": "delete from orders",
+                    "forceReadOnly": true
+                }),
+            )
+            .await;
+        assert_eq!(
+            forced_write.err().map(|error| error.category),
+            Some(sikemux_plugin_api::FailureCategory::own("query")),
+            "forceReadOnly must block writes even on a writable database profile"
+        );
+        let forced_pragma = database
+            .call(
+                &ctx,
+                "agentQuery",
+                json!({
+                    "database": "Shop",
+                    "sql": "pragma query_only = off; delete from orders",
+                    "forceReadOnly": true
+                }),
+            )
+            .await;
+        assert_eq!(
+            forced_pragma.err().map(|error| error.category),
+            Some(sikemux_plugin_api::FailureCategory::own("query")),
+            "forceReadOnly must block pragma escape + multi-statement scripts"
+        );
+        let forced_read = database
+            .call(
+                &ctx,
+                "agentQuery",
+                json!({
+                    "database": "Shop",
+                    "sql": "select count(*) as n from orders",
+                    "forceReadOnly": true
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forced_read["results"][0]["rows"], json!([[2]]));
+        // Subsequent normal writable query on the same pooled connection must still work after forceReadOnly resets.
+        let normal_write = database
+            .call(
+                &ctx,
+                "agentQuery",
+                json!({
+                    "database": "Shop",
+                    "sql": "insert into customers (name, email) values ('Grace', 'grace@example.com')"
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(normal_write["results"][0]["affected"], json!(1));
         let unknown = database
             .call(&ctx, "agentTables", json!({ "database": "Nope" }))
             .await;

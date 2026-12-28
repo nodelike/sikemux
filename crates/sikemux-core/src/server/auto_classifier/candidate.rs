@@ -65,6 +65,8 @@ pub(crate) struct TaintSnapshot {
     pub(crate) external_chat: bool,
     #[serde(default)]
     pub(crate) external_chat_same_org_readonly: bool,
+    #[serde(default)]
+    pub(crate) vault_allowed_navigation: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) private_sources: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -84,6 +86,7 @@ impl TaintSnapshot {
             lethal_trifecta: state.is_lethal_trifecta(),
             external_chat: state.external_chat.is_some(),
             external_chat_same_org_readonly: false,
+            vault_allowed_navigation: false,
             private_sources: state
                 .private_sources
                 .iter()

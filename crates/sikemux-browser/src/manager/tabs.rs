@@ -87,10 +87,35 @@ impl BrowserManager {
         background: bool,
         profile: TabProfile,
     ) -> BrowserResult<String> {
+        self.open_tab_in_profile_with_policy(
+            agent_id, url, fixed, activate, background, profile, None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn open_tab_in_profile_with_policy(
+        &self,
+        agent_id: &str,
+        url: Option<&str>,
+        fixed: Option<viewport::Viewport>,
+        activate: bool,
+        background: bool,
+        profile: TabProfile,
+        redirect_policy: Option<super::TabRedirectPolicy>,
+    ) -> BrowserResult<String> {
         validate_agent_id(agent_id)?;
         let url = self.page_url(url.unwrap_or_default())?;
-        let (tab_id, _) =
-            self.add_tab_in_profile(agent_id, &url, None, fixed, activate, background, profile)?;
+        let (tab_id, _) = self.add_tab_in_profile_with_policy(
+            agent_id,
+            &url,
+            None,
+            fixed,
+            activate,
+            background,
+            profile,
+            redirect_policy,
+        )?;
         if !background {
             self.until_desk_answers(agent_id).await;
         }
@@ -108,6 +133,33 @@ impl BrowserManager {
         background: bool,
         profile: TabProfile,
     ) -> BrowserResult<(String, Tab)> {
+        let inherited_policy = opened_by
+            .as_ref()
+            .and_then(|by| self.tab_redirect_policy(&by.tab_id));
+        self.add_tab_in_profile_with_policy(
+            agent_id,
+            url,
+            opened_by,
+            fixed,
+            activate,
+            background,
+            profile,
+            inherited_policy,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_tab_in_profile_with_policy(
+        &self,
+        agent_id: &str,
+        url: &str,
+        opened_by: Option<OpenedBy>,
+        fixed: Option<viewport::Viewport>,
+        activate: bool,
+        background: bool,
+        profile: TabProfile,
+        redirect_policy: Option<super::TabRedirectPolicy>,
+    ) -> BrowserResult<(String, Tab)> {
         validate_url(url)?;
         let parsed = Url::parse(url).map_err(|_| Error::BadArg("invalid browser url"))?;
         let tab_id = format!(
@@ -115,6 +167,9 @@ impl BrowserManager {
             label_safe(agent_id),
             self.next_tab.fetch_add(1, Ordering::AcqRel)
         );
+        if let Some(policy) = redirect_policy {
+            self.set_tab_redirect_policy(&tab_id, Some(policy));
+        }
         let user_agent = fixed
             .and_then(|fixed| fixed.user_agent())
             .unwrap_or_else(crate::user_agent);
