@@ -3715,6 +3715,7 @@
   "{count} tokens": "{count} トークン",
   "{count} tokens have no price": "{count} トークンに価格がありません",
   "{count} tool calls": "{count} 件のツール呼び出し",
+  "{count} triggers": "{count} 件のトリガー",
   "{count} triggers paused until it is opened again": "再度開くまで {count} 件のトリガーを一時停止",
   "{count} uncommitted changes in {path} will be lost.": "{path} のコミットされていない変更 {count} 件が失われます。",
   "{count} unsaved files are lost.": "保存されていないファイル {count} 件が失われます。",

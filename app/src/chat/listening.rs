@@ -19,8 +19,8 @@ use sikemux_view::playbook::RunsAlone;
 use crate::agents::rows::AgentRow;
 use crate::icons::Icon;
 use crate::theme::{
-    self, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_4, TEXT_2XS, TEXT_3XS,
-    TEXT_XS, TEXT_XS_H,
+    self, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_3, SPACE_4, TEXT_2XS, TEXT_3XS, TEXT_XS,
+    TEXT_XS_H,
 };
 use crate::toast;
 use crate::ui;
@@ -83,7 +83,8 @@ pub(super) fn item(
     let project_owned = project.map(|(id, folder)| (id.to_owned(), folder.to_owned()));
     let trigger_id = SharedString::from(format!("composer-triggers-trigger-{}", agent.id));
     let popover_id = SharedString::from(format!("composer-triggers-{}", agent.id));
-    let trigger_tip = trigger_tooltip(waiting_count, scheduled_total);
+    let said = indicator(waiting_count, scheduled_total);
+    let breakdown = trigger_tooltip(waiting_count, scheduled_total);
 
     let popover = Popover::new(popover_id)
         .anchor(Anchor::BottomRight)
@@ -92,73 +93,49 @@ pub(super) fn item(
             let group = trigger_id.clone();
             let hover_ink = t.text_primary;
             let ink = if open { hover_ink } else { t.text_tertiary };
+            let mark = if said.live {
+                div()
+                    .flex_none()
+                    .size(px(10.))
+                    .rounded_full()
+                    .bg(t.live.opacity(0.14))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(div().size(px(6.)).rounded_full().bg(t.live))
+                    .into_any_element()
+            } else {
+                ui::icon(scheduled_icon, 11.5)
+                    .flex_none()
+                    .text_color(ink)
+                    .when(!open, |icon| {
+                        icon.group_hover(group.clone(), move |style| style.text_color(hover_ink))
+                    })
+                    .into_any_element()
+            };
 
             BaseButton::new(trigger_id.clone())
-                .accessibility_label(trigger_tip.clone())
-                .group(group.clone())
+                .accessibility_label(breakdown.clone())
+                .group(group)
                 .flex_none()
                 .h(px(24.))
                 .flex()
                 .items_center()
-                .gap(SPACE_2H)
+                .gap(if said.live { SPACE_1 } else { px(5.) })
                 .cursor_pointer()
                 .text_color(ink)
                 .when(!open, |trigger| {
                     trigger.hover(move |style| style.text_color(hover_ink))
                 })
-                .when(waiting_count > 0, |trigger| {
-                    trigger.child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap(SPACE_1)
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .size(px(10.))
-                                    .rounded_full()
-                                    .bg(t.live.opacity(0.14))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(div().size(px(6.)).rounded_full().bg(t.live)),
-                            )
-                            .child(
-                                ui::text(
-                                    t!("{count} watching", count = waiting_count),
-                                    TEXT_XS,
-                                    FontWeight::NORMAL,
-                                )
-                                .font_features(theme::tabular()),
-                            ),
-                    )
+                // The one count hides how it splits, so the pointer brings the split back.
+                .when(!open && said.label != breakdown, |trigger| {
+                    trigger.tooltip(ui::tooltip(breakdown.clone()))
                 })
-                .when(scheduled_total > 0, |trigger| {
-                    trigger.child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.))
-                            .child(ui::icon(scheduled_icon, 11.5).text_color(ink).when(
-                                !open,
-                                |icon| {
-                                    icon.group_hover(group, move |style| {
-                                        style.text_color(hover_ink)
-                                    })
-                                },
-                            ))
-                            .child(
-                                ui::text(
-                                    t!("{count} scheduled", count = scheduled_total),
-                                    TEXT_XS,
-                                    FontWeight::NORMAL,
-                                )
-                                .font_features(theme::tabular()),
-                            ),
-                    )
-                })
+                .child(mark)
+                .child(
+                    ui::text(said.label.clone(), TEXT_XS, FontWeight::NORMAL)
+                        .font_features(theme::tabular()),
+                )
                 .into_any_element()
         })
         .content(move |_, window, cx| {
@@ -816,6 +793,26 @@ fn automation_of(line: &RunsAlone, own: &[ChatTrigger]) -> Option<AutomationRow>
     })
 }
 
+/// What the one indicator under the composer shows for `waiting` watchers and `scheduled` runs.
+struct Indicator {
+    /// The live dot leads it, since something is being watched right now; else a clock does.
+    live: bool,
+    label: String,
+}
+
+/// One kind is named as it is; both together are counted as the triggers the popover lists.
+fn indicator(waiting: usize, scheduled: usize) -> Indicator {
+    let label = match (waiting, scheduled) {
+        (0, scheduled) => t!("{count} scheduled", count = scheduled),
+        (waiting, 0) => t!("{count} watching", count = waiting),
+        (waiting, scheduled) => t!("{count} triggers", count = waiting + scheduled),
+    };
+    Indicator {
+        live: waiting > 0,
+        label,
+    }
+}
+
 fn trigger_tooltip(waiting: usize, scheduled: usize) -> String {
     match (waiting, scheduled) {
         (w, s) if w > 0 && s > 0 => {
@@ -898,5 +895,34 @@ fn short_next(at: u64) -> String {
         1 => t!("tomorrow {time}", time = at.format("%H:%M")),
         2..=6 => at.format("%a %H:%M").to_string(),
         _ => at.format("%-d %b %H:%M").to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_kind_is_named_as_it_is() {
+        let watching = indicator(2, 0);
+        assert_eq!(
+            (watching.live, watching.label.as_str()),
+            (true, "2 watching")
+        );
+        assert_eq!(trigger_tooltip(2, 0), watching.label);
+
+        let scheduled = indicator(0, 4);
+        assert_eq!(
+            (scheduled.live, scheduled.label.as_str()),
+            (false, "4 scheduled")
+        );
+        assert_eq!(trigger_tooltip(0, 4), scheduled.label);
+    }
+
+    #[test]
+    fn both_kinds_are_one_count_and_the_tooltip_keeps_the_split() {
+        let both = indicator(1, 4);
+        assert_eq!((both.live, both.label.as_str()), (true, "5 triggers"));
+        assert_eq!(trigger_tooltip(1, 4), "1 watching · 4 scheduled");
     }
 }

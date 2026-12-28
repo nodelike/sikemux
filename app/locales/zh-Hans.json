@@ -3715,6 +3715,7 @@
   "{count} tokens": "{count} 个 token",
   "{count} tokens have no price": "{count} 个 token 没有价格",
   "{count} tool calls": "{count} 次工具调用",
+  "{count} triggers": "{count} 个触发器",
   "{count} triggers paused until it is opened again": "{count} 个触发器已暂停，直到再次打开",
   "{count} uncommitted changes in {path} will be lost.": "{path} 中 {count} 处未提交的更改将丢失。",
   "{count} unsaved files are lost.": "{count} 个未保存的文件将丢失。",

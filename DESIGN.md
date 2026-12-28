@@ -357,7 +357,11 @@ made for other apps.
   no pill, fill or hairline, each brightening on hover. On the left the host, only when more than
   one is linked, then the project until the first message, then the branch; on the right who
   asked, what is scheduled and the account. A new chat's host, project and account are one step
-  brighter. When both sides don't fit, the right one takes a second row; nothing is dropped.
+  brighter. The line is always one row: when both sides don't fit, names shorten with an
+  ellipsis, the branch first, while icons, counts and the account's chevron stay whole.
+- A chat's triggers are one count on that line. Only watchers: the live dot and `2 watching`.
+  Only scheduled runs: a clock and `4 scheduled`. Both: the live dot and `5 triggers`, with the
+  split (`1 watching · 4 scheduled`) in its tooltip and in the popover it opens.
 - The composer's primary control (Send, Stop, Speak) is `--text-primary` with dark ink, never
   the accent; `--live` marks only a call that is on.
 - On a phone's sign-in screens, Continue on an address the person types is filled with the

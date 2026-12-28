@@ -1,4 +1,4 @@
-# The line under a composer too narrow for both of its sides, which then takes a second row.
+# The line under a composer too narrow for both of its sides, whose names then shorten on one row.
 stage 1010 900
 window 1010 900
 replies chat-headings.json

@@ -3715,6 +3715,7 @@
   "{count} tokens": "토큰 {count}개",
   "{count} tokens have no price": "토큰 {count}개에 가격이 없음",
   "{count} tool calls": "도구 호출 {count}회",
+  "{count} triggers": "트리거 {count}개",
   "{count} triggers paused until it is opened again": "다시 열 때까지 트리거 {count}개 일시 정지됨",
   "{count} uncommitted changes in {path} will be lost.": "{path}의 커밋되지 않은 변경 사항 {count}개가 사라집니다.",
   "{count} unsaved files are lost.": "저장되지 않은 파일 {count}개가 사라집니다.",
