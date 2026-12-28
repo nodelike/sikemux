@@ -1,0 +1,25 @@
+[
+  {
+    "when": "coupon is added",
+    "steps": [
+      { "think": "The person sees the total jump when a coupon goes in, so either the discount is counted twice or the total is drawn before it is known. I'll start with where the total is worked out and the line that draws it.", "perSecond": 120 },
+      { "tool": "Read", "input": { "file_path": "src/checkout/total.ts" }, "result": "export function total(cart: Cart, coupon?: Coupon) {\n  const sum = subtotal(cart);\n  return coupon ? sum - discount(sum, coupon) : sum;\n}", "ms": 400 },
+      { "tool": "Read", "input": { "file_path": "src/checkout/Summary.tsx" }, "result": "const [due, setDue] = useState(subtotal(cart));", "ms": 300 },
+      { "tool": "Grep", "input": { "pattern": "discount(", "path": "src/checkout" }, "result": "src/checkout/total.ts:3\nsrc/checkout/Summary.tsx:18", "ms": 400 },
+      { "think": "The summary takes the discount off once more. It starts from the subtotal, waits for the coupon to be checked, then subtracts the discount from a total that already has it taken off. The next render puts the right number back, which is the jump. The fix is to draw the total from one place: keep the coupon in state and let the summary read the total straight from the cart, so there is no second number to fall out of step.", "perSecond": 120 },
+      { "tool": "Edit", "input": { "file_path": "src/checkout/Summary.tsx", "old_string": "  const [due, setDue] = useState(subtotal(cart));\n  useEffect(() => setDue(due - discount(due, coupon)), [coupon]);", "new_string": "  const due = total(cart, coupon);" }, "result": "The file src/checkout/Summary.tsx has been updated.", "ms": 400 },
+      { "tool": "Edit", "input": { "file_path": "src/checkout/total.test.ts", "old_string": "});", "new_string": "\n  it('takes a coupon off once', () => {\n    expect(total(cart, tenPercent)).toBe(9000);\n  });\n});" }, "result": "The file src/checkout/total.test.ts has been updated.", "ms": 300 },
+      { "tool": "Bash", "input": { "command": "pnpm test src/checkout" }, "result": "PASS src/checkout/total.test.ts\n\n 9 passed", "ms": 16000 },
+      { "say": "Fixed. The total no longer jumps when a coupon is added.\n\nThe summary kept its own copy of the total and took the discount off it a second time, until the next render put the right number back. It now reads the total from the cart, so there is only one number to draw.\n\nThe checkout tests pass, with a new one that takes a coupon off once.", "perSecond": 9 }
+    ]
+  },
+  {
+    "when": "lose its cart",
+    "steps": [
+      { "think": "This is a question about how things behave, not a request to change them, and I already have what I need from the files read earlier. The cart lives in the browser's storage under the shop's own key, and it is written after every change, before the page draws it.", "perSecond": 120 },
+      { "think": "So there are two cases. A closed tab loses nothing: the next visit reads the same cart back. A sign-in on another device is different, because the saved cart belongs to that browser and is never sent to the server.", "perSecond": 120, "after": 200 },
+      { "think": "The honest answer is no, with one exception worth naming: a coupon is checked again on every visit, so one that ran out in the meantime comes off.", "perSecond": 6, "after": 200 },
+      { "say": "No. The cart is kept in the browser and comes back with the next visit. It does not follow the person to another device, and a coupon that ran out in the meantime is taken off.", "perSecond": 60 }
+    ]
+  }
+]

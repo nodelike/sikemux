@@ -7,19 +7,17 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     canvas, div, fill, linear_color_stop, linear_gradient, point, px, AnyElement, App, Background,
-    Bounds, Canvas, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels,
-    SharedString, StatefulInteractiveElement, Styled, TextRun, Window,
+    Bounds, Canvas, Div, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels,
+    SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use gpui_transcript::Pen;
 use sikemux_view::chat::{ChatPart, NamedAgent, SubagentState};
-use sikemux_view::prefs::ChatDetail;
 
 use super::{tools, ChatRow, Drawn};
-use crate::theme::{self, Tokens, TEXT_2XS, TEXT_2XS_H, TEXT_3XS_H, TEXT_XS};
+use crate::theme::{self, Tokens, TEXT_2XS, TEXT_3XS_H, TEXT_XS};
 use crate::ui::{self, Clicks};
 
 /// The rail's column, as wide as the mark on the line the work folds behind so the rail
@@ -35,25 +33,24 @@ const WORD_CHARS: (usize, usize) = (4, 10);
 /// Room for `2m 12s`, so every time down the trace stands in one column.
 const TOOK: f32 = 38.;
 const ENTRY_GAP: f32 = 8.;
-const ENTRY: f32 = 22.;
-const THOUGHT_LINE: f32 = 18.;
-const THOUGHT_LINES: usize = 2;
+pub(super) const ENTRY: f32 = 22.;
+pub(super) const THOUGHT_LINE: f32 = 18.;
 /// A tool's detail is indented 33 by its own drawing.
 const DETAIL_OWN_INDENT: f32 = 33.;
 /// The space over a thought that something came before.
-const THOUGHT_ABOVE: f32 = 10.;
+pub(super) const THOUGHT_ABOVE: f32 = 10.;
 /// The dot beside a thought, and how much of the rail is left out around it.
 const DOT: f32 = 5.;
 const DOT_GAP: f32 = 11.;
 /// How long the tick from the rail towards a call is.
 const TICK: f32 = 9.;
 /// The middle of a line's first row of words, from its top.
-const LINE_MIDDLE: f32 = 11.5;
+pub(super) const LINE_MIDDLE: f32 = 11.5;
 /// Over how much of its end the rail fades out, and how far past the last line it does.
 const FADE: f32 = 44.;
 pub(super) const TAIL: f32 = 6.;
 /// How far a line's hover fill reaches past its words.
-const BLEED: f32 = 6.;
+pub(super) const BLEED: f32 = 6.;
 const LINE_GROUP: &str = "trace-line";
 
 /// How wide the column of the calls' words is: cut for the longest of them, so what the calls
@@ -107,20 +104,19 @@ pub(super) fn block(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let width = (pen.width()).map(|width| {
-        width.min(super::column::rows(cx)) - px(2. * super::ROW_SIDE + RAIL + RAIL_GAP)
-    });
     let named = &row.message.named;
     let last = parts.len().saturating_sub(1);
     let lines: Vec<(Mark, AnyElement)> = (parts.iter().enumerate())
         .filter_map(|(at, part)| {
             let live = meets.live && at == last;
             match part {
-                ChatPart::Thought { id, text, .. } => {
+                ChatPart::Thought { text, .. } => {
                     let said = sikemux_markdown::words(text);
                     let said = said.trim();
-                    (!said.is_empty())
-                        .then(|| (Mark::Dot, thought(id, said, live, width, looks, window, cx)))
+                    (!said.is_empty()).then(|| {
+                        let thought = thought(said.to_owned(), live, looks);
+                        (Mark::Dot, thought.into_any_element())
+                    })
                 }
                 ChatPart::Tool { .. } => call(
                     &row.message.id,
@@ -194,33 +190,47 @@ pub(super) fn stack(lines: Vec<(Mark, AnyElement)>) -> (Div, Dots) {
 pub(super) fn rail(dots: Dots, fades: bool, rule: Hsla) -> Canvas<()> {
     canvas(
         |_, _, _| {},
+        move |bounds, _, window, _| hang(bounds, &dots.borrow(), fades, rule, window),
+    )
+    .w(px(1.))
+}
+
+/// The hairline beside lines placed by hand, their `dots` given from its own top.
+pub(super) fn rail_beside(dots: Vec<f32>, rule: Hsla) -> Canvas<()> {
+    canvas(
+        |_, _, _| {},
         move |bounds, _, window, _| {
-            let foot = bounds.bottom();
-            let solid = foot - px(if fades { FADE } else { 0. });
-            let ink = |at: Pixels| match at > solid {
-                true => rule.opacity(((foot - at) / px(FADE)).clamp(0., 1.)),
-                false => rule,
-            };
-            let mut stroke = |from: Pixels, to: Pixels| {
-                let (from, to) = (from.max(bounds.top()), to.min(foot));
-                if from < to {
-                    let ends = point(bounds.left(), from);
-                    let ends = Bounds::from_corners(ends, point(bounds.right(), to));
-                    window.paint_quad(fill(ends, fading(180., ink(from), ink(to))));
-                }
-            };
-            let mut from = bounds.top();
-            for dot in dots.borrow().iter() {
-                let to = *dot - px(DOT_GAP / 2.);
-                stroke(from, to.min(solid));
-                stroke(from.max(solid), to);
-                from = *dot + px(DOT_GAP / 2.);
-            }
-            stroke(from, solid);
-            stroke(from.max(solid), foot);
+            let dots: Vec<Pixels> = dots.iter().map(|dot| bounds.top() + px(*dot)).collect();
+            hang(bounds, &dots, true, rule, window)
         },
     )
     .w(px(1.))
+}
+
+fn hang(bounds: Bounds<Pixels>, dots: &[Pixels], fades: bool, rule: Hsla, window: &mut Window) {
+    let foot = bounds.bottom();
+    let solid = foot - px(if fades { FADE } else { 0. });
+    let ink = |at: Pixels| match at > solid {
+        true => rule.opacity(((foot - at) / px(FADE)).clamp(0., 1.)),
+        false => rule,
+    };
+    let mut stroke = |from: Pixels, to: Pixels| {
+        let (from, to) = (from.max(bounds.top()), to.min(foot));
+        if from < to {
+            let ends = point(bounds.left(), from);
+            let ends = Bounds::from_corners(ends, point(bounds.right(), to));
+            window.paint_quad(fill(ends, fading(180., ink(from), ink(to))));
+        }
+    };
+    let mut from = bounds.top();
+    for dot in dots {
+        let to = *dot - px(DOT_GAP / 2.);
+        stroke(from, to.min(solid));
+        stroke(from.max(solid), to);
+        from = *dot + px(DOT_GAP / 2.);
+    }
+    stroke(from, solid);
+    stroke(from.max(solid), foot);
 }
 
 fn fading(angle: f32, from: Hsla, to: Hsla) -> Background {
@@ -233,7 +243,7 @@ fn fading(angle: f32, from: Hsla, to: Hsla) -> Background {
 
 /// `mark` on the rail beside the line it is a child of, in the accent while the line is what
 /// the agent is doing now.
-fn marked(mark: Mark, live: bool, looks: &Drawn) -> Div {
+pub(super) fn marked(mark: Mark, live: bool, looks: &Drawn) -> Div {
     let from_rail = |at: f32| px(at - RAIL - RAIL_GAP + BLEED);
     match mark {
         Mark::Dot => div()
@@ -279,37 +289,19 @@ pub(super) fn call(
     window: &mut Window,
     cx: &mut App,
 ) -> Option<AnyElement> {
-    let flat = tools::flat(message, part, named, looks, window, cx)?;
+    let mut flat = tools::flat(message, part, named, looks, window, cx)?;
+    let (toggle, detail) = (flat.toggle.take(), flat.detail.take());
     let id = part.id();
-    // The icon alone says which tool it was, so pointing at it names the tool.
-    let icon = div()
-        .id(SharedString::from(format!("trace-kind:{id}")))
-        .flex()
-        .tooltip(ui::tooltip(flat.family.clone()))
-        .child(flat.icon)
-        .into_any_element();
-    let verb = verb.map_or(flat.verb, str::to_owned);
-    let said = format!("{}, {verb} {}", flat.family, flat.about);
-    let lead = lead(Some(icon), verb, flat.tint, word);
-    let about = flat.target.unwrap_or_else(|| div().min_w_0());
-    let end = div()
-        .children(flat.ends)
-        .children(
-            (flat.times)
-                .filter(|times| *times > 1)
-                .map(|times| format!("×{times}")),
-        )
-        .child(timed(flat.time));
+    let said = format!(
+        "{}, {} {}",
+        flat.family,
+        verb.unwrap_or(&flat.verb),
+        flat.about
+    );
+    let line = call_line(id, flat, verb, live, word, looks)
+        .id(SharedString::from(format!("trace-call:{id}")));
     let hover = looks.hover;
-    let line = line(
-        (Mark::Tick, live),
-        Some(lead),
-        about.flex_1(),
-        Some(end),
-        looks,
-    )
-    .id(SharedString::from(format!("trace-call:{id}")));
-    let line = match flat.toggle {
+    let line = match toggle {
         None => line.into_any_element(),
         Some(toggle) => line
             .cursor_pointer()
@@ -328,8 +320,44 @@ pub(super) fn call(
             .flex_col()
             .min_w_0()
             .child(line)
-            .children((flat.detail).map(|opened| div().ml(px(indent)).min_w_0().child(opened)))
+            .children(detail.map(|opened| div().ml(px(indent)).min_w_0().child(opened)))
             .into_any_element(),
+    )
+}
+
+/// What a call's line says, with nothing to press but what it names.
+pub(super) fn call_line(
+    id: &str,
+    flat: tools::Flat,
+    verb: Option<&str>,
+    live: bool,
+    word: f32,
+    looks: &Drawn,
+) -> Div {
+    // The icon alone says which tool it was, so pointing at it names the tool.
+    let icon = div()
+        .id(SharedString::from(format!("trace-kind:{id}")))
+        .flex()
+        .tooltip(ui::tooltip(flat.family))
+        .child(flat.icon)
+        .into_any_element();
+    let verb = verb.map_or(flat.verb, str::to_owned);
+    let lead = lead(Some(icon), verb, flat.tint, word);
+    let about = flat.target.unwrap_or_else(|| div().min_w_0());
+    let end = div()
+        .children(flat.ends)
+        .children(
+            (flat.times)
+                .filter(|times| *times > 1)
+                .map(|times| format!("×{times}")),
+        )
+        .child(timed(flat.time));
+    line(
+        (Mark::Tick, live),
+        Some(lead),
+        about.flex_1(),
+        Some(end),
+        looks,
     )
 }
 
@@ -462,94 +490,21 @@ pub(super) fn line(
         }))
 }
 
-/// A thought: plain quiet prose with no label, starting where a call's icon does and held to
-/// two lines until the reader asks for more of it.
-pub(super) fn thought(
-    part: &str,
-    text: &str,
-    live: bool,
-    width: Option<Pixels>,
-    looks: &Drawn,
-    window: &mut Window,
-    cx: &mut App,
-) -> AnyElement {
-    let t = Tokens::get(cx);
-    let key = format!("more:{part}");
-    let whole = super::detail::current(cx) == ChatDetail::Full;
-    let opened = looks.reading.opened.contains(&key);
-    let text = SharedString::from(text.to_owned());
-    let long = !whole && runs_past(&text, width, window);
-    let value = div()
+/// A thought: plain quiet prose with no label, starting where a call's icon does.
+pub(super) fn thought(text: impl Into<SharedString>, live: bool, looks: &Drawn) -> Div {
+    let value = prose(looks)
+        .child(text.into())
         .flex_1()
         .min_w_0()
-        .py(px((ENTRY - THOUGHT_LINE) / 2.))
+        .py(px((ENTRY - THOUGHT_LINE) / 2.));
+    line((Mark::Dot, live), None, value, None, looks)
+}
+
+/// How the trace sets a thought's words.
+pub(super) fn prose(looks: &Drawn) -> Div {
+    div()
         .font_family(theme::ui_font())
         .text_size(theme::ui_text(TEXT_XS))
         .line_height(px(THOUGHT_LINE))
         .text_color(looks.quiet)
-        .when(long && !opened, |value| {
-            value.line_clamp(THOUGHT_LINES).text_ellipsis()
-        })
-        .child(text);
-    let (reader, ink) = (looks.reader.clone(), looks.ink);
-    let said = match opened {
-        true => t!("less"),
-        false => t!("more"),
-    };
-    let more = long.then(|| {
-        div()
-            .id(SharedString::from(format!("trace-more:{part}")))
-            .flex_none()
-            .self_end()
-            .h(px(ENTRY))
-            .flex()
-            .items_center()
-            .font_family(theme::ui_font())
-            .text_size(theme::ui_text(TEXT_2XS_H))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(t.text_secondary)
-            .cursor_pointer()
-            .hover(move |more| more.text_color(ink))
-            .child(said)
-            .clicks(move |_, _, cx| {
-                reader.update(cx, |reading, cx| {
-                    reading.toggle(&key);
-                    cx.notify();
-                })
-            })
-            .role(gpui::Role::Button)
-            .aria_label(said)
-            .test_support()
-            .into_any_element()
-    });
-    line((Mark::Dot, live), None, value, None, looks)
-        .children(more)
-        .into_any_element()
-}
-
-/// Whether a thought takes more lines than it is held to, at the width its words get.
-fn runs_past(text: &SharedString, width: Option<Pixels>, window: &mut Window) -> bool {
-    const MORE: f32 = 40.;
-    let Some(width) = width.map(|width| width - px(ENTRY_GAP + MORE)) else {
-        return text.len() > 160;
-    };
-    let style = window.text_style();
-    let size = theme::ui_text(TEXT_XS).to_pixels(window.rem_size());
-    let run = TextRun {
-        len: text.len(),
-        font: style.font(),
-        color: style.color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    window
-        .text_system()
-        .shape_text(text.clone(), size, &[run], Some(width), None)
-        .is_ok_and(|lines| {
-            let drawn: usize = (lines.iter())
-                .map(|line| line.wrap_boundaries().len() + 1)
-                .sum();
-            drawn > THOUGHT_LINES
-        })
 }

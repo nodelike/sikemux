@@ -71,6 +71,14 @@ pub struct AgentRow {
 }
 
 impl AgentRow {
+    /// [`Self::mark`], held still whatever the agent is doing.
+    pub fn still_mark(&self, size: f32, cx: &App) -> AnyElement {
+        if self.chief {
+            return crate::ui::chief_mark(size);
+        }
+        crate::ui::still_mark(&self.provider, self.face.as_ref(), self.group, size, cx)
+    }
+
     /// Its face, or its agent's mark while it wears none, `size` across; the chief wears
     /// Sikemux's own mark.
     pub fn mark(&self, size: f32, cx: &App) -> AnyElement {

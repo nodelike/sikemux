@@ -271,8 +271,7 @@ made for other apps.
   `Full`) sets how much stays in view: `Quiet` tucks thinking and every tool call, failed ones
   too, behind the line and always shows replies, questions, artifacts, running subagents,
   changed files, account/compaction dividers and answered asks; `Compact` and `Full` drop
-  the line and draw the same flat rows in place, a thought held to two lines in `Compact`
-  and whole in `Full`.
+  the line and draw the same flat rows in place. A thought always shows all of its text.
 - An answered ask is one quiet surface in the chat: the asker's mark and the question on one
   line, then the person's answer beside a green check, with pictures sent along at their own
   shape. It opens in place onto the whole question as plain text. Nothing hangs outside the
@@ -280,21 +279,29 @@ made for other apps.
 - `Open ask`, with the bell, opens an ask beside its chat from anywhere: the island, the bell,
   a chat, Work or a Mac notification. An artifact's own `Open` opens the artifact. On the Asks
   page, `Open chat` shows only when the asker's chat is not already beside it.
-- The fold line is one line live and settled, so nothing moves when a turn settles: a 17
+- The fold line is the same line live and settled, so it does not move as a turn settles: a 17
   slot (the bare 3x3 living matrix while the turn works, the agent's mark once settled),
   then 12.5 medium words in quiet ink and a chevron right after them, over a 1px hairline
-  the width of the column. Live, it says what the agent is doing and how long the turn has
-  run (`Running pnpm test · 41s`, else `Working for 41s`), with one line of the latest
-  thought under the hairline until the reply starts (its newest finished sentence, the next
-  one rising in over it, each held long enough to read), and `Waiting for you · 41s of work`
-  beside the mark when a question holds it. Settled, it says what the core counted in
+  the width of the column. Live, it says `Working · 41s` from the first thought to the reply,
+  whatever is being read or run; only waiting, retrying and reconnecting take its words
+  (`Waiting for you · 41s of work` beside the mark). Settled, it says what the core counted in
   `fold.did`: the first two kinds as phrases, then the rest as a count (`Worked for 54s ·
   edited 2 files, ran 1 command, 3 more`), or `7 tool calls` when no kind has a name;
-  `Thought for` when it only thought, `Stopped after` when the person stopped it, and no
-  time under a second (`Worked · read 1 file`). The line
+  `Stopped after` when the person stopped it, and no time under a second (`Worked · read 1
+  file`). A turn that only thought does not fold: its thinking stays out in full under a plain
+  line with nothing to press. The line
   heads the turn's work in the transcript and live work folds as settled work does: shut
   until pressed, and work that a reply, a steer or a mid-turn message cuts off keeps a line
   of its own. The matrix honors reduced motion and sleeps at 0 Hz when settled.
+- Under the live line in `Quiet` stands the live window: the trace's own rows, held to 116
+  tall from the first thought, so the chat above never moves while work streams. New lines
+  come in from its foot at 96 to 260 points a second and fade out over 26 at its head. When
+  more than two windows of work wait, the page fades out, the newest fades in as it rises 6,
+  and each stays 0.8 s. Rows in it do not open, though a file's name is still a link. Pressing
+  the line springs it open onto the whole trace. When the reply starts, the line settles and
+  the reply grows into the window's room; what a short one leaves folds once as the turn
+  ends. Under reduced motion the lines snap, at most once every 0.8 s. Caught up, shut away or
+  out of sight, it draws no frames.
 - The trace is one flat list wherever work opens (a turn, live work, each wake of a quiet
   stretch), hung off one neutral hairline rail under the slot (never a colour on the row's
   left edge): no branches, no cards, no fold inside the fold. A 5 dot in quiet ink stands on
@@ -307,8 +314,8 @@ made for other apps.
   one right-hand column (nothing under a second, a clock while it runs). No word names the
   kind of tool; the icon carries it, with a tooltip on Mac and the spoken label on phones. A
   thought is plain prose in muted ink, 12 on an 18 line from the icons' column to the right
-  edge, 10 clear of what came before it, with no label, rule or button, held to two lines
-  with `more`. Only an opened output has a fill.
+  edge, 10 clear of what came before it, with no label, rule or button, and never cut. Only
+  an opened output has a fill.
 - A subagent is one row (its mark, its name, its task, how it stands) that opens the
   subagent's own chat over the pane, with a way back. It never unfolds in place.
 - A quiet stretch is a run of background wakes (triggers, letters between agents, Sikemux's

@@ -262,6 +262,25 @@ impl Activity {
         self.said.label.is_some() && self.turn.as_ref().is_none_or(|turn| turn.on.is_none())
     }
 
+    /// What this draws under the last row.
+    pub(super) fn foot(&self) -> Foot {
+        if self.says_doing() {
+            return match self.headed {
+                true => Foot::Bare,
+                false => Foot::Doing,
+            };
+        }
+        match &self.turn {
+            Some(turn) => match turn.state {
+                TurnPhase::Working if turn.on.is_none() => Foot::Due,
+                TurnPhase::Failed | TurnPhase::NeedsYou | TurnPhase::Unknown => Foot::Bare,
+                TurnPhase::Waiting if turn.wait.is_none() => Foot::Bare,
+                _ => Foot::State,
+            },
+            None => Foot::Bare,
+        }
+    }
+
     /// Whether the line the rows head the running work with says it all, in place of this one.
     pub(super) fn heads_rows(&self) -> bool {
         self.headed && self.says_doing()
@@ -455,7 +474,7 @@ impl Render for Activity {
         ));
         let bar = div()
             .min_w_0()
-            .py(px(5.))
+            .py(px(LINE_PAD))
             .flex()
             .items_center()
             .gap(SPACE_2)
@@ -485,6 +504,37 @@ fn step_button(label: &'static str, variant: Variant) -> Button {
     )
     .sized(26., 10., TEXT_XS)
 }
+
+/// The line under the last row.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum Foot {
+    #[default]
+    Bare,
+    /// What the agent is doing.
+    Doing,
+    /// Nothing yet, between the end of the work and how the core says it stands.
+    Due,
+    /// How the turn stands.
+    State,
+}
+
+impl Foot {
+    /// How tall it stands, with the space over it.
+    pub(super) fn tall(self, window: &Window) -> f32 {
+        let words = crate::theme::ui_text(TEXT_SM).to_pixels(window.rem_size());
+        let line = window.text_style().line_height;
+        let line = line.to_pixels(words.into(), window.rem_size());
+        let tall = match self {
+            Foot::Bare | Foot::Due => return 0.,
+            Foot::Doing => px(2. * LINE_PAD) + line,
+            Foot::State => px(turn_line::TALL).max(line),
+        };
+        (SPACE_3 + tall) / px(1.)
+    }
+}
+
+/// The space over and under the words of the line under the last row.
+const LINE_PAD: f32 = 5.;
 
 /// The room after the chat's last row, kept on the footer rather than on the row so a row arriving
 /// does not take it from the one before.
@@ -543,6 +593,19 @@ impl Chat {
             ChatActivity::Starting => Doing::said(t!("Starting agent")),
             ChatActivity::Connecting => Doing::said(t!("Connecting to agent session")),
         })
+    }
+}
+
+impl Chat {
+    /// Whether the agent is simply at work, which the line over its work says in one steady word.
+    pub(super) fn just_works(&self) -> bool {
+        use ChatActivity as A;
+        let activity = (self.state.as_ref()).and_then(|head| head.activity.as_ref());
+        self.switching.is_none()
+            && matches!(
+                activity,
+                Some(A::Call { .. } | A::Subagent { .. } | A::Thinking)
+            )
     }
 }
 
