@@ -221,13 +221,29 @@ impl Account {
     }
 
     pub fn set_autonomy_policies(&self, policies: HashMap<String, OrgAutonomyPolicyRecord>) {
-        *self.autonomy_policies.locked() = Some(policies);
-        self.invalidate_policy_sig_cache();
+        let _ = self.set_autonomy_policies_with_gen(policies);
+    }
+
+    pub(crate) fn set_autonomy_policies_with_gen(
+        &self,
+        policies: HashMap<String, OrgAutonomyPolicyRecord>,
+    ) -> u64 {
+        let generation = {
+            let mut guard = self.autonomy_policies.locked();
+            *guard = Some(policies);
+            self.policy_cache_gen.fetch_add(1, Ordering::AcqRel) + 1
+        };
+        self.verified_signatures.locked().clear();
+        generation
     }
 
     pub fn set_policy_signing_keys(&self, keys: Option<PolicySigningKeys>) {
-        *self.policy_signing_keys.locked() = keys;
-        self.invalidate_policy_sig_cache();
+        {
+            let mut guard = self.policy_signing_keys.locked();
+            *guard = keys;
+            self.policy_cache_gen.fetch_add(1, Ordering::AcqRel);
+        }
+        self.verified_signatures.locked().clear();
     }
 
     pub fn policy_signing_keys(&self) -> Option<PolicySigningKeys> {
@@ -261,10 +277,11 @@ impl Account {
         keys: Option<PolicySigningKeys>,
         outcome: orgs::SigVerification,
     ) {
+        let mut guard = self.verified_signatures.locked();
         if self.policy_cache_gen.load(Ordering::Acquire) != generation {
             return;
         }
-        self.verified_signatures.locked().insert(
+        guard.insert(
             org_id.to_owned(),
             CachedSigVerification {
                 generation,
@@ -289,12 +306,17 @@ impl Account {
         Ok(())
     }
 
-    pub(crate) fn cached_autonomy_policy(
+    pub(crate) fn cached_autonomy_policy_with_gen(
         &self,
         org_id: &str,
-    ) -> Option<Option<OrgAutonomyPolicyRecord>> {
+    ) -> Option<(Option<OrgAutonomyPolicyRecord>, u64)> {
         let guard = self.autonomy_policies.locked();
-        guard.as_ref().map(|map| map.get(org_id).cloned())
+        guard.as_ref().map(|map| {
+            (
+                map.get(org_id).cloned(),
+                self.policy_cache_gen.load(Ordering::Acquire),
+            )
+        })
     }
 
     /// Sets the account view directly for in-process tests without contacting the accounts server.

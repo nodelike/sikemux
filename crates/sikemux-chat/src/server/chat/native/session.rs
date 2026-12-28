@@ -1253,6 +1253,10 @@ impl<B: Backend> Running<'_, B> {
         if self.backend.needs_permission_sync() {
             if self.current_mode_denied_by_policy() {
                 self.pending_permission_mode = Some(PermissionMode::WorkspaceWrite);
+                if self.chat.feed.permission_mode() != PermissionMode::WorkspaceWrite {
+                    self.chat
+                        .set_permission_mode(PermissionMode::WorkspaceWrite);
+                }
                 return Err(
                     "Organization policy restricted this chat's permission mode.".to_owned(),
                 );
@@ -1751,6 +1755,10 @@ impl<B: Backend> Running<'_, B> {
         let prompt_res = if self.backend.needs_permission_sync() {
             if self.current_mode_denied_by_policy() {
                 self.pending_permission_mode = Some(PermissionMode::WorkspaceWrite);
+                if self.chat.feed.permission_mode() != PermissionMode::WorkspaceWrite {
+                    self.chat
+                        .set_permission_mode(PermissionMode::WorkspaceWrite);
+                }
                 Err("Organization policy restricted this chat's permission mode.".to_owned())
             } else {
                 match self.backend.sync_permission_mode().await {
@@ -1972,6 +1980,10 @@ impl<B: Backend> Running<'_, B> {
         if self.backend.needs_permission_sync() {
             if self.current_mode_denied_by_policy() {
                 self.pending_permission_mode = Some(PermissionMode::WorkspaceWrite);
+                if self.chat.feed.permission_mode() != PermissionMode::WorkspaceWrite {
+                    self.chat
+                        .set_permission_mode(PermissionMode::WorkspaceWrite);
+                }
                 self.state.network_retry_active = None;
                 self.chat.fail_turn(error_message(
                     "Organization policy restricted this chat's permission mode.".to_owned(),
@@ -2397,7 +2409,7 @@ impl<B: Backend> Running<'_, B> {
                 config_id,
                 value,
                 reply,
-            } => self.set_config(config_id, value, reply).await,
+            } => return self.set_config(config_id, value, reply).await,
             ChatCommand::Steer {
                 text,
                 paths,
@@ -2804,7 +2816,14 @@ impl<B: Backend> Running<'_, B> {
                     mode,
                 ) {
                     let feed_mode = self.chat.feed.permission_mode();
-                    let clamped = if feed_mode < mode {
+                    let clamped = if feed_mode < mode
+                        && (core.chat_above().enforce_permission_mode_switch)(
+                            &core,
+                            self.chat.agent_id(),
+                            feed_mode,
+                        )
+                        .is_ok()
+                    {
                         feed_mode
                     } else {
                         PermissionMode::WorkspaceWrite
@@ -2823,6 +2842,9 @@ impl<B: Backend> Running<'_, B> {
 
     async fn clamp_permission_mode(&mut self, mode: PermissionMode) -> ControlFlow<Outcome> {
         self.pending_permission_mode = Some(mode);
+        if self.chat.feed.permission_mode() != mode {
+            self.chat.set_permission_mode(mode);
+        }
         if self.chat.prompted() {
             // Cancel the active turn immediately so a subprocess running in native Bypass cannot
             // keep auto-executing tools locally while waiting for turn end.
@@ -2850,6 +2872,9 @@ impl<B: Backend> Running<'_, B> {
         replay: Option<Replay>,
     ) -> ControlFlow<Outcome> {
         self.pending_permission_mode = Some(mode);
+        if self.chat.feed.permission_mode() != mode {
+            self.chat.set_permission_mode(mode);
+        }
         let apply_res = match self.backend.set_permission_mode(mode).await {
             Ok(()) if self.backend.needs_permission_sync() => {
                 self.backend.sync_permission_mode().await
@@ -2905,7 +2930,7 @@ impl<B: Backend> Running<'_, B> {
         config_id: String,
         value: String,
         reply: tokio::sync::oneshot::Sender<Result<Value, String>>,
-    ) {
+    ) -> ControlFlow<Outcome> {
         if let Some(core) = self.chat.core.upgrade() {
             if let Err(reason) = (core.chat_above().enforce_config_mode_switch)(
                 &core,
@@ -2914,7 +2939,7 @@ impl<B: Backend> Running<'_, B> {
                 &value,
             ) {
                 let _ = reply.send(Err(reason));
-                return;
+                return ControlFlow::Continue(());
             }
         }
         let blocked = self.chat.prompted() && !(B::EFFORT_MID_TURN && self.is_effort(&config_id));
@@ -2923,6 +2948,21 @@ impl<B: Backend> Running<'_, B> {
         } else {
             self.backend.set_config(&config_id, &value).await
         };
+        if result.is_ok() {
+            if let Some(core) = self.chat.core.upgrade() {
+                if let Err(reason) = (core.chat_above().enforce_config_mode_switch)(
+                    &core,
+                    self.chat.agent_id(),
+                    &config_id,
+                    &value,
+                ) {
+                    let _ = reply.send(Err(reason));
+                    return self
+                        .enforce_clamped_mode(PermissionMode::WorkspaceWrite, None)
+                        .await;
+                }
+            }
+        }
         let degraded = !crate::acp::pickers::offers_any(&self.state.setup, "model");
         if !blocked
             && degraded
@@ -2979,6 +3019,7 @@ impl<B: Backend> Running<'_, B> {
             self.chat.tell_options(&self.state.session_id, options);
         }
         let _ = reply.send(result.map(|options| json!({ "configOptions": options })));
+        ControlFlow::Continue(())
     }
 
     fn is_effort(&self, config_id: &str) -> bool {

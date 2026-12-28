@@ -1927,4 +1927,376 @@ mod tests {
             "clearing signing keys must invalidate cached verification and mark unchecked=true"
         );
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn session_self_initiated_clamp_and_set_config_toctou_sync_chat_and_workspace() {
+        use crate::server::workspace::new_agent;
+        use serde_json::{json, Value};
+        use sikemux_chat::server::chat::{run_for_test, Chat, ChatCommand, Respond, SessionBegin};
+        use sikemux_drivers::server::chat::native::process::{Lines, Process, Writer};
+        use sikemux_drivers::server::chat::native::session::{
+            Backend, Opened, Prompt, Sink, Steered,
+        };
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Mutex,
+        };
+
+        #[derive(Default)]
+        struct HookState {
+            core: Option<Arc<Core>>,
+            tighten_on_set_mode: bool,
+            tighten_on_set_config: bool,
+            needs_sync_after_bypass: bool,
+            modes_seen: Vec<PermissionMode>,
+        }
+
+        static HOOK: std::sync::LazyLock<Mutex<HookState>> =
+            std::sync::LazyLock::new(|| Mutex::new(HookState::default()));
+        static SYNC_NEEDS_FLAG: AtomicBool = AtomicBool::new(false);
+
+        fn tighten_policy_no_reconcile(core: &Core) {
+            core.account().set_autonomy_policies(HashMap::from([(
+                "org-acme".into(),
+                OrgAutonomyPolicyRecord {
+                    org_id: "org-acme".into(),
+                    org_name: "Acme".into(),
+                    yolo_mode: Some("disabled".into()),
+                    auto_mode_policy: Some("disabled".into()),
+                    enforce_fail_closed: true,
+                    ..OrgAutonomyPolicyRecord::default()
+                },
+            )]));
+        }
+
+        fn allow_policy(core: &Core) {
+            core.account().set_autonomy_policies(HashMap::from([(
+                "org-acme".into(),
+                OrgAutonomyPolicyRecord {
+                    org_id: "org-acme".into(),
+                    org_name: "Acme".into(),
+                    yolo_mode: Some("allowed".into()),
+                    auto_mode_policy: Some("allowed".into()),
+                    enforce_fail_closed: true,
+                    ..OrgAutonomyPolicyRecord::default()
+                },
+            )]));
+        }
+
+        struct PolicyToctouBackend;
+
+        impl Backend for PolicyToctouBackend {
+            type Reply = Value;
+
+            async fn start(
+                _launch: &sikemux_wire::protocol::ChatLaunch,
+                _brief: Option<&str>,
+                _sink: Sink,
+            ) -> Result<(Self, Opened), String> {
+                Ok((
+                    Self,
+                    Opened {
+                        session_id: "ses-toctou".into(),
+                        capabilities: json!({}),
+                        setup: json!({}),
+                    },
+                ))
+            }
+
+            async fn prompt(&mut self, _turn: u64, _prompt: Prompt) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn steer(
+                &mut self,
+                _prompt: Prompt,
+            ) -> impl std::future::Future<Output = Result<Steered, String>> + Send + 'static
+            {
+                std::future::ready(Ok(Steered::PromptRequired))
+            }
+
+            async fn cancel(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+
+            async fn set_permission_mode(&mut self, mode: PermissionMode) -> Result<(), String> {
+                let mut h = HOOK.lock().unwrap();
+                h.modes_seen.push(mode);
+                if h.tighten_on_set_mode && mode == PermissionMode::Bypass {
+                    h.tighten_on_set_mode = false;
+                    if let Some(core) = h.core.as_ref() {
+                        tighten_policy_no_reconcile(core);
+                    }
+                }
+                if h.needs_sync_after_bypass && mode == PermissionMode::Bypass {
+                    h.needs_sync_after_bypass = false;
+                    SYNC_NEEDS_FLAG.store(true, Ordering::Release);
+                } else {
+                    SYNC_NEEDS_FLAG.store(false, Ordering::Release);
+                }
+                Ok(())
+            }
+
+            fn needs_permission_sync(&self) -> bool {
+                SYNC_NEEDS_FLAG.load(Ordering::Acquire)
+            }
+
+            async fn sync_permission_mode(&mut self) -> Result<(), String> {
+                SYNC_NEEDS_FLAG.store(false, Ordering::Release);
+                Ok(())
+            }
+
+            async fn set_config(
+                &mut self,
+                _config_id: &str,
+                _value: &str,
+            ) -> Result<Value, String> {
+                let mut h = HOOK.lock().unwrap();
+                if h.tighten_on_set_config {
+                    h.tighten_on_set_config = false;
+                    if let Some(core) = h.core.as_ref() {
+                        tighten_policy_no_reconcile(core);
+                    }
+                }
+                Ok(json!([]))
+            }
+
+            async fn stop_task(&mut self, _task_id: &str) -> Result<(), String> {
+                Ok(())
+            }
+
+            async fn rewind(&mut self, _message_id: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+
+            async fn closed(&self) -> String {
+                std::future::pending().await
+            }
+
+            fn pid(&self) -> u32 {
+                1
+            }
+
+            async fn release(
+                self,
+            ) -> Result<
+                (
+                    Value,
+                    sikemux_drivers::server::chat::native::process::Released,
+                ),
+                String,
+            > {
+                Err("unused".into())
+            }
+
+            fn adopt(
+                _launch: &sikemux_wire::protocol::ChatLaunch,
+                _sink: Sink,
+                _state: Value,
+                _agent: (Process, Writer, Lines),
+            ) -> Result<Self, String> {
+                Err("unused".into())
+            }
+
+            fn responder(&self, _reply: Self::Reply) -> Respond {
+                Box::new(|_| {})
+            }
+        }
+
+        let initial_policy = OrgAutonomyPolicyRecord {
+            org_id: "org-acme".into(),
+            org_name: "Acme".into(),
+            yolo_mode: Some("allowed".into()),
+            auto_mode_policy: Some("allowed".into()),
+            enforce_fail_closed: true,
+            ..OrgAutonomyPolicyRecord::default()
+        };
+        let (_dir, core, project_path) = setup_org_project(Some(initial_policy), true).await;
+        let project = core
+            .workspaces()
+            .project_by_path_or_id(&project_path.to_string_lossy())
+            .expect("project");
+        let agent = new_agent(
+            "ag-toctou".into(),
+            "claude".into(),
+            project.id.clone(),
+            project_path.clone(),
+            PermissionMode::Auto,
+        );
+        core.workspaces().put_agent(agent).unwrap();
+
+        let launch = sikemux_wire::protocol::ChatLaunch {
+            agent_id: "ag-toctou".into(),
+            provider: "claude".into(),
+            program: PathBuf::from("claude"),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            cwd: project_path.clone(),
+            permission_mode: PermissionMode::Auto,
+            model: None,
+            model_provider: None,
+            effort: None,
+            resume_id: None,
+            mcp_servers: Vec::new(),
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        let (chat, mut rx) = Chat::for_core_test(Arc::downgrade(&core), launch.clone(), true);
+
+        {
+            let mut h = HOOK.lock().unwrap();
+            *h = HookState {
+                core: Some(Arc::clone(&core)),
+                tighten_on_set_mode: true,
+                tighten_on_set_config: false,
+                needs_sync_after_bypass: false,
+                modes_seen: Vec::new(),
+            };
+        }
+        SYNC_NEEDS_FLAG.store(false, Ordering::Release);
+
+        let chat_run = Arc::clone(&chat);
+        let handle = tokio::spawn(async move {
+            run_for_test::<PolicyToctouBackend>(
+                chat_run,
+                launch,
+                &mut rx,
+                SessionBegin::Start {
+                    rebind: None,
+                    notice: None,
+                },
+            )
+            .await
+        });
+
+        // Case 1 (P0): feed_mode == Auto, user switches to Bypass, org policy tightens in-flight
+        // to deny BOTH Bypass and Auto without calling reconcile_live_chats.
+        // Post-.await TOCTOU must clamp to WorkspaceWrite (never stale Auto) AND sync feed/approves/workspace.
+        let (tx, rx_reply) = tokio::sync::oneshot::channel();
+        let _ = chat.send(ChatCommand::SetPermissionMode {
+            mode: PermissionMode::Bypass,
+            reply: tx,
+        });
+        let res = tokio::time::timeout(std::time::Duration::from_secs(2), rx_reply)
+            .await
+            .expect("SetPermissionMode replied")
+            .unwrap();
+        assert!(
+            res.is_err(),
+            "in-flight policy tightening must reject Bypass switch"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if chat.feed.permission_mode() == PermissionMode::WorkspaceWrite
+                    && HOOK.lock().unwrap().modes_seen.len() == 2
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("self-initiated clamp must drop stale Auto feed to WorkspaceWrite");
+        assert!(!chat.approves());
+        assert_eq!(
+            chat.current_launch().permission_mode,
+            PermissionMode::WorkspaceWrite
+        );
+        assert_eq!(
+            core.workspaces()
+                .agent("ag-toctou")
+                .unwrap()
+                .permission_mode,
+            PermissionMode::WorkspaceWrite
+        );
+        assert_eq!(
+            HOOK.lock().unwrap().modes_seen,
+            vec![PermissionMode::Bypass, PermissionMode::WorkspaceWrite]
+        );
+
+        // Case 2 (P0): Woke::SyncPermissionMode self-initiated clamp when deferred sync fires
+        // after policy tightens without reconcile_live_chats.
+        allow_policy(&core);
+        {
+            let mut h = HOOK.lock().unwrap();
+            h.modes_seen.clear();
+            h.needs_sync_after_bypass = true;
+        }
+        let (tx, rx_reply) = tokio::sync::oneshot::channel();
+        let _ = chat.send(ChatCommand::SetPermissionMode {
+            mode: PermissionMode::Bypass,
+            reply: tx,
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), rx_reply)
+            .await
+            .expect("Bypass switch replied")
+            .unwrap()
+            .expect("Bypass allowed before tightening");
+        assert!(chat.approves());
+        tighten_policy_no_reconcile(&core);
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if chat.feed.permission_mode() == PermissionMode::WorkspaceWrite {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("Woke::SyncPermissionMode must self-clamp and sync feed to WorkspaceWrite");
+        assert!(!chat.approves());
+        assert_eq!(
+            chat.current_launch().permission_mode,
+            PermissionMode::WorkspaceWrite
+        );
+        assert_eq!(
+            core.workspaces()
+                .agent("ag-toctou")
+                .unwrap()
+                .permission_mode,
+            PermissionMode::WorkspaceWrite
+        );
+        assert_eq!(
+            HOOK.lock().unwrap().modes_seen,
+            vec![PermissionMode::Bypass, PermissionMode::WorkspaceWrite]
+        );
+
+        // Case 3 (P2): SetConfig("mode", "always-proceed") post-.await TOCTOU while feed is
+        // already WorkspaceWrite must reply Err and clamp backend back to WorkspaceWrite.
+        allow_policy(&core);
+        {
+            let mut h = HOOK.lock().unwrap();
+            h.modes_seen.clear();
+            h.tighten_on_set_config = true;
+        }
+        let (tx, rx_reply) = tokio::sync::oneshot::channel();
+        let _ = chat.send(ChatCommand::SetConfig {
+            config_id: "mode".into(),
+            value: "always-proceed".into(),
+            reply: tx,
+        });
+        let cfg_res = tokio::time::timeout(std::time::Duration::from_secs(2), rx_reply)
+            .await
+            .expect("SetConfig replied")
+            .unwrap();
+        assert!(
+            cfg_res.is_err(),
+            "post-.await policy tightening during SetConfig must return Err"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if HOOK.lock().unwrap().modes_seen == vec![PermissionMode::WorkspaceWrite] {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("post-.await SetConfig TOCTOU must clamp backend back to WorkspaceWrite");
+        assert_eq!(chat.feed.permission_mode(), PermissionMode::WorkspaceWrite);
+        assert!(!chat.approves());
+
+        handle.abort();
+    }
 }

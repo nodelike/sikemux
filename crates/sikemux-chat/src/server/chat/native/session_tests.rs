@@ -4112,6 +4112,19 @@ async fn mid_turn_clamp_cancels_blocks_steer_and_rebinds_fail_closed_on_backend_
         rebind.launch.permission_mode,
         PermissionMode::WorkspaceWrite
     );
+    assert_eq!(
+        chat.feed.permission_mode(),
+        PermissionMode::WorkspaceWrite,
+        "self-initiated clamp must sync chat.feed.permission_mode() before backend finishes"
+    );
+    assert!(
+        !chat.approves(),
+        "chat.approves() must drop to false immediately on clamp"
+    );
+    assert_eq!(
+        chat.current_launch().permission_mode,
+        PermissionMode::WorkspaceWrite
+    );
     assert!(
         rebind.launch.resume_id.is_none(),
         "non-reloadable backend (e.g. Hermes !can_load) must restart fresh without resume_id"
