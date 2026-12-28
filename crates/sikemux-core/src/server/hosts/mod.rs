@@ -1014,7 +1014,7 @@ fn flush(core: &Arc<Core>, host: &str) {
             .collect()
     };
     for lane in lanes {
-        tokio::spawn(flush_lane(core.clone(), host.to_owned(), lane));
+        sikemux_base::runtime::spawn_task(flush_lane(core.clone(), host.to_owned(), lane));
     }
 }
 
@@ -1168,7 +1168,7 @@ fn adopt(core: &Arc<Core>, host: &str, connection: Connection) -> Connection {
         let core = core.clone();
         let host = host.to_owned();
         let connection = connection.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             for wait in [Duration::from_secs(1), Duration::from_secs(4)] {
                 tokio::select! {
                     _ = connection.closed() => return,
@@ -1179,12 +1179,12 @@ fn adopt(core: &Arc<Core>, host: &str, connection: Connection) -> Connection {
             }
         });
     }
-    tokio::spawn(answer_asks(
+    sikemux_base::runtime::spawn_task(answer_asks(
         core.clone(),
         host.to_owned(),
         connection.clone(),
     ));
-    tokio::spawn(until_closed(
+    sikemux_base::runtime::spawn_task(until_closed(
         core.clone(),
         host.to_owned(),
         connection.clone(),
@@ -1228,7 +1228,7 @@ async fn answer_asks(core: Arc<Core>, host: String, connection: Connection) {
             return;
         };
         let (core, host) = (core.clone(), host.clone());
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             let mut incoming = incoming;
             let method = std::mem::take(&mut incoming.method);
             let params = std::mem::take(&mut incoming.params);
@@ -1322,7 +1322,7 @@ pub(crate) fn unlink(core: &Core, host: &str) {
     };
     unlinked(core, host, "the person removed the link");
     if let Some(connection) = connection {
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             let _ = link::ask(
                 &connection,
                 "unlink",
@@ -1472,7 +1472,7 @@ pub(crate) fn settle(core: &Arc<Core>) {
         .collect();
     for (link, backoff) in redial {
         let core = core.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             let dialed = dial(&core, &link.id, &link.addresses).await;
             let first_failure = {
                 let mut state = core.hosts().state.locked();
@@ -1590,8 +1590,8 @@ impl crate::server::part::Part for Hosts {
             on_wake(core, |core| &core.hosts().relink, account::relink),
             on_wake(core, |core| &core.hosts().copies.wake, copies::share),
             on_wake(core, |core| &core.hosts().rows, route::tell_rows_soon),
-            tokio::spawn(machine::refresh_loop(core.clone())),
-            tokio::spawn(mirror::gc_loop(core.clone())),
+            sikemux_base::runtime::spawn_task(machine::refresh_loop(core.clone())),
+            sikemux_base::runtime::spawn_task(mirror::gc_loop(core.clone())),
         ]
     }
 }
