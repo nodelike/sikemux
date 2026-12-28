@@ -87,6 +87,7 @@ pub enum Change<R> {
 
 type DrawRow<R> = Rc<dyn Fn(&[R], usize, &Pen, &mut Window, &mut App) -> AnyElement>;
 type Ask = Rc<dyn Fn(&mut Window, &mut App)>;
+type Roomed<R> = Rc<dyn Fn(&[R], usize, &App) -> bool>;
 
 /// Rows within this many of the first one count as the top, where an earlier page is asked for,
 /// and as many of the last one as the bottom, where a later one is.
@@ -148,6 +149,8 @@ pub struct Transcript<R: Row> {
     drawn: Option<Range<usize>>,
     /// How a row that just arrived rises into place, when rows do.
     rise: Option<Rc<dyn Fn(f32) -> f32>>,
+    /// Which arriving rows stand in room the rows already gave them, so they do not open any.
+    roomed: Roomed<R>,
     /// The rows that just arrived, and when.
     arrived: Vec<(SharedString, Instant)>,
     /// The rows that draw something that left them, while the reader would see it go.
@@ -272,6 +275,7 @@ impl<R: Row> Transcript<R> {
             row_tops: Rc::default(),
             drawn: None,
             rise: None,
+            roomed: Rc::new(|_, _, _| false),
             arrived: Vec::new(),
             letting_go: Vec::new(),
         }
@@ -737,9 +741,15 @@ impl<R: Row> Transcript<R> {
     }
 
     /// Has a row that just arrived, one or two at a time, open its place and fade and rise into
-    /// it on `easing`, so the rows above it glide up rather than jump.
-    pub fn rise_in(mut self, easing: impl Fn(f32) -> f32 + 'static) -> Self {
+    /// it on `easing`, so the rows above it glide up rather than jump. One that is `roomed`
+    /// takes a place already open, and just stands in it.
+    pub fn rise_in(
+        mut self,
+        easing: impl Fn(f32) -> f32 + 'static,
+        roomed: impl Fn(&[R], usize, &App) -> bool + 'static,
+    ) -> Self {
         self.rise = Some(Rc::new(easing));
+        self.roomed = Rc::new(roomed);
         self
     }
 
@@ -1341,6 +1351,10 @@ impl<R: Row> Render for Transcript<R> {
                     return drawn;
                 };
                 let id: SharedString = row.id().to_owned().into();
+                let just_arrived = this.arrived.iter().any(|(arrived, _)| *arrived == id);
+                if just_arrived && this.roomed.clone()(&this.rows, ix, cx) {
+                    this.arrived.retain(|(arrived, _)| *arrived != id);
+                }
                 let rise = this.rise.clone().and_then(|easing| {
                     let (_, at) = this.arrived.iter().find(|(arrived, _)| *arrived == id)?;
                     let through = at.elapsed().as_secs_f32() / RISE.as_secs_f32();

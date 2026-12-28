@@ -1,0 +1,65 @@
+# A turn at work: its thinking and calls streaming through the live window, the window opened,
+# the reply starting under it, and the turn settled and opened. Then a turn that only thinks,
+# live and settled. By night, then all of it by day.
+stage 1440 1000
+window 1440 1000
+replies live-window.json
+prefer paneImage null
+prefer starAsked true
+prefer keptRunningNoticeShown true
+prefer themeId aura-noir
+project storefront shop
+chat Mira
+title "Fix the coupon total"
+say "The checkout total jumps when a coupon is added. Find out why and fix it."
+settle 2.6
+snap live-window-thinking
+settle 6
+snap live-window-calls
+click "Working"
+move 1300,820 0.2
+settle 1.5
+snap live-window-open
+click "Working"
+move 1300,820 0.2
+settle 10.5
+snap live-window-reply
+settle 12
+snap live-window-settled
+click "edited 2 files, ran 1 command, 3 more"
+move 1300,820 0.2
+settle 2
+snap live-window-settled-open
+click "edited 2 files, ran 1 command, 3 more"
+say "If I close the tab, will the shop lose its cart?"
+settle 4
+snap live-window-thinking-only
+settle 9
+snap live-window-thinking-only-settled
+prefer themeId aura-day
+settle 2
+say "The checkout total jumps when a coupon is added. Find out why and fix it."
+settle 2.6
+snap live-window-thinking-light
+settle 6
+snap live-window-calls-light
+click "Working"
+move 1300,820 0.2
+settle 1.5
+snap live-window-open-light
+click "Working"
+move 1300,820 0.2
+settle 10.5
+snap live-window-reply-light
+settle 12
+snap live-window-settled-light
+click "edited 2 files, ran 1 command, 3 more"
+move 1300,820 0.2
+settle 2
+snap live-window-settled-open-light
+click "edited 2 files, ran 1 command, 3 more"
+say "If I close the tab, will the shop lose its cart?"
+settle 4
+snap live-window-thinking-only-light
+settle 9
+snap live-window-thinking-only-settled-light

@@ -964,12 +964,23 @@ pub(crate) fn agent_pill(
     bench: &WeakEntity<Workbench>,
     cx: &App,
 ) -> gpui_kit::Stateful<Div> {
+    agent_pill_wearing(agent.mark(size + 1., cx), agent, size, bench, cx)
+}
+
+/// [`agent_pill`] with `mark` in place of the agent's own.
+pub(crate) fn agent_pill_wearing(
+    mark: gpui_kit::AnyElement,
+    agent: &AgentRow,
+    size: f32,
+    bench: &WeakEntity<Workbench>,
+    cx: &App,
+) -> gpui_kit::Stateful<Div> {
     let label = match (agent.chief, agent.name.as_ref()) {
         (false, Some(name)) => format!("@{name}"),
         _ => agent.title.clone(),
     };
     let (key, title) = chip_words(&format!("{AGENT}{}", agent.id), &label.into());
-    let face = chip_face(key, title, false, agent.mark(size + 1., cx), cx)
+    let face = chip_face(key, title, false, mark, cx)
         .flex_none()
         .text_size(theme::ui_text(size));
     opens_agent(

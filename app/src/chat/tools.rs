@@ -28,7 +28,7 @@ use crate::picture::{self, Picture};
 use crate::theme::{self, Tokens, SPACE_1, SPACE_1H, SPACE_2, TEXT_2XS, TEXT_3XS, TEXT_XS};
 use crate::ui;
 use crate::ui::clock::{self, Slot};
-use crate::ui::shimmer::shimmer;
+use crate::ui::shimmer::{shimmer, swept};
 use crate::ui::time;
 
 /// An output longer than this opens on its last lines, and the reader asks for the rest.
@@ -387,8 +387,13 @@ pub(super) fn flat(
     let time = if call.status() == ToolStatus::Cancelled {
         Some(t!("stopped").into_any_element())
     } else if running {
-        call.started
-            .map(|started| running_for(format!("call-seconds:{id}"), started, 0))
+        call.started.map(|started| match looks.window {
+            Some(true) => {
+                let passed = time::now_ms().saturating_sub(started) / 1000;
+                time::elapsed(passed).into_any_element()
+            }
+            _ => running_for(format!("call-seconds:{id}"), started, 0),
+        })
     } else {
         super::trace::took(call.took()).map(IntoElement::into_any_element)
     };
@@ -421,9 +426,12 @@ pub(super) fn flat(
         target: (!row.target.is_empty()).then(|| target(row, named, running, id, looks, cx)),
         ends: ask.into_iter().chain(diff).collect(),
         times: row.times.map(u64::from),
-        time: time.map(|time| settled(format!("call-time:{id}"), running, time)),
+        time: time.map(|time| match looks.window {
+            Some(_) => time,
+            None => settled(format!("call-time:{id}"), running, time),
+        }),
         toggle: opens.then(|| Box::new(toggle_detail(&call, looks)) as Press),
-        detail: opens
+        detail: (opens && looks.window.is_none())
             .then(|| opened_detail(message, &call, open, looks, window, cx))
             .flatten(),
     })
@@ -468,6 +476,11 @@ pub(super) fn agents_reached(
     let from = bench.read(cx).chat_target(&looks.agent);
     let names = (row.target.split(", ")).map(|name| name.trim_start_matches('@'));
     let pills = (row.agents.iter().zip(names)).map(|(agent, name)| {
+        if let Some(known) = looks.window.and_then(|_| bench.read(cx).agent_by_id(agent)) {
+            let mark = known.still_mark(size + 1., cx);
+            let pill = super::attach::agent_pill_wearing(mark, &known, size, &looks.bench, cx);
+            return pill.into_any_element();
+        }
         let closed = named.iter().find(|known| known.agent_id == *agent);
         let mark = if bench.read(cx).agent_by_id(agent).is_some() {
             looks.mark_of(agent, &looks.provider, size + 1., cx)
@@ -494,6 +507,14 @@ pub(super) fn agents_reached(
     Some(pills.collect())
 }
 
+/// What a call still running is about, with light sweeping across it.
+fn under_way(key: String, text: String, looks: &Drawn, cx: &App) -> AnyElement {
+    match looks.window {
+        Some(true) => swept(text, cx).into_any_element(),
+        _ => shimmer(key, text),
+    }
+}
+
 /// The agents the call reached, each as the chip prose draws it, then what it said of them:
 /// for an agent it started, the task in full ink and the model it runs on.
 fn agent_pills(
@@ -516,7 +537,7 @@ fn agent_pills(
     let detail = row.detail.clone().map(|detail| {
         let said = words(div().ml(px(MONO_CHAR)).min_w_0().max_w_full().truncate());
         match (started, running) {
-            (true, true) => said.child(shimmer(format!("target:{id}:task"), detail)),
+            (true, true) => said.child(under_way(format!("target:{id}:task"), detail, looks, cx)),
             (true, false) => said.text_color(looks.ink).child(detail),
             (false, _) => said.text_color(looks.quiet).child(detail),
         }
@@ -576,7 +597,12 @@ fn target(
             .overflow_hidden()
             .flex()
             .items_center()
-            .child(shimmer(format!("target:{id}:live"), text.to_owned()));
+            .child(under_way(
+                format!("target:{id}:live"),
+                text.to_owned(),
+                looks,
+                cx,
+            ));
     }
     let (bench, agent) = (looks.bench.clone(), looks.agent.clone());
     let opens: Option<(std::ops::Range<usize>, Opens)> = match &row.path {

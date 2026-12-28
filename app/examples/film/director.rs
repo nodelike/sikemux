@@ -908,7 +908,10 @@ impl Director {
             self.write_clock();
             self.cx.advance_clock(step);
             self.cx
-                .update_window(self.window, |_, window, cx| window.draw(cx).clear(cx))
+                .update_window(self.window, |_, window, cx| {
+                    window.simulate_next_frame(cx);
+                    window.draw(cx).clear(cx);
+                })
                 .map_err(|error| anyhow!("{error}"))?;
         }
         Ok(())

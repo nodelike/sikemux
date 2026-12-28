@@ -6,7 +6,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     div, px, AnyElement, App, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Pixels, SharedString, StatefulInteractiveElement, Styled, Window,
+    SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use sikemux_view::chat::{
     ChatPart, WakeCause, WakeCauseKind, WakeEntry, WorkFold, WorkStretch, WorkWake,
@@ -65,7 +65,6 @@ pub(super) fn wake(
     ix: usize,
     fold: &WorkFold,
     (wake, first, last): (&WorkWake, bool, bool),
-    width: Option<Pixels>,
     looks: &Drawn,
     window: &mut Window,
     cx: &mut App,
@@ -119,13 +118,12 @@ pub(super) fn wake(
         window,
         cx,
         |window, cx| {
-            let width = width.map(|width| width - px(RAIL + RAIL_GAP));
             let word = word_column(looks.reading.row_index.stretch(rows, fold), wake);
             let mut from = ix;
             let entries = (wake.entries.iter())
                 .filter_map(|entry| {
                     let at = (rows, &mut from, fold);
-                    self::entry(at, entry, (word, width), looks, window, cx)
+                    self::entry(at, entry, word, looks, window, cx)
                 })
                 .collect();
             let (entries, beside) = trace::stack(entries);
@@ -285,15 +283,15 @@ fn hour(at: u64) -> String {
 fn entry(
     (rows, from, fold): (&[ChatRow], &mut usize, &WorkFold),
     entry: &WakeEntry,
-    (word, width): (f32, Option<Pixels>),
+    word: f32,
     looks: &Drawn,
     window: &mut Window,
     cx: &mut App,
 ) -> Option<(Mark, AnyElement)> {
     let drawn = match entry {
-        WakeEntry::Thought { part_id, text, .. } => {
-            let thought = trace::thought(part_id, text, false, width, looks, window, cx);
-            return Some((Mark::Dot, thought));
+        WakeEntry::Thought { text, .. } => {
+            let thought = trace::thought(text.clone(), false, looks);
+            return Some((Mark::Dot, thought.into_any_element()));
         }
         WakeEntry::Tool {
             row_id,

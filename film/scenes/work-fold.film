@@ -43,11 +43,11 @@ settle 2
 say "Check the signup form for the same width problem."
 settle 8
 snap work-live
-click "Running pnpm"
+click "Working"
 move 1300,820 0.2
 settle 2
 snap work-live-open
-click "Running pnpm"
+click "Working"
 click "Stop agent"
 settle 14
 snap work-stopped

@@ -81,6 +81,17 @@ fn rate(rate: f64) -> String {
     }
 }
 
+/// How tall the line under an answer stands.
+const TALL: f32 = 24.;
+
+/// The room the line under an agent's row takes, which it has once its answer is closed.
+pub(super) fn room(row: &ChatRow) -> f32 {
+    match row.message.meta {
+        Some(_) => TALL + SPACE_1 / px(1.),
+        None => 0.,
+    }
+}
+
 /// The line under row `ix`, shown while the pointer is on `group`. An agent's row has one only
 /// where it closes an answer, so never under notices alone.
 pub fn line(
@@ -198,7 +209,7 @@ pub fn line(
     }
     Some(
         div()
-            .h(px(24.))
+            .h(px(TALL))
             .mt(SPACE_1)
             .flex()
             .items_center()

@@ -73,6 +73,7 @@ mod installing;
 pub(crate) mod link;
 mod listening;
 pub(crate) mod live;
+mod live_window;
 mod looks;
 mod math;
 mod mention;
@@ -124,6 +125,7 @@ pub use attach::lasting;
 pub(crate) use attach::{carried_files, drop_hint, takes_drops};
 pub use composing::{dictate, ComposeStage, ComposerView, Composing, Sent};
 pub(crate) use composing::{drafting, mounted};
+use live_window::LiveWindow;
 pub(crate) use mention::{AGENT, FILE, TRACKED};
 pub(crate) use meta::clock;
 pub use pane::pane;
@@ -388,6 +390,7 @@ impl Chat {
             Rc::default(),
         ))));
         let (kept_looks, text) = (looks.clone(), looks.borrow().styles.borrow().text.clone());
+        let arrivals = reader.clone();
         let transcript = cx.new(|cx| {
             cx.observe(&reader, |_, _, cx| cx.notify()).detach();
             Transcript::new(
@@ -404,6 +407,7 @@ impl Chat {
                             &Drawn {
                                 looks: &looks,
                                 reading,
+                                window: None,
                             },
                             window,
                             cx,
@@ -421,7 +425,10 @@ impl Chat {
             .on_reach_bottom(move |_, cx| {
                 bench.update(cx, |bench, _| bench.ask_later(&agent)).ok();
             })
-            .rise_in(crate::motion::ease_out())
+            .rise_in(crate::motion::ease_out(), move |rows, ix, cx| {
+                let held = arrivals.read(cx).held_window.as_ref();
+                held.is_some_and(|held| held.gives_room(rows, ix))
+            })
         });
         let redraw = |stage: &WeakEntity<Workbench>, cx: &mut App| {
             stage
@@ -603,10 +610,12 @@ impl Chat {
         let turn = (self.state.as_ref())
             .and_then(|head| head.turn.as_ref())
             .filter(|_| !self.is_new(cx) && self.switching.is_none());
-        let doing = match self.starts_after_move(cx) {
+        let starts = self.starts_after_move(cx);
+        let doing = match starts {
             true => Some(status::Doing::said(t!("Starting agent"))),
             false => self.activity(),
         };
+        let steady = !starts && self.just_works();
         // Work the reader opened folds again once it is over or another message takes over.
         let from = live.as_ref().map(|live| live.from.clone());
         let (was_work, was_open) = {
@@ -621,7 +630,18 @@ impl Chat {
             });
         }
         if (&from, &open) != (&was_work, &was_open) {
+            let same = self.same_work(was_work.as_deref(), from.as_deref(), cx);
+            let (looks, transcript) = (&self.looks, &self.transcript);
             self.reader.update(cx, |reading, cx| {
+                if !same {
+                    reading.pass_window(was_open);
+                }
+                if let Some(live) = &live {
+                    reading.open_window(live, || {
+                        let window = LiveWindow::new(looks.clone(), transcript.downgrade());
+                        cx.new(|_| window)
+                    });
+                }
                 (reading.live_work, reading.live_open) = (from.clone(), open);
                 cx.notify();
             });
@@ -637,7 +657,7 @@ impl Chat {
             });
         let headed = live.is_some();
         self.working.update(cx, |working, cx| {
-            working.set(live, doing.clone().filter(|_| !named), waits, cx)
+            working.set(live, doing.clone().filter(|_| !named && !steady), waits, cx)
         });
         let doing =
             doing.map(
@@ -647,11 +667,18 @@ impl Chat {
                 },
             );
         let step = doing.as_ref().map(status::Doing::whole);
-        self.activity_line.update(cx, |activity, cx| {
+        let foot = self.activity_line.update(cx, |activity, cx| {
             activity.set_turn(turn, cx);
             activity.set_headed(headed, cx);
-            activity.set(doing, cx)
+            activity.set(doing, cx);
+            activity.foot()
         });
+        if self.reader.read(cx).foot != foot {
+            self.reader.update(cx, |reading, cx| {
+                reading.foot = foot;
+                cx.notify();
+            });
+        }
         let transcript = self.transcript.clone();
         self.announcer.update(cx, |announcer, cx| {
             if announcer.follow(turn, transcript.read(cx).rows(), step) {
@@ -695,7 +722,6 @@ impl Chat {
         Some(working::Live {
             from: first.message.id.clone(),
             began: work.began,
-            peek: work.peek.clone().map(SharedString::from),
         })
     }
 
