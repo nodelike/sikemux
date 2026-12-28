@@ -70,8 +70,6 @@ const RAIL_PERCENT: f32 = 28.;
 const RAIL_WEEK: f32 = 3.;
 /// Narrower than this, the rail leaves the week's percent to its thin meter.
 const RAIL_BOTH: f32 = 270.;
-/// The space between a rail row's meter and its percents, where a model's used-up limit shows.
-const RAIL_GAP: f32 = 12.;
 /// How wide a rail row's meter may be, and how much of the row its email keeps from it.
 const RAIL_METER: std::ops::RangeInclusive<f32> = 24.0..=72.;
 const RAIL_EMAIL: f32 = 106.;
@@ -576,29 +574,20 @@ struct RailMeter<'a> {
     main: &'a UsageWindow,
     /// The week, under a session's meter.
     week: Option<&'a UsageWindow>,
-    /// The fullest limit the row leaves to the popover, once nearly or wholly used.
-    hidden: Option<(String, &'a UsageWindow)>,
 }
 
 impl<'a> RailMeter<'a> {
     fn of(shown: &Shown<'a>, now: u64) -> Option<Self> {
         let used = |window: &'a UsageWindow| shown.reading(window, now).used().unwrap_or(0.);
-        let limits = shown.limits();
-        let fullest = |limits: Vec<(String, &'a UsageWindow)>| {
-            (limits.into_iter()).max_by(|(_, a), (_, b)| used(a).total_cmp(&used(b)))
+        let fullest = || {
+            (shown.limits().into_iter().map(|(_, window)| window))
+                .max_by(|a, b| used(a).total_cmp(&used(b)))
         };
         let main = (shown.session())
             .or_else(|| shown.week())
-            .or_else(|| fullest(limits.clone()).map(|(_, window)| window))?;
+            .or_else(fullest)?;
         let week = shown.week().filter(|week| !std::ptr::eq(*week, main));
-        let rest = limits.into_iter().filter(|(_, window)| {
-            !std::ptr::eq(*window, main) && week.is_none_or(|week| !std::ptr::eq(*window, week))
-        });
-        Some(Self {
-            main,
-            week,
-            hidden: fullest(rest.collect()).filter(|(_, window)| used(window) >= 90.),
-        })
+        Some(Self { main, week })
     }
 }
 
@@ -623,7 +612,7 @@ fn rail_rows(
     let border = 2. * f32::from(theme::border());
     let room = width - border - 2. * f32::from(SPACE_2H) - 2. * gap - MARK - gap;
     let percents = scaled(RAIL_PERCENT, cx) * if both { 2. } else { 1. };
-    let left = room - gap - RAIL_GAP - percents;
+    let left = room - 2. * gap - percents;
     let email_room = (left - 40.).max(scaled(RAIL_EMAIL, cx));
     let accounts: Vec<_> = (agents.iter())
         .flat_map(|agent| agent.accounts.iter().map(move |shown| (agent, shown)))
@@ -759,12 +748,6 @@ fn rail_metered(
         .gap(px(2.))
         .child(ticks(used(meter.main), t).w_full().h(px(METER)))
         .children((meter.week).map(|week| ticks(used(week), t).w_full().h(px(RAIL_WEEK))));
-    let dot = div()
-        .flex_none()
-        .w(px(RAIL_GAP))
-        .flex()
-        .justify_center()
-        .children((meter.hidden.is_some()).then(|| div().size(px(5.)).rounded_full().bg(t.danger)));
     let main = percent(used(meter.main), TEXT_2XS, FontWeight::MEDIUM, cx);
     let week = meter.week.map(|week| {
         let used = used(week);
@@ -801,8 +784,7 @@ fn rail_metered(
                 .flex_none()
                 .flex()
                 .items_center()
-                .child(rulers)
-                .child(dot)
+                .child(rulers.mr(SPACE_2))
                 .children(figures),
         )
         .test_support()
