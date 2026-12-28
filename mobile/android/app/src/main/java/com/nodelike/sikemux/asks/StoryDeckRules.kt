@@ -81,7 +81,7 @@ object StoryDeckRules {
             buildList {
                 if (parsed.heading != null) parsed.body?.let(::add)
                 addAll(parsed.extraLines)
-                if (pickOption(call) == null) parsed.inlinePick?.let(::add)
+                if (!pickReasonSitsUnderChoice(call)) parsed.inlinePick?.let(::add)
                 call.context?.let(::add)
                 call.brief?.let { addAll(listOf(it.tried, it.shows, it.cannotUndo)) }
                 call.evidence.orEmpty().filter { it.what != lead?.what }.forEach { add(it.what) }
@@ -98,9 +98,16 @@ object StoryDeckRules {
         call: PersonCall,
         parsed: StoryDeckQuestion,
     ): String? {
-        val own = option.detail?.let { paragraphs(listOf(it)).firstOrNull() }
-        val why = parsed.inlinePick?.takeIf { call.pick == option.id }
-        return own ?: why?.let { paragraphs(listOf(it)).firstOrNull() }
+        val own = paragraphs(listOfNotNull(option.detail))
+        if (own.isNotEmpty()) return own.joinToString("\n")
+        val why = parsed.inlinePick?.takeIf { call.pick == option.id && pickReasonSitsUnderChoice(call) }
+        return why?.let { paragraphs(listOf(it)).joinToString("\n") }?.takeIf { it.isNotEmpty() }
+    }
+
+    /** The question's own reason for the pick goes under the picked choice only when that choice has no line of its own. */
+    private fun pickReasonSitsUnderChoice(call: PersonCall): Boolean {
+        val picked = pickOption(call) ?: return false
+        return paragraphs(listOfNotNull(picked.detail)).isEmpty()
     }
 
     private fun paragraphs(blocks: List<String>): List<String> =

@@ -71,7 +71,7 @@ enum StoryDeckRules {
         var lines: [String] = []
         if parsed.heading != nil, let body = parsed.body { lines.append(body) }
         lines += parsed.extraLines
-        if pickOption(call) == nil, let why = parsed.inlinePick { lines.append(why) }
+        if !pickReasonSitsUnderChoice(call), let why = parsed.inlinePick { lines.append(why) }
         if let context = call.context { lines.append(context) }
         if let brief = call.brief { lines += [brief.tried, brief.shows, brief.cannotUndo] }
         let lead = leadEvidence(call)
@@ -82,8 +82,16 @@ enum StoryDeckRules {
 
     /// The line under a choice: its own, else the reason the question gave for the pick.
     static func detail(_ option: CallOption, in call: PersonCall, parsed: StoryDeckQuestion) -> String? {
-        let own = option.detail.flatMap { paragraphs([$0]).first }
-        return own ?? (call.pick == option.id ? parsed.inlinePick.flatMap { paragraphs([$0]).first } : nil)
+        let own = option.detail.map { paragraphs([$0]) } ?? []
+        if !own.isEmpty { return own.joined(separator: "\n") }
+        guard call.pick == option.id, pickReasonSitsUnderChoice(call), let why = parsed.inlinePick else { return nil }
+        return paragraphs([why]).joined(separator: "\n").nonEmptyOrNil
+    }
+
+    /// The question's own reason for the pick goes under the picked choice only when that choice has no line of its own.
+    private static func pickReasonSitsUnderChoice(_ call: PersonCall) -> Bool {
+        guard let picked = pickOption(call) else { return false }
+        return paragraphs([picked.detail ?? ""]).isEmpty
     }
 
     private static func paragraphs(_ blocks: [String]) -> [String] {

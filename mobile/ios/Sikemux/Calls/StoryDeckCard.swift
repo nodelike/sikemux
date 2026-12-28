@@ -73,8 +73,6 @@ struct StoryDeckChoices: View {
                         .font(Theme.ui(14.5))
                         .foregroundStyle(palette.ink)
                         .lineSpacing(2)
-                        .lineLimit(2)
-                        .truncationMode(.tail)
                         .multilineTextAlignment(.leading)
                         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                     if call.pick == option.id { pickTag }
