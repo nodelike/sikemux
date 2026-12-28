@@ -1494,3 +1494,483 @@ async fn a_push_auto_mode_leaves_to_the_person_goes_once_they_approve_it() {
         git_in(&web, &["rev-parse", "HEAD"]).trim()
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn secondary_attached_repo_worktree_commits_with_marker_syncs_and_pushes() {
+    use crate::server::chat::Origin;
+    use crate::server::chat_state::ChatParts;
+    use sikemux_wire::protocol::{ChatLaunch, PermissionMode};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = sikemux_process::files::real_path(tmp.path()).unwrap();
+    let data_dir = root.join("data");
+
+    let init_with_remote = |name: &str| {
+        let remote = root.join(format!("{name}.git"));
+        git_in(
+            &root,
+            &["init", "-q", "--bare", "-b", "main", &format!("{name}.git")],
+        );
+        let repo = root.join(name);
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        git_in(&repo, &["config", "user.name", "Test"]);
+        git_in(&repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        git_in(&repo, &["add", "base.txt"]);
+        git_in(&repo, &["commit", "-qm", "initial"]);
+        git_in(
+            &repo,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        git_in(&repo, &["push", "-q", "-u", "origin", "main"]);
+        (repo, remote)
+    };
+
+    let (primary, _primary_remote) = init_with_remote("sikemux");
+    let (secondary, secondary_remote) = init_with_remote("sikemux-ee");
+    let (outside, _outside_remote) = init_with_remote("outside");
+
+    let nested = secondary.join("marketing");
+    std::fs::create_dir_all(&nested).unwrap();
+    git_in(&nested, &["init", "-q", "-b", "main"]);
+    git_in(&nested, &["config", "user.name", "Test"]);
+    git_in(&nested, &["config", "user.email", "test@example.com"]);
+    std::fs::write(nested.join("README.md"), "nested\n").unwrap();
+    git_in(&nested, &["add", "README.md"]);
+    git_in(&nested, &["commit", "-qm", "nested init"]);
+
+    let wt_push = root.join("sikemux-ee.worktrees/feat-ee-push");
+    let wt_sync = root.join("sikemux-ee.worktrees/feat-ee-sync");
+    std::fs::create_dir_all(wt_push.parent().unwrap()).unwrap();
+    git_in(
+        &secondary,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/ee-push",
+            wt_push.to_str().unwrap(),
+        ],
+    );
+    git_in(
+        &secondary,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/ee-sync",
+            wt_sync.to_str().unwrap(),
+        ],
+    );
+
+    let core = Core::new(Default::default(), Some(&data_dir)).unwrap();
+    let host_secret = iroh::SecretKey::generate();
+    let host_public = host_secret.public();
+    core.remote().inner.lock().unwrap().secret = Some(host_secret);
+    let project =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(primary.clone()))
+            .await
+            .unwrap();
+    core.workspaces()
+        .attach_project_repo(
+            &project.id,
+            secondary.clone(),
+            Some("sikemux-ee".into()),
+            false,
+        )
+        .unwrap();
+
+    // Attached secondary repo and its worktrees are managed; nested & external repos stay unmanaged.
+    assert!(crate::server::edits::footer::in_managed_project(
+        &core, &primary
+    ));
+    assert!(crate::server::edits::footer::in_managed_project(
+        &core, &secondary
+    ));
+    assert!(crate::server::edits::footer::in_managed_project(
+        &core, &wt_push
+    ));
+    assert!(crate::server::edits::guard::in_project(&core, &secondary).unwrap());
+    assert!(crate::server::edits::guard::in_project(&core, &wt_push).unwrap());
+    assert!(!crate::server::edits::footer::in_managed_project(
+        &core, &nested
+    ));
+    assert!(!crate::server::edits::guard::in_project(&core, &nested).unwrap());
+    assert!(!crate::server::edits::footer::in_managed_project(
+        &core, &outside
+    ));
+    assert!(!crate::server::edits::guard::in_project(&core, &outside).unwrap());
+
+    let open = || {
+        ["lead", "ulquiorra", "ginyu", "ginyu2", "stray"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<HashSet<_>>()
+    };
+    for id in ["lead", "stray"] {
+        core.names().give(
+            Starting {
+                agent_id: id,
+                project: primary.to_string_lossy().into_owned(),
+                provider: Some("claude"),
+                resume_id: None,
+            },
+            open(),
+        );
+    }
+    for id in ["ulquiorra", "ginyu", "ginyu2"] {
+        core.names()
+            .hire(
+                Worker {
+                    agent_id: id,
+                    lead: "lead",
+                    project: None,
+                    provider: "claude",
+                    session: None,
+                    reports: true,
+                    task: None,
+                },
+                open(),
+            )
+            .unwrap();
+    }
+
+    let register_agent = |id: &str, cwd: &Path, wt: Option<(&Path, &str)>| {
+        let mut draft = serde_json::json!({
+            "id": id,
+            "title": "claude",
+            "provider": "claude",
+            "project": project.id,
+            "cwd": cwd,
+            "permissionMode": "bypass",
+        });
+        if let Some((wt_path, branch)) = wt {
+            draft["worktree"] = serde_json::json!({
+                "repo": secondary,
+                "path": wt_path,
+                "branch": branch,
+                "base": "main",
+                "startSha": "",
+            });
+        }
+        core.workspaces()
+            .put_agent_draft(serde_json::from_value(draft).unwrap())
+            .unwrap();
+        core.chats()
+            .insert(
+                &core,
+                ChatLaunch {
+                    agent_id: id.into(),
+                    provider: "claude".into(),
+                    cwd: cwd.to_path_buf(),
+                    program: "/bin/false".into(),
+                    args: Vec::new(),
+                    env: Default::default(),
+                    mcp_servers: Vec::new(),
+                    resume_id: None,
+                    permission_mode: PermissionMode::Bypass,
+                    model: None,
+                    model_provider: None,
+                    effort: None,
+                    account: None,
+                    fallbacks: Vec::new(),
+                },
+                Origin::default(),
+                None,
+            )
+            .unwrap()
+    };
+
+    let _lead_chat = register_agent("lead", &primary, None);
+    let _stray_chat = register_agent("stray", &primary, None);
+    let _ulq_chat = register_agent("ulquiorra", &wt_push, Some((&wt_push, "feat/ee-push")));
+    let _ginyu_chat = register_agent("ginyu", &wt_sync, Some((&wt_sync, "feat/ee-sync")));
+
+    let run_commit = |agent_id: &str, params: Value| {
+        let core = core.clone();
+        let project = primary.to_string_lossy().into_owned();
+        let agent_id = agent_id.to_owned();
+        async move {
+            call(
+                &core,
+                &HarnessRequest {
+                    id: "1".into(),
+                    project,
+                    agent_id: Some(agent_id),
+                    method: "git.commit".into(),
+                    params,
+                },
+            )
+            .await
+        }
+    };
+
+    // 1. Secondary-repo worktree commit + push attaches Agent trailer and pushes cleanly.
+    let push_file = wt_push.join("export.ts");
+    std::fs::write(&push_file, "export const v = 1;\n").unwrap();
+    core.edits().record_formatted(
+        &core,
+        &wt_push,
+        "ulquiorra",
+        &push_file,
+        "",
+        "export const v = 1;\n",
+    );
+    let pushed = run_commit(
+        "ulquiorra",
+        serde_json::json!({
+            "message": "feat(migration): harden export CLI",
+            "push": true,
+        }),
+    )
+    .await
+    .unwrap();
+    let push_sha = pushed["commit"].as_str().unwrap();
+    let push_msg = git_in(&wt_push, &["log", "-1", "--format=%B", push_sha]);
+    assert!(
+        push_msg.contains("Agent: ") && push_msg.contains("Agent-Signature: "),
+        "secondary-repo commit must include signed Agent trailer: {push_msg}"
+    );
+    assert!(
+        pushed.get("notPushed").is_none(),
+        "secondary-repo push must succeed: {pushed}"
+    );
+    assert_eq!(
+        git_in(&secondary_remote, &["rev-parse", "refs/heads/feat/ee-push"]).trim(),
+        push_sha
+    );
+
+    // 2. Secondary-repo worktree commit -> sync rebase onto advanced origin/main -> push.
+    let sync_file = wt_sync.join("console.tsx");
+    std::fs::write(&sync_file, "export const Console = () => null;\n").unwrap();
+    core.edits().record_formatted(
+        &core,
+        &wt_sync,
+        "ginyu",
+        &sync_file,
+        "",
+        "export const Console = () => null;\n",
+    );
+    let pre_sync = run_commit(
+        "ginyu",
+        serde_json::json!({
+            "message": "feat(web): add Staff Console",
+        }),
+    )
+    .await
+    .unwrap();
+    let pre_sync_sha = pre_sync["commit"].as_str().unwrap().to_owned();
+
+    // Advance secondary origin/main so sync must replay ginyu's commit onto a new parent.
+    std::fs::write(secondary.join("upstream.txt"), "upstream 1\n").unwrap();
+    git_in(&secondary, &["add", "upstream.txt"]);
+    git_in(&secondary, &["commit", "-qm", "upstream 1"]);
+    git_in(&secondary, &["push", "-q", "origin", "main"]);
+    let new_main = git_in(&secondary, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    let synced = run_commit("ginyu", serde_json::json!({ "sync": true }))
+        .await
+        .unwrap();
+    assert!(synced.get("synced").is_some(), "{synced}");
+    let post_sync_sha = git_in(&wt_sync, &["rev-parse", "HEAD"]).trim().to_owned();
+    assert_ne!(post_sync_sha, pre_sync_sha, "sync must rebase commit");
+    assert_eq!(
+        git_in(&wt_sync, &["rev-parse", "HEAD^"]).trim(),
+        new_main,
+        "rebased commit parent must be new main"
+    );
+    let post_sync_msg = git_in(&wt_sync, &["log", "-1", "--format=%B", &post_sync_sha]);
+    assert!(
+        post_sync_msg.contains("Agent: ") && post_sync_msg.contains("Agent-Signature: "),
+        "rebased secondary-repo commit must keep signed Agent trailer: {post_sync_msg}"
+    );
+    let (rebased_tree, rebased_parents, rebased_raw_msg) =
+        crate::server::edits::footer::read_commit(&wt_sync, &post_sync_sha).unwrap();
+    let rebased_commit = Commit {
+        tree: &rebased_tree,
+        parents: &rebased_parents,
+    };
+    let verified_sig = trailers::verify(&rebased_raw_msg, &rebased_commit, &[host_public])
+        .expect("rebased secondary-repo commit must have a valid re-signed host signature");
+    assert_eq!(verified_sig.0, host_public);
+    assert!(
+        verified_sig.1.iter().any(|agent| agent.chat == "ginyu"),
+        "re-signed trailer must name ginyu: {:?}",
+        verified_sig.1
+    );
+
+    // Cross-agent safety guard: unrelated agent still cannot push ginyu's rebased commit.
+    let stray_err = run_commit(
+        "stray",
+        serde_json::json!({
+            "push": true,
+            "paths": [sync_file.to_string_lossy()],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        stray_err.contains("Not yours:") && !stray_err.contains("(no agent)"),
+        "unrelated agent must be refused with named owner, not (no agent): {stray_err}"
+    );
+
+    // Worker can push its own synced branch even via force: true before the branch exists on origin.
+    let ginyu_pushed = run_commit(
+        "ginyu",
+        serde_json::json!({
+            "force": true,
+            "push": true,
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        ginyu_pushed.get("notPushed").is_none(),
+        "ginyu push after sync must succeed: {ginyu_pushed}"
+    );
+    assert_eq!(
+        git_in(&secondary_remote, &["rev-parse", "refs/heads/feat/ee-sync"]).trim(),
+        post_sync_sha
+    );
+
+    // 3. Lead can push a follow-up synced commit by its worker, including with sikemux.trailers=false
+    //    (where ownership travels in signed refs/notes/committers across sync rebases).
+    git_in(
+        &secondary,
+        &["config", "--bool", "sikemux.trailers", "false"],
+    );
+    let note_file = wt_sync.join("console-v2.tsx");
+    std::fs::write(&note_file, "export const ConsoleV2 = () => null;\n").unwrap();
+    core.edits().record_formatted(
+        &core,
+        &wt_sync,
+        "ginyu",
+        &note_file,
+        "",
+        "export const ConsoleV2 = () => null;\n",
+    );
+    let unattributed_commit = run_commit(
+        "ginyu",
+        serde_json::json!({
+            "message": "feat(web): add Staff Console v2",
+        }),
+    )
+    .await
+    .unwrap();
+    let unattr_sha = unattributed_commit["commit"].as_str().unwrap().to_owned();
+    let unattr_msg = git_in(&wt_sync, &["log", "-1", "--format=%B", &unattr_sha]);
+    assert!(
+        !unattr_msg.contains("Agent:"),
+        "sikemux.trailers=false must omit trailers: {unattr_msg}"
+    );
+    assert!(
+        git(
+            &wt_sync,
+            &["notes", "--ref=refs/notes/committers", "show", &unattr_sha]
+        )
+        .is_ok(),
+        "sikemux.trailers=false in attached secondary repo must record signed committer note"
+    );
+
+    std::fs::write(secondary.join("upstream2.txt"), "upstream 2\n").unwrap();
+    git_in(&secondary, &["add", "upstream2.txt"]);
+    git_in(&secondary, &["commit", "-qm", "upstream 2"]);
+    git_in(&secondary, &["push", "-q", "origin", "main"]);
+
+    run_commit("ginyu", serde_json::json!({ "sync": true }))
+        .await
+        .unwrap();
+    let rebased_unattr = git_in(&wt_sync, &["rev-parse", "HEAD"]).trim().to_owned();
+    assert_ne!(rebased_unattr, unattr_sha);
+    assert!(
+        git(
+            &wt_sync,
+            &[
+                "notes",
+                "--ref=refs/notes/committers",
+                "show",
+                &rebased_unattr
+            ]
+        )
+        .is_ok(),
+        "sync rebase must carry signed committer note onto rebased commit"
+    );
+
+    // Lead can push a non-divergent follow-up unattributed commit on a new branch cleanly.
+    let wt_lead = root.join("sikemux-ee.worktrees/feat-ee-lead");
+    git_in(
+        &secondary,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/ee-lead",
+            wt_lead.to_str().unwrap(),
+        ],
+    );
+    let _ginyu2_chat = register_agent("ginyu2", &wt_lead, Some((&wt_lead, "feat/ee-lead")));
+    let lead_file = wt_lead.join("lead-push.tsx");
+    std::fs::write(&lead_file, "export const LeadPush = () => null;\n").unwrap();
+    core.edits().record_formatted(
+        &core,
+        &wt_lead,
+        "ginyu2",
+        &lead_file,
+        "",
+        "export const LeadPush = () => null;\n",
+    );
+    run_commit(
+        "ginyu2",
+        serde_json::json!({
+            "message": "feat(web): lead pushable unattributed commit",
+        }),
+    )
+    .await
+    .unwrap();
+    std::fs::write(secondary.join("upstream3.txt"), "upstream 3\n").unwrap();
+    git_in(&secondary, &["add", "upstream3.txt"]);
+    git_in(&secondary, &["commit", "-qm", "upstream 3"]);
+    git_in(&secondary, &["push", "-q", "origin", "main"]);
+    run_commit("ginyu2", serde_json::json!({ "sync": true }))
+        .await
+        .unwrap();
+    let rebased_lead = git_in(&wt_lead, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    // Unrelated agent is still blocked on the unattributed synced commit.
+    let stray_unattr = run_commit(
+        "stray",
+        serde_json::json!({
+            "push": true,
+            "paths": [lead_file.to_string_lossy()],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        stray_unattr.contains("Not yours:") && !stray_unattr.contains("(no agent)"),
+        "unrelated agent must still be refused on synced unattributed commit: {stray_unattr}"
+    );
+
+    // Lead can push its worker's synced unattributed commit.
+    let lead_pushed = run_commit(
+        "lead",
+        serde_json::json!({
+            "push": true,
+            "paths": [lead_file.to_string_lossy()],
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        lead_pushed.get("notPushed").is_none(),
+        "lead push of worker's synced unattributed commit must succeed: {lead_pushed}"
+    );
+    assert_eq!(
+        git_in(&secondary_remote, &["rev-parse", "refs/heads/feat/ee-lead"]).trim(),
+        rebased_lead
+    );
+}

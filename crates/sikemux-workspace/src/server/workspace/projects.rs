@@ -1173,6 +1173,27 @@ impl Workspaces {
             .collect()
     }
 
+    /// Every open project's workspace path plus every locally attached repository path,
+    /// deduplicated by canonical path.
+    pub fn project_and_repo_paths(&self) -> Vec<PathBuf> {
+        let published = self.published.locked();
+        let mut seen = HashSet::new();
+        let mut paths = Vec::new();
+        for project in &published.saved.projects {
+            let key = canonical_path(&project.path);
+            if seen.insert(key) {
+                paths.push(project.path.clone());
+            }
+            for (_, repo_path) in project.local_repos() {
+                let key = canonical_path(repo_path);
+                if seen.insert(key) {
+                    paths.push(repo_path.to_path_buf());
+                }
+            }
+        }
+        paths
+    }
+
     /// Every unique non-managed project workspace path and locally attached repository path on
     /// this host. Managed 0-repo homes (`data_dir/projects/<id>`) and Space homes are excluded
     /// so they never spawn git watchers or git subprocesses.
