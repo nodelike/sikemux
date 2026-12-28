@@ -67,6 +67,10 @@ impl Tab {
         match self.0 {}
     }
 
+    pub(crate) fn navigate_after(&self, _url: &str, _before: impl FnOnce() + Send + 'static) {
+        match self.0 {}
+    }
+
     pub fn set_bounds(&self, _frame: (f64, f64, f64, f64), _sides: (f64, f64)) {
         match self.0 {}
     }

@@ -255,7 +255,7 @@ impl BrowserManager {
 
     async fn picture_in(
         &self,
-        picturer: &tokio::sync::Mutex<Option<crate::preview::Preview>>,
+        slot: &crate::preview::PicturerSlot,
         private: bool,
         agent_id: &str,
         url: &str,
@@ -264,13 +264,13 @@ impl BrowserManager {
     ) -> Result<Vec<u8>, String> {
         let user_agent = fixed.user_agent().unwrap_or_else(crate::user_agent);
         let size = (f64::from(fixed.width), f64::from(fixed.height));
-        let mut picturer = picturer.lock().await;
-        let view = match picturer.as_mut() {
+        let mut guard = slot.lock().await;
+        let view = match guard.as_mut() {
             Some(view) => {
                 view.load(url, size, user_agent);
                 view
             }
-            None => picturer.insert(crate::preview::Preview::open(
+            None => guard.insert(crate::preview::Preview::open(
                 self.host(),
                 agent_id,
                 url,
@@ -298,7 +298,22 @@ impl BrowserManager {
             screenshot(view.view(), None, Some(crate::pins::with_room(&area, size))).await
         }
         .await;
-        view.view().hide();
+        if taken.is_ok() {
+            let stamp = slot.park_idle(view);
+            drop(guard);
+            if let Some(manager) = self.this() {
+                crate::spawn(async move {
+                    tokio::time::sleep(crate::preview::PICTURER_IDLE_LINGER).await;
+                    if private {
+                        manager.private_picturer.reap_if_idle(stamp);
+                    } else {
+                        manager.picturer.reap_if_idle(stamp);
+                    }
+                });
+            }
+        } else {
+            drop(guard.take());
+        }
         taken
     }
 

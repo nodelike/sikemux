@@ -112,6 +112,8 @@ impl TabStrip {
 impl BrowserManager {
     pub async fn relieve(&self, pressure: Pressure) {
         self.card_pool.clear();
+        self.picturer.clear_if_idle();
+        self.private_picturer.clear_if_idle();
         if self
             .relieving
             .swap(true, std::sync::atomic::Ordering::AcqRel)
