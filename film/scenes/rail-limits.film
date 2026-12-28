@@ -14,10 +14,10 @@ say "hold 600000"
 limits plan-limits.json
 settle 15
 snap rail-limits
-move 1274,725
+move 1274,772
 settle 2
 snap rail-limits-hover
-click 1274,725
+click 1274,772
 move 700,300
 settle 2
 snap rail-limits-opened
