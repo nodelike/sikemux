@@ -271,7 +271,8 @@ impl Triggers {
         self.change(|state| {
             let mut paused: u32 = 0;
             for trigger in &mut state.triggers {
-                if trigger.work_project.as_deref() == Some(project)
+                if !trigger.wait_chaser
+                    && trigger.work_project.as_deref() == Some(project)
                     && trigger.work_id == Some(work_id)
                     && trigger.stopped.is_none()
                 {

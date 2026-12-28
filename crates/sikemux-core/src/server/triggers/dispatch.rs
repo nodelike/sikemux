@@ -416,33 +416,35 @@ pub(super) async fn fire(core: Arc<Core>, mut firing: Firing) {
         }
     }
     let trigger = &firing.trigger;
-    let trigger_project = trigger.project_folder().map(str::to_owned).or_else(|| {
-        core.workspaces()
-            .agents()
-            .into_iter()
-            .find(|agent| agent.id == trigger.agent_id)
-            .and_then(|agent| {
-                core.workspaces()
-                    .projects()
-                    .into_iter()
-                    .find(|project| project.id == agent.project)
-                    .map(|project| project.path.to_string_lossy().into_owned())
-            })
-    });
-    if let Some(project) = trigger_project.as_deref() {
-        let note = firing
-            .request
-            .as_ref()
-            .and_then(|req| req.summary.as_deref())
-            .unwrap_or(&trigger.title);
-        let settlements = super::super::board::barriers::settle_trigger_in_barriers(
-            &core,
-            project,
-            trigger.id,
-            Some(note),
-        );
-        for settlement in settlements {
-            super::api::cancel_ids(&core, &settlement.cancelled_trigger_ids);
+    if !trigger.wait_chaser {
+        let trigger_project = trigger.project_folder().map(str::to_owned).or_else(|| {
+            core.workspaces()
+                .agents()
+                .into_iter()
+                .find(|agent| agent.id == trigger.agent_id)
+                .and_then(|agent| {
+                    core.workspaces()
+                        .projects()
+                        .into_iter()
+                        .find(|project| project.id == agent.project)
+                        .map(|project| project.path.to_string_lossy().into_owned())
+                })
+        });
+        if let Some(project) = trigger_project.as_deref() {
+            let note = firing
+                .request
+                .as_ref()
+                .and_then(|req| req.summary.as_deref())
+                .unwrap_or(&trigger.title);
+            let settlements = super::super::board::barriers::settle_trigger_in_barriers(
+                &core,
+                project,
+                trigger.id,
+                Some(note),
+            );
+            for settlement in settlements {
+                super::api::cancel_ids(&core, &settlement.cancelled_trigger_ids);
+            }
         }
     }
     if !trigger.wait_chaser {
@@ -622,7 +624,11 @@ pub(crate) fn external_waits(
             if trigger.rests() {
                 return None;
             }
-            let barrier_card = barrier_trigger_cards.get(&trigger.id).copied();
+            let belongs_to_folder = trigger.project_folder() == Some(folder)
+                || project_agents.contains(&trigger.agent_id);
+            let barrier_card = (!trigger.wait_chaser && belongs_to_folder)
+                .then(|| barrier_trigger_cards.get(&trigger.id).copied())
+                .flatten();
             let is_owned_one_shot = !trigger.is_project_scoped()
                 && !trigger.wait_chaser
                 && trigger.work_id.is_none()

@@ -1995,3 +1995,96 @@ fn wait_chaser_trigger_caps_repeating_fires_and_binds_work_metadata() {
         "chaser trigger must self-terminate after max_reminders fires"
     );
 }
+
+#[tokio::test]
+async fn wait_chaser_is_host_local_not_replicable_and_excluded_from_board_triggers() {
+    use crate::server::workspace::{add_project, new_agent, AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::ServerCore;
+    use sikemux_wire::protocol::PermissionMode;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let proj_dir = tmp.path().join("proj-local");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let project = add_project(&core, AddProjectParams::at(proj_dir))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+    let identity = project
+        .identity
+        .clone()
+        .expect("project should have an identity");
+    core.workspaces()
+        .put_agent(new_agent(
+            "chief-local".into(),
+            "claude".into(),
+            project.id.clone(),
+            project.path.clone(),
+            PermissionMode::default(),
+        ))
+        .unwrap();
+    core.workspaces()
+        .set_chief(&project.id, "chief-local", 1)
+        .unwrap();
+
+    let tid = super::api::schedule_wait_chaser(
+        &core,
+        "chief-local",
+        &folder,
+        42,
+        "Chase #42".to_owned(),
+        "Call `work_wait` with op `chase`".to_owned(),
+        120,
+        3,
+    )
+    .unwrap();
+
+    {
+        let state = core.triggers().state.locked();
+        let tr = state.triggers.iter().find(|t| t.id == tid).unwrap();
+        assert_eq!(tr.binding(), super::TriggerBinding::HostLocal);
+        assert!(
+            !tr.is_replicable(),
+            "wait_chaser must never replicate across linked hosts"
+        );
+        assert_eq!(
+            tr.project_folder(),
+            None,
+            "wait_chaser must not masquerade as a project/board trigger"
+        );
+        assert!(
+            !super::api::yours_for_test(tr, "other-agent", &folder),
+            "other agents in the same project must not own/delete a wait_chaser"
+        );
+        assert!(
+            super::api::yours_for_test(tr, "chief-local", &folder),
+            "the owning agent still owns its wait_chaser"
+        );
+    }
+
+    assert!(
+        core.triggers().on_board(&folder).is_empty(),
+        "wait_chaser must be excluded from on_board"
+    );
+    let board_count = core
+        .triggers()
+        .state
+        .locked()
+        .triggers
+        .iter()
+        .filter(|t| t.project_folder() == Some(folder.as_str()))
+        .count();
+    assert_eq!(
+        board_count, 0,
+        "wait_chaser must not consume MAX_PER_BOARD quota"
+    );
+
+    let recorded = super::dispatch::record(&core, &identity).expect("record returns JSON array");
+    assert_eq!(
+        recorded.as_array().map(Vec::len),
+        Some(0),
+        "dispatch::record must not serialize HostLocal wait_chaser triggers"
+    );
+}
