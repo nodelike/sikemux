@@ -399,7 +399,7 @@ impl Db {
         let done = (|| {
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if unknown {
-                drop_entries(&tx, &held.key)?;
+                drop_held_entries(&tx, &held.key)?;
             }
             write_store(&tx, kept, held, leaving)?;
             tx.commit()
@@ -410,18 +410,312 @@ impl Db {
         })
     }
 
-    /// Drops a store that moved to another key.
+    /// Drops a store's `Held`-managed rows that moved to another key, keeping any SQLite-only
+    /// research rows (`topic_card`) untouched until explicitly rekeyed or removed.
     pub(super) fn forget(&mut self, key: &str) {
         self.written.remove(key);
         let dropped = (|| -> rusqlite::Result<()> {
             let tx = self.connection.transaction()?;
-            drop_entries(&tx, key)?;
-            tx.execute("DELETE FROM stores WHERE key = ?1", [key])?;
+            drop_held_entries(&tx, key)?;
+            let has_topic_cards: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM entries WHERE key = ?1 AND kind = 'topic_card')",
+                [key],
+                |row| row.get(0),
+            )?;
+            if !has_topic_cards {
+                tx.execute("DELETE FROM stores WHERE key = ?1", [key])?;
+            }
             tx.commit()
         })();
         if let Err(error) = dropped {
             eprintln!("sikemux core: memory store {key} was not removed: {error}");
         }
+    }
+
+    /// Whether any key in `keys` holds SQLite-only research rows (`topic_card` in `entries` or
+    /// primary `sources`).
+    pub(super) fn has_research_rows(&self, keys: &[String]) -> bool {
+        if keys.is_empty() {
+            return false;
+        }
+        let places = vec!["?"; keys.len()].join(", ");
+        let values: Vec<rusqlite::types::Value> =
+            keys.iter().map(|key| key.clone().into()).collect();
+        let has_cards = self
+            .connection
+            .prepare(&format!(
+                "SELECT EXISTS (
+                     SELECT 1 FROM entries
+                     WHERE key IN ({places}) AND kind = 'topic_card'
+                 )"
+            ))
+            .and_then(|mut stmt| {
+                stmt.query_row(params_from_iter(values.iter().cloned()), |row| {
+                    row.get::<_, bool>(0)
+                })
+            })
+            .unwrap_or(false);
+        if has_cards {
+            return true;
+        }
+        self.connection
+            .prepare(&format!(
+                "SELECT EXISTS (SELECT 1 FROM sources WHERE store_key IN ({places}))"
+            ))
+            .and_then(|mut stmt| {
+                stmt.query_row(params_from_iter(values), |row| row.get::<_, bool>(0))
+            })
+            .unwrap_or(false)
+    }
+
+    /// Atomically moves SQLite-backed research rows (`topic_card` entries, `sources`,
+    /// `source_chunks`, and auxiliary store-keyed tables) from `old` to `new`, updating
+    /// `storeKey`/`orgId` metadata while preserving `rowid`s so FTS5 indexes remain intact.
+    pub(super) fn rekey_store(
+        &mut self,
+        old: &str,
+        new: &str,
+        target_org_id: Option<Option<&str>>,
+    ) -> Result<bool, String> {
+        if old == new || old.is_empty() || new.is_empty() {
+            return Ok(false);
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| format!("failed to open rekey transaction: {error}"))?;
+        let mut changed = false;
+
+        // 1. Move Living Topic Cards (`entries.kind = 'topic_card'`) preserving rowids for FTS5.
+        let card_rows: Vec<(i64, i64, i64, String)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT rowid, id, nth, body
+                     FROM entries
+                     WHERE key = ?1 AND kind = 'topic_card'",
+                )
+                .map_err(|error| format!("failed to query topic cards for rekey: {error}"))?;
+            let mapped = stmt
+                .query_map([old], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(|error| format!("failed to map topic cards for rekey: {error}"))?;
+            mapped
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|error| format!("failed to collect topic cards for rekey: {error}"))?
+        };
+        if !card_rows.is_empty() {
+            tx.execute(
+                "INSERT INTO stores (key, meta) VALUES (?1, '{}') ON CONFLICT(key) DO NOTHING",
+                [new],
+            )
+            .map_err(|error| format!("failed to ensure target store row for rekey: {error}"))?;
+            for (rowid, id, nth, body) in card_rows {
+                let conflict: bool = tx
+                    .query_row(
+                        "SELECT EXISTS (
+                             SELECT 1 FROM entries
+                             WHERE key = ?1 AND kind = 'topic_card' AND id = ?2 AND nth = ?3
+                         )",
+                        params![new, id, nth],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| format!("failed to check topic card conflict: {error}"))?;
+                if conflict {
+                    tx.execute("DELETE FROM entries_fts WHERE rowid = ?1", [rowid])
+                        .map_err(|error| format!("failed to drop duplicate card fts: {error}"))?;
+                    tx.execute("DELETE FROM entries WHERE rowid = ?1", [rowid])
+                        .map_err(|error| format!("failed to drop duplicate card: {error}"))?;
+                    changed = true;
+                    continue;
+                }
+                let updated_body =
+                    rewrite_topic_card_body(&body, old, new, target_org_id).unwrap_or(body);
+                tx.execute(
+                    "UPDATE entries SET key = ?2, body = ?3 WHERE rowid = ?1",
+                    params![rowid, new, updated_body],
+                )
+                .map_err(|error| format!("failed to rekey topic card row: {error}"))?;
+                changed = true;
+            }
+        }
+
+        // 2. Move primary `sources` and `source_chunks` (preserving chunk rowids for FTS5).
+        let source_rows: Vec<(String, String)> = {
+            let mut stmt = tx
+                .prepare("SELECT source_id, content_sha256 FROM sources WHERE store_key = ?1")
+                .map_err(|error| format!("failed to query sources for rekey: {error}"))?;
+            let mapped = stmt
+                .query_map([old], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|error| format!("failed to map sources for rekey: {error}"))?;
+            mapped
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|error| format!("failed to collect sources for rekey: {error}"))?
+        };
+        for (source_id, sha) in source_rows {
+            let duplicate: bool = tx
+                .query_row(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM sources
+                         WHERE store_key = ?1 AND content_sha256 = ?2
+                     )",
+                    params![new, &sha],
+                    |row| row.get(0),
+                )
+                .map_err(|error| format!("failed to check duplicate source: {error}"))?;
+            if duplicate {
+                tx.execute(
+                    "DELETE FROM source_chunks_fts
+                     WHERE rowid IN (SELECT rowid FROM source_chunks WHERE source_id = ?1)",
+                    [&source_id],
+                )
+                .map_err(|error| format!("failed to drop duplicate source chunk fts: {error}"))?;
+                tx.execute(
+                    "DELETE FROM source_chunks WHERE source_id = ?1",
+                    [&source_id],
+                )
+                .map_err(|error| format!("failed to drop duplicate source chunks: {error}"))?;
+                tx.execute("DELETE FROM sources WHERE source_id = ?1", [&source_id])
+                    .map_err(|error| format!("failed to drop duplicate source: {error}"))?;
+            } else if let Some(new_org) = target_org_id {
+                tx.execute(
+                    "UPDATE sources SET store_key = ?2, org_id = ?3 WHERE source_id = ?1",
+                    params![&source_id, new, new_org],
+                )
+                .map_err(|error| format!("failed to rekey source: {error}"))?;
+                tx.execute(
+                    "UPDATE source_chunks SET store_key = ?2, org_id = ?3 WHERE source_id = ?1",
+                    params![&source_id, new, new_org],
+                )
+                .map_err(|error| format!("failed to rekey source chunks: {error}"))?;
+            } else {
+                tx.execute(
+                    "UPDATE sources SET store_key = ?2 WHERE source_id = ?1",
+                    params![&source_id, new],
+                )
+                .map_err(|error| format!("failed to rekey source: {error}"))?;
+                tx.execute(
+                    "UPDATE source_chunks SET store_key = ?2 WHERE source_id = ?1",
+                    params![&source_id, new],
+                )
+                .map_err(|error| format!("failed to rekey source chunks: {error}"))?;
+            }
+            changed = true;
+        }
+
+        // 3. Rekey auxiliary store-scoped tables.
+        let rule_cand_moved = tx
+            .execute(
+                "UPDATE OR IGNORE rule_candidates SET store_key = ?2 WHERE store_key = ?1",
+                params![old, new],
+            )
+            .map_err(|error| format!("failed to rekey rule_candidates: {error}"))?;
+        let _ = tx.execute("DELETE FROM rule_candidates WHERE store_key = ?1", [old]);
+        let edges_moved = tx
+            .execute(
+                "UPDATE memory_edges SET store_key = ?2 WHERE store_key = ?1",
+                params![old, new],
+            )
+            .map_err(|error| format!("failed to rekey memory_edges: {error}"))?;
+        let preimages_moved = tx
+            .execute(
+                "UPDATE dream_preimages SET store_key = ?2 WHERE store_key = ?1",
+                params![old, new],
+            )
+            .map_err(|error| format!("failed to rekey dream_preimages: {error}"))?;
+        let runs_moved = tx
+            .execute(
+                "UPDATE dream_runs SET store_key = ?2 WHERE store_key = ?1",
+                params![old, new],
+            )
+            .map_err(|error| format!("failed to rekey dream_runs: {error}"))?;
+        let detectors_moved = tx
+            .execute(
+                "UPDATE detector_rules SET scope_key = ?2 WHERE scope_key = ?1",
+                params![old, new],
+            )
+            .map_err(|error| format!("failed to rekey detector_rules: {error}"))?;
+        if rule_cand_moved + edges_moved + preimages_moved + runs_moved + detectors_moved > 0 {
+            changed = true;
+        }
+
+        tx.commit()
+            .map_err(|error| format!("failed to commit rekey transaction: {error}"))?;
+        Ok(changed)
+    }
+
+    /// Updates `org_id` on SQLite research rows for a Space whose `org_id` rebound across orgs.
+    pub(super) fn rekey_space_org(
+        &mut self,
+        space_key: &str,
+        old_org: Option<&str>,
+        new_org: Option<&str>,
+    ) -> Result<bool, String> {
+        if space_key.is_empty() || old_org == new_org {
+            return Ok(false);
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| format!("failed to open space org rekey tx: {error}"))?;
+        let mut changed = false;
+
+        let src_updated = tx
+            .execute(
+                "UPDATE sources SET org_id = ?3 WHERE store_key = ?1 AND org_id IS ?2",
+                params![space_key, old_org, new_org],
+            )
+            .map_err(|error| format!("failed to rekey space sources org_id: {error}"))?;
+        let chunk_updated = tx
+            .execute(
+                "UPDATE source_chunks SET org_id = ?3 WHERE store_key = ?1 AND org_id IS ?2",
+                params![space_key, old_org, new_org],
+            )
+            .map_err(|error| format!("failed to rekey space source_chunks org_id: {error}"))?;
+        if src_updated + chunk_updated > 0 {
+            changed = true;
+        }
+
+        let card_rows: Vec<(i64, String)> = {
+            let mut stmt = tx
+                .prepare("SELECT rowid, body FROM entries WHERE key = ?1 AND kind = 'topic_card'")
+                .map_err(|error| format!("failed to query space topic cards: {error}"))?;
+            let mapped = stmt
+                .query_map([space_key], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|error| format!("failed to map space topic cards: {error}"))?;
+            mapped
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|error| format!("failed to collect space topic cards: {error}"))?
+        };
+        for (rowid, body) in card_rows {
+            if let Some(updated) =
+                rewrite_topic_card_body(&body, space_key, space_key, Some(new_org))
+            {
+                if updated != body {
+                    tx.execute(
+                        "UPDATE entries SET body = ?2 WHERE rowid = ?1",
+                        params![rowid, updated],
+                    )
+                    .map_err(|error| {
+                        format!("failed to update space topic card org_id: {error}")
+                    })?;
+                    changed = true;
+                }
+            }
+        }
+
+        tx.commit()
+            .map_err(|error| format!("failed to commit space org rekey tx: {error}"))?;
+        Ok(changed)
     }
 
     /// Ranks active rules, fresh knowledge, and standing decisions strictly within `applying` by
@@ -648,13 +942,55 @@ fn run_search(
     Ok(ranked.into_iter().map(|(hit, _)| hit).collect())
 }
 
-fn drop_entries(tx: &rusqlite::Transaction<'_>, key: &str) -> rusqlite::Result<()> {
+fn drop_held_entries(tx: &rusqlite::Transaction<'_>, key: &str) -> rusqlite::Result<()> {
     tx.execute(
-        "DELETE FROM entries_fts WHERE rowid IN (SELECT rowid FROM entries WHERE key = ?1)",
+        "DELETE FROM entries_fts
+         WHERE rowid IN (SELECT rowid FROM entries WHERE key = ?1 AND kind != 'topic_card')",
         [key],
     )?;
-    tx.execute("DELETE FROM entries WHERE key = ?1", [key])?;
+    tx.execute(
+        "DELETE FROM entries WHERE key = ?1 AND kind != 'topic_card'",
+        [key],
+    )?;
     Ok(())
+}
+
+fn rewrite_topic_card_body(
+    body: &str,
+    old_key: &str,
+    new_key: &str,
+    target_org_id: Option<Option<&str>>,
+) -> Option<String> {
+    let mut val: serde_json::Value = serde_json::from_str(body).ok()?;
+    let obj = val.as_object_mut()?;
+    obj.insert(
+        "storeKey".to_owned(),
+        serde_json::Value::String(new_key.to_owned()),
+    );
+    if obj
+        .get("projectKey")
+        .and_then(|v| v.as_str())
+        .is_some_and(|pk| pk == old_key)
+    {
+        obj.insert(
+            "projectKey".to_owned(),
+            serde_json::Value::String(new_key.to_owned()),
+        );
+    }
+    if let Some(new_org) = target_org_id {
+        match new_org {
+            Some(org) => {
+                obj.insert(
+                    "orgId".to_owned(),
+                    serde_json::Value::String(org.to_owned()),
+                );
+            }
+            None => {
+                obj.remove("orgId");
+            }
+        }
+    }
+    serde_json::to_string(&val).ok()
 }
 
 fn write_store(

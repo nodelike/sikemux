@@ -465,6 +465,16 @@ impl Board {
         }
     }
 
+    /// Whether this board holds any cards, decisions, drift audits, receipts, or non-default
+    /// settings.
+    pub fn has_content(&self) -> bool {
+        !self.cards.is_empty()
+            || !self.decided.is_none()
+            || !self.audits.is_none()
+            || !self.receipts.is_empty()
+            || self.settings != BoardSettings::default()
+    }
+
     /// What is saved of it, copied, which is quicker than writing it out as
     /// JSON while its lock is held.
     fn saved(&self) -> Self {

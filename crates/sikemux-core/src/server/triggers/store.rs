@@ -148,12 +148,15 @@ impl Triggers {
         }
     }
 
-    /// Removes all local and mirrored triggers bound to a revoked/archived org project.
+    /// Removes triggers bound to a replaced/revoked org project. When `preserve_local_triggers`
+    /// is true (e.g. in-place cross-org migration), local triggers keyed by `folder` stay intact
+    /// while old-org scoped triggers and cached org mirrors are removed.
     pub(crate) fn purge_org_project(
         &self,
         folder: &str,
         org_id: &str,
         org_project_id: &str,
+        preserve_local_triggers: bool,
     ) -> usize {
         let identity = sikemux_view::workspace::org_project_identity(org_id, org_project_id);
         let project_key = crate::server::shares::org_project_key(org_id, org_project_id);
@@ -161,7 +164,8 @@ impl Triggers {
         let removed = self.change(|saved| {
             let before = saved.triggers.len();
             saved.triggers.retain(|trigger| {
-                let matches_folder = !folder.is_empty()
+                let matches_folder = !preserve_local_triggers
+                    && !folder.is_empty()
                     && (trigger.board.as_deref() == Some(folder)
                         || trigger.work_project.as_deref() == Some(folder)
                         || trigger

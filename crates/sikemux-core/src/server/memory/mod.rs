@@ -899,10 +899,17 @@ pub(crate) fn rekey(core: &Core, renamed: &[(String, String)]) {
     let mut state = memory.state.locked();
     state.spaces = project_spaces;
     state.space_names = space_names;
-    state.space_orgs = space_orgs;
+    let prev_space_orgs = std::mem::replace(&mut state.space_orgs, space_orgs);
     state.space_overlaps = space_overlaps;
     state.space_homes = space_homes;
-    let active_keys: HashSet<&str> = keys.values().map(String::as_str).collect();
+    let space_org_changes: Vec<(String, Option<String>, Option<String>)> = prev_space_orgs
+        .into_iter()
+        .filter_map(|(space_id, prev_org)| {
+            let new_org = state.space_orgs.get(&space_id)?.clone();
+            (prev_org != new_org).then(|| (space_key(&space_id), prev_org, new_org))
+        })
+        .collect();
+    let active_keys: HashSet<String> = keys.values().cloned().collect();
     let prev_renames: Vec<(String, String)> = keys
         .iter()
         .filter_map(|(folder, new_key)| {
@@ -959,34 +966,75 @@ pub(crate) fn rekey(core: &Core, renamed: &[(String, String)]) {
             memory.save(&mut state, &key);
         }
     }
-    let moves: Vec<(String, String)> = (renames.into_iter())
-        .filter(|(old, _)| state.held.contains_key(old))
-        .collect();
-    if moves.is_empty() {
-        return;
-    }
-    for (old, new) in moves {
-        let Some(mut moving) = state.held.remove(&old) else {
-            continue;
+    let mut any_moved = false;
+    for (old, new) in renames {
+        let had_held = if let Some(mut moving) = state.held.remove(&old) {
+            moving.was.insert(old.clone());
+            match state.held.get_mut(&new) {
+                Some(held) => held.take_in(moving),
+                None => {
+                    moving.key = new.clone();
+                    state.held.insert(new.clone(), moving);
+                }
+            }
+            let pointing: Vec<String> = (state.held.values_mut())
+                .filter_map(|held| moving::rekeyed(held, &old, &new).then(|| held.key.clone()))
+                .collect();
+            for key in pointing.iter().chain([&new]) {
+                memory.save(&mut state, key);
+            }
+            any_moved = true;
+            true
+        } else {
+            false
         };
-        moving.was.insert(old.clone());
-        match state.held.get_mut(&new) {
-            Some(held) => held.take_in(moving),
-            None => {
-                moving.key = new.clone();
-                state.held.insert(new.clone(), moving);
+
+        let mut sql_moved = false;
+        if !active_keys.contains(old.as_str()) {
+            let target_org: Option<Option<&str>> = if let Some((new_org, _)) =
+                sikemux_view::workspace::parse_org_project_identity(&new)
+            {
+                Some(Some(new_org))
+            } else if sikemux_view::workspace::parse_org_project_identity(&old).is_some() {
+                Some(None)
+            } else {
+                None
+            };
+            match memory.db.locked().rekey_store(&old, &new, target_org) {
+                Ok(moved) => {
+                    sql_moved = moved;
+                    any_moved |= moved;
+                }
+                Err(error) => {
+                    eprintln!(
+                        "sikemux core: failed to rekey sqlite memory {old} -> {new}: {error}"
+                    );
+                }
             }
         }
-        let pointing: Vec<String> = (state.held.values_mut())
-            .filter_map(|held| moving::rekeyed(held, &old, &new).then(|| held.key.clone()))
-            .collect();
-        for key in pointing.iter().chain([&new]) {
-            memory.save(&mut state, key);
+
+        if had_held || sql_moved {
+            memory.forget(&old);
         }
-        memory.forget(&old);
+    }
+    for (space_sk, prev_org, new_org) in space_org_changes {
+        match memory
+            .db
+            .locked()
+            .rekey_space_org(&space_sk, prev_org.as_deref(), new_org.as_deref())
+        {
+            Ok(moved) => any_moved |= moved,
+            Err(error) => {
+                eprintln!(
+                    "sikemux core: failed to rekey space research org for {space_sk}: {error}"
+                );
+            }
+        }
     }
     drop(state);
-    tell_clients(core, true);
+    if any_moved {
+        tell_clients(core, true);
+    }
 }
 
 impl crate::server::part::Part for Memory {
@@ -1277,7 +1325,7 @@ pub(crate) fn project_entry_counts(core: &Core, project: &str) -> (usize, usize)
 }
 
 /// Whether any project-scoped memory store for `folder` or `identity` holds rules, knowledge,
-/// or decisions (read-only; never creates a store).
+/// decisions, Living Topic Cards, or primary sources (read-only; never creates a store).
 pub(crate) fn project_has_entries(core: &Core, folder: &str, identity: Option<&str>) -> bool {
     let state = core.memory().state.locked();
     let has_any = |held: &Held| {
@@ -1294,21 +1342,40 @@ pub(crate) fn project_has_entries(core: &Core, folder: &str, identity: Option<&s
     if state.held.get(folder).is_some_and(has_any) {
         return true;
     }
-    state
+    if state
         .keys
         .get(folder)
         .and_then(|key| state.held.get(key))
         .is_some_and(has_any)
+    {
+        return true;
+    }
+    let mut keys: Vec<String> = Vec::new();
+    let mut push = |k: &str| {
+        if !k.is_empty() && !keys.iter().any(|existing| existing == k) {
+            keys.push(k.to_owned());
+        }
+    };
+    push(folder);
+    if let Some(id) = identity {
+        push(id);
+    }
+    if let Some(mapped) = state.keys.get(folder) {
+        push(mapped);
+    }
+    drop(state);
+    core.memory().db.locked().has_research_rows(&keys)
 }
 
 /// Whether the Space memory store for `space_id` (or its home folder) holds any rules,
-/// knowledge, or decisions (read-only; never creates a store).
+/// knowledge, decisions, Living Topic Cards, or primary sources (read-only; never creates a store).
 pub(crate) fn space_has_entries(core: &Core, space_id: &str, home_folder: Option<&str>) -> bool {
     let state = core.memory().state.locked();
     let has_any = |held: &Held| {
         !held.rules.is_empty() || !held.knowledge.is_empty() || !held.decisions.is_empty()
     };
-    if state.held.get(&space_key(space_id)).is_some_and(has_any) {
+    let sk = space_key(space_id);
+    if state.held.get(&sk).is_some_and(has_any) {
         return true;
     }
     let home_id = sikemux_view::workspace::space_home_identity(space_id);
@@ -1327,7 +1394,19 @@ pub(crate) fn space_has_entries(core: &Core, space_id: &str, home_folder: Option
             return true;
         }
     }
-    false
+    let mut keys = vec![sk, home_id];
+    if let Some(folder) = home_folder {
+        if !folder.is_empty() && !keys.iter().any(|existing| existing == folder) {
+            keys.push(folder.to_owned());
+        }
+        if let Some(mapped) = state.keys.get(folder) {
+            if !mapped.is_empty() && !keys.iter().any(|existing| existing == mapped) {
+                keys.push(mapped.clone());
+            }
+        }
+    }
+    drop(state);
+    core.memory().db.locked().has_research_rows(&keys)
 }
 
 /// What applies to `project`, with sensitive entries left out unless Sikemux's
