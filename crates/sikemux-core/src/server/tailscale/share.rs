@@ -171,6 +171,36 @@ impl ShareManager {
         self.kept.flush_until(deadline)
     }
 
+    #[cfg(test)]
+    pub(crate) fn seed_test_active_share(
+        &self,
+        execution_id: &str,
+        project: &str,
+        task_id: &str,
+        label: &str,
+        local_port: u16,
+    ) {
+        let mut state = self.state.locked();
+        state.active.insert(
+            execution_id.to_owned(),
+            ActiveShare {
+                execution_id: execution_id.to_owned(),
+                project: project.to_owned(),
+                task_id: task_id.to_owned(),
+                label: label.to_owned(),
+                local_port,
+                dns_name: "studio.tail1234.ts.net".to_owned(),
+                private_port: Some(local_port),
+                private_url: Some(format!("https://studio.tail1234.ts.net:{local_port}")),
+                public_port: None,
+                public_url: None,
+                public_started_at: None,
+                host_blocked_hint: None,
+                updated_at: 100,
+            },
+        );
+    }
+
     pub(crate) fn capabilities(&self, snapshot: &StatusSnapshot) -> TailscaleCapabilities {
         let state = self.state.locked();
         let connected = snapshot.state == TailscaleState::Connected;
@@ -1262,16 +1292,16 @@ fn spawn_host_probe(
     dns_name: String,
     after_restart: bool,
 ) {
-    let Some(core) = core.arc() else {
+    let Some(core_arc) = core.arc() else {
         return;
     };
-    tokio::spawn(async move {
+    core.spawn(async move {
         if after_restart {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         let hint = probe::probe_host_blocked(local_port, &dns_name).await;
-        core.tailscale().record_host_blocked_hint(
-            &core,
+        core_arc.tailscale().record_host_blocked_hint(
+            &core_arc,
             &execution_id,
             local_port,
             &dns_name,

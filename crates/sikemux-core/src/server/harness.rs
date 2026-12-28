@@ -480,10 +480,16 @@ pub(crate) fn note_output(core: &Arc<Core>, id: SessionId) {
     let Some((execution_id, project)) = pending else {
         return;
     };
-    let core = core.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(OUTPUT_EVENT_GAP).await;
+    let Some(runtime) = core.runtime() else {
         core.harness().change(|state| {
+            state.output_pending.remove(&execution_id);
+        });
+        return;
+    };
+    let core_arc = core.clone();
+    runtime.spawn(async move {
+        tokio::time::sleep(OUTPUT_EVENT_GAP).await;
+        core_arc.harness().change(|state| {
             state.output_pending.remove(&execution_id);
             state
                 .journals

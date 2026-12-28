@@ -2,13 +2,16 @@
 //! reach it again, what it listens on, and the parts each feature keeps on it.
 
 use std::any::Any;
-use std::sync::{Arc, Weak};
+use std::future::Future;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Instant;
 
 use serde_json::Value;
 use sikemux_pty::error::PtyError;
 use sikemux_wire::protocol::ErrorKind;
+use tokio::runtime::Handle;
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
 #[derive(Debug)]
 pub struct CoreError {
@@ -140,6 +143,7 @@ pub struct Core {
     me: Weak<Core>,
     /// When this core's clock reads zero, which session times count from.
     started: Instant,
+    runtime: OnceLock<Handle>,
     shutdown: watch::Sender<bool>,
     pub listening: Listening,
     parts: Vec<Parts>,
@@ -154,13 +158,50 @@ impl Core {
         listening: Listening,
         parts: impl FnOnce(&Weak<Core>) -> Vec<Parts>,
     ) -> Arc<Self> {
+        let runtime = OnceLock::new();
+        if let Ok(handle) = Handle::try_current() {
+            let _ = runtime.set(handle);
+        }
         Arc::new_cyclic(|me| Self {
             me: me.clone(),
             started,
+            runtime,
             shutdown: watch::channel(false).0,
             listening,
             parts: parts(me),
         })
+    }
+
+    /// Records the Tokio runtime driving this core when it was built before entering one.
+    pub fn set_runtime(&self, handle: Handle) {
+        let _ = self.runtime.set(handle);
+    }
+
+    /// The Tokio runtime driving this core: the current thread's runtime when already on one,
+    /// otherwise the handle captured when the core was built or started.
+    pub fn runtime(&self) -> Option<Handle> {
+        Handle::try_current()
+            .ok()
+            .or_else(|| self.runtime.get().cloned())
+    }
+
+    /// Spawns an async task on this core's Tokio runtime from any thread, including sync
+    /// PTY/session/drain callbacks running outside a Tokio worker context.
+    pub fn spawn<F>(&self, future: F) -> Option<JoinHandle<F::Output>>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.runtime().map(|runtime| runtime.spawn(future))
+    }
+
+    /// Spawns a blocking task on this core's Tokio runtime from any thread.
+    pub fn spawn_blocking<F, R>(&self, work: F) -> Option<JoinHandle<R>>
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        self.runtime().map(|runtime| runtime.spawn_blocking(work))
     }
 
     /// The parts of this core that are a `T`.

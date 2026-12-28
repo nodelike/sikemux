@@ -441,9 +441,9 @@ impl Line {
             .and_then(|run| run.execution_id.clone());
         if let Some(execution_id) = process {
             drop(state);
-            let core = core.arc().ok_or("the core is stopping")?;
-            tokio::spawn(async move {
-                let _ = super::harness::stop_run(&core, &execution_id).await;
+            let core_arc = core.arc().ok_or("the core is stopping")?;
+            core.spawn(async move {
+                let _ = super::harness::stop_run(&core_arc, &execution_id).await;
             });
             return Ok(());
         }
@@ -814,28 +814,33 @@ impl Line {
         if self.tending.swap(true, Ordering::AcqRel) {
             return;
         }
-        let core = Arc::downgrade(core);
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(LOOK_EVERY).await;
-                let Some(owner) = core.upgrade() else {
-                    return;
-                };
-                let measured = {
-                    let owner = owner.clone();
-                    sikemux_process::lanes::run(
-                        sikemux_process::lanes::Lane::Proc,
-                        "line.measure",
-                        move || measure(&owner),
-                    )
-                    .await
-                };
-                if !matches!(measured, Ok(true)) {
-                    return;
+        let weak = Arc::downgrade(core);
+        if core
+            .spawn(async move {
+                loop {
+                    tokio::time::sleep(LOOK_EVERY).await;
+                    let Some(owner) = weak.upgrade() else {
+                        return;
+                    };
+                    let measured = {
+                        let owner = owner.clone();
+                        sikemux_process::lanes::run(
+                            sikemux_process::lanes::Lane::Proc,
+                            "line.measure",
+                            move || measure(&owner),
+                        )
+                        .await
+                    };
+                    if !matches!(measured, Ok(true)) {
+                        return;
+                    }
+                    tidy(&owner);
                 }
-                tidy(&owner);
-            }
-        });
+            })
+            .is_none()
+        {
+            self.tending.store(false, Ordering::Release);
+        }
     }
 
     /// Keeps the line as it is now, then tells the callers and clients it moved.
@@ -923,10 +928,10 @@ fn tell(core: &Arc<Core>, agent: Option<String>, words: String) {
     let Some(agent) = agent else {
         return;
     };
-    let core = core.clone();
-    tokio::spawn(async move {
+    let core_arc = core.clone();
+    core.spawn(async move {
         let why = "about something it holds that only one agent uses at a time";
-        let _ = super::messages::work_from_sikemux(&core, agent, words, why).await;
+        let _ = super::messages::work_from_sikemux(&core_arc, agent, words, why).await;
     });
 }
 

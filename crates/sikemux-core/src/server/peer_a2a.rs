@@ -708,7 +708,7 @@ pub(crate) fn on_agent_turn_ended(core: &Core, agent_id: &str, ending: &Ending) 
     if matches!(ending, Ending::Finished) && core.peer().a2a.take_pull_drain_armed(agent_id) {
         if let Some(core_arc) = core.arc() {
             let agent_id = agent_id.to_owned();
-            tokio::spawn(async move {
+            core.spawn(async move {
                 let _ = drain_next_pull_message(&core_arc, &agent_id).await;
             });
         }

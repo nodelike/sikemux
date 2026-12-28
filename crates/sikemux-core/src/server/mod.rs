@@ -791,9 +791,16 @@ impl ServerCore for Core {
         }
         std::thread::sleep(DRAIN_GRACE);
         let (reaped, reaping) = std::sync::mpsc::channel();
+        let runtime = self.runtime();
         for session in &sessions {
-            let (core, session, reaped) = (self.clone(), session.clone(), reaped.clone());
+            let (core, session, reaped, runtime) = (
+                self.clone(),
+                session.clone(),
+                reaped.clone(),
+                runtime.clone(),
+            );
             std::thread::spawn(move || {
+                let _enter = runtime.as_ref().map(tokio::runtime::Handle::enter);
                 session::finish_drain(&core, &session);
                 let _ = reaped.send(());
             });
@@ -1035,6 +1042,7 @@ pub(crate) async fn run_core(
     listener: socket::Bound,
     lock: File,
 ) -> Result<(), ServerError> {
+    core.set_runtime(tokio::runtime::Handle::current());
     let config = core.config().clone();
     core.chats().clear_history();
     local_peer::settle();

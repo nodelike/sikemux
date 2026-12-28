@@ -49,9 +49,13 @@ pub(in crate::server) fn report_to_lead(core: &Arc<Core>, agent_id: &str, ending
         || core.agent_now(agent_id).in_background();
     let unwoken = matches!(ending, Ending::Finished)
         && super::super::questions::waits_unwoken(core, agent_id);
+    let Some(runtime) = core.runtime() else {
+        return;
+    };
     core.harness().mailbox.report_begins(agent_id);
-    let (core, worker) = (core.clone(), agent_id.to_owned());
-    tokio::spawn(async move {
+    let (core_arc, worker) = (core.clone(), agent_id.to_owned());
+    runtime.spawn(async move {
+        let core = core_arc;
         let _over = ReportOver(core.clone(), worker.clone());
         let answer = match chat_answer {
             Some(answer) => answer,
@@ -477,7 +481,7 @@ fn says_nothing(answer: &str) -> bool {
 }
 
 pub(crate) fn terminal_turn_ended(core: &Core, agent_id: &str, ending: Ending) {
-    if tokio::runtime::Handle::try_current().is_err() {
+    if core.runtime().is_none() {
         return;
     }
     if let Some(core) = core.arc() {

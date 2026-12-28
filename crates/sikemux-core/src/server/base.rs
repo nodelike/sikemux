@@ -92,7 +92,7 @@ pub(super) fn workspace_above() -> WorkspaceAbove {
         project_removed: |core, path| {
             pins::project_removed(core, path);
             shares::project_removed(core, path);
-            if let (Some(core), Ok(runtime)) = (core.arc(), tokio::runtime::Handle::try_current()) {
+            if let (Some(core), Some(runtime)) = (core.arc(), core.runtime()) {
                 let project = path.to_owned();
                 runtime.spawn(async move {
                     harness::stop_runs(&core, harness::RunSelector::of_project(&project)).await;
@@ -179,7 +179,7 @@ pub(crate) fn release_repo_paths(core: &Core, paths: Vec<PathBuf>) {
         if let Some(core_arc) = core.arc() {
             super::open_files::unwatch_prefix(&core_arc, &path, &worktrees);
         }
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        if let Some(runtime) = core.runtime() {
             let (root, wt) = (path.clone(), worktrees);
             runtime.spawn(async move {
                 super::lsp::stop_prefix(&root, &wt).await;
@@ -295,7 +295,7 @@ pub(crate) fn agents_gone(core: &Core, gone: &[&String]) {
     hosts::route::closed(core, gone);
     pins::agents_closed(core, gone);
     if !sessions.is_empty() {
-        if let (Some(killing), Ok(runtime)) = (core.arc(), tokio::runtime::Handle::try_current()) {
+        if let (Some(killing), Some(runtime)) = (core.arc(), core.runtime()) {
             runtime.spawn_blocking(move || {
                 for session in sessions {
                     session::kill(&killing, &session);
@@ -307,11 +307,7 @@ pub(crate) fn agents_gone(core: &Core, gone: &[&String]) {
             }
         }
     }
-    if let (Some(core), Ok(runtime), false) = (
-        core.arc(),
-        tokio::runtime::Handle::try_current(),
-        gone.is_empty(),
-    ) {
+    if let (Some(core), Some(runtime), false) = (core.arc(), core.runtime(), gone.is_empty()) {
         let gone: Vec<String> = gone.iter().map(|agent_id| (*agent_id).clone()).collect();
         runtime.spawn(async move {
             for agent_id in gone {
@@ -930,7 +926,7 @@ fn task_ended(core: &Core, id: SessionId, code: Option<u32>, signal: Option<Stri
         if let Some(core_arc) = core.arc() {
             let execution_id = run.execution_id.clone();
             let label = run.label.clone().unwrap_or_else(|| run.task_id.clone());
-            tokio::spawn(async move {
+            core.spawn(async move {
                 core_arc
                     .tailscale()
                     .on_process_ended(&core_arc, &execution_id, Some(&label))
@@ -1009,7 +1005,7 @@ fn record_process_verification_receipt(
     let Some(core_arc) = core.arc() else {
         return;
     };
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+    let Some(runtime) = core.runtime() else {
         return;
     };
     let exit_code = code.map(|c| c as i32).unwrap_or(1);
@@ -1314,5 +1310,107 @@ mod tests {
         assert_eq!(closed.agent_id, "agent-kalluto");
         assert_eq!(closed.name, "Kalluto");
         assert_eq!(closed.cli.as_deref(), Some("claude"));
+    }
+
+    #[tokio::test]
+    async fn task_ended_from_plain_os_thread_runs_tailscale_cleanup_without_panicking() {
+        use sikemux_calls::tailscale::TailscaleSharesParams;
+        use sikemux_view::runs::{Launch, Run, RunStatus};
+
+        let core = Core::new(BuildIdentity::default(), None).expect("core");
+        let pty_id: SessionId = 42_001;
+        let run = Run {
+            execution_id: "exec-off-runtime".to_owned(),
+            project: "/tmp/off-runtime-test".to_owned(),
+            task_id: "web".to_owned(),
+            label: Some("Web".to_owned()),
+            command: Some("pnpm dev".to_owned()),
+            cwd: Some("/tmp/off-runtime-test".to_owned()),
+            agent_id: None,
+            pty_id: Some(pty_id),
+            status: RunStatus::Running,
+            started_at: Some(100),
+            exit_code: None,
+            signal: None,
+            preview_url: Some("http://localhost:3000".to_owned()),
+            launch: Launch::Done,
+            ready_when: None,
+            launch_spec: None,
+            error: None,
+        };
+        core.harness().insert_test_run(run);
+        core.tailscale().seed_test_active_share(
+            "exec-off-runtime",
+            "/tmp/off-runtime-test",
+            "web",
+            "Web",
+            3000,
+        );
+        assert_eq!(
+            core.tailscale()
+                .shares_view(TailscaleSharesParams::default())
+                .shares
+                .len(),
+            1
+        );
+
+        let core_for_thread = core.clone();
+        std::thread::spawn(move || {
+            assert!(
+                tokio::runtime::Handle::try_current().is_err(),
+                "regression test must call task_ended outside any Tokio runtime"
+            );
+            task_ended(&core_for_thread, pty_id, Some(0), None);
+        })
+        .join()
+        .expect("task_ended must not panic when called off a Tokio runtime");
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let view = core
+                .tailscale()
+                .shares_view(TailscaleSharesParams::default());
+            if view.shares.is_empty() && view.stopped_shares.len() == 1 {
+                assert_eq!(
+                    view.stopped_shares[0].message,
+                    "Web stopped. Its links are closed."
+                );
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for off-runtime task_ended tailscale cleanup; view={view:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[test]
+    fn task_ended_without_any_tokio_runtime_does_not_panic() {
+        use sikemux_view::runs::{Launch, Run, RunStatus};
+
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let core = Core::new(BuildIdentity::default(), None).expect("core");
+        let pty_id: SessionId = 42_002;
+        core.harness().insert_test_run(Run {
+            execution_id: "exec-no-rt".to_owned(),
+            project: "/tmp/no-rt-test".to_owned(),
+            task_id: "web".to_owned(),
+            label: Some("Web".to_owned()),
+            command: Some("pnpm dev".to_owned()),
+            cwd: Some("/tmp/no-rt-test".to_owned()),
+            agent_id: None,
+            pty_id: Some(pty_id),
+            status: RunStatus::Running,
+            started_at: Some(100),
+            exit_code: None,
+            signal: None,
+            preview_url: None,
+            launch: Launch::Done,
+            ready_when: None,
+            launch_spec: None,
+            error: None,
+        });
+        task_ended(&core, pty_id, Some(0), None);
     }
 }

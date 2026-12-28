@@ -664,7 +664,7 @@ pub(crate) struct FailedRun {
 /// Tells the agent its run died, so a crashed dev server does not go unnoticed
 /// while the agent works on something else.
 pub(crate) fn tell_agent_run_failed(core: &Core, run: FailedRun) {
-    let (Some(core), Ok(runtime)) = (core.arc(), tokio::runtime::Handle::try_current()) else {
+    let (Some(core), Some(runtime)) = (core.arc(), core.runtime()) else {
         return;
     };
     runtime.spawn(async move {
