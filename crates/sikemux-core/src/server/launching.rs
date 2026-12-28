@@ -1641,10 +1641,67 @@ fn apply_sandbox_to_command(
         }
     }
     for (key, value) in command.iter_extra_env_as_str() {
+        if policy.mode != sikemux_sandbox::SandboxMode::Off
+            && matches!(key, "CARGO_MAKEFLAGS" | "MAKEFLAGS")
+            && jobserver_fifo_denied_by_policy(value, policy)
+        {
+            rebuilt.env_remove(key);
+            continue;
+        }
         rebuilt.env(key, value);
+    }
+    if policy.mode != sikemux_sandbox::SandboxMode::Off {
+        for key in ["CARGO_MAKEFLAGS", "MAKEFLAGS"] {
+            if command
+                .get_env(key)
+                .and_then(|v| v.to_str())
+                .is_some_and(|value| jobserver_fifo_denied_by_policy(value, policy))
+            {
+                rebuilt.env_remove(key);
+            }
+        }
     }
     *command = rebuilt;
     Ok(())
+}
+
+/// Returns true when a `MAKEFLAGS`/`CARGO_MAKEFLAGS` value points at a GNU make FIFO jobserver
+/// path that the sandbox policy denies writing (such as `~/.config/sikemux/jobs`), so cargo
+/// does not fail to open the FIFO with `EPERM` and fall back to uncapped parallelism.
+fn jobserver_fifo_denied_by_policy(flags: &str, policy: &sikemux_sandbox::SandboxPolicy) -> bool {
+    let Some(fifo) = flags
+        .split_whitespace()
+        .find_map(|token| token.strip_prefix("--jobserver-auth=fifo:"))
+        .filter(|path| !path.is_empty())
+    else {
+        return false;
+    };
+    let fifo_path = Path::new(fifo);
+    if fifo_path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return true;
+    }
+    if policy
+        .deny_write_paths
+        .iter()
+        .any(|denied| fifo_path.starts_with(denied))
+    {
+        return true;
+    }
+    if policy.mode == sikemux_sandbox::SandboxMode::ReadOnly {
+        return true;
+    }
+    let writable = std::iter::once(policy.workspace_root.as_path())
+        .chain(policy.extra_writable_roots.iter().map(PathBuf::as_path))
+        .any(|root| fifo_path.starts_with(root));
+    let in_sandbox_tmp = cfg!(target_os = "macos")
+        && (fifo_path.starts_with("/tmp")
+            || fifo_path.starts_with("/private/tmp")
+            || fifo_path.starts_with("/var/folders")
+            || fifo_path.starts_with("/private/var/folders"));
+    !writable && !in_sandbox_tmp
 }
 
 fn give_agent_environment(
@@ -1679,6 +1736,59 @@ fn terminal_program_fallback(provider: &str, explicit: Option<&str>) -> String {
                 .into_owned()
         })
         .unwrap_or_else(|| provider.to_owned())
+}
+
+#[cfg(test)]
+mod sandbox_jobserver_tests {
+    use super::*;
+
+    #[test]
+    fn jobserver_fifo_denied_by_policy_strips_config_pool_but_keeps_workspace_and_fd_auth() {
+        let workspace = PathBuf::from("/Users/alex/work/repo");
+        let home = PathBuf::from("/Users/alex");
+        let policy = sikemux_sandbox::SandboxPolicy::with_defaults(
+            sikemux_sandbox::SandboxMode::WorkspaceWrite,
+            workspace.clone(),
+            Some(&home),
+            None,
+        );
+
+        assert!(jobserver_fifo_denied_by_policy(
+            "-j --jobserver-auth=fifo:/Users/alex/.config/sikemux/jobs",
+            &policy
+        ));
+        assert!(jobserver_fifo_denied_by_policy(
+            "-j --jobserver-auth=fifo:/Users/alex/.cache/other/jobs",
+            &policy
+        ));
+        assert!(jobserver_fifo_denied_by_policy(
+            "-j --jobserver-auth=fifo:/Users/alex/work/repo/../../.config/sikemux/jobs",
+            &policy
+        ));
+        assert!(!jobserver_fifo_denied_by_policy(
+            "-j --jobserver-auth=fifo:/Users/alex/work/repo/.jobs",
+            &policy
+        ));
+        assert_eq!(
+            jobserver_fifo_denied_by_policy("-j --jobserver-auth=fifo:/tmp/jobs", &policy),
+            !cfg!(target_os = "macos")
+        );
+        assert!(!jobserver_fifo_denied_by_policy(
+            "-j --jobserver-auth=3,4",
+            &policy
+        ));
+
+        let ro_policy = sikemux_sandbox::SandboxPolicy::with_defaults(
+            sikemux_sandbox::SandboxMode::ReadOnly,
+            workspace,
+            Some(&home),
+            None,
+        );
+        assert!(jobserver_fifo_denied_by_policy(
+            "-j --jobserver-auth=fifo:/Users/alex/work/repo/.jobs",
+            &ro_policy
+        ));
+    }
 }
 
 #[cfg(all(test, not(target_os = "linux")))]

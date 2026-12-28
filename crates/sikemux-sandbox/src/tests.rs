@@ -1044,3 +1044,142 @@ fn macos_seatbelt_allows_agent_bin_exec_and_isolated_shots_while_blocking_host_c
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn sbpl_loopback_proxy_only_allows_local_unix_socket_bind_before_container_denies() {
+    let policy = sample_policy(
+        SandboxMode::WorkspaceWrite,
+        NetworkPolicy::LoopbackProxyOnly {
+            allowed_ports: vec![3128],
+        },
+    );
+    let sbpl = generate_sbpl_profile(&policy).expect("SBPL generation failed");
+
+    let bind_idx = sbpl
+        .find("(allow network-bind (local unix-socket))")
+        .expect("missing local unix-socket bind allow");
+    let inbound_idx = sbpl
+        .find("(allow network-inbound (local unix-socket))")
+        .expect("missing local unix-socket inbound allow");
+    let docker_deny_idx = sbpl
+        .find(
+            "(deny network-outbound (remote unix-socket (path-literal \"/var/run/docker.sock\")))",
+        )
+        .expect("missing docker.sock deny");
+    assert!(
+        bind_idx < docker_deny_idx && inbound_idx < docker_deny_idx,
+        "container socket denies must remain last:\n{sbpl}"
+    );
+
+    let deny_all = sample_policy(SandboxMode::WorkspaceWrite, NetworkPolicy::DenyAll);
+    let deny_sbpl = generate_sbpl_profile(&deny_all).expect("DenyAll SBPL generation failed");
+    assert!(!deny_sbpl.contains("(allow network-bind (local unix-socket))"));
+    assert!(!deny_sbpl.contains("(allow network-inbound (local unix-socket))"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn macos_seatbelt_allows_unix_socket_ipc_inside_writable_roots_while_blocking_outside_bind() {
+    use std::process::Command;
+
+    let base = std::env::current_exe()
+        .expect("current test executable")
+        .parent()
+        .expect("exe parent")
+        .join(format!(
+            "sikemux-seatbelt-unix-ipc-test-{}",
+            std::process::id()
+        ));
+    let _ = std::fs::remove_dir_all(&base);
+    let workspace = base.join("workspace");
+    let forbidden = base.join("forbidden");
+    std::fs::create_dir_all(&workspace).expect("create workspace");
+    std::fs::create_dir_all(&forbidden).expect("create forbidden");
+
+    let policy = SandboxPolicy::workspace_write(&workspace)
+        .with_network(NetworkPolicy::LoopbackProxyOnly {
+            allowed_ports: vec![],
+        })
+        .with_require_enforced(true);
+
+    let ok_sock = std::env::temp_dir().join(format!("smx-uds-ok-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&ok_sock);
+    let bad_sock = forbidden.join("evil.sock");
+    let py = format!(
+        "\
+import errno, os, socket
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind({ok_sock:?})
+s.listen(1)
+c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+c.connect({ok_sock:?})
+conn, _ = s.accept()
+c.sendall(b'ok')
+assert conn.recv(2) == b'ok'
+conn.close(); c.close(); s.close()
+os.unlink({ok_sock:?})
+
+bad = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+blocked = False
+err_detail = None
+try:
+    os.chdir({forbidden:?})
+    bad.bind('evil.sock')
+except OSError as e:
+    err_detail = repr(e)
+    blocked = (e.errno == errno.EPERM)
+finally:
+    bad.close()
+assert blocked, f'unix socket bind outside writable root must fail with EPERM, got {{err_detail}}'
+print('UNIX_IPC_OK')
+",
+        ok_sock = ok_sock.to_string_lossy(),
+        forbidden = forbidden.to_string_lossy(),
+    );
+    let wrapped = wrap_command(
+        &policy,
+        CommandSpec::new("/usr/bin/python3").args(["-c", &py]),
+    )
+    .expect("wrap unix ipc probe");
+    let out = Command::new(&wrapped.program)
+        .args(&wrapped.args)
+        .output()
+        .expect("run unix ipc probe");
+    assert!(
+        out.status.success(),
+        "unix ipc probe failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("UNIX_IPC_OK"));
+    assert!(!bad_sock.exists());
+
+    // DenyAll must continue refusing local Unix socket bind.
+    let deny_policy = SandboxPolicy::workspace_write(&workspace)
+        .with_network(NetworkPolicy::DenyAll)
+        .with_require_enforced(true);
+    let deny_wrapped = wrap_command(
+        &deny_policy,
+        CommandSpec::new("/usr/bin/python3").args([
+            "-c",
+            &format!(
+                "import errno, socket; s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); \
+                 s.bind({:?})",
+                ok_sock.to_string_lossy()
+            ),
+        ]),
+    )
+    .expect("wrap deny_all unix ipc probe");
+    let deny_out = Command::new(&deny_wrapped.program)
+        .args(&deny_wrapped.args)
+        .output()
+        .expect("run deny_all unix ipc probe");
+    assert!(
+        !deny_out.status.success(),
+        "DenyAll must block Unix socket bind"
+    );
+
+    let _ = std::fs::remove_file(&ok_sock);
+    let _ = std::fs::remove_dir_all(&base);
+}
