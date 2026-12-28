@@ -22,7 +22,7 @@ pub struct AnswerParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub edited_fields: Option<sikemux_view::calls::ApprovalEdits>,
+    pub edited_fields: Option<Box<sikemux_view::calls::ApprovalEdits>>,
 }
 
 #[derive(Serialize, Deserialize)]

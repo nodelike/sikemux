@@ -820,8 +820,8 @@ pub(crate) fn classify_recipients(
             }
             let address = super::mail::mime::extract_email_address(trimmed)
                 .unwrap_or_else(|| trimmed.to_ascii_lowercase());
-            let display = trimmed.find('<').and_then(|idx| {
-                let name = trimmed[..idx].trim().trim_matches('"').trim_matches('\'');
+            let display = trimmed.split_once('<').and_then(|(before, _)| {
+                let name = before.trim().trim_matches('"').trim_matches('\'');
                 (!name.is_empty()).then(|| name.to_owned())
             });
             let domain = extract_domain_from_email(&address);
@@ -894,7 +894,7 @@ fn clip_body_preview(raw: &str, max_bytes: usize) -> (String, bool) {
     while end > 0 && !trimmed.is_char_boundary(end) {
         end -= 1;
     }
-    let mut clipped = trimmed[..end].trim_end().to_owned();
+    let mut clipped = trimmed.get(..end).unwrap_or("").trim_end().to_owned();
     clipped.push_str("\n...");
     (clipped, true)
 }
