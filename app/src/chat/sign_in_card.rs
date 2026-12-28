@@ -234,7 +234,7 @@ fn dismiss(card: &SignInCard, looks: &Pens) -> ui::IconButton {
     })
 }
 
-/// Dismissed, or left behind by a message: one line naming what stayed signed out.
+/// Dismissed by the person: one line naming what stayed signed out.
 fn skipped(card: &SignInCard, looks: &Drawn) -> AnyElement {
     let names = card.left_labels();
     let text = if card.all_add_account() {
