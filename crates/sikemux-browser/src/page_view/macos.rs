@@ -271,7 +271,7 @@ impl PageView {
                 super(PageWebView::alloc(mtm).set_ivars(WebIvars {
                     fills: Cell::new(fills),
                     takes_keys: fills || matches!(room, Room::App),
-                    events: matches!(room, Room::App).then(|| events.clone()),
+                    events: matches!(room, Room::App | Room::Fills(_)).then(|| events.clone()),
                     vertical: Cell::new(false),
                 })),
                 initWithFrame: frame,

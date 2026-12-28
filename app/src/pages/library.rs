@@ -220,7 +220,9 @@ impl Workbench {
                 match read {
                     Ok(page) => match &bench.library.view {
                         Some(view) => view.show(&page.html),
-                        None => bench.library.view = open_view(&page.html, window, cx),
+                        None => {
+                            bench.library.view = open_view(&page.html, cx.weak_entity(), window, cx)
+                        }
                     },
                     Err(error) => bench.library.failed = Some(error.to_string()),
                 }
@@ -276,7 +278,12 @@ impl Workbench {
     }
 }
 
-fn open_view(html: &str, window: &mut Window, cx: &mut App) -> Option<crate::page_view::View> {
+fn open_view(
+    html: &str,
+    bench: WeakEntity<Workbench>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<crate::page_view::View> {
     let (events, mut heard) = tokio::sync::mpsc::unbounded_channel();
     let view = crate::page_view::open(
         html,
@@ -285,14 +292,28 @@ fn open_view(html: &str, window: &mut Window, cx: &mut App) -> Option<crate::pag
         window,
         cx,
     );
-    cx.spawn(async move |cx| {
-        while let Some(event) = heard.recv().await {
-            if let crate::page_view::PageEvent::Link(url) = event {
-                cx.update(|cx| cx.open_url(&url));
+    window
+        .spawn(cx, async move |cx| {
+            while let Some(event) = heard.recv().await {
+                match event {
+                    crate::page_view::PageEvent::Link(url) => {
+                        let _ = cx.update(|_, cx| cx.open_url(&url));
+                    }
+                    crate::page_view::PageEvent::Escape => {
+                        let _ = cx.update(|window, cx| {
+                            let _ = bench.update(cx, |bench, cx| {
+                                if bench.library.reading.is_some() {
+                                    bench.close_reader(cx);
+                                    bench.library.focus.focus(window, cx);
+                                }
+                            });
+                        });
+                    }
+                    _ => {}
+                }
             }
-        }
-    })
-    .detach();
+        })
+        .detach();
     view
 }
 

@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::{c_void, CStr};
 use std::ptr::NonNull;
 use std::rc::{self, Rc};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 use block2::RcBlock;
 use futures::channel::mpsc;
@@ -275,11 +275,36 @@ static ADD_CURSOR_RECT: OnceLock<Imp> = OnceLock::new();
 type PerformKeyEquivalent = unsafe extern "C-unwind" fn(&NSView, Sel, *mut AnyObject) -> Bool;
 type KeyEvent = unsafe extern "C-unwind" fn(&NSView, Sel, *mut AnyObject);
 type DoCommand = unsafe extern "C-unwind" fn(&NSView, Sel, Sel);
+type InputContext = unsafe extern "C-unwind" fn(&NSView, Sel) -> *mut AnyObject;
 
-static ORIGINAL_PERFORM_KEY_EQUIVALENT: OnceLock<Imp> = OnceLock::new();
-static ORIGINAL_KEY_DOWN: OnceLock<Imp> = OnceLock::new();
-static ORIGINAL_KEY_UP: OnceLock<Imp> = OnceLock::new();
-static ORIGINAL_DO_COMMAND: OnceLock<Imp> = OnceLock::new();
+#[derive(Clone, Copy)]
+struct OriginalImps {
+    perform_key_equivalent: Option<Imp>,
+    key_down: Option<Imp>,
+    key_up: Option<Imp>,
+    do_command: Option<Imp>,
+    input_context: Option<Imp>,
+}
+
+static GUARDED_CLASSES: RwLock<Vec<(usize, OriginalImps)>> = RwLock::new(Vec::new());
+
+thread_local! {
+    static SUPPRESS_INPUT_CONTEXT: Cell<bool> = const { Cell::new(false) };
+}
+
+struct SuppressInputContext(bool);
+
+impl SuppressInputContext {
+    fn enter() -> Self {
+        Self(SUPPRESS_INPUT_CONTEXT.replace(true))
+    }
+}
+
+impl Drop for SuppressInputContext {
+    fn drop(&mut self) {
+        SUPPRESS_INPUT_CONTEXT.set(self.0);
+    }
+}
 
 /// Keeps GPUI from intercepting keys meant for a focused native subview (such as a `WKWebView`).
 /// macOS routes arrow and function keys through `performKeyEquivalent:` before `keyDown:` because
@@ -299,50 +324,83 @@ pub fn install_key_guards_on_class(class: &AnyClass) {
     install_key_guards_on(class);
 }
 
+/// Installs `replacement` on `class` for `selector` without mutating any superclass method.
+/// Returns the original `Imp` to forward to, or `None` if `class` does not respond to `selector`
+/// or already points to `replacement`.
+// SAFETY: caller ensures `replacement` matches the ObjC ABI and signature of `selector`.
+unsafe fn install_guard_method(class: &AnyClass, selector: Sel, replacement: Imp) -> Option<Imp> {
+    let method = class.instance_method(selector)?;
+    let original = method.implementation();
+    if std::ptr::fn_addr_eq(original, replacement) {
+        return None;
+    }
+    let types = objc2::ffi::method_getTypeEncoding(method);
+    let added = objc2::ffi::class_addMethod(
+        std::ptr::from_ref(class).cast_mut(),
+        selector,
+        replacement,
+        types,
+    );
+    if !added.as_bool() {
+        method.set_implementation(replacement);
+    }
+    Some(original)
+}
+
 fn install_key_guards_on(class: &AnyClass) {
-    if let Some(method) = class.instance_method(sel!(performKeyEquivalent:)) {
-        if ORIGINAL_PERFORM_KEY_EQUIVALENT
-            .set(method.implementation())
-            .is_ok()
-        {
-            let replacement: PerformKeyEquivalent = guard_perform_key_equivalent;
-            // SAFETY: `replacement` matches `-[NSView performKeyEquivalent:]` and forwards to
-            // the original implementation stored above.
-            unsafe {
-                method.set_implementation(std::mem::transmute::<PerformKeyEquivalent, Imp>(
-                    replacement,
-                ));
-            }
-        }
+    let key = std::ptr::from_ref(class) as usize;
+    let Ok(mut classes) = GUARDED_CLASSES.write() else {
+        return;
+    };
+    if classes.iter().any(|(guarded, _)| *guarded == key) {
+        return;
     }
-    for (selector, replacement, slot) in [
-        (
-            sel!(keyDown:),
-            guard_key_down as KeyEvent,
-            &ORIGINAL_KEY_DOWN,
-        ),
-        (sel!(keyUp:), guard_key_up as KeyEvent, &ORIGINAL_KEY_UP),
-    ] {
-        if let Some(method) = class.instance_method(selector) {
-            if slot.set(method.implementation()).is_ok() {
-                // SAFETY: `replacement` matches `-[NSResponder keyDown:]` / `keyUp:` and forwards
-                // to the original implementation stored above.
-                unsafe {
-                    method.set_implementation(std::mem::transmute::<KeyEvent, Imp>(replacement));
-                }
-            }
+    // SAFETY: each replacement matches the exact signature of its corresponding
+    // `NSView`/`NSResponder` method, adds directly on `class` when inherited so no superclass
+    // method is mutated, and forwards to the original `Imp` stored in `GUARDED_CLASSES`.
+    let imps = unsafe {
+        OriginalImps {
+            perform_key_equivalent: install_guard_method(
+                class,
+                sel!(performKeyEquivalent:),
+                std::mem::transmute::<PerformKeyEquivalent, Imp>(guard_perform_key_equivalent),
+            ),
+            key_down: install_guard_method(
+                class,
+                sel!(keyDown:),
+                std::mem::transmute::<KeyEvent, Imp>(guard_key_down),
+            ),
+            key_up: install_guard_method(
+                class,
+                sel!(keyUp:),
+                std::mem::transmute::<KeyEvent, Imp>(guard_key_up),
+            ),
+            do_command: install_guard_method(
+                class,
+                sel!(doCommandBySelector:),
+                std::mem::transmute::<DoCommand, Imp>(guard_do_command_by_selector),
+            ),
+            input_context: install_guard_method(
+                class,
+                sel!(inputContext),
+                std::mem::transmute::<InputContext, Imp>(guard_input_context),
+            ),
         }
-    }
-    if let Some(method) = class.instance_method(sel!(doCommandBySelector:)) {
-        if ORIGINAL_DO_COMMAND.set(method.implementation()).is_ok() {
-            let replacement: DoCommand = guard_do_command_by_selector;
-            // SAFETY: `replacement` matches `-[NSResponder doCommandBySelector:]` and forwards
-            // to the original implementation stored above.
-            unsafe {
-                method.set_implementation(std::mem::transmute::<DoCommand, Imp>(replacement));
-            }
+    };
+    classes.push((key, imps));
+}
+
+fn original_imps_for(view: &NSView) -> Option<OriginalImps> {
+    let classes = GUARDED_CLASSES.read().ok()?;
+    let mut current = Some(view.class());
+    while let Some(class) = current {
+        let key = std::ptr::from_ref(class) as usize;
+        if let Some((_, imps)) = classes.iter().find(|(guarded, _)| *guarded == key) {
+            return Some(*imps);
         }
+        current = class.superclass();
     }
+    None
 }
 
 /// Whether a native subview inside `gpui_view` currently holds the window's keyboard.
@@ -355,22 +413,58 @@ fn native_holds_keyboard(gpui_view: &NSView) -> bool {
         && drawn_by_gpui(responder).is_none()
 }
 
+/// Mac hardware key code for F6 (`window.nextArea` / `window.previousArea`).
+const F6_KEY: u16 = 97;
+
 /// Mac hardware key codes for arrow, Home/End, and delete keys used in text editing.
 fn is_text_navigation_or_delete_key(key_code: u16) -> bool {
     matches!(key_code, 51 | 115 | 117 | 119 | 123 | 124 | 125 | 126)
 }
 
+/// Standard macOS Edit shortcuts (`Cmd+C/V/X/A/Z` and `Cmd+Shift+Z`) that belong to the
+/// focused native view via AppKit's Edit menu / `keyDown:`, not ancestor GPUI views.
+fn is_native_edit_shortcut(flags: NSEventModifierFlags, chars: Option<&str>) -> bool {
+    let command = flags.contains(NSEventModifierFlags::Command);
+    let shift = flags.contains(NSEventModifierFlags::Shift);
+    let option = flags.contains(NSEventModifierFlags::Option);
+    let control = flags.contains(NSEventModifierFlags::Control);
+    if !command || option || control {
+        return false;
+    }
+    let Some(chars) = chars else {
+        return false;
+    };
+    if shift {
+        chars.eq_ignore_ascii_case("z")
+    } else {
+        matches!(
+            chars.as_bytes(),
+            [b'c' | b'C' | b'v' | b'V' | b'x' | b'X' | b'a' | b'A' | b'z' | b'Z']
+        )
+    }
+}
+
 /// Whether `performKeyEquivalent:` may reach GPUI while a native subview holds the keyboard.
-/// Only app shortcut chords (`Command` or `Control`) pass; bare/Shift/Option/Function keys
-/// (including arrows) and plain `Command` text-navigation/delete chords stay with the native view.
-fn forwards_key_equivalent_from_native(flags: NSEventModifierFlags, key_code: u16) -> bool {
+/// Only app shortcut chords (`Command` or `Control`, excluding plain `Command` text-navigation,
+/// delete, and standard Edit chords) plus `F6` / `Shift+F6` area-cycling keys pass.
+fn forwards_key_equivalent_from_native(
+    flags: NSEventModifierFlags,
+    key_code: u16,
+    chars_ignoring_modifiers: Option<&str>,
+) -> bool {
     let command = flags.contains(NSEventModifierFlags::Command);
     let control = flags.contains(NSEventModifierFlags::Control);
     let option = flags.contains(NSEventModifierFlags::Option);
+    if key_code == F6_KEY && !command && !control && !option {
+        return true;
+    }
     if !command && !control {
         return false;
     }
     if command && !option && !control && is_text_navigation_or_delete_key(key_code) {
+        return false;
+    }
+    if is_native_edit_shortcut(flags, chars_ignoring_modifiers) {
         return false;
     }
     true
@@ -382,22 +476,46 @@ unsafe extern "C-unwind" fn guard_perform_key_equivalent(
     selector: Sel,
     raw_event: *mut AnyObject,
 ) -> Bool {
-    if native_holds_keyboard(view) {
+    let native_focused = native_holds_keyboard(view);
+    if native_focused {
         // SAFETY: AppKit passes a live `NSEvent` to `performKeyEquivalent:`.
         let forward = unsafe { raw_event.cast::<NSEvent>().as_ref() }.is_some_and(|event| {
-            forwards_key_equivalent_from_native(event.modifierFlags(), event.keyCode())
+            if !matches!(event.r#type(), NSEventType::KeyDown | NSEventType::KeyUp) {
+                return false;
+            }
+            let flags = event.modifierFlags();
+            let key_code = event.keyCode();
+            let chars = flags
+                .contains(NSEventModifierFlags::Command)
+                .then(|| event.charactersIgnoringModifiers().map(|s| s.to_string()))
+                .flatten();
+            forwards_key_equivalent_from_native(flags, key_code, chars.as_deref())
         });
         if !forward {
             return Bool::NO;
         }
     }
-    let Some(original) = ORIGINAL_PERFORM_KEY_EQUIVALENT.get() else {
+    let Some(original) = original_imps_for(view).and_then(|imps| imps.perform_key_equivalent)
+    else {
         return Bool::NO;
     };
-    // SAFETY: `original` is the replaced `performKeyEquivalent:` implementation.
-    unsafe {
-        std::mem::transmute::<Imp, PerformKeyEquivalent>(*original)(view, selector, raw_event)
+    let _suppress = native_focused.then(SuppressInputContext::enter);
+    // SAFETY: `original` is the replaced/inherited `performKeyEquivalent:` implementation.
+    unsafe { std::mem::transmute::<Imp, PerformKeyEquivalent>(original)(view, selector, raw_event) }
+}
+
+// SAFETY: Objective-C runtime calls this with `-[NSView inputContext]`'s arguments.
+unsafe extern "C-unwind" fn guard_input_context(view: &NSView, selector: Sel) -> *mut AnyObject {
+    // Prevent GPUI's unhandled `performKeyEquivalent:` fallback (e.g. `F6` while a modal is open)
+    // from invoking `-[NSTextInputContext handleEvent:]` while a native view still holds focus.
+    if SUPPRESS_INPUT_CONTEXT.get() && native_holds_keyboard(view) {
+        return std::ptr::null_mut();
     }
+    let Some(original) = original_imps_for(view).and_then(|imps| imps.input_context) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: `original` is the replaced/inherited `inputContext` implementation.
+    unsafe { std::mem::transmute::<Imp, InputContext>(original)(view, selector) }
 }
 
 // SAFETY: Objective-C runtime calls this with `-[NSResponder keyDown:]`'s arguments.
@@ -409,11 +527,11 @@ unsafe extern "C-unwind" fn guard_key_down(
     if native_holds_keyboard(view) {
         return;
     }
-    let Some(original) = ORIGINAL_KEY_DOWN.get() else {
+    let Some(original) = original_imps_for(view).and_then(|imps| imps.key_down) else {
         return;
     };
-    // SAFETY: `original` is the replaced `keyDown:` implementation.
-    unsafe { std::mem::transmute::<Imp, KeyEvent>(*original)(view, selector, raw_event) };
+    // SAFETY: `original` is the replaced/inherited `keyDown:` implementation.
+    unsafe { std::mem::transmute::<Imp, KeyEvent>(original)(view, selector, raw_event) };
 }
 
 // SAFETY: Objective-C runtime calls this with `-[NSResponder keyUp:]`'s arguments.
@@ -421,11 +539,11 @@ unsafe extern "C-unwind" fn guard_key_up(view: &NSView, selector: Sel, raw_event
     if native_holds_keyboard(view) {
         return;
     }
-    let Some(original) = ORIGINAL_KEY_UP.get() else {
+    let Some(original) = original_imps_for(view).and_then(|imps| imps.key_up) else {
         return;
     };
-    // SAFETY: `original` is the replaced `keyUp:` implementation.
-    unsafe { std::mem::transmute::<Imp, KeyEvent>(*original)(view, selector, raw_event) };
+    // SAFETY: `original` is the replaced/inherited `keyUp:` implementation.
+    unsafe { std::mem::transmute::<Imp, KeyEvent>(original)(view, selector, raw_event) };
 }
 
 // SAFETY: Objective-C runtime calls this with `-[NSResponder doCommandBySelector:]`'s arguments.
@@ -437,11 +555,11 @@ unsafe extern "C-unwind" fn guard_do_command_by_selector(
     if native_holds_keyboard(view) {
         return;
     }
-    let Some(original) = ORIGINAL_DO_COMMAND.get() else {
+    let Some(original) = original_imps_for(view).and_then(|imps| imps.do_command) else {
         return;
     };
-    // SAFETY: `original` is the replaced `doCommandBySelector:` implementation.
-    unsafe { std::mem::transmute::<Imp, DoCommand>(*original)(view, selector, command) };
+    // SAFETY: `original` is the replaced/inherited `doCommandBySelector:` implementation.
+    unsafe { std::mem::transmute::<Imp, DoCommand>(original)(view, selector, command) };
 }
 
 unsafe extern "C-unwind" fn add_cursor_rect_around_native_views(
@@ -734,28 +852,38 @@ mod tests {
         for key_code in [123, 124, 125, 126] {
             assert!(!forwards_key_equivalent_from_native(
                 NSEventModifierFlags::empty(),
-                key_code
+                key_code,
+                None,
             ));
-            assert!(!forwards_key_equivalent_from_native(arrow_flags, key_code));
+            assert!(!forwards_key_equivalent_from_native(
+                arrow_flags,
+                key_code,
+                None,
+            ));
             assert!(!forwards_key_equivalent_from_native(
                 arrow_flags | NSEventModifierFlags::Shift,
-                key_code
+                key_code,
+                None,
             ));
             assert!(!forwards_key_equivalent_from_native(
                 arrow_flags | NSEventModifierFlags::Option,
-                key_code
+                key_code,
+                None,
             ));
             assert!(!forwards_key_equivalent_from_native(
                 arrow_flags | NSEventModifierFlags::Option | NSEventModifierFlags::Shift,
-                key_code
+                key_code,
+                None,
             ));
             assert!(!forwards_key_equivalent_from_native(
                 arrow_flags | NSEventModifierFlags::Command,
-                key_code
+                key_code,
+                None,
             ));
             assert!(!forwards_key_equivalent_from_native(
                 arrow_flags | NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
-                key_code
+                key_code,
+                None,
             ));
         }
 
@@ -763,29 +891,51 @@ mod tests {
         for key_code in [51, 115, 117, 119] {
             assert!(!forwards_key_equivalent_from_native(
                 NSEventModifierFlags::Function,
-                key_code
+                key_code,
+                None,
             ));
             assert!(!forwards_key_equivalent_from_native(
                 NSEventModifierFlags::Command,
-                key_code
+                key_code,
+                None,
             ));
             assert!(!forwards_key_equivalent_from_native(
                 NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
-                key_code
+                key_code,
+                None,
             ));
         }
 
-        // Function keys (F5, F6) carry NSEventModifierFlags::Function without Cmd/Ctrl.
-        for key_code in [96, 97] {
+        // Standard macOS Edit chords stay with the native view (layout-independent).
+        for (key_code, ch) in [(8, "c"), (34, "c"), (9, "v"), (7, "x"), (0, "a"), (6, "z")] {
             assert!(!forwards_key_equivalent_from_native(
-                NSEventModifierFlags::Function,
-                key_code
-            ));
-            assert!(!forwards_key_equivalent_from_native(
-                NSEventModifierFlags::Function | NSEventModifierFlags::Shift,
-                key_code
+                NSEventModifierFlags::Command,
+                key_code,
+                Some(ch),
             ));
         }
+        assert!(!forwards_key_equivalent_from_native(
+            NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+            6,
+            Some("Z"),
+        ));
+
+        // Function keys other than F6 (e.g. F5, Option+F6) stay with the native view.
+        assert!(!forwards_key_equivalent_from_native(
+            NSEventModifierFlags::Function,
+            96,
+            None,
+        ));
+        assert!(!forwards_key_equivalent_from_native(
+            NSEventModifierFlags::Function | NSEventModifierFlags::Shift,
+            96,
+            None,
+        ));
+        assert!(!forwards_key_equivalent_from_native(
+            NSEventModifierFlags::Function | NSEventModifierFlags::Option,
+            F6_KEY,
+            None,
+        ));
     }
 
     #[test]
@@ -795,34 +945,58 @@ mod tests {
         for key_code in [123, 124, 125, 126] {
             assert!(forwards_key_equivalent_from_native(
                 arrow_flags | NSEventModifierFlags::Command | NSEventModifierFlags::Option,
-                key_code
+                key_code,
+                None,
             ));
             assert!(forwards_key_equivalent_from_native(
                 arrow_flags | NSEventModifierFlags::Command | NSEventModifierFlags::Control,
-                key_code
+                key_code,
+                None,
             ));
         }
 
-        // Cmd+K, Cmd+Shift+P, Cmd+1, Ctrl+Tab, Ctrl+`.
+        // F6 and Shift+F6 (window.nextArea / window.previousArea).
+        assert!(forwards_key_equivalent_from_native(
+            NSEventModifierFlags::Function,
+            F6_KEY,
+            None,
+        ));
+        assert!(forwards_key_equivalent_from_native(
+            NSEventModifierFlags::Function | NSEventModifierFlags::Shift,
+            F6_KEY,
+            None,
+        ));
+
+        // Cmd+K, Cmd+Shift+P, Cmd+Shift+X, Cmd+1, Ctrl+Tab, Ctrl+`.
         assert!(forwards_key_equivalent_from_native(
             NSEventModifierFlags::Command,
-            40
+            40,
+            Some("k"),
         ));
         assert!(forwards_key_equivalent_from_native(
             NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
-            35
+            35,
+            Some("P"),
+        ));
+        assert!(forwards_key_equivalent_from_native(
+            NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+            7,
+            Some("X"),
         ));
         assert!(forwards_key_equivalent_from_native(
             NSEventModifierFlags::Command,
-            18
+            18,
+            Some("1"),
         ));
         assert!(forwards_key_equivalent_from_native(
             NSEventModifierFlags::Control,
-            48
+            48,
+            Some("\t"),
         ));
         assert!(forwards_key_equivalent_from_native(
             NSEventModifierFlags::Control,
-            50
+            50,
+            Some("`"),
         ));
     }
 }
