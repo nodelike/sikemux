@@ -2961,6 +2961,7 @@ mod tests {
                 peer_member: "member:peer_1".into(),
                 marked_at: 1,
                 permanent: false,
+                trust_level: None,
             },
         );
         assert!(core
