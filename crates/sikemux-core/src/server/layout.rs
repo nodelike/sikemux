@@ -930,8 +930,19 @@ fn notify_changed(core: &Core) {
     core.spares().front_changed();
 }
 
+fn layout_workspace(core: &Core) -> Workspace {
+    let preferences = core.preferences().get();
+    let mut workspace = core.workspaces().view();
+    super::workspace::sort_projects(
+        &mut workspace.projects,
+        preferences.project_sort,
+        &core.workspaces().last_active(core.seen()),
+    );
+    workspace
+}
+
 fn edit_silent<T>(core: &Core, change: impl FnOnce(&mut Layout) -> CoreResult<T>) -> CoreResult<T> {
-    let workspace = core.workspace_view();
+    let workspace = layout_workspace(core);
     let sessions = core.session_infos();
     let device = asker();
     let answer = {
@@ -980,7 +991,7 @@ fn edit_silent<T>(core: &Core, change: impl FnOnce(&mut Layout) -> CoreResult<T>
 pub(crate) fn agent_in_front(core: &Core, id: &str, project: &str) -> bool {
     let layout = view(
         core,
-        &core.workspace_view(),
+        &layout_workspace(core),
         &core.session_infos(),
         asker().as_deref(),
     );
@@ -1343,7 +1354,7 @@ pub(crate) async fn duplicate_tab(core: &Arc<Core>, params: TabParams) -> CoreRe
         return Err("only a project's tabs are copied".into());
     }
     let project = &params.at.project;
-    let source = view(core, &core.workspace_view(), &core.session_infos(), None)
+    let source = view(core, &layout_workspace(core), &core.session_infos(), None)
         .projects
         .get(project)
         .and_then(|strip| strip.tabs.iter().find(|tab| tab.id == params.tab))
@@ -1610,9 +1621,8 @@ async fn open_path(
 }
 
 async fn owning_project(core: &Arc<Core>, path: &Path, root: &str) -> CoreResult<String> {
-    let projects = core.workspace_view().projects;
-    let canonical =
-        |p: &Path| sikemux_process::files::real_path(p).unwrap_or_else(|_| p.to_owned());
+    let projects = core.workspaces().projects();
+    let canonical = |p: &Path| core.workspaces().canonical_path(p);
     let mut candidate_roots: Vec<(PathBuf, String)> = Vec::new();
     for project in &projects {
         candidate_roots.push((canonical(&project.path), project.id.clone()));

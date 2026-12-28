@@ -665,18 +665,16 @@ impl Workspaces {
     /// The id and folder of this host's project whose folder is `path` once both are resolved,
     /// which a symlink can tell apart.
     pub fn project_holding(&self, path: &str) -> CoreResult<(String, PathBuf)> {
-        let canonical =
-            |path: &Path| sikemux_process::files::real_path(path).unwrap_or_else(|_| path.into());
-        let wanted = canonical(Path::new(path));
+        let wanted = self.canonical_path(Path::new(path));
         let projects: Vec<(String, PathBuf)> = (self.published.locked().saved.projects.iter())
             .map(|project| (project.id.clone(), project.path.clone()))
             .collect();
         let wanted = (self.merged_homes().into_iter())
-            .find(|(from, _)| canonical(from) == wanted)
-            .map_or(wanted, |(_, home)| canonical(&home));
+            .find(|(from, _)| self.canonical_path(from) == wanted)
+            .map_or(wanted, |(_, home)| self.canonical_path(&home));
         projects
             .into_iter()
-            .find(|(_, path)| canonical(path) == wanted)
+            .find(|(_, path)| self.canonical_path(path) == wanted)
             .ok_or_else(|| CoreError::from("that chat's project is not on this host"))
     }
 

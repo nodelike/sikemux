@@ -69,7 +69,7 @@ impl Workbench {
             return self.open_desk_page(&tab, &view, &agent, cx);
         }
         if let Some((agent, (strip, tab, view))) = self.latest_here() {
-            self.activate_tab(&strip, &tab);
+            self.activate_tab(&strip, &tab, cx);
             return self.open_desk_page(&tab, &view, &agent, cx);
         }
         let Some(project) = self.project().map(|project| project.id.clone()) else {
@@ -135,7 +135,7 @@ impl Workbench {
         };
         self.desks
             .update(cx, |desks, _| desks.new_page_wanted = None);
-        self.activate_tab(&strip, &tab);
+        self.activate_tab(&strip, &tab, cx);
         self.open_desk_page(&tab, &view, &agent, cx);
     }
 

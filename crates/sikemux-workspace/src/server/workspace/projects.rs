@@ -97,6 +97,7 @@ impl Workspaces {
             saved.projects.push(project.clone());
             Ok(project)
         })?;
+        self.invalidate_canonical_paths();
         self.recent_stale();
         Ok(project)
     }
@@ -147,7 +148,13 @@ impl Workspaces {
 
     /// Whether `path` lies inside this host's managed project homes (`data_dir/projects/`).
     pub fn is_managed_project(&self, path: &Path) -> bool {
-        is_managed_project_in(self.data_dir.as_deref(), path)
+        let root = managed_projects_root(self.data_dir.as_deref());
+        if (path != root && path.starts_with(&root)) || is_managed_project_segment(path) {
+            return true;
+        }
+        let canonical_root = self.canonical_path(&root);
+        let canonical_target = self.canonical_path(path);
+        canonical_target != canonical_root && canonical_target.starts_with(&canonical_root)
     }
 
     /// Atomically mutates the persisted projects list (used by org catalog sync and linking).
@@ -164,6 +171,7 @@ impl Workspaces {
             }
             Ok(out)
         })?;
+        self.invalidate_canonical_paths();
         self.recent_stale();
         Ok(result)
     }
@@ -203,7 +211,7 @@ impl Workspaces {
         let path = sikemux_process::files::real_path(&dir).unwrap_or(dir);
         let project_id = sikemux_view::workspace::space_home_project_id(space_id);
         let identity = sikemux_view::workspace::space_home_identity(space_id);
-        self.change(|saved| {
+        let project = self.change(|saved| {
             if let Some(existing) = saved
                 .projects
                 .iter_mut()
@@ -257,7 +265,9 @@ impl Workspaces {
             };
             saved.projects.push(project.clone());
             Ok(project)
-        })
+        })?;
+        self.invalidate_canonical_paths();
+        Ok(project)
     }
 
     pub fn spaces(&self) -> Vec<SpaceInfo> {
@@ -307,10 +317,10 @@ impl Workspaces {
     pub fn space_of_path(&self, path: &Path) -> Option<SpaceInfo> {
         let mut projects = self.projects();
         self.reaches.follow(&mut projects);
-        let canonical = canonical_path(path);
+        let canonical = self.canonical_path(path);
         let resolved = self.project_of(&canonical);
         let project = projects.iter().find(|p| {
-            let known = canonical_path(&p.path);
+            let known = self.canonical_path(&p.path);
             p.path == path
                 || known == canonical
                 || p.path.to_string_lossy() == resolved
@@ -386,6 +396,7 @@ impl Workspaces {
             self.reaches.prune_redundant_unassigned(&mut saved.projects);
             Ok((id, removed_path, released))
         })?;
+        self.invalidate_canonical_paths();
         self.recent_stale();
         Ok(removed)
     }
@@ -475,7 +486,7 @@ impl Workspaces {
         let path = canonical_path(&path);
         let (path, name) = normalize_project_input(path, name);
         let path = canonical_path(&path);
-        self.change(|saved| {
+        let updated = self.change(|saved| {
             let duplicate = saved
                 .projects
                 .iter()
@@ -553,7 +564,9 @@ impl Workspaces {
                 }
             }
             Ok(updated)
-        })
+        })?;
+        self.invalidate_canonical_paths();
+        Ok(updated)
     }
 
     /// Detaches `repo_id` from `project_id`. If the detached repo was primary and other repos
@@ -568,7 +581,7 @@ impl Workspaces {
         project_id: &str,
         repo_id: &str,
     ) -> CoreResult<(ProjectInfo, Option<PathBuf>)> {
-        self.change(|saved| {
+        let result = self.change(|saved| {
             let project = saved
                 .projects
                 .iter_mut()
@@ -616,7 +629,9 @@ impl Workspaces {
             }
             ensure_single_primary(&mut project.repos);
             Ok((project.clone(), detached_path))
-        })
+        })?;
+        self.invalidate_canonical_paths();
+        Ok(result)
     }
 
     /// Marks `repo_id` as the primary repository of `project_id`.
@@ -650,7 +665,7 @@ impl Workspaces {
         name: Option<String>,
     ) -> CoreResult<ProjectInfo> {
         let path = canonical_path(&path);
-        self.change(|saved| {
+        let updated = self.change(|saved| {
             let updated = {
                 let project = saved
                     .projects
@@ -689,7 +704,9 @@ impl Workspaces {
             };
             check_project(&updated, saved)?;
             Ok(updated)
-        })
+        })?;
+        self.invalidate_canonical_paths();
+        Ok(updated)
     }
 
     /// Detaches an attached folder (by `folder_id` or exact/canonical path) from `project_id`
@@ -700,7 +717,7 @@ impl Workspaces {
         folder_spec: &str,
     ) -> CoreResult<ProjectInfo> {
         let spec_path = canonical_path(Path::new(folder_spec));
-        self.change(|saved| {
+        let updated = self.change(|saved| {
             let project = saved
                 .projects
                 .iter_mut()
@@ -717,7 +734,9 @@ impl Workspaces {
                 .ok_or_else(|| CoreError::from("that folder is not attached to this project"))?;
             project.attached_folders.remove(pos);
             Ok(project.clone())
-        })
+        })?;
+        self.invalidate_canonical_paths();
+        Ok(updated)
     }
 
     /// Keeps what each project and attached repository is known by.
@@ -995,6 +1014,7 @@ impl Workspaces {
             .collect();
         self.file.save_soon(&published.saved);
         drop(published);
+        self.invalidate_canonical_paths();
         self.file.flush();
         self.wake.now();
         self.recent_stale();
@@ -1079,7 +1099,9 @@ impl Workspaces {
             self.reaches.prune_redundant_unassigned(&mut saved.projects);
             saved.spaces = spaces;
             Ok(())
-        })
+        })?;
+        self.invalidate_canonical_paths();
+        Ok(())
     }
 
     /// Keeps the mode agents start in, and says whether it changed.
@@ -1112,21 +1134,24 @@ impl Workspaces {
 
     /// Finds a project by its id or canonical workspace folder path.
     pub fn project_by_path_or_id(&self, key: &str) -> Option<ProjectInfo> {
-        let published = self.published.locked();
-        if let Some(project) = published.saved.project(key) {
-            return Some(project.clone());
-        }
-        let canonical = canonical_path(Path::new(key));
-        published
-            .saved
-            .projects
-            .iter()
-            .find(|project| {
-                project.path == Path::new(key)
-                    || project.path.to_string_lossy() == key
-                    || canonical_path(&project.path) == canonical
-            })
-            .cloned()
+        let projects =
+            {
+                let published = self.published.locked();
+                if let Some(project) = published.saved.project(key) {
+                    return Some(project.clone());
+                }
+                let key_path = Path::new(key);
+                if let Some(project) = published.saved.projects.iter().find(|project| {
+                    project.path == key_path || project.path.to_string_lossy() == key
+                }) {
+                    return Some(project.clone());
+                }
+                published.saved.projects.clone()
+            };
+        let canonical = self.canonical_path(Path::new(key));
+        projects
+            .into_iter()
+            .find(|project| self.canonical_path(&project.path) == canonical)
     }
 
     pub fn project_path(&self, id: &str) -> CoreResult<PathBuf> {
@@ -1206,20 +1231,37 @@ impl Workspaces {
     /// this host. Managed 0-repo homes (`data_dir/projects/<id>`) and Space homes are excluded
     /// so they never spawn git watchers or git subprocesses.
     pub fn tracked_paths(&self) -> Vec<PathBuf> {
-        let published = self.published.locked();
+        let snapshot: Vec<(bool, PathBuf, Vec<PathBuf>)> = {
+            let published = self.published.locked();
+            published
+                .saved
+                .projects
+                .iter()
+                .map(|project| {
+                    (
+                        project.space_home,
+                        project.path.clone(),
+                        project
+                            .local_repos()
+                            .map(|(_, repo_path)| repo_path.to_path_buf())
+                            .collect(),
+                    )
+                })
+                .collect()
+        };
         let mut seen = HashSet::new();
         let mut paths = Vec::new();
-        for project in &published.saved.projects {
-            if !project.space_home && !self.is_managed_project(&project.path) {
-                let key = canonical_path(&project.path);
+        for (space_home, project_path, repos) in snapshot {
+            if !space_home && !self.is_managed_project(&project_path) {
+                let key = self.canonical_path(&project_path);
                 if seen.insert(key) {
-                    paths.push(project.path.clone());
+                    paths.push(project_path);
                 }
             }
-            for (_, repo_path) in project.local_repos() {
-                let key = canonical_path(repo_path);
+            for repo_path in repos {
+                let key = self.canonical_path(&repo_path);
                 if seen.insert(key) {
-                    paths.push(repo_path.to_path_buf());
+                    paths.push(repo_path);
                 }
             }
         }
@@ -1229,26 +1271,48 @@ impl Workspaces {
     /// Every unique local path to watch for file changes across projects: all `tracked_paths()`
     /// plus every non-git folder attached via `attached_folders`.
     pub fn watched_paths(&self) -> Vec<PathBuf> {
-        let published = self.published.locked();
+        let snapshot: Vec<(bool, PathBuf, Vec<PathBuf>, Vec<PathBuf>)> = {
+            let published = self.published.locked();
+            published
+                .saved
+                .projects
+                .iter()
+                .map(|project| {
+                    (
+                        project.space_home,
+                        project.path.clone(),
+                        project
+                            .local_repos()
+                            .map(|(_, repo_path)| repo_path.to_path_buf())
+                            .collect(),
+                        project
+                            .attached_folders
+                            .iter()
+                            .map(|folder| folder.path.clone())
+                            .collect(),
+                    )
+                })
+                .collect()
+        };
         let mut seen = HashSet::new();
         let mut paths = Vec::new();
-        for project in &published.saved.projects {
-            if !project.space_home && !self.is_managed_project(&project.path) {
-                let key = canonical_path(&project.path);
+        for (space_home, project_path, repos, folders) in snapshot {
+            if !space_home && !self.is_managed_project(&project_path) {
+                let key = self.canonical_path(&project_path);
                 if seen.insert(key) {
-                    paths.push(project.path.clone());
+                    paths.push(project_path);
                 }
             }
-            for (_, repo_path) in project.local_repos() {
-                let key = canonical_path(repo_path);
+            for repo_path in repos {
+                let key = self.canonical_path(&repo_path);
                 if seen.insert(key) {
-                    paths.push(repo_path.to_path_buf());
+                    paths.push(repo_path);
                 }
             }
-            for folder in &project.attached_folders {
-                let key = canonical_path(&folder.path);
+            for folder_path in folders {
+                let key = self.canonical_path(&folder_path);
                 if seen.insert(key) {
-                    paths.push(folder.path.clone());
+                    paths.push(folder_path);
                 }
             }
         }
@@ -1258,18 +1322,30 @@ impl Workspaces {
     /// How many open projects on this host currently reference the canonical checkout at
     /// `repo_path` (either as a locally attached repo or as a non-managed project folder).
     pub fn repo_refcount(&self, repo_path: &Path) -> usize {
-        let target = canonical_path(repo_path);
-        let published = self.published.locked();
+        let target = self.canonical_path(repo_path);
+        let snapshot: Vec<(PathBuf, Vec<PathBuf>)> = {
+            let published = self.published.locked();
+            published
+                .saved
+                .projects
+                .iter()
+                .filter(|project| !project.space_home)
+                .map(|project| {
+                    (
+                        project.path.clone(),
+                        project
+                            .local_repos()
+                            .map(|(_, p)| p.to_path_buf())
+                            .collect(),
+                    )
+                })
+                .collect()
+        };
         let mut count = 0usize;
-        for project in &published.saved.projects {
-            if project.space_home {
-                continue;
-            }
-            let in_attached = project
-                .local_repos()
-                .any(|(_, p)| canonical_path(p) == target);
-            let is_direct =
-                !self.is_managed_project(&project.path) && canonical_path(&project.path) == target;
+        for (project_path, repos) in snapshot {
+            let in_attached = repos.iter().any(|p| self.canonical_path(p) == target);
+            let is_direct = !self.is_managed_project(&project_path)
+                && self.canonical_path(&project_path) == target;
             if in_attached || is_direct {
                 count += 1;
             }
@@ -1282,27 +1358,54 @@ impl Workspaces {
         self.repo_refcount(repo_path) > 1
     }
 
+    /// Project ids in `projects` that attach or sit on a repository shared with another open
+    /// project, computed in a single pass with cached canonical paths and no workspace lock.
+    pub fn shared_repo_project_ids(&self, projects: &[ProjectInfo]) -> HashSet<String> {
+        let mut refcounts: HashMap<PathBuf, usize> = HashMap::new();
+        let mut per_project: Vec<(&str, Vec<PathBuf>)> = Vec::with_capacity(projects.len());
+        for project in projects {
+            let mut paths: Vec<PathBuf> = project
+                .local_repos()
+                .map(|(_, p)| self.canonical_path(p))
+                .collect();
+            if !project.space_home && !self.is_managed_project(&project.path) {
+                paths.push(self.canonical_path(&project.path));
+            }
+            if !project.space_home {
+                let mut counted: HashSet<&Path> = HashSet::with_capacity(paths.len());
+                for path in &paths {
+                    if counted.insert(path.as_path()) {
+                        *refcounts.entry(path.clone()).or_insert(0) += 1;
+                    }
+                }
+            }
+            per_project.push((project.id.as_str(), paths));
+        }
+        per_project
+            .into_iter()
+            .filter(|(_, paths)| {
+                paths
+                    .iter()
+                    .any(|path| refcounts.get(path).copied().unwrap_or(0) > 1)
+            })
+            .map(|(id, _)| id.to_owned())
+            .collect()
+    }
+
     /// Whether `project_id` attaches or sits on any repository shared with another open project.
     pub fn project_has_shared_repo(&self, project_id: &str) -> bool {
-        let Some(project) = self.project_info(project_id) else {
+        let projects = self.projects();
+        if !projects.iter().any(|project| project.id == project_id) {
             return false;
-        };
-        if project
-            .local_repos()
-            .any(|(_, p)| self.repo_refcount(p) > 1)
-        {
-            return true;
         }
-        !project.space_home
-            && !self.is_managed_project(&project.path)
-            && self.repo_refcount(&project.path) > 1
+        self.shared_repo_project_ids(&projects).contains(project_id)
     }
 
     /// Canonical repo paths still referenced by at least one open project (`tracked_paths()`).
     pub fn tracked_canonical_set(&self) -> HashSet<PathBuf> {
         self.tracked_paths()
             .into_iter()
-            .map(|p| canonical_path(&p))
+            .map(|p| self.canonical_path(&p))
             .collect()
     }
 
@@ -1314,16 +1417,16 @@ impl Workspaces {
             .iter()
             .map(|project| project.path.clone())
             .collect();
-        let canonical_cwd = canonical_path(cwd);
+        let canonical_cwd = self.canonical_path(cwd);
         let resolved = in_main_checkout(&canonical_cwd).unwrap_or(canonical_cwd);
         let merged = self.merged_homes();
         if let Some((_, home)) = (merged.iter().map(|(from, home)| (from, home)))
             .chain(paths.iter().map(|path| (path, path)))
-            .map(|(folder, home)| (canonical_path(folder), home))
+            .map(|(folder, home)| (self.canonical_path(folder), home))
             .filter(|(folder, _)| resolved.starts_with(folder))
             .max_by_key(|(folder, _)| folder.as_os_str().len())
         {
-            return canonical_path(home).to_string_lossy().into_owned();
+            return self.canonical_path(home).to_string_lossy().into_owned();
         }
         // Check attached repositories and attached folders when `cwd` sits inside an external
         // root attached to a single project.
@@ -1331,18 +1434,18 @@ impl Workspaces {
         for project in &projects {
             if let Some(best_len) = project
                 .local_repos()
-                .map(|(_, path)| canonical_path(path))
+                .map(|(_, path)| self.canonical_path(path))
                 .chain(
                     project
                         .attached_folders
                         .iter()
-                        .map(|folder| canonical_path(&folder.path)),
+                        .map(|folder| self.canonical_path(&folder.path)),
                 )
                 .filter(|root_path| resolved.starts_with(root_path))
                 .map(|root_path| root_path.as_os_str().len())
                 .max()
             {
-                matching_projects.push((best_len, canonical_path(&project.path)));
+                matching_projects.push((best_len, self.canonical_path(&project.path)));
             }
         }
         if let Some(max_len) = matching_projects.iter().map(|(len, _)| *len).max() {
@@ -1363,21 +1466,23 @@ impl Workspaces {
     /// agent's worktree checkout of its own.
     pub fn project_checkout(&self, top: &Path) -> (String, bool) {
         let project = self.project_of(top);
-        let canonical_top = canonical_path(top);
+        let canonical_top = self.canonical_path(top);
         if Path::new(&project).starts_with(top)
-            || canonical_path(Path::new(&project)).starts_with(&canonical_top)
+            || self
+                .canonical_path(Path::new(&project))
+                .starts_with(&canonical_top)
         {
             return (project, true);
         }
         let own = self.projects().iter().any(|info| {
             info.local_repos()
-                .any(|(_, repo_path)| canonical_path(repo_path).starts_with(&canonical_top))
+                .any(|(_, repo_path)| self.canonical_path(repo_path).starts_with(&canonical_top))
         });
         (project, own)
     }
 }
 
-fn managed_projects_root(data_dir: Option<&Path>) -> PathBuf {
+pub(crate) fn managed_projects_root(data_dir: Option<&Path>) -> PathBuf {
     match data_dir {
         Some(dir) => dir.join("projects"),
         None => std::env::temp_dir().join("sikemux-projects"),
@@ -1415,7 +1520,7 @@ pub fn is_managed_project(path: &Path) -> bool {
 
 /// Recognizes managed project paths serialized from another OS or host where `data_dir`
 /// differs (e.g. `.../com.nodelike.sikemux/projects/<id>`).
-fn is_managed_project_segment(path: &Path) -> bool {
+pub(crate) fn is_managed_project_segment(path: &Path) -> bool {
     let raw = path.to_string_lossy();
     let parts: Vec<&str> = raw
         .split(['/', '\\'])

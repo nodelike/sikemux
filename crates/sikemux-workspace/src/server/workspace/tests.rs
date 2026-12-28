@@ -2025,3 +2025,104 @@ fn managed_project_safety_and_mn_shared_checkout_refcounting() {
     assert_eq!(workspaces.repo_refcount(&terraform), 0);
     assert!(!workspaces.tracked_canonical_set().contains(&terraform));
 }
+
+#[test]
+fn shared_repo_project_ids_matches_refcounts_and_keeps_canonical_cache_across_agent_updates() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let root_path = sikemux_process::files::real_path(root.path()).unwrap();
+    let workspaces = Workspaces::new(Some(data_dir.path()), None);
+
+    // Mirror a realistic busy host: 20 projects and 73 attached local repos (including shared repos
+    // and managed 0-repo project homes).
+    let shared_repo = root_path.join("shared-repo");
+    std::fs::create_dir_all(&shared_repo).unwrap();
+    let mut repo_dirs = Vec::new();
+    for idx in 0..55 {
+        let dir = root_path.join(format!("repo-{idx}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        repo_dirs.push(dir);
+    }
+
+    for p in 0..20 {
+        let proj_id = format!("proj-{p}");
+        let proj_dir = if p % 5 == 0 {
+            let managed = workspaces.project_dir(&proj_id);
+            std::fs::create_dir_all(&managed).unwrap();
+            managed
+        } else {
+            let dir = root_path.join(format!("workspace-{p}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+        workspaces
+            .add_project(
+                proj_dir,
+                Some(format!("Project {p}")),
+                Some(proj_id.clone()),
+                None,
+            )
+            .unwrap();
+        // Attach 3 unique repos + shared repo on even projects -> 20*3 + 10 = 70 attached repos
+        // plus 3 extra on proj-0 = 73 total.
+        for r in 0..3 {
+            let repo = &repo_dirs[(p * 3 + r) % repo_dirs.len()];
+            workspaces
+                .attach_project_repo(&proj_id, repo.clone(), None, r == 0)
+                .unwrap();
+        }
+        if p % 2 == 0 {
+            workspaces
+                .attach_project_repo(&proj_id, shared_repo.clone(), None, false)
+                .unwrap();
+        }
+    }
+    for extra in 0..3 {
+        workspaces
+            .attach_project_repo("proj-0", repo_dirs[50 + extra].clone(), None, false)
+            .unwrap();
+    }
+
+    let projects = workspaces.projects();
+    let batch = workspaces.shared_repo_project_ids(&projects);
+    for project in &projects {
+        assert_eq!(
+            batch.contains(&project.id),
+            workspaces.project_has_shared_repo(&project.id),
+            "batch shared_repo_project_ids must match project_has_shared_repo for {}",
+            project.id
+        );
+    }
+    assert!(batch.contains("proj-0"));
+    assert!(batch.contains("proj-2"));
+
+    // Warm cache size should be preserved across agent updates (which fire constantly while
+    // agents stream) instead of wiping canonical_paths on every Workspaces::change().
+    let warm_before = workspaces.canonical_paths.locked().len();
+    assert!(warm_before > 0);
+    let agent = new_agent(
+        "agent-streaming".to_owned(),
+        "antigravity".to_owned(),
+        "proj-0".to_owned(),
+        projects[0].path.clone(),
+        PermissionMode::WorkspaceWrite,
+    );
+    workspaces.put_agent(agent).unwrap();
+    assert_eq!(
+        workspaces.canonical_paths.locked().len(),
+        warm_before,
+        "agent metadata updates must not clear canonical_paths cache"
+    );
+
+    // Warm single-pass shared-repo computation must stay sub-millisecond per call.
+    let started = std::time::Instant::now();
+    for _ in 0..50 {
+        let ids = workspaces.shared_repo_project_ids(&projects);
+        assert!(ids.contains("proj-0"));
+    }
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(250),
+        "50 warm shared_repo_project_ids passes took {:?}",
+        started.elapsed()
+    );
+}

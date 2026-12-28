@@ -144,7 +144,7 @@ impl Workbench {
             Some((strip.clone(), tab.id.clone()))
         });
         match file {
-            Some((strip, tab)) => self.activate_tab(&strip, &tab),
+            Some((strip, tab)) => self.activate_tab(&strip, &tab, cx),
             None => self.open_rail_on(TabRailPage::Files, cx),
         }
     }
@@ -170,7 +170,7 @@ impl Workbench {
             })
             .map(|tab| tab.id.clone());
         match agent {
-            Some(tab) => self.activate_tab(&strip, &tab),
+            Some(tab) => self.activate_tab(&strip, &tab, cx),
             None => crate::keymap::dispatch(actions::ChooseAgent::ID, window, cx),
         }
     }
