@@ -8,8 +8,13 @@ import { appendEvent, notifyAccount } from "../events/log.ts";
 import type { ServerExtension } from "../extension.ts";
 import type { Logger } from "../log.ts";
 import { endAccountPages } from "../pages/store.ts";
+import { endAccountExternalRequests } from "../requests/store.ts";
 import { retryLater } from "../retry.ts";
-import { removePageFiles, type StashFiles } from "../stash/files.ts";
+import {
+  removePageFiles,
+  removeStashFiles,
+  type StashFiles,
+} from "../stash/files.ts";
 import {
   endAuthSession,
   type IdentityDirectory,
@@ -62,7 +67,7 @@ export async function markDeleted(
   stash: StashFiles | null = null,
   extension?: ServerExtension,
 ): Promise<Deletion> {
-  const { deletion, storedPages } = await db
+  const { deletion, storedPages, storedRequestUploads } = await db
     .transaction()
     .execute(async (trx) => {
       await trx
@@ -87,6 +92,7 @@ export async function markDeleted(
             deletedInClerk: deletedInClerk || user.clerk_deleted_at !== null,
           },
           storedPages: [] as string[],
+          storedRequestUploads: [] as string[],
         };
       }
 
@@ -115,6 +121,10 @@ export async function markDeleted(
         .returning(["deleted_at", "purge_after"])
         .executeTakeFirstOrThrow();
       const storedPages = await endAccountPages(trx, userId);
+      const storedRequestUploads = await endAccountExternalRequests(
+        trx,
+        userId,
+      );
       const devices = await trx
         .selectFrom("devices")
         .select("key")
@@ -147,9 +157,12 @@ export async function markDeleted(
           deletedInClerk,
         },
         storedPages,
+        storedRequestUploads,
       };
     });
   if (storedPages.length && stash) await removePageFiles(stash, storedPages);
+  if (storedRequestUploads.length && stash)
+    await removeStashFiles(stash, storedRequestUploads);
   return deletion;
 }
 

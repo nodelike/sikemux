@@ -1,0 +1,18 @@
+{
+  "parentRequestId": "AAAAAAAAAAAAAAAAAAAAAA",
+  "childRequestId": "BBBBBBBBBBBBBBBBBBBBBB",
+  "token": "TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT",
+  "url": "https://app.sikemux.com/r/TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT",
+  "expiresAt": "2027-01-04T00:00:00.000Z",
+  "forwardDepth": 1,
+  "maxForwardDepth": 3,
+  "delegationChain": [
+    {
+      "requestId": "BBBBBBBBBBBBBBBBBBBBBB",
+      "fromLabel": "Alex (Sales)",
+      "toLabel": "Priya (Security)",
+      "note": "Please verify SOC2 controls",
+      "forwardedAt": "2026-12-28T00:00:00.000Z"
+    }
+  ]
+}

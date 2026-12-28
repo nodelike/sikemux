@@ -297,6 +297,7 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             check,
             watch: watch.clone(),
             mail: mail_watch.clone(),
+            external_request: None,
             webhook_filter: webhook_filter.clone(),
             stopped: None,
             set: Some(learned(core, Some(&agent_id))),
@@ -479,6 +480,7 @@ pub(crate) async fn add_own(
             check: None,
             watch: None,
             mail: None,
+            external_request: None,
             webhook_filter: None,
             stopped: None,
             set: Some(learned(core, None)),
@@ -674,6 +676,116 @@ pub(crate) fn for_playbook(core: &Core, project: &str) -> Vec<RunsAlone> {
 
 pub(crate) fn remove(core: &Arc<Core>, id: u64) -> bool {
     remove_where(core, |trigger| trigger.id == id).is_some()
+}
+
+/// Registers an active external magic approval link wait trigger bound to `agent_id`.
+pub(crate) fn add_external_request_watch(
+    core: &Arc<Core>,
+    agent_id: &str,
+    hook_id: &str,
+    hook_url: &str,
+    watch: super::super::external_requests::ExternalRequestWatch,
+) -> Result<u64, String> {
+    let title = watch.wait_label();
+    let trigger = core.triggers().change(|state| {
+        let own = state
+            .triggers
+            .iter()
+            .filter(|trigger| trigger.prompts(agent_id))
+            .count();
+        if own >= MAX_PER_AGENT {
+            return Err(format!(
+                "This chat already has {MAX_PER_AGENT} triggers; remove one with trigger_remove first"
+            ));
+        }
+        if state.triggers.len() >= MAX_TRIGGERS {
+            return Err(format!(
+                "This host already holds {MAX_TRIGGERS} triggers, so it takes no more"
+            ));
+        }
+        state.next_id += 1;
+        let trigger = Trigger {
+            id: state.next_id,
+            agent_id: agent_id.to_owned(),
+            board: None,
+            work_project: None,
+            work_id: None,
+            title,
+            prompt: "External magic approval link response received.".to_owned(),
+            when: TriggerWhen::Webhook {
+                url: hook_url.to_owned(),
+            },
+            next_at: None,
+            hook_id: Some(hook_id.to_owned()),
+            paused: None,
+            ci: None,
+            park: None,
+            rundeck: None,
+            check: None,
+            watch: None,
+            mail: None,
+            external_request: Some(watch),
+            webhook_filter: None,
+            stopped: None,
+            set: Some(learned(core, Some(agent_id))),
+            held: Vec::new(),
+            dropped: 0,
+            from_github: false,
+            timezone: None,
+            cloud_id: None,
+            scope_id: None,
+        };
+        state.triggers.push(trigger.clone());
+        Ok(trigger)
+    })?;
+    show(core, &trigger);
+    Ok(trigger.id)
+}
+
+/// Lists active external magic approval link watches visible to `agent_id` / `project`.
+pub(crate) fn list_external_requests(
+    core: &Core,
+    agent_id: &str,
+    project: &str,
+) -> Vec<(u64, super::super::external_requests::ExternalRequestWatch)> {
+    let state = core.triggers().state.locked();
+    state
+        .triggers
+        .iter()
+        .filter(|trigger| {
+            trigger.external_request.is_some()
+                && (yours(trigger, agent_id, project)
+                    || trigger
+                        .external_request
+                        .as_ref()
+                        .and_then(|w| w.work_project.as_deref())
+                        == Some(project))
+        })
+        .filter_map(|trigger| {
+            trigger
+                .external_request
+                .clone()
+                .map(|watch| (trigger.id, watch))
+        })
+        .collect()
+}
+
+/// Removes an active external magic approval link watch matching `request_id` (or its root id).
+pub(crate) fn remove_external_request_watch(
+    core: &Arc<Core>,
+    agent_id: &str,
+    project: &str,
+    request_id: &str,
+) -> Option<(u64, super::super::external_requests::ExternalRequestWatch)> {
+    let removed = remove_where(core, |trigger| {
+        let Some(watch) = trigger.external_request.as_ref() else {
+            return false;
+        };
+        let owned =
+            yours(trigger, agent_id, project) || watch.work_project.as_deref() == Some(project);
+        owned && (watch.request_id == request_id || watch.root_request_id == request_id)
+    })?;
+    removed.external_request.map(|watch| (removed.id, watch))
 }
 
 pub(super) fn remove_where(

@@ -14,6 +14,7 @@ import { checkStashFiles, StashFiles } from "./stash/files.ts";
 import { R2Client } from "./storage/r2.ts";
 import { purgeHookDeliveries } from "./hooks/purge.ts";
 import { purgePages } from "./pages/store.ts";
+import { purgeExternalRequests } from "./requests/store.ts";
 import { purgeStash } from "./stash/purge.ts";
 import { purgeTriggerDeliveries } from "./triggers/ticker.ts";
 import { purgeVaultUses } from "./vault/purge.ts";
@@ -77,6 +78,7 @@ const COMMANDS: Record<string, () => void | Promise<void>> = {
       await purgeAccounts(database.db, log);
       await pruneHistory(database.db, log);
       await purgePages(database.db, log);
+      await purgeExternalRequests(database.db, stashTarget, log);
       await purgeStash(database.db, stashTarget, log);
       await purgeHookDeliveries(database.db, log);
       await purgeTriggerDeliveries(database.db, log);

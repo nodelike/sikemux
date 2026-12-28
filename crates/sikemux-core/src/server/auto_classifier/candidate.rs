@@ -390,6 +390,23 @@ impl ActionCandidate {
                 taint: TaintSnapshot::from_state(taint),
                 auth_snapshot,
             }),
+            "request.create" => Some(Self {
+                agent_id: agent_id.to_owned(),
+                work_id,
+                surface: ActionSurface::Cloud,
+                action: "request.create".to_owned(),
+                scope: ActionScope::Production,
+                target: params
+                    .get("recipientLabel")
+                    .or_else(|| params.get("title"))
+                    .and_then(Value::as_str)
+                    .map(|s| clip_chars(&redact_text(s), MAX_TARGET_CHARS))
+                    .unwrap_or_else(|| "external_request".to_owned()),
+                reversible: Reversibility::Irreversible,
+                summary: redact_summary(params),
+                taint: TaintSnapshot::from_state(taint),
+                auth_snapshot,
+            }),
             "mail.draft" | "mail.label" => Some(Self {
                 agent_id: agent_id.to_owned(),
                 work_id,
@@ -867,6 +884,7 @@ fn is_secret_field_name(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     [
         "password",
+        "passcode",
         "passwd",
         "secret",
         "token",

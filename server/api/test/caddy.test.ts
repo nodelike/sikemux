@@ -133,6 +133,11 @@ describe("sikemux.caddy api.sikemux.com request_body limits", () => {
           path: "/v1/mods/documents",
           honoMaxBytes: 4 * MiB,
         },
+        {
+          method: "POST",
+          path: "/v1/requests/somecapabilitytoken1234567890/respond",
+          honoMaxBytes: 16 * MiB,
+        },
       ];
 
     for (const { method, path, honoMaxBytes } of cases) {
@@ -195,6 +200,10 @@ describe("sikemux.caddy api.sikemux.com access log redaction", () => {
       "/v1/pages/-/assets/pic.png",
     );
     expect(redact("/v1/shares/share123")).toBe("/v1/shares/-");
+    expect(redact("/v1/requests/secretToken123")).toBe("/v1/requests/-");
+    expect(redact("/v1/requests/secretToken123/respond")).toBe(
+      "/v1/requests/-/respond",
+    );
     expect(
       redact(
         "/v1/oauth/broker/figma/callback?code=auth_code&state=smx1.54321.csrf",

@@ -112,6 +112,13 @@ export async function purgeStash(
                 .select("stored_as as id")
                 .where("stored_as", "in", ids),
             )
+            .union(
+              db
+                .selectFrom("external_request_uploads")
+                .select("stored_as as id")
+                .where("stored_as", "in", ids)
+                .$narrowType<{ id: string }>(),
+            )
             .execute()
         ).map((row) => row.id),
       ),

@@ -1,0 +1,16 @@
+{
+  "title": "Approve Q4 Vendor Contract",
+  "summary": "Summary of contract terms.",
+  "question": "Do you approve these terms?",
+  "pageId": "CCCCCCCCCCCCCCCCCCCCCC",
+  "senderLabel": "Finance Team",
+  "recipientLabel": "Vendor Legal",
+  "allowedActions": ["approve", "request_changes", "upload", "forward"],
+  "responsePolicy": "single_use",
+  "ttlSeconds": 604800,
+  "passcode": "482910",
+  "maxUploadBytes": 5242880,
+  "maxUploads": 3,
+  "maxForwardDepth": 3,
+  "hookId": "0123456789abcdef0123456789abcdef"
+}

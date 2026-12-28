@@ -108,6 +108,77 @@ pub fn mark_external_checked(
     Ok(updated)
 }
 
+/// Returns true when `card_id` exists (and is not dropped) on `folder`'s board.
+pub fn card_exists(core: &Core, folder: &str, card_id: u64) -> bool {
+    let state = core.boards().state.locked();
+    state
+        .of(folder)
+        .and_then(|board| board.card(card_id).ok())
+        .is_some_and(|card| card.dropped.is_none())
+}
+
+/// Sets or updates the external blocker on a board card (e.g. an external magic approval wait).
+pub fn set_external_blocker(
+    core: &Core,
+    folder: &str,
+    card_id: u64,
+    blocker: ExternalBlocker,
+    now_ms: u64,
+) -> Result<(), String> {
+    let boards = core.boards();
+    let mut state = boards.state.locked();
+    let board = state
+        .of_mut(folder)
+        .ok_or_else(|| format!("There is no board for {folder}"))?;
+    let card = board.card_mut(card_id)?;
+    card.external_blocker = Some(blocker);
+    card.updated_at = card.updated_at.max(now_ms);
+    boards.save(&mut state, folder);
+    drop(state);
+    core.changed(What::ReadIn(Topic::Boards, Some(folder), None));
+    Ok(())
+}
+
+/// Returns the active external blocker on `card_id`, if any.
+pub fn external_blocker(core: &Core, folder: &str, card_id: u64) -> Option<ExternalBlocker> {
+    let state = core.boards().state.locked();
+    state
+        .of(folder)
+        .and_then(|board| board.card(card_id).ok())
+        .and_then(|card| card.external_blocker.clone())
+}
+
+/// Clears a board card's external blocker when it matches `trigger_id`.
+pub fn clear_external_blocker_for_trigger(
+    core: &Core,
+    folder: &str,
+    card_id: u64,
+    trigger_id: u64,
+    now_ms: u64,
+) -> bool {
+    let boards = core.boards();
+    let mut state = boards.state.locked();
+    let Some(board) = state.of_mut(folder) else {
+        return false;
+    };
+    let Ok(card) = board.card_mut(card_id) else {
+        return false;
+    };
+    let matches = card
+        .external_blocker
+        .as_ref()
+        .is_some_and(|blocker| blocker.trigger_id == Some(trigger_id));
+    if !matches {
+        return false;
+    }
+    card.external_blocker = None;
+    card.updated_at = card.updated_at.max(now_ms);
+    boards.save(&mut state, folder);
+    drop(state);
+    core.changed(What::ReadIn(Topic::Boards, Some(folder), None));
+    true
+}
+
 /// Formats a `ProofBadge` into a single-line human-readable verification summary.
 pub fn format_proof_summary(proof: &ProofBadge) -> String {
     let label = one_line(&proof.label);

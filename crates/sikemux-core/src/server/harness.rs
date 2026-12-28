@@ -1068,6 +1068,11 @@ async fn dispatch(
         "mail.draft" | "mail.label" | "mail.send" => {
             DispatchOutcome::Pending(Box::pin(mail_dispatch(core, request)))
         }
+        "request.create" | "request.list" | "request.revoke" => {
+            DispatchOutcome::Pending(Box::pin(async move {
+                super::external_requests::handle(core, request).await
+            }))
+        }
         "line.hold" => DispatchOutcome::Ready(super::line::hold_tool(core, &request)),
         "git.commit" => DispatchOutcome::Pending(Box::pin(async move {
             super::edits::commit::call(core, &request).await
@@ -1555,6 +1560,11 @@ fn check_egress_taint(
         }
         "mail.send" => {
             core.space().taint().check_egress(agent_id, "mail_send")?;
+        }
+        "request.create" => {
+            core.space()
+                .taint()
+                .check_egress(agent_id, "external_request_create")?;
         }
         "project.apply" | "project.undo" | "org.apply"
             if core.space().taint().state(agent_id).read_untrusted =>

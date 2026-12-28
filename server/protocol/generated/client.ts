@@ -42,6 +42,16 @@ import type {
   DeviceRegistration,
   DeviceRename,
   DeviceRole,
+  ExternalRequestCreate,
+  ExternalRequestCreated,
+  ExternalRequestForward,
+  ExternalRequestForwardResult,
+  ExternalRequestRespond,
+  ExternalRequestRespondResult,
+  ExternalRequestRevoke,
+  ExternalRequestRevokeResult,
+  ExternalRequestState,
+  ExternalRequestView,
   FoldCatch,
   FoldCatchRequest,
   FoldIntent,
@@ -1112,6 +1122,48 @@ export function apiClient(send: Send) {
         "POST",
         `/v1/triggers/leases/release`,
         body,
+      ),
+    /** Create a scoped external magic approval link that requires no recipient login. */
+    createExternalRequest: (body: ExternalRequestCreate) =>
+      send<ExternalRequestCreated>("POST", `/v1/requests`, body),
+    /** Read a scoped external magic approval link by capability token (zero login). */
+    getExternalRequest: (token: string) =>
+      send<ExternalRequestView>(
+        "GET",
+        `/v1/requests/${encodeURIComponent(token)}`,
+      ),
+    /** Submit an approve, request_changes, or upload action on an external magic approval link. */
+    respondExternalRequest: (token: string, body: ExternalRequestRespond) =>
+      send<ExternalRequestRespondResult>(
+        "POST",
+        `/v1/requests/${encodeURIComponent(token)}/respond`,
+        body,
+      ),
+    /** Forward an external magic approval link to another recipient, minting a child token and revoking the parent. */
+    forwardExternalRequest: (token: string, body: ExternalRequestForward) =>
+      send<ExternalRequestForwardResult>(
+        "POST",
+        `/v1/requests/${encodeURIComponent(token)}/forward`,
+        body,
+      ),
+    /** Revoke an external magic approval link (by id or raw token) and optionally its forwarded children. */
+    revokeExternalRequest: (token: string, body: ExternalRequestRevoke) =>
+      send<ExternalRequestRevokeResult>(
+        "POST",
+        `/v1/requests/${encodeURIComponent(token)}/revoke`,
+        body,
+      ),
+    /** Read the owner/host view of an external magic approval link. */
+    getExternalRequestState: (id: string) =>
+      send<ExternalRequestState>(
+        "GET",
+        `/v1/requests/${encodeURIComponent(id)}/state`,
+      ),
+    /** Download an encrypted file uploaded to an owned external magic approval link. */
+    downloadExternalRequestUpload: (id: string, uploadId: string) =>
+      send<void>(
+        "GET",
+        `/v1/requests/${encodeURIComponent(id)}/uploads/${encodeURIComponent(uploadId)}`,
       ),
   };
 }
