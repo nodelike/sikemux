@@ -28,9 +28,21 @@ impl Lead {
     }
 
     /// The permission mode a worker of the lead takes: the lead's own, or
-    /// Normal when the lead's is unknown.
-    pub fn worker_mode(&self) -> PermissionMode {
-        self.permission_mode.unwrap_or_default()
+    /// `fallback` (the Settings default for its launcher) when unknown.
+    pub fn worker_mode(&self, fallback: PermissionMode) -> PermissionMode {
+        self.permission_mode.unwrap_or(fallback)
+    }
+}
+
+/// Clamps `mode` to what `provider`'s agent definition supports.
+pub(super) fn clamp_for_provider(provider: &str, mode: PermissionMode) -> PermissionMode {
+    let Some(def) = crate::agent_catalog::agent(provider) else {
+        return PermissionMode::WorkspaceWrite;
+    };
+    match mode {
+        PermissionMode::Bypass if def.bypass => PermissionMode::Bypass,
+        PermissionMode::Auto if def.auto => PermissionMode::Auto,
+        _ => PermissionMode::WorkspaceWrite,
     }
 }
 
@@ -52,6 +64,17 @@ pub fn still_there(launcher: &Launcher) -> Result<PathBuf, String> {
 }
 
 impl Workspaces {
+    /// The Settings default permission mode for `provider`, clamped to what the agent supports.
+    pub fn default_permission_mode(&self, provider: &str) -> PermissionMode {
+        let wanted = self
+            .published
+            .locked()
+            .saved
+            .permission_mode
+            .unwrap_or(PermissionMode::Bypass);
+        clamp_for_provider(provider, wanted)
+    }
+
     /// How to start an agent of `provider` for `lead` in `cwd`: on the lead's
     /// account and in its permission mode, paid as `paid` says. The lead may
     /// pick the model.
@@ -84,7 +107,7 @@ impl Workspaces {
             let mut launch = own.clone();
             launch.cwd = cwd.to_path_buf();
             launch.resume_id = None;
-            launch.permission_mode = lead.worker_mode();
+            launch.permission_mode = lead.worker_mode(self.default_permission_mode(provider));
             launch.model = model.or(launch.model);
             launch.effort = None;
             return Ok((launch, lead.launcher.clone()));
@@ -145,7 +168,7 @@ impl Workspaces {
             route.as_deref(),
             model,
         )?;
-        launch.permission_mode = lead.worker_mode();
+        launch.permission_mode = lead.worker_mode(launcher.permission_mode);
         if let Some(own) = lead_own {
             launch.account = own.account.clone();
             launch.fallbacks = own.fallbacks.clone();
@@ -245,5 +268,86 @@ mod tests {
             .expect("worker launch");
         assert_eq!(worker.model.as_deref(), Some("claude-opus-4-7"));
         assert_eq!(worker.effort, None);
+    }
+
+    #[test]
+    fn worker_launch_without_lead_mode_inherits_launcher_settings_default() {
+        let workspaces = Workspaces::new(None, None);
+        let offered = workspaces.offered();
+        let mut antigravity = offered
+            .into_iter()
+            .find(|launcher| launcher.agent.provider == "antigravity")
+            .expect("antigravity launcher");
+        assert_eq!(antigravity.permission_mode, PermissionMode::Bypass);
+        antigravity.program = Some(PathBuf::from("/usr/bin/true"));
+        workspaces.set_launchers(vec![antigravity]);
+
+        // Launcher path: lead.permission_mode = None inherits launcher's Bypass default.
+        let terminal_lead = Lead {
+            provider: String::new(),
+            launch: None,
+            launcher: None,
+            permission_mode: None,
+        };
+        let (worker, _) = workspaces
+            .worker_launch(
+                &terminal_lead,
+                "antigravity",
+                Path::new("/tmp/worker"),
+                None,
+                Paid::By(None),
+            )
+            .expect("worker launch");
+        assert_eq!(worker.permission_mode, PermissionMode::Bypass);
+
+        // Explicit lead mode still takes precedence over Settings default.
+        let safe_lead = Lead {
+            permission_mode: Some(PermissionMode::WorkspaceWrite),
+            ..terminal_lead
+        };
+        let (safe_worker, _) = workspaces
+            .worker_launch(
+                &safe_lead,
+                "antigravity",
+                Path::new("/tmp/worker"),
+                None,
+                Paid::By(None),
+            )
+            .expect("safe worker launch");
+        assert_eq!(safe_worker.permission_mode, PermissionMode::WorkspaceWrite);
+
+        // Same-CLI own-launch path with lead.permission_mode = None also uses Settings default.
+        let own_launch = ChatLaunch {
+            agent_id: "lead-ag".into(),
+            provider: "antigravity".into(),
+            program: PathBuf::from("/usr/bin/true"),
+            cwd: PathBuf::from("/tmp/lead"),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            mcp_servers: Vec::new(),
+            resume_id: None,
+            permission_mode: PermissionMode::WorkspaceWrite,
+            model: None,
+            model_provider: None,
+            effort: None,
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        let own_lead = Lead {
+            provider: "antigravity".into(),
+            launch: Some(own_launch),
+            launcher: Some("antigravity".into()),
+            permission_mode: None,
+        };
+        let (own_worker, _) = workspaces
+            .worker_launch(
+                &own_lead,
+                "antigravity",
+                Path::new("/tmp/worker"),
+                None,
+                Paid::AsLead,
+            )
+            .expect("own worker launch");
+        assert_eq!(own_worker.permission_mode, PermissionMode::Bypass);
     }
 }

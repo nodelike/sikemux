@@ -374,11 +374,10 @@ impl Workspaces {
             .unwrap_or_default();
         let mut offered = Vec::new();
         for def in crate::agent_catalog::all() {
-            let permission_mode = match saved.permission_mode.unwrap_or(PermissionMode::Bypass) {
-                PermissionMode::Bypass if def.bypass => PermissionMode::Bypass,
-                PermissionMode::Auto if def.auto => PermissionMode::Auto,
-                _ => PermissionMode::WorkspaceWrite,
-            };
+            let permission_mode = clamp_for_provider(
+                def.kind,
+                saved.permission_mode.unwrap_or(PermissionMode::Bypass),
+            );
             let launcher = |id: String, label: String, agent: AgentSpec| Launcher {
                 id,
                 label,
