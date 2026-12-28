@@ -1614,7 +1614,11 @@ pub(crate) fn propose_microsoft_calendar_create(
         tainted_egress: false,
         taint_sources: Vec::new(),
         does: vec![Does::Approve, Does::Decline],
-        held: Some(Arc::new(Held { arguments, caller })),
+        held: Some(Arc::new(Held {
+            arguments,
+            caller,
+            resolved_base: None,
+        })),
     };
     questions::put_to_person(
         core,
@@ -1630,18 +1634,6 @@ pub(crate) fn propose_microsoft_calendar_create(
         "Creating a Microsoft Calendar event requires the person's confirmation and has been sent for approval. Stop here and end your turn without retrying: their decision comes to you as a message."
     ))
 }
-
-#[allow(dead_code)]
-fn format_attachment_size(bytes: u64) -> String {
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
-    }
-}
-
 
 /// Non-bypassable confirmation for `external_request_create` (always asked even in YOLO mode).
 /// Redacts any passcode value so secrets never appear in the approval card or chat feed.
