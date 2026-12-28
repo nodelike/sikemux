@@ -2078,6 +2078,15 @@ pub struct OrgMember {
     pub joined_at: String,
     /// True on the row of the person asking.
     pub you: bool,
+    /// Optional freeform description of what this member focuses on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focus: Option<String>,
+    /// Optional freeform ownership tags or areas defined by the org.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owns: Option<Vec<String>>,
+    /// Optional opaque delegate reference (e.g. member:<id>, group:<id>, or contact:<id>).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delegate_to: Option<String>,
 }
 
 /// A membership's id, a UUID in lowercase: one person's place in one org.
@@ -2334,6 +2343,15 @@ pub struct OrgTeam {
     /// Who is on it, by membership id, in the order they were added.
     pub members: Vec<OrgMemberId>,
     pub created_at: String,
+    /// Optional freeform description of what this group focuses on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focus: Option<String>,
+    /// Optional freeform ownership tags or areas defined by the org.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owns: Option<Vec<String>>,
+    /// Optional opaque delegate reference (e.g. member:<id>, group:<id>, or contact:<id>).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delegate_to: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

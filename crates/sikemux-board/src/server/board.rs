@@ -63,6 +63,7 @@ pub mod arrival;
 pub mod ask_links;
 pub mod asked;
 pub mod audit;
+pub mod barriers;
 pub mod briefing;
 pub mod chat_goal;
 pub mod failing;
@@ -247,6 +248,12 @@ pub struct Card {
     /// External party, service, or check this card currently waits on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) external_blocker: Option<sikemux_view::work::ExternalBlocker>,
+    /// Additional external blockers on this card (lifting the 1-blocker cap).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) external_blockers: Vec<sikemux_view::work::ExternalBlocker>,
+    /// Structured multi-party wait barriers (`AllOf`, `AnyOf`, `Quorum(n)`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) wait_barriers: Vec<sikemux_view::work::WorkWaitBarrier>,
     /// Ordered history of handoffs and state changes recorded on this card.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) baton_history: Vec<sikemux_view::work::BatonHop>,

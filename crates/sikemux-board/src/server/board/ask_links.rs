@@ -98,10 +98,19 @@ pub fn on_ask_answered(core: &Core, project: &str, card_id: Option<u64>, ask_id:
     for card in &mut board.cards {
         let targeted = card_id == Some(card.id);
         let had_ask = card.active_asks.iter().any(|existing| existing == ask_id);
-        if !targeted && !had_ask {
+        let (barrier_changed, _) = barriers::settle_ask_in_card_barriers(
+            card,
+            ask_id,
+            sikemux_view::work::WaitParticipantStatus::Settled,
+            now,
+        );
+        if !targeted && !had_ask && !barrier_changed {
             continue;
         }
         matched_cards.push(card.id);
+        if barrier_changed {
+            changed = true;
+        }
         if had_ask {
             card.active_asks.retain(|existing| existing != ask_id);
             changed = true;
@@ -165,10 +174,19 @@ pub fn on_ask_withdrawn(core: &Core, project: &str, card_id: Option<u64>, ask_id
     for card in &mut board.cards {
         let targeted = card_id == Some(card.id);
         let had_ask = card.active_asks.iter().any(|existing| existing == ask_id);
-        if !targeted && !had_ask {
+        let (barrier_changed, _) = barriers::settle_ask_in_card_barriers(
+            card,
+            ask_id,
+            sikemux_view::work::WaitParticipantStatus::Cancelled,
+            now,
+        );
+        if !targeted && !had_ask && !barrier_changed {
             continue;
         }
         matched_cards.push(card.id);
+        if barrier_changed {
+            changed = true;
+        }
         if had_ask {
             card.active_asks.retain(|existing| existing != ask_id);
             changed = true;

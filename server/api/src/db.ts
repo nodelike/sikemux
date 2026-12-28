@@ -624,6 +624,13 @@ export interface Tables {
       string | null | undefined,
       string | null
     >;
+    focus: ColumnType<string | null, string | null | undefined, string | null>;
+    owns: ColumnType<string[], string[] | undefined, string[]>;
+    delegate_to: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
     joined_at: CreatedAt;
   };
   org_shares: {
@@ -653,6 +660,13 @@ export interface Tables {
     id: Generated<string>;
     org_id: string;
     name: string;
+    focus: ColumnType<string | null, string | null | undefined, string | null>;
+    owns: ColumnType<string[], string[] | undefined, string[]>;
+    delegate_to: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
     created_at: CreatedAt;
   };
   org_team_members: {

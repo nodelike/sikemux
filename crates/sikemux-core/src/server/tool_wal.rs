@@ -674,9 +674,21 @@ pub(crate) fn is_side_effecting_tool(core: Option<&Core>, method: &str, params: 
                     | "plan"
             )
         ),
-        "org.project.access" => !matches!(
+        "org.project.access" => match params.get("op").and_then(Value::as_str) {
+            Some("roster" | "directory" | "grants" | "requests" | "sheds" | "plan") => false,
+            Some("contacts") => !matches!(
+                params.get("contactOp").and_then(Value::as_str),
+                None | Some("list" | "get" | "resolve")
+            ),
+            _ => true,
+        },
+        "stakeholder.contacts" => !matches!(
             params.get("op").and_then(Value::as_str),
-            Some("directory" | "grants" | "requests" | "sheds" | "plan")
+            None | Some("list" | "get" | "resolve")
+        ),
+        "task.wait" | "work.wait" => !matches!(
+            params.get("op").and_then(Value::as_str),
+            None | Some("list")
         ),
         "agent" => !matches!(
             params.get("action").and_then(Value::as_str),

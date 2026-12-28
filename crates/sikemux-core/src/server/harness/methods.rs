@@ -66,6 +66,7 @@ const METHODS: &[Method] = &[
     acting("project."),
     plumbing(acting(ORG_OFFERED_METHOD)),
     acting("org."),
+    acting("stakeholder."),
     acting("agent."),
     acting("blob."),
     acting("board."),

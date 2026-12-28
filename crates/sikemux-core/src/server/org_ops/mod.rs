@@ -6,8 +6,10 @@
 
 mod http;
 mod plan;
+pub(crate) mod stakeholders;
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
@@ -29,6 +31,10 @@ use plan::{
     evaluate_plan, execute_ops, fetch_snapshot, is_org_admin_role, scope_for_ops, PlanTier,
     PlannedOp, RawOrgOp, SnapshotScope,
 };
+use stakeholders::{
+    bare_id, value_matches_stakeholder_query, ExternalContactUpsert, StakeholderIndex,
+    StakeholderMetaPatch,
+};
 
 const PLAN_TTL_MS: u64 = 10 * 60 * 1000;
 const MAX_STORED_PLANS: usize = 64;
@@ -36,6 +42,20 @@ const MAX_STORED_PLANS: usize = 64;
 #[derive(Default)]
 pub(crate) struct OrgOps {
     plans: Mutex<HashMap<String, StoredOrgPlan>>,
+    stakeholders: StakeholderIndex,
+}
+
+impl OrgOps {
+    pub(crate) fn new(folder: Option<&Path>) -> Self {
+        Self {
+            plans: Mutex::new(HashMap::new()),
+            stakeholders: StakeholderIndex::new(folder),
+        }
+    }
+
+    pub(crate) fn stakeholders(&self) -> &StakeholderIndex {
+        &self.stakeholders
+    }
 }
 
 impl super::part::Part for OrgOps {}
@@ -103,11 +123,33 @@ struct OrgProjectChiefCtx {
     org_project_id: String,
 }
 
+struct OrgReadonlyChiefCtx {
+    agent_id: String,
+    org_id: String,
+    org_name: String,
+    org_project_id: Option<String>,
+    project_path: Option<String>,
+    audit_role: &'static str,
+}
+
 fn project_of_chief(core: &Core, agent_id: &str) -> Option<ProjectInfo> {
     core.workspaces()
         .projects()
         .into_iter()
         .find(|project| project.chief.as_deref() == Some(agent_id))
+}
+
+fn space_org_for_project(core: &Core, project: &ProjectInfo) -> Option<(String, String)> {
+    let space_id = project.space.as_deref()?;
+    let view = core.workspaces().view();
+    let space = view.spaces.into_iter().find(|s| s.id == space_id)?;
+    let org_id = space
+        .org_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())?
+        .to_owned();
+    Some((org_id, space.name))
 }
 
 fn org_space_chief_for(core: &Core, agent_id: &str) -> Option<OrgSpaceChiefCtx> {
@@ -145,8 +187,50 @@ fn org_project_chief_for(core: &Core, agent_id: &str) -> Option<OrgProjectChiefC
     })
 }
 
+/// Resolves safe read-only org directory/roster access for an Org Space `@Chief`, an org-linked
+/// Project `@Chief`, or any Project `@Chief` whose project belongs to an Org Space.
+fn org_readonly_chief_for(core: &Core, agent_id: &str) -> Option<OrgReadonlyChiefCtx> {
+    if let Some(ctx) = org_space_chief_for(core, agent_id) {
+        return Some(OrgReadonlyChiefCtx {
+            agent_id: ctx.agent_id,
+            org_id: ctx.org_id,
+            org_name: ctx.space.name,
+            org_project_id: None,
+            project_path: None,
+            audit_role: "org_space_chief",
+        });
+    }
+    if let Some(ctx) = org_project_chief_for(core, agent_id) {
+        let project_path = ctx.project.path.to_string_lossy().into_owned();
+        let org_name = space_org_for_project(core, &ctx.project)
+            .map(|(_, name)| name)
+            .unwrap_or_else(|| ctx.project.name.clone());
+        return Some(OrgReadonlyChiefCtx {
+            agent_id: ctx.agent_id,
+            org_id: ctx.org_id,
+            org_name,
+            org_project_id: Some(ctx.org_project_id),
+            project_path: Some(project_path),
+            audit_role: "org_project_chief",
+        });
+    }
+    let project = project_of_chief(core, agent_id)?;
+    if project.space_home {
+        return None;
+    }
+    let (org_id, org_name) = space_org_for_project(core, &project)?;
+    Some(OrgReadonlyChiefCtx {
+        agent_id: agent_id.to_owned(),
+        org_id,
+        org_name,
+        org_project_id: None,
+        project_path: Some(project.path.to_string_lossy().into_owned()),
+        audit_role: "org_project_chief",
+    })
+}
+
 /// Plumbing check called by `sikemux-host` (`org.offered`) to decide whether `org` (Org Space
-/// `@Chief`) or lazy `org_project_access` (org-linked Project `@Chief`) is offered.
+/// `@Chief`) or lazy `org_project_access` (org-linked or org-space Project `@Chief`) is offered.
 pub(crate) fn tool_offered(core: &Core, request: &HarnessRequest) -> Result<Value, String> {
     let Some(agent_id) = request
         .agent_id
@@ -157,7 +241,7 @@ pub(crate) fn tool_offered(core: &Core, request: &HarnessRequest) -> Result<Valu
         return Ok(json!({ "orgSpaceChief": false, "orgProjectChief": false }));
     };
     let org_space_chief = org_space_chief_for(core, agent_id).is_some();
-    let org_project_chief = !org_space_chief && org_project_chief_for(core, agent_id).is_some();
+    let org_project_chief = !org_space_chief && org_readonly_chief_for(core, agent_id).is_some();
     Ok(json!({
         "orgSpaceChief": org_space_chief,
         "orgProjectChief": org_project_chief,
@@ -180,7 +264,17 @@ fn require_org_space_chief(
 ) -> Result<OrgSpaceChiefCtx, String> {
     let agent_id = require_agent_id(request)?;
     org_space_chief_for(core, &agent_id).ok_or_else(|| {
-        "The `org` tool is only available to an Org Space @Chief; personal spaces, project @Chiefs, and workers cannot call it.".to_owned()
+        "The `org` governance action is only available to an Org Space @Chief; personal spaces, project @Chiefs, and workers cannot call it.".to_owned()
+    })
+}
+
+fn require_org_readonly_chief(
+    core: &Core,
+    request: &HarnessRequest,
+) -> Result<OrgReadonlyChiefCtx, String> {
+    let agent_id = require_agent_id(request)?;
+    org_readonly_chief_for(core, &agent_id).ok_or_else(|| {
+        "Read-only org roster/directory lookup is available to an Org Space @Chief or a Project @Chief inside an org.".to_owned()
     })
 }
 
@@ -190,7 +284,7 @@ fn require_org_project_chief(
 ) -> Result<OrgProjectChiefCtx, String> {
     let agent_id = require_agent_id(request)?;
     org_project_chief_for(core, &agent_id).ok_or_else(|| {
-        "`org_project_access` is only available to an org-linked Project @Chief.".to_owned()
+        "This `org_project_access` op requires an org-linked Project @Chief.".to_owned()
     })
 }
 
@@ -230,12 +324,11 @@ fn trigger_catalog_refresh(core: &Core) {
     crate::server::org_catalog::sync::wake(core);
 }
 
-pub(crate) async fn tool_roster(core: &Core, request: &HarnessRequest) -> Result<Value, String> {
-    let ctx = require_org_space_chief(core, request)?;
+async fn fetch_roster_summary(core: &Core, ctx: &OrgReadonlyChiefCtx) -> Result<Value, String> {
     let http = OrgHttp::new(
         core,
         &ctx.org_id,
-        audit_headers(core, &ctx.agent_id, "org_space_chief", None),
+        audit_headers(core, &ctx.agent_id, ctx.audit_role, None),
     )?;
     let orgs_path = http.v1_orgs_path();
     let catalog_path = http.ee_org_path("/catalog");
@@ -267,7 +360,7 @@ pub(crate) async fn tool_roster(core: &Core, request: &HarnessRequest) -> Result
                 .find(|o| o.get("id").and_then(Value::as_str) == Some(http.raw_org()))
         })
         .cloned()
-        .unwrap_or_else(|| json!({ "id": http.raw_org(), "name": ctx.space.name }));
+        .unwrap_or_else(|| json!({ "id": http.raw_org(), "name": ctx.org_name }));
 
     let org_role = org_entry
         .get("role")
@@ -294,6 +387,12 @@ pub(crate) async fn tool_roster(core: &Core, request: &HarnessRequest) -> Result
         .and_then(Value::as_array)
         .map(Vec::len)
         .unwrap_or(0);
+    let contact_scopes = scopes_for_readonly_ctx(ctx, http.canonical_org());
+    let external_contacts_count = core
+        .org_ops()
+        .stakeholders()
+        .list_contacts(&contact_scopes, None)
+        .len();
     let pending_project_requests = proj_reqs
         .get("requests")
         .and_then(Value::as_array)
@@ -326,13 +425,14 @@ pub(crate) async fn tool_roster(core: &Core, request: &HarnessRequest) -> Result
 
     Ok(json!({
         "orgId": http.canonical_org(),
-        "name": org_entry.get("name").and_then(Value::as_str).unwrap_or(&ctx.space.name),
+        "name": org_entry.get("name").and_then(Value::as_str).unwrap_or(&ctx.org_name),
         "role": org_role,
         "seats": org_entry.get("seats").cloned().unwrap_or(Value::Null),
         "counts": {
             "projects": compact_projects.len(),
             "groups": groups_count,
             "members": members_count,
+            "externalContacts": external_contacts_count,
             "pendingProjectRequests": pending_project_requests,
             "pendingRepoRequests": pending_repo_requests,
         },
@@ -347,42 +447,133 @@ pub(crate) async fn tool_roster(core: &Core, request: &HarnessRequest) -> Result
     }))
 }
 
+pub(crate) async fn tool_roster(core: &Core, request: &HarnessRequest) -> Result<Value, String> {
+    let ctx = require_org_readonly_chief(core, request)?;
+    fetch_roster_summary(core, &ctx).await
+}
+
+fn build_directory_enrichment(
+    index: &StakeholderIndex,
+    org_id: &str,
+    raw_teams: &[Value],
+    raw_members: &[Value],
+) -> (Vec<Value>, Vec<Value>) {
+    let mut member_to_groups: HashMap<String, Vec<String>> = HashMap::new();
+    for team in raw_teams {
+        let Some(gid) = team.get("id").and_then(Value::as_str).map(bare_id) else {
+            continue;
+        };
+        if gid.is_empty() {
+            continue;
+        }
+        if let Some(members) = team
+            .get("members")
+            .and_then(Value::as_array)
+            .or_else(|| team.get("memberIds").and_then(Value::as_array))
+        {
+            for item in members {
+                let mid = match item {
+                    Value::String(s) => bare_id(s),
+                    Value::Object(map) => map
+                        .get("id")
+                        .or_else(|| map.get("memberId"))
+                        .and_then(Value::as_str)
+                        .map(bare_id)
+                        .unwrap_or_default(),
+                    _ => "",
+                };
+                if !mid.is_empty() {
+                    let list = member_to_groups.entry(mid.to_owned()).or_default();
+                    if !list.iter().any(|existing| existing == gid) {
+                        list.push(gid.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut enriched_members = Vec::with_capacity(raw_members.len());
+    let mut member_lookup: HashMap<String, Value> = HashMap::with_capacity(raw_members.len());
+    for raw_member in raw_members {
+        let mid = raw_member
+            .get("id")
+            .and_then(Value::as_str)
+            .map(bare_id)
+            .unwrap_or_default()
+            .to_owned();
+        let groups = member_to_groups.get(&mid).map(Vec::as_slice);
+        let enriched = index.enrich_member(org_id, raw_member, groups);
+        if !mid.is_empty() {
+            member_lookup.insert(mid, enriched.clone());
+        }
+        enriched_members.push(enriched);
+    }
+
+    let enriched_groups: Vec<Value> = raw_teams
+        .iter()
+        .map(|team| index.enrich_group(org_id, team, &member_lookup))
+        .collect();
+
+    (enriched_groups, enriched_members)
+}
+
 pub(crate) async fn tool_groups(core: &Core, request: &HarnessRequest) -> Result<Value, String> {
-    let ctx = require_org_space_chief(core, request)?;
+    let ctx = require_org_readonly_chief(core, request)?;
     let http = OrgHttp::new(
         core,
         &ctx.org_id,
-        audit_headers(core, &ctx.agent_id, "org_space_chief", None),
+        audit_headers(core, &ctx.agent_id, ctx.audit_role, None),
     )?;
+    let index = core.org_ops().stakeholders();
+    let members_path = http.v1_org_path("/members");
     if let Some(group_id) = request
         .params
         .get("groupId")
         .and_then(Value::as_str)
-        .map(str::trim)
+        .map(bare_id)
         .filter(|s| !s.is_empty())
     {
         let seg = OrgHttp::segment("groupId", group_id)?;
         let path = http.v1_org_path(&format!("/teams/{seg}"));
-        let group = http.get(&path).await?;
+        let (group_res, members_res) = tokio::join!(http.get(&path), http.get(&members_path));
+        let group = group_res?;
+        let raw_members = members_res
+            .ok()
+            .and_then(|m| m.get("members").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let (mut groups, _) =
+            build_directory_enrichment(index, http.canonical_org(), &[group], &raw_members);
         return Ok(json!({
             "orgId": http.canonical_org(),
-            "group": group,
+            "group": groups.pop().unwrap_or(Value::Null),
         }));
     }
     let path = http.v1_org_path("/teams");
-    let resp = http.get(&path).await?;
+    let (teams_res, members_res) = tokio::join!(http.get(&path), http.get(&members_path));
+    let resp = teams_res?;
+    let raw_teams = resp
+        .get("teams")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let raw_members = members_res
+        .ok()
+        .and_then(|m| m.get("members").and_then(Value::as_array).cloned())
+        .unwrap_or_default();
+    let (groups, _) =
+        build_directory_enrichment(index, http.canonical_org(), &raw_teams, &raw_members);
     Ok(json!({
         "orgId": http.canonical_org(),
-        "groups": resp.get("teams").cloned().unwrap_or_else(|| json!([])),
+        "groups": groups,
     }))
 }
 
 pub(crate) async fn tool_members(core: &Core, request: &HarnessRequest) -> Result<Value, String> {
-    let ctx = require_org_space_chief(core, request)?;
+    let ctx = require_org_readonly_chief(core, request)?;
     let http = OrgHttp::new(
         core,
         &ctx.org_id,
-        audit_headers(core, &ctx.agent_id, "org_space_chief", None),
+        audit_headers(core, &ctx.agent_id, ctx.audit_role, None),
     )?;
     let include_invites = request
         .params
@@ -390,14 +581,24 @@ pub(crate) async fn tool_members(core: &Core, request: &HarnessRequest) -> Resul
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let members_path = http.v1_org_path("/members");
-    let members_json = http.get(&members_path).await?;
-    let members: Vec<Value> = members_json
+    let teams_path = http.v1_org_path("/teams");
+    let (members_res, teams_res) = tokio::join!(http.get(&members_path), http.get(&teams_path));
+    let members_json = members_res?;
+    let raw_members = members_json
         .get("members")
         .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .map(sanitize_member_value)
-        .collect();
+        .cloned()
+        .unwrap_or_default();
+    let raw_teams = teams_res
+        .ok()
+        .and_then(|t| t.get("teams").and_then(Value::as_array).cloned())
+        .unwrap_or_default();
+    let (_, members) = build_directory_enrichment(
+        core.org_ops().stakeholders(),
+        http.canonical_org(),
+        &raw_teams,
+        &raw_members,
+    );
     let mut out = serde_json::Map::new();
     out.insert("orgId".to_owned(), json!(http.canonical_org()));
     out.insert("members".to_owned(), Value::Array(members));
@@ -420,18 +621,6 @@ pub(crate) async fn tool_members(core: &Core, request: &HarnessRequest) -> Resul
         }
     }
     Ok(Value::Object(out))
-}
-
-fn sanitize_member_value(member: &Value) -> Value {
-    let mut obj = member.as_object().cloned().unwrap_or_default();
-    if let Some(email) = obj
-        .remove("email")
-        .and_then(|v| v.as_str().map(str::to_owned))
-        .filter(|s| !s.trim().is_empty())
-    {
-        obj.insert("emailMasked".into(), json!(mask_email(&email)));
-    }
-    Value::Object(obj)
 }
 
 fn sanitize_invite_value(invite: &Value) -> Value {
@@ -590,7 +779,10 @@ fn sanitize_json_emails(value: &Value) -> Value {
         Value::Object(map) => {
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, v) in map {
-                if k.eq_ignore_ascii_case("email") {
+                if k.eq_ignore_ascii_case("email")
+                    || k.eq_ignore_ascii_case("seatEmail")
+                    || k.eq_ignore_ascii_case("seat_email")
+                {
                     if let Some(email) = v.as_str().filter(|s| !s.trim().is_empty()) {
                         out.insert("emailMasked".to_owned(), json!(mask_email(email)));
                         continue;
@@ -1196,14 +1388,191 @@ pub(crate) async fn execute_approved_apply(
     }))
 }
 
-/// Lazy `gatewayOnly` slice for org-linked Project `@Chief`: read-only org directory lookup,
-/// own project's grants/requests/sheds, filing access/repo requests, and proposing own-project
-/// grants when the human has `canManage`.
+fn scopes_for_readonly_ctx(ctx: &OrgReadonlyChiefCtx, canonical_org: &str) -> Vec<String> {
+    let mut scopes = vec![StakeholderIndex::org_scope(canonical_org)];
+    if let Some(ref project) = ctx.project_path {
+        let proj_scope = StakeholderIndex::project_scope(project);
+        if !scopes.contains(&proj_scope) {
+            scopes.push(proj_scope);
+        }
+    }
+    scopes
+}
+
+fn scopes_for_request(
+    core: &Core,
+    request: &HarnessRequest,
+) -> (Option<String>, Vec<String>, String) {
+    let mut scopes = Vec::new();
+    let mut org_id: Option<String> = None;
+    if let Some(agent_id) = request.agent_id.as_deref() {
+        if let Some(ctx) = org_readonly_chief_for(core, agent_id) {
+            org_id = Some(ctx.org_id.clone());
+            scopes.push(StakeholderIndex::org_scope(&ctx.org_id));
+        } else if let Some(project) = core
+            .workspaces()
+            .projects()
+            .into_iter()
+            .find(|p| p.path.to_string_lossy() == request.project)
+        {
+            if let Some(link) = project.org_project.as_ref().filter(|l| l.is_active()) {
+                org_id = Some(link.org_id.clone());
+                scopes.push(StakeholderIndex::org_scope(&link.org_id));
+            } else if let Some((oid, _)) = space_org_for_project(core, &project) {
+                org_id = Some(oid.clone());
+                scopes.push(StakeholderIndex::org_scope(&oid));
+            }
+        }
+    }
+    let project = if request.project.trim().is_empty() {
+        "default".to_owned()
+    } else {
+        core.workspaces()
+            .project_of(Path::new(request.project.trim()))
+    };
+    let proj_scope = StakeholderIndex::project_scope(&project);
+    if !scopes.contains(&proj_scope) {
+        scopes.push(proj_scope.clone());
+    }
+    let default_write_scope = org_id
+        .as_deref()
+        .map(StakeholderIndex::org_scope)
+        .unwrap_or(proj_scope);
+    (org_id, scopes, default_write_scope)
+}
+
+fn handle_contacts_op(
+    core: &Core,
+    request: &HarnessRequest,
+    org_id: Option<&str>,
+    scopes: &[String],
+    default_write_scope: &str,
+    subop: &str,
+) -> Result<Value, String> {
+    let index = core.org_ops().stakeholders();
+    match subop {
+        "list" | "" => {
+            let query = request.params.get("query").and_then(Value::as_str);
+            let contacts = index.list_contacts(scopes, query);
+            Ok(json!({
+                "contacts": contacts,
+                "count": contacts.len(),
+            }))
+        }
+        "get" => {
+            let contact_id = request
+                .params
+                .get("contactId")
+                .or_else(|| request.params.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "`contactId` is required.".to_owned())?;
+            let contact = index
+                .get_contact(scopes, contact_id)
+                .ok_or_else(|| format!("External contact `{contact_id}` was not found."))?;
+            Ok(json!({ "contact": contact }))
+        }
+        "resolve" => {
+            let stakeholder_id = request
+                .params
+                .get("stakeholderId")
+                .or_else(|| request.params.get("contactId"))
+                .or_else(|| request.params.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "`stakeholderId` (e.g. `contact:<id>` or `member:<id>`) is required.".to_owned()
+                })?;
+            let resolved = index
+                .resolve_public(org_id, scopes, stakeholder_id)
+                .ok_or_else(|| format!("Stakeholder `{stakeholder_id}` was not found."))?;
+            Ok(json!({ "resolved": resolved }))
+        }
+        "upsert" => {
+            if let Some(agent_id) = request.agent_id.as_deref() {
+                require_clean_taint(core, agent_id, "stakeholder.contacts.upsert")?;
+            }
+            let write_scope = match request
+                .params
+                .get("scope")
+                .and_then(Value::as_str)
+                .map(str::trim)
+            {
+                Some("project") | Some("workspace") => scopes
+                    .iter()
+                    .find(|s| s.starts_with("project:"))
+                    .map(String::as_str)
+                    .unwrap_or(default_write_scope),
+                Some("org") => scopes
+                    .iter()
+                    .find(|s| s.starts_with("org:"))
+                    .map(String::as_str)
+                    .ok_or_else(|| "No org scope is active for this workspace.".to_owned())?,
+                _ => default_write_scope,
+            };
+            let input = ExternalContactUpsert::from_params(&request.params)?;
+            let contact = index.upsert_contact(write_scope, input)?;
+            Ok(json!({ "contact": contact }))
+        }
+        "delete" => {
+            if let Some(agent_id) = request.agent_id.as_deref() {
+                require_clean_taint(core, agent_id, "stakeholder.contacts.delete")?;
+            }
+            let contact_id = request
+                .params
+                .get("contactId")
+                .or_else(|| request.params.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "`contactId` is required.".to_owned())?;
+            let deleted = index.delete_contact(scopes, contact_id);
+            Ok(json!({
+                "deleted": deleted,
+                "contactId": stakeholders::opaque_contact_id(contact_id),
+            }))
+        }
+        other => Err(format!(
+            "Unknown contacts op `{other}`. Use one of: list, get, upsert, delete, resolve."
+        )),
+    }
+}
+
+/// Workspace-wide External Contacts & opaque stakeholder lookup tool (`stakeholder.contacts`).
+/// Works for both solo/personal workspaces and org workspaces while keeping raw email PII out of
+/// all responses (Rule #15).
+pub(crate) async fn tool_contacts(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+) -> Result<Value, String> {
+    let _agent_id = require_agent_id(request)?;
+    let op = request
+        .params
+        .get("op")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("list");
+    let (org_id, scopes, default_write_scope) = scopes_for_request(core, request);
+    handle_contacts_op(
+        core,
+        request,
+        org_id.as_deref(),
+        &scopes,
+        &default_write_scope,
+        op,
+    )
+}
+
+/// Lazy `gatewayOnly` slice for org-linked / org-space Project `@Chief`: read-only org directory
+/// and roster lookup (with visible group members, opaque IDs, freeform ownership metadata, and
+/// External Contacts), own project's grants/requests/sheds, filing access/repo requests, and
+/// proposing own-project grants when the human has `canManage`.
 pub(crate) async fn tool_project_access(
     core: &Arc<Core>,
     request: &HarnessRequest,
 ) -> Result<Value, String> {
-    let ctx = require_org_project_chief(core, request)?;
     let op = request
         .params
         .get("op")
@@ -1211,6 +1580,171 @@ pub(crate) async fn tool_project_access(
         .map(str::trim)
         .unwrap_or_default();
 
+    // Safe read-only org directory/roster, External Contacts, and freeform stakeholder metadata
+    // work for any org-scoped Project @Chief (or Org Space @Chief) without requiring an active
+    // linked org_project_id.
+    match op {
+        "roster" => {
+            let ctx = require_org_readonly_chief(core, request)?;
+            return fetch_roster_summary(core, &ctx).await;
+        }
+        "directory" => {
+            let ctx = require_org_readonly_chief(core, request)?;
+            let http = OrgHttp::new(
+                core,
+                &ctx.org_id,
+                audit_headers(core, &ctx.agent_id, ctx.audit_role, None),
+            )?;
+            let kind = request
+                .params
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("all");
+            let query = request
+                .params
+                .get("query")
+                .and_then(Value::as_str)
+                .map(|q| q.trim().to_ascii_lowercase())
+                .filter(|q| !q.is_empty());
+
+            let want_groups = matches!(kind, "groups" | "both" | "all");
+            let want_members = matches!(kind, "members" | "both" | "all");
+            let want_contacts = matches!(kind, "contacts" | "both" | "all");
+
+            let teams_path = http.v1_org_path("/teams");
+            let members_path = http.v1_org_path("/members");
+            // Fetch both teams and members whenever either is requested so group member lists
+            // always resolve to safe display labels & opaque member:<id> refs (never hidden).
+            let (raw_teams, raw_members) = if want_groups || want_members {
+                let (teams_res, members_res) =
+                    tokio::join!(http.get(&teams_path), http.get(&members_path));
+                let teams = if want_groups {
+                    teams_res?
+                        .get("teams")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    teams_res
+                        .ok()
+                        .and_then(|v| v.get("teams").and_then(Value::as_array).cloned())
+                        .unwrap_or_default()
+                };
+                let members = if want_members {
+                    members_res?
+                        .get("members")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    members_res
+                        .ok()
+                        .and_then(|v| v.get("members").and_then(Value::as_array).cloned())
+                        .unwrap_or_default()
+                };
+                (teams, members)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+
+            let index = core.org_ops().stakeholders();
+            let (enriched_groups, enriched_members) =
+                build_directory_enrichment(index, http.canonical_org(), &raw_teams, &raw_members);
+
+            let mut out = serde_json::Map::new();
+            out.insert("orgId".to_owned(), json!(http.canonical_org()));
+            if let Some(pid) = ctx.org_project_id.as_deref() {
+                out.insert("projectId".to_owned(), json!(pid));
+            }
+            if want_groups {
+                let groups: Vec<Value> = enriched_groups
+                    .into_iter()
+                    .filter(|g| {
+                        query
+                            .as_deref()
+                            .is_none_or(|q| value_matches_stakeholder_query(g, q))
+                    })
+                    .collect();
+                out.insert("groups".to_owned(), Value::Array(groups));
+            }
+            if want_members {
+                let members: Vec<Value> = enriched_members
+                    .into_iter()
+                    .filter(|m| {
+                        query
+                            .as_deref()
+                            .is_none_or(|q| value_matches_stakeholder_query(m, q))
+                    })
+                    .collect();
+                out.insert("members".to_owned(), Value::Array(members));
+            }
+            if want_contacts {
+                let scopes = scopes_for_readonly_ctx(&ctx, http.canonical_org());
+                let contacts = index.list_contacts(&scopes, query.as_deref());
+                out.insert("contacts".to_owned(), json!(contacts));
+            }
+            return Ok(Value::Object(out));
+        }
+        "contacts" => {
+            let ctx = require_org_readonly_chief(core, request)?;
+            let scopes = scopes_for_readonly_ctx(&ctx, &ctx.org_id);
+            let default_write_scope = StakeholderIndex::org_scope(&ctx.org_id);
+            let subop = request
+                .params
+                .get("contactOp")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("list");
+            return handle_contacts_op(
+                core,
+                request,
+                Some(&ctx.org_id),
+                &scopes,
+                &default_write_scope,
+                subop,
+            );
+        }
+        "set_metadata" => {
+            let ctx = require_org_readonly_chief(core, request)?;
+            require_clean_taint(core, &ctx.agent_id, "org.project.access.set_metadata")?;
+            let patch = StakeholderMetaPatch::from_params(&request.params)?;
+            let index = core.org_ops().stakeholders();
+            if let Some(group_id) = request
+                .params
+                .get("groupId")
+                .and_then(Value::as_str)
+                .map(bare_id)
+                .filter(|s| !s.is_empty())
+            {
+                let meta = index.set_group_meta(&ctx.org_id, group_id, patch);
+                return Ok(json!({
+                    "orgId": ctx.org_id,
+                    "stakeholderId": stakeholders::opaque_group_id(group_id),
+                    "metadata": meta,
+                }));
+            }
+            if let Some(member_id) = request
+                .params
+                .get("memberId")
+                .and_then(Value::as_str)
+                .map(bare_id)
+                .filter(|s| !s.is_empty())
+            {
+                let meta = index.set_member_meta(&ctx.org_id, member_id, patch);
+                return Ok(json!({
+                    "orgId": ctx.org_id,
+                    "stakeholderId": stakeholders::opaque_member_id(member_id),
+                    "metadata": meta,
+                }));
+            }
+            return Err(
+                "Specify `groupId` or `memberId` to update stakeholder metadata.".to_owned(),
+            );
+        }
+        _ => {}
+    }
+
+    let ctx = require_org_project_chief(core, request)?;
     let http = OrgHttp::new(
         core,
         &ctx.org_id,
@@ -1218,79 +1752,6 @@ pub(crate) async fn tool_project_access(
     )?;
 
     match op {
-        "directory" => {
-            let kind = request
-                .params
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("both");
-            let query = request
-                .params
-                .get("query")
-                .and_then(Value::as_str)
-                .map(|q| q.trim().to_ascii_lowercase())
-                .filter(|q| !q.is_empty());
-            let matches_query = |id: &str, name: &str| -> bool {
-                match query.as_deref() {
-                    None => true,
-                    Some(q) => {
-                        id.to_ascii_lowercase().contains(q) || name.to_ascii_lowercase().contains(q)
-                    }
-                }
-            };
-            let mut out = serde_json::Map::new();
-            out.insert("orgId".to_owned(), json!(http.canonical_org()));
-            out.insert("projectId".to_owned(), json!(ctx.org_project_id));
-            if matches!(kind, "groups" | "both") {
-                let path = http.v1_org_path("/teams");
-                let resp = http.get(&path).await?;
-                let groups: Vec<Value> = resp
-                    .get("teams")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter(|t| {
-                        let id = t.get("id").and_then(Value::as_str).unwrap_or_default();
-                        let name = t.get("name").and_then(Value::as_str).unwrap_or_default();
-                        matches_query(id, name)
-                    })
-                    .map(|t| {
-                        json!({
-                            "id": t.get("id"),
-                            "name": t.get("name"),
-                            "memberCount": t.get("memberCount"),
-                            "idpManaged": t.get("idpManaged"),
-                        })
-                    })
-                    .collect();
-                out.insert("groups".to_owned(), Value::Array(groups));
-            }
-            if matches!(kind, "members" | "both") {
-                let path = http.v1_org_path("/members");
-                let resp = http.get(&path).await?;
-                let members: Vec<Value> = resp
-                    .get("members")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter(|m| {
-                        let id = m.get("id").and_then(Value::as_str).unwrap_or_default();
-                        let name = m.get("name").and_then(Value::as_str).unwrap_or_default();
-                        matches_query(id, name)
-                    })
-                    .map(|m| {
-                        json!({
-                            "id": m.get("id"),
-                            "name": m.get("name"),
-                            "role": m.get("role"),
-                            "you": m.get("you"),
-                        })
-                    })
-                    .collect();
-                out.insert("members".to_owned(), Value::Array(members));
-            }
-            Ok(Value::Object(out))
-        }
         "grants" => {
             let pid = OrgHttp::segment("projectId", &ctx.org_project_id)?;
             let path = http.ee_org_path(&format!("/projects/{pid}/grants"));
@@ -1485,7 +1946,7 @@ pub(crate) async fn tool_project_access(
             }))
         }
         other => Err(format!(
-            "Unknown `org_project_access` op `{other}`. Use one of: directory, grants, requests, sheds, request_access, request_repo, plan, apply."
+            "Unknown `org_project_access` op `{other}`. Use one of: roster, directory, contacts, set_metadata, grants, requests, sheds, request_access, request_repo, plan, apply."
         )),
     }
 }
@@ -1588,6 +2049,7 @@ async fn verify_live_toctou(http: &OrgHttp, plan: &StoredOrgPlan) -> Result<(), 
 }
 
 #[cfg(test)]
+#[allow(clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use crate::server::tool_wal::is_side_effecting_tool;
@@ -1774,5 +2236,348 @@ mod tests {
                 "{read_method} should not trigger mutation classifier"
             );
         }
+    }
+
+    #[test]
+    fn stakeholder_index_freeform_metadata_and_zero_pii_directory_enrichment() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = StakeholderIndex::new(Some(dir.path()));
+
+        // Arbitrary user/org-defined freeform focus/owns/delegateTo (Rule #134: zero hardcoded enums).
+        let g_patch = StakeholderMetaPatch::from_params(&json!({
+            "focus": "Vendor redlines & annual renewals",
+            "owns": ["MSA templates", "DPA sign-off"],
+            "delegateTo": "member:usr_legal_2"
+        }))
+        .unwrap();
+        let saved_group = index.set_group_meta("org_1", "group:grp_legal", g_patch);
+        assert_eq!(
+            saved_group.focus.as_deref(),
+            Some("Vendor redlines & annual renewals")
+        );
+        assert_eq!(saved_group.owns, vec!["MSA templates", "DPA sign-off"]);
+        assert_eq!(
+            saved_group.delegate_to.as_deref(),
+            Some("member:usr_legal_2")
+        );
+
+        // Raw email in delegateTo must be rejected (Rule #15).
+        assert!(StakeholderMetaPatch::from_params(&json!({
+            "delegateTo": "counsel@acme.io"
+        }))
+        .is_err());
+
+        let m_patch = StakeholderMetaPatch::from_params(&json!({
+            "focus": "Quarterly board deck & pricing approvals",
+            "owns": ["Annual pricing changes"]
+        }))
+        .unwrap();
+        index.set_member_meta("org_1", "usr_1", m_patch);
+
+        let raw_members = vec![
+            json!({
+                "id": "usr_1",
+                "name": "Maya Patel",
+                "email": "maya.patel@acme.io",
+                "seatEmail": "maya.seat@acme.io",
+                "role": "admin"
+            }),
+            json!({
+                "id": "usr_legal_2",
+                "displayName": "Jordan Lee",
+                "email": "jordan.lee@acme.io",
+                "role": "member"
+            }),
+        ];
+        let raw_groups = vec![json!({
+            "id": "grp_legal",
+            "name": "Deal Desk",
+            "memberIds": ["usr_1", "usr_legal_2"]
+        })];
+
+        let (enriched_groups, enriched_members) =
+            build_directory_enrichment(&index, "org_1", &raw_groups, &raw_members);
+
+        // Group must expose visible members + opaque IDs + freeform metadata.
+        let group = &enriched_groups[0];
+        assert_eq!(group["stakeholderId"], "group:grp_legal");
+        assert_eq!(group["memberCount"], 2);
+        assert_eq!(
+            group["memberIds"],
+            json!(["member:usr_1", "member:usr_legal_2"])
+        );
+        assert_eq!(group["members"].as_array().unwrap().len(), 2);
+        assert_eq!(group["members"][0]["stakeholderId"], "member:usr_1");
+        assert_eq!(group["members"][0]["displayLabel"], "Maya Patel");
+        assert_eq!(group["focus"], "Vendor redlines & annual renewals");
+        assert_eq!(group["delegateTo"], "member:usr_legal_2");
+
+        // Zero raw PII anywhere in enriched members or groups (Rule #15).
+        let serialized = serde_json::to_string(&json!({
+            "members": enriched_members,
+            "groups": enriched_groups
+        }))
+        .unwrap();
+        assert!(!serialized.contains("maya.patel@acme.io"));
+        assert!(!serialized.contains("maya.seat@acme.io"));
+        assert!(!serialized.contains("jordan.lee@acme.io"));
+        assert!(serialized.contains("m***@acme.io"));
+        assert!(serialized.contains("j***@acme.io"));
+
+        // Core-internal resolution still resolves member:<id> to the real delivery address.
+        let resolved = index
+            .resolve_target(Some("org_1"), &[], "member:usr_1")
+            .expect("cached member resolves internally");
+        assert_eq!(resolved.email.as_deref(), Some("maya.patel@acme.io"));
+        assert_eq!(resolved.display_label, "Maya Patel");
+
+        // Query matches freeform owns/focus and member labels.
+        assert!(stakeholders::value_matches_stakeholder_query(
+            group,
+            "dpa sign-off"
+        ));
+        assert!(stakeholders::value_matches_stakeholder_query(
+            group,
+            "jordan lee"
+        ));
+
+        // Persists across reload.
+        let reloaded = StakeholderIndex::new(Some(dir.path()));
+        let reloaded_group = reloaded.group_meta("org_1", "grp_legal").unwrap();
+        assert_eq!(reloaded_group.owns, vec!["MSA templates", "DPA sign-off"]);
+    }
+
+    #[test]
+    fn external_contacts_crud_zero_pii_and_core_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = StakeholderIndex::new(Some(dir.path()));
+        let scope = StakeholderIndex::org_scope("org_acme");
+        let scopes = vec![scope.clone()];
+
+        // Reject raw email as displayLabel.
+        assert!(ExternalContactUpsert::from_params(&json!({
+            "displayLabel": "vendor@supplier.com"
+        }))
+        .is_err());
+
+        let create_input = ExternalContactUpsert::from_params(&json!({
+            "displayLabel": "Priya Nair",
+            "organization": "Northstar Legal LLP",
+            "role": "Outside Privacy Counsel",
+            "preferredChannel": "email",
+            "focus": "EU SCCs & GDPR addenda",
+            "owns": ["DPA redlines"],
+            "email": "priya.nair@northstarlegal.com",
+            "notes": "Responds within 1 business day"
+        }))
+        .unwrap();
+        let created = index.upsert_contact(&scope, create_input).unwrap();
+        assert!(created.stakeholder_id.starts_with("contact:"));
+        assert_eq!(
+            created.email_masked.as_deref(),
+            Some("p***@northstarlegal.com")
+        );
+        assert!(created.has_email);
+
+        let public_json = serde_json::to_string(&created).unwrap();
+        assert!(!public_json.contains("priya.nair@northstarlegal.com"));
+
+        // Public resolve returns zero PII; Core-internal resolve returns real email.
+        let pub_view = index
+            .resolve_public(None, &scopes, &created.stakeholder_id)
+            .unwrap();
+        assert!(!serde_json::to_string(&pub_view)
+            .unwrap()
+            .contains("priya.nair@northstarlegal.com"));
+        let target = index
+            .resolve_target(None, &scopes, &created.stakeholder_id)
+            .expect("contact resolves internally");
+        assert_eq!(
+            target.email.as_deref(),
+            Some("priya.nair@northstarlegal.com")
+        );
+        assert_eq!(target.preferred_channel.as_deref(), Some("email"));
+
+        // List & query across reload.
+        let reloaded = StakeholderIndex::new(Some(dir.path()));
+        let found = reloaded.list_contacts(&scopes, Some("gdpr"));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].stakeholder_id, created.stakeholder_id);
+
+        // Update & delete.
+        let update_input = ExternalContactUpsert::from_params(&json!({
+            "contactId": created.stakeholder_id,
+            "role": "Lead Privacy Partner"
+        }))
+        .unwrap();
+        let updated = reloaded.upsert_contact(&scope, update_input).unwrap();
+        assert_eq!(updated.role.as_deref(), Some("Lead Privacy Partner"));
+        assert!(reloaded.delete_contact(&scopes, &created.stakeholder_id));
+        assert!(reloaded
+            .get_contact(&scopes, &created.stakeholder_id)
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn readonly_org_directory_allowed_for_normal_project_chief_while_admin_stays_gated() {
+        use crate::server::workspace::{
+            add_project, new_agent, set_spaces, update_project, AddProjectParams,
+            AddProjectParamsExt, SpacesParams, UpdateProjectParams,
+        };
+        use crate::server::workspace_state::WorkspaceParts;
+        use crate::server::ServerCore;
+        use sikemux_wire::protocol::PermissionMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let proj_dir = dir.path().join("ops-project");
+        let space_dir = dir.path().join("org-space");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        std::fs::create_dir_all(&space_dir).unwrap();
+
+        let core = Core::new(Default::default(), None).unwrap();
+        set_spaces(
+            &core,
+            SpacesParams {
+                spaces: vec![SpaceInfo {
+                    id: "space-acme".into(),
+                    name: "Acme Corp".into(),
+                    icon: "briefcase".into(),
+                    browser_profile: None,
+                    org_id: Some("org-acme-1".into()),
+                    chief: Some("org-space-chief".into()),
+                    overlap_spaces: Vec::new(),
+                }],
+            },
+        )
+        .unwrap();
+
+        let space_proj = add_project(&core, AddProjectParams::at(space_dir))
+            .await
+            .unwrap();
+        update_project(
+            &core,
+            UpdateProjectParams::space(space_proj.id.clone(), Some("space-acme".into())),
+        )
+        .unwrap();
+
+        let normal_proj = add_project(&core, AddProjectParams::at(proj_dir))
+            .await
+            .unwrap();
+        update_project(
+            &core,
+            UpdateProjectParams::space(normal_proj.id.clone(), Some("space-acme".into())),
+        )
+        .unwrap();
+
+        core.workspaces()
+            .put_agent(new_agent(
+                "org-space-chief".into(),
+                "claude".into(),
+                space_proj.id.clone(),
+                space_proj.path.clone(),
+                PermissionMode::default(),
+            ))
+            .unwrap();
+
+        core.workspaces()
+            .put_agent(new_agent(
+                "normal-proj-chief".into(),
+                "claude".into(),
+                normal_proj.id.clone(),
+                normal_proj.path.clone(),
+                PermissionMode::default(),
+            ))
+            .unwrap();
+        core.workspaces()
+            .set_chief(&normal_proj.id, "normal-proj-chief", 1)
+            .unwrap();
+
+        core.workspaces()
+            .put_agent(new_agent(
+                "normal-worker".into(),
+                "claude".into(),
+                normal_proj.id.clone(),
+                normal_proj.path.clone(),
+                PermissionMode::default(),
+            ))
+            .unwrap();
+
+        // Org Space @Chief gets full org access.
+        let space_ctx = org_readonly_chief_for(&core, "org-space-chief")
+            .expect("org space chief should have org access");
+        assert_eq!(space_ctx.org_id, "org-acme-1");
+        assert_eq!(space_ctx.audit_role, "org_space_chief");
+
+        // Normal Project @Chief in an Org Space gets read-only org directory access...
+        let ro_ctx = org_readonly_chief_for(&core, "normal-proj-chief")
+            .expect("normal project chief in org space should have read-only org access");
+        assert_eq!(ro_ctx.org_id, "org-acme-1");
+        assert_eq!(ro_ctx.audit_role, "org_project_chief");
+
+        let offered_req = HarnessRequest {
+            id: "req-offered".into(),
+            project: normal_proj.path.to_string_lossy().into_owned(),
+            agent_id: Some("normal-proj-chief".into()),
+            method: "org.offered".into(),
+            params: json!({}),
+        };
+        let offered = tool_offered(&core, &offered_req).unwrap();
+        assert_eq!(offered["orgSpaceChief"], false);
+        assert_eq!(offered["orgProjectChief"], true);
+
+        // ...but mutating Org Space admin calls stay strictly blocked!
+        let admin_req = HarnessRequest {
+            id: "req-admin".into(),
+            project: normal_proj.path.to_string_lossy().into_owned(),
+            agent_id: Some("normal-proj-chief".into()),
+            method: "org.apply".into(),
+            params: json!({}),
+        };
+        assert!(require_org_space_chief(&core, &admin_req).is_err());
+
+        // Regular worker cannot call read-only org chief endpoints.
+        assert!(org_readonly_chief_for(&core, "normal-worker").is_none());
+
+        // Tool WAL classification for new stakeholder/wait tools.
+        assert!(!is_side_effecting_tool(
+            None,
+            "org.project.access",
+            &json!({ "op": "roster" })
+        ));
+        assert!(!is_side_effecting_tool(
+            None,
+            "org.project.access",
+            &json!({ "op": "contacts", "contactOp": "list" })
+        ));
+        assert!(is_side_effecting_tool(
+            None,
+            "org.project.access",
+            &json!({ "op": "contacts", "contactOp": "upsert" })
+        ));
+        assert!(is_side_effecting_tool(
+            None,
+            "org.project.access",
+            &json!({ "op": "set_metadata" })
+        ));
+        assert!(!is_side_effecting_tool(
+            None,
+            "stakeholder.contacts",
+            &json!({ "op": "resolve" })
+        ));
+        assert!(is_side_effecting_tool(
+            None,
+            "stakeholder.contacts",
+            &json!({ "op": "upsert" })
+        ));
+        assert!(!is_side_effecting_tool(
+            None,
+            "task.wait",
+            &json!({ "op": "list" })
+        ));
+        assert!(is_side_effecting_tool(
+            None,
+            "task.wait",
+            &json!({ "op": "delegate" })
+        ));
     }
 }

@@ -3,7 +3,10 @@ use sikemux_view::calls::PersonCall;
 use sikemux_view::chat::ChatTrigger;
 use sikemux_view::device::{HostKind, ShedMeta};
 use sikemux_view::playbook::GraduationCandidate;
-use sikemux_view::work::{WorkLifecycle, WorkRule, WorkRun, WorkRunFilter, WorkStreamItem};
+use sikemux_view::work::{
+    WaitBarrierKind, WaitDelegationRecord, WaitParticipantStatus, WorkLifecycle, WorkRule, WorkRun,
+    WorkRunFilter, WorkStreamItem, WorkWaitBarrier,
+};
 use sikemux_view::workspace::ExecutionLeaseSummary;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -285,4 +288,102 @@ pub struct WorkDetailResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_lease: Option<ExecutionLeaseSummary>,
     pub host: DeviceHostSummary,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkWaitParticipantParam {
+    pub participant_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remind_after_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_reminders: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkWaitAddParams {
+    pub project: String,
+    pub work_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub label: String,
+    pub kind: WaitBarrierKind,
+    pub participants: Vec<WorkWaitParticipantParam>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remind_after_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_reminders: Option<u32>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkWaitAddResult {
+    pub barrier: WorkWaitBarrier,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<WorkStreamItem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkWaitSettleParams {
+    pub project: String,
+    pub work_id: u64,
+    pub barrier_id: String,
+    pub participant_ref: String,
+    #[serde(default = "default_settled_status")]
+    pub status: WaitParticipantStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+}
+
+fn default_settled_status() -> WaitParticipantStatus {
+    WaitParticipantStatus::Settled
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkWaitSettleResult {
+    pub barrier: WorkWaitBarrier,
+    #[serde(default)]
+    pub newly_settled: bool,
+    #[serde(default)]
+    pub impossible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<WorkStreamItem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkWaitDelegateParams {
+    pub project: String,
+    pub work_id: u64,
+    pub barrier_id: String,
+    pub from_ref: String,
+    pub to_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_external: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkWaitDelegateResult {
+    pub barrier: WorkWaitBarrier,
+    pub record: WaitDelegationRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<WorkStreamItem>,
 }

@@ -452,6 +452,348 @@ pub struct ExternalBlocker {
     pub source_hint: Option<String>,
 }
 
+/// Minimum interval (1 minute) between automated chaser reminders to prevent spamming.
+pub const MIN_WAIT_CHASER_SECS: u64 = 60;
+/// Hard cap on automated reminders per wait barrier or participant.
+pub const MAX_WAIT_CHASER_REMINDERS: u32 = 10;
+
+/// Settlement condition for a multi-party [`WorkWaitBarrier`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WaitBarrierKind {
+    AllOf,
+    AnyOf,
+    Quorum { required: u32 },
+}
+
+impl WaitBarrierKind {
+    pub const fn required_count(self, active_total: usize) -> usize {
+        if active_total == 0 {
+            return 0;
+        }
+        match self {
+            WaitBarrierKind::AllOf => active_total,
+            WaitBarrierKind::AnyOf => 1,
+            WaitBarrierKind::Quorum { required } => {
+                if required == 0 {
+                    1
+                } else {
+                    required as usize
+                }
+            }
+        }
+    }
+
+    pub const fn is_satisfied(self, settled: usize, active_total: usize) -> bool {
+        if active_total == 0 {
+            return true;
+        }
+        settled >= self.required_count(active_total)
+    }
+
+    pub const fn is_impossible(
+        self,
+        settled: usize,
+        still_possible: usize,
+        active_total: usize,
+    ) -> bool {
+        if active_total == 0 || self.is_satisfied(settled, active_total) {
+            return false;
+        }
+        still_possible < self.required_count(active_total)
+    }
+}
+
+/// Heterogeneous participant kind inside a [`WorkWaitBarrier`].
+/// Every participant is addressed by an opaque resolvable ID — never a raw email address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitParticipantKind {
+    Member,
+    Contact,
+    Ask,
+    Request,
+    Trigger,
+}
+
+impl WaitParticipantKind {
+    pub const fn prefix(self) -> &'static str {
+        match self {
+            WaitParticipantKind::Member => "member:",
+            WaitParticipantKind::Contact => "contact:",
+            WaitParticipantKind::Ask => "ask:",
+            WaitParticipantKind::Request => "request:",
+            WaitParticipantKind::Trigger => "trigger:",
+        }
+    }
+
+    pub const fn is_external_by_default(self) -> bool {
+        matches!(
+            self,
+            WaitParticipantKind::Contact
+                | WaitParticipantKind::Request
+                | WaitParticipantKind::Trigger
+        )
+    }
+
+    /// Parses and validates an opaque participant reference (`member:<id>`, `contact:<id>`,
+    /// `ask:<id>`, `request:<token>`, `trigger:<id>`). Rejects raw email addresses.
+    pub fn parse_ref(raw: &str) -> Result<(Self, &str), String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("participant_ref must not be empty".to_owned());
+        }
+        if trimmed.contains('@') {
+            return Err(
+                "participant_ref must be an opaque ID (member:/contact:/ask:/request:/trigger:), not a raw email address"
+                    .to_owned(),
+            );
+        }
+        for kind in [
+            WaitParticipantKind::Member,
+            WaitParticipantKind::Contact,
+            WaitParticipantKind::Ask,
+            WaitParticipantKind::Request,
+            WaitParticipantKind::Trigger,
+        ] {
+            if let Some(rest) = trimmed.strip_prefix(kind.prefix()) {
+                let id = rest.trim();
+                if id.is_empty() {
+                    return Err(format!("participant_ref `{trimmed}` is missing its ID"));
+                }
+                return Ok((kind, id));
+            }
+        }
+        Err(format!(
+            "unsupported participant_ref `{trimmed}`; expected member:<id>, contact:<id>, ask:<id>, request:<token>, or trigger:<id>"
+        ))
+    }
+}
+
+/// Lifecycle state of one participant inside a [`WorkWaitBarrier`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitParticipantStatus {
+    #[default]
+    Pending,
+    Settled,
+    Declined,
+    Delegated,
+    Cancelled,
+}
+
+/// Bounded auto-chaser reminder schedule attached to a barrier or participant.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitChaserPolicy {
+    pub remind_after_secs: u64,
+    pub max_reminders: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub reminders_sent: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reminded_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_remind_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_id: Option<u64>,
+}
+
+impl WaitChaserPolicy {
+    pub fn new(remind_after_secs: u64, max_reminders: u32, now_ms: u64) -> Result<Self, String> {
+        if remind_after_secs < MIN_WAIT_CHASER_SECS {
+            return Err(format!(
+                "remind_after_secs must be at least {MIN_WAIT_CHASER_SECS} seconds"
+            ));
+        }
+        if max_reminders == 0 || max_reminders > MAX_WAIT_CHASER_REMINDERS {
+            return Err(format!(
+                "max_reminders must be between 1 and {MAX_WAIT_CHASER_REMINDERS}"
+            ));
+        }
+        Ok(Self {
+            remind_after_secs,
+            max_reminders,
+            reminders_sent: 0,
+            last_reminded_at: None,
+            next_remind_at: Some(now_ms.saturating_add(remind_after_secs.saturating_mul(1000))),
+            trigger_id: None,
+        })
+    }
+
+    pub const fn is_exhausted(&self) -> bool {
+        self.reminders_sent >= self.max_reminders
+    }
+
+    /// Records a sent reminder if still under `max_reminders`. Returns `false` if already
+    /// exhausted so callers never spam past the configured ceiling.
+    pub fn record_sent(&mut self, now_ms: u64) -> bool {
+        if self.is_exhausted() {
+            self.next_remind_at = None;
+            return false;
+        }
+        self.reminders_sent = self.reminders_sent.saturating_add(1);
+        self.last_reminded_at = Some(now_ms);
+        self.next_remind_at = (!self.is_exhausted())
+            .then(|| now_ms.saturating_add(self.remind_after_secs.saturating_mul(1000)));
+        true
+    }
+
+    /// Resets reminder counters when a waiter is delegated to a new stakeholder.
+    pub fn reset_for_delegation(&mut self, now_ms: u64) -> Option<u64> {
+        let old_trigger = self.trigger_id.take();
+        self.reminders_sent = 0;
+        self.last_reminded_at = None;
+        self.next_remind_at =
+            Some(now_ms.saturating_add(self.remind_after_secs.saturating_mul(1000)));
+        old_trigger
+    }
+}
+
+/// Audit record appended whenever a participant slot is atomically delegated to another stakeholder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitDelegationRecord {
+    pub from_ref: String,
+    pub from_label: String,
+    pub to_ref: String,
+    pub to_label: String,
+    pub delegated_by: String,
+    pub at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// One internal or external stakeholder/signal participating in a [`WorkWaitBarrier`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkWaitParticipant {
+    pub participant_ref: String,
+    pub kind: WaitParticipantKind,
+    pub display_label: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external: bool,
+    #[serde(default)]
+    pub status: WaitParticipantStatus,
+    pub added_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chaser: Option<WaitChaserPolicy>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delegation_history: Vec<WaitDelegationRecord>,
+}
+
+/// Structured multi-party wait barrier (`AllOf`, `AnyOf`, `Quorum(n)`) attached to a Work item.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkWaitBarrier {
+    pub id: String,
+    pub label: String,
+    pub kind: WaitBarrierKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub participants: Vec<WorkWaitParticipant>,
+    pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chaser: Option<WaitChaserPolicy>,
+}
+
+impl WorkWaitBarrier {
+    pub fn total_count(&self) -> usize {
+        self.participants
+            .iter()
+            .filter(|p| p.status != WaitParticipantStatus::Delegated)
+            .count()
+    }
+
+    pub fn settled_count(&self) -> usize {
+        self.participants
+            .iter()
+            .filter(|p| p.status == WaitParticipantStatus::Settled)
+            .count()
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.participants
+            .iter()
+            .filter(|p| p.status == WaitParticipantStatus::Pending)
+            .count()
+    }
+
+    pub fn pending_participants(&self) -> impl Iterator<Item = &WorkWaitParticipant> {
+        self.participants
+            .iter()
+            .filter(|p| p.status == WaitParticipantStatus::Pending)
+    }
+
+    pub fn is_settled(&self) -> bool {
+        self.settled_at.is_some()
+            || self
+                .kind
+                .is_satisfied(self.settled_count(), self.total_count())
+    }
+
+    pub fn is_impossible(&self) -> bool {
+        let settled = self.settled_count();
+        let still_possible = settled.saturating_add(self.pending_count());
+        self.settled_at.is_none()
+            && self
+                .kind
+                .is_impossible(settled, still_possible, self.total_count())
+    }
+
+    pub fn has_external_pending(&self) -> bool {
+        self.pending_participants().any(|p| p.external)
+    }
+
+    pub fn progress_summary(&self) -> String {
+        let total = self.total_count();
+        let settled = self.settled_count();
+        let required = self.kind.required_count(total);
+        let label = self.label.trim();
+        if self.is_settled() {
+            return if label.is_empty() {
+                format!("{settled}/{required} settled")
+            } else {
+                format!("{label} ({settled}/{required} settled)")
+            };
+        }
+        if self.is_impossible() {
+            return if label.is_empty() {
+                format!("Wait barrier blocked ({settled}/{required} reached)")
+            } else {
+                format!("{label} blocked ({settled}/{required} reached)")
+            };
+        }
+        let pending_labels: Vec<&str> = self
+            .pending_participants()
+            .map(|p| p.display_label.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let waiting_on = match pending_labels.as_slice() {
+            [] => String::new(),
+            [one] => format!(" · waiting on {one}"),
+            [first, second] => format!(" · waiting on {first}, {second}"),
+            [first, rest @ ..] => format!(" · waiting on {first} +{} more", rest.len()),
+        };
+        let progress = match self.kind {
+            WaitBarrierKind::AllOf => format!("{settled}/{total}"),
+            WaitBarrierKind::AnyOf => format!("{settled}/1 of {total}"),
+            WaitBarrierKind::Quorum { .. } => format!("{settled}/{required} quorum"),
+        };
+        if label.is_empty() {
+            format!("{progress}{waiting_on}")
+        } else {
+            format!("{label} ({progress}){waiting_on}")
+        }
+    }
+}
+
 /// One inline 1-tap action shown on a `NeedsYou` memo without opening another pane.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -527,6 +869,9 @@ pub struct WorkStreamItem {
     pub stage: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask_id: Option<String>,
+    /// All open ask / call IDs linked to this Work (when more than one is active).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_ask_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quick_actions: Vec<WorkQuickAction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -537,6 +882,12 @@ pub struct WorkStreamItem {
     pub artifact_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_blocker: Option<ExternalBlocker>,
+    /// All active external blockers / wait triggers on this Work (lifting the 1-blocker cap).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_blockers: Vec<ExternalBlocker>,
+    /// Structured multi-party wait barriers (`AllOf`, `AnyOf`, `Quorum`) across internal + external participants.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wait_barriers: Vec<WorkWaitBarrier>,
     /// Structured reason when waiting/stalled on an internal condition (unassigned or board dep).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub internal_wait: Option<InternalWait>,
@@ -573,10 +924,14 @@ impl WorkStreamItem {
         matches!(
             self.state,
             WorkState::BlockedExternal | WorkState::WithOthers
-        ) && self
+        ) && (self
             .external_blocker
             .as_ref()
             .is_some_and(|blocker| blocker.can_check_now)
+            || self
+                .external_blockers
+                .iter()
+                .any(|blocker| blocker.can_check_now))
     }
 }
 
@@ -660,6 +1015,9 @@ mod tests {
         assert!(!encoded.contains("\"details\""));
         assert!(!encoded.contains("\"externalUrl\""));
         assert!(!encoded.contains("\"grade\""));
+        assert!(!encoded.contains("\"linkedAskIds\""));
+        assert!(!encoded.contains("\"externalBlockers\""));
+        assert!(!encoded.contains("\"waitBarriers\""));
 
         let mut with_host = item;
         with_host.execution_host = Some(WorkExecutionHost {

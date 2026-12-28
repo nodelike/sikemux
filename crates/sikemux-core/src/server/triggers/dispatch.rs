@@ -416,6 +416,35 @@ pub(super) async fn fire(core: Arc<Core>, mut firing: Firing) {
         }
     }
     let trigger = &firing.trigger;
+    let trigger_project = trigger.project_folder().map(str::to_owned).or_else(|| {
+        core.workspaces()
+            .agents()
+            .into_iter()
+            .find(|agent| agent.id == trigger.agent_id)
+            .and_then(|agent| {
+                core.workspaces()
+                    .projects()
+                    .into_iter()
+                    .find(|project| project.id == agent.project)
+                    .map(|project| project.path.to_string_lossy().into_owned())
+            })
+    });
+    if let Some(project) = trigger_project.as_deref() {
+        let note = firing
+            .request
+            .as_ref()
+            .and_then(|req| req.summary.as_deref())
+            .unwrap_or(&trigger.title);
+        let settlements = super::super::board::barriers::settle_trigger_in_barriers(
+            &core,
+            project,
+            trigger.id,
+            Some(note),
+        );
+        for settlement in settlements {
+            super::api::cancel_ids(&core, &settlement.cancelled_trigger_ids);
+        }
+    }
     if let (Some(project), Some(work_id)) = (&trigger.work_project, trigger.work_id) {
         on_work(
             core.clone(),
@@ -560,8 +589,10 @@ pub(crate) async fn check_now(core: &Arc<Core>, id: u64) -> bool {
     true
 }
 
-/// Active one-shot external waits (CI, Rundeck, unfired checks) for `folder`.
-/// Standing listeners (webhooks, schedules, board-fan and standing-work triggers) are excluded.
+/// Active one-shot external waits (CI, Rundeck, unfired checks) plus triggers explicitly linked
+/// to an open card's pending `WorkWaitBarrier` (including mail/webhook waits) for `folder`.
+/// Standing listeners (webhooks, schedules, board-fan and standing-work triggers) not bound to a
+/// barrier remain excluded.
 pub(crate) fn external_waits(
     core: &Core,
     folder: &str,
@@ -582,15 +613,20 @@ pub(crate) fn external_waits(
     state
         .triggers
         .iter()
-        .filter(|trigger| {
-            !trigger.rests()
-                && !trigger.is_project_scoped()
+        .filter_map(|trigger| {
+            if trigger.rests() {
+                return None;
+            }
+            let barrier_card =
+                super::super::board::barriers::card_waiting_on_trigger(core, folder, trigger.id);
+            let is_owned_one_shot = !trigger.is_project_scoped()
                 && trigger.work_id.is_none()
                 && !trigger.after_push()
-                && project_agents.contains(&trigger.agent_id)
-        })
-        .filter_map(|trigger| {
-            let (label, can_check_now, source_hint, card_id) =
+                && project_agents.contains(&trigger.agent_id);
+            if barrier_card.is_none() && !is_owned_one_shot {
+                return None;
+            }
+            let (label, can_check_now, source_hint, watch_card_id) =
                 if let Some(watch) = trigger.external_request.as_ref() {
                     (
                         watch.wait_label(),
@@ -620,6 +656,27 @@ pub(crate) fn external_waits(
                         None,
                         None,
                     )
+                } else if barrier_card.is_some()
+                    && (trigger.mail.is_some() || matches!(trigger.when, TriggerWhen::Mail { .. }))
+                {
+                    (
+                        format!("Waiting on email: {}", trigger.title),
+                        false,
+                        Some("mail".to_owned()),
+                        None,
+                    )
+                } else if barrier_card.is_some()
+                    && (trigger.hook_id.is_some()
+                        || matches!(trigger.when, TriggerWhen::Webhook { .. }))
+                {
+                    (
+                        format!("Waiting on webhook: {}", trigger.title),
+                        false,
+                        Some("webhook".to_owned()),
+                        None,
+                    )
+                } else if barrier_card.is_some() {
+                    (format!("Waiting on: {}", trigger.title), false, None, None)
                 } else {
                     return None;
                 };
@@ -637,8 +694,8 @@ pub(crate) fn external_waits(
                 next_check_at: trigger.shown_next_at(),
                 can_check_now,
                 source_hint,
-                agent_id: Some(trigger.agent_id.clone()),
-                card_id,
+                agent_id: (!trigger.agent_id.is_empty()).then(|| trigger.agent_id.clone()),
+                card_id: barrier_card.or(watch_card_id),
             })
         })
         .collect()

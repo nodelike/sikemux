@@ -11,8 +11,8 @@ use sikemux_view::proof::{ProofBadge, ProofState};
 use sikemux_view::task_list::{TaskFact, TaskHolder, TaskOf, TaskRow, TaskSection, TeammateTask};
 use sikemux_view::work::{
     is_done_today, BatonHop, BatonHopKind, ExternalBlocker, InternalWait, InternalWaitKind,
-    RunOutcome, WorkQuickAction, WorkRule, WorkState, WorkStreamItem, WorkStreamView,
-    WorkTrustTier,
+    RunOutcome, WaitParticipantStatus, WorkQuickAction, WorkRule, WorkState, WorkStreamItem,
+    WorkStreamView, WorkTrustTier, WorkWaitBarrier,
 };
 use sikemux_view::workspace::PullChecks;
 
@@ -90,19 +90,26 @@ pub fn mark_external_checked(
         return Ok(None);
     };
     let card = board.card_mut(card_id)?;
+    let mut changed = false;
     let updated = match card.external_blocker.as_mut() {
         Some(blocker) => {
             blocker.last_checked_at = Some(now_ms);
-            card.updated_at = card.updated_at.max(now_ms);
+            changed = true;
             Some(blocker.clone())
         }
         None => None,
     };
-    if updated.is_some() {
+    for blocker in &mut card.external_blockers {
+        blocker.last_checked_at = Some(now_ms);
+        changed = true;
+    }
+    let updated = updated.or_else(|| card.external_blockers.first().cloned());
+    if changed {
+        card.updated_at = card.updated_at.max(now_ms);
         boards.save(&mut state, folder);
     }
     drop(state);
-    if updated.is_some() {
+    if changed {
         core.changed(What::ReadIn(Topic::Boards, Some(folder), None));
     }
     Ok(updated)
@@ -265,7 +272,7 @@ pub(crate) fn fold_board_and_context(
             .iter()
             .filter(|card| card.listed() && card.dropped.is_none() && !card.is_quiet_noop())
         {
-            let matched_call = match_call_for_card(
+            let matched_calls = match_calls_for_card(
                 card,
                 &open_calls,
                 &consumed_calls,
@@ -273,14 +280,14 @@ pub(crate) fn fold_board_and_context(
                 &in_progress_card_counts,
                 now_ms,
             );
-            if let Some(call) = matched_call {
+            for call in &matched_calls {
                 consumed_calls.insert(call.id.clone());
             }
             items.push(fold_card(
                 core,
                 board,
                 card,
-                matched_call,
+                &matched_calls,
                 &context.batons,
                 &context.external_triggers,
                 &chiefs,
@@ -325,36 +332,58 @@ fn card_agent_ids(card: &Card) -> Vec<&str> {
     ids
 }
 
-fn match_call_for_card<'a>(
+fn call_priority_rank(call: &PersonCall, now_ms: u64) -> u8 {
+    if call.forwarded.is_none() && call_snoozed_until(call, now_ms).is_none() {
+        0
+    } else if call.forwarded.is_some() {
+        1
+    } else {
+        2
+    }
+}
+
+fn match_calls_for_card<'a>(
     card: &Card,
     open_calls: &[&'a PersonCall],
     consumed: &HashSet<String>,
     chiefs: &HashSet<String>,
     in_progress_card_counts: &HashMap<&str, usize>,
     now_ms: u64,
-) -> Option<&'a PersonCall> {
+) -> Vec<&'a PersonCall> {
     if card.status == CardStatus::Done || card.dropped.is_some() {
-        return None;
+        return Vec::new();
     }
     let is_linked = |call: &&PersonCall| {
-        !consumed.contains(&call.id)
-            && (call.task_id == Some(card.id) || card.active_asks.iter().any(|id| id == &call.id))
+        if consumed.contains(&call.id) {
+            return false;
+        }
+        if call.task_id == Some(card.id) || card.active_asks.iter().any(|id| id == &call.id) {
+            return true;
+        }
+        let ask_ref = format!("ask:{}", call.id);
+        card.wait_barriers.iter().any(|barrier| {
+            !barrier.is_settled()
+                && barrier.participants.iter().any(|p| {
+                    p.status == WaitParticipantStatus::Pending && p.participant_ref == ask_ref
+                })
+        })
     };
-    if let Some(linked) = open_calls
+    let mut linked: Vec<&'a PersonCall> = open_calls
         .iter()
         .copied()
-        .find(|call| is_linked(call) && call_snoozed_until(call, now_ms).is_none())
-        .or_else(|| open_calls.iter().copied().find(is_linked))
-    {
-        return Some(linked);
+        .filter(|call| is_linked(call))
+        .collect();
+    if !linked.is_empty() {
+        linked.sort_by_key(|call| call_priority_rank(call, now_ms));
+        return linked;
     }
     if card.status != CardStatus::Progress {
-        return None;
+        return Vec::new();
     }
     // Only fall back to agent matching for a non-chief worker dedicated to this single active card.
     let holders = card_active_holders(card);
     if holders.is_empty() {
-        return None;
+        return Vec::new();
     }
     let by_agent = |call: &&PersonCall| {
         if consumed.contains(&call.id) || call.task_id.is_some() {
@@ -367,11 +396,13 @@ fn match_call_for_card<'a>(
             && holders.contains(&agent)
             && in_progress_card_counts.get(agent).copied() == Some(1)
     };
-    open_calls
+    let mut matched: Vec<&'a PersonCall> = open_calls
         .iter()
         .copied()
-        .find(|call| by_agent(call) && call_snoozed_until(call, now_ms).is_none())
-        .or_else(|| open_calls.iter().copied().find(by_agent))
+        .filter(|call| by_agent(call))
+        .collect();
+    matched.sort_by_key(|call| call_priority_rank(call, now_ms));
+    matched
 }
 
 fn card_active_holders(card: &Card) -> Vec<&str> {
@@ -389,41 +420,83 @@ fn card_active_holders(card: &Card) -> Vec<&str> {
     ids
 }
 
-fn match_trigger_for_card<'a>(
+fn match_triggers_for_card<'a>(
     card: &Card,
     triggers: &'a [WorkExternalTrigger],
     chiefs: &HashSet<String>,
     open_card_counts: &HashMap<&str, usize>,
-) -> Option<&'a WorkExternalTrigger> {
+) -> Vec<&'a WorkExternalTrigger> {
     let explicit_trigger_id = card
         .external_blocker
         .as_ref()
         .and_then(|blocker| blocker.trigger_id);
-    if let Some(trigger) = triggers.iter().find(|trigger| {
-        trigger.card_id == Some(card.id)
-            || card.trigger == Some(trigger.id)
-            || explicit_trigger_id == Some(trigger.id)
-    }) {
-        return Some(trigger);
+    let mut matched: Vec<&'a WorkExternalTrigger> = triggers
+        .iter()
+        .filter(|trigger| {
+            let trig_ref = format!("trigger:{}", trigger.id);
+            trigger.card_id == Some(card.id)
+                || card.trigger == Some(trigger.id)
+                || explicit_trigger_id == Some(trigger.id)
+                || card
+                    .external_blockers
+                    .iter()
+                    .any(|blocker| blocker.trigger_id == Some(trigger.id))
+                || card.wait_barriers.iter().any(|barrier| {
+                    !barrier.is_settled()
+                        && barrier.participants.iter().any(|p| {
+                            p.status == WaitParticipantStatus::Pending
+                                && p.participant_ref == trig_ref
+                        })
+                })
+        })
+        .collect();
+    if !matched.is_empty() {
+        return matched;
     }
 
     if matches!(
         card.status,
         CardStatus::Done | CardStatus::Paused | CardStatus::Watching
     ) {
-        return None;
+        return Vec::new();
     }
 
     // Only fall back to agent matching for a non-chief worker dedicated to this one open card.
     let holders = card_active_holders(card);
-    triggers.iter().find(|trigger| {
+    matched.extend(triggers.iter().filter(|trigger| {
         trigger.card_id.is_none()
             && trigger.agent_id.as_deref().is_some_and(|agent| {
                 holders.contains(&agent)
                     && !chiefs.contains(agent)
                     && open_card_counts.get(agent).copied() == Some(1)
             })
-    })
+    }));
+    matched
+}
+
+fn primary_active_barrier(barriers: &[WorkWaitBarrier]) -> Option<&WorkWaitBarrier> {
+    barriers
+        .iter()
+        .find(|b| b.is_impossible())
+        .or_else(|| {
+            barriers
+                .iter()
+                .find(|b| !b.is_settled() && b.has_external_pending())
+        })
+        .or_else(|| barriers.iter().find(|b| !b.is_settled()))
+}
+
+fn barrier_pending_owner_label(barrier: &WorkWaitBarrier) -> Option<String> {
+    let labels: Vec<&str> = barrier
+        .pending_participants()
+        .map(|p| p.display_label.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    match labels.as_slice() {
+        [] => None,
+        [one] => Some((*one).to_owned()),
+        [first, rest @ ..] => Some(format!("{first} +{}", rest.len())),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -431,13 +504,14 @@ fn fold_card(
     core: &Core,
     board: &Board,
     card: &Card,
-    matched_call: Option<&PersonCall>,
+    matched_calls: &[&PersonCall],
     batons: &[WorkBatonSignal],
     external_triggers: &[WorkExternalTrigger],
     chiefs: &HashSet<String>,
     open_card_counts: &HashMap<&str, usize>,
     now_ms: u64,
 ) -> WorkStreamItem {
+    let matched_call = matched_calls.first().copied();
     let title = card
         .asked
         .as_ref()
@@ -454,8 +528,9 @@ fn fold_card(
         .as_ref()
         .map(format_proof_summary)
         .or_else(|| {
-            matched_call
-                .and_then(|call| call.proof.as_ref())
+            matched_calls
+                .iter()
+                .find_map(|call| call.proof.as_ref())
                 .map(format_proof_summary)
         })
         .or_else(|| grade.as_ref().map(|g| g.format_summary()))
@@ -471,12 +546,14 @@ fn fold_card(
             push_unique(&mut artifact_ids, page.id.clone());
         }
     }
-    if let Some(call) = matched_call {
+    for call in matched_calls {
         collect_call_artifacts(call, &mut artifact_ids);
     }
 
-    let matched_trigger = match_trigger_for_card(card, external_triggers, chiefs, open_card_counts);
-    let resolved_wait = resolve_wait(core, board, card, matched_trigger);
+    let matched_triggers =
+        match_triggers_for_card(card, external_triggers, chiefs, open_card_counts);
+    let resolved_wait = resolve_wait(core, board, card, &matched_triggers);
+    let active_barrier = primary_active_barrier(&card.wait_barriers);
 
     let requester_agent = card.asked.is_none() && card.created_by.is_some();
     let requester = match (&card.asked, &card.created_by) {
@@ -508,24 +585,23 @@ fn fold_card(
     let mut owner_agent = has_agent_owner;
 
     let mut ask_id = None;
+    let linked_ask_ids: Vec<String> = if matched_calls.len() > 1 {
+        matched_calls.iter().map(|call| call.id.clone()).collect()
+    } else {
+        Vec::new()
+    };
     let mut quick_actions = Vec::new();
     let mut external_blocker = None;
+    let mut external_blockers = Vec::new();
     let mut internal_wait = None;
 
-    let state = if let Some(call) = matched_call {
+    let actionable_call = matched_call
+        .filter(|call| call.forwarded.is_none() && call_snoozed_until(call, now_ms).is_none());
+
+    let state = if let Some(call) = actionable_call {
         ask_id = Some(call.id.clone());
-        if let Some(forwarded) = call.forwarded.as_ref() {
-            owner = Some(forwarded.to.name.clone());
-            owner_agent = false;
-            WorkState::WithOthers
-        } else if call_snoozed_until(call, now_ms).is_some() {
-            owner = Some("You".to_owned());
-            owner_agent = false;
-            WorkState::WithOthers
-        } else {
-            quick_actions = call_quick_actions(call);
-            WorkState::NeedsYou
-        }
+        quick_actions = call_quick_actions(call);
+        WorkState::NeedsYou
     } else if card.status == CardStatus::Done {
         // Completed work has no active baton holder; completion attribution lives in baton_history.
         owner = None;
@@ -535,14 +611,81 @@ fn fold_card(
         WorkState::Paused
     } else if card.status == CardStatus::Watching {
         WorkState::Watching
+    } else if let Some(barrier) = active_barrier {
+        if let Some(call) = matched_call {
+            ask_id = Some(call.id.clone());
+        }
+        if let Some(
+            ResolvedWait::BlockedExternal(mut blockers)
+            | ResolvedWait::WaitingExternal(mut blockers),
+        ) = resolved_wait
+        {
+            if blockers.len() > 1 {
+                external_blockers = blockers.clone();
+            }
+            external_blocker = blockers.drain(..1).next();
+        }
+        if barrier.is_impossible() || barrier.has_external_pending() {
+            if external_blocker.is_none() {
+                let first_ext = barrier.pending_participants().find(|p| p.external);
+                let since = first_ext.map(|p| p.added_at).unwrap_or(barrier.created_at);
+                let next_check_at = barrier
+                    .chaser
+                    .as_ref()
+                    .and_then(|c| c.next_remind_at)
+                    .or_else(|| {
+                        first_ext
+                            .and_then(|p| p.chaser.as_ref())
+                            .and_then(|c| c.next_remind_at)
+                    });
+                let source_hint = first_ext.and_then(|p| p.source_hint.clone());
+                external_blocker = Some(ExternalBlocker {
+                    label: barrier.progress_summary(),
+                    since,
+                    can_check_now: false,
+                    next_check_at,
+                    last_checked_at: None,
+                    trigger_id: None,
+                    source_hint,
+                });
+            }
+            if let Some(pending_owner) = barrier_pending_owner_label(barrier) {
+                owner = Some(pending_owner);
+                owner_agent = false;
+            }
+            WorkState::BlockedExternal
+        } else {
+            if let Some(pending_owner) = barrier_pending_owner_label(barrier) {
+                owner = Some(pending_owner);
+                owner_agent = false;
+            }
+            WorkState::WithOthers
+        }
+    } else if let Some(call) = matched_call {
+        ask_id = Some(call.id.clone());
+        if let Some(forwarded) = call.forwarded.as_ref() {
+            owner = Some(forwarded.to.name.clone());
+            owner_agent = false;
+            WorkState::WithOthers
+        } else {
+            owner = Some("You".to_owned());
+            owner_agent = false;
+            WorkState::WithOthers
+        }
     } else if let Some(wait) = resolved_wait {
         match wait {
-            ResolvedWait::BlockedExternal(blocker) => {
-                external_blocker = Some(blocker);
+            ResolvedWait::BlockedExternal(mut blockers) => {
+                if blockers.len() > 1 {
+                    external_blockers = blockers.clone();
+                }
+                external_blocker = blockers.drain(..1).next();
                 WorkState::BlockedExternal
             }
-            ResolvedWait::WaitingExternal(blocker) => {
-                external_blocker = Some(blocker);
+            ResolvedWait::WaitingExternal(mut blockers) => {
+                if blockers.len() > 1 {
+                    external_blockers = blockers.clone();
+                }
+                external_blocker = blockers.drain(..1).next();
                 WorkState::WithOthers
             }
             ResolvedWait::InternalUnassigned(wait) => {
@@ -566,16 +709,19 @@ fn fold_card(
             .unwrap_or(0)
             .max(asked.completed_at.unwrap_or(0))
     });
-    let updated_at = matched_call
-        .map(|call| call.raised_at.max(card.updated_at))
-        .unwrap_or(card.updated_at)
-        .max(asked_done_at);
+    let calls_updated_at = matched_calls
+        .iter()
+        .map(|call| call.raised_at)
+        .max()
+        .unwrap_or(0);
+    let updated_at = card.updated_at.max(calls_updated_at).max(asked_done_at);
     let done_today = is_done_today(state, updated_at, now_ms);
 
     let one_line_summary = card_one_line_summary(
         card,
         state,
         matched_call,
+        active_barrier,
         external_blocker.as_ref(),
         internal_wait.as_ref(),
         proof_summary.as_deref(),
@@ -622,11 +768,14 @@ fn fold_card(
         group: card.group.clone(),
         stage: card.stage.clone(),
         ask_id,
+        linked_ask_ids,
         quick_actions,
         proof_summary,
         grade,
         artifact_ids,
         external_blocker,
+        external_blockers,
+        wait_barriers: card.wait_barriers.clone(),
         internal_wait,
         baton_history,
         updated_at,
@@ -670,36 +819,79 @@ fn rules_in_force(board: &Board, card: &Card) -> Vec<WorkRule> {
 }
 
 enum ResolvedWait {
-    BlockedExternal(ExternalBlocker),
-    WaitingExternal(ExternalBlocker),
+    BlockedExternal(Vec<ExternalBlocker>),
+    WaitingExternal(Vec<ExternalBlocker>),
     InternalUnassigned(InternalWait),
     InternalDependency(InternalWait),
+}
+
+fn enrich_blocker_from_trigger(blocker: &mut ExternalBlocker, trigger: &WorkExternalTrigger) {
+    if blocker.trigger_id.is_none() {
+        blocker.trigger_id = Some(trigger.id);
+    }
+    if blocker.next_check_at.is_none() {
+        blocker.next_check_at = trigger.next_check_at;
+    }
+    if blocker.source_hint.is_none() {
+        blocker.source_hint = trigger.source_hint.clone();
+    }
+    blocker.can_check_now = blocker.can_check_now || trigger.can_check_now;
 }
 
 fn resolve_wait(
     core: &Core,
     board: &Board,
     card: &Card,
-    trigger: Option<&WorkExternalTrigger>,
+    triggers: &[&WorkExternalTrigger],
 ) -> Option<ResolvedWait> {
+    let mut consumed_triggers: HashSet<u64> = HashSet::new();
+    let mut explicit_blockers: Vec<ExternalBlocker> = Vec::new();
+
+    let trigger_owned_by_barrier = |tid: u64| {
+        let trig_ref = format!("trigger:{tid}");
+        card.wait_barriers.iter().any(|barrier| {
+            barrier
+                .participants
+                .iter()
+                .any(|p| p.participant_ref == trig_ref)
+        })
+    };
+
     if let Some(mut blocker) = card.external_blocker.clone() {
-        if let Some(trigger) = trigger {
-            if blocker.trigger_id.is_none() {
-                blocker.trigger_id = Some(trigger.id);
-            }
-            if blocker.next_check_at.is_none() {
-                blocker.next_check_at = trigger.next_check_at;
-            }
-            if blocker.source_hint.is_none() {
-                blocker.source_hint = trigger.source_hint.clone();
-            }
-            blocker.can_check_now = blocker.can_check_now || trigger.can_check_now;
+        let matched = blocker
+            .trigger_id
+            .and_then(|tid| triggers.iter().copied().find(|t| t.id == tid))
+            .or_else(|| match triggers {
+                [only]
+                    if card.external_blockers.is_empty() && !trigger_owned_by_barrier(only.id) =>
+                {
+                    Some(*only)
+                }
+                _ => None,
+            });
+        if let Some(trigger) = matched {
+            enrich_blocker_from_trigger(&mut blocker, trigger);
+            consumed_triggers.insert(trigger.id);
         }
-        return Some(ResolvedWait::BlockedExternal(blocker));
+        explicit_blockers.push(blocker);
+    }
+    for extra in &card.external_blockers {
+        let mut blocker = extra.clone();
+        if let Some(tid) = blocker.trigger_id {
+            if let Some(trigger) = triggers.iter().copied().find(|t| t.id == tid) {
+                enrich_blocker_from_trigger(&mut blocker, trigger);
+                consumed_triggers.insert(trigger.id);
+            }
+        }
+        explicit_blockers.push(blocker);
     }
 
-    if let Some(trigger) = trigger {
-        return Some(ResolvedWait::WaitingExternal(ExternalBlocker {
+    let mut trigger_blockers: Vec<ExternalBlocker> = Vec::new();
+    for trigger in triggers {
+        if consumed_triggers.contains(&trigger.id) {
+            continue;
+        }
+        trigger_blockers.push(ExternalBlocker {
             label: trigger.label.clone(),
             since: trigger.since,
             can_check_now: trigger.can_check_now,
@@ -707,7 +899,16 @@ fn resolve_wait(
             last_checked_at: None,
             trigger_id: Some(trigger.id),
             source_hint: trigger.source_hint.clone(),
-        }));
+        });
+    }
+
+    if !explicit_blockers.is_empty() {
+        explicit_blockers.extend(trigger_blockers);
+        return Some(ResolvedWait::BlockedExternal(explicit_blockers));
+    }
+
+    if !trigger_blockers.is_empty() {
+        return Some(ResolvedWait::WaitingExternal(trigger_blockers));
     }
 
     if let Some(pull) = card
@@ -716,7 +917,7 @@ fn resolve_wait(
         .rev()
         .find(|pull| pull.state == PullState::Open && pull.checks == Some(PullChecks::Pending))
     {
-        return Some(ResolvedWait::WaitingExternal(ExternalBlocker {
+        return Some(ResolvedWait::WaitingExternal(vec![ExternalBlocker {
             label: format!("Waiting on PR #{} checks", pull.number),
             since: card.updated_at,
             can_check_now: true,
@@ -724,7 +925,7 @@ fn resolve_wait(
             last_checked_at: None,
             trigger_id: None,
             source_hint: Some("github".to_owned()),
-        }));
+        }]));
     }
 
     if let Some(since) = card
@@ -793,6 +994,7 @@ fn card_one_line_summary(
     card: &Card,
     state: WorkState,
     matched_call: Option<&PersonCall>,
+    active_barrier: Option<&WorkWaitBarrier>,
     external_blocker: Option<&ExternalBlocker>,
     internal_wait: Option<&InternalWait>,
     proof_summary: Option<&str>,
@@ -804,9 +1006,14 @@ fn card_one_line_summary(
             .map(call_summary)
             .filter(|text| !text.is_empty())
             .unwrap_or_else(|| "Needs your decision".to_owned()),
-        WorkState::BlockedExternal => external_blocker
-            .map(|blocker| one_line(&blocker.label))
+        WorkState::BlockedExternal => active_barrier
+            .map(WorkWaitBarrier::progress_summary)
             .filter(|text| !text.is_empty())
+            .or_else(|| {
+                external_blocker
+                    .map(|blocker| one_line(&blocker.label))
+                    .filter(|text| !text.is_empty())
+            })
             .or_else(|| {
                 internal_wait
                     .map(|wait| one_line(&wait.label))
@@ -814,6 +1021,12 @@ fn card_one_line_summary(
             })
             .unwrap_or_else(|| "Waiting on external dependency".to_owned()),
         WorkState::WithOthers => {
+            if let Some(summary) = active_barrier
+                .map(WorkWaitBarrier::progress_summary)
+                .filter(|text| !text.is_empty())
+            {
+                return summary;
+            }
             if let Some(forwarded) = matched_call.and_then(|call| call.forwarded.as_ref()) {
                 return format!("Waiting on {}", forwarded.to.name);
             }
@@ -1171,11 +1384,14 @@ fn fold_standalone_call(call: &PersonCall) -> WorkStreamItem {
         group: None,
         stage: None,
         ask_id: Some(call.id.clone()),
+        linked_ask_ids: Vec::new(),
         quick_actions,
         proof_summary: call.proof.as_ref().map(format_proof_summary),
         grade: None,
         artifact_ids,
         external_blocker: None,
+        external_blockers: Vec::new(),
+        wait_barriers: Vec::new(),
         internal_wait: None,
         baton_history: normalize_hops(hops),
         updated_at,
@@ -1292,11 +1508,14 @@ fn fold_teammate_task(task: &TeammateTask, now_ms: u64) -> WorkStreamItem {
         group,
         stage: stage_text,
         ask_id: None,
+        linked_ask_ids: Vec::new(),
         quick_actions: Vec::new(),
         proof_summary,
         grade: None,
         artifact_ids: Vec::new(),
         external_blocker: None,
+        external_blockers: Vec::new(),
+        wait_barriers: Vec::new(),
         internal_wait: None,
         baton_history,
         updated_at: row.since,

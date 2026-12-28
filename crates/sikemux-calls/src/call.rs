@@ -449,6 +449,9 @@ crate::calls! {
     "workRunNow" WorkRunNow (crate::work::WorkRunNowParams) -> crate::work::WorkRunNowResult;
     "workPromoteRun" WorkPromoteRun (crate::work::WorkPromoteRunParams) -> crate::work::WorkPromoteRunResult;
     "workSetLifecycle" WorkSetLifecycle (crate::work::WorkSetLifecycleParams) -> crate::work::WorkSetLifecycleResult;
+    "workWaitAdd" WorkWaitAdd (crate::work::WorkWaitAddParams) -> crate::work::WorkWaitAddResult;
+    "workWaitSettle" WorkWaitSettle (crate::work::WorkWaitSettleParams) -> crate::work::WorkWaitSettleResult;
+    "workWaitDelegate" WorkWaitDelegate (crate::work::WorkWaitDelegateParams) -> crate::work::WorkWaitDelegateResult;
     "teammateAsking" TeammateAsking (crate::board::TeammateAskingParams) -> sikemux_view::task_list::ProjectTasks;
     "setTeammateAskTrust" SetTeammateAskTrust (crate::board::SetTeammateAskTrustParams) -> sikemux_view::teammates::TeamSharing;
     "a2aThreads" A2AThreads (crate::peer_a2a::A2AThreadsParams) -> Vec<sikemux_view::peer_a2a::A2AThreadSummary>;

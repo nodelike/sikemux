@@ -53,6 +53,8 @@ pub(super) fn new_card(core: &Core, id: u64, adding: Adding, maker: Option<Strin
         stage: adding.stage,
         trust_tier: adding.trust_tier,
         external_blocker: adding.external_blocker,
+        external_blockers: Vec::new(),
+        wait_barriers: Vec::new(),
         baton_history: adding.baton_history,
         active_asks: Vec::new(),
         status_before_ask: None,
