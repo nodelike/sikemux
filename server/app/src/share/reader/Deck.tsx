@@ -1,5 +1,6 @@
 import {
   type CSSProperties,
+  type ReactNode,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -307,7 +308,7 @@ export function SlideView({
   );
 }
 
-export function DeckView({ deck }: { deck: Deck }) {
+export function DeckView({ deck, corner }: { deck: Deck; corner?: ReactNode }) {
   const narrow = useNarrow();
   const [index, setIndex] = useState(0);
   const stage = useRef<HTMLDivElement | null>(null);
@@ -391,6 +392,7 @@ export function DeckView({ deck }: { deck: Deck }) {
               <SlideView deck={deck} slide={slide} width={width} />
             </div>
           ) : null}
+          {corner}
         </div>
       </div>
     </div>

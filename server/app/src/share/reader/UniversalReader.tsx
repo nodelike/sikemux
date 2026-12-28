@@ -1,6 +1,7 @@
 import type { ShareLink } from "@shared/share/link";
 import {
   type KeyboardEvent,
+  type ReactNode,
   type RefObject,
   useEffect,
   useMemo,
@@ -229,6 +230,7 @@ function Viewer({
   scrollRef,
   scroll,
   busy,
+  corner,
   onDownload,
 }: {
   item: SharedDeliverableItem;
@@ -239,6 +241,8 @@ function Viewer({
   /** Where a refreshed share reopens the page. */
   scroll: ScrollPos;
   busy: boolean;
+  /** Drawn over a file's view; a web page and a download card go without. */
+  corner: ReactNode;
   onDownload: () => void;
 }) {
   const viewing = viewingOf(item).kind;
@@ -293,27 +297,34 @@ function Viewer({
         onDownload={onDownload}
       />
     );
+  if (viewing === "deck" && model)
+    return <DeckView deck={(model as OpenDeck).deck} corner={corner} />;
+  let view: ReactNode;
   if (model === undefined)
-    return (
+    view = (
       <div className="rd-wait">
         <span />
         Opening {item.name}
       </div>
     );
-  if (viewing === "image")
-    return (
+  else if (viewing === "image")
+    view = (
       <div className="rd-image">
         <img src={model as string} alt={item.name} />
       </div>
     );
-  if (viewing === "pdf")
-    return (
+  else if (viewing === "pdf")
+    view = (
       <iframe className="rd-pdf" title={item.name} src={model as string} />
     );
-  if (viewing === "table") return <TableView sheet={model as Sheet} />;
-  if (viewing === "workbook")
-    return <WorkbookView workbook={model as Workbook} />;
-  return <DeckView deck={(model as OpenDeck).deck} />;
+  else if (viewing === "table") view = <TableView sheet={model as Sheet} />;
+  else view = <WorkbookView workbook={model as Workbook} />;
+  return (
+    <>
+      {view}
+      {corner}
+    </>
+  );
 }
 
 /** A v3 share: one file read in place, or a set of files down a rail of tiles. */
@@ -441,13 +452,6 @@ export default function UniversalReader({
 
   const itemBusy = busy.has(item.id);
   const canDownload = Boolean(item.assetRef || item.html);
-  // With no bar, a file keeps its download in the corner; a web page has the whole window.
-  const floatDownload =
-    selfHosted &&
-    canDownload &&
-    item.kind !== "artifact" &&
-    item.kind !== "html" &&
-    viewingOf(item).kind !== "card";
   return (
     <div className={single ? "shared-page rd single" : "shared-page rd set"}>
       {selfHosted ? null : (
@@ -531,21 +535,23 @@ export default function UniversalReader({
             scrollRef={scrollRef}
             scroll={startScroll}
             busy={itemBusy}
+            corner={
+              selfHosted && canDownload ? (
+                <button
+                  type="button"
+                  className="sh-btn q rd-float"
+                  disabled={itemBusy}
+                  aria-busy={itemBusy}
+                  title="Download"
+                  aria-label={`Download ${downloadName(item)}`}
+                  onClick={() => downloadOne(item)}
+                >
+                  <DownloadIcon />
+                </button>
+              ) : null
+            }
             onDownload={() => downloadOne(item)}
           />
-          {floatDownload ? (
-            <button
-              type="button"
-              className="sh-btn q rd-float"
-              disabled={itemBusy}
-              aria-busy={itemBusy}
-              title="Download"
-              aria-label={`Download ${downloadName(item)}`}
-              onClick={() => downloadOne(item)}
-            >
-              <DownloadIcon />
-            </button>
-          ) : null}
         </main>
       </div>
       {toast ? (
