@@ -44,8 +44,9 @@ impl World {
         asks: bool,
         clock: &Path,
         mut account: Option<Account>,
-        signs_in_at_step: bool,
+        steps: &[Step],
     ) -> anyhow::Result<Self> {
+        let has = |verb: &str| steps.iter().any(|step| step.verb == verb);
         let work = &args.work;
         let home = work.join("home");
         let claude = home.join(".claude");
@@ -176,6 +177,12 @@ impl World {
         } else if let Some(api) = &recorded_api {
             command.env(sikemux_process::vars::API_URL, &api.url);
         }
+        if has("worked-in") {
+            // Folders in the temporary folder are never offered as projects, and the world is in it.
+            let temporary = work.join("tmp");
+            std::fs::create_dir_all(&temporary)?;
+            command.env("TMPDIR", temporary);
+        }
         if let Some(replies) = &replies {
             command.env("FAKE_CLAUDE_SCRIPT", replies);
             command.env("FAKE_ACP_SCRIPT", replies);
@@ -248,7 +255,7 @@ impl World {
             linked: Vec::new(),
             account,
         };
-        if !signs_in_at_step {
+        if !has("signed-in") {
             world.sign_in()?;
         }
         Ok(world)
@@ -648,6 +655,34 @@ impl World {
         Ok(())
     }
 
+    /// A repository Claude ran `chats` chats in before Sikemux came, the last one `minutes` ago.
+    fn worked_in(&self, name: &str, chats: usize, minutes: u64) -> anyhow::Result<()> {
+        let projects = self.home.join("Projects");
+        let folder = projects.join(name);
+        std::fs::create_dir_all(&folder)?;
+        self.git(&folder, &["init", "-q", "-b", "main"])?;
+        let first = 200 + std::fs::read_dir(&projects)?.count() * 20;
+        for at in 0..chats {
+            let title = format!("{name} {}", at + 1);
+            save_transcript(&self.claude, &folder, first + at, &title, minutes)?;
+        }
+        Ok(())
+    }
+
+    /// Stands in for `curl`, so an agent's installer runs from here and stays at its download or
+    /// stops.
+    fn installer(&self, does: &str) -> anyhow::Result<()> {
+        let ends = match does {
+            "waits" => "exec sleep 86400",
+            "fails" => "echo \"curl: (56) The connection was reset\"; exit 1",
+            other => bail!("an installer can't be {other}"),
+        };
+        let script = format!(
+            "#!/bin/sh\ncat <<'END'\necho 'Finding the latest release'\necho 'Downloading for macOS'\n{ends}\nEND\n"
+        );
+        stand_in(&self.work.join("bin"), "curl", &script)
+    }
+
     /// Does `step` when it is the core's to do.
     pub(super) fn chat_named(&self, name: &str) -> anyhow::Result<String> {
         (self.named.get(name).cloned()).ok_or_else(|| anyhow!("no chat named {name}"))
@@ -693,6 +728,14 @@ impl World {
                 }))?;
             }
             "signed-out" => self.sign_out_antigravity()?,
+            "worked-in" => {
+                self.worked_in(
+                    step.text(0)?,
+                    step.text(1)?.parse()?,
+                    step.text(2)?.parse()?,
+                )?;
+            }
+            "installer" => self.installer(step.text(0)?)?,
             "host" => self.link_host(step.text(0)?, step.text(1).ok())?,
             "joins" => self.join_device(
                 step.text(0)?,
@@ -1264,7 +1307,7 @@ if [ "$1" = login ]; then
   echo 'Signed in.'
   exit 0
 fi
-[ "$1" = models ] && [ ! -e "$bin/agy-account" ] && exit 1
+[ "$1" = models ] && [ ! -e "$bin/agy-account" ] && echo 'Error: Not signed in. Run `agy login` to sign in.' && exit 1
 exec "$bin/agy-signed-in" "$@"
 "#;
 
