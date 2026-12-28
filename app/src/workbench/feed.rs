@@ -489,6 +489,8 @@ impl Workbench {
                     || shown.workspace.spaces != view.workspace.spaces
                     || org_links(shown).ne(org_links(&view))
             });
+        let faces_moved =
+            here && (self.view_at(&place)).is_some_and(|shown| shown.face_style != view.face_style);
         let orgs_moved = self
             .view_at(&place)
             .is_none_or(|shown| org_links(shown).ne(org_links(&view)));
@@ -512,6 +514,9 @@ impl Workbench {
                 crate::ui::moving_face::set_on(view.face_style.motion, cx);
                 self.feeds.this.view = Some(Arc::clone(&view));
                 self.sync_voice_call_from_view(voice_call.as_ref(), cx);
+                if faces_moved {
+                    Target::here(&self.asks).watch_plain(Read::TeamThreads);
+                }
                 if team_moved {
                     crate::settings::team_changed(self, cx);
                     crate::team_presence::moved(self, cx);

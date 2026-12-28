@@ -128,6 +128,7 @@ impl Workbench {
         for id in self.ids_on_stage() {
             self.sync_chat_view(&id, cx);
         }
+        super::team_thread::mark_sessions(self, cx);
     }
 
     /// Opens every chat the tab in front shows.

@@ -123,6 +123,12 @@ pub struct A2AThreadSummary {
     pub updated_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_agent_id: Option<String>,
+    /// The face the session wears, which no list of agents carries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_face: Option<crate::workspace::AgentFace>,
+    /// The agent the live session runs, as the catalog names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_provider: Option<String>,
     #[serde(default)]
     pub running: bool,
     #[serde(default)]
