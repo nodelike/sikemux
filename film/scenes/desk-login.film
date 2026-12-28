@@ -41,7 +41,7 @@ settle 1
 snap desk-login-update-light
 click "Update password"
 settle 2
-login-offer shop.fjordlabs.com "Fjord Labs shop" mira@fjordlabs.com amber-orchard-19
+login-offer localhost "Storefront orders" noor@fjordlabs.com amber-orchard-19
 settle 1
 snap desk-login-save-light
 click "Not now"
