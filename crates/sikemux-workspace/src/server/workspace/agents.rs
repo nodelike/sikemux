@@ -226,6 +226,25 @@ impl Workspaces {
         }
     }
 
+    /// Updates an open agent's stored permission mode when it differs, under a single lock.
+    /// Returns `true` if the stored mode changed.
+    pub fn sync_agent_permission_mode(&self, agent_id: &str, mode: PermissionMode) -> bool {
+        let mut published = self.published.locked();
+        let Some(kept) = published.saved.kept_mut(agent_id) else {
+            return false;
+        };
+        if kept.agent.permission_mode == mode {
+            return false;
+        }
+        kept.agent.permission_mode = mode;
+        let saved = self.file.save_soon(&published.saved);
+        drop(published);
+        if saved {
+            self.wake.now();
+        }
+        true
+    }
+
     pub fn set_asleep(&self, agent_id: &str, asleep: bool) {
         let _ = self.change(|saved| {
             if let Some(kept) = saved.kept_mut(agent_id) {
@@ -360,11 +379,17 @@ impl Workspaces {
     ) {
         if let Some(known) = self.agent(&launch.agent_id) {
             let unnamed = known.profile_id.is_none() && launch.account.is_some();
-            if known.asleep || known.terminal || known.pty_id.is_some() || unnamed {
+            if known.asleep
+                || known.terminal
+                || known.pty_id.is_some()
+                || unnamed
+                || known.permission_mode != launch.permission_mode
+            {
                 let _ = self.change(|saved| {
                     if let Some(kept) = saved.kept_mut(&known.id) {
                         (kept.agent.asleep, kept.agent.terminal, kept.agent.pty_id) =
                             (false, false, None);
+                        kept.agent.permission_mode = launch.permission_mode;
                         if kept.agent.profile_id.is_none() {
                             kept.agent.profile_id =
                                 launch.account.as_ref().map(|account| account.id.clone());

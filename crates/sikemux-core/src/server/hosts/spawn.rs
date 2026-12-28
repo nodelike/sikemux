@@ -482,6 +482,17 @@ pub(crate) async fn spawn_on(
     };
     let cli_for_card = provider.clone();
     let lead_for_card = lead_id.clone();
+    let target_project = super::super::caller::project_of(core, request);
+    let project_key = (!target_project.is_empty())
+        .then_some(target_project.as_str())
+        .unwrap_or(named.project.as_str());
+    let wanted_mode = core.workspaces().worker_permission_mode(&lead, &provider);
+    let (clamped_mode, _) = crate::server::yolo_policy::enforce_launch_for_project(
+        core,
+        Some(project_key),
+        &cwd,
+        wanted_mode,
+    );
     let Handed {
         name,
         answer,
@@ -498,7 +509,7 @@ pub(crate) async fn spawn_on(
                 agent_id: lead_id,
                 name: lead_name,
                 cli: lead.provider.clone(),
-                mode: lead.permission_mode.map(|mode| mode.as_str().to_owned()),
+                mode: Some(clamped_mode.as_str().to_owned()),
             },
             model,
             effort,
@@ -660,6 +671,10 @@ pub(crate) async fn hand_over(
         landed_head: None,
         branch: None,
         pending: Some(id.clone()),
+        permission_mode: lead
+            .mode
+            .as_deref()
+            .and_then(|mode| sikemux_wire::protocol::PermissionMode::parse(mode).ok()),
     });
     pin(core);
     let spawn_params = SpawnParams {
@@ -1358,6 +1373,10 @@ pub(super) fn take_lead(core: &Core, host: &str, lead: &LeadParams, project: &st
             landed_head: None,
             branch: None,
             pending: None,
+            permission_mode: lead
+                .mode
+                .as_deref()
+                .and_then(|mode| sikemux_wire::protocol::PermissionMode::parse(mode).ok()),
         });
         core.names().adopt(
             Adopted {

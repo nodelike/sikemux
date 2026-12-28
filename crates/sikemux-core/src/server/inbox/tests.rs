@@ -570,6 +570,7 @@ async fn a_worker_on_another_host_is_listed_under_its_projects_id_not_its_folder
         landed_head: None,
         branch: None,
         pending: None,
+        permission_mode: None,
     };
     let shown = foreign_shown(&core, &worker);
     assert_eq!(shown.project.as_deref(), Some(project.id.as_str()));
@@ -733,6 +734,7 @@ async fn foreign_shown_surfaces_spawn_title_and_buddy_mark_and_respects_face_sty
         landed_head: None,
         branch: None,
         pending: None,
+        permission_mode: None,
     };
 
     let starting = foreign_shown(&throne, &worker);

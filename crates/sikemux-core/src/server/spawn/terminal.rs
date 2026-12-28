@@ -94,7 +94,7 @@ fn plan_terminal(core: &Core, request: &HarnessRequest) -> Result<Opening, Strin
     let model =
         explicit_model.or_else(|| resolved_role.as_ref().and_then(|role| role.model.clone()));
     let same = lead.provider == provider;
-    let wanted_mode = lead.worker_mode(core.workspaces().default_permission_mode(&provider));
+    let wanted_mode = core.workspaces().worker_permission_mode(&lead, &provider);
     let (permission_mode, _) = crate::server::yolo_policy::enforce_launch_for_project(
         core,
         Some(&project),

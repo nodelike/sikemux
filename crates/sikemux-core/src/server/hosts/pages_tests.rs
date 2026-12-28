@@ -37,6 +37,7 @@ fn foreign(
         landed_head: None,
         branch: None,
         pending: None,
+        permission_mode: None,
     }
 }
 

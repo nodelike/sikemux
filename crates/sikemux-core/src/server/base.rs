@@ -863,6 +863,20 @@ pub(super) fn board_above() -> BoardAbove {
             org_routes::refused(core, cwd, provider, model)
                 .map(|why| org_routes::moved_notice(&why))
         },
+        enforce_launch_mode: |core, project_key, cwd, mode| {
+            let (clamped, reason) =
+                super::yolo_policy::enforce_launch_for_project(core, project_key, cwd, mode);
+            let notice = reason.as_deref().map(|reason| {
+                let subtitle = match clamped {
+                    sikemux_wire::protocol::PermissionMode::Auto => {
+                        "Running in Auto approval mode."
+                    }
+                    _ => "Running in standard approval mode.",
+                };
+                sikemux_fold::update::notice("warning", reason, Some(subtitle))
+            });
+            (clamped, notice)
+        },
         hosts_started_by: |core, agent| core.hosts().team.get(agent)?.parent,
         hosts_rows_moved: hosts::route::rows_moved,
         records_changed: |core, keys| {
@@ -1289,6 +1303,7 @@ mod tests {
             landed_head: None,
             branch: None,
             pending: None,
+            permission_mode: None,
         };
         let stranger = hosts::team::Foreign {
             agent_id: "agent-stranger".to_owned(),

@@ -206,6 +206,7 @@ pub(super) async fn new_chat(core: &Arc<Core>, folder: &str) -> CoreResult<Optio
     let agent_id = crate::server::names::new_agent_id();
     let chosen = super::super::launching::Launch {
         agent_id: agent_id.clone(),
+        project: Some(project.id.clone()),
         launcher,
         cwd: project.path.clone(),
         permission_mode: None,

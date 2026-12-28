@@ -249,14 +249,26 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
     {
         return Err(reason);
     }
+    let parsed_mode = plan
+        .mode
+        .as_deref()
+        .map(PermissionMode::parse)
+        .transpose()?;
+    let project = core.workspaces().project_of(&plan.cwd);
+    let has_local_project = core.workspaces().project_by_path_or_id(&project).is_some();
+    let effective_mode = match parsed_mode {
+        Some(mode) => Some(crate::server::workspace::clamp_for_provider(
+            &plan.provider,
+            mode,
+        )),
+        None if !has_local_project => Some(PermissionMode::WorkspaceWrite),
+        None => None,
+    };
     let lead = Lead {
         provider: String::new(),
         launch: None,
         launcher: plan.launcher.clone(),
-        permission_mode: plan
-            .mode
-            .as_deref()
-            .and_then(|mode| PermissionMode::parse(mode).ok()),
+        permission_mode: effective_mode,
     };
     let (mut launch, launcher) = core.workspaces().worker_launch(
         &lead,
@@ -273,13 +285,6 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
     if let Some(saved) = &plan.resume {
         saved::same_account(&plan.provider, &launch, saved)?;
         launch.resume_id = Some(saved.session_id.clone());
-    }
-    if let Some(mode) = plan
-        .mode
-        .as_ref()
-        .filter(|_| plan.lead_cli == plan.provider)
-    {
-        launch.permission_mode = PermissionMode::parse(mode)?;
     }
     let project = core.workspaces().project_of(&launch.cwd);
     let (clamped_mode, clamp_reason) = crate::server::yolo_policy::enforce_launch_for_project(
