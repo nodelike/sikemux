@@ -49,11 +49,11 @@ const READING_AT_MOST: Duration = Duration::from_secs(60);
 /// How old a reading may be when limits come into view, as claude.ai reads its own on every look.
 const FRESH_FOR: Duration = Duration::from_secs(20);
 
-const WIDTH: f32 = 396.;
+const WIDTH: f32 = 404.;
 const HEAD: f32 = 38.;
 const FOOT: f32 = 34.;
 /// The columns every meter in the list shares, so all of them start and end together.
-const LABEL: f32 = 152.;
+const LABEL: f32 = 154.;
 const PERCENT: f32 = 32.;
 const WHEN: f32 = 48.;
 const METER: f32 = 8.;
@@ -1100,12 +1100,12 @@ fn limit_name(name: &str, size: f32, ink: Hsla) -> Div {
         })
 }
 
-/// Where a limit's line is drawn, which sets how tall it stands and how wide its name runs.
+/// Where a limit's line is drawn, which sets how tall it stands.
 #[derive(Clone, Copy)]
 enum LimitLine {
     /// Under an account in the list.
     Listed,
-    /// On the account's own page, which starts further left.
+    /// On the account's own page.
     Page,
 }
 
@@ -1122,13 +1122,9 @@ fn metered(
     let t = Tokens::get(cx);
     let reading = shown.reading(window, now);
     let used = reading.used();
-    let (height, label, size, ink) = match line {
-        LimitLine::Listed => (20., scaled(LABEL, cx), TEXT_3XS_H, t.text_secondary),
-        // The page has no mark to stand clear of, so its names take that room.
-        LimitLine::Page => {
-            let label = scaled(LABEL, cx) + MARK + f32::from(SPACE_2);
-            (29., label, TEXT_2XS_H, t.text_primary)
-        }
+    let (height, size, ink) = match line {
+        LimitLine::Listed => (20., TEXT_3XS_H, t.text_secondary),
+        LimitLine::Page => (29., TEXT_2XS_H, t.text_primary),
     };
     let quiet = |text: String| {
         ui::text(text, size, FontWeight::NORMAL)
@@ -1148,7 +1144,11 @@ fn metered(
         .items_center()
         .gap(SPACE_2)
         .tooltip(ui::tooltip(says))
-        .child(limit_name(&name, size, ink).flex_none().w(px(label)))
+        .child(
+            limit_name(&name, size, ink)
+                .flex_none()
+                .w(px(scaled(LABEL, cx))),
+        )
         .child(meter(used, t))
         .child(column(
             PERCENT,
