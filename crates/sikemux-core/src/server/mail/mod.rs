@@ -1489,7 +1489,10 @@ async fn tool_send(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
     }
     let has_content = !body.trim().is_empty() || html.is_some();
     if draft_id.is_some()
-        && matches!(&account.backend, MailBackend::Gmail { .. })
+        && matches!(
+            &account.backend,
+            MailBackend::Gmail { .. } | MailBackend::MicrosoftGraph { .. }
+        )
         && (!to.is_empty()
             || !cc.is_empty()
             || !bcc.is_empty()

@@ -604,16 +604,15 @@ pub(crate) async fn check_now(core: &Arc<Core>, id: u64) -> bool {
     false
 }
 
-fn is_secret_filter_key(key: &str) -> bool {
-    let lower = key.trim().to_ascii_lowercase();
-    let last_segment = lower.rsplit('.').next().unwrap_or(lower.as_str());
+fn is_secret_key_segment(segment: &str) -> bool {
     matches!(
-        last_segment,
+        segment,
         "token"
             | "secret"
             | "api_key"
             | "apikey"
             | "api-key"
+            | "x-api-key"
             | "password"
             | "passwd"
             | "passcode"
@@ -624,6 +623,7 @@ fn is_secret_filter_key(key: &str) -> bool {
             | "sig"
             | "signature"
             | "cookie"
+            | "set-cookie"
             | "jwt"
             | "credential"
             | "credentials"
@@ -636,23 +636,56 @@ fn is_secret_filter_key(key: &str) -> bool {
             | "x-hub-signature"
             | "x-hub-signature-256"
             | "x-signature"
-    ) || last_segment.ends_with("_token")
-        || last_segment.ends_with("_secret")
-        || last_segment.ends_with("_key")
-        || last_segment.ends_with("_password")
-        || last_segment.ends_with("-token")
-        || last_segment.ends_with("-secret")
-        || last_segment.ends_with("-signature")
+    ) || segment.ends_with("_token")
+        || segment.ends_with("_secret")
+        || segment.ends_with("_key")
+        || segment.ends_with("_password")
+        || segment.ends_with("_auth")
+        || segment.ends_with("_cookie")
+        || segment.ends_with("-token")
+        || segment.ends_with("-secret")
+        || segment.ends_with("-signature")
+        || segment.ends_with("-key")
+        || segment.ends_with("-password")
+        || segment.ends_with("-auth")
+        || segment.ends_with("-cookie")
+}
+
+fn is_secret_filter_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    lower.split('.').any(is_secret_key_segment)
+}
+
+fn is_base64url_segment(seg: &str) -> bool {
+    seg.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
 }
 
 fn looks_like_jwt(raw: &str) -> bool {
-    let mut parts = raw.split('.');
-    let (Some(h), Some(p), Some(s), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
+    let parts: Vec<&str> = raw.split('.').collect();
+    let Some(h) = parts.first().copied() else {
         return false;
     };
-    h.to_ascii_lowercase().starts_with("eyj") && h.len() >= 8 && p.len() >= 8 && s.len() >= 8
+    if !h.to_ascii_lowercase().starts_with("eyj") || h.len() < 8 || !is_base64url_segment(h) {
+        return false;
+    }
+    match parts.as_slice() {
+        // 3-part JWS (signed, `s.len() >= 6`) or unsigned JWT (`alg: none`, `s.is_empty()`).
+        [_, p, s] => {
+            p.len() >= 8
+                && is_base64url_segment(p)
+                && (s.is_empty() || (s.len() >= 6 && is_base64url_segment(s)))
+        }
+        // 5-part JWE (`header.encrypted_key.iv.ciphertext.tag`).
+        [_, ek, iv, ct, tag] => {
+            [ek, iv, ct, tag]
+                .into_iter()
+                .all(|seg| is_base64url_segment(seg))
+                && !ct.is_empty()
+                && (!ek.is_empty() || !iv.is_empty() || !tag.is_empty())
+        }
+        _ => false,
+    }
 }
 
 fn clean_domain_from_raw(raw: &str) -> Option<String> {
@@ -926,24 +959,24 @@ fn mail_wait_identity(
     )
 }
 
-fn collect_webhook_filter_hints(value: &Value, out: &mut Vec<String>) {
+fn collect_webhook_filter_hints(value: &Value, keys: &mut Vec<String>, values: &mut Vec<String>) {
     match value {
         Value::Object(map) => {
             for (k, v) in map {
                 if is_secret_filter_key(k) {
                     continue;
                 }
-                out.push(k.clone());
-                collect_webhook_filter_hints(v, out);
+                keys.push(k.clone());
+                collect_webhook_filter_hints(v, keys, values);
             }
         }
         Value::Array(arr) => {
             for item in arr {
-                collect_webhook_filter_hints(item, out);
+                collect_webhook_filter_hints(item, keys, values);
             }
         }
         Value::String(s) if !looks_like_secret_token(s) && !looks_like_jwt(s) => {
-            out.push(s.clone());
+            values.push(s.clone());
         }
         _ => {}
     }
@@ -963,16 +996,17 @@ fn webhook_wait_identity(
 
     if matched_icon.is_none() {
         if let Some(filter) = &trigger.webhook_filter {
-            let mut hints = Vec::new();
-            collect_webhook_filter_hints(&filter.to_value(), &mut hints);
-            for hint in &hints {
+            let mut keys = Vec::new();
+            let mut values = Vec::new();
+            collect_webhook_filter_hints(&filter.to_value(), &mut keys, &mut values);
+            for hint in values.iter().chain(keys.iter()) {
                 if let Some(icon) = sikemux_view::work::canonical_external_icon_key(hint) {
                     matched_icon = Some(icon);
                     break;
                 }
             }
             if domain.is_none() {
-                domain = hints.iter().find_map(|h| clean_domain_from_raw(h));
+                domain = values.iter().find_map(|v| clean_domain_from_raw(v));
             }
         }
     }
