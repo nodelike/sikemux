@@ -54,14 +54,26 @@ impl Wording {
             let end = (marks.get(ix + 1))
                 .and_then(|next| next.name("mark"))
                 .map_or(line_end, |next| next.start().min(line_end));
-            let words = text.get(mark.end()..end).unwrap_or_default().trim();
-            if words.is_empty() {
+            let line = text.get(mark.end()..end).unwrap_or_default();
+            if line.trim().is_empty() {
                 continue;
             }
+            let label = (picked.filter(|_| is_pick))
+                .and_then(|ix| Some(label_end(line, ix, &options.get(ix)?.label)))
+                .unwrap_or_default();
+            let (words, more) = line
+                .get(label..)
+                .and_then(sikemux_markdown::first_sentence_end)
+                .and_then(|end| line.split_at_checked(label + end))
+                .unwrap_or((line, ""));
+            let words = words.trim();
             let bold_runs_on = found.name("open").is_some()
                 && found.name("inner").is_none()
                 && found.name("outer").is_none();
-            let words = if bold_runs_on {
+            let bold_spans_more = bold_runs_on && !words.contains("**") && more.contains("**");
+            let words = if bold_spans_more {
+                format!("**{words}**")
+            } else if bold_runs_on {
                 format!("**{words}")
             } else {
                 words.to_owned()
@@ -72,7 +84,10 @@ impl Wording {
                 against.push(words);
             }
             rest.push_str(text.get(kept_to..mark.start()).unwrap_or_default());
-            kept_to = end;
+            if bold_spans_more {
+                rest.push_str("**");
+            }
+            kept_to = end - more.trim_start().len();
         }
         rest.push_str(text.get(kept_to..).unwrap_or_default());
 
@@ -90,6 +105,17 @@ impl Wording {
             context,
             against: (!against.is_empty()).then(|| against.join("\n\n")),
         }
+    }
+}
+
+/// Where the picked option's own label ends in `words`, so a full stop inside it ends nothing.
+fn label_end(words: &str, index: usize, label: &str) -> usize {
+    let named = strip_option_prefix(index, words.trim_start_matches([' ', '\t', '*']));
+    let starts = (named.get(..label.len())).is_some_and(|start| start.eq_ignore_ascii_case(label));
+    if starts {
+        words.trim_end().len() - named.len() + label.len()
+    } else {
+        0
     }
 }
 
@@ -127,4 +153,53 @@ fn reason(index: usize, label: &str, why: &str) -> Option<String> {
         .trim_start_matches([' ', '—', '–', '-', ':', ',', '.', ';'])
         .trim();
     (!words.is_empty()).then(|| clipped(words, MAX_DETAIL_CHARS))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn redis(detail: Option<&str>) -> Vec<CallOption> {
+        vec![CallOption {
+            id: "1".into(),
+            label: "Redis".into(),
+            detail: detail.map(str::to_owned),
+            picture: None,
+        }]
+    }
+
+    #[test]
+    fn a_sentence_after_an_inline_pick_or_against_is_kept() {
+        for pick in [
+            "**Pick:** Redis, one key.",
+            "**Pick: Redis, one key.**",
+            "Pick: A. Redis, one key.",
+        ] {
+            for detail in [None, Some("Shared by all servers.")] {
+                let mut options = redis(detail);
+                let text = format!("Cache is slow. {pick} OK to ship it tonight?");
+                let wording = Wording::of(&text, &mut options, Some("1"));
+                assert_eq!(wording.question, "Cache is slow.", "{text}");
+                assert_eq!(wording.context.as_deref(), Some("OK to ship it tonight?"));
+                assert_eq!(
+                    options[0].detail.as_deref(),
+                    detail.or(Some("one key.")),
+                    "{text}"
+                );
+            }
+        }
+
+        let text = "Cache is slow. **Against:** One more thing to run. OK to ship it tonight?";
+        let wording = Wording::of(text, &mut redis(None), None);
+        assert_eq!(wording.question, "Cache is slow.");
+        assert_eq!(wording.context.as_deref(), Some("OK to ship it tonight?"));
+        assert_eq!(wording.against.as_deref(), Some("One more thing to run."));
+
+        let text = "Cache is slow. **Pick: Redis, one key. OK to ship it tonight?**";
+        let wording = Wording::of(text, &mut redis(None), Some("1"));
+        assert_eq!(
+            wording.context.as_deref(),
+            Some("**OK to ship it tonight?**")
+        );
+    }
 }
