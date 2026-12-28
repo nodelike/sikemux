@@ -1026,51 +1026,45 @@ pub(crate) fn external_waits(
     state
         .triggers
         .iter()
-        .filter(|trigger| {
-            !trigger.rests() && !trigger.wait_chaser && !trigger.after_push()
-        })
+        .filter(|trigger| !trigger.rests() && !trigger.wait_chaser && !trigger.after_push())
         .filter_map(|trigger| {
             let belongs_to_folder = trigger.project_folder() == Some(folder)
                 || project_agents.contains(&trigger.agent_id);
             let barrier_card = belongs_to_folder
                 .then(|| barrier_trigger_cards.get(&trigger.id).copied())
                 .flatten();
-            let (bound_card_id, bound_agent_id) =
-                if let Some(watch) = trigger.external_request.as_ref() {
-                    let in_folder = match watch.work_project.as_deref() {
-                        Some(proj) => proj == folder,
-                        None => {
-                            !trigger.is_project_scoped()
-                                && project_agents.contains(&trigger.agent_id)
-                        }
-                    };
-                    if !in_folder && barrier_card.is_none() {
-                        return None;
+            let (bound_card_id, bound_agent_id) = if let Some(watch) =
+                trigger.external_request.as_ref()
+            {
+                let in_folder = match watch.work_project.as_deref() {
+                    Some(proj) => proj == folder,
+                    None => {
+                        !trigger.is_project_scoped() && project_agents.contains(&trigger.agent_id)
                     }
-                    let agent =
-                        (!trigger.agent_id.trim().is_empty()).then(|| trigger.agent_id.clone());
-                    (barrier_card.or(watch.work_id), agent)
-                } else if let Some(bcard) = barrier_card {
-                    let agent =
-                        (!trigger.agent_id.trim().is_empty()).then(|| trigger.agent_id.clone());
-                    (Some(bcard), agent)
-                } else if trigger.board.is_some() {
-                    return None;
-                } else if let Some(wid) = trigger.work_id {
-                    if trigger.work_project.as_deref() != Some(folder)
-                        || !open_finite_cards.contains(&wid)
-                    {
-                        return None;
-                    }
-                    let agent =
-                        (!trigger.agent_id.trim().is_empty()).then(|| trigger.agent_id.clone());
-                    (Some(wid), agent)
-                } else if !trigger.is_project_scoped() && project_agents.contains(&trigger.agent_id)
-                {
-                    (None, Some(trigger.agent_id.clone()))
-                } else {
-                    return None;
                 };
+                if !in_folder && barrier_card.is_none() {
+                    return None;
+                }
+                let agent = (!trigger.agent_id.trim().is_empty()).then(|| trigger.agent_id.clone());
+                (barrier_card.or(watch.work_id), agent)
+            } else if let Some(bcard) = barrier_card {
+                let agent = (!trigger.agent_id.trim().is_empty()).then(|| trigger.agent_id.clone());
+                (Some(bcard), agent)
+            } else if trigger.board.is_some() {
+                return None;
+            } else if let Some(wid) = trigger.work_id {
+                if trigger.work_project.as_deref() != Some(folder)
+                    || !open_finite_cards.contains(&wid)
+                {
+                    return None;
+                }
+                let agent = (!trigger.agent_id.trim().is_empty()).then(|| trigger.agent_id.clone());
+                (Some(wid), agent)
+            } else if !trigger.is_project_scoped() && project_agents.contains(&trigger.agent_id) {
+                (None, Some(trigger.agent_id.clone()))
+            } else {
+                return None;
+            };
 
             let is_non_chief_or_finite_card =
                 bound_card_id.is_some() || !chiefs.contains(&trigger.agent_id);
