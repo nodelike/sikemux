@@ -22,6 +22,7 @@ use sikemux_view::chat::{
 use sikemux_view::turn::{Remedy, TurnPhase, TurnState, TurnStep, TurnWaitKind};
 use sikemux_wire::protocol::AgentStatus;
 
+use super::team_thread::SessionMark;
 use super::Chat;
 use crate::accounts::Then;
 use crate::agents::rows::AgentRow;
@@ -50,6 +51,8 @@ pub struct Activity {
     taken: Option<TurnStep>,
     /// The chat's agent as the pane last drew it, whose face the line wears.
     agent: Option<AgentRow>,
+    /// The mark of a team thread's session, which is no agent of the rail.
+    session: Option<SessionMark>,
     /// The running turn's work is headed by its own line in the rows, which says what the
     /// agent is doing in this line's place.
     headed: bool,
@@ -241,6 +244,7 @@ impl Activity {
             turn: None,
             taken: None,
             agent: None,
+            session: None,
             headed: false,
             said: Said::new(),
         }
@@ -277,6 +281,16 @@ impl Activity {
         }
     }
 
+    /// Wears the mark of a team thread's session; answers whether it changed.
+    pub(super) fn wear_session(&mut self, mark: SessionMark, cx: &mut Context<Self>) -> bool {
+        let changed = self.session.as_ref() != Some(&mark);
+        if changed {
+            self.session = Some(mark);
+            cx.notify();
+        }
+        changed
+    }
+
     pub fn set_turn(&mut self, turn: Option<&TurnState>, cx: &mut Context<Self>) {
         if self.turn.as_ref() != turn {
             self.turn = turn.cloned();
@@ -286,9 +300,10 @@ impl Activity {
     }
 
     fn mark(&self, cx: &App) -> AnyElement {
-        match &self.agent {
-            Some(agent) => agent.mark(21., cx),
-            None => ui::mark(&self.provider, 21., cx).into_any_element(),
+        match (&self.agent, &self.session) {
+            (Some(agent), _) => agent.mark(21., cx),
+            (None, Some(session)) => session.draw(&self.provider, 21., cx),
+            (None, None) => ui::mark(&self.provider, 21., cx).into_any_element(),
         }
     }
 

@@ -17,6 +17,8 @@ use sikemux_calls::peer_a2a::{A2AThreadControlParams, A2AThreadReplyParams, A2AT
 use sikemux_view::calls::PersonCall;
 use sikemux_view::peer_a2a::{A2AThreadAction, A2AThreadState, A2AThreadSummary};
 use sikemux_view::teammates::Teammate;
+use sikemux_view::workspace::AgentFace;
+use sikemux_wire::protocol::AgentGroup;
 
 use super::composer::{Act, Composer};
 use super::questions::{questions, Question};
@@ -45,6 +47,54 @@ pub(crate) struct Open {
 impl Open {
     pub(crate) fn session(&self) -> Option<&str> {
         self.session.as_deref()
+    }
+}
+
+/// The mark a team thread's session wears, as an agent of the rail wears its own.
+#[derive(Clone, PartialEq)]
+pub(crate) struct SessionMark {
+    id: String,
+    provider: Option<String>,
+    face: Option<AgentFace>,
+    group: AgentGroup,
+}
+
+impl SessionMark {
+    /// Its face, or the mark of its CLI, `cli` while the session rests, `size` across.
+    pub(crate) fn draw(&self, cli: &str, size: f32, cx: &App) -> AnyElement {
+        let provider = self.provider.as_deref().unwrap_or(cli);
+        ui::agent_mark(&self.id, provider, self.face.as_ref(), self.group, size, cx)
+    }
+}
+
+/// The mark of agent `id` when it is a team thread's session.
+pub(crate) fn session_mark(bench: &Workbench, id: &str, cx: &App) -> Option<SessionMark> {
+    let thread =
+        (threads(bench).iter()).find(|thread| thread.session_agent_id.as_deref() == Some(id))?;
+    Some(SessionMark {
+        id: id.to_owned(),
+        provider: thread.session_provider.clone(),
+        face: thread.session_face.clone(),
+        group: match standing(bench, thread, cx) {
+            Standing::NeedsYou => AgentGroup::Blocked,
+            Standing::Running => AgentGroup::Working,
+            Standing::Waiting | Standing::Paused | Standing::Done => AgentGroup::Idle,
+        },
+    })
+}
+
+/// Puts each open team thread's mark on its session's chat, drawing again those that changed.
+pub(crate) fn mark_sessions(bench: &Workbench, cx: &mut Context<Workbench>) {
+    for session in bench.chats.team.values().filter_map(Open::session) {
+        let (Some(chat), Some(mark)) = (
+            bench.chats.open.get(session),
+            session_mark(bench, session, cx),
+        ) else {
+            continue;
+        };
+        if (chat.activity_line).update(cx, |line, cx| line.wear_session(mark, cx)) {
+            bench.redraw_chat(session, cx);
+        }
     }
 }
 
@@ -308,8 +358,9 @@ pub(crate) fn open(
                 send(bench, &sends, window, cx);
             }
         });
-        let provider =
-            (bench.agent_by_id(desk)).map_or_else(|| "claude".into(), |row| row.provider);
+        let provider = (thread(bench, id).and_then(|thread| thread.session_provider.clone()))
+            .or_else(|| Some(bench.agent_by_id(desk)?.provider))
+            .unwrap_or_else(|| "claude".into());
         bench.chats.team.insert(
             id.to_owned(),
             Open {
@@ -321,18 +372,28 @@ pub(crate) fn open(
         );
     }
     hold_session(bench, id, cx);
+    mark_sessions(bench, cx);
     bench.put_on_desk(desk, DeskItem::TeamThread(id.to_owned()), true, cx);
     bench.parts.redraw_stage(cx);
 }
 
 /// Keeps the live session of open team thread `id` attached so its turns stream in.
 fn hold_session(bench: &mut Workbench, id: &str, cx: &mut Context<Workbench>) {
-    let live = thread(bench, id)
+    let (live, runs) = thread(bench, id)
         .filter(|thread| !thread.session_evicted)
-        .and_then(|thread| thread.session_agent_id.clone());
+        .map(|thread| {
+            (
+                thread.session_agent_id.clone(),
+                thread.session_provider.clone(),
+            )
+        })
+        .unwrap_or_default();
     let Some(open) = bench.chats.team.get_mut(id) else {
         return;
     };
+    if let Some(runs) = runs {
+        open.provider = runs;
+    }
     if open.session == live
         && live
             .as_ref()
@@ -391,6 +452,7 @@ pub(crate) fn threads_changed(bench: &mut Workbench, cx: &mut Context<Workbench>
     for id in open {
         hold_session(bench, &id, cx);
     }
+    mark_sessions(bench, cx);
 }
 
 /// Lets go of the open team threads no desk holds any more.

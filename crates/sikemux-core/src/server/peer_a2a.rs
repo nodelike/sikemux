@@ -2502,8 +2502,9 @@ fn summarize_thread(
         .flatten();
     let agent_id = validated_isolated_agent_id(record);
     let running = core.chats().at_work(&agent_id);
-    let live = core.chats().get(&agent_id).is_some();
-    let session_evicted = record.session_agent_id.is_some() && !live;
+    let session_provider =
+        (core.chats().get(&agent_id)).map(|session| session.provider().to_owned());
+    let session_evicted = record.session_agent_id.is_some() && session_provider.is_none();
     let (spend_usd, _) = swarm_safety::a2a_spend_snapshot(core, &record.thread_id);
     let spend_usd_cents = (spend_usd.max(0.0) * 100.0).round() as u32;
     A2AThreadSummary {
@@ -2528,6 +2529,8 @@ fn summarize_thread(
             .as_deref()
             .filter(|id| id.starts_with("a2a-"))
             .map(str::to_owned),
+        session_face: core.faces().of_closed(&agent_id),
+        session_provider,
         running,
         session_evicted,
         spend_usd_cents: spend_usd_cents.into(),
