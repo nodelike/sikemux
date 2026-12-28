@@ -844,9 +844,23 @@ fn should_stretch(wakes: &[CandidateWake]) -> bool {
     }
 }
 
-fn causal_v(rows: &[Row], from: usize, to: usize, running_v: Option<u64>, now: Option<u64>) -> u64 {
+fn causal_v(
+    rows: &[Row],
+    from: usize,
+    to: usize,
+    end_run_start: usize,
+    running_v: Option<u64>,
+    now: Option<u64>,
+) -> u64 {
     let is_tail = to + 1 == rows.len();
-    let read_end = (to + 1).min(rows.len().saturating_sub(1));
+    let self_ended = rows
+        .iter()
+        .take(to + 1)
+        .skip(end_run_start)
+        .any(|row| row.finished || row.stopped);
+    let missing_end = rows.get(to).is_some_and(|row| row.msg.ended_at.is_none());
+    let reads_next = !is_tail && (!self_ended || missing_end);
+    let read_end = if reads_next { to + 1 } else { to };
     (rows.iter().take(read_end + 1).skip(from.saturating_sub(1)))
         .map(|row| row.v)
         .chain(running_v.filter(|_| is_tail))
@@ -892,7 +906,7 @@ fn settle_live_run(
         let turn = settled
             .then(|| work_fold_live_segment(rows, seg_start, seg_end, start))
             .flatten();
-        let read_from = causal_v(rows, seg_start, seg_end, running_v, now);
+        let read_from = causal_v(rows, seg_start, seg_end, seg_start, running_v, now);
         settle_single_run(
             rows,
             seg_start,
@@ -939,7 +953,7 @@ fn settle_settled_run(
     now: Option<u64>,
     touched: &mut Vec<usize>,
 ) {
-    let read_from = causal_v(rows, start, end, running_v, now);
+    let read_from = causal_v(rows, start, end, start, running_v, now);
     let meta = answer_meta(rows, start, end);
     let parts = turn_parts(rows, start, end);
     let wrote = closes_with_writing(&parts);
@@ -1086,7 +1100,14 @@ fn flush_stretch(
         replied,
         wakes: work_wakes,
     };
-    let read_from = causal_v(rows, stretch_start, last.full_asst_end, running_v, now);
+    let read_from = causal_v(
+        rows,
+        stretch_start,
+        last.full_asst_end,
+        last.asst_start,
+        running_v,
+        now,
+    );
 
     for wake in wakes {
         for (index, row) in rows
@@ -1146,7 +1167,14 @@ fn flush_stretch(
         if wake.asst_end < wake.full_asst_end {
             let tail = split_at_text(rows, wake.asst_end + 1, wake.full_asst_end);
             let meta = answer_meta(rows, wake.asst_start, wake.full_asst_end);
-            let tail_v = causal_v(rows, wake.asst_start, wake.full_asst_end, running_v, now);
+            let tail_v = causal_v(
+                rows,
+                wake.asst_start,
+                wake.full_asst_end,
+                wake.asst_start,
+                running_v,
+                now,
+            );
             settle_settled_segments(rows, &tail, wake.asst_start, tail_v, Some(meta), touched);
         }
     }
