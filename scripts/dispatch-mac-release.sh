@@ -224,7 +224,7 @@ dispatch_and_wait() {
             echo "::error::Refusing unsafe path in $asset_name" >&2
             return 1
           fi
-          rm -rf "$OUT_DIR/$target_dir"
+          rm -rf "${OUT_DIR:?}/${target_dir:?}"
           mkdir -p "$OUT_DIR/$target_dir"
           tar -xf "$tmp_tar" -C "$OUT_DIR/$target_dir"
           rm -f "$tmp_tar"
