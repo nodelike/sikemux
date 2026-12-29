@@ -2481,8 +2481,8 @@ fn resolve_page_share_access(
                 return None;
             }
             let orgs = server.account.orgs()?;
-            if orgs.len() == 1 {
-                raw_org_id_for_server(server, &orgs[0].id)
+            if let [only] = orgs.as_slice() {
+                raw_org_id_for_server(server, &only.id)
             } else {
                 None
             }

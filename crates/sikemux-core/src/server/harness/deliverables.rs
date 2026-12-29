@@ -234,8 +234,8 @@ fn deliverable_share_access(
 
     if boundary_org.is_none() && !server.is_cloud() {
         if let Some(orgs) = server.account.orgs() {
-            if orgs.len() == 1 {
-                record_org(&mut boundary_org, orgs[0].id.clone())?;
+            if let [only] = orgs.as_slice() {
+                record_org(&mut boundary_org, only.id.clone())?;
             }
         }
     }
