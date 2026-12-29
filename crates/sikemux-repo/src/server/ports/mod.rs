@@ -266,6 +266,21 @@ pub fn listening_now(_core: &Core) -> Vec<ListeningPort> {
     Vec::new()
 }
 
+/// TCP ports bound directly by this Sikemux core process (tool endpoint, proxies, remote
+/// listener, etc.) so OS sandbox containment never exposes core-owned sockets.
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub fn own_ports() -> HashSet<u16> {
+    system::listeners(&[std::process::id()])
+        .into_iter()
+        .map(|listener| listener.port)
+        .collect()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+pub fn own_ports() -> HashSet<u16> {
+    HashSet::new()
+}
+
 /// Looks again and tells clients when what listens changed.
 fn look(core: &Core) -> Vec<ListeningPort> {
     let found = listening_now(core);

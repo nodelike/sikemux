@@ -2308,11 +2308,21 @@ async fn process_read(core: &Core, request: &HarnessRequest) -> Result<Value, St
             json!({ "output": "", "cursor": 0, "end": 0, "hasMore": false, "truncated": false }),
         ));
     };
-    Ok(with_fields(
+    let page = read_output(core, pty_id, query).await?;
+    let output_text = String::from_utf8_lossy(&page.bytes).into_owned();
+    let mut fields = page_fields(page);
+    if let Some(hint) = loopback_eperm_note_for_output(
         core,
-        &run,
-        page_fields(read_output(core, pty_id, query).await?),
-    ))
+        &run.project,
+        run.agent_id.as_deref(),
+        pty_id,
+        &output_text,
+    )
+    .await
+    {
+        set_param(&mut fields, "note", hint.into());
+    }
+    Ok(with_fields(core, &run, fields))
 }
 
 /// Reads a terminal the person let this agent read, its last lines unless asked for others.

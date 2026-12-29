@@ -7,6 +7,7 @@ use crate::server::changed::ChangedCore;
 use crate::server::changed::What;
 use crate::server::chat_state::ChatParts;
 use crate::server::parts::Parts;
+use crate::server::repo_state::RepoParts;
 use crate::server::serving::{ServeCore, ServeParts};
 use crate::server::workspace_state::WorkspaceCore;
 use crate::server::workspace_state::WorkspaceParts;
@@ -1384,7 +1385,7 @@ pub(crate) async fn spawn(
 
     // Resolve Layer 3 containment (OS sandbox + taint-coupled loopback EgressProxy).
     // Zero overhead when containment is inactive (standard untainted workflow).
-    let (egress_grant, sandbox_policy) =
+    let (egress_grant, sandbox_policy, workspace_loopback_allowed) =
         prepare_containment(&core, target.as_mut(), model_grant.is_some()).await?;
 
     blocking(move || {
@@ -1424,7 +1425,22 @@ pub(crate) async fn spawn(
             }
         };
         if let Some(policy) = sandbox_policy.as_ref() {
-            apply_sandbox_to_command(&mut prepared.command, policy)?;
+            let enforced = apply_sandbox_to_command(&mut prepared.command, policy)?;
+            if enforced {
+                prepared.owner.loopback_containment = match &policy.network {
+                    sikemux_sandbox::NetworkPolicy::LoopbackProxyOnly { .. } => {
+                        if workspace_loopback_allowed {
+                            Some(super::prepare::LoopbackContainment::LoopbackProxyOnly)
+                        } else {
+                            Some(super::prepare::LoopbackContainment::LoopbackProxyOnlyStrict)
+                        }
+                    }
+                    sikemux_sandbox::NetworkPolicy::DenyAll => {
+                        Some(super::prepare::LoopbackContainment::DenyAll)
+                    }
+                    sikemux_sandbox::NetworkPolicy::Unrestricted => None,
+                };
+            }
         }
         prepared.owner.started_by = started_by;
         prepared.model_grant =
@@ -1440,27 +1456,41 @@ async fn prepare_containment(
     core: &Arc<Core>,
     target: &mut SpawnTarget,
     has_model_proxy: bool,
-) -> CoreResult<(Option<EgressGrant>, Option<sikemux_sandbox::SandboxPolicy>)> {
-    let (agent_id, cwd) = match target {
-        SpawnTarget::Task { request } => (request.agent_id.clone(), PathBuf::from(&request.cwd)),
+) -> CoreResult<(
+    Option<EgressGrant>,
+    Option<sikemux_sandbox::SandboxPolicy>,
+    bool,
+)> {
+    let (agent_id, project_dir, cwd) = match target {
+        SpawnTarget::Task { request } => (
+            request.agent_id.clone(),
+            PathBuf::from(&request.project),
+            PathBuf::from(&request.cwd),
+        ),
         SpawnTarget::Terminal(spawn) => {
             let agent = spawn
                 .context
                 .as_ref()
                 .and_then(|c| c.agent_id.clone())
                 .filter(|id| !id.is_empty());
+            let project = spawn
+                .context
+                .as_ref()
+                .and_then(|c| c.project.as_deref())
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from);
             let dir = spawn
                 .cwd
                 .as_deref()
-                .or_else(|| spawn.context.as_ref().and_then(|c| c.project.as_deref()))
                 .filter(|p| !p.is_empty())
                 .map(PathBuf::from)
+                .or_else(|| project.clone())
                 .unwrap_or_default();
-            (agent, dir)
+            (agent, project.unwrap_or_else(|| dir.clone()), dir)
         }
     };
     let Some(agent_id) = agent_id else {
-        return Ok((None, None));
+        return Ok((None, None, false));
     };
 
     let org_policy = super::yolo_policy::resolve_for_cwd(core, &cwd)
@@ -1469,8 +1499,12 @@ async fn prepare_containment(
     let taint = core.space().taint().state(&agent_id);
     let env_override = std::env::var("SIKEMUX_SANDBOX").ok();
     let Some(mode) = desired_sandbox_mode(&org_policy, &taint, env_override.as_deref()) else {
-        return Ok((None, None));
+        return Ok((None, None, false));
     };
+
+    let workspace_loopback_allowed = mode == sikemux_sandbox::SandboxMode::WorkspaceWrite
+        && taint.external_chat.is_none()
+        && !project_dir.as_os_str().is_empty();
 
     let (grant, network) = if org_policy.egress_mode == sikemux_drivers::policy::EgressMode::Offline
     {
@@ -1481,7 +1515,32 @@ async fn prepare_containment(
             .issue_grant(core, &agent_id, cwd.clone())
             .await
             .map_err(|err| CoreError::from(format!("failed to start EgressProxy: {err}")))?;
-        let env_vars = grant.env_vars(has_model_proxy);
+        let workspace_ports = if workspace_loopback_allowed {
+            let core_for_ports = core.clone();
+            let project_for_ports = project_dir.clone();
+            let cwd_for_ports = cwd.clone();
+            let agent_for_ports = agent_id.clone();
+            blocking(move || {
+                Ok(workspace_loopback_ports(
+                    &core_for_ports,
+                    &project_for_ports,
+                    &cwd_for_ports,
+                    &agent_for_ports,
+                ))
+            })
+            .await
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        // On macOS, Seatbelt enforces exact per-port loopback rules at the kernel level, so
+        // setting NO_PROXY for loopback lets proxy-aware HTTP clients reach allowed workspace
+        // ports while every unallowed localhost port still fails closed with EPERM.
+        let allow_loopback_no_proxy = has_model_proxy
+            || (cfg!(target_os = "macos")
+                && !workspace_ports.is_empty()
+                && sikemux_sandbox::probe_capability().network_enforced);
+        let env_vars = grant.env_vars(allow_loopback_no_proxy);
         match target {
             SpawnTarget::Task { request } => {
                 for (k, v) in env_vars {
@@ -1500,6 +1559,7 @@ async fn prepare_containment(
                 allowed_ports.push(model_port);
             }
         }
+        allowed_ports.extend(workspace_ports);
         (
             Some(grant),
             sikemux_sandbox::NetworkPolicy::LoopbackProxyOnly { allowed_ports },
@@ -1568,7 +1628,7 @@ async fn prepare_containment(
         }
     }
 
-    Ok((grant, Some(policy)))
+    Ok((grant, Some(policy), workspace_loopback_allowed))
 }
 
 struct SandboxShotsHome {
@@ -1690,13 +1750,94 @@ pub(crate) fn desired_sandbox_mode(
     }
 }
 
+/// Loopback ports owned by this checkout's own managed processes or its core-reserved
+/// worktree port block, never host services, Sikemux core listeners, or `sikemux.json` ports.
+fn workspace_loopback_ports(
+    core: &Core,
+    project_dir: &Path,
+    cwd: &Path,
+    agent_id: &str,
+) -> Vec<u16> {
+    let target_project = sikemux_process::files::real_path(project_dir)
+        .unwrap_or_else(|_| project_dir.to_path_buf());
+    let core_ports = super::ports::own_ports();
+    let listeners = super::ports::listening_now(core);
+    let mut allowed = Vec::new();
+    let mut owned_task_ports = std::collections::HashSet::new();
+
+    for listener in listeners {
+        if listener.port == 0 || listener.port == 53 || core_ports.contains(&listener.port) {
+            continue;
+        }
+        let reachable_on_loopback = listener
+            .address
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified());
+        if !reachable_on_loopback {
+            continue;
+        }
+        let super::ports::PortOwner::Task {
+            agent_id: owner_agent,
+            ..
+        } = &listener.owner
+        else {
+            continue;
+        };
+        if owner_agent
+            .as_deref()
+            .is_some_and(|owner| owner != agent_id)
+        {
+            continue;
+        }
+        let Some(listener_project) = listener.project.as_deref() else {
+            continue;
+        };
+        let listener_real = sikemux_process::files::real_path(listener_project)
+            .unwrap_or_else(|_| PathBuf::from(listener_project));
+        if listener_real != target_project {
+            continue;
+        }
+        owned_task_ports.insert(listener.port);
+        allowed.push(listener.port);
+    }
+
+    // Isolated worktree checkouts get a core-reserved 10-port block (lazily reserved via
+    // `checkout::here`); admit unheld ports in that block so sibling processes started in any
+    // order can bind and connect immediately.
+    let checkout_first_port = (!cwd.as_os_str().is_empty())
+        .then(|| super::ports::checkout::here(core, cwd).and_then(|here| here.first_port))
+        .flatten()
+        .or_else(|| {
+            core.ports()
+                .blocks
+                .of(&target_project)
+                .or_else(|| core.ports().blocks.of(project_dir))
+                .map(|held| held.first_port)
+        });
+    if let Some(first_port) = checkout_first_port {
+        let end = first_port.saturating_add(super::ports::blocks::BLOCK);
+        for port in first_port..end {
+            if port == 0 || port == 53 || core_ports.contains(&port) {
+                continue;
+            }
+            if owned_task_ports.contains(&port) || !super::ports::in_use(port) {
+                allowed.push(port);
+            }
+        }
+    }
+
+    allowed.sort_unstable();
+    allowed.dedup();
+    allowed
+}
+
 fn apply_sandbox_to_command(
     command: &mut portable_pty::CommandBuilder,
     policy: &sikemux_sandbox::SandboxPolicy,
-) -> CoreResult<()> {
+) -> CoreResult<bool> {
     let argv = command.get_argv();
     let Some((program, args)) = argv.split_first() else {
-        return Ok(());
+        return Ok(false);
     };
     let mut spec = sikemux_sandbox::CommandSpec::new(program.clone());
     spec.args = args.to_vec();
@@ -1704,7 +1845,7 @@ fn apply_sandbox_to_command(
     let wrapped = sikemux_sandbox::wrap_command(policy, spec)
         .map_err(|err| CoreError::from(err.to_string()))?;
     if !wrapped.enforced {
-        return Ok(());
+        return Ok(false);
     }
     let mut rebuilt = portable_pty::CommandBuilder::new(&wrapped.program);
     rebuilt.args(&wrapped.args);
@@ -1738,7 +1879,7 @@ fn apply_sandbox_to_command(
         }
     }
     *command = rebuilt;
-    Ok(())
+    Ok(true)
 }
 
 /// Returns true when a `MAKEFLAGS`/`CARGO_MAKEFLAGS` value points at a GNU make FIFO jobserver
