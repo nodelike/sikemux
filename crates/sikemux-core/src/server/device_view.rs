@@ -653,6 +653,9 @@ impl DeviceViewCore for Core {
     }
 
     fn send_device_view(&self, client: &ClientConn) {
+        if client.is_closed() {
+            return;
+        }
         let fronted = layout::fronted(self);
         let fronted_id = client.peer.device_id().filter(|id| fronted.contains(id));
         let wants_load = self.client_wants_load(client);

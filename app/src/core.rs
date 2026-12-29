@@ -171,20 +171,29 @@ async fn run(
                 }
                 let client = Arc::new(client);
                 let _ = updates.send(Update::Connected(client.hello().build.version.clone()));
-                {
+                struct AbortOnDrop(tokio::task::JoinHandle<()>);
+                impl Drop for AbortOnDrop {
+                    fn drop(&mut self) {
+                        self.0.abort();
+                    }
+                }
+                let watch_view_task = {
                     let client = client.clone();
                     let handing_over = handing_over.clone();
                     let stopping = stopping.clone();
                     let updates = updates.clone();
-                    sikemux_base::runtime::spawn_task(async move {
-                        if let Err(error) = client.ask(ask::WatchView).await {
-                            if !expected_disconnect(&handing_over, &stopping) {
-                                eprintln!("sikemux: WatchView failed: {error}");
-                                let _ = updates.send(Update::Lost(error.to_string()));
+                    AbortOnDrop(sikemux_base::runtime::spawn_task(async move {
+                        match client.ask(ask::WatchView).await {
+                            Ok(()) | Err(ClientError::Disconnected) => {}
+                            Err(error) => {
+                                if !expected_disconnect(&handing_over, &stopping) {
+                                    eprintln!("sikemux: WatchView failed: {error}");
+                                    let _ = updates.send(Update::Lost(error.to_string()));
+                                }
                             }
                         }
-                    });
-                }
+                    }))
+                };
                 let mut remote_on: Option<bool> = None;
                 let (remote_init_tx, remote_init_rx) =
                     mpsc::unbounded_channel::<sikemux_wire::protocol::RemoteStatus>();
@@ -741,6 +750,7 @@ async fn run(
                         },
                     }
                 }
+                drop(watch_view_task);
                 if stopping.load(Ordering::Acquire) {
                     let _ = updates.send(Update::Stopped);
                     if matches!(

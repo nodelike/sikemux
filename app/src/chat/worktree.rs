@@ -13,7 +13,7 @@ use sikemux_calls::worktree::MadeAgentWorktree;
 use sikemux_view::workspace::ProjectInfo;
 
 use super::{Chat, ComposeStage};
-use crate::core::ChatAsk;
+use crate::core::{CallError, ChatAsk};
 use crate::workbench::Workbench;
 use crate::worktrees::switch::{Flip, Switch};
 
@@ -97,7 +97,7 @@ impl Workbench {
             sends: false,
         };
         composing.clear_refusal();
-        let made = (self.chat_target(agent)).request_typed::<call::CreateAgentWorktree>(
+        let made = (self.chat_target(agent)).try_request_typed::<call::CreateAgentWorktree>(
             AgentWorktreeParams {
                 agent_id: agent.to_owned(),
                 message,
@@ -119,7 +119,7 @@ impl Workbench {
     fn worktree_made(
         &mut self,
         agent: &str,
-        made: Result<MadeAgentWorktree, String>,
+        made: Result<MadeAgentWorktree, CallError>,
         cx: &mut Context<Self>,
     ) {
         let Some(composing) = self
@@ -131,20 +131,29 @@ impl Workbench {
             return;
         };
         let refused = match &made {
-            Err(error) => Some(t!("Could not create a worktree: {error}", error = error)),
+            Err(error) => Some((
+                t!(
+                    "Could not create a worktree: {error}",
+                    error = error.message
+                ),
+                error.gone,
+            )),
             Ok(made) => made.setup_error.as_ref().map(|error| {
                 let path = made.worktree.path.display();
-                t!(
-                    "{error}. The worktree is kept at {path}; send again to start there.",
-                    error = error,
-                    path = path
+                (
+                    t!(
+                        "{error}. The worktree is kept at {path}; send again to start there.",
+                        error = error,
+                        path = path
+                    ),
+                    false,
                 )
             }),
         };
         match refused {
-            Some(refused) => {
+            Some((refused, transient)) => {
                 composing.stage = ComposeStage::Writing;
-                composing.set_refusal(refused, false);
+                composing.set_refusal(refused, transient);
             }
             None => {
                 composing.stage = ComposeStage::Worktree {

@@ -445,6 +445,8 @@ pub fn cut_snapshot(
     check_safe_root(source)?;
     let canonical =
         sikemux_process::files::real_path(source).unwrap_or_else(|_| source.to_path_buf());
+    let lock = super::path_lock(&canonical);
+    let _guard = sikemux_process::sync::Locked::locked(&*lock);
     let folder = worktrees_folder(&canonical);
     let label = slug(
         branch_hint
@@ -456,24 +458,31 @@ pub fn cut_snapshot(
     } else {
         label
     };
+    fs::create_dir_all(&folder).map_err(|error| {
+        format!(
+            "could not create snapshot parent folder {}: {error}",
+            folder.display()
+        )
+    })?;
     let (branch, path) = (1..=NAME_TRIES)
-        .map(|index| {
+        .find_map(|index| {
             let name = if index == 1 {
                 base_name.clone()
             } else {
                 format!("{base_name}-{index}")
             };
-            (format!("snapshot/{name}"), folder.join(&name))
+            let candidate = folder.join(&name);
+            match fs::create_dir(&candidate) {
+                Ok(()) => Some(Ok((format!("snapshot/{name}"), candidate))),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(error) => Some(Err(format!(
+                    "could not create snapshot folder {}: {error}",
+                    candidate.display()
+                ))),
+            }
         })
-        .find(|(_, path)| !path.exists())
+        .transpose()?
         .ok_or_else(|| format!("every snapshot folder name for {base_name} is taken"))?;
-
-    fs::create_dir_all(&path).map_err(|error| {
-        format!(
-            "could not create snapshot folder {}: {error}",
-            path.display()
-        )
-    })?;
 
     let cow_supported = cow::probe_cow(&canonical, &path);
     let empty = BTreeSet::new();
@@ -510,7 +519,10 @@ pub fn cut_snapshot(
         skipped_assets: scanned.skipped_assets,
     };
     let start_sha = baseline_digest(&meta.baseline);
-    save_meta(&path, &meta)?;
+    if let Err(error) = save_meta(&path, &meta) {
+        let _ = fs::remove_dir_all(&path);
+        return Err(error);
+    }
 
     let rel_cwd = if cwd.starts_with(&canonical) {
         inside(cwd, &canonical)
@@ -1009,5 +1021,55 @@ mod tests {
         let root = folder_holding_a_repo_with_a_big_ignored_build();
         let files = scan_tree(root.path()).unwrap();
         assert_eq!(files.keys().collect::<Vec<_>>(), ["notes.md"]);
+    }
+
+    #[test]
+    fn concurrent_cut_snapshots_reserve_unique_folders_without_collision() {
+        let parent = tempfile::tempdir().unwrap();
+        let source = parent.path().join("workspace");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("brief.md"), "hello\n").unwrap();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let source = source.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    cut_snapshot(&source, &source, "feat/same-hint")
+                })
+            })
+            .collect();
+
+        let mut results: Vec<(String, PathBuf)> = handles
+            .into_iter()
+            .map(|handle| {
+                let (tree, cwd) = handle
+                    .join()
+                    .unwrap()
+                    .expect("concurrent cut_snapshot must succeed");
+                assert_eq!(cwd, tree.path);
+                assert_eq!(
+                    fs::read_to_string(tree.path.join("brief.md")).unwrap(),
+                    "hello\n"
+                );
+                (tree.branch, tree.path)
+            })
+            .collect();
+        results.sort_by(|a, b| a.0.cmp(&b.0));
+        let branches: Vec<&str> = results.iter().map(|(b, _)| b.as_str()).collect();
+        assert_eq!(
+            branches,
+            vec![
+                "snapshot/same-hint",
+                "snapshot/same-hint-2",
+                "snapshot/same-hint-3",
+                "snapshot/same-hint-4",
+            ]
+        );
+        let unique_paths: std::collections::HashSet<&PathBuf> =
+            results.iter().map(|(_, p)| p).collect();
+        assert_eq!(unique_paths.len(), 4);
     }
 }

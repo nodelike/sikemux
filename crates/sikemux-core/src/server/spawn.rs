@@ -67,10 +67,15 @@ const UNPROVED_SETUP: &str = " This project's setup is not proved on a fresh che
 const REPORTS: &str = " When its turn fails, stops or asks something, or its land is sent back, you hear at once. A turn that finished calmly with its work landed, or a land that went in, comes as one line and wakes you promptly once that worker is idle (or rides on your next turn if you are busy). A turn that ends on something set to wake it sends nothing.";
 const REPORTS_NON_GIT: &str = " When its turn fails, stops or asks something, you hear at once. A turn that finished calmly comes as one line and wakes you promptly once that worker is idle (or rides on your next turn if you are busy). A turn that ends on something set to wake it sends nothing.";
 
+type SessionLocks = HashMap<(String, String), Arc<Mutex<()>>>;
+
 #[derive(Default)]
 pub(crate) struct Spawning {
     /// Serializes spawns so concurrent callers cannot both claim the last cap slot.
     one_at_a_time: Mutex<()>,
+    /// Per-session lock serializing concurrent `resume` requests for the same closed session
+    /// across `saved::open_now`, pruned worktree restoration, and registration.
+    resuming: Mutex<SessionLocks>,
     /// Terminal agents being opened now, counted against caps before they run.
     opening: Mutex<HashSet<String>>,
     /// Session-file start offset of each terminal worker's last reported turn so redraws
@@ -81,6 +86,16 @@ pub(crate) struct Spawning {
 impl Spawning {
     fn one_at_a_time(&self) -> std::sync::MutexGuard<'_, ()> {
         self.one_at_a_time.locked()
+    }
+
+    fn resume_lock(&self, cli: &str, session_id: &str) -> Arc<Mutex<()>> {
+        let mut map = self.resuming.locked();
+        if map.len() >= 1024 {
+            map.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        map.entry((cli.to_owned(), session_id.to_owned()))
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     fn opening(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {

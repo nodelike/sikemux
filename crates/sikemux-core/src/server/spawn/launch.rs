@@ -419,6 +419,14 @@ pub(super) fn start(
     if repo.is_some() && resume.is_some() {
         return Err("resume reopens a session where it ran; leave repo out".into());
     }
+    let resume_lock = resume.map(|saved| {
+        core.harness()
+            .spawning
+            .resume_lock(&saved.cli, &saved.session_id)
+    });
+    let _resume_guard = resume_lock
+        .as_ref()
+        .map(|lock| sikemux_process::sync::Locked::locked(&**lock));
     if let Some((agent_id, name)) =
         resume.and_then(|saved| saved::open_now(core, &saved.cli, &saved.session_id))
     {
@@ -573,6 +581,7 @@ pub(super) fn start(
             error.to_string()
         })?;
     drop(one_at_a_time);
+    drop(_resume_guard);
     if let Some(tree) = &checkout.0 {
         let owner_project_id = project_info
             .as_ref()

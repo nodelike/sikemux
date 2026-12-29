@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use super::{default_remote, git_ok, open_repo, run_blocking};
 
@@ -236,38 +236,115 @@ pub fn fast_repo_default_branch(repo_path: &Path) -> Option<String> {
     None
 }
 
-/// The earliest root commit of the repository at `path`, shared across clones regardless of
-/// remote URL spelling.
-pub fn root_commit(path: &str) -> Option<String> {
-    let repo = git2::Repository::discover(path).ok()?;
-    let head_commit = repo.head().ok()?.peel_to_commit().ok()?;
-    if head_commit.parent_count() == 0 {
-        return Some(head_commit.id().to_string());
-    }
-    let common_dir = repo.commondir().to_path_buf();
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, git2::Oid>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(known) = cache.lock() {
-        if let Some(&oid) = known.get(&common_dir) {
-            if repo.find_commit(oid).is_ok() {
-                return Some(oid.to_string());
-            }
-        }
-    }
-    let root = git_ok(path, &["rev-list", "--max-parents=0", "HEAD"])
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RootCommitCache {
+    head: git2::Oid,
+    shallow: Option<(u64, Option<SystemTime>)>,
+    root: String,
+}
+
+fn shallow_signature(common_dir: &Path) -> Option<(u64, Option<SystemTime>)> {
+    let meta = std::fs::metadata(common_dir.join("shallow")).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
+fn root_commit_via_git(path: &str) -> Option<String> {
+    git_ok(path, &["rev-list", "--max-parents=0", "HEAD"])
         .ok()?
         .lines()
         .map(str::trim)
         .filter(|root| !root.is_empty())
         .min()
-        .map(str::to_owned)?;
-    if let Ok(oid) = git2::Oid::from_str(&root) {
+        .map(str::to_owned)
+}
+
+/// The earliest root commit of the repository at `path`, shared across clones regardless of
+/// remote URL spelling.
+pub fn root_commit(path: &str) -> Option<String> {
+    let repo = match git2::Repository::discover(path) {
+        Ok(repo) => repo,
+        Err(error) if error.code() == git2::ErrorCode::NotFound => return None,
+        Err(_) => return root_commit_via_git(path),
+    };
+    let head_ref = match repo.head() {
+        Ok(head) => head,
+        Err(error)
+            if matches!(
+                error.code(),
+                git2::ErrorCode::UnbornBranch | git2::ErrorCode::NotFound
+            ) =>
+        {
+            return None;
+        }
+        Err(_) => return root_commit_via_git(path),
+    };
+    let head_commit = match head_ref.peel_to_commit() {
+        Ok(commit) => commit,
+        Err(_) => return root_commit_via_git(path),
+    };
+    let git_dir = repo.path().to_path_buf();
+    let head_oid = head_commit.id();
+    let shallow = shallow_signature(repo.commondir());
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, RootCommitCache>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+
+    if head_commit.parent_count() == 0 {
+        let root = head_oid.to_string();
         if let Ok(mut known) = cache.lock() {
             if known.len() >= 1024 {
                 known.clear();
             }
-            known.insert(common_dir, oid);
+            known.insert(
+                git_dir,
+                RootCommitCache {
+                    head: head_oid,
+                    shallow,
+                    root: root.clone(),
+                },
+            );
         }
+        return Some(root);
+    }
+
+    let cached = cache
+        .lock()
+        .ok()
+        .and_then(|known| known.get(&git_dir).cloned());
+    if let Some(entry) = cached {
+        if entry.shallow == shallow {
+            if entry.head == head_oid {
+                return Some(entry.root);
+            }
+            // A linear single-parent commit on top of the cached HEAD keeps the exact same root set.
+            if head_commit.parent_count() == 1 && head_commit.parent_id(0) == Ok(entry.head) {
+                if let Ok(mut known) = cache.lock() {
+                    known.insert(
+                        git_dir,
+                        RootCommitCache {
+                            head: head_oid,
+                            shallow,
+                            root: entry.root.clone(),
+                        },
+                    );
+                }
+                return Some(entry.root);
+            }
+        }
+    }
+
+    let root = root_commit_via_git(path)?;
+    if let Ok(mut known) = cache.lock() {
+        if known.len() >= 1024 {
+            known.clear();
+        }
+        known.insert(
+            git_dir,
+            RootCommitCache {
+                head: head_oid,
+                shallow,
+                root: root.clone(),
+            },
+        );
     }
     Some(root)
 }
@@ -558,5 +635,82 @@ mod tests {
         assert_ne!(fresh, first);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn root_commit_distinguishes_orphan_worktrees_and_unrelated_merges() {
+        let base = std::env::temp_dir().join(format!(
+            "sikemux-root-commit-orphan-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let main_dir = base.join("repo");
+        let orphan_wt = base.join("orphan-wt");
+        std::fs::create_dir_all(&main_dir).unwrap();
+        let main_str = main_dir.to_string_lossy().into_owned();
+        let orphan_str = orphan_wt.to_string_lossy().into_owned();
+
+        git(&main_dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(main_dir.join("main1.txt"), "m1\n").unwrap();
+        git(&main_dir, &["add", "main1.txt"]);
+        git(&main_dir, &["commit", "-q", "-m", "main root"]);
+        std::fs::write(main_dir.join("main2.txt"), "m2\n").unwrap();
+        git(&main_dir, &["add", "main2.txt"]);
+        git(&main_dir, &["commit", "-q", "-m", "main second"]);
+        let main_root = super::root_commit(&main_str).expect("main root");
+
+        // Create a multi-commit orphan branch in a linked worktree sharing the same common_dir.
+        git(
+            &main_dir,
+            &[
+                "worktree",
+                "add",
+                "--orphan",
+                "-b",
+                "pr-assets",
+                &orphan_str,
+            ],
+        );
+        std::fs::write(orphan_wt.join("asset1.txt"), "a1\n").unwrap();
+        git(&orphan_wt, &["add", "asset1.txt"]);
+        git(&orphan_wt, &["commit", "-q", "-m", "orphan root"]);
+        let orphan_root_1 = super::root_commit(&orphan_str).expect("orphan single commit root");
+        std::fs::write(orphan_wt.join("asset2.txt"), "a2\n").unwrap();
+        git(&orphan_wt, &["add", "asset2.txt"]);
+        git(&orphan_wt, &["commit", "-q", "-m", "orphan second"]);
+        let orphan_root = super::root_commit(&orphan_str).expect("orphan multi commit root");
+
+        assert_eq!(orphan_root, orphan_root_1);
+        assert_ne!(
+            orphan_root, main_root,
+            "orphan worktree must not return main's cached root"
+        );
+        assert_eq!(
+            super::root_commit(&main_str).as_deref(),
+            Some(main_root.as_str())
+        );
+
+        // Merging unrelated histories changes the root set and must invalidate the cache.
+        git(
+            &orphan_wt,
+            &[
+                "merge",
+                "--allow-unrelated-histories",
+                "-q",
+                "-m",
+                "merge main into orphan",
+                "main",
+            ],
+        );
+        let expected_min = main_root.min(orphan_root.clone());
+        assert_eq!(
+            super::root_commit(&orphan_str).as_deref(),
+            Some(expected_min.as_str())
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

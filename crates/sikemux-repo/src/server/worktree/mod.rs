@@ -3,8 +3,11 @@
 //! project's own tree or status. Chat agents, Auto's cards and workers for
 //! another host's agents all get theirs here.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
+use sikemux_process::sync::Locked;
 pub use sikemux_view::workspace::AgentWorktree;
 
 use crate::git::{main_checkout, Git};
@@ -137,10 +140,28 @@ pub fn branch_for_task(title: Option<&str>, prompt: &str) -> String {
     branch_for(source)
 }
 
+/// Serializes worktree and snapshot mutations targeting the same canonical repository or
+/// source directory while letting independent repositories proceed in parallel.
+pub(crate) fn path_lock(path: &Path) -> Arc<Mutex<()>> {
+    let canonical = sikemux_process::files::real_path(path).unwrap_or_else(|_| path.to_path_buf());
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let locks = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = locks.locked();
+    if map.len() >= 1024 {
+        map.retain(|_, lock| Arc::strong_count(lock) > 1);
+    }
+    map.entry(canonical)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
 /// Cuts a worktree of `repo` at `start` on a new branch called `branch`, or
 /// `branch` and a number when that is taken. The branch and the folder it is in.
 pub fn cut(repo: &Path, branch: &str, start: &str) -> Result<(String, PathBuf), String> {
-    let folder = worktrees_folder(repo);
+    let main = main_checkout(repo).unwrap_or_else(|| repo.to_path_buf());
+    let lock = path_lock(&main);
+    let _guard = lock.locked();
+    let folder = worktrees_folder(&main);
     let base = Git::quick(repo)
         .trimmed(&["check-ref-format", "--branch", branch])
         .map_err(|_| format!("{branch} is not a name git takes for a branch"))?;
@@ -496,6 +517,57 @@ mod tests {
         );
         assert!(path.join(".git").exists());
         assert!(cut(&repo, "fix/flaky test", "HEAD").is_err());
+    }
+
+    #[test]
+    fn concurrent_cuts_on_same_repo_and_branch_auto_suffix_without_racing() {
+        let parent = tempfile::tempdir().unwrap();
+        let repo = parent.path().join("app");
+        std::fs::create_dir(&repo).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        ] {
+            Git::quick(&repo).trimmed(args).unwrap();
+        }
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let handles: Vec<_> = (0..3)
+            .map(|_| {
+                let repo = repo.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    cut(&repo, "feat/parallel-spawn", "HEAD")
+                })
+            })
+            .collect();
+        let mut results: Vec<(String, PathBuf)> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap().expect("concurrent cut must succeed"))
+            .collect();
+        results.sort_by(|a, b| a.0.cmp(&b.0));
+        let branches: Vec<&str> = results.iter().map(|(b, _)| b.as_str()).collect();
+        assert_eq!(
+            branches,
+            vec![
+                "feat/parallel-spawn",
+                "feat/parallel-spawn-2",
+                "feat/parallel-spawn-3",
+            ]
+        );
+        for (_, path) in &results {
+            assert!(path.join(".git").exists());
+        }
     }
 
     #[test]
