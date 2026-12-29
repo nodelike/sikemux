@@ -69,30 +69,121 @@ const MACOS_HOME_PRIVACY_DIRS: [&str; 6] = [
     "Music",
 ];
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut parts: Vec<Component<'_>> = Vec::new();
+    let mut rooted = false;
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) => parts.push(component),
+            Component::RootDir => {
+                rooted = true;
+                parts.push(component);
+            }
+            Component::CurDir => {}
+            Component::ParentDir => match parts.last() {
+                Some(Component::Normal(_)) => {
+                    parts.pop();
+                }
+                _ if !rooted => parts.push(component),
+                _ => {}
+            },
+            Component::Normal(_) => parts.push(component),
+        }
+    }
+    let mut normalized = PathBuf::new();
+    for part in parts {
+        normalized.push(part.as_os_str());
+    }
+    normalized
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn components_equal_macos(left: std::path::Component<'_>, right: std::path::Component<'_>) -> bool {
+    use std::path::Component;
+
+    match (left, right) {
+        (Component::Normal(a), Component::Normal(b)) => match (a.to_str(), b.to_str()) {
+            (Some(a), Some(b)) if a.is_ascii() && b.is_ascii() => a.eq_ignore_ascii_case(b),
+            (Some(a), Some(b)) => a.to_lowercase() == b.to_lowercase(),
+            _ => a == b,
+        },
+        _ => left == right,
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn strip_prefix_macos<'a>(
+    path: &'a [std::path::Component<'a>],
+    prefix: &[std::path::Component<'_>],
+) -> Option<&'a [std::path::Component<'a>]> {
+    if prefix.is_empty() {
+        return None;
+    }
+    let rest = path.get(prefix.len()..)?;
+    path.iter()
+        .zip(prefix.iter())
+        .all(|(left, right)| components_equal_macos(*left, *right))
+        .then_some(rest)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn path_in_any_workspace(path: &Path, workspaces: &[&Path]) -> bool {
+    let norm_path = normalize_lexical(path);
+    let path_comps: Vec<_> = norm_path.components().collect();
+    if path_comps.is_empty() {
+        return false;
+    }
+    workspaces.iter().any(|root| {
+        if root.as_os_str().is_empty() {
+            return false;
+        }
+        let norm_root = normalize_lexical(root);
+        let root_comps: Vec<_> = norm_root.components().collect();
+        strip_prefix_macos(&path_comps, &root_comps).is_some()
+    })
+}
+
 /// Whether `path` sits in a macOS privacy-protected folder outside `workspaces`, where
 /// `Sikemux Core` (a separate signed bundle from `Sikemux.app`) may lack TCC read access.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn is_macos_privacy_path(path: &Path, home: Option<&Path>, workspaces: &[&Path]) -> bool {
-    if workspaces
-        .iter()
-        .any(|root| !root.as_os_str().is_empty() && path.starts_with(root))
-    {
+    use std::ffi::OsStr;
+    use std::path::Component;
+
+    let norm_path = normalize_lexical(path);
+    let path_comps: Vec<_> = norm_path.components().collect();
+    if path_comps.is_empty() {
         return false;
     }
-    if path.starts_with("/Volumes") {
+    if workspaces.iter().any(|root| {
+        if root.as_os_str().is_empty() {
+            return false;
+        }
+        let norm_root = normalize_lexical(root);
+        let root_comps: Vec<_> = norm_root.components().collect();
+        strip_prefix_macos(&path_comps, &root_comps).is_some()
+    }) {
+        return false;
+    }
+    let volumes = [Component::RootDir, Component::Normal(OsStr::new("Volumes"))];
+    if strip_prefix_macos(&path_comps, &volumes).is_some() {
         return true;
     }
     let Some(home) = home.filter(|home| !home.as_os_str().is_empty()) else {
         return false;
     };
-    let Ok(rel) = path.strip_prefix(home) else {
+    let norm_home = normalize_lexical(home);
+    let home_comps: Vec<_> = norm_home.components().collect();
+    let Some(rel) = strip_prefix_macos(&path_comps, &home_comps) else {
         return false;
     };
-    let mut comps = rel.components().filter_map(|component| match component {
-        std::path::Component::Normal(part) => part.to_str(),
-        _ => None,
-    });
-    let Some(first) = comps.next() else {
+    let Some(Component::Normal(first)) = rel.first() else {
+        return false;
+    };
+    let Some(first) = first.to_str() else {
         return false;
     };
     if MACOS_HOME_PRIVACY_DIRS
@@ -102,13 +193,65 @@ fn is_macos_privacy_path(path: &Path, home: Option<&Path>, workspaces: &[&Path])
         return true;
     }
     if first.eq_ignore_ascii_case("Library") {
-        return comps.next().is_some_and(|second| {
-            second.eq_ignore_ascii_case("Mobile Documents")
-                || second.eq_ignore_ascii_case("Containers")
-                || second.eq_ignore_ascii_case("Group Containers")
-        });
+        return matches!(
+            rel.get(1),
+            Some(Component::Normal(second))
+                if second.to_str().is_some_and(|second| {
+                    second.eq_ignore_ascii_case("Mobile Documents")
+                        || second.eq_ignore_ascii_case("Containers")
+                        || second.eq_ignore_ascii_case("Group Containers")
+                })
+        );
     }
     false
+}
+
+/// Resolves symlinks off the UI thread so links into macOS privacy folders are staged and
+/// symlinked workspaces under `~/Desktop` or `~/Documents` keep their real paths.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct MacosPrivacyScope {
+    raw_home: Option<PathBuf>,
+    resolved_home: Option<PathBuf>,
+    raw_workspaces: Vec<PathBuf>,
+    resolved_workspaces: Vec<PathBuf>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl MacosPrivacyScope {
+    fn resolve(home: Option<PathBuf>, workspaces: Vec<PathBuf>) -> Self {
+        let resolved_home = home.as_deref().map(|home| {
+            sikemux_process::files::real_path(home).unwrap_or_else(|_| home.to_owned())
+        });
+        let resolved_workspaces = workspaces
+            .iter()
+            .map(|root| sikemux_process::files::real_path(root).unwrap_or_else(|_| root.clone()))
+            .collect();
+        Self {
+            raw_home: home,
+            resolved_home,
+            raw_workspaces: workspaces,
+            resolved_workspaces,
+        }
+    }
+
+    fn should_stage(&self, path: &Path) -> bool {
+        let raw_roots: Vec<&Path> = self.raw_workspaces.iter().map(PathBuf::as_path).collect();
+        let resolved_roots: Vec<&Path> = self
+            .resolved_workspaces
+            .iter()
+            .map(PathBuf::as_path)
+            .collect();
+        match sikemux_process::files::real_path(path) {
+            Ok(resolved) => {
+                if path_in_any_workspace(&resolved, &resolved_roots) {
+                    return false;
+                }
+                is_macos_privacy_path(&resolved, self.resolved_home.as_deref(), &resolved_roots)
+                    || is_macos_privacy_path(path, self.raw_home.as_deref(), &raw_roots)
+            }
+            Err(_) => is_macos_privacy_path(path, self.raw_home.as_deref(), &raw_roots),
+        }
+    }
 }
 
 /// `path`, or for a screenshot's thumbnail a copy of it in the temporary folder that stays
@@ -351,15 +494,6 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let elsewhere = *self.chat_target(agent).place() != Place::This;
-        #[cfg(target_os = "macos")]
-        let (home, workspaces) = if elsewhere {
-            (None, Vec::new())
-        } else {
-            (
-                self.home_at(&Place::This).map(PathBuf::from),
-                self.agent_workspaces(agent),
-            )
-        };
         let composing = self.composing(agent);
         let (mut keep, mut there): (Vec<PathBuf>, Vec<PathBuf>) = (Vec::new(), Vec::new());
         #[cfg(target_os = "macos")]
@@ -373,22 +507,19 @@ impl Workbench {
                 Some(kept) => there.push(kept.clone()),
                 None if elsewhere || is_screenshot_thumbnail(&path) => keep.push(path),
                 #[cfg(target_os = "macos")]
-                None if {
-                    let roots: Vec<&Path> = workspaces.iter().map(PathBuf::as_path).collect();
-                    is_macos_privacy_path(&path, home.as_deref(), &roots)
-                } =>
-                {
-                    stage_local.push(path);
-                }
+                None => stage_local.push(path),
+                #[cfg(not(target_os = "macos"))]
                 None => there.push(path),
             }
         }
         if !keep.is_empty() {
-            self.keep_files(agent, keep, false, window, cx);
+            self.keep_files(agent, keep, window, cx);
         }
         #[cfg(target_os = "macos")]
         if !stage_local.is_empty() {
-            self.keep_files(agent, stage_local, true, window, cx);
+            let home = self.home_at(&Place::This).map(PathBuf::from);
+            let workspaces = self.agent_workspaces(agent);
+            self.attach_local_macos(agent, stage_local, home, workspaces, window, cx);
         }
         self.attach_there(agent, there, Vec::new(), window, cx);
     }
@@ -399,7 +530,13 @@ impl Workbench {
         let Some(view) = self.this_view() else {
             return roots;
         };
-        if let Some(saved) = view.workspace.agents.iter().find(|saved| saved.id == agent) {
+        let agent_id = self.written_to(agent);
+        if let Some(saved) = view
+            .workspace
+            .agents
+            .iter()
+            .find(|saved| saved.id == agent_id)
+        {
             roots.push(saved.cwd.clone());
             if let Some(project) = view
                 .workspace
@@ -571,23 +708,103 @@ impl Workbench {
         Some(choice.label)
     }
 
+    /// Checks local macOS paths off the UI thread (resolving symlinks) and stages files in
+    /// TCC-protected folders through the core's cache, falling back to the original path for
+    /// directories, non-regular files, oversized files, read errors, or `AttachFile` RPC failures.
+    #[cfg(target_os = "macos")]
+    fn attach_local_macos(
+        &self,
+        agent: &str,
+        paths: Vec<PathBuf>,
+        home: Option<PathBuf>,
+        workspaces: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        enum LocalOutcome {
+            Direct,
+            Stage(Vec<u8>),
+        }
+        let agent = agent.to_owned();
+        let read = cx.background_spawn(async move {
+            let scope = MacosPrivacyScope::resolve(home, workspaces);
+            paths
+                .into_iter()
+                .map(|path| {
+                    let outcome = if !scope.should_stage(&path) {
+                        LocalOutcome::Direct
+                    } else {
+                        match std::fs::metadata(&path) {
+                            Ok(meta) if meta.is_file() && meta.len() <= MAX_KEPT => {
+                                match std::fs::read(&path) {
+                                    Ok(bytes) if bytes.len() as u64 <= MAX_KEPT => {
+                                        LocalOutcome::Stage(bytes)
+                                    }
+                                    _ => LocalOutcome::Direct,
+                                }
+                            }
+                            _ => LocalOutcome::Direct,
+                        }
+                    };
+                    (path, outcome)
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            for (path, outcome) in read.await {
+                match outcome {
+                    LocalOutcome::Direct => {
+                        this.update_in(cx, |bench, window, cx| {
+                            bench.attach_there(&agent, vec![path], Vec::new(), window, cx)
+                        })
+                        .ok();
+                    }
+                    LocalOutcome::Stage(bytes) => {
+                        let name = path.file_name().map_or_else(
+                            || "screenshot.png".to_owned(),
+                            |name| name.to_string_lossy().into_owned(),
+                        );
+                        let mime = mime_of(&path);
+                        let stored = this
+                            .read_with(cx, |bench, _| bench.store(&agent, name, mime, bytes))
+                            .ok();
+                        let kept = match stored {
+                            Some(answer) => answer.await.ok().and_then(Result::ok),
+                            None => None,
+                        };
+                        this.update_in(cx, |bench, window, cx| match kept {
+                            Some(kept) => {
+                                if let Some(composing) = bench.composing_mut(&agent) {
+                                    composing.kept_from.insert(path, kept.clone());
+                                }
+                                bench.attach_there(&agent, vec![kept], Vec::new(), window, cx);
+                            }
+                            None => {
+                                bench.attach_there(&agent, vec![path], Vec::new(), window, cx);
+                            }
+                        })
+                        .ok();
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Reads files off the window's thread and has the chat's core keep each, attaching it
-    /// once the core says where it went. When `fallback_to_path` is true (local macOS TCC
-    /// staging), directories, oversized files, and unreadable paths fall back to attaching the
-    /// original path instead of failing as cross-host transfers.
+    /// once the core says where it went.
     fn keep_files(
         &self,
         agent: &str,
         paths: Vec<PathBuf>,
-        fallback_to_path: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         enum ReadOutcome {
             Bytes(Vec<u8>),
             TooLarge,
+            IsDir,
             Error(std::io::Error),
-            Fallback,
         }
         let agent = agent.to_owned();
         let read = cx.background_spawn(async move {
@@ -595,16 +812,18 @@ impl Workbench {
                 .into_iter()
                 .map(|path| {
                     let outcome = match std::fs::metadata(&path) {
-                        Ok(meta) if meta.is_dir() && fallback_to_path => ReadOutcome::Fallback,
-                        Ok(meta) if meta.len() > MAX_KEPT => match fallback_to_path {
-                            true => ReadOutcome::Fallback,
-                            false => ReadOutcome::TooLarge,
-                        },
-                        _ => match std::fs::read(&path) {
+                        Ok(meta) if meta.is_dir() => ReadOutcome::IsDir,
+                        Ok(meta) if !meta.is_file() => ReadOutcome::Error(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "not a regular file",
+                        )),
+                        Ok(meta) if meta.len() > MAX_KEPT => ReadOutcome::TooLarge,
+                        Ok(_) => match std::fs::read(&path) {
+                            Ok(bytes) if bytes.len() as u64 > MAX_KEPT => ReadOutcome::TooLarge,
                             Ok(bytes) => ReadOutcome::Bytes(bytes),
-                            Err(_) if fallback_to_path => ReadOutcome::Fallback,
                             Err(error) => ReadOutcome::Error(error),
                         },
+                        Err(error) => ReadOutcome::Error(error),
                     };
                     (path, outcome)
                 })
@@ -635,22 +854,18 @@ impl Workbench {
                         })
                         .ok();
                     }
-                    ReadOutcome::Fallback => {
-                        this.update_in(cx, |bench, window, cx| {
-                            bench.attach_there(&agent, vec![path], Vec::new(), window, cx)
+                    ReadOutcome::IsDir => {
+                        let note = t!(
+                            "{name} is a folder, which can't go to another host",
+                            name = name
+                        );
+                        this.update(cx, |bench, cx| {
+                            bench.notify(crate::toast::error(note), cx);
                         })
                         .ok();
                     }
                     ReadOutcome::Error(error) => {
-                        let note = match path.is_dir() {
-                            true => t!(
-                                "{name} is a folder, which can't go to another host",
-                                name = name
-                            ),
-                            false => {
-                                t!("{name} does not read: {error}", name = name, error = error)
-                            }
-                        };
+                        let note = t!("{name} does not read: {error}", name = name, error = error);
                         this.update(cx, |bench, cx| {
                             bench.notify(crate::toast::error(note), cx);
                         })

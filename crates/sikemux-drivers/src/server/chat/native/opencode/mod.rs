@@ -257,21 +257,41 @@ fn refused(error: Refused) -> String {
 }
 
 const UNABLE_TO_READ_ATTACHMENT: &str = "Unable to read attachment: ";
+const ATTACHMENT_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
-fn prompt_refused(error: Refused) -> String {
-    explain_unreadable_attachment(&error.message).unwrap_or(error.message)
+async fn prompt_refused(error: Refused) -> String {
+    explain_unreadable_attachment(&error.message)
+        .await
+        .unwrap_or(error.message)
 }
 
-fn explain_unreadable_attachment(message: &str) -> Option<String> {
+fn unreadable_attachment_path(message: &str) -> Option<std::path::PathBuf> {
     let uri = message.strip_prefix(UNABLE_TO_READ_ATTACHMENT)?.trim();
-    let path = url::Url::parse(uri).ok()?.to_file_path().ok()?;
-    explain_unreadable_path(&path, probe_read_error(&path)?)
+    let url = url::Url::parse(uri).ok()?;
+    if url.query().is_some() || url.fragment().is_some() {
+        return None;
+    }
+    url.to_file_path().ok()
+}
+
+async fn explain_unreadable_attachment(message: &str) -> Option<String> {
+    let path = unreadable_attachment_path(message)?;
+    let probe_path = path.clone();
+    let error = tokio::time::timeout(
+        ATTACHMENT_PROBE_TIMEOUT,
+        tokio::task::spawn_blocking(move || probe_read_error(&probe_path)),
+    )
+    .await
+    .ok()?
+    .ok()??;
+    explain_unreadable_path(&path, error)
 }
 
 fn probe_read_error(path: &std::path::Path) -> Option<std::io::Error> {
     match std::fs::metadata(path) {
         Ok(meta) if meta.is_dir() => std::fs::read_dir(path).err(),
-        Ok(_) => std::fs::File::open(path).err(),
+        Ok(meta) if meta.is_file() => std::fs::File::open(path).err(),
+        Ok(_) => None,
         Err(error) => {
             #[cfg(target_os = "macos")]
             if error.raw_os_error() != Some(libc::EPERM) {
@@ -752,9 +772,10 @@ impl Backend for Opencode {
             .client
             .post(&self.driver.path(route), body)
             .await;
-        match sent.map_err(prompt_refused) {
+        match sent {
             Ok(sent) => self.driver.sent(&prompt, &sent),
-            Err(said) => {
+            Err(error) => {
+                let said = prompt_refused(error).await;
                 let effects = self.driver.session.locked().refused(turn, said);
                 self.driver.apply(effects);
             }
@@ -778,11 +799,10 @@ impl Backend for Opencode {
                 body.insert("delivery".to_owned(), json!("steer"));
                 body.insert("resume".to_owned(), json!(false));
             }
-            let sent = driver
-                .client
-                .post(&driver.path("/prompt"), body)
-                .await
-                .map_err(prompt_refused)?;
+            let sent = match driver.client.post(&driver.path("/prompt"), body).await {
+                Ok(sent) => sent,
+                Err(error) => return Err(prompt_refused(error).await),
+            };
             driver.sent(&prompt, &sent);
             driver
                 .sink
@@ -1074,19 +1094,19 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn explain_unreadable_attachment_decodes_missing_file_urls() {
+    #[tokio::test]
+    async fn explain_unreadable_attachment_decodes_missing_file_urls() {
         let dir = tempfile::tempdir().unwrap();
         for name in [
             "Screenshot 2026-12-28 at 23.11.56.png",
             "Screenshot 2026-12-28 at 11.11.56\u{202f}PM.png",
             "Screenshot%20literal.png",
-            "café.png",
+            "café #1 ?v=2.png",
         ] {
             let missing = dir.path().join(name);
             let uri = url::Url::from_file_path(&missing).unwrap();
             let raw = format!("Unable to read attachment: {uri}");
-            let explained = explain_unreadable_attachment(&raw).unwrap();
+            let explained = explain_unreadable_attachment(&raw).await.unwrap();
             assert!(
                 explained.contains(&missing.display().to_string()),
                 "expected decoded path {} in {explained}",
@@ -1094,9 +1114,45 @@ mod tests {
             );
             assert!(explained.contains("no longer exists"));
         }
-        assert_eq!(explain_unreadable_attachment("Some other error"), None);
+        // Malformed file:// URIs carrying unencoded ? or # must not probe a truncated path.
+        let truncated = dir.path().join("truncated");
+        let base_uri = url::Url::from_file_path(&truncated).unwrap();
         assert_eq!(
-            explain_unreadable_attachment("Unable to read attachment: /raw/path.png"),
+            explain_unreadable_attachment(&format!("Unable to read attachment: {base_uri}?v=2"))
+                .await,
+            None
+        );
+        assert_eq!(
+            explain_unreadable_attachment(&format!("Unable to read attachment: {base_uri}#1"))
+                .await,
+            None
+        );
+        assert_eq!(
+            explain_unreadable_attachment("Some other error").await,
+            None
+        );
+        assert_eq!(
+            explain_unreadable_attachment("Unable to read attachment: /raw/path.png").await,
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_read_error_skips_non_regular_fifo() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe.fifo");
+        let c_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path for `mkfifo`.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+        assert!(probe_read_error(&fifo).is_none());
+        let uri = url::Url::from_file_path(&fifo).unwrap();
+        assert_eq!(
+            explain_unreadable_attachment(&format!("Unable to read attachment: {uri}")).await,
             None
         );
     }
