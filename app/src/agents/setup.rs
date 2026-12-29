@@ -291,7 +291,7 @@ impl Setup {
             .is_some_and(|sheet| matches!(sheet.phase, Phase::Running | Phase::Checking))
     }
 
-    /// Forgets the sheet once its command is over, leaving one still running to Settings.
+    /// Forgets the sheet once its command is over.
     pub fn drop_finished(&mut self) {
         if !self.busy() {
             self.sheet = None;
@@ -1396,6 +1396,18 @@ fn ended(
         });
     })
     .detach();
+    redraw(bench, cx);
+}
+
+/// Lets a running install go on with no sheet, and ends a sign-in, which needs one.
+pub fn put_behind(bench: &mut Workbench, cx: &mut Context<Workbench>) {
+    let setup = &mut bench.agent_setup;
+    setup.drop_finished();
+    let Some(sheet) = setup.sheet.take_if(|sheet| sheet.install) else {
+        return close(bench, cx);
+    };
+    setup.behind.retain(|each| each.kind != sheet.kind);
+    setup.behind.push(sheet);
     redraw(bench, cx);
 }
 

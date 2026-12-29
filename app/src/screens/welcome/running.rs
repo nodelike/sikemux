@@ -1,6 +1,6 @@
 //! What an agent's tile does for itself: its install, the sign-in after it, and how each ended.
 
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::{
     div, px, relative, size, AnyElement, App, Context, Entity, EntityId, Focusable,
@@ -12,11 +12,11 @@ use sikemux_wire::protocol::SessionId;
 
 use super::layout::Room;
 use super::nav::{found_agent, keep_press};
-use super::{redraw, welcome_in, welcome_of};
+use super::{redraw, welcome_in, welcome_of, Stage};
 use crate::accounts::{self, SignIn};
 use crate::agents::setup::{self, Doing, Found};
 use crate::hosts::Place;
-use crate::theme::{self, Tokens};
+use crate::theme::{self, radius_2, Tokens};
 use crate::ui::{self, Clicks};
 use crate::workbench::Workbench;
 
@@ -81,6 +81,10 @@ pub(super) fn going(bench: &Workbench) -> Option<(&str, Going)> {
 
 pub(super) fn busy(bench: &Workbench) -> bool {
     going(bench).is_some()
+}
+
+fn on_agents(bench: &Workbench) -> bool {
+    welcome_in(bench).is_some_and(|welcome| welcome.stage == Stage::Agents)
 }
 
 fn page_state<'a>(bench: &'a Workbench, page: &Page) -> Option<&'a SignIn> {
@@ -207,6 +211,11 @@ fn code_field(bench: &Workbench) -> Option<&Entity<InputState>> {
     }
 }
 
+/// Whether a tile holds the field for a code, which keeps its buttons beside it on one row.
+pub(super) fn asks_code(bench: &Workbench) -> bool {
+    code_field(bench).is_some()
+}
+
 fn send_code(bench: &mut Workbench, cx: &mut Context<Workbench>) {
     let id = welcome_in(bench)
         .and_then(|welcome| welcome.work.page.as_ref())
@@ -218,12 +227,17 @@ fn send_code(bench: &mut Workbench, cx: &mut Context<Workbench>) {
 
 /// Whether the keys are in the field for the code, which may not be drawn yet.
 pub(super) fn holds_keys(bench: &Workbench, window: &Window, cx: &App) -> bool {
-    code_field(bench).is_some_and(|field| field.read(cx).focus_handle(cx).is_focused(window))
+    on_agents(bench)
+        && code_field(bench).is_some_and(|field| field.read(cx).focus_handle(cx).is_focused(window))
 }
 
 /// Moves the running step along: from the install to the sign-in, and from the sign-in to a
-/// ready agent, which becomes the one that starts the first chat.
+/// ready agent, which becomes the one that starts the first chat. It waits while the person is
+/// on another page, so nothing opens a browser or takes the keys there.
 pub(super) fn follow(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>) {
+    if !on_agents(bench) {
+        return;
+    }
     follow_page(bench);
     let ready = bench.agent_setup.worked().or_else(|| {
         let page = welcome_in(bench)?.work.page.as_ref()?;
@@ -430,10 +444,25 @@ fn page_controls(
         let this = this.clone();
         row.push(
             div()
-                .w(px(room.fit(170., 118.)))
-                .flex_none()
+                .w(px(room.fit(180., 132.)))
+                .min_w_0()
+                .h(px(room.fit(32., 26.)))
+                .px(px(room.fit(10., 8.)))
+                .flex()
+                .items_center()
+                .rounded(radius_2())
+                .border(crate::theme::border())
+                .border_color(t.line)
+                .bg(crate::see_through::field_fill(t))
+                .text_size(px(room.fit(13., 12.)))
+                .text_color(t.text_primary)
                 .on_mouse_down(MouseButton::Left, keep_press)
-                .child(ui::Field::new(field))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(field).appearance(false).bordered(false).px_0()),
+                )
                 .into_any_element(),
         );
         row.push(

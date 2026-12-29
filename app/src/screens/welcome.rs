@@ -25,6 +25,7 @@ use gpui_kit::{
     IntoElement, KeyBinding, MouseButton, ParentElement, ScrollHandle, Styled, Subscription,
     Window, WindowControlArea,
 };
+use sikemux_calls::new_project::NewProjectParams;
 use sikemux_view::sessions::FoundProject;
 
 use self::agents::agents_pane;
@@ -130,8 +131,8 @@ pub struct Welcome {
     /// The project to start from its name, and whether it was asked for over the folders found.
     making: Option<Making>,
     fresh: bool,
-    /// One already made, whose chat did not start.
-    made: Option<String>,
+    /// One already made, whose chat did not start, and what it was made from.
+    made: Option<(String, NewProjectParams)>,
     opening: bool,
     was_busy: bool,
     scan_failed: bool,
@@ -259,9 +260,7 @@ pub fn is_up(bench: &Workbench) -> bool {
 
 /// The project being named on the last page.
 pub fn making(bench: &mut Workbench) -> Option<&mut Making> {
-    let welcome = welcome_of(bench)?;
-    welcome.made = None;
-    welcome.making.as_mut()
+    welcome_of(bench)?.making.as_mut()
 }
 
 fn redraw(bench: &Workbench, cx: &mut Context<Workbench>) {

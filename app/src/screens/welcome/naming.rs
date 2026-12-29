@@ -150,6 +150,7 @@ pub(super) fn naming_pane(
                             .text_size(theme::ui_text(room.fit(14., 12.)))
                             .line_height(relative(LABEL_LINE))
                             .text_color(t.text_tertiary)
+                            .when(!making.typed(cx).is_empty(), Styled::invisible)
                             .child(t!("Leave it empty to start in “{name}”.", name = unnamed())),
                     ),
             )

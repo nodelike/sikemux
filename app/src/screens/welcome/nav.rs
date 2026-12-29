@@ -7,9 +7,11 @@ use gpui_kit::{
     ScrollHandle, Task, Window,
 };
 use sikemux_calls::call;
+use sikemux_calls::new_project::NewProjectParams;
 use sikemux_calls::params::NoParams;
 use sikemux_calls::project_roots::{ResolveParams, Resolved};
 use sikemux_calls::usage::Step;
+use sikemux_calls::workspace::UpdateProjectParams;
 use sikemux_view::agent_accounts::CliStatus as AgentStatus;
 use sikemux_view::layout::{At, OpenTab, PaneKind};
 use sikemux_view::prefs::PreferenceChange;
@@ -566,9 +568,7 @@ pub(super) fn primary(bench: &mut Workbench, window: &mut Window, cx: &mut Conte
                 false => team::finish(bench, cx),
             }
         }
-        Stage::Agents if usable_agents(bench) > 0 && !running::busy(bench) => {
-            after_agents(bench, window, cx)
-        }
+        Stage::Agents if usable_agents(bench) > 0 => after_agents(bench, window, cx),
         Stage::Agents => {}
         Stage::Projects if can_continue_projects(welcome) => finish(bench, window, cx),
         Stage::Projects => {}
@@ -661,7 +661,7 @@ pub(super) fn key_down(
     match event.keystroke.key.as_str() {
         "escape" => {
             cx.stop_propagation();
-            if running::busy(bench) {
+            if welcome.stage == Stage::Agents && running::busy(bench) {
                 running::cancel(bench, cx);
             } else if !welcome.required {
                 leave(bench, cx);
@@ -680,7 +680,7 @@ pub(super) fn key_down(
 }
 
 pub(super) fn leave(bench: &mut Workbench, cx: &mut Context<Workbench>) {
-    bench.agent_setup.drop_finished();
+    setup::put_behind(bench, cx);
     experience::close(bench, cx);
 }
 
@@ -797,16 +797,30 @@ fn make_named(
     let name = Some(making.typed(cx))
         .filter(|name| !name.is_empty())
         .unwrap_or_else(unnamed);
-    if let Some(made) = welcome.made.clone() {
-        return Some((name, Task::ready(Some(made))));
+    let params = making.params(name.clone());
+    if let Some((id, made)) = welcome.made.take() {
+        let was = made.name.clone();
+        let renamed = NewProjectParams {
+            name: name.clone(),
+            ..made
+        };
+        if renamed == params {
+            welcome.made = Some((id.clone(), renamed));
+            if was != name {
+                Target::here(&bench.asks).call_typed::<call::UpdateProject>(
+                    UpdateProjectParams::name(id.as_str(), name.clone()),
+                );
+            }
+            return Some((name, Task::ready(Some(id))));
+        }
     }
     making.working = true;
-    let params = making.params(name.clone());
+    let sent = params.clone();
     let asked = Target::here(&bench.asks).request_typed::<call::NewProject>(params);
     let task = cx.spawn(async move |bench, cx| {
         let made = asked.await;
         let _ = bench.update(cx, |bench, cx| match (&made, welcome_of(bench)) {
-            (Ok(project), Some(welcome)) => welcome.made = Some(project.id.clone()),
+            (Ok(project), Some(welcome)) => welcome.made = Some((project.id.clone(), sent)),
             (Ok(_), None) => {}
             (Err(error), _) => {
                 let note = toast::error(t!("No project made: {error}", error = error));

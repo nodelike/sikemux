@@ -549,7 +549,9 @@ fn primary_button(
         room.fit(18., 13.5),
     )
     .when(!enabled, |button| {
-        button.solid(t.surface_raised, t.surface_raised)
+        button
+            .solid(t.surface_raised, t.surface_raised)
+            .ink(t.text_disabled)
     })
     .when(enabled, |button| button.keys(Some("↩".into())))
     .disabled(!enabled)
@@ -622,7 +624,7 @@ pub(super) fn agents_poster(
         false => t!("Continue"),
     }
     .to_owned();
-    let enabled = usable_agents(bench) > 0 && !running::busy(bench);
+    let enabled = usable_agents(bench) > 0;
     let reason = (welcome.agent.as_deref())
         .and_then(|kind| found_agent(bench, kind))
         .filter(|_| running::going(bench).is_none())
