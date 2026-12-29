@@ -362,7 +362,7 @@ impl Director {
                         .map(on_account)
                         .collect();
                     let held = cx.default_global::<sikemux_gpui::drive::OrgLogos>();
-                    held.follow(&all);
+                    held.follow_with_links(&all, &[]);
                     let mut staged = false;
                     for (logo, png) in logos {
                         staged |= held.stage(logo, png);
