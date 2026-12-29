@@ -1347,3 +1347,691 @@ async fn personal_rule_self_minting_org_boundary_and_knowledge_pinning_guards() 
         "pinning personal Knowledge must not activate personal_rule_mentions_agent"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bring_back_said_again_and_cross_store_supersedes_enforce_personal_write_boundaries() {
+    use crate::server::workspace::{
+        add_project, set_spaces, update_project, AddProjectParams, AddProjectParamsExt,
+        SpacesParams, UpdateProjectParams,
+    };
+    use sikemux_view::memory::Store;
+    use sikemux_view::workspace::SpaceInfo;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    set_spaces(
+        &core,
+        SpacesParams {
+            spaces: vec![
+                SpaceInfo {
+                    id: "space-home".into(),
+                    name: "Home".into(),
+                    icon: "user".into(),
+                    browser_profile: None,
+                    org_id: None,
+                    chief: None,
+                    overlap_spaces: Vec::new(),
+                },
+                SpaceInfo {
+                    id: "space-org".into(),
+                    name: "NODELIKE".into(),
+                    icon: "briefcase".into(),
+                    browser_profile: None,
+                    org_id: Some("org-nodelike".into()),
+                    chief: None,
+                    overlap_spaces: Vec::new(),
+                },
+            ],
+        },
+    )
+    .unwrap();
+    let home_dir = tempfile::tempdir().unwrap();
+    let org_dir = tempfile::tempdir().unwrap();
+    let home_proj = add_project(&core, AddProjectParams::at(home_dir.path().to_path_buf()))
+        .await
+        .unwrap();
+    let org_proj = add_project(&core, AddProjectParams::at(org_dir.path().to_path_buf()))
+        .await
+        .unwrap();
+    update_project(
+        &core,
+        UpdateProjectParams::space(home_proj.id.clone(), Some("space-home".into())),
+    )
+    .unwrap();
+    update_project(
+        &core,
+        UpdateProjectParams::space(org_proj.id.clone(), Some("space-org".into())),
+    )
+    .unwrap();
+    let home_path = home_proj.path.to_string_lossy().into_owned();
+    let org_path = org_proj.path.to_string_lossy().into_owned();
+
+    let home_agent = "agent-home-clean";
+    let org_agent = "agent-org-chief";
+    let untrusted_home_agent = "agent-home-untrusted";
+    let summary_only_home_agent = "agent-home-summary";
+
+    core.workspaces()
+        .set_chief(&org_proj.id, org_agent, 1)
+        .unwrap();
+    core.workspaces()
+        .set_chief(&home_proj.id, untrusted_home_agent, 1)
+        .unwrap();
+    core.space()
+        .taint()
+        .mark_untrusted(untrusted_home_agent, "web:untrusted");
+    core.space()
+        .taint()
+        .mark_summary_only(summary_only_home_agent, "vault:confidential");
+
+    // --- P2-A: set-aside Store::Personal rule cannot be restored by Org-Space or tainted agents ---
+    let set_aside_rule_id = mutate::add(
+        &core,
+        &home_path,
+        NewMemory::Rule {
+            text: "Always prefer concise replies.".into(),
+            goal: None,
+            sensitive: false,
+            store: Store::Personal,
+            pinned: false,
+            supersedes: None,
+        },
+        super::learned(&core, None),
+    )
+    .unwrap();
+
+    // Legitimate untainted Home-Space agent retires the personal rule in a person-started turn,
+    // placing it in `personal.set_aside`.
+    {
+        let _said = said_elsewhere(
+            &core,
+            home_agent,
+            vec!["Retire my concise replies rule".into()],
+        );
+        tool_update(
+            &core,
+            &HarnessRequest {
+                id: "home-retire-personal".into(),
+                method: "memory.update".into(),
+                params: json!({
+                    "id": set_aside_rule_id,
+                    "retire": true,
+                }),
+                project: home_path.clone(),
+                agent_id: Some(home_agent.into()),
+            },
+        )
+        .await
+        .expect("untainted home agent retires personal rule in person-started turn");
+    }
+    assert!(
+        now_check::is_set_aside(&core, &home_path, set_aside_rule_id),
+        "retired personal rule must be in set_aside"
+    );
+
+    // Org-Space agent in a person-started turn MUST be blocked from bringing back set-aside personal rule.
+    {
+        let _said = said_elsewhere(
+            &core,
+            org_agent,
+            vec!["Bring back that personal rule".into()],
+        );
+        let err = tool_update(
+            &core,
+            &HarnessRequest {
+                id: "org-bring-back-personal".into(),
+                method: "memory.update".into(),
+                params: json!({ "id": set_aside_rule_id }),
+                project: org_path.clone(),
+                agent_id: Some(org_agent.into()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("Home/Work boundary guard"),
+            "org agent must be blocked from restoring set-aside personal rule: {err}"
+        );
+    }
+
+    // `read_untrusted` Home-Space agent in a person-started turn MUST be blocked.
+    {
+        let _said = said_elsewhere(
+            &core,
+            untrusted_home_agent,
+            vec!["Bring back that personal rule".into()],
+        );
+        let err = tool_update(
+            &core,
+            &HarnessRequest {
+                id: "untrusted-bring-back-personal".into(),
+                method: "memory.update".into(),
+                params: json!({ "id": set_aside_rule_id }),
+                project: home_path.clone(),
+                agent_id: Some(untrusted_home_agent.into()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("untrusted"),
+            "read_untrusted agent must be blocked from restoring set-aside personal rule: {err}"
+        );
+    }
+
+    // `read_summary_only_scopes` Home-Space agent in a person-started turn MUST be blocked.
+    {
+        let _said = said_elsewhere(
+            &core,
+            summary_only_home_agent,
+            vec!["Bring back that personal rule".into()],
+        );
+        let err = tool_update(
+            &core,
+            &HarnessRequest {
+                id: "summary-only-bring-back-personal".into(),
+                method: "memory.update".into(),
+                params: json!({ "id": set_aside_rule_id }),
+                project: home_path.clone(),
+                agent_id: Some(summary_only_home_agent.into()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("summary-only"),
+            "summary-only tainted agent must be blocked from restoring set-aside personal rule: {err}"
+        );
+    }
+    assert!(
+        now_check::is_set_aside(&core, &home_path, set_aside_rule_id),
+        "blocked bring_back attempts must leave personal rule set aside"
+    );
+
+    // Legitimate untainted Home-Space agent in a person-started turn CAN restore it.
+    {
+        let _said = said_elsewhere(
+            &core,
+            home_agent,
+            vec!["Bring back my concise replies rule".into()],
+        );
+        tool_update(
+            &core,
+            &HarnessRequest {
+                id: "home-bring-back-personal".into(),
+                method: "memory.update".into(),
+                params: json!({ "id": set_aside_rule_id }),
+                project: home_path.clone(),
+                agent_id: Some(home_agent.into()),
+            },
+        )
+        .await
+        .expect("untainted home agent restores set-aside personal rule in person-started turn");
+    }
+    assert!(
+        !now_check::is_set_aside(&core, &home_path, set_aside_rule_id),
+        "restored personal rule must leave set_aside"
+    );
+
+    // --- Adjacent early-return path: `wrong: "said again"` on Store::Personal rule ---
+    let org_said_again_err = tool_update(
+        &core,
+        &HarnessRequest {
+            id: "org-said-again-personal".into(),
+            method: "memory.update".into(),
+            params: json!({
+                "id": set_aside_rule_id,
+                "wrong": "said again",
+            }),
+            project: org_path.clone(),
+            agent_id: Some(org_agent.into()),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        org_said_again_err.contains("Home/Work boundary guard"),
+        "org chief must be blocked from mutating personal said_again_log: {org_said_again_err}"
+    );
+    let untrusted_said_again_err = tool_update(
+        &core,
+        &HarnessRequest {
+            id: "untrusted-said-again-personal".into(),
+            method: "memory.update".into(),
+            params: json!({
+                "id": set_aside_rule_id,
+                "wrong": "said again",
+            }),
+            project: home_path.clone(),
+            agent_id: Some(untrusted_home_agent.into()),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        untrusted_said_again_err.contains("untrusted"),
+        "read_untrusted chief must be blocked from mutating personal said_again_log: {untrusted_said_again_err}"
+    );
+    {
+        let state = core.memory().state.locked();
+        let personal = state.held.get(PERSONAL).unwrap();
+        assert!(
+            !personal.said_again_log.contains_key(&set_aside_rule_id),
+            "blocked said_again calls must not mutate personal said_again_log"
+        );
+    }
+
+    // --- P2-B: cross-store `supersedes` targeting Store::Personal from Store::Project ---
+    let personal_rule_id = mutate::add(
+        &core,
+        &home_path,
+        NewMemory::Rule {
+            text: "Keep personal defaults untouched by org agents.".into(),
+            goal: None,
+            sensitive: false,
+            store: Store::Personal,
+            pinned: true,
+            supersedes: None,
+        },
+        super::learned(&core, None),
+    )
+    .unwrap();
+    let personal_knowledge_id = mutate::add(
+        &core,
+        &home_path,
+        NewMemory::Knowledge {
+            text: "Personal workstation runs Arch Linux.".into(),
+            about: Vec::new(),
+            sensitive: false,
+            check: None,
+            store: Store::Personal,
+            pinned: false,
+            supersedes: None,
+        },
+        super::learned(&core, None),
+    )
+    .unwrap();
+
+    // 1. Org-Space agent `tool_add(scope: "project", supersedes: personal_rule_id)` blocked.
+    let org_add_sup_err = tool_add(
+        &core,
+        &HarnessRequest {
+            id: "org-add-supersede-personal-rule".into(),
+            method: "memory.add".into(),
+            params: json!({
+                "kind": "rule",
+                "scope": "project",
+                "text": "Org project override trying to supersede personal rule.",
+                "supersedes": personal_rule_id,
+            }),
+            project: org_path.clone(),
+            agent_id: Some(org_agent.into()),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        org_add_sup_err.contains("Home/Work boundary guard"),
+        "org agent must be blocked from superseding personal rule via project add: {org_add_sup_err}"
+    );
+
+    // 2. Org-Space agent `tool_add(scope: "project", person: true, supersedes: personal_rule_id)` blocked.
+    {
+        let literal = "Use project lint settings instead.".to_owned();
+        let _said = said_elsewhere(&core, org_agent, vec![literal.clone()]);
+        let org_person_sup_err = tool_add(
+            &core,
+            &HarnessRequest {
+                id: "org-person-add-supersede-personal".into(),
+                method: "memory.add".into(),
+                params: json!({
+                    "kind": "rule",
+                    "scope": "project",
+                    "person": true,
+                    "text": literal,
+                    "supersedes": personal_rule_id,
+                }),
+                project: org_path.clone(),
+                agent_id: Some(org_agent.into()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            org_person_sup_err.contains("Home/Work boundary guard"),
+            "org agent with person:true must be blocked from superseding personal rule: {org_person_sup_err}"
+        );
+    }
+
+    // 3. `read_untrusted` Home-Space agent `tool_add(scope: "project", supersedes: personal_rule_id)` blocked.
+    let untrusted_add_sup_err = tool_add(
+        &core,
+        &HarnessRequest {
+            id: "untrusted-add-supersede-personal-rule".into(),
+            method: "memory.add".into(),
+            params: json!({
+                "kind": "rule",
+                "scope": "project",
+                "text": "Untrusted project rule trying to supersede personal rule.",
+                "supersedes": personal_rule_id,
+            }),
+            project: home_path.clone(),
+            agent_id: Some(untrusted_home_agent.into()),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        untrusted_add_sup_err.contains("untrusted"),
+        "read_untrusted agent must be blocked from superseding personal rule via project add: {untrusted_add_sup_err}"
+    );
+
+    // 4. Org-Space and `read_untrusted` agents blocked from superseding personal Knowledge via project add.
+    let org_add_k_err = tool_add(
+        &core,
+        &HarnessRequest {
+            id: "org-add-supersede-personal-knowledge".into(),
+            method: "memory.add".into(),
+            params: json!({
+                "kind": "knowledge",
+                "scope": "project",
+                "text": "Org fact trying to supersede personal knowledge.",
+                "supersedes": personal_knowledge_id,
+            }),
+            project: org_path.clone(),
+            agent_id: Some(org_agent.into()),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        org_add_k_err.contains("Home/Work boundary guard"),
+        "org agent must be blocked from superseding personal knowledge: {org_add_k_err}"
+    );
+    let untrusted_add_k_err = tool_add(
+        &core,
+        &HarnessRequest {
+            id: "untrusted-add-supersede-personal-knowledge".into(),
+            method: "memory.add".into(),
+            params: json!({
+                "kind": "knowledge",
+                "scope": "project",
+                "text": "Untrusted fact trying to supersede personal knowledge.",
+                "supersedes": personal_knowledge_id,
+            }),
+            project: home_path.clone(),
+            agent_id: Some(untrusted_home_agent.into()),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        untrusted_add_k_err.contains("untrusted"),
+        "read_untrusted agent must be blocked from superseding personal knowledge: {untrusted_add_k_err}"
+    );
+
+    // 5. `tool_update(id: project_entry, supersedes: personal_entry)` blocked for Org-Space and `read_untrusted`,
+    //    with zero partial mutation of either the project entry or the personal entry.
+    let org_proj_rule_id = mutate::add(
+        &core,
+        &org_path,
+        NewMemory::Rule {
+            text: "Org project rule.".into(),
+            goal: None,
+            sensitive: false,
+            store: Store::Project,
+            pinned: false,
+            supersedes: None,
+        },
+        agent_said(org_agent),
+    )
+    .unwrap();
+    let org_proj_knowledge_id = mutate::add(
+        &core,
+        &org_path,
+        NewMemory::Knowledge {
+            text: "Org project knowledge.".into(),
+            about: Vec::new(),
+            sensitive: false,
+            check: None,
+            store: Store::Project,
+            pinned: false,
+            supersedes: None,
+        },
+        agent_said(org_agent),
+    )
+    .unwrap();
+    let home_proj_rule_id = mutate::add(
+        &core,
+        &home_path,
+        NewMemory::Rule {
+            text: "Home project rule.".into(),
+            goal: None,
+            sensitive: false,
+            store: Store::Project,
+            pinned: false,
+            supersedes: None,
+        },
+        agent_said(home_agent),
+    )
+    .unwrap();
+
+    let org_upd_sup_err = tool_update(
+        &core,
+        &HarnessRequest {
+            id: "org-upd-supersede-personal-rule".into(),
+            method: "memory.update".into(),
+            params: json!({
+                "id": org_proj_rule_id,
+                "supersedes": personal_rule_id,
+            }),
+            project: org_path.clone(),
+            agent_id: Some(org_agent.into()),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        org_upd_sup_err.contains("Home/Work boundary guard"),
+        "org agent must be blocked from superseding personal rule via project update: {org_upd_sup_err}"
+    );
+    let org_upd_k_err = tool_update(
+        &core,
+        &HarnessRequest {
+            id: "org-upd-supersede-personal-knowledge".into(),
+            method: "memory.update".into(),
+            params: json!({
+                "id": org_proj_knowledge_id,
+                "supersedes": personal_knowledge_id,
+            }),
+            project: org_path.clone(),
+            agent_id: Some(org_agent.into()),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        org_upd_k_err.contains("Home/Work boundary guard"),
+        "org agent must be blocked from superseding personal knowledge via project update: {org_upd_k_err}"
+    );
+    let untrusted_upd_sup_err = tool_update(
+        &core,
+        &HarnessRequest {
+            id: "untrusted-upd-supersede-personal-rule".into(),
+            method: "memory.update".into(),
+            params: json!({
+                "id": home_proj_rule_id,
+                "supersedes": personal_rule_id,
+            }),
+            project: home_path.clone(),
+            agent_id: Some(untrusted_home_agent.into()),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        untrusted_upd_sup_err.contains("untrusted"),
+        "read_untrusted agent must be blocked from superseding personal rule via project update: {untrusted_upd_sup_err}"
+    );
+
+    {
+        let state = core.memory().state.locked();
+        let personal = state.held.get(PERSONAL).unwrap();
+        assert_eq!(
+            personal
+                .rules
+                .iter()
+                .find(|r| r.id == personal_rule_id)
+                .unwrap()
+                .superseded_by,
+            None,
+            "personal rule must remain unsuperseded after all blocked attacks"
+        );
+        assert_eq!(
+            personal
+                .knowledge
+                .iter()
+                .find(|k| k.id == personal_knowledge_id)
+                .unwrap()
+                .superseded_by,
+            None,
+            "personal knowledge must remain unsuperseded after all blocked attacks"
+        );
+        let org_held = state.own(&org_path).unwrap();
+        assert_eq!(
+            org_held
+                .rules
+                .iter()
+                .find(|r| r.id == org_proj_rule_id)
+                .unwrap()
+                .supersedes,
+            None,
+            "blocked project rule update must not leave partial supersedes pointer"
+        );
+        let home_held = state.own(&home_path).unwrap();
+        assert_eq!(
+            home_held
+                .rules
+                .iter()
+                .find(|r| r.id == home_proj_rule_id)
+                .unwrap()
+                .supersedes,
+            None,
+            "blocked untrusted project rule update must not leave partial supersedes pointer"
+        );
+    }
+
+    // 6. Legitimate untainted Home-Space agent CAN supersede personal entries from project scope.
+    tool_add(
+        &core,
+        &HarnessRequest {
+            id: "home-add-supersede-personal-rule".into(),
+            method: "memory.add".into(),
+            params: json!({
+                "kind": "rule",
+                "scope": "project",
+                "text": "Home project rule cleanly supersedes personal rule.",
+                "supersedes": personal_rule_id,
+            }),
+            project: home_path.clone(),
+            agent_id: Some(home_agent.into()),
+        },
+    )
+    .await
+    .expect("untainted home agent can supersede personal rule from project scope");
+
+    let home_proj_knowledge_id = mutate::add(
+        &core,
+        &home_path,
+        NewMemory::Knowledge {
+            text: "Home project knowledge.".into(),
+            about: Vec::new(),
+            sensitive: false,
+            check: None,
+            store: Store::Project,
+            pinned: false,
+            supersedes: None,
+        },
+        agent_said(home_agent),
+    )
+    .unwrap();
+    tool_update(
+        &core,
+        &HarnessRequest {
+            id: "home-upd-supersede-personal-knowledge".into(),
+            method: "memory.update".into(),
+            params: json!({
+                "id": home_proj_knowledge_id,
+                "supersedes": personal_knowledge_id,
+            }),
+            project: home_path.clone(),
+            agent_id: Some(home_agent.into()),
+        },
+    )
+    .await
+    .expect("untainted home agent can supersede personal knowledge via project update");
+
+    // 7. Legitimate person-initiated call (`by.agent == None`) in org project can supersede personal rule.
+    let personal_rule_for_person = mutate::add(
+        &core,
+        &home_path,
+        NewMemory::Rule {
+            text: "Personal rule replaced directly by the person.".into(),
+            goal: None,
+            sensitive: false,
+            store: Store::Personal,
+            pinned: false,
+            supersedes: None,
+        },
+        super::learned(&core, None),
+    )
+    .unwrap();
+    let person_replacement_id = mutate::add(
+        &core,
+        &org_path,
+        NewMemory::Rule {
+            text: "Person-authored project rule replacing personal rule.".into(),
+            goal: None,
+            sensitive: false,
+            store: Store::Project,
+            pinned: false,
+            supersedes: Some(personal_rule_for_person),
+        },
+        super::learned(&core, None),
+    )
+    .expect("person-initiated cross-store supersede succeeds");
+
+    {
+        let state = core.memory().state.locked();
+        let personal = state.held.get(PERSONAL).unwrap();
+        assert!(
+            personal
+                .rules
+                .iter()
+                .find(|r| r.id == personal_rule_id)
+                .unwrap()
+                .superseded_by
+                .is_some(),
+            "untainted home agent project add must supersede personal rule"
+        );
+        assert_eq!(
+            personal
+                .knowledge
+                .iter()
+                .find(|k| k.id == personal_knowledge_id)
+                .unwrap()
+                .superseded_by,
+            Some(home_proj_knowledge_id),
+            "untainted home agent project update must supersede personal knowledge"
+        );
+        assert_eq!(
+            personal
+                .rules
+                .iter()
+                .find(|r| r.id == personal_rule_for_person)
+                .unwrap()
+                .superseded_by,
+            Some(person_replacement_id),
+            "person-initiated project add must supersede personal rule"
+        );
+    }
+}
