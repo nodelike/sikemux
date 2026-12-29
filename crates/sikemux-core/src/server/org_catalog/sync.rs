@@ -7795,7 +7795,7 @@ mod tests {
         core.workspaces()
             .put_agent(new_agent(
                 "ag-columbus".into(),
-                "antigravity".into(),
+                "claude".into(),
                 columbus.id.clone(),
                 columbus.path.clone(),
                 PermissionMode::WorkspaceWrite,
@@ -7804,7 +7804,7 @@ mod tests {
         core.workspaces()
             .put_agent(new_agent(
                 "ag-ops".into(),
-                "antigravity".into(),
+                "claude".into(),
                 ops.id.clone(),
                 ops.path.clone(),
                 PermissionMode::WorkspaceWrite,
@@ -8128,7 +8128,7 @@ mod tests {
         core.workspaces()
             .put_agent(new_agent(
                 "ag-secret".into(),
-                "antigravity".into(),
+                "claude".into(),
                 secret_proj.id.clone(),
                 secret_proj.path.clone(),
                 PermissionMode::WorkspaceWrite,
