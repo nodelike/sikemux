@@ -270,14 +270,19 @@ pub fn manifest(core: &Core, plugin: &str) -> Option<&'static Manifest> {
         .find(|manifest| manifest.id == plugin)
 }
 
+/// Whether `failure` means the connector is signed out or its credentials expired
+/// (strictly excluding 403 Forbidden / ACL errors).
+pub fn is_signed_out(failure: &PluginFailure) -> bool {
+    matches!(
+        failure.category,
+        FailureCategory::Unconfigured | FailureCategory::Auth
+    ) || matches!(failure.status, Some(401))
+}
+
 /// An agent cannot sign in on the person's behalf, so a signed-out plugin says
 /// who can fix it and where.
 pub fn explain(failure: &PluginFailure) -> String {
-    let signed_out = matches!(
-        failure.category,
-        FailureCategory::Unconfigured | FailureCategory::Auth
-    ) || matches!(failure.status, Some(401));
-    if signed_out {
+    if is_signed_out(failure) {
         format!(
             "{} is not signed in ({}). Call sign_in with it and why you need it, then end your turn: Sikemux tells you once the person signed in. Do not switch to another tool or MCP server for it.",
             failure.plugin, failure.message

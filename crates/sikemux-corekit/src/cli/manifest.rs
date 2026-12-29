@@ -137,9 +137,9 @@ pub fn instructions_for_workspace(guide: &str, simulator: bool, git: bool) -> St
     let mut instructions = format!(
         "Sikemux runs the workspace and desk browser. Use `{guide}` for topics/schemas and `{GATEWAY_CALL}` for unlisted tools; habits live in `sikemux-workflows`.\n\
          {processes_line}\n\
-         - Browser & auth: `browser` (`navigate`/`drive`, WebKit signed in; never headless Chromium/curl). Check desk profiles + `vault` (`list`/`fill`, passwords/TOTP) first; open CLI auth URLs via `browser` (`navigate`; `desktop_drive` only for external-only sessions).\n\
+         - Browser & auth: `browser` (`navigate`/`drive`, WebKit signed in; never headless Chromium/curl). Check desk profiles + `vault` (`list`/`fill`, passwords/TOTP) first; open non-connector CLI auth URLs via `browser` (`navigate`; `desktop_drive` only for external-only sessions).\n\
          - Visuals: `page` (`show` `.md`, `preview`->`show` `.html`) Artifacts + 2-3 line summary (`[title](sikemux://artifact/<id>)`) for plans/specs/reports/mockups; inline `![caption](/abs/path.png)` (never raw paths or `page` `show`), `mermaid`/`dbml`, tables, `$math$`, `<details>`.\n\
-         - Connectors & skills: plugin tools use the person's sign-in (`sign_in`, never prose/substitute). Manage skills via `skills`.\n\
+         - Connectors & skills: connector & AWS SSO auth use `call` `sign_in` (`connectors`, `why`; never `aws sso login`, `browser`, `ask`, or prose). Manage skills via `skills`.\n\
          {agents_line}\n\
          - Human & secret gates (never prose): missing secrets -> `vault` (`request` after `list`); CAPTCHA (never bypass), passkey/Touch ID, non-Vault 2FA, payment, unexpected OAuth scope, or choice -> `ask` (lead else person; end turn). Pass `tabId` on `ask` for live takeover after pre-filling known fields/checkboxes; for disruptive local actions, offer a choice to run it yourself."
     );
@@ -668,6 +668,8 @@ mod tests {
             text.contains("CLI auth URLs via `browser` (`navigate`"),
             "{text}"
         );
+        assert!(text.contains("AWS SSO auth use `call` `sign_in`"), "{text}");
+        assert!(text.contains("never `aws sso login`"), "{text}");
         assert!(text.contains("desktop_drive"), "{text}");
         assert!(!text.contains("login/CAPTCHA"), "{text}");
         assert!(text.contains("CAPTCHA (never bypass)"), "{text}");

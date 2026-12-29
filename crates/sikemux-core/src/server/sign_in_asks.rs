@@ -104,26 +104,14 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         );
     }
 
-    let known = manifests(core);
     let mut connectors = Vec::new();
     let mut seen_connectors = BTreeSet::new();
     for named in asked_connectors {
-        let found = known
-            .iter()
-            .find(|manifest| {
-                manifest.id == named
-                    || manifest.id.strip_prefix("sikemux.") == Some(named)
-                    || manifest.name.eq_ignore_ascii_case(named)
-            })
-            .map(|manifest| (manifest.id.clone(), manifest.name.clone()))
-            .or_else(|| {
-                core.config()
-                    .plugins
-                    .and_then(|provided| provided.0.remote_lookup(named))
-            });
-        let Some((connector_id, connector_name)) = found else {
-            let mut names: Vec<String> =
-                known.iter().map(|manifest| manifest.name.clone()).collect();
+        let Some((connector_id, connector_name)) = resolve_connector(core, named) else {
+            let mut names: Vec<String> = manifests(core)
+                .iter()
+                .map(|manifest| manifest.name.clone())
+                .collect();
             if let Some(provided) = core.config().plugins {
                 names.extend(provided.0.remote_names());
             }
@@ -241,6 +229,511 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         "shown": true,
         "note": note,
     }))
+}
+
+/// Resolves a connector by full id (`sikemux.aws` / `mcp.atlassian`), short id (`aws`),
+/// or display name (`AWS`), returning `(plugin_id, display_name)`.
+fn resolve_connector(core: &Core, named: &str) -> Option<(String, String)> {
+    manifests(core)
+        .iter()
+        .find(|manifest| {
+            manifest.id == named
+                || manifest.id.strip_prefix("sikemux.") == Some(named)
+                || manifest.name.eq_ignore_ascii_case(named)
+        })
+        .map(|manifest| (manifest.id.clone(), manifest.name.clone()))
+        .or_else(|| {
+            core.config()
+                .plugins
+                .and_then(|provided| provided.0.remote_lookup(named))
+        })
+}
+
+/// Emits an inline connector sign-in card when a connector tool call fails with missing or
+/// expired auth, reusing any open card already waiting on that connector.
+pub(crate) fn emit_connector_auth_card(
+    core: &Core,
+    agent_id: &str,
+    plugin_id: &str,
+    tool_name: &str,
+    failure: &PluginFailure,
+) -> Option<Value> {
+    let (connector_id, connector_name) = resolve_connector(core, plugin_id)?;
+    if super::plugins::disabled(core).contains(&connector_id) {
+        return None;
+    }
+    let why = format!("Sign in to {connector_name} to run {tool_name}");
+    let (card_id, _) = upsert_connector_card(
+        core,
+        agent_id,
+        &why,
+        vec![(connector_id.clone(), connector_name.clone())],
+    );
+    Some(json!({
+        "needsSignIn": true,
+        "shown": true,
+        "cardId": card_id,
+        "connector": connector_name,
+        "connectorId": connector_id,
+        "error": failure.message,
+        "note": format!(
+            "A sign-in card for {connector_name} is now in your chat ({}). End your turn now: Sikemux messages you once the person signs in so you can retry.",
+            failure.message
+        ),
+    }))
+}
+
+/// Detects connector auth/SSO sign-in requests inside an `ask` and auto-emits a companion
+/// in-chat sign-in card so the person can sign in with one click instead of asking for the card.
+pub(crate) fn emit_connectors_for_ask(
+    core: &Core,
+    agent_id: &str,
+    texts: &[&str],
+    why: &str,
+) -> Option<(String, Vec<String>)> {
+    let detected = detect_connectors_needing_sign_in(core, texts);
+    if detected.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = detected.iter().map(|(_, name)| name.clone()).collect();
+    let (card_id, added_any) = upsert_connector_card(core, agent_id, why, detected);
+    added_any.then_some((card_id, names))
+}
+
+/// Adds `wanted` connectors to `agent_id`'s open sign-in card (or opens a new card), preserving
+/// any existing waiting connectors/harnesses. Returns `(card_id, published_new_or_updated)`.
+fn upsert_connector_card(
+    core: &Core,
+    agent_id: &str,
+    why: &str,
+    wanted: Vec<(String, String)>,
+) -> (String, bool) {
+    if let Some((existing, _)) = waiting(core, agent_id) {
+        let already_covered = wanted.iter().all(|(id, _)| {
+            existing
+                .connectors
+                .iter()
+                .any(|c| c.id == *id && c.state != SignInState::SignedIn)
+        });
+        if already_covered {
+            return (existing.id, false);
+        }
+        let mut connectors = existing.connectors;
+        for (id, name) in wanted {
+            if let Some(found) = connectors.iter_mut().find(|c| c.id == id) {
+                found.state = SignInState::Waiting;
+            } else {
+                connectors.push(SignInConnector {
+                    id,
+                    name,
+                    state: SignInState::Waiting,
+                });
+            }
+        }
+        let card = build_card(
+            core,
+            agent_id,
+            &existing.why,
+            connectors,
+            existing.harnesses,
+        );
+        let card_id = card.id.clone();
+        publish_card(core, agent_id, card);
+        return (card_id, true);
+    }
+    let connectors = wanted
+        .into_iter()
+        .map(|(id, name)| SignInConnector {
+            id,
+            name,
+            state: SignInState::Waiting,
+        })
+        .collect();
+    let card = build_card(core, agent_id, why, connectors, Vec::new());
+    let card_id = card.id.clone();
+    publish_card(core, agent_id, card);
+    (card_id, true)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Token {
+    Word(String),
+    Paren,
+}
+
+fn tokenize_sentence(sentence: &str) -> Vec<Token> {
+    let mut tokens = Vec::new();
+    let mut chars = sentence.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '(' {
+            // Collapse balanced parenthetical spans (e.g. AWS profile names) so
+            // `<connector> sso (<profile>) is expired` stays adjacent.
+            let mut look = chars.clone();
+            if look.any(|inner| inner == ')') {
+                for inner in chars.by_ref() {
+                    if inner == ')' {
+                        break;
+                    }
+                }
+                tokens.push(Token::Paren);
+                continue;
+            }
+        }
+        if matches!(ch, '`' | '*') {
+            continue;
+        }
+        if ch.is_alphanumeric() {
+            let mut word = String::new();
+            for lower in ch.to_lowercase() {
+                word.push(lower);
+            }
+            while let Some(&next) = chars.peek() {
+                if next.is_alphanumeric() {
+                    chars.next();
+                    for lower in next.to_lowercase() {
+                        word.push(lower);
+                    }
+                } else if next == '-' {
+                    let mut look = chars.clone();
+                    look.next();
+                    if look.peek().is_some_and(|after| after.is_alphanumeric()) {
+                        chars.next();
+                        word.push('-');
+                    } else {
+                        break;
+                    }
+                } else if matches!(next, '`' | '*') {
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            tokens.push(Token::Word(word));
+        }
+    }
+    tokens
+}
+
+fn word_at(tokens: &[Token], index: usize) -> Option<&str> {
+    match tokens.get(index)? {
+        Token::Word(word) => Some(word.as_str()),
+        Token::Paren => None,
+    }
+}
+
+fn words_match(tokens: &[Token], start: usize, expected: &[&str]) -> bool {
+    expected
+        .iter()
+        .enumerate()
+        .all(|(offset, want)| word_at(tokens, start + offset) == Some(*want))
+}
+
+fn ends_with_words(tokens: &[Token], end: usize, expected: &[&str]) -> bool {
+    end >= expected.len() && words_match(tokens, end - expected.len(), expected)
+}
+
+fn is_auth_noun(word: &str) -> bool {
+    matches!(
+        word,
+        "sso"
+            | "auth"
+            | "token"
+            | "tokens"
+            | "session"
+            | "sessions"
+            | "credential"
+            | "credentials"
+            | "login"
+            | "oauth"
+            | "sign-in"
+            | "signin"
+    )
+}
+
+fn is_discussion_noun(word: &str) -> bool {
+    matches!(
+        word,
+        "bug"
+            | "bugs"
+            | "error"
+            | "errors"
+            | "handling"
+            | "handler"
+            | "test"
+            | "tests"
+            | "flow"
+            | "page"
+            | "screen"
+            | "ui"
+            | "pr"
+            | "commit"
+            | "issue"
+            | "fix"
+            | "migration"
+            | "policy"
+            | "ttl"
+            | "expiry"
+            | "logic"
+            | "check"
+            | "checks"
+            | "behavior"
+            | "behaviour"
+    )
+}
+
+fn alias_matches_auth_request(tokens: &[Token], start: usize, alias: &[&str]) -> bool {
+    let end = start + alias.len();
+    let next_is_auth_noun = word_at(tokens, end).is_some_and(is_auth_noun);
+
+    // 1. Check direct sign-in / re-auth / refresh imperative immediately before the alias.
+    let mut pre = start;
+    let mut saw_expired_before = false;
+    for _ in 0..2 {
+        let Some(prev) = pre.checked_sub(1).and_then(|ix| word_at(tokens, ix)) else {
+            break;
+        };
+        if matches!(prev, "expired" | "stale") {
+            saw_expired_before = true;
+            pre -= 1;
+        } else if matches!(prev, "the" | "your" | "our" | "my") {
+            pre -= 1;
+        } else {
+            break;
+        }
+    }
+    const SIGN_IN_PREFIXES: &[&[&str]] = &[
+        &["sign", "in", "to"],
+        &["sign", "in", "into"],
+        &["sign", "back", "in", "to"],
+        &["sign", "back", "in", "into"],
+        &["sign-in", "to"],
+        &["signin", "to"],
+        &["log", "in", "to"],
+        &["log", "in", "into"],
+        &["log", "back", "in", "to"],
+        &["login", "to"],
+        &["log-in", "to"],
+        &["reauth"],
+        &["re-auth"],
+        &["reauthenticate"],
+        &["re-authenticate"],
+        &["authenticate", "to"],
+        &["authenticate", "into"],
+    ];
+    if SIGN_IN_PREFIXES
+        .iter()
+        .any(|prefix| ends_with_words(tokens, pre, prefix))
+    {
+        return true;
+    }
+    if ends_with_words(tokens, pre, &["reconnect"])
+        && matches!(
+            word_at(tokens, end),
+            None | Some(
+                "connector"
+                    | "plugin"
+                    | "integration"
+                    | "account"
+                    | "auth"
+                    | "sso"
+                    | "session"
+                    | "token"
+                    | "to"
+                    | "for"
+                    | "so"
+                    | "before"
+                    | "first"
+                    | "and"
+            )
+        )
+    {
+        return true;
+    }
+    if (ends_with_words(tokens, pre, &["refresh"]) || ends_with_words(tokens, pre, &["renew"]))
+        && (saw_expired_before || next_is_auth_noun)
+    {
+        return true;
+    }
+    if saw_expired_before
+        && next_is_auth_noun
+        && !word_at(tokens, end + 1).is_some_and(is_discussion_noun)
+    {
+        return true;
+    }
+
+    // 2. Check auth status/action immediately after the alias.
+    if alias == ["aws"] && words_match(tokens, end, &["sso", "login"]) {
+        return true;
+    }
+    let mut pos = end;
+    let mut has_auth_noun = false;
+    for _ in 0..2 {
+        if word_at(tokens, pos).is_some_and(is_auth_noun) {
+            has_auth_noun = true;
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+    if has_auth_noun
+        && matches!(
+            word_at(tokens, pos),
+            Some("refresh" | "reauth" | "re-auth" | "reauthentication" | "re-authentication")
+        )
+    {
+        return true;
+    }
+    let mut saw_paren = false;
+    if matches!(tokens.get(pos), Some(Token::Paren)) {
+        saw_paren = true;
+        pos += 1;
+    }
+    let mut saw_copula = false;
+    for _ in 0..2 {
+        if matches!(
+            word_at(tokens, pos),
+            Some("is" | "has" | "are" | "have" | "was" | "were" | "currently" | "still")
+        ) {
+            saw_copula = true;
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+    if word_at(tokens, pos) == Some("expired") && (has_auth_noun || saw_copula || saw_paren) {
+        return true;
+    }
+    const EXPIRED_PREDICATES: &[&[&str]] = &[
+        &["signed", "out"],
+        &["logged", "out"],
+        &["not", "signed", "in"],
+        &["not", "logged", "in"],
+        &["not", "authenticated"],
+        &["unauthenticated"],
+        &["refresh", "failed"],
+        &["needs", "sign-in"],
+        &["needs", "signin"],
+        &["needs", "sign", "in"],
+        &["needs", "log", "in"],
+        &["needs", "reauth"],
+        &["needs", "re-auth"],
+        &["needs", "reauthentication"],
+        &["needs", "re-authentication"],
+        &["needs", "refresh"],
+        &["needs", "sso", "refresh"],
+        &["needs", "auth", "refresh"],
+        &["needs", "authentication"],
+        &["need", "sign-in"],
+        &["need", "signin"],
+        &["need", "sign", "in"],
+        &["need", "reauth"],
+        &["need", "re-auth"],
+        &["need", "refresh"],
+        &["requires", "sign-in"],
+        &["requires", "signin"],
+        &["requires", "sign", "in"],
+        &["requires", "reauth"],
+        &["requires", "re-auth"],
+        &["requires", "refresh"],
+        &["requires", "authentication"],
+    ];
+    EXPIRED_PREDICATES
+        .iter()
+        .any(|predicate| words_match(tokens, pos, predicate))
+}
+
+fn connector_aliases(id: &str, name: &str) -> Vec<Vec<String>> {
+    let mut raw = vec![name.to_lowercase()];
+    if let Some(short) = id
+        .strip_prefix("sikemux.")
+        .or_else(|| id.strip_prefix("mcp."))
+    {
+        let short_lower = short.to_lowercase();
+        if !raw.contains(&short_lower) {
+            raw.push(short_lower);
+        }
+    }
+    if id == "mcp.atlassian" || name.eq_ignore_ascii_case("atlassian") {
+        raw.push("jira".to_owned());
+        raw.push("confluence".to_owned());
+    }
+    if id == "sikemux.googleplay" {
+        raw.push("play console".to_owned());
+    }
+    let mut out = Vec::new();
+    for entry in raw {
+        let words: Vec<String> = entry
+            .split_whitespace()
+            .filter(|part| !part.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if !words.is_empty() && !out.contains(&words) {
+            out.push(words);
+        }
+    }
+    out
+}
+
+fn sign_in_capable_connectors(core: &Core) -> Vec<(String, String)> {
+    let disabled: BTreeSet<String> = super::plugins::disabled(core).into_iter().collect();
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for manifest in manifests(core) {
+        if manifest.account_methods.is_empty() || disabled.contains(&manifest.id) {
+            continue;
+        }
+        if seen.insert(manifest.id.clone()) {
+            out.push((manifest.id.clone(), manifest.name.clone()));
+        }
+    }
+    if let Some(provided) = core.config().plugins {
+        for remote_name in provided.0.remote_names() {
+            if let Some((id, name)) = provided.0.remote_lookup(&remote_name) {
+                if !disabled.contains(&id) && seen.insert(id.clone()) {
+                    out.push((id, name));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Scans `texts` for explicit requests to sign in to or refresh expired auth for any enabled
+/// sign-in-capable connector in `core`.
+pub(crate) fn detect_connectors_needing_sign_in(
+    core: &Core,
+    texts: &[&str],
+) -> Vec<(String, String)> {
+    let candidates = sign_in_capable_connectors(core);
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let sentences: Vec<Vec<Token>> = texts
+        .iter()
+        .flat_map(|text| text.split(['\n', '.', '?', '!', ';']))
+        .map(tokenize_sentence)
+        .filter(|tokens| !tokens.is_empty())
+        .collect();
+    if sentences.is_empty() {
+        return Vec::new();
+    }
+    let mut matched = Vec::new();
+    for (id, name) in candidates {
+        let aliases = connector_aliases(&id, &name);
+        let hit = aliases.iter().any(|alias| {
+            let alias_refs: Vec<&str> = alias.iter().map(String::as_str).collect();
+            sentences.iter().any(|tokens| {
+                (0..tokens.len()).any(|start| {
+                    words_match(tokens, start, &alias_refs)
+                        && alias_matches_auth_request(tokens, start, &alias_refs)
+                })
+            })
+        });
+        if hit {
+            matched.push((id, name));
+        }
+    }
+    matched
 }
 
 /// Emits an inline harness install or sign-in card targeting `host` (`None` = local) for

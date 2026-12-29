@@ -32,7 +32,7 @@ use sikemux_process::sync::Locked;
 use sikemux_view::plugins::Listed;
 
 pub use super::plugged::manifest::{AgentTool, CodeHostSpec, Compare, Manifest, ToolFamily};
-pub(crate) use super::plugged::{call, explain, manifest, manifests, plugins};
+pub(crate) use super::plugged::{call, explain, is_signed_out, manifest, manifests, plugins};
 pub use super::plugged::{
     Answer, ConnectedM365Account, ConnectedMailAccount, Gated, HostApiSigner, Listing, Plugins,
     Provided, Sink, StreamEvent,
@@ -600,16 +600,31 @@ pub(crate) async fn call_agent_tool_with_mandate(
                 candidate.as_ref(),
             );
         }
-        let result = match bypassed_gate {
-            Some(gated) => {
-                let answer = plugins
-                    .call(&gated.plugin, &gated.method, arguments)
-                    .await
-                    .map_err(|failure| explain(&failure))?;
+        let outcome = match bypassed_gate {
+            Some(gated) => plugins.call(&gated.plugin, &gated.method, arguments).await,
+            None => plugins.call_agent_tool(name, arguments).await,
+        };
+        let result = match outcome {
+            Ok(answer) => {
                 tool_ran(core, name);
                 answer
             }
-            None => run_agent_tool(core, name, arguments).await?,
+            Err(failure) => {
+                if is_signed_out(&failure) {
+                    if let Some(agent_id) = request.agent_id.as_deref() {
+                        if let Some(card_reply) = super::sign_in_asks::emit_connector_auth_card(
+                            core,
+                            agent_id,
+                            &failure.plugin,
+                            name,
+                            &failure,
+                        ) {
+                            return Ok(card_reply);
+                        }
+                    }
+                }
+                return Err(explain(&failure));
+            }
         };
         if let Some(cand) = &candidate {
             super::outbound_budget::record_completed(core, cand);

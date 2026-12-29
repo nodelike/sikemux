@@ -837,14 +837,50 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             .to_owned();
         messages::group::note_person_ask_and_flush(core, &agent_id, summary).await;
     }
+    let auto_sign_in = if question.tab.is_none() && !simulator_named {
+        let mut texts: Vec<&str> = Vec::with_capacity(2 + question.choices.len() * 2);
+        if let Some(header) = question.header.as_deref() {
+            texts.push(header);
+        }
+        texts.push(&question.text);
+        for choice in &question.choices {
+            texts.push(&choice.label);
+            if let Some(detail) = choice.detail.as_deref() {
+                texts.push(detail);
+            }
+        }
+        let why = question
+            .header
+            .as_deref()
+            .unwrap_or_else(|| question.text.lines().next().unwrap_or(&question.text));
+        super::sign_in_asks::emit_connectors_for_ask(core, &agent_id, &texts, why)
+    } else {
+        None
+    };
+    let mut note = left_off(
+        sent_note(&question),
+        about_wanted.filter(|_| question.about.is_none()),
+        &unknown_pages,
+    );
+    if let Some((_, names)) = &auto_sign_in {
+        note.push_str(&format!(
+            " Also sent an in-chat sign-in card for {} (call sign_in directly next time instead of asking in prose).",
+            names.join(", ")
+        ));
+    }
     let mut answer = json!({
         "questionId": question.id,
         "askedOf": match &question.stage {
             Stage::Lead { lead_name, .. } => super::names::at_name(lead_name),
             Stage::Person { .. } => "the person".to_owned(),
         },
-        "note": left_off(sent_note(&question), about_wanted.filter(|_| question.about.is_none()), &unknown_pages),
+        "note": note,
     });
+    if let (Some((card_id, names)), Some(object)) = (auto_sign_in, answer.as_object_mut()) {
+        object.insert("signInShown".into(), json!(true));
+        object.insert("signInCardId".into(), json!(card_id));
+        object.insert("signInConnectors".into(), json!(names));
+    }
     if let (Some(call_tab), Some(object)) = (&question.tab, answer.as_object_mut()) {
         object.insert("tabId".into(), json!(call_tab.tab_id));
     }

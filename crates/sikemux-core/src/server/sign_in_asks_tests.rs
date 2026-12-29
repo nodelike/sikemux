@@ -1059,3 +1059,365 @@ async fn follow_up_prompt_keeps_sign_in_card_open_until_signed_in_or_dismissed()
     assert!(dismissed.skipped);
     assert!(!dismissed.open());
 }
+
+struct MultiFakePlugins {
+    manifests: Vec<super::super::plugins::Manifest>,
+    disabled: std::sync::Mutex<Vec<String>>,
+    signed_in: std::sync::atomic::AtomicBool,
+    tool_failure: std::sync::Mutex<Option<PluginFailure>>,
+}
+
+impl super::super::plugins::Plugins for MultiFakePlugins {
+    fn manifests(&self) -> Vec<&super::super::plugins::Manifest> {
+        self.manifests.iter().collect()
+    }
+
+    fn set_disabled(&self, ids: Vec<String>) {
+        *self.disabled.lock().unwrap() = ids;
+    }
+
+    fn disabled(&self) -> Vec<String> {
+        self.disabled.lock().unwrap().clone()
+    }
+
+    fn relay_sign_in(&self, _landed: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn offers_agent_tools(&self, _plugin: &str) -> bool {
+        true
+    }
+
+    fn agent_environment(
+        &self,
+        _project: &std::path::Path,
+    ) -> std::collections::BTreeMap<String, String> {
+        Default::default()
+    }
+
+    fn call<'a>(
+        &'a self,
+        plugin: &'a str,
+        method: &'a str,
+        _params: Value,
+    ) -> super::super::plugins::Answer<'a, Value> {
+        let authed = self.signed_in.load(std::sync::atomic::Ordering::SeqCst);
+        let plugin = plugin.to_owned();
+        let method = method.to_owned();
+        Box::pin(async move {
+            if method == "status" {
+                Ok(json!({
+                    "configured": authed,
+                    "ok": authed,
+                    "authFailed": !authed,
+                    "message": null,
+                }))
+            } else {
+                Err(PluginFailure::new(
+                    &plugin,
+                    FailureCategory::UnknownMethod,
+                    "unknown",
+                ))
+            }
+        })
+    }
+
+    fn stream<'a>(
+        &'a self,
+        plugin: &'a str,
+        _method: &'a str,
+        _params: Value,
+        _sink: super::super::plugins::Sink,
+    ) -> super::super::plugins::Answer<'a, ()> {
+        let plugin = plugin.to_owned();
+        Box::pin(async move {
+            Err(PluginFailure::new(
+                &plugin,
+                FailureCategory::UnknownMethod,
+                "unknown",
+            ))
+        })
+    }
+
+    fn agent_tools<'a>(&'a self, _remotes: &'a [String]) -> super::super::plugins::Listing<'a> {
+        Box::pin(async { Vec::new() })
+    }
+
+    fn gated(&self, _name: &str) -> Option<super::super::plugins::Gated> {
+        None
+    }
+
+    fn call_agent_tool<'a>(
+        &'a self,
+        _name: &'a str,
+        _arguments: Value,
+    ) -> super::super::plugins::Answer<'a, Value> {
+        let failure = self.tool_failure.lock().unwrap().clone();
+        Box::pin(async move {
+            match failure {
+                Some(err) => Err(err),
+                None => Ok(json!({ "ok": true })),
+            }
+        })
+    }
+
+    fn remote_names(&self) -> Vec<String> {
+        vec!["Atlassian".into()]
+    }
+
+    fn remote_lookup(&self, named: &str) -> Option<(String, String)> {
+        let lower = named.trim().to_lowercase();
+        if matches!(lower.as_str(), "mcp.atlassian" | "atlassian") {
+            Some(("mcp.atlassian".into(), "Atlassian".into()))
+        } else {
+            None
+        }
+    }
+}
+
+fn multi_plugin_core() -> (tempfile::TempDir, Arc<Core>, &'static MultiFakePlugins) {
+    use super::super::plugins::{Manifest, Provided};
+    use super::super::{socket, ServerConfig};
+
+    let dir = tempfile::tempdir().unwrap();
+    let manifests: Vec<Manifest> = serde_json::from_value(json!([
+        {
+            "id": "sikemux.aws",
+            "name": "AWS",
+            "accountMethods": ["setDefaultAccount", "signIn"]
+        },
+        {
+            "id": "sikemux.rundeck",
+            "name": "Rundeck",
+            "accountMethods": ["login", "signInWithToken", "signOut"]
+        },
+        {
+            "id": "sikemux.github",
+            "name": "GitHub",
+            "accountMethods": ["setDefaultAccount", "signIn", "signOut"]
+        },
+        {
+            "id": "sikemux.database",
+            "name": "Database"
+        }
+    ]))
+    .unwrap();
+    let fake = Box::leak(Box::new(MultiFakePlugins {
+        manifests,
+        disabled: std::sync::Mutex::new(Vec::new()),
+        signed_in: std::sync::atomic::AtomicBool::new(false),
+        tool_failure: std::sync::Mutex::new(None),
+    }));
+    let config = ServerConfig {
+        data_dir: Some(dir.path().to_owned()),
+        plugins: Some(Provided(fake)),
+        ..ServerConfig::new(std::path::PathBuf::new())
+    };
+    let core = Core::built(config, socket::not_listening(), 0).unwrap();
+    (dir, core, fake)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ask_mentioning_expired_aws_sso_auto_sends_aws_sign_in_card_only() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use super::super::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+
+    let (dir, core, fake) = multi_plugin_core();
+    let repo = dir.path().join("terraform");
+    std::fs::create_dir_all(&repo).unwrap();
+    let project = add_project(&core, AddProjectParams::at(repo))
+        .await
+        .unwrap();
+
+    let chief_id = "agent-infra-chief";
+    let draft = json!({
+        "id": chief_id,
+        "provider": "antigravity",
+        "project": project.id,
+        "cwd": project.path,
+        "title": "Chief of staff",
+        "permissionMode": "bypass",
+        "asleep": true,
+    });
+    core.workspaces()
+        .put_agent_draft(draft.as_object().cloned().unwrap())
+        .unwrap();
+
+    // Exact CIQ-1622 / PR #124 incident payload: mentions AWS SSO expired AND Rundeck SSM checks blocked.
+    let ask_req = HarnessRequest {
+        id: "ask-1".into(),
+        method: "agent.ask".into(),
+        params: json!({
+            "title": "CIQ-1622 PR #124 Ready",
+            "question": "PR #124 (`7ea32273`, excludes `1dd9bc2`, $0 extra AWS spend, zero prod edits) passed Terraform validate and all 10 shell + 22 Python CI/CD tests. AWS SSO (`DatabaseAdministrator-680864288876`) is expired so live DEV/PROD plan and Rundeck SSM checks are blocked. Refresh SSO and pick how to proceed?",
+            "choices": [
+                { "label": "SSO refreshed: run live DEV+PROD plan & check Rundeck" },
+                { "label": "Hold PR #124 for manual review first" }
+            ]
+        }),
+        agent_id: Some(chief_id.into()),
+        project: project.path.to_string_lossy().into_owned(),
+    };
+
+    let reply = super::super::questions::ask(&core, &ask_req).await.unwrap();
+    assert_eq!(reply["signInShown"], json!(true));
+    assert_eq!(reply["signInConnectors"], json!(["AWS"]));
+    assert!(
+        reply["note"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("in-chat sign-in card for AWS"),
+        "unexpected note: {reply}"
+    );
+
+    let (card, _) = waiting(&core, chief_id).expect("AWS sign-in card should be open");
+    assert_eq!(card.connectors.len(), 1, "must not falsely add Rundeck");
+    assert_eq!(card.connectors[0].id, "sikemux.aws");
+    assert_eq!(card.connectors[0].state, SignInState::Waiting);
+
+    // Completing AWS sign-in resolves the card and wakes @Chief.
+    fake.signed_in.store(true, Ordering::SeqCst);
+    moved(&core, "sikemux.aws", None);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if waiting(&core, chief_id).is_none()
+                && !super::super::messages::waiting_texts(&core, chief_id).is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("AWS sign-in completion should resolve auto-emitted card and wake @Chief");
+
+    let mail = super::super::messages::waiting_texts(&core, chief_id);
+    assert!(
+        mail.iter()
+            .any(|text| text.contains("The person signed in to AWS")),
+        "expected AWS wakeup message, got: {mail:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn connector_tool_auth_failure_auto_emits_sign_in_card_but_forbidden_does_not() {
+    let (_dir, core, fake) = multi_plugin_core();
+    let agent_id = "agent-worker-aws";
+
+    // Auth failure on aws_ecs auto-emits an AWS sign-in card.
+    *fake.tool_failure.lock().unwrap() = Some(PluginFailure::new(
+        "sikemux.aws",
+        FailureCategory::Auth,
+        "the sign-in for profile DatabaseAdministrator-680864288876 expired",
+    ));
+    let req = HarnessRequest {
+        id: "call-1".into(),
+        method: "plugins.call".into(),
+        params: json!({ "tool": "aws_ecs", "arguments": {} }),
+        agent_id: Some(agent_id.into()),
+        project: String::new(),
+    };
+    let first = super::super::plugins::call_agent_tool(&core, &req)
+        .await
+        .expect("auth failure should emit sign-in card reply");
+    assert_eq!(first["needsSignIn"], json!(true));
+    assert_eq!(first["shown"], json!(true));
+    assert_eq!(first["connectorId"], json!("sikemux.aws"));
+    let (card, _) = waiting(&core, agent_id).expect("AWS sign-in card should be open");
+    assert_eq!(card.connectors.len(), 1);
+    assert_eq!(card.connectors[0].id, "sikemux.aws");
+
+    // Repeated auth failure reuses the existing open card without churning its id.
+    let second = super::super::plugins::call_agent_tool(&core, &req)
+        .await
+        .expect("second auth failure should reuse open card");
+    assert_eq!(second["cardId"], json!(card.id));
+
+    // HTTP 403 Forbidden (ACL) on Rundeck must NOT emit a sign-in card.
+    let rundeck_agent = "agent-worker-rundeck";
+    *fake.tool_failure.lock().unwrap() = Some(PluginFailure {
+        status: Some(403),
+        ..PluginFailure::new(
+            "sikemux.rundeck",
+            FailureCategory::Forbidden,
+            "not authorized for /api/44/project/demo/jobs/export",
+        )
+    });
+    let rundeck_req = HarnessRequest {
+        id: "call-2".into(),
+        method: "plugins.call".into(),
+        params: json!({ "tool": "rundeck_jobs", "arguments": {} }),
+        agent_id: Some(rundeck_agent.into()),
+        project: String::new(),
+    };
+    let err = super::super::plugins::call_agent_tool(&core, &rundeck_req)
+        .await
+        .unwrap_err();
+    assert!(err.contains("not authorized"), "unexpected error: {err}");
+    assert!(
+        waiting(&core, rundeck_agent).is_none(),
+        "403 Forbidden must never emit a sign-in card"
+    );
+}
+
+#[test]
+fn detect_connectors_needing_sign_in_matches_auth_requests_without_false_positives() {
+    let (_dir, core, fake) = multi_plugin_core();
+    let detect = |text: &str| -> Vec<String> {
+        detect_connectors_needing_sign_in(&core, &[text])
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    };
+
+    // Real auth / SSO expiry requests must match exact connector(s).
+    assert_eq!(
+        detect("AWS SSO (`DatabaseAdministrator-680864288876`) is expired so live DEV/PROD plan and Rundeck SSM checks are blocked."),
+        vec!["sikemux.aws"]
+    );
+    assert_eq!(
+        detect("Waiting on your AWS SSO refresh (DatabaseAdministrator-680864288876)"),
+        vec!["sikemux.aws"]
+    );
+    assert_eq!(
+        detect("Please sign in to GitHub so I can check PR status."),
+        vec!["sikemux.github"]
+    );
+    assert_eq!(
+        detect("Jira token has expired; please re-authenticate Atlassian."),
+        vec!["mcp.atlassian"]
+    );
+    assert_eq!(
+        detect("Rundeck session expired; sign back in to Rundeck to run the check."),
+        vec!["sikemux.rundeck"]
+    );
+    assert_eq!(
+        detect("Please run `aws sso login` to continue."),
+        vec!["sikemux.aws"]
+    );
+
+    // Non-auth discussions, feature asks, secrets, 403s, and database must NOT match.
+    for benign in [
+        "Should we migrate CI from IAM keys to AWS SSO?",
+        "Pick which AWS SSO role to grant to the staging deploy bot.",
+        "Should we add GitHub OAuth sign-in or magic links to our login page?",
+        "Users can sign in with GitHub or Google — which should be default?",
+        "Refresh the GitHub PR list and re-run CI?",
+        "Rundeck returned 403 Forbidden (not authorized for /jobs/export). Ask admin for ACL?",
+        "Should we rotate the expired GitHub Actions deploy secret in Vault?",
+        "Approve PR #124 that fixes expired AWS token handling in our SDK?",
+        "Database credentials expired on staging; rotate the Postgres password?",
+    ] {
+        assert!(
+            detect(benign).is_empty(),
+            "false positive on benign ask: {benign:?} -> {:?}",
+            detect(benign)
+        );
+    }
+
+    // Disabled connectors must not be auto-emitted.
+    super::super::plugins::Plugins::set_disabled(fake, vec!["sikemux.aws".into()]);
+    assert!(detect("AWS SSO is expired; please refresh AWS SSO.").is_empty());
+}
