@@ -1,0 +1,40 @@
+{
+  "user_id": "user_edon",
+  "answer": {
+    "orgs": [
+      {
+        "id": "org_norden",
+        "name": "Norden",
+        "role": "user",
+        "plan": "active",
+        "policy": {
+          "ruleAdding": "every_member",
+          "asking": true,
+          "dailyQuestions": 30
+        }
+      },
+      {
+        "id": "org_lumen",
+        "name": "LUMENLABS",
+        "role": "user",
+        "plan": "active",
+        "policy": {
+          "ruleAdding": "every_member",
+          "asking": true,
+          "dailyQuestions": 30
+        }
+      },
+      {
+        "id": "org_norden_cloud",
+        "name": "Norden",
+        "role": "user",
+        "plan": "active",
+        "policy": {
+          "ruleAdding": "every_member",
+          "asking": true,
+          "dailyQuestions": 30
+        }
+      }
+    ]
+  }
+}
