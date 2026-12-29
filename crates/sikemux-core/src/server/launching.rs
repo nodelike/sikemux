@@ -1063,9 +1063,10 @@ pub(crate) async fn resume_session(
     core: &Arc<Core>,
     session: SessionChoice,
 ) -> CoreResult<SessionTaken> {
-    let choice =
+    let mut choice =
         core.workspaces()
             .session_choice(session, &core.chats().list(), &core.triggers().held())?;
+    prefer_ran_launcher(core, &mut choice);
     let project = choice.project.clone();
     let (agent_id, _) = start_new(core, None, choice).await?;
     Ok(SessionTaken { agent_id, project })
@@ -1094,8 +1095,14 @@ async fn take_up_again(core: &Arc<Core>, agent_id: String) -> CoreResult<Session
     if let Some(project) = project_of(&agent_id) {
         return Ok(SessionTaken { agent_id, project });
     }
-    let ran = (core.names().ran_session(&agent_id))
+    let mut ran = (core.names().ran_session(&agent_id))
         .ok_or_else(|| CoreError::from("Sikemux no longer keeps which session it ran"))?;
+    if ran.profile.is_none() {
+        ran.profile = core
+            .workspaces()
+            .closed_agent(&agent_id)
+            .and_then(|was| was.profile_id);
+    }
     let saved = {
         let (core, session, cli) = (core.clone(), ran.session_id.clone(), ran.provider.clone());
         blocking(move || super::saved::locate(&core, &session, Some(&cli)).map_err(Into::into))
@@ -1328,6 +1335,35 @@ fn remember_kind(core: &Core, kind: &str) {
     }
 }
 
+/// When a resumed chat has a recorded account profile from when it last ran, prefers that
+/// account's launcher over the default account stamped by the Recent scan.
+fn prefer_ran_launcher(core: &Core, choice: &mut ChatChoice) {
+    let Some(session) = choice.resume_id.as_deref() else {
+        return;
+    };
+    let kind = LauncherId::parse(&choice.launcher).kind;
+    let agent_id = core
+        .names()
+        .returning_id(Some(kind), session, core.open_agents());
+    let Some(profile) = core
+        .workspaces()
+        .closed_agent(&agent_id)
+        .and_then(|was| was.profile_id)
+        .or_else(|| core.names().ran_session(&agent_id)?.profile)
+    else {
+        return;
+    };
+    let ran_on = LauncherId::on(kind, &profile).to_string();
+    let known = core.workspaces().terminal_launcher(&ran_on).is_some()
+        || core
+            .workspaces()
+            .launcher(&ran_on)
+            .is_ok_and(|launcher| launcher.id == ran_on);
+    if known {
+        choice.launcher = ran_on;
+    }
+}
+
 /// Takes up a recent chat again, answering like [`start_chat`].
 pub(crate) fn resume_chat(
     core: &Arc<Core>,
@@ -1339,7 +1375,10 @@ pub(crate) fn resume_chat(
         .workspaces()
         .resume_choice(choice, &core.chats().list(), &core.triggers().held())
     {
-        Ok(choice) => start_chat(core, client, request_id, choice),
+        Ok(mut choice) => {
+            prefer_ran_launcher(core, &mut choice);
+            start_chat(core, client, request_id, choice);
+        }
         Err(error) => client.respond(request_id, Err(error)),
     }
 }
@@ -2124,5 +2163,107 @@ mod workspace_loopback_tests {
             allowed.contains(&(held.first_port + 1)),
             "unheld checkout port should remain admitted: {allowed:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod reopen_account_tests {
+    use super::*;
+    use crate::agent_accounts::{Book, Profile};
+    use crate::server::names::Starting;
+    use crate::server::workspace::{
+        add_project, close_agent, AddProjectParams, AddProjectParamsExt, Launcher,
+    };
+
+    #[tokio::test]
+    async fn prefer_ran_launcher_restores_closed_agents_account_over_recent_selected() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let proj = sikemux_process::files::real_path(dir.path()).unwrap();
+        let project = add_project(&core, AddProjectParams::at(proj.clone()))
+            .await
+            .unwrap();
+        let mut selected = BTreeMap::new();
+        selected.insert("antigravity".into(), "profile-1a212e8b79d".into());
+        core.workspaces()
+            .set_accounts(Book {
+                profiles: vec![Profile {
+                    id: "profile-1a212e8b79d".into(),
+                    name: "Antigravity".into(),
+                    provider: "antigravity".into(),
+                    accent: "#4285f4".into(),
+                    executable_path: None,
+                    config_path: Some(proj.join("acct2").to_string_lossy().into_owned()),
+                    environment_keys: Vec::new(),
+                }],
+                selected,
+                smart: true,
+                projects: BTreeMap::new(),
+            })
+            .unwrap();
+        core.workspaces().set_launchers(vec![
+            Launcher {
+                id: "antigravity:builtin-antigravity".into(),
+                label: "Antigravity".into(),
+                agent: AgentSpec::new("antigravity"),
+                permission_mode: PermissionMode::Bypass,
+                status: None,
+                program: Some("/usr/bin/true".into()),
+            },
+            Launcher {
+                id: "antigravity:profile-1a212e8b79d".into(),
+                label: "Antigravity".into(),
+                agent: AgentSpec {
+                    config_path: Some(proj.join("acct2").to_string_lossy().into_owned()),
+                    ..AgentSpec::new("antigravity")
+                },
+                permission_mode: PermissionMode::Bypass,
+                status: None,
+                program: Some("/usr/bin/true".into()),
+            },
+        ]);
+
+        let mut agent = new_agent(
+            "agent-fugo".into(),
+            "antigravity".into(),
+            project.id.clone(),
+            proj.clone(),
+            PermissionMode::Bypass,
+        );
+        agent.profile_id = Some("builtin-antigravity".into());
+        agent.resume_id = Some("sess-fugo".into());
+        core.workspaces().put_agent(agent).unwrap();
+        core.names().give(
+            Starting {
+                agent_id: "agent-fugo",
+                project: proj.to_string_lossy().into_owned(),
+                provider: Some("antigravity"),
+                resume_id: Some("sess-fugo"),
+            },
+            core.open_agents(),
+        );
+        core.names().note_session("agent-fugo", "sess-fugo");
+
+        // Close without a prior settle_names call: close() must flush profile_id before
+        // settling names so ran_session retains builtin-antigravity.
+        close_agent(&core, "agent-fugo".into()).unwrap();
+        let ran = core.names().ran_session("agent-fugo").expect("ran session");
+        assert_eq!(ran.profile.as_deref(), Some("builtin-antigravity"));
+
+        // ResumeChoice/SessionChoice built from Recent carries the selected account;
+        // prefer_ran_launcher must restore the agent's recorded account.
+        let mut choice = ChatChoice {
+            launcher: "antigravity:profile-1a212e8b79d".into(),
+            project: project.id,
+            permission_mode: None,
+            model: None,
+            effort: None,
+            resume_id: Some("sess-fugo".into()),
+            cwd: None,
+            title: None,
+            terminal: false,
+        };
+        prefer_ran_launcher(&core, &mut choice);
+        assert_eq!(choice.launcher, "antigravity:builtin-antigravity");
     }
 }

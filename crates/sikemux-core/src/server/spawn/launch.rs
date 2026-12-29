@@ -280,13 +280,29 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
         launcher: plan.launcher.clone(),
         permission_mode: effective_mode,
     };
-    let (mut launch, launcher) = core.workspaces().worker_launch(
+    let (mut launch, mut launcher) = core.workspaces().worker_launch(
         &lead,
         &plan.provider,
         &plan.cwd,
         plan.model.clone(),
         Paid::By(None),
     )?;
+    if plan.resume.is_some() {
+        if let Some(profile) = plan
+            .launcher
+            .as_deref()
+            .and_then(|id| LauncherId::parse(id).account)
+        {
+            restore_resumed_account(
+                core,
+                &plan.provider,
+                &plan.cwd,
+                profile,
+                &mut launch,
+                &mut launcher,
+            );
+        }
+    }
     if let Some(effort) = plan.effort.clone() {
         launch.effort = Some(effort);
     } else if plan.resume.is_none() && launch.effort.is_none() {
@@ -506,6 +522,18 @@ pub(super) fn start(
     }
     if resume.is_none() && launch.model_provider.is_none() {
         place_worker(core, &provider, &cwd, &mut launch, &mut launcher);
+    } else if let Some(saved) = resume.filter(|_| launch.model_provider.is_none()) {
+        let resumed_profile = was
+            .as_ref()
+            .and_then(|was| was.profile_id.clone())
+            .or_else(|| {
+                let agent_id =
+                    (core.names()).returning_id(Some(&saved.cli), &saved.session_id, open(core));
+                core.names().ran_session(&agent_id)?.profile
+            });
+        if let Some(profile) = resumed_profile.as_deref() {
+            restore_resumed_account(core, &provider, &cwd, profile, &mut launch, &mut launcher);
+        }
     }
     if let Some(was) = &was {
         launch.effort = was.effort.clone();
@@ -822,6 +850,40 @@ fn place_worker(
     *launcher = Some(id);
 }
 
+/// Keeps a resumed worker on the account profile it originally ran on when that launcher is still
+/// offered, instead of inheriting its lead's current account or the selected default.
+fn restore_resumed_account(
+    core: &Core,
+    provider: &str,
+    cwd: &Path,
+    profile: &str,
+    launch: &mut ChatLaunch,
+    launcher: &mut Option<String>,
+) {
+    let id = LauncherId::on(provider, profile).to_string();
+    if launcher.as_deref() == Some(id.as_str()) {
+        return;
+    }
+    let Ok(picked) = core.workspaces().launcher(&id) else {
+        return;
+    };
+    if picked.id != id || picked.refusal().is_some() {
+        return;
+    }
+    let Ok(program) = super::super::workspace::still_there(&picked) else {
+        return;
+    };
+    let Ok(mut rebuilt) =
+        core.workspaces()
+            .chat_launch(&picked, program, cwd, None, launch.model.clone())
+    else {
+        return;
+    };
+    rebuilt.permission_mode = launch.permission_mode;
+    *launch = rebuilt;
+    *launcher = Some(id);
+}
+
 fn cwd_matches_repo(cwd: &Path, repo_path: &Path) -> bool {
     let real_cwd = sikemux_process::files::real_path(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let real_repo =
@@ -1013,4 +1075,95 @@ pub(super) async fn hand_task(
         return;
     }
     messages::report_as(core, agent_id, Some(name.clone()), lead_id, detail).await;
+}
+
+#[cfg(test)]
+mod resume_account_tests {
+    use super::*;
+    use crate::agent_accounts::{Book, Profile};
+    use crate::launch::AgentSpec;
+    use crate::server::workspace::Launcher;
+    use crate::server::ServerCore;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn restore_resumed_account_keeps_workers_original_profile() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let proj = sikemux_process::files::real_path(dir.path()).unwrap();
+        let acct2_dir = proj.join("acct2");
+        let mut selected = BTreeMap::new();
+        selected.insert("antigravity".into(), "profile-1a212e8b79d".into());
+        core.workspaces()
+            .set_accounts(Book {
+                profiles: vec![Profile {
+                    id: "profile-1a212e8b79d".into(),
+                    name: "Antigravity".into(),
+                    provider: "antigravity".into(),
+                    accent: "#4285f4".into(),
+                    executable_path: None,
+                    config_path: Some(acct2_dir.to_string_lossy().into_owned()),
+                    environment_keys: Vec::new(),
+                }],
+                selected,
+                smart: true,
+                projects: BTreeMap::new(),
+            })
+            .unwrap();
+        core.workspaces().set_launchers(vec![
+            Launcher {
+                id: "antigravity:builtin-antigravity".into(),
+                label: "Antigravity".into(),
+                agent: AgentSpec::new("antigravity"),
+                permission_mode: PermissionMode::Bypass,
+                status: None,
+                program: Some("/usr/bin/true".into()),
+            },
+            Launcher {
+                id: "antigravity:profile-1a212e8b79d".into(),
+                label: "Antigravity".into(),
+                agent: AgentSpec {
+                    config_path: Some(acct2_dir.to_string_lossy().into_owned()),
+                    ..AgentSpec::new("antigravity")
+                },
+                permission_mode: PermissionMode::Bypass,
+                status: None,
+                program: Some("/usr/bin/true".into()),
+            },
+        ]);
+
+        let exhausted = core
+            .workspaces()
+            .launcher("antigravity:profile-1a212e8b79d")
+            .unwrap();
+        let mut launch = core
+            .workspaces()
+            .chat_launch(
+                &exhausted,
+                PathBuf::from("/usr/bin/true"),
+                &proj,
+                None,
+                Some("gemini-4-neon".into()),
+            )
+            .unwrap();
+        launch.permission_mode = PermissionMode::WorkspaceWrite;
+        let mut launcher = Some("antigravity:profile-1a212e8b79d".to_owned());
+        assert!(crate::launch::named_account("antigravity", &launch.env).is_some());
+
+        restore_resumed_account(
+            &core,
+            "antigravity",
+            &proj,
+            "builtin-antigravity",
+            &mut launch,
+            &mut launcher,
+        );
+        assert_eq!(launcher.as_deref(), Some("antigravity:builtin-antigravity"));
+        assert_eq!(
+            crate::launch::named_account("antigravity", &launch.env),
+            None
+        );
+        assert_eq!(launch.permission_mode, PermissionMode::WorkspaceWrite);
+        assert_eq!(launch.model.as_deref(), Some("gemini-4-neon"));
+    }
 }

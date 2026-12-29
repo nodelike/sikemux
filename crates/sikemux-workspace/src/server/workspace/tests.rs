@@ -2144,3 +2144,130 @@ fn shared_repo_project_ids_matches_refcounts_and_keeps_canonical_cache_across_ag
         started.elapsed()
     );
 }
+
+#[test]
+fn ran_choice_preserves_original_account_when_recent_carries_selected_account() {
+    use crate::agent_accounts::{Book, Profile};
+    use crate::server::names::RanSession;
+
+    let workspaces = Workspaces::new(None, None);
+    let mut selected = BTreeMap::new();
+    selected.insert("antigravity".into(), "profile-1a212e8b79d".into());
+    workspaces
+        .set_accounts(Book {
+            profiles: vec![Profile {
+                id: "profile-1a212e8b79d".into(),
+                name: "Antigravity".into(),
+                provider: "antigravity".into(),
+                accent: "#4285f4".into(),
+                executable_path: None,
+                config_path: Some("/Users/me/.gemini-kishore-ruby".into()),
+                environment_keys: Vec::new(),
+            }],
+            selected,
+            smart: true,
+            projects: BTreeMap::new(),
+        })
+        .unwrap();
+    let built_in = Launcher {
+        id: "antigravity:builtin-antigravity".into(),
+        label: "Antigravity".into(),
+        agent: AgentSpec::new("antigravity"),
+        permission_mode: PermissionMode::Bypass,
+        status: None,
+        program: Some("/usr/local/bin/agy".into()),
+    };
+    let exhausted = Launcher {
+        id: "antigravity:profile-1a212e8b79d".into(),
+        label: "Antigravity".into(),
+        agent: AgentSpec {
+            config_path: Some("/Users/me/.gemini-kishore-ruby".into()),
+            ..AgentSpec::new("antigravity")
+        },
+        permission_mode: PermissionMode::Bypass,
+        status: None,
+        program: Some("/usr/local/bin/agy".into()),
+    };
+    offer(&workspaces, vec![built_in, exhausted]);
+
+    // Recent scan only scans `accounts.selected`, so Antigravity's shared conversation store
+    // tags sessions from builtin-antigravity with the selected (exhausted) launcher.
+    workspaces.set_recent(
+        vec![Recent {
+            launcher: "antigravity:profile-1a212e8b79d".into(),
+            provider: "antigravity".into(),
+            session_id: "sess-fugo".into(),
+            title: "Audit branch".into(),
+            project: PathBuf::from(PROJECT_PATH),
+            cwd: PathBuf::from(PROJECT_PATH),
+            active_at: 100,
+        }],
+        HashMap::new(),
+        HashMap::new(),
+    );
+
+    let ran = RanSession {
+        provider: "antigravity".into(),
+        session_id: "sess-fugo".into(),
+        project: PROJECT_PATH.into(),
+        profile: Some("builtin-antigravity".into()),
+        terminal: false,
+        title: Some("Audit branch".into()),
+    };
+    let choice = workspaces.ran_choice(&ran, None, &[], &Vec::new()).unwrap();
+    assert_eq!(
+        choice.launcher, "antigravity:builtin-antigravity",
+        "reopening a closed agent listed in Recent must preserve its recorded account profile"
+    );
+
+    // Pinned and trigger-held entries carry an empty launcher; ran.profile must still win over
+    // the selected default account.
+    workspaces.set_recent(Vec::new(), HashMap::new(), HashMap::new());
+    let held = vec![(
+        HeldChat {
+            provider: "antigravity".into(),
+            session_id: "sess-fugo".into(),
+            title: "Audit branch".into(),
+            project: PathBuf::from(PROJECT_PATH),
+            cwd: PathBuf::from(PROJECT_PATH),
+            closed_at: 100,
+        },
+        Vec::new(),
+    )];
+    let choice = workspaces.ran_choice(&ran, None, &[], &held).unwrap();
+    assert_eq!(choice.launcher, "antigravity:builtin-antigravity");
+
+    // Symmetry (no silent mid-chat account rotation): a session that ran on profile-1a212e8b79d
+    // must stay on profile-1a212e8b79d even when builtin-antigravity is selected.
+    let ran_second = RanSession {
+        profile: Some("profile-1a212e8b79d".into()),
+        ..ran.clone()
+    };
+    workspaces.set_recent(
+        vec![Recent {
+            launcher: "antigravity:builtin-antigravity".into(),
+            provider: "antigravity".into(),
+            session_id: "sess-fugo".into(),
+            title: "Audit branch".into(),
+            project: PathBuf::from(PROJECT_PATH),
+            cwd: PathBuf::from(PROJECT_PATH),
+            active_at: 100,
+        }],
+        HashMap::new(),
+        HashMap::new(),
+    );
+    let choice = workspaces
+        .ran_choice(&ran_second, None, &[], &Vec::new())
+        .unwrap();
+    assert_eq!(choice.launcher, "antigravity:profile-1a212e8b79d");
+
+    // If the recorded profile was removed from the host, ran_choice falls back cleanly.
+    let ran_removed = RanSession {
+        profile: Some("profile-deleted".into()),
+        ..ran
+    };
+    let choice = workspaces
+        .ran_choice(&ran_removed, None, &[], &Vec::new())
+        .unwrap();
+    assert_eq!(choice.launcher, "antigravity:builtin-antigravity");
+}

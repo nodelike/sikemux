@@ -862,13 +862,18 @@ pub fn close_agent(core: &Core, agent_id: String) -> CoreResult<()> {
 }
 
 pub fn close(core: &Core, agent_ids: &[String]) -> CoreResult<()> {
+    let mut closing_runs = Vec::new();
     for agent in agent_ids
         .iter()
         .filter_map(|id| core.workspaces().agent(id))
     {
+        closing_runs.push((agent.id.clone(), agent.profile_id.clone(), agent.terminal));
         core.names()
             .note_look(&agent.id, agent.buddy.clone(), named(&agent));
         (core.workspace_above().agent_closing)(core, &agent);
+    }
+    if !closing_runs.is_empty() {
+        core.names().note_runs(closing_runs);
     }
     let trees: Vec<_> = (agent_ids.iter())
         .filter_map(|id| core.workspaces().agent(id)?.worktree)
