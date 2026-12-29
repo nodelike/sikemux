@@ -319,20 +319,36 @@ fn is_input_tool(words: &[String]) -> bool {
         return true;
     }
     let has = |w: &str| words.iter().any(|word| word == w);
-    if has("form") && (has("input") || has("fill") || has("type")) {
-        return true;
-    }
-    if (has("browser")
-        || has("page")
-        || has("element")
-        || has("field")
-        || has("puppeteer")
-        || has("playwright"))
-        && (has("type") || has("fill") || has("input"))
+    let has_any = |targets: &[&str]| words.iter().any(|word| targets.contains(&word.as_str()));
+    if has_any(&[
+        "browser",
+        "chrome",
+        "playwright",
+        "puppeteer",
+        "selenium",
+        "webdriver",
+        "keyboard",
+        "desktop",
+        "mobile",
+        "sim",
+        "device",
+        "page",
+        "element",
+        "field",
+        "form",
+    ]) && has_any(&["type", "fill", "input"])
     {
         return true;
     }
-    (has("send") && has("keys")) || (has("type") && has("text")) || (has("input") && has("text"))
+    (has_any(&[
+        "send", "insert", "write", "enter", "press", "paste", "type", "input",
+    ]) && has_any(&["text", "keys", "chars", "string"]))
+        || (has_any(&["send", "insert", "write", "enter", "press", "paste"]) && has("input"))
+}
+
+fn is_vault_tool(words: &[String], server: Option<&str>) -> bool {
+    words.first().map(String::as_str) == Some("vault")
+        || server.is_some_and(|s| s.to_ascii_lowercase().contains("vault"))
 }
 
 /// Any other server's tool: the first word of its name as the verb, what it was given or the
@@ -358,7 +374,9 @@ fn any(
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
     let rest_words = rest.join(" ");
-    let target = if is_input_tool(&words) {
+    let target = if is_vault_tool(&words, server) {
+        rest_words
+    } else if is_input_tool(&words) {
         safe_field_argument(&given)
             .or_else(|| (!rest_words.is_empty()).then_some(rest_words))
             .unwrap_or_else(|| "into the focused field".to_owned())
@@ -386,18 +404,25 @@ fn any(
     row
 }
 
-/// A tool's name as lowercase words, split at underscores, dashes and capitals.
+/// A tool's name as lowercase words, split at punctuation, whitespace, and capitals.
 fn words(name: &str) -> Vec<String> {
+    let chars: Vec<char> = name.chars().collect();
     let mut words = Vec::new();
     let mut word = String::new();
-    for c in name.chars() {
-        if c == '_' || c == '-' || c.is_whitespace() {
+    for (i, &c) in chars.iter().enumerate() {
+        if matches!(c, '_' | '-' | '.' | ':' | '/') || c.is_whitespace() {
             if !word.is_empty() {
                 words.push(std::mem::take(&mut word));
             }
             continue;
         }
-        if c.is_uppercase() && !word.is_empty() {
+        let prev = i.checked_sub(1).and_then(|idx| chars.get(idx)).copied();
+        let next = chars.get(i + 1).copied();
+        let split_before = !word.is_empty()
+            && c.is_uppercase()
+            && (prev.is_some_and(|p| p.is_lowercase() || p.is_ascii_digit())
+                || (prev.is_some_and(char::is_uppercase) && next.is_some_and(char::is_lowercase)));
+        if split_before {
             words.push(std::mem::take(&mut word));
         }
         word.extend(c.to_lowercase());

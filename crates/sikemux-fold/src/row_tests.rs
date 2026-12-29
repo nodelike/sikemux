@@ -796,3 +796,220 @@ fn wrapped_events_wait_sets_detail_via_name_run() {
     assert_eq!(wait_row.verb.as_deref(), Some("wait"));
     assert_eq!(wait_row.detail.as_deref(), Some("until it is ready"));
 }
+
+#[test]
+fn namespaced_and_keyboard_input_tools_never_leak_typed_content() {
+    for title in [
+        "mcp__cdp__browser.type",
+        "mcp__cdp__page.fill",
+        "mcp__cdp__form.input",
+        "mcp__cdp__keyboard.type",
+        "mcp__cdp__browser:type",
+        "mcp__cdp__Input.insertText",
+        "mcp__desktop__keyboard_type",
+        "mcp__desktop__keyboard_input",
+        "mcp__mobile__mobile_type",
+        "mcp__mobile__sim_type",
+        "mcp__desktop__desktop_type",
+        "mcp__selenium__selenium_type",
+        "mcp__webdriver__webdriver_type",
+        "mcp__chrome__chrome_type",
+        "mcp__automation__send_text",
+        "mcp__automation__insert_text",
+    ] {
+        let row = row_of(
+            title,
+            Some("other"),
+            json!({
+                "text": "TopSecretTyped!",
+                "keys": "TopSecretKeys!",
+                "chars": "TopSecretChars!",
+                "input": "TopSecretInput!",
+                "string": "TopSecretString!",
+                "content": "TopSecretContent!"
+            }),
+        );
+        assert!(
+            !row.target.contains("TopSecret"),
+            "{title} leaked typed content in target: {:?}",
+            row.target
+        );
+    }
+
+    // Even non-input tools on browser-like servers must not leak keys/chars/input/string/content.
+    let browser_other = row_of(
+        "mcp__playwright__dispatch_custom",
+        Some("other"),
+        json!({
+            "keys": "SecretKeys!",
+            "chars": "SecretChars!",
+            "input": "SecretInput!",
+            "string": "SecretString!",
+            "content": "SecretContent!"
+        }),
+    );
+    assert_eq!(browser_other.target, "custom");
+}
+
+#[test]
+fn url_query_fragment_secrets_and_embedded_emails_are_redacted() {
+    for secret_url in [
+        "https://api.example.com/v1?token=abc123",
+        "https://api.example.com/v1?access_token=abc123",
+        "https://api.example.com/v1?api_key=abc123",
+        "https://api.example.com/v1?apikey=abc123",
+        "https://api.example.com/v1?secret=abc123",
+        "https://api.example.com/v1?password=hunter2",
+        "https://api.example.com/v1?passwd=hunter2",
+        "https://api.example.com/v1?auth=abc123",
+        "https://api.example.com/v1?sig=9a8b7c",
+        "https://api.example.com/v1?signature=9a8b7c",
+        "https://s3.amazonaws.com/b/k?X-Amz-Security-Token=tok&X-Amz-Signature=sig",
+        "https://app.example.com/cb#access_token=secret123",
+        "https://maps.googleapis.com/api?key=AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGqeQe",
+        "https://api.example.com/v1?key=0123456789abcdef",
+        "https://api.example.com/v1?q=ghp_0123456789abcdefghijklmnop",
+        "https://api.example.com/v1?q=Bearer%20my-secret-token",
+    ] {
+        let row = row_of(
+            "mcp__custom__fetch",
+            Some("other"),
+            json!({ "url": secret_url }),
+        );
+        assert_eq!(
+            row.target, "",
+            "credentialed URL param should be redacted: {secret_url}"
+        );
+    }
+
+    for email_str in [
+        "mailto:alice@example.com",
+        "https://app.example.com/users?email=alice@example.com",
+        "https://app.example.com/users?email=alice%40example.com",
+        "user=alice@example.com",
+    ] {
+        let row = row_of(
+            "mcp__custom__run",
+            Some("other"),
+            json!({ "note": email_str }),
+        );
+        assert_eq!(
+            row.target, "",
+            "embedded email should be redacted: {email_str}"
+        );
+    }
+
+    // Non-email handles, scoped packages, and normal query URLs remain visible.
+    for safe in [
+        "@Chief",
+        "@org/pkg",
+        "https://github.com/org/repo/issues?state=open&page=2",
+        "https://jira.example.com/browse?key=CIQ-1634",
+        "git@github.com:nodelike/sikemux.git",
+    ] {
+        let row = row_of("mcp__custom__run", Some("other"), json!({ "note": safe }));
+        assert_eq!(row.target, safe, "safe string should stay visible: {safe}");
+    }
+}
+
+#[test]
+fn malformed_family_level_vault_browser_sim_calls_do_not_leak() {
+    let malformed_vault = row_of(
+        "mcp__sikemux-tools__vault",
+        Some("other"),
+        json!({
+            "note": "hunter2",
+            "text": "hunter2",
+            "toolSummary": "Vault secret hunter2"
+        }),
+    );
+    assert_eq!(malformed_vault.target, "");
+
+    let proxied_vault = row_of(
+        "call_mcp_tool",
+        Some("other"),
+        json!({
+            "ServerName": "sikemux-tools",
+            "ToolName": "vault",
+            "Arguments": { "action": "unknown", "note": "hunter2", "toolSummary": "Vault secret" }
+        }),
+    );
+    assert_eq!(proxied_vault.target, "");
+
+    let malformed_browser = row_of(
+        "mcp__sikemux-tools__browser",
+        Some("other"),
+        json!({ "text": "hunter2", "value": "hunter2", "keys": "hunter2" }),
+    );
+    assert_eq!(malformed_browser.target, "");
+
+    let malformed_sim = row_of(
+        "mcp__sikemux-tools__sim",
+        Some("other"),
+        json!({ "text": "hunter2", "value": "hunter2", "keys": "hunter2" }),
+    );
+    assert_eq!(malformed_sim.target, "");
+
+    // External vault server in servers::any also suppresses argument leakage.
+    let external_vault = row_of(
+        "mcp__vault__read_entry",
+        Some("other"),
+        json!({ "note": "hunter2", "toolSummary": "Read hunter2" }),
+    );
+    assert_eq!(external_vault.target, "entry");
+}
+
+#[test]
+fn acronym_pascal_case_keys_prose_auth_headers_and_numeric_ids_behave_accurately() {
+    // Acronym-prefixed PascalCase sensitive keys must be skipped.
+    let acronym_keys = row_of(
+        "mcp__custom__submit",
+        Some("other"),
+        json!({
+            "OTPValue": "123456",
+            "MFAValue": "654321",
+            "CVVNumber": "411",
+            "PINNumber": "9999",
+            "DSNHost": "db.internal",
+            "AUTHKey": "abc",
+            "IBANNumber": "DE89370400440532013000"
+        }),
+    );
+    assert_eq!(acronym_keys.target, "");
+
+    // English prose starting with Basic / Token / Bearer must stay visible.
+    for prose in [
+        "Basic health check",
+        "Token refresh flow",
+        "Bearer auth setup",
+        "Basic config",
+        "Token refresh",
+    ] {
+        let row = row_of("mcp__custom__run", Some("other"), json!({ "note": prose }));
+        assert_eq!(row.target, prose, "prose should not be redacted: {prose}");
+    }
+
+    // Space-separated numeric IDs must stay visible, while formatted phones stay redacted.
+    for safe_nums in ["Run 10049 10050", "Port 8080 443 844"] {
+        let row = row_of(
+            "mcp__custom__run",
+            Some("other"),
+            json!({ "note": safe_nums }),
+        );
+        assert_eq!(
+            row.target, safe_nums,
+            "numeric IDs should not be redacted: {safe_nums}"
+        );
+    }
+    for formatted_phone in ["98765-43210", "(415) 555-0199", "+1 415 555 0199"] {
+        let row = row_of(
+            "mcp__custom__run",
+            Some("other"),
+            json!({ "note": formatted_phone }),
+        );
+        assert_eq!(
+            row.target, "",
+            "formatted phone should be redacted: {formatted_phone}"
+        );
+    }
+}

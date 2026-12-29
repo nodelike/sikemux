@@ -2,6 +2,7 @@
 //! the same row: what the call did, to what, and the file it opens. Clients
 //! keep only their own words, icons and colours for each action.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use serde_json::{Map, Value};
@@ -45,9 +46,13 @@ pub(super) fn row(tool: &ToolCall, full_input: Option<&Value>) -> ToolRow {
     {
         Some((name, spec)) => ours(name, spec, &args),
         None => {
-            let mut row = theirs(tool, &args);
-            own::reword(tool, &args, &mut row, full_input);
-            row
+            if let Some(safe) = malformed_sensitive_ours(tool, called.as_ref(), &args) {
+                safe
+            } else {
+                let mut row = theirs(tool, &args);
+                own::reword(tool, &args, &mut row, full_input);
+                row
+            }
         }
     };
     let kind = kinds::kind(tool, &args, row.action, row.server.as_deref(), full_input);
@@ -395,6 +400,51 @@ fn browser_spec(title: &str) -> Option<(&str, &'static Spec)> {
         }
         _ => None,
     }
+}
+
+/// Malformed or un-specced calls to our sensitive tool families (`vault`, `browser`, `sim`)
+/// must never fall through into `servers::any` and leak `note`/`text`/`value`/`toolSummary`.
+fn malformed_sensitive_ours(
+    tool: &ToolCall,
+    called: &str,
+    args: &Map<String, Value>,
+) -> Option<ToolRow> {
+    let is_ours = sikemux_tool_name(&tool.title) != tool.title.trim()
+        || matches!(
+            proxied_mcp_target(tool.raw_input.as_ref()),
+            Some(("sikemux-tools", _))
+        );
+    if !is_ours {
+        return None;
+    }
+    if called == "vault" || called.starts_with("vault_") {
+        let mut row = said(
+            ToolAction::Other,
+            "vault",
+            Some("lock"),
+            String::new(),
+            None,
+        );
+        row.activity = None;
+        return Some(row);
+    }
+    if called == "browser" || called.starts_with("browser_") {
+        let target = meaningful_argument_no_text(args).unwrap_or_default();
+        let mut row = said(ToolAction::Other, "browser", Some("globe"), target, None);
+        if row.target.is_empty() {
+            row.activity = None;
+        }
+        return Some(row);
+    }
+    if called == "sim" || called.starts_with("sim_") {
+        let target = meaningful_argument_no_text(args).unwrap_or_default();
+        let mut row = said(ToolAction::Other, "sim", Some("device"), target, None);
+        if row.target.is_empty() {
+            row.activity = None;
+        }
+        return Some(row);
+    }
+    None
 }
 
 fn ours(tool_name: &str, spec: &Spec, args: &Map<String, Value>) -> ToolRow {
@@ -836,7 +886,14 @@ pub(super) fn safe_field_argument(args: &Map<String, Value>) -> Option<String> {
     None
 }
 
-fn meaningful_argument_with(args: &Map<String, Value>, exclude_text: bool) -> Option<String> {
+fn is_input_content_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "text" | "keys" | "chars" | "input" | "string" | "content"
+    )
+}
+
+fn meaningful_argument_with(args: &Map<String, Value>, exclude_input_args: bool) -> Option<String> {
     const PRIORITY_KEYS: &[&str] = &[
         "title",
         "summary",
@@ -915,7 +972,7 @@ fn meaningful_argument_with(args: &Map<String, Value>, exclude_text: bool) -> Op
         "tab",
     ];
     for key in PRIORITY_KEYS {
-        if exclude_text && key.eq_ignore_ascii_case("text") {
+        if exclude_input_args && is_input_content_key(key) {
             continue;
         }
         if let Some((actual_key, value)) = args
@@ -931,7 +988,7 @@ fn meaningful_argument_with(args: &Map<String, Value>, exclude_text: bool) -> Op
         }
     }
     for (key, value) in args {
-        if exclude_text && key.eq_ignore_ascii_case("text") {
+        if exclude_input_args && is_input_content_key(key) {
             continue;
         }
         if is_sensitive_key(key) || is_noise_key(key) {
@@ -952,21 +1009,25 @@ pub(super) fn tool_summary_fallback(args: &Map<String, Value>) -> Option<String>
 }
 
 fn key_words(key: &str) -> Vec<String> {
+    let chars: Vec<char> = key.chars().collect();
     let mut words = Vec::new();
     let mut word = String::new();
-    let mut prev_lower_or_digit = false;
-    for ch in key.chars() {
-        if matches!(ch, '_' | '-' | '.' | ' ') {
+    for (i, &ch) in chars.iter().enumerate() {
+        if matches!(ch, '_' | '-' | '.' | ' ' | ':' | '/') {
             if !word.is_empty() {
                 words.push(std::mem::take(&mut word));
             }
-            prev_lower_or_digit = false;
             continue;
         }
-        if ch.is_uppercase() && prev_lower_or_digit && !word.is_empty() {
+        let prev = i.checked_sub(1).and_then(|idx| chars.get(idx)).copied();
+        let next = chars.get(i + 1).copied();
+        let split_before = !word.is_empty()
+            && ch.is_uppercase()
+            && (prev.is_some_and(|p| p.is_lowercase() || p.is_ascii_digit())
+                || (prev.is_some_and(char::is_uppercase) && next.is_some_and(char::is_lowercase)));
+        if split_before {
             words.push(std::mem::take(&mut word));
         }
-        prev_lower_or_digit = ch.is_lowercase() || ch.is_ascii_digit();
         word.extend(ch.to_lowercase());
     }
     if !word.is_empty() {
@@ -1122,29 +1183,60 @@ fn starts_with_ascii_ci(text: &str, prefix: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
-fn has_url_userinfo(text: &str) -> bool {
-    let mut rest = text;
-    while let Some((_, after)) = rest.split_once("://") {
-        let authority = after
-            .split(['/', '?', '#', ' ', '\t', '\r', '\n'])
-            .next()
-            .unwrap_or_default();
-        if authority.contains('@') {
-            return true;
+fn percent_decode_ascii(raw: &str) -> Cow<'_, str> {
+    if !raw.contains('%') {
+        return Cow::Borrowed(raw);
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'%' {
+            if let (Some(&h1), Some(&h2)) = (bytes.get(i + 1), bytes.get(i + 2)) {
+                let hex = |c: u8| match c {
+                    b'0'..=b'9' => Some(c - b'0'),
+                    b'a'..=b'f' => Some(c - b'a' + 10),
+                    b'A'..=b'F' => Some(c - b'A' + 10),
+                    _ => None,
+                };
+                if let (Some(hi), Some(lo)) = (hex(h1), hex(h2)) {
+                    let decoded = (hi << 4) | lo;
+                    if decoded.is_ascii() {
+                        out.push(decoded);
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
         }
-        rest = after;
+        out.push(b);
+        i += 1;
+    }
+    match String::from_utf8(out) {
+        Ok(decoded) => Cow::Owned(decoded),
+        Err(_) => Cow::Borrowed(raw),
+    }
+}
+
+fn looks_auth_header(trimmed: &str) -> bool {
+    for prefix in ["bearer ", "basic ", "token "] {
+        if starts_with_ascii_ci(trimmed, prefix) {
+            if let Some(rest) = trimmed.get(prefix.len()..) {
+                let rest = rest.trim_start();
+                if rest.len() >= 6
+                    && !rest.contains(char::is_whitespace)
+                    && rest.bytes().all(|b| b.is_ascii_graphic())
+                    && (!rest.bytes().all(|b| b.is_ascii_lowercase()) || rest.len() >= 16)
+                {
+                    return true;
+                }
+            }
+        }
     }
     false
 }
 
-fn looks_secret(text: &str) -> bool {
-    let trimmed = text.trim();
-    if starts_with_ascii_ci(trimmed, "bearer ")
-        || starts_with_ascii_ci(trimmed, "basic ")
-        || starts_with_ascii_ci(trimmed, "token ")
-    {
-        return true;
-    }
+fn has_secret_token_shape(trimmed: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "-----BEGIN ",
         "ghp_",
@@ -1177,55 +1269,155 @@ fn looks_secret(text: &str) -> bool {
     {
         return true;
     }
-    if has_url_userinfo(trimmed) {
-        return true;
-    }
     trimmed.starts_with("eyJ") && trimmed.matches('.').count() == 2 && trimmed.len() > 40
 }
 
+fn has_url_userinfo(text: &str) -> bool {
+    let mut rest = text;
+    while let Some((_, after)) = rest.split_once("://") {
+        let authority = after
+            .split(['/', '?', '#', ' ', '\t', '\r', '\n'])
+            .next()
+            .unwrap_or_default();
+        if authority.contains('@') {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+fn has_sensitive_url_params(text: &str) -> bool {
+    const SENSITIVE_PARAMS: &[&str] = &[
+        "token",
+        "accesstoken",
+        "refreshtoken",
+        "idtoken",
+        "apikey",
+        "secret",
+        "clientsecret",
+        "password",
+        "passwd",
+        "pwd",
+        "auth",
+        "authorization",
+        "sig",
+        "signature",
+        "xamzsecuritytoken",
+        "xamzsignature",
+        "xamzcredential",
+        "session",
+        "sessionid",
+        "cookie",
+        "jwt",
+        "bearer",
+        "passphrase",
+        "privatekey",
+        "accesskey",
+    ];
+    for chunk in text.split_whitespace() {
+        let Some(pos) = chunk.find(['?', '#']) else {
+            continue;
+        };
+        let Some(tail) = chunk.get(pos + 1..) else {
+            continue;
+        };
+        for pair in tail.split(['&', ';', '#', '?']) {
+            let Some((raw_k, raw_v)) = pair.split_once('=') else {
+                continue;
+            };
+            let raw_v = raw_v.trim();
+            if raw_v.is_empty() {
+                continue;
+            }
+            let norm_k: String = raw_k
+                .trim()
+                .chars()
+                .filter(|c| !matches!(*c, '_' | '-' | '.'))
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            if SENSITIVE_PARAMS.contains(&norm_k.as_str()) {
+                return true;
+            }
+            let decoded_v = percent_decode_ascii(raw_v);
+            let val = decoded_v.trim();
+            if has_secret_token_shape(val) || looks_auth_header(val) {
+                return true;
+            }
+            if norm_k == "key" && val.len() >= 12 && !val.contains(char::is_whitespace) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn looks_secret(text: &str) -> bool {
+    let trimmed = text.trim();
+    looks_auth_header(trimmed)
+        || has_secret_token_shape(trimmed)
+        || has_url_userinfo(trimmed)
+        || has_sensitive_url_params(trimmed)
+}
+
+fn is_email_address(token: &str) -> bool {
+    let token = token.trim_matches('.');
+    let Some((local, domain)) = token.split_once('@') else {
+        return false;
+    };
+    if local.is_empty() || domain.is_empty() || domain.contains('@') {
+        return false;
+    }
+    let local_ok = local
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-'))
+        && local
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric);
+    if !local_ok {
+        return false;
+    }
+    let Some((_, tld)) = domain.rsplit_once('.') else {
+        return false;
+    };
+    tld.len() >= 2
+        && tld.bytes().all(|b| b.is_ascii_alphabetic())
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        })
+}
+
+fn is_git_scp_remote(chunk: &str) -> bool {
+    starts_with_ascii_ci(chunk, "git@")
+        && chunk
+            .split_once(':')
+            .is_some_and(|(host, path)| !host.contains('/') && path.contains('/'))
+}
+
 fn has_email_token(text: &str) -> bool {
-    text.split_whitespace().any(|raw| {
-        let token = raw.trim_matches(|c: char| {
-            matches!(
-                c,
-                '<' | '>' | '(' | ')' | '[' | ']' | ',' | ';' | ':' | '"' | '\'' | '.'
-            )
-        });
-        let Some((local, domain)) = token.split_once('@') else {
-            return false;
-        };
-        if local.is_empty() || domain.is_empty() || domain.contains('@') {
+    let decoded = percent_decode_ascii(text);
+    decoded.split_whitespace().any(|chunk| {
+        if is_git_scp_remote(chunk) {
             return false;
         }
-        let local_ok = local
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-'))
-            && local
-                .as_bytes()
-                .first()
-                .is_some_and(u8::is_ascii_alphanumeric);
-        if !local_ok {
-            return false;
-        }
-        let Some((_, tld)) = domain.rsplit_once('.') else {
-            return false;
-        };
-        tld.len() >= 2
-            && tld.bytes().all(|b| b.is_ascii_alphabetic())
-            && domain.split('.').all(|label| {
-                !label.is_empty()
-                    && label
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                    && !label.starts_with('-')
-                    && !label.ends_with('-')
-            })
+        chunk
+            .split([
+                ':', '=', '?', '&', '/', ',', ';', '<', '>', '"', '\'', '(', ')', '[', ']',
+            ])
+            .any(is_email_address)
     })
 }
 
 fn has_phone_pattern(text: &str) -> bool {
     let bytes = text.as_bytes();
     let is_sep = |b: u8| matches!(b, b' ' | b'-' | b'.' | b'(' | b')');
+    let is_explicit_sep = |b: u8| matches!(b, b'-' | b'.' | b'(' | b')');
     for (i, &ch) in bytes.iter().enumerate() {
         let prev = i.checked_sub(1).and_then(|idx| bytes.get(idx)).copied();
         // International phone: +<digit>... with 10..=15 digits and phone-only separators.
@@ -1236,8 +1428,14 @@ fn has_phone_pattern(text: &str) -> bool {
             let mut digits = 0usize;
             let mut last_digit_end = i + 1;
             for (offset, &b) in bytes.get(i + 1..).unwrap_or_default().iter().enumerate() {
+                if offset >= 28 {
+                    break;
+                }
                 if b.is_ascii_digit() {
                     digits += 1;
+                    if digits > 15 {
+                        break;
+                    }
                     last_digit_end = i + 1 + offset + 1;
                 } else if !is_sep(b) {
                     break;
@@ -1251,20 +1449,27 @@ fn has_phone_pattern(text: &str) -> bool {
                 return true;
             }
         }
-        // Formatted local phone: (NNN) NNN-NNNN / NNN-NNN-NNNN / 1-NNN-NNN-NNNN / NNN.NNN.NNNN.
+        // Formatted local phone: requires explicit phone formatting (-, (, ), .) to avoid
+        // redacting space-separated numeric IDs like "Run 10049 10050" or "Port 8080 443 844".
         let at_boundary = prev.is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'-');
         if at_boundary && (ch.is_ascii_digit() || ch == b'(') {
             let mut digits = 0usize;
             let mut last_digit_end = i;
-            let mut has_sep = false;
+            let mut has_explicit_sep = false;
             let mut dots = 0usize;
             let mut groups = [0usize; 5];
             let mut group_count = 0usize;
             let mut cur_group = 0usize;
             let mut too_many_groups = false;
             for (offset, &b) in bytes.get(i..).unwrap_or_default().iter().enumerate() {
+                if offset >= 24 {
+                    break;
+                }
                 if b.is_ascii_digit() {
                     digits += 1;
+                    if digits > 11 {
+                        break;
+                    }
                     cur_group += 1;
                     last_digit_end = i + offset + 1;
                 } else if is_sep(b) {
@@ -1274,13 +1479,19 @@ fn has_phone_pattern(text: &str) -> bool {
                             group_count += 1;
                         } else {
                             too_many_groups = true;
+                            break;
                         }
                         cur_group = 0;
                     }
                     if b == b'.' {
                         dots += 1;
+                        if dots >= 3 {
+                            break;
+                        }
                     }
-                    has_sep = true;
+                    if is_explicit_sep(b) {
+                        has_explicit_sep = true;
+                    }
                 } else {
                     break;
                 }
@@ -1301,7 +1512,11 @@ fn has_phone_pattern(text: &str) -> bool {
                     groups.get(..group_count).unwrap_or_default(),
                     [3, 3, 4] | [1, 3, 3, 4] | [5, 5] | [3, 4, 4] | [4, 3, 3]
                 );
-            if end_boundary && has_sep && dots < 3 && (10..=11).contains(&digits) && is_phone_groups
+            if end_boundary
+                && has_explicit_sep
+                && dots < 3
+                && (10..=11).contains(&digits)
+                && is_phone_groups
             {
                 return true;
             }
