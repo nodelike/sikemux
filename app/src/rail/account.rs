@@ -293,27 +293,35 @@ fn workspace_item(workspace: Workspace, at: usize, chosen: bool) -> PopupMenuIte
             }))
             .when(workspace.online > 0, |row| {
                 row.child(
-                    div()
-                        .flex_none()
-                        .text_size(crate::theme::ui_text(TEXT_2XS))
-                        .font_features(crate::theme::tabular())
-                        .text_color(t.text_tertiary)
-                        .child(t!("{count} online", count = workspace.online)),
+                    quiet_words(t!("{count} online", count = workspace.online), t)
+                        .font_features(crate::theme::tabular()),
                 )
             })
-            .when_some(keys, |row, keys| {
-                row.child(
-                    div()
-                        .flex_none()
-                        .text_size(crate::theme::ui_text(TEXT_2XS))
-                        .text_color(t.text_tertiary)
-                        .child(keys),
-                )
-            })
-            .when(chosen, |row| {
-                row.child(ui::icon(Icon::Check, 12.).text_color(t.text_secondary))
-            })
+            .child(keys_and_tick(keys, chosen, t))
     })
+}
+
+/// The end of a row in the account menu: its shortcut, then the tick's column, kept while empty so
+/// shortcuts line up down the menu.
+fn keys_and_tick(keys: Option<SharedString>, ticked: bool, t: &Tokens) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(SPACE_1H)
+        .children(keys.map(|keys| quiet_words(keys, t)))
+        .child(div().flex_none().size(px(12.)).when(ticked, |tick| {
+            tick.child(ui::icon(Icon::Check, 12.).text_color(t.text_secondary))
+        }))
+}
+
+fn quiet_words(words: impl Into<SharedString>, t: &Tokens) -> Div {
+    div()
+        .flex_none()
+        .whitespace_nowrap()
+        .text_size(crate::theme::ui_text(TEXT_2XS))
+        .text_color(t.text_tertiary)
+        .child(words.into())
 }
 
 fn join_org_item() -> PopupMenuItem {
@@ -330,7 +338,7 @@ fn join_org_item() -> PopupMenuItem {
             .py(SPACE_1H)
             .text_size(crate::theme::ui_text(TEXT_SM))
             .text_color(t.text_primary)
-            .child(ui::icon(Icon::Plus, 15.).text_color(t.accent))
+            .child(ui::icon(Icon::Plus, 16.).text_color(t.accent))
             .child(div().flex_1().min_w_0().truncate().child(t!("Join org…")))
     })
 }
@@ -474,11 +482,7 @@ fn account_item(label: &'static str, icon: Icon, trailing: Option<Trailing>) -> 
             )
             .children(trailing.clone().map(|trailing| {
                 match trailing {
-                    Trailing::Keys(keys) => div()
-                        .text_size(crate::theme::ui_text(TEXT_XS))
-                        .text_color(t.text_tertiary)
-                        .child(keys)
-                        .into_any_element(),
+                    Trailing::Keys(keys) => keys_and_tick(Some(keys), false, t).into_any_element(),
                     Trailing::Icon(icon) => ui::icon(icon, 13.)
                         .text_color(t.text_tertiary)
                         .into_any_element(),

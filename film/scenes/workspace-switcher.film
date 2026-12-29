@@ -1,0 +1,28 @@
+# The footer's workspace menu on a rail at its usual width: two orgs of one name told apart by their
+# servers, one of them out of reach, people online, and a workspace picked, dark then light.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+team workspace-switcher-team https://norden.invalid/storefront.git
+project storefront shop
+servers workspace-switcher-servers.json
+settle 3
+core setSpaces workspace-switcher-spaces.json
+settle 4
+click "All workspaces"
+settle 2
+snap workspace-switcher
+key escape
+key ctrl-5
+settle 2
+click 120,877
+settle 2
+snap workspace-switcher-picked
+key escape
+key ctrl-1
+prefer themeId aura-day
+settle 2
+click "All workspaces"
+settle 2
+snap workspace-switcher-light
