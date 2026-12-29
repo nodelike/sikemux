@@ -577,6 +577,9 @@ async fn reattaching_an_asleep_long_turn_sends_full_view_instead_of_mismatched_k
         capabilities: json!({}),
         setup: json!({}),
     });
+    // Watch the turn live so the client holds the turn's original opening row IDs (`m0`, `m2`)
+    // even as the raw JSONL exceeds `MAX_REPLAY_BYTES` (8 MB) and trims earlier events to disk.
+    feed.subscribe(&client);
     feed.prompted(
         None,
         "build the connector",
@@ -586,8 +589,8 @@ async fn reattaching_an_asleep_long_turn_sends_full_view_instead_of_mismatched_k
         None,
     );
     feed.emit(ChatEventKind::TurnStarted, json!({}));
-    let blob = "x".repeat(60_000);
-    for n in 0..24 {
+    let blob = "x".repeat(500_000);
+    for n in 0..20 {
         feed.emit(
             ChatEventKind::SessionUpdate,
             json!({
@@ -609,6 +612,7 @@ async fn reattaching_an_asleep_long_turn_sends_full_view_instead_of_mismatched_k
         ChatEventKind::TurnCompleted,
         json!({ "stopReason": "end_turn" }),
     );
+    while frames.try_recv().is_ok() {}
 
     let initial = attached(&feed, &client, &mut frames, None);
     let left_at = mark_of(&initial);
@@ -668,6 +672,107 @@ async fn reattaching_an_asleep_long_turn_sends_full_view_instead_of_mismatched_k
         matches!(unshelved, ChatAttachment::Live { .. }),
         "reattaching an unshelved mid-turn chat with a prior mark must send Live"
     );
+}
+
+#[tokio::test]
+async fn reattaching_an_asleep_turn_within_replay_budget_reloads_whole_turn_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = crate::server::Core::new(Default::default(), None).unwrap();
+    let (client, mut frames) = ClientConn::inside(&core, crate::server::access::Peer::Local);
+    let feed = Feed::new(
+        "agent".into(),
+        PermissionMode::WorkspaceWrite,
+        Some(dir.path()),
+    );
+    feed.set_start(ChatStart {
+        session_id: "s".into(),
+        capabilities: json!({}),
+        setup: json!({}),
+    });
+    feed.prompted(
+        None,
+        "build the connector",
+        &[],
+        &[],
+        sikemux_chat::server::chat::Whose::PERSON,
+        None,
+    );
+    feed.emit(ChatEventKind::TurnStarted, json!({}));
+    // ~1.44 MB raw JSONL: exceeds the old 1 MB cap, but fits inside MAX_REPLAY_BYTES (8 MB),
+    // so resting and reloading must keep the whole turn intact with identical row IDs and fold.
+    let blob = "x".repeat(60_000);
+    for n in 0..24 {
+        feed.emit(
+            ChatEventKind::SessionUpdate,
+            json!({
+                "sessionId": "s",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": format!("call-{n}"),
+                    "title": format!("Read file {n}"),
+                    "rawInput": { "data": blob },
+                },
+            }),
+        );
+    }
+    feed.emit(
+        ChatEventKind::SessionUpdate,
+        text("agent_message_chunk", None, "All done and verified."),
+    );
+    feed.emit(
+        ChatEventKind::TurnCompleted,
+        json!({ "stopReason": "end_turn" }),
+    );
+
+    let initial = attached(&feed, &client, &mut frames, None);
+    let left_at = mark_of(&initial);
+    let ChatAttachment::Live { view, .. } = initial else {
+        panic!("initial attach sends the view");
+    };
+    let live_view: sikemux_view::chat::ChatView = serde_json::from_value(view).unwrap();
+    assert_eq!(live_view.rows.len(), 2);
+    let live_ids: Vec<String> = live_view.rows.iter().map(|row| row.id.clone()).collect();
+    let live_fold = live_view.rows[1]
+        .fold
+        .clone()
+        .expect("completed turn folds its tool calls");
+
+    feed.unsubscribe(client.id);
+    assert!(feed.rest() > 0);
+    assert!(feed.unfolded());
+
+    let reopened = attached(&feed, &client, &mut frames, Some(left_at));
+    let ChatAttachment::Resumed { changes, .. } = reopened else {
+        panic!(
+            "reattaching an intact reloaded asleep turn resumes cleanly without mismatched keep"
+        );
+    };
+    let changes: Vec<ChatChange> = serde_json::from_value(changes).unwrap();
+    let kept_ids = changes.iter().find_map(|change| match change {
+        ChatChange::Keep { rows } => Some(rows.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        kept_ids,
+        Some(live_ids.clone()),
+        "Resumed Keep IDs must match the client's existing row IDs 1:1"
+    );
+
+    feed.unsubscribe(client.id);
+    let fresh = attached(&feed, &client, &mut frames, None);
+    let ChatAttachment::Live { view, .. } = fresh else {
+        panic!("fresh attach sends the view");
+    };
+    let view: sikemux_view::chat::ChatView = serde_json::from_value(view).unwrap();
+    assert_eq!(
+        view.rows
+            .iter()
+            .map(|row| row.id.clone())
+            .collect::<Vec<_>>(),
+        live_ids
+    );
+    assert_eq!(view.older_before, None);
+    assert_eq!(view.rows[1].fold, Some(live_fold));
 }
 
 #[tokio::test]
