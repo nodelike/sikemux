@@ -3483,3 +3483,25 @@ fn repo_free_manifest_omits_git_instructions_and_git_only_tool_parameters() {
     assert!(!project_git_from_env(None, Some(&non_git_dir)));
     assert!(project_git_from_env(None, Some(&git_dir)));
 }
+
+#[test]
+fn process_guide_warns_loopback_ports_is_outbound_only_never_listen_port() {
+    let manifest = Manifest::load().offering(true);
+    let family_guide = manifest
+        .tool_schema_text(&[], false, "process")
+        .expect("process family guide");
+    assert!(
+        family_guide.contains(
+            "loopbackPorts (integer[], outbound host/Docker services only, never own listen port; prompts once)"
+        ),
+        "guide(tool: \"process\") must warn agents not to pass a server's own listen port in loopbackPorts: {family_guide}"
+    );
+    let action_guide = manifest
+        .tool_schema_text(&[], false, "process_start")
+        .expect("process_start guide");
+    assert!(
+        action_guide.contains("ONLY for outbound connections to existing host/Docker services")
+            && action_guide.contains("never pass a dev/preview server's own listen port"),
+        "guide(tool: \"process_start\") must explain loopbackPorts is outbound-only: {action_guide}"
+    );
+}

@@ -834,6 +834,7 @@ pub(crate) async fn launch(
         core,
         &task.cwd,
         run.agent_id.as_deref(),
+        Some(task.command.as_str()),
         &run.loopback_ports,
         run.uncontained,
     )?;

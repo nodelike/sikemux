@@ -372,10 +372,12 @@ pub(super) fn begin_start(
             },
             None => PathBuf::from(project),
         };
+        let command = text(params, "command")?;
         super::super::tasks::validate_containment_request(
             core,
             &effective_cwd,
             agent_id,
+            command,
             &loopback_ports,
             uncontained,
         )?;
@@ -3110,6 +3112,13 @@ except OSError as e:
             (
                 "mutually_exclusive",
                 json!({ "command": "echo hi", "loopbackPorts": [pg_port], "uncontained": true }),
+            ),
+            (
+                "server_own_listen_port",
+                json!({
+                    "command": "pnpm --filter @games/blackwind exec vite preview --port 4186 --strictPort --host 127.0.0.1",
+                    "loopbackPorts": [4186],
+                }),
             ),
         ] {
             let err = process_start(

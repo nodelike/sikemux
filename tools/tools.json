@@ -771,7 +771,7 @@
           "items": {"type": "string"}
         },
         "loopbackPorts": {
-          "description": "1-8 localhost TCP ports (1-65535, not 53) to allow inside the sandbox; prompts once per project",
+          "description": "1-8 localhost TCP ports (1-65535, not 53) ONLY for outbound connections to existing host/Docker services (e.g. local Postgres/Redis); never pass a dev/preview server's own listen port (listening on localhost is already allowed inside the sandbox); prompts once per project",
           "type": "array",
           "minItems": 1,
           "maxItems": 8,

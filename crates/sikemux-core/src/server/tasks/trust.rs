@@ -265,11 +265,416 @@ pub(crate) fn validate_loopback_ports_with_own_ports(
     Ok(())
 }
 
+fn parse_nonzero_port(raw: &str) -> Option<u16> {
+    raw.parse::<u16>().ok().filter(|&port| port != 0)
+}
+
+fn parse_host_or_port_spec(raw: &str) -> Option<u16> {
+    if let Some(port) = parse_nonzero_port(raw) {
+        return Some(port);
+    }
+    let trimmed = raw.strip_prefix("tcp://").unwrap_or(raw);
+    let (_, port_part) = trimmed.rsplit_once(':')?;
+    parse_nonzero_port(port_part)
+}
+
+fn is_env_assignment(token: &str) -> Option<(&str, &str)> {
+    let (name, value) = token.split_once('=')?;
+    let mut chars = name.chars();
+    let first = chars.next()?;
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return None;
+    }
+    if !chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
+        return None;
+    }
+    Some((name, value))
+}
+
+/// Splits a single shell command into words; returns `None` for compound commands (`&&`, `;`, `|`,
+/// `&`, command substitution) so multi-step scripts that both start a server and query it are
+/// never misclassified as server-only launches.
+fn split_simple_command(command: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_word = false;
+    let mut single_quoted = false;
+    let mut double_quoted = false;
+    let mut chars = command.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if single_quoted {
+            if ch == '\'' {
+                single_quoted = false;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        if double_quoted {
+            match ch {
+                '"' => double_quoted = false,
+                '\\' => {
+                    let next = chars.next()?;
+                    current.push(next);
+                }
+                '`' => return None,
+                '$' if chars.peek() == Some(&'(') => return None,
+                other => current.push(other),
+            }
+            continue;
+        }
+        match ch {
+            '\'' => {
+                single_quoted = true;
+                in_word = true;
+            }
+            '"' => {
+                double_quoted = true;
+                in_word = true;
+            }
+            '\\' => {
+                let next = chars.next()?;
+                current.push(next);
+                in_word = true;
+            }
+            ';' | '|' | '&' | '\n' | '\r' | '`' => return None,
+            '$' | '<' | '>' if chars.peek() == Some(&'(') => return None,
+            c if c.is_ascii_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut current));
+                    in_word = false;
+                }
+            }
+            other => {
+                current.push(other);
+                in_word = true;
+            }
+        }
+    }
+    if single_quoted || double_quoted {
+        return None;
+    }
+    if in_word {
+        words.push(current);
+    }
+    (!words.is_empty()).then_some(words)
+}
+
+fn extract_flag_port(args: &[String], short_flag: Option<&str>) -> Option<u16> {
+    let mut idx = 0;
+    while let Some(arg) = args.get(idx).map(String::as_str) {
+        if let Some(rest) = arg.strip_prefix("--port=") {
+            if let Some(port) = parse_nonzero_port(rest) {
+                return Some(port);
+            }
+        } else if arg == "--port" {
+            if let Some(port) = args.get(idx + 1).and_then(|v| parse_nonzero_port(v)) {
+                return Some(port);
+            }
+        } else if let Some(short) = short_flag {
+            if arg == short {
+                if let Some(port) = args.get(idx + 1).and_then(|v| parse_nonzero_port(v)) {
+                    return Some(port);
+                }
+            } else if let Some(rest) = arg.strip_prefix(short).and_then(|r| r.strip_prefix('=')) {
+                if let Some(port) = parse_nonzero_port(rest) {
+                    return Some(port);
+                }
+            }
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn extract_serve_port(args: &[String]) -> Option<u16> {
+    let mut idx = 0;
+    while let Some(arg) = args.get(idx).map(String::as_str) {
+        if let Some(rest) = arg
+            .strip_prefix("--listen=")
+            .or_else(|| arg.strip_prefix("--port="))
+            .or_else(|| arg.strip_prefix("-l="))
+            .or_else(|| arg.strip_prefix("-p="))
+        {
+            if let Some(port) = parse_host_or_port_spec(rest) {
+                return Some(port);
+            }
+        } else if matches!(arg, "--listen" | "-l" | "--port" | "-p") {
+            if let Some(port) = args.get(idx + 1).and_then(|v| parse_host_or_port_spec(v)) {
+                return Some(port);
+            }
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn extract_python_http_server_port(args: &[String]) -> Option<u16> {
+    let mut idx = 0;
+    while let Some(flag) = args.get(idx).map(String::as_str) {
+        if flag == "-m" && args.get(idx + 1).map(String::as_str) == Some("http.server") {
+            let mut pos = idx + 2;
+            while let Some(arg) = args.get(pos).map(String::as_str) {
+                if matches!(
+                    arg,
+                    "-b" | "--bind" | "-d" | "--directory" | "-p" | "--protocol"
+                ) {
+                    pos += 2;
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    pos += 1;
+                    continue;
+                }
+                return parse_nonzero_port(arg);
+            }
+            return None;
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn command_basename(token: &str) -> &str {
+    token.rsplit('/').next().unwrap_or(token)
+}
+
+/// Returns the explicit localhost listen port when `command` is a single invocation of a known
+/// local dev/preview server (e.g. `pnpm --filter app exec vite preview --port 4186`). Returns
+/// `None` for DB/network clients, generic scripts, or compound shell commands.
+pub(crate) fn own_listen_port_for_command(command: &str) -> Option<u16> {
+    let words = split_simple_command(command)?;
+    let mut idx = 0;
+    let mut env_port: Option<u16> = None;
+
+    while let Some(word) = words.get(idx) {
+        if let Some((name, value)) = is_env_assignment(word) {
+            if name == "PORT" {
+                env_port = parse_nonzero_port(value);
+            }
+            idx += 1;
+            continue;
+        }
+        let bin = command_basename(word);
+        match bin {
+            "env" => {
+                idx += 1;
+                while let Some(arg) = words.get(idx) {
+                    if let Some((name, value)) = is_env_assignment(arg) {
+                        if name == "PORT" {
+                            env_port = parse_nonzero_port(value);
+                        }
+                        idx += 1;
+                    } else if matches!(arg.as_str(), "-u" | "--unset") {
+                        idx += 2;
+                    } else if arg.starts_with('-') {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "npx" | "pnpx" | "bunx" => {
+                idx += 1;
+                while let Some(arg) = words.get(idx) {
+                    if matches!(arg.as_str(), "-p" | "--package" | "-c" | "--call") {
+                        idx += 2;
+                    } else if arg == "--" {
+                        idx += 1;
+                        break;
+                    } else if arg.starts_with('-') {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "pnpm" | "npm" | "yarn" | "bun" => {
+                let mut scan = idx + 1;
+                while let Some(arg) = words.get(scan) {
+                    if matches!(
+                        arg.as_str(),
+                        "-F" | "--filter" | "-C" | "--dir" | "--prefix" | "-w" | "--workspace"
+                    ) {
+                        scan += 2;
+                    } else if arg.starts_with('-') {
+                        scan += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if matches!(words.get(scan).map(String::as_str), Some("exec" | "dlx")) {
+                    idx = scan + 1;
+                    if words.get(idx).map(String::as_str) == Some("--") {
+                        idx += 1;
+                    }
+                } else {
+                    break;
+                }
+            }
+            "uv" | "poetry" | "pipenv" | "pdm" => {
+                let mut scan = idx + 1;
+                while let Some(arg) = words.get(scan) {
+                    if matches!(arg.as_str(), "--project" | "--directory" | "--with" | "-p") {
+                        scan += 2;
+                    } else if arg.starts_with('-') {
+                        scan += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if words.get(scan).map(String::as_str) == Some("run") {
+                    idx = scan + 1;
+                    if words.get(idx).map(String::as_str) == Some("--") {
+                        idx += 1;
+                    }
+                } else {
+                    break;
+                }
+            }
+            "bundle" if words.get(idx + 1).map(String::as_str) == Some("exec") => {
+                idx += 2;
+            }
+            _ => break,
+        }
+    }
+
+    let bin = command_basename(words.get(idx)?);
+    let args = words.get(idx + 1..)?;
+    let first_subcommand = args.first().map(String::as_str);
+
+    match bin {
+        "vite" => {
+            if matches!(
+                first_subcommand,
+                Some("build" | "optimize" | "help" | "-h" | "--help" | "-v" | "--version")
+            ) {
+                return None;
+            }
+            extract_flag_port(args, Some("-p")).or(env_port)
+        }
+        "next" | "docusaurus" => {
+            if !matches!(first_subcommand, Some("dev" | "start" | "serve")) {
+                return None;
+            }
+            extract_flag_port(args, Some("-p")).or(env_port)
+        }
+        "nuxt" | "astro" => {
+            if !matches!(first_subcommand, Some("dev" | "preview")) {
+                return None;
+            }
+            extract_flag_port(args, Some("-p")).or(env_port)
+        }
+        "webpack" => {
+            if first_subcommand != Some("serve") {
+                return None;
+            }
+            extract_flag_port(args, Some("-p")).or(env_port)
+        }
+        "parcel" => {
+            if first_subcommand == Some("build") {
+                return None;
+            }
+            extract_flag_port(args, Some("-p")).or(env_port)
+        }
+        "webpack-dev-server" | "http-server" | "live-server" | "miniserve" | "uvicorn"
+        | "hypercorn" | "streamlit" | "gradio" | "puma" => {
+            extract_flag_port(args, Some("-p")).or(env_port)
+        }
+        "serve" => extract_serve_port(args).or(env_port),
+        "flask" | "fastapi" => {
+            if !matches!(first_subcommand, Some("run" | "dev")) {
+                return None;
+            }
+            extract_flag_port(args, Some("-p")).or(env_port)
+        }
+        "rails" => {
+            if !matches!(first_subcommand, Some("server" | "s")) {
+                return None;
+            }
+            extract_flag_port(args, Some("-p")).or(env_port)
+        }
+        "hugo" => {
+            if first_subcommand != Some("server") {
+                return None;
+            }
+            extract_flag_port(args, Some("-p")).or(env_port)
+        }
+        "jekyll" => {
+            if !matches!(first_subcommand, Some("serve" | "s")) {
+                return None;
+            }
+            extract_flag_port(args, Some("-P")).or(env_port)
+        }
+        "wrangler" => {
+            if first_subcommand != Some("dev") {
+                return None;
+            }
+            extract_flag_port(args, None).or(env_port)
+        }
+        "storybook" => {
+            if first_subcommand != Some("dev") {
+                return None;
+            }
+            extract_flag_port(args, Some("-p")).or(env_port)
+        }
+        "trunk" => {
+            if first_subcommand != Some("serve") {
+                return None;
+            }
+            extract_flag_port(args, None).or(env_port)
+        }
+        "esbuild" => args.iter().find_map(|arg| {
+            arg.strip_prefix("--serve=")
+                .and_then(parse_host_or_port_spec)
+        }),
+        "python" | "python3" => extract_python_http_server_port(args),
+        "php" => {
+            let mut pos = 0;
+            while let Some(arg) = args.get(pos).map(String::as_str) {
+                if arg == "-S" {
+                    return args.get(pos + 1).and_then(|v| parse_host_or_port_spec(v));
+                }
+                if let Some(rest) = arg.strip_prefix("-S") {
+                    if !rest.is_empty() {
+                        return parse_host_or_port_spec(rest);
+                    }
+                }
+                pos += 1;
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn validate_loopback_ports_not_own_listen_port(
+    command: &str,
+    loopback_ports: &[u16],
+) -> Result<(), String> {
+    let Some(listen_port) = own_listen_port_for_command(command) else {
+        return Ok(());
+    };
+    if !loopback_ports.contains(&listen_port) {
+        return Ok(());
+    }
+    let fix = if loopback_ports.len() == 1 {
+        "re-run process_start without loopbackPorts".to_owned()
+    } else {
+        format!("remove {listen_port} from loopbackPorts")
+    };
+    Err(format!(
+        "Port {listen_port} is this server's own listen port. Sandboxed processes can already bind and listen on localhost without loopbackPorts — {fix} (use loopbackPorts only for outbound TCP connections to existing host/Docker services)."
+    ))
+}
+
 /// Validates `loopbackPorts` and `uncontained` synchronously before creating a run or trust ask.
 pub(crate) fn validate_containment_request(
     core: &Core,
     cwd: &Path,
     agent_id: Option<&str>,
+    command: Option<&str>,
     loopback_ports: &[u16],
     uncontained: bool,
 ) -> Result<(), String> {
@@ -282,36 +687,42 @@ pub(crate) fn validate_containment_request(
     if !loopback_ports.is_empty() {
         validate_loopback_ports_with_own_ports(loopback_ports, ports::own_ports().as_ref())?;
     }
-    let Some(agent_id) = agent_id else {
-        return Ok(());
-    };
-    let org_policy = crate::server::yolo_policy::resolve_for_cwd(core, cwd)
-        .or_else(|| crate::server::yolo_policy::resolve_for_agent(core, agent_id))
-        .unwrap_or_default();
-    let taint = core.space().taint().state(agent_id);
-    let env_override = std::env::var("SIKEMUX_SANDBOX").ok();
-    let desired = crate::server::launching::desired_sandbox_mode(
-        &org_policy,
-        &taint,
-        env_override.as_deref(),
-    );
+    if let Some(agent_id) = agent_id {
+        let org_policy = crate::server::yolo_policy::resolve_for_cwd(core, cwd)
+            .or_else(|| crate::server::yolo_policy::resolve_for_agent(core, agent_id))
+            .unwrap_or_default();
+        let taint = core.space().taint().state(agent_id);
+        let env_override = std::env::var("SIKEMUX_SANDBOX").ok();
+        let desired = crate::server::launching::desired_sandbox_mode(
+            &org_policy,
+            &taint,
+            env_override.as_deref(),
+        );
 
+        if !loopback_ports.is_empty() {
+            if taint.external_chat.is_some() {
+                return Err("External-chat tainted agents cannot request loopbackPorts".into());
+            }
+            if let Some(reason) = crate::server::launching::org_blocks_loopback_ports(&org_policy) {
+                return Err(reason.into());
+            }
+            if desired == Some(sikemux_sandbox::SandboxMode::ReadOnly) {
+                return Err("Read-only sandbox mode forbids loopbackPorts".into());
+            }
+        } else if uncontained {
+            if taint.external_chat.is_some() {
+                return Err(
+                    "External-chat tainted agents cannot request uncontained launches".into(),
+                );
+            }
+            if let Some(reason) = crate::server::launching::org_blocks_uncontained(&org_policy) {
+                return Err(reason.into());
+            }
+        }
+    }
     if !loopback_ports.is_empty() {
-        if taint.external_chat.is_some() {
-            return Err("External-chat tainted agents cannot request loopbackPorts".into());
-        }
-        if let Some(reason) = crate::server::launching::org_blocks_loopback_ports(&org_policy) {
-            return Err(reason.into());
-        }
-        if desired == Some(sikemux_sandbox::SandboxMode::ReadOnly) {
-            return Err("Read-only sandbox mode forbids loopbackPorts".into());
-        }
-    } else if uncontained {
-        if taint.external_chat.is_some() {
-            return Err("External-chat tainted agents cannot request uncontained launches".into());
-        }
-        if let Some(reason) = crate::server::launching::org_blocks_uncontained(&org_policy) {
-            return Err(reason.into());
+        if let Some(command) = command {
+            validate_loopback_ports_not_own_listen_port(command, loopback_ports)?;
         }
     }
     Ok(())
@@ -329,6 +740,7 @@ pub(super) fn containment_trust_for(
         core,
         &task.cwd,
         run.agent_id.as_deref(),
+        Some(task.command.as_str()),
         &run.loopback_ports,
         run.uncontained,
     )?;
@@ -720,5 +1132,73 @@ mod tests {
 
         // Must never persist into task-trust.json.
         assert!(!core.tasks().trusts(&grant));
+    }
+
+    #[test]
+    fn loopback_ports_rejects_server_own_listen_port_without_blocking_clients_or_dbs() {
+        let rukia_cmd = "pnpm --filter @games/blackwind exec vite preview --port 4186 --strictPort --host 127.0.0.1";
+        assert_eq!(own_listen_port_for_command(rukia_cmd), Some(4186));
+        let err = validate_loopback_ports_not_own_listen_port(rukia_cmd, &[4186])
+            .expect_err("passing vite preview's own listen port must fail before trust prompt");
+        assert!(err.contains("4186"), "{err}");
+        assert!(
+            err.contains("re-run process_start without loopbackPorts"),
+            "{err}"
+        );
+
+        // Mixed own port + real DB port names the redundant listen port to remove.
+        let mixed_err = validate_loopback_ports_not_own_listen_port(rukia_cmd, &[4186, 5432])
+            .expect_err("mixed loopbackPorts containing own listen port must fail");
+        assert!(
+            mixed_err.contains("remove 4186 from loopbackPorts"),
+            "{mixed_err}"
+        );
+
+        // Same server requesting an external host DB port is allowed.
+        assert!(validate_loopback_ports_not_own_listen_port(rukia_cmd, &[5432]).is_ok());
+
+        // Other common local servers are detected cleanly.
+        assert_eq!(
+            own_listen_port_for_command("npx next dev -p 3000"),
+            Some(3000)
+        );
+        assert_eq!(
+            own_listen_port_for_command("PORT=4186 pnpm --filter web exec vite preview"),
+            Some(4186)
+        );
+        assert_eq!(
+            own_listen_port_for_command("uv run uvicorn app.main:app --port=8000"),
+            Some(8000)
+        );
+        assert_eq!(
+            own_listen_port_for_command("python3 -m http.server --bind 127.0.0.1 8080"),
+            Some(8080)
+        );
+        assert_eq!(
+            own_listen_port_for_command("php -S 127.0.0.1:9000 -t public"),
+            Some(9000)
+        );
+        assert_eq!(
+            own_listen_port_for_command("npx serve -l tcp://127.0.0.1:3030 dist"),
+            Some(3030)
+        );
+
+        // DB/network clients, build commands, generic scripts, and compound server+client scripts
+        // must never be rejected.
+        for allowed_cmd in [
+            "psql -h localhost --port 5432",
+            "pg_isready -p 5432",
+            "redis-cli -p 6379",
+            "mysql -h 127.0.0.1 -P 3306",
+            "node scripts/db-probe.js --port 5432",
+            "pnpm --filter @games/blackwind exec vite build --port 4186",
+            "vite preview --port 4186 & sleep 2 && curl http://127.0.0.1:4186",
+        ] {
+            assert_eq!(
+                own_listen_port_for_command(allowed_cmd),
+                None,
+                "must not treat `{allowed_cmd}` as a standalone server binding that port"
+            );
+        }
     }
 }
