@@ -1167,6 +1167,9 @@ async fn cross_host_ui_share_and_remote_agent_share_use_one_canonical_link() {
             told: true,
             theme: String::new(),
             share_id: None,
+            access_level: None,
+            org_id: None,
+            project_id: None,
         },
     )
     .await
@@ -1222,6 +1225,9 @@ async fn cross_host_ui_share_and_remote_agent_share_use_one_canonical_link() {
             told: true,
             theme: String::new(),
             share_id: Some(link_id.to_owned()),
+            access_level: None,
+            org_id: None,
+            project_id: None,
         },
     )
     .await

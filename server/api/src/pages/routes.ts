@@ -1,22 +1,41 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { pageAccessLevelValues, type PageAccessLevel } from "@sikemux/protocol";
 import type { Context } from "hono";
 import { Hono } from "hono";
+import type { Kysely } from "kysely";
 
 import type { Services } from "../app.ts";
-import { requireIdentity, type AuthEnv } from "../auth.ts";
-import { ApiFailure, badRequest, limitBody, notFound } from "../http.ts";
+import {
+  optionalIdentity,
+  requireIdentity,
+  type AuthEnv,
+  type Verifier,
+} from "../auth.ts";
+import type { Tables } from "../db.ts";
+import {
+  ApiFailure,
+  badRequest,
+  limitBody,
+  notFound,
+  oneOf,
+  readBody,
+  type Env,
+} from "../http.ts";
 import { clientAddress, limit, perUser } from "../limits.ts";
 import { PAGE_ASSET_ID, type StashFiles } from "../stash/files.ts";
 import { plainKind, plainName, plainTitle } from "./preview/words.ts";
 import {
   ASSET_GET_PRESIGN_SECONDS,
+  authorizePageView,
   commitPageUpload,
+  NON_PUBLIC_PRESIGN_SECONDS,
   PageViewBatcher,
   pageState,
   putPage,
   shownPage,
   startPageUpload,
   stopPage,
+  updatePageAccess,
   type PageSettings,
   type PageUploadAsset,
 } from "./store.ts";
@@ -30,6 +49,9 @@ export const PAGE_HEADERS = {
   sharedBy: "x-page-shared-by",
   kind: "x-page-kind",
   proof: "x-page-proof",
+  access: "x-page-access",
+  orgId: "x-page-org-id",
+  projectId: "x-page-project-id",
 } as const;
 
 function pageId(c: Context): string {
@@ -58,11 +80,24 @@ function readSettings(c: Context): PageSettings {
   const title = readText(c, PAGE_HEADERS.title);
   const sharedBy = readText(c, PAGE_HEADERS.sharedBy);
   const kind = readText(c, PAGE_HEADERS.kind);
+  const rawAccess = c.req.header(PAGE_HEADERS.access)?.trim();
+  const requestedAccessLevel: PageAccessLevel | null =
+    rawAccess && rawAccess.length > 0
+      ? oneOf("X-Page-Access", rawAccess, pageAccessLevelValues)
+      : null;
+  const rawOrgId = c.req.header(PAGE_HEADERS.orgId);
+  const rawProjectId = c.req.header(PAGE_HEADERS.projectId);
   return {
     viewerCheck,
     title: title && plainTitle(title),
     sharedBy: sharedBy && plainName(sharedBy),
     kind: kind && plainKind(kind),
+    accessLevel: requestedAccessLevel ?? "public",
+    requestedAccessLevel,
+    ...(rawOrgId !== undefined ? { orgId: rawOrgId.trim() || null } : {}),
+    ...(rawProjectId !== undefined
+      ? { projectId: rawProjectId.trim() || null }
+      : {}),
   };
 }
 
@@ -126,6 +161,32 @@ async function readStartUploadBody(c: Context): Promise<StartUploadBody> {
         : (() => {
             throw badRequest("kind must be a string.");
           })();
+  const requestedAccessLevel: PageAccessLevel | null =
+    body.accessLevel === undefined || body.accessLevel === null
+      ? null
+      : typeof body.accessLevel === "string"
+        ? oneOf("accessLevel", body.accessLevel, pageAccessLevelValues)
+        : (() => {
+            throw badRequest("accessLevel must be a string.");
+          })();
+  const hasOrgId = body.orgId !== undefined;
+  const orgId =
+    body.orgId === undefined || body.orgId === null
+      ? null
+      : typeof body.orgId === "string"
+        ? body.orgId.trim() || null
+        : (() => {
+            throw badRequest("orgId must be a string.");
+          })();
+  const hasProjectId = body.projectId !== undefined;
+  const projectId =
+    body.projectId === undefined || body.projectId === null
+      ? null
+      : typeof body.projectId === "string"
+        ? body.projectId.trim() || null
+        : (() => {
+            throw badRequest("projectId must be a string.");
+          })();
   const manifestSize =
     typeof body.manifestSize === "number" ? body.manifestSize : NaN;
   const rawAssets = body.assets ?? [];
@@ -144,10 +205,38 @@ async function readStartUploadBody(c: Context): Promise<StartUploadBody> {
       title,
       sharedBy,
       kind,
+      accessLevel: requestedAccessLevel ?? "public",
+      requestedAccessLevel,
+      ...(hasOrgId ? { orgId } : {}),
+      ...(hasProjectId ? { projectId } : {}),
     },
     manifestSize,
     assets,
   };
+}
+
+function applyPrivatePageHeaders(c: Context) {
+  c.header("cache-control", "private, no-store");
+  c.header("referrer-policy", "no-referrer");
+  c.header("x-robots-tag", "noindex, nofollow");
+}
+
+async function resolveViewerUserId<E extends Env = Env>(
+  c: Context<E>,
+  verifier: Verifier,
+  db: Kysely<Tables>,
+): Promise<string | null> {
+  try {
+    const identity = await optionalIdentity(c, verifier, db);
+    return identity?.userId ?? null;
+  } catch (error) {
+    // Treat expired/invalid Bearer tokens as signed-out so authorizePageView answers
+    // with the structured 401 org_sign_in_required gate (including safe org branding).
+    if (error instanceof ApiFailure && error.status === 401) {
+      return null;
+    }
+    throw error;
+  }
 }
 
 function matchesEtag(header: string | undefined, etag: string): boolean {
@@ -235,6 +324,7 @@ export function pageRoutes({
   join,
   pageViews: providedViews,
   pagePreviewEnabled = true,
+  extension,
 }: Pick<
   Services,
   | "database"
@@ -246,6 +336,7 @@ export function pageRoutes({
   | "join"
   | "pageViews"
   | "pagePreviewEnabled"
+  | "extension"
 >) {
   const views = providedViews ?? new PageViewBatcher(db, log, 0);
   const assetTokenKey = createHash("sha256")
@@ -253,6 +344,9 @@ export function pageRoutes({
     .update(join.privateKey.export({ format: "der", type: "pkcs8" }))
     .digest();
   const asHost = requireIdentity(verifier, db, { accept: ["host"] });
+  const asOwner = requireIdentity(verifier, db, {
+    accept: ["host", "session"],
+  });
   const asUploadingHost = requireIdentity(verifier, db, {
     accept: ["host"],
     streamed: () => true,
@@ -270,7 +364,7 @@ export function pageRoutes({
     pagePreviewEnabled
       ? settings
       : {
-          viewerCheck: settings.viewerCheck,
+          ...settings,
           title: null,
           sharedBy: null,
           kind: null,
@@ -299,6 +393,7 @@ export function pageRoutes({
               c.req.raw.body ?? (async function* () {})(),
               c.get("checkBody"),
               c.get("log"),
+              extension,
             ),
           ),
         ),
@@ -309,6 +404,26 @@ export function pageRoutes({
           await stopPage(db, stash, c.get("identity").userId, pageId(c)),
         ),
       ),
+    )
+    .patch(
+      "/:id/access",
+      limitBody(),
+      asOwner,
+      perUser(limiter, "pages-access", 120),
+      async (c) => {
+        const body = await readBody(c, "PageAccessUpdate");
+        return c.json(
+          withPending(
+            await updatePageAccess(
+              db,
+              c.get("identity").userId,
+              pageId(c),
+              body,
+              extension,
+            ),
+          ),
+        );
+      },
     )
     .post(
       "/:id/uploads",
@@ -326,6 +441,7 @@ export function pageRoutes({
             redactPreview(body.settings),
             body.manifestSize,
             body.assets,
+            extension,
           ),
         );
       },
@@ -345,6 +461,7 @@ export function pageRoutes({
               pageId(c),
               revisionId(c),
               c.get("log"),
+              extension,
             ),
           ),
         ),
@@ -427,16 +544,21 @@ export function pageRoutes({
         if (!HEX_64.test(proof))
           throw notFound("No page is shared under that link.");
         const page = await shownPage(db, id, proof);
+        const isPublic = page.accessLevel === "public";
+        if (!isPublic) {
+          applyPrivatePageHeaders(c);
+          const viewerUserId = await resolveViewerUserId(c, verifier, db);
+          await authorizePageView(db, page, viewerUserId, extension);
+        }
         const store = stored();
         if (!store.hasR2)
           throw notFound("No page asset is shared under that link.");
-        const expiresAt = Date.now() + ASSET_GET_PRESIGN_SECONDS * 1000;
+        const ttlSeconds = isPublic
+          ? ASSET_GET_PRESIGN_SECONDS
+          : NON_PUBLIC_PRESIGN_SECONDS;
+        const expiresAt = Date.now() + ttlSeconds * 1000;
         const url = store.hasDirectBrowserReads
-          ? store.presignPageAssetGet(
-              page.storedAs,
-              asset,
-              ASSET_GET_PRESIGN_SECONDS,
-            )
+          ? store.presignPageAssetGet(page.storedAs, asset, ttlSeconds)
           : `${apiOrigin}/v1/pages/${id}/assets/${encodeURIComponent(asset)}?download=${encodeURIComponent(
               signAssetDownloadToken(
                 assetTokenKey,
@@ -456,6 +578,12 @@ export function pageRoutes({
           {
             etag: `"${page.storedAs}"`,
             "cache-control": "private, no-store",
+            ...(!isPublic
+              ? {
+                  "referrer-policy": "no-referrer",
+                  "x-robots-tag": "noindex, nofollow",
+                }
+              : {}),
           },
         );
       },
@@ -469,14 +597,30 @@ export function pageRoutes({
         if (!HEX_64.test(proof))
           throw notFound("No page is shared under that link.");
         const page = await shownPage(db, id, proof);
+        const isPublic = page.accessLevel === "public";
+        if (!isPublic) {
+          applyPrivatePageHeaders(c);
+          const viewerUserId = await resolveViewerUserId(c, verifier, db);
+          await authorizePageView(db, page, viewerUserId, extension);
+        }
         const etag = `"${page.storedAs}"`;
+        const privateHeaders: Record<string, string> = !isPublic
+          ? {
+              "referrer-policy": "no-referrer",
+              "x-robots-tag": "noindex, nofollow",
+            }
+          : {};
         if (matchesEtag(c.req.header("if-none-match"), etag)) {
           return c.body(null, 304, {
             etag,
             "cache-control": "private, no-store",
+            ...privateHeaders,
           });
         }
-        const directUrl = await stored().sealedPageUrl(page.storedAs);
+        const directUrl = await stored().sealedPageUrl(
+          page.storedAs,
+          isPublic ? undefined : NON_PUBLIC_PRESIGN_SECONDS,
+        );
         if (directUrl) {
           views.record(id);
           const accept = c.req.header("accept") ?? "";
@@ -487,12 +631,14 @@ export function pageRoutes({
                 "application/vnd.sikemux.page-url+json; charset=utf-8",
               "x-content-type-options": "nosniff",
               "cache-control": "private, no-store",
+              ...privateHeaders,
             });
           }
           return c.body(null, 302, {
             location: directUrl,
             etag,
             "cache-control": "private, no-store",
+            ...privateHeaders,
           });
         }
         const stream = await stored().readSealedPage(
@@ -515,6 +661,7 @@ export function pageRoutes({
           "x-content-type-options": "nosniff",
           "content-security-policy": "sandbox; default-src 'none'",
           "cache-control": "private, no-store",
+          ...privateHeaders,
         });
       },
     );

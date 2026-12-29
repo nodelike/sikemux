@@ -1166,6 +1166,10 @@ export const schema = {
         "address_proven",
         "same_account",
         "device_pending_approval",
+        "org_sign_in_required",
+        "org_access_denied",
+        "public_links_disabled",
+        "attached_page_not_public",
       ],
     },
     ErrorDetail: {
@@ -1188,8 +1192,21 @@ export const schema = {
           type: "integer",
           minimum: 1,
         },
+        org: {
+          description:
+            "Only with org_sign_in_required or org_access_denied (after viewer proof succeeds): safe org branding for the sign-in gate.",
+          $ref: "#/$defs/ErrorOrg",
+        },
       },
       required: ["code", "message", "requestId"],
+      additionalProperties: false,
+    },
+    ErrorOrg: {
+      description:
+        "Safe org branding returned on org-gated page auth errors after proof succeeds.",
+      type: "object",
+      properties: { id: { type: "string" }, name: { type: "string" } },
+      required: ["id", "name"],
       additionalProperties: false,
     },
     EventId: {
@@ -4801,6 +4818,23 @@ export const schema = {
       additionalProperties: false,
     },
     PaddleEnvironment: { type: "string", enum: ["sandbox", "production"] },
+    PageAccessLevel: {
+      description: "Who may view a shared page holding its /p/<id>#<key> link.",
+      type: "string",
+      enum: ["public", "org", "project"],
+    },
+    PageAccessUpdate: {
+      description:
+        "Changes who may open an existing shared page without changing its URL.",
+      type: "object",
+      properties: {
+        accessLevel: { $ref: "#/$defs/PageAccessLevel" },
+        orgId: { type: "string" },
+        projectId: { type: "string" },
+      },
+      required: ["accessLevel"],
+      additionalProperties: false,
+    },
     PageAssetId: {
       description: "An opaque asset identifier inside a chunked shared page.",
       type: "string",
@@ -4843,6 +4877,9 @@ export const schema = {
           type: "integer",
           minimum: 0,
         },
+        accessLevel: { $ref: "#/$defs/PageAccessLevel" },
+        orgId: { type: "string" },
+        projectId: { type: "string" },
       },
       required: ["id", "expiresAt", "views"],
       additionalProperties: false,
@@ -4865,6 +4902,9 @@ export const schema = {
             "The host stopped sharing it. An expired page is not ended; its expiresAt is past.",
           type: "boolean",
         },
+        accessLevel: { $ref: "#/$defs/PageAccessLevel" },
+        orgId: { type: "string" },
+        projectId: { type: "string" },
       },
       required: ["id", "expiresAt", "views", "ended"],
       additionalProperties: false,
@@ -4937,6 +4977,9 @@ export const schema = {
         title: { type: "string" },
         sharedBy: { type: "string" },
         kind: { type: "string" },
+        accessLevel: { $ref: "#/$defs/PageAccessLevel" },
+        orgId: { type: "string" },
+        projectId: { type: "string" },
         manifestSize: {
           description:
             "Byte length of the sealed manifest text to upload directly to R2.",

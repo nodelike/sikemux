@@ -25,6 +25,10 @@ enum ErrorCode: String, Codable, Hashable, Sendable {
     case addressProven = "address_proven"
     case sameAccount = "same_account"
     case devicePendingApproval = "device_pending_approval"
+    case orgSignInRequired = "org_sign_in_required"
+    case orgAccessDenied = "org_access_denied"
+    case publicLinksDisabled = "public_links_disabled"
+    case attachedPageNotPublic = "attached_page_not_public"
     /// A value added after this build, which it cannot act on.
     case unknown
 
@@ -41,6 +45,14 @@ struct ErrorDetail: Codable, Hashable, Sendable {
     var requestId: String
     /// Only with reverify_required: how recently the person must have proved their first factor.
     var reverifyWithinMinutes: Int?
+    /// Only with org_sign_in_required or org_access_denied (after viewer proof succeeds): safe org branding for the sign-in gate.
+    var org: ErrorOrg?
+}
+
+/// Safe org branding returned on org-gated page auth errors after proof succeeds.
+struct ErrorOrg: Codable, Hashable, Sendable {
+    var id: String
+    var name: String
 }
 
 /// A link, text or prompt to stash. A file is sent as its bytes instead, with Content-Type, X-Stash-Name (URI-encoded), and optionally X-Stash-Note and X-Stash-Target (URI-encoded JSON of a StashTarget), or X-Stash-Prompt with a prompt's id to attach it to that prompt. A file signed with SikemuxHost or SikemuxDevice also sends X-Body-Sha256, the body's SHA-256 in lowercase hex, which the signature covers in place of hashing the body.

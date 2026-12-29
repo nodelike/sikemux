@@ -1214,6 +1214,9 @@ async fn shared_page_update_project_egress_without_taint_mail_draft_id_request_c
                 key: "test-key".to_owned(),
                 theme: String::new(),
                 told: true,
+                access_level: None,
+                org_id: None,
+                project_id: None,
             },
             None,
         )

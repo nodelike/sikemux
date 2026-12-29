@@ -400,6 +400,9 @@ pub(crate) async fn execute_approved_create(
                     told: true,
                     theme: String::new(),
                     share_id: None,
+                    access_level: Some("public".to_owned()),
+                    org_id: None,
+                    project_id: None,
                 },
             )
             .await

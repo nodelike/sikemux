@@ -135,6 +135,7 @@ import type {
   OrgVaultState,
   OrgVaultVouches,
   PaddleCheckout,
+  PageAccessUpdate,
   PageAssetUrl,
   PageShare,
   PageShareState,
@@ -613,6 +614,13 @@ export function apiClient(send: Send) {
       send<PageShare>(
         "POST",
         `/v1/pages/${encodeURIComponent(id)}/uploads/${encodeURIComponent(revision)}/commit`,
+      ),
+    /** Switch an existing shared page's access scope (public, org, or project) in place without changing its URL.. */
+    updatePageAccess: (id: string, body: PageAccessUpdate) =>
+      send<PageShareState>(
+        "PATCH",
+        `/v1/pages/${encodeURIComponent(id)}/access`,
+        body,
       ),
     /** How a page the account shared stands: its views, expiry and whether it was stopped. */
     getPageState: (id: string) =>

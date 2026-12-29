@@ -35,6 +35,10 @@ export {
   type DeviceStandingResult,
   type OrgAutonomyPolicy,
   type OrgAutonomyPolicyExtension,
+  type PageAccessExtension,
+  type PageAccessLevel,
+  type PageAccessPublishDecision,
+  type PageAccessViewDecision,
   type ServerExtension,
 } from "./extension.ts";
 export { createLogger, type Logger } from "./log.ts";

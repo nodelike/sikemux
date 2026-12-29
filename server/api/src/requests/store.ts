@@ -607,13 +607,19 @@ export async function createExternalRequest(
     if (input.pageId !== undefined) {
       const page = await trx
         .selectFrom("pages")
-        .select(["user_id", "ended_at"])
+        .select(["user_id", "ended_at", "access_level"])
         .where("id", "=", input.pageId)
         .executeTakeFirst();
       if (!page || page.user_id !== userId)
         throw forbidden("The attached page does not belong to this account.");
       if (page.ended_at !== null)
         throw badRequest("The attached shared page has already ended.");
+      if (page.access_level !== "public")
+        throw new ApiFailure(
+          400,
+          "attached_page_not_public",
+          "Org-only or project-scoped shared pages cannot be attached to an external request link. Switch the page to public first or share a public copy.",
+        );
     }
 
     if (input.hookId !== undefined) {

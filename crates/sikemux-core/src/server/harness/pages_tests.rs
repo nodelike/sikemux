@@ -11,6 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 struct ServerState {
     stored: HashMap<String, String>,
     ended: HashMap<String, bool>,
+    last_headers: HashMap<String, String>,
     puts: usize,
     failing: Option<u16>,
     hold_next_put: Option<Arc<tokio::sync::Notify>>,
@@ -30,17 +31,23 @@ async fn stand_in_server(state: Arc<Mutex<ServerState>>) -> String {
                     return;
                 }
                 let mut length = 0usize;
+                let mut req_headers = HashMap::new();
                 loop {
                     let mut line = String::new();
                     if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
                         break;
                     }
-                    let lower = line.trim().to_ascii_lowercase();
-                    if lower.is_empty() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
                         break;
                     }
-                    if let Some(value) = lower.strip_prefix("content-length:") {
-                        length = value.trim().parse().unwrap_or(0);
+                    if let Some((name, value)) = trimmed.split_once(':') {
+                        let lower = name.trim().to_ascii_lowercase();
+                        let value = value.trim().to_owned();
+                        if lower == "content-length" {
+                            length = value.parse().unwrap_or(0);
+                        }
+                        req_headers.insert(lower, value);
                     }
                 }
                 let mut body = vec![0; length];
@@ -68,6 +75,7 @@ async fn stand_in_server(state: Arc<Mutex<ServerState>>) -> String {
                     match method {
                         "PUT" => {
                             s.puts += 1;
+                            s.last_headers = req_headers;
                             if let Some(code) = s.failing {
                                 (
                                     code,
@@ -180,6 +188,9 @@ async fn a_shared_page_retries_failed_uploads_without_reviving_or_reordering() {
             told: false,
             theme: String::new(),
             share_id: None,
+            access_level: None,
+            org_id: None,
+            project_id: None,
         },
     )
     .await
@@ -1118,6 +1129,9 @@ async fn page_show_by_id_updates_shared_artifact_in_place_without_splitting() {
             told: true,
             theme: String::new(),
             share_id: None,
+            access_level: None,
+            org_id: None,
+            project_id: None,
         },
     )
     .await
@@ -1217,6 +1231,9 @@ async fn ui_share_and_mcp_page_share_use_one_canonical_share_record() {
             told: true,
             theme: String::new(),
             share_id: None,
+            access_level: None,
+            org_id: None,
+            project_id: None,
         },
     )
     .await
@@ -1296,6 +1313,9 @@ async fn ui_share_and_mcp_page_share_use_one_canonical_share_record() {
             told: true,
             theme: String::new(),
             share_id: None,
+            access_level: None,
+            org_id: None,
+            project_id: None,
         },
     )
     .await
@@ -1328,6 +1348,9 @@ async fn explicit_page_share_with_share_id_updates_target_in_place_and_rejects_u
             told: true,
             theme: String::new(),
             share_id: None,
+            access_level: None,
+            org_id: None,
+            project_id: None,
         },
     )
     .await
@@ -1352,6 +1375,9 @@ async fn explicit_page_share_with_share_id_updates_target_in_place_and_rejects_u
             told: true,
             theme: String::new(),
             share_id: None,
+            access_level: None,
+            org_id: None,
+            project_id: None,
         },
     )
     .await
@@ -2099,6 +2125,9 @@ async fn self_hosted_deliverables_and_pages_use_owning_server_app_origin() {
             told: false,
             theme: String::new(),
             share_id: None,
+            access_level: None,
+            org_id: None,
+            project_id: None,
         },
     )
     .await
@@ -2248,4 +2277,216 @@ async fn self_hosted_deliverables_and_pages_use_owning_server_app_origin() {
             .starts_with(&format!("{EE_APP_ORIGIN}/p/")),
         "primary self-hosted server must use its configured app_origin instead of app.sikemux.com"
     );
+}
+
+#[tokio::test]
+async fn share_page_defaults_to_org_on_org_project_and_self_hosted_and_strips_preview_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(Mutex::new(ServerState::default()));
+    let base = stand_in_server(state.clone()).await;
+
+    // 1. Personal cloud project defaults to public and sends preview headers when told=true.
+    let cloud_dir = dir.path().join("cloud");
+    std::fs::create_dir_all(&cloud_dir).unwrap();
+    let personal_proj = dir.path().join("personal-proj");
+    std::fs::create_dir_all(&personal_proj).unwrap();
+    let core = signed_in_core(&cloud_dir, &base);
+    let personal_src = personal_proj.join("notes.html");
+    std::fs::write(&personal_src, "<p>personal</p>").unwrap();
+    let personal_shown = show_page(
+        &core,
+        show_request(
+            &personal_proj.to_string_lossy(),
+            "agent-1",
+            &personal_src,
+            "Personal Notes",
+        ),
+    )
+    .await
+    .unwrap();
+    let personal_id = personal_shown["page"]["id"].as_str().unwrap().to_owned();
+
+    let personal_share = share_page(
+        &core,
+        SharePageParams {
+            id: personal_id,
+            lifetime_ms: 0,
+            anyone: true,
+            told: true,
+            theme: String::new(),
+            share_id: None,
+            access_level: None,
+            org_id: None,
+            project_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(personal_share.access_level.as_deref(), Some("public"));
+    assert!(personal_share.anyone);
+    assert_eq!(personal_share.org_id, None);
+    {
+        let headers = &state.locked().last_headers;
+        assert_eq!(
+            headers.get("x-page-access").map(String::as_str),
+            Some("public")
+        );
+        assert!(headers.contains_key("x-page-title"));
+        assert!(!headers.contains_key("x-page-org-id"));
+    }
+
+    // 2. Org-linked project defaults to org-only, attaches orgId/projectId, and strips Layer 1 OG headers.
+    let org_proj = dir.path().join("org-proj");
+    std::fs::create_dir_all(&org_proj).unwrap();
+    let added = crate::server::workspace::add_project(
+        &core,
+        sikemux_calls::workspace::AddProjectParams::at(org_proj.clone()),
+    )
+    .await
+    .unwrap();
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            if let Some(project) = projects.iter_mut().find(|p| p.id == added.id) {
+                project.org_project = Some(sikemux_view::org_catalog::OrgProjectLink {
+                    org_id: "org-acme".into(),
+                    org_name: Some("Acme Corp".into()),
+                    org_logo: None,
+                    org_project_id: "org-proj-acme".into(),
+                    slug: "org-proj".into(),
+                    role: sikemux_view::org_catalog::ProjectRole::Contributor,
+                    can_write: true,
+                    can_manage: false,
+                    can_approve_production: false,
+                    git_permission: sikemux_calls::org_catalog::GitPermission::Write,
+                    org_sync_state: sikemux_view::org_catalog::OrgSyncState::Active,
+                    execution_policy: None,
+                    access_source: Some(sikemux_calls::org_catalog::ProjectAccessSource::Direct),
+                    via_break_glass: false,
+                    vault_epoch: Some(1),
+                    last_synced_at: Some(1),
+                    paused: false,
+                    discoverable: false,
+                });
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let org_src = org_proj.join("roadmap.html");
+    std::fs::write(&org_src, "<p>secret roadmap</p>").unwrap();
+    let org_shown = show_page(
+        &core,
+        show_request(
+            &added.path,
+            "agent-org",
+            &org_src,
+            "Confidential Q4 Roadmap",
+        ),
+    )
+    .await
+    .unwrap();
+    let org_page_id = org_shown["page"]["id"].as_str().unwrap().to_owned();
+
+    let org_share = share_page(
+        &core,
+        SharePageParams {
+            id: org_page_id.clone(),
+            lifetime_ms: 0,
+            anyone: true,
+            told: true,
+            theme: String::new(),
+            share_id: None,
+            access_level: None,
+            org_id: None,
+            project_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(org_share.access_level.as_deref(), Some("org"));
+    assert!(!org_share.anyone);
+    assert_eq!(org_share.org_id.as_deref(), Some("org-acme"));
+    assert_eq!(org_share.project_id.as_deref(), Some("org-proj-acme"));
+    {
+        let headers = &state.locked().last_headers;
+        assert_eq!(
+            headers.get("x-page-access").map(String::as_str),
+            Some("org")
+        );
+        assert_eq!(
+            headers.get("x-page-org-id").map(String::as_str),
+            Some("org-acme")
+        );
+        assert_eq!(
+            headers.get("x-page-project-id").map(String::as_str),
+            Some("org-proj-acme")
+        );
+        assert!(!headers.contains_key("x-page-title"));
+        assert!(!headers.contains_key("x-page-shared-by"));
+        assert!(!headers.contains_key("x-page-kind"));
+    }
+
+    // 3. Self-hosted (non-cloud) primary server defaults to org-only and strips preview headers
+    //    even for an unlinked local project.
+    let ee_dir = dir.path().join("ee");
+    std::fs::create_dir_all(&ee_dir).unwrap();
+    let ee_core = Core::new(Default::default(), Some(&ee_dir)).unwrap();
+    let ee_entry = crate::server::registry::ServerEntry::from_origin(
+        "https://sikemux.acme.example",
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    let ee_server = ee_core.servers().add_or_update(ee_entry, true).unwrap();
+    ee_server
+        .remote
+        .stand_in(SecretKey::generate(), Some("user_ee"), Vec::new());
+    ee_server.remote.set_accounts_api(&base);
+
+    let ee_proj = dir.path().join("ee-local");
+    std::fs::create_dir_all(&ee_proj).unwrap();
+    let ee_src = ee_proj.join("audit.html");
+    std::fs::write(&ee_src, "<p>internal audit</p>").unwrap();
+    let ee_shown = show_page(
+        &ee_core,
+        show_request(
+            &ee_proj.to_string_lossy(),
+            "agent-ee",
+            &ee_src,
+            "Internal Security Audit",
+        ),
+    )
+    .await
+    .unwrap();
+    let ee_page_id = ee_shown["page"]["id"].as_str().unwrap().to_owned();
+
+    let ee_share = share_page(
+        &ee_core,
+        SharePageParams {
+            id: ee_page_id,
+            lifetime_ms: 0,
+            anyone: true,
+            told: true,
+            theme: String::new(),
+            share_id: None,
+            access_level: None,
+            org_id: None,
+            project_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(ee_share.access_level.as_deref(), Some("org"));
+    assert!(!ee_share.anyone);
+    {
+        let headers = &state.locked().last_headers;
+        assert_eq!(
+            headers.get("x-page-access").map(String::as_str),
+            Some("org")
+        );
+        assert!(!headers.contains_key("x-page-title"));
+        assert!(!headers.contains_key("x-page-shared-by"));
+        assert!(!headers.contains_key("x-page-kind"));
+    }
 }

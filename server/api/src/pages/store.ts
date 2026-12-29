@@ -1,5 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type {
+  PageAccessLevel,
+  PageAccessUpdate,
   PageShare,
   PageShareState,
   PageUploadSession,
@@ -9,7 +11,14 @@ import { sql, type Kysely, type Transaction } from "kysely";
 import { holdStanding } from "../auth.ts";
 import type { Tables } from "../db.ts";
 import { signInOf } from "../devices/register.ts";
-import { ApiFailure, badRequest, conflict, notFound } from "../http.ts";
+import type { ServerExtension } from "../extension.ts";
+import {
+  ApiFailure,
+  badRequest,
+  conflict,
+  forbidden,
+  notFound,
+} from "../http.ts";
 import type { Logger } from "../log.ts";
 import type { StashFiles } from "../stash/files.ts";
 import { PAGE_ASSET_ID, removePageFiles } from "../stash/files.ts";
@@ -21,6 +30,8 @@ export const MAX_PAGE_ASSET_BYTES = 512 * 1024 * 1024;
 export const MAX_TOTAL_PAGE_BYTES = 1024 * 1024 * 1024;
 export const UPLOAD_SESSION_SECONDS = 900;
 export const ASSET_GET_PRESIGN_SECONDS = 900;
+/** Short presigned R2 URL TTL for org-only and project-scoped pages/assets. */
+export const NON_PUBLIC_PRESIGN_SECONDS = 120;
 const MAX_PENDING_UPLOADS_PER_USER = 10;
 const HEAD_CONCURRENCY = 8;
 const MIN_CHUNKED_ASSET_BYTES = 16;
@@ -29,6 +40,8 @@ const ASSET_CONTENT_TYPE = "application/octet-stream";
 export const MAX_LIVE_PAGES = 50;
 /** How long a page's row outlives its link, so its host can still read how it ended. */
 const KEPT_AFTER_DAYS = 30;
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export interface PageUploadAsset {
   id: string;
@@ -41,6 +54,12 @@ export interface PageSettings {
   title: string | null;
   sharedBy: string | null;
   kind: string | null;
+  /** Requested access scope (`public`, `org`, or `project`). */
+  accessLevel?: PageAccessLevel;
+  /** Explicit access scope sent by the client, or null when omitted. */
+  requestedAccessLevel?: PageAccessLevel | null;
+  orgId?: string | null;
+  projectId?: string | null;
 }
 
 interface PageRow {
@@ -48,6 +67,9 @@ interface PageRow {
   views: number;
   ended_at: Date | null;
   expires_at: Date | null;
+  access_level: PageAccessLevel;
+  org_id: string | null;
+  project_id: string | null;
 }
 
 function share(row: PageRow): PageShare {
@@ -55,11 +77,138 @@ function share(row: PageRow): PageShare {
     id: row.id,
     expiresAt: row.expires_at ? row.expires_at.getTime() : 0,
     views: row.views,
+    accessLevel: row.access_level,
+    ...(row.org_id ? { orgId: row.org_id } : {}),
+    ...(row.project_id ? { projectId: row.project_id } : {}),
   };
 }
 
 function state(row: PageRow): PageShareState {
   return { ...share(row), ended: row.ended_at !== null };
+}
+
+function normalizeScopeId(value: string | null | undefined): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+async function lookupOrgBranding(
+  db: Kysely<Tables> | Transaction<Tables>,
+  orgId: string | null,
+): Promise<{ id: string; name: string } | undefined> {
+  if (!orgId || !UUID_RE.test(orgId)) return undefined;
+  const row = await db
+    .selectFrom("orgs")
+    .select(["id", "name"])
+    .where("id", "=", orgId)
+    .executeTakeFirst();
+  return row ? { id: row.id, name: row.name } : undefined;
+}
+
+async function liveOrgMemberRole(
+  db: Kysely<Tables> | Transaction<Tables>,
+  orgId: string,
+  userId: string,
+) {
+  if (!UUID_RE.test(orgId)) return null;
+  const row = await db
+    .selectFrom("org_users")
+    .select("role")
+    .where("org_id", "=", orgId)
+    .where("user_id", "=", userId)
+    .executeTakeFirst();
+  return row?.role ?? null;
+}
+
+interface ResolvedPageAccess {
+  accessLevel: PageAccessLevel;
+  orgId: string | null;
+  projectId: string | null;
+}
+
+async function resolvePublishAccess(
+  db: Kysely<Tables> | Transaction<Tables>,
+  params: {
+    pageId: string;
+    userId: string;
+    accessLevel: PageAccessLevel;
+    requestedAccessLevel: PageAccessLevel | null;
+    orgId: string | null;
+    projectId: string | null;
+    isUpdate: boolean;
+  },
+  extension?: ServerExtension,
+): Promise<ResolvedPageAccess> {
+  const rawOrgId = normalizeScopeId(params.orgId);
+  const rawProjectId = normalizeScopeId(params.projectId);
+
+  if (extension?.pageAccess?.authorizePublish) {
+    const decision = await extension.pageAccess.authorizePublish(db, {
+      pageId: params.pageId,
+      userId: params.userId,
+      accessLevel: params.accessLevel,
+      requestedAccessLevel: params.requestedAccessLevel,
+      orgId: rawOrgId,
+      projectId: rawProjectId,
+      isUpdate: params.isUpdate,
+    });
+    if (!decision.allowed) {
+      throw new ApiFailure(
+        decision.status ?? 403,
+        decision.code ?? "forbidden",
+        decision.message ??
+          "You are not permitted to share this page with that access level.",
+      );
+    }
+    const accessLevel = decision.accessLevel ?? params.accessLevel;
+    const orgId =
+      decision.orgId !== undefined
+        ? normalizeScopeId(decision.orgId)
+        : rawOrgId;
+    const projectId =
+      decision.projectId !== undefined
+        ? normalizeScopeId(decision.projectId)
+        : rawProjectId;
+    if (accessLevel !== "public" && !orgId) {
+      throw badRequest(
+        "orgId is required when sharing a non-public organization page.",
+      );
+    }
+    return { accessLevel, orgId, projectId };
+  }
+
+  if (params.accessLevel === "project") {
+    throw forbidden(
+      "Project-scoped shared pages are not enabled on this server.",
+    );
+  }
+  if (params.accessLevel === "org") {
+    if (!rawOrgId || !UUID_RE.test(rawOrgId)) {
+      throw badRequest(
+        "orgId must be a valid organization id when accessLevel is 'org'.",
+      );
+    }
+    const role = await liveOrgMemberRole(db, rawOrgId, params.userId);
+    if (!role || role === "guest") {
+      throw forbidden(
+        "You must be an active non-guest member of this organization to share org-only pages.",
+      );
+    }
+    return { accessLevel: "org", orgId: rawOrgId, projectId: rawProjectId };
+  }
+  if (rawOrgId !== null) {
+    if (!UUID_RE.test(rawOrgId)) {
+      throw badRequest("orgId must be a valid organization id.");
+    }
+    const role = await liveOrgMemberRole(db, rawOrgId, params.userId);
+    if (!role || role === "guest") {
+      throw forbidden(
+        "You must be an active non-guest member of this organization to share pages under it.",
+      );
+    }
+  }
+  return { accessLevel: "public", orgId: rawOrgId, projectId: rawProjectId };
 }
 
 /** Fields cleared whenever a page's stored copy is removed (stopped, expired or account deleted). */
@@ -94,6 +243,7 @@ export async function putPage(
   body: AsyncIterable<Uint8Array>,
   checkBody: (sha256: string) => void,
   log: Logger,
+  extension?: ServerExtension,
 ): Promise<PageShare> {
   if (declared > MAX_PAGE_BYTES)
     throw new ApiFailure(
@@ -111,7 +261,14 @@ export async function putPage(
       await signInOf(trx, userId, hostKey);
       const before = await trx
         .selectFrom("pages")
-        .select(["user_id", "stored_as", "ended_at"])
+        .select([
+          "user_id",
+          "stored_as",
+          "ended_at",
+          "access_level",
+          "org_id",
+          "project_id",
+        ])
         .where("id", "=", id)
         .forUpdate()
         .executeTakeFirst();
@@ -130,15 +287,46 @@ export async function putPage(
         throw conflict(
           `An account shares at most ${MAX_LIVE_PAGES} pages at once. Stop one to share another.`,
         );
+      const requestedAccessLevel =
+        settings.requestedAccessLevel !== undefined
+          ? settings.requestedAccessLevel
+          : (settings.accessLevel ?? null);
+      const candidateAccessLevel: PageAccessLevel =
+        requestedAccessLevel ?? before?.access_level ?? "public";
+      const candidateOrgId =
+        settings.orgId !== undefined
+          ? normalizeScopeId(settings.orgId)
+          : (before?.org_id ?? null);
+      const candidateProjectId =
+        settings.projectId !== undefined
+          ? normalizeScopeId(settings.projectId)
+          : (before?.project_id ?? null);
+      const resolved = await resolvePublishAccess(
+        trx,
+        {
+          pageId: id,
+          userId,
+          accessLevel: candidateAccessLevel,
+          requestedAccessLevel,
+          orgId: candidateOrgId,
+          projectId: candidateProjectId,
+          isUpdate: Boolean(before),
+        },
+        extension,
+      );
+      const allowPreview = resolved.accessLevel === "public";
       const values = {
         stored_as: name,
         size: written.size,
         viewer_check: settings.viewerCheck,
-        anyone: true,
+        anyone: allowPreview,
+        access_level: resolved.accessLevel,
+        org_id: resolved.orgId,
+        project_id: resolved.projectId,
         expires_at: null,
-        title: settings.title,
-        shared_by: settings.sharedBy,
-        kind: settings.kind,
+        title: allowPreview ? settings.title : null,
+        shared_by: allowPreview ? settings.sharedBy : null,
+        kind: allowPreview ? settings.kind : null,
         stored_by: hostKey,
       };
       const row = before
@@ -146,12 +334,28 @@ export async function putPage(
             .updateTable("pages")
             .set({ ...values, updated_at: new Date() })
             .where("id", "=", id)
-            .returning(["id", "views", "ended_at", "expires_at"])
+            .returning([
+              "id",
+              "views",
+              "ended_at",
+              "expires_at",
+              "access_level",
+              "org_id",
+              "project_id",
+            ])
             .executeTakeFirstOrThrow()
         : await trx
             .insertInto("pages")
             .values({ id, user_id: userId, ...values })
-            .returning(["id", "views", "ended_at", "expires_at"])
+            .returning([
+              "id",
+              "views",
+              "ended_at",
+              "expires_at",
+              "access_level",
+              "org_id",
+              "project_id",
+            ])
             .executeTakeFirstOrThrow();
       return { row, replaced: before?.stored_as ?? null };
     });
@@ -199,6 +403,7 @@ export async function startPageUpload(
   settings: PageSettings,
   manifestSize: number,
   assets: readonly PageUploadAsset[],
+  extension?: ServerExtension,
 ): Promise<PageUploadSession> {
   if (!store.hasR2)
     throw new ApiFailure(
@@ -260,7 +465,7 @@ export async function startPageUpload(
     await signInOf(trx, userId, hostKey);
     const before = await trx
       .selectFrom("pages")
-      .select(["user_id", "ended_at"])
+      .select(["user_id", "ended_at", "access_level", "org_id", "project_id"])
       .where("id", "=", id)
       .forUpdate()
       .executeTakeFirst();
@@ -279,6 +484,35 @@ export async function startPageUpload(
       throw conflict(
         `An account shares at most ${MAX_LIVE_PAGES} pages at once. Stop one to share another.`,
       );
+
+    const requestedAccessLevel =
+      settings.requestedAccessLevel !== undefined
+        ? settings.requestedAccessLevel
+        : (settings.accessLevel ?? null);
+    const candidateAccessLevel: PageAccessLevel =
+      requestedAccessLevel ?? before?.access_level ?? "public";
+    const candidateOrgId =
+      settings.orgId !== undefined
+        ? normalizeScopeId(settings.orgId)
+        : (before?.org_id ?? null);
+    const candidateProjectId =
+      settings.projectId !== undefined
+        ? normalizeScopeId(settings.projectId)
+        : (before?.project_id ?? null);
+    const resolved = await resolvePublishAccess(
+      trx,
+      {
+        pageId: id,
+        userId,
+        accessLevel: candidateAccessLevel,
+        requestedAccessLevel,
+        orgId: candidateOrgId,
+        projectId: candidateProjectId,
+        isUpdate: Boolean(before),
+      },
+      extension,
+    );
+    const allowPreview = resolved.accessLevel === "public";
 
     await trx
       .deleteFrom("page_uploads")
@@ -305,10 +539,13 @@ export async function startPageUpload(
         user_id: userId,
         stored_by: hostKey,
         viewer_check: settings.viewerCheck,
-        anyone: true,
-        title: settings.title,
-        shared_by: settings.sharedBy,
-        kind: settings.kind,
+        anyone: allowPreview,
+        access_level: resolved.accessLevel,
+        org_id: resolved.orgId,
+        project_id: resolved.projectId,
+        title: allowPreview ? settings.title : null,
+        shared_by: allowPreview ? settings.sharedBy : null,
+        kind: allowPreview ? settings.kind : null,
         page_expires_at: null,
         manifest_size: manifestSize,
         assets: JSON.stringify(normalizedAssets),
@@ -373,6 +610,7 @@ export async function commitPageUpload(
   id: string,
   revision: string,
   log: Logger,
+  extension?: ServerExtension,
 ): Promise<PageShare> {
   if (!store.hasR2)
     throw new ApiFailure(
@@ -446,15 +684,33 @@ export async function commitPageUpload(
         `An account shares at most ${MAX_LIVE_PAGES} pages at once. Stop one to share another.`,
       );
 
+    const resolved = await resolvePublishAccess(
+      trx,
+      {
+        pageId: id,
+        userId,
+        accessLevel: session.access_level,
+        requestedAccessLevel: session.access_level,
+        orgId: session.org_id,
+        projectId: session.project_id,
+        isUpdate: Boolean(before),
+      },
+      extension,
+    );
+    const allowPreview = resolved.accessLevel === "public";
+
     const values = {
       stored_as: revision,
       size: totalSize,
       viewer_check: session.viewer_check,
-      anyone: true,
+      anyone: allowPreview,
+      access_level: resolved.accessLevel,
+      org_id: resolved.orgId,
+      project_id: resolved.projectId,
       expires_at: null,
-      title: session.title,
-      shared_by: session.shared_by,
-      kind: session.kind,
+      title: allowPreview ? session.title : null,
+      shared_by: allowPreview ? session.shared_by : null,
+      kind: allowPreview ? session.kind : null,
       stored_by: hostKey,
     };
     const row = before
@@ -462,12 +718,28 @@ export async function commitPageUpload(
           .updateTable("pages")
           .set({ ...values, updated_at: new Date() })
           .where("id", "=", id)
-          .returning(["id", "views", "ended_at", "expires_at"])
+          .returning([
+            "id",
+            "views",
+            "ended_at",
+            "expires_at",
+            "access_level",
+            "org_id",
+            "project_id",
+          ])
           .executeTakeFirstOrThrow()
       : await trx
           .insertInto("pages")
           .values({ id, user_id: userId, ...values })
-          .returning(["id", "views", "ended_at", "expires_at"])
+          .returning([
+            "id",
+            "views",
+            "ended_at",
+            "expires_at",
+            "access_level",
+            "org_id",
+            "project_id",
+          ])
           .executeTakeFirstOrThrow();
     return { row, replaced: before?.stored_as ?? null };
   });
@@ -498,7 +770,15 @@ export async function stopPage(
       .updateTable("pages")
       .set(endedFields())
       .where("id", "=", id)
-      .returning(["id", "views", "ended_at", "expires_at"])
+      .returning([
+        "id",
+        "views",
+        "ended_at",
+        "expires_at",
+        "access_level",
+        "org_id",
+        "project_id",
+      ])
       .executeTakeFirstOrThrow();
     return { row, stored: before.stored_as };
   });
@@ -541,11 +821,145 @@ export async function pageState(
 ): Promise<PageShareState> {
   const row = await db
     .selectFrom("pages")
-    .select(["id", "views", "ended_at", "expires_at"])
+    .select([
+      "id",
+      "views",
+      "ended_at",
+      "expires_at",
+      "access_level",
+      "org_id",
+      "project_id",
+    ])
     .where("id", "=", id)
     .where("user_id", "=", userId)
     .executeTakeFirst();
   if (!row) throw notFound("The account shares no page with that id.");
+  return state(row);
+}
+
+/**
+ * Switches an existing live shared page's access scope in place without changing its URL.
+ * Moving to a non-public scope immediately strips stored link-preview metadata.
+ */
+export async function updatePageAccess(
+  db: Kysely<Tables>,
+  actorUserId: string,
+  id: string,
+  update: PageAccessUpdate,
+  extension?: ServerExtension,
+): Promise<PageShareState> {
+  const row = await db.transaction().execute(async (trx) => {
+    await holdStanding(trx, actorUserId);
+    const before = await trx
+      .selectFrom("pages")
+      .select([
+        "id",
+        "user_id",
+        "ended_at",
+        "access_level",
+        "org_id",
+        "project_id",
+      ])
+      .where("id", "=", id)
+      .forUpdate()
+      .executeTakeFirst();
+    if (!before || before.ended_at !== null) {
+      throw notFound("The account shares no page with that id.");
+    }
+
+    const nextOrgId =
+      update.orgId !== undefined
+        ? normalizeScopeId(update.orgId)
+        : before.org_id;
+    const nextProjectId =
+      update.projectId !== undefined
+        ? normalizeScopeId(update.projectId)
+        : before.project_id;
+
+    let resolved: ResolvedPageAccess;
+    if (extension?.pageAccess?.authorizeChangeAccess) {
+      const decision = await extension.pageAccess.authorizeChangeAccess(trx, {
+        pageId: id,
+        actorUserId,
+        ownerUserId: before.user_id,
+        currentAccessLevel: before.access_level,
+        currentOrgId: before.org_id,
+        currentProjectId: before.project_id,
+        nextAccessLevel: update.accessLevel,
+        nextOrgId,
+        nextProjectId,
+      });
+      if (!decision.allowed) {
+        throw new ApiFailure(
+          decision.status ?? 403,
+          decision.code ?? "forbidden",
+          decision.message ??
+            "You are not permitted to change access for this page.",
+        );
+      }
+      const accessLevel = decision.accessLevel ?? update.accessLevel;
+      const orgId =
+        decision.orgId !== undefined
+          ? normalizeScopeId(decision.orgId)
+          : nextOrgId;
+      const projectId =
+        decision.projectId !== undefined
+          ? normalizeScopeId(decision.projectId)
+          : nextProjectId;
+      if (accessLevel !== "public" && !orgId) {
+        throw badRequest(
+          "orgId is required when switching a page to non-public access.",
+        );
+      }
+      resolved = { accessLevel, orgId, projectId };
+    } else {
+      const isCreator = actorUserId === before.user_id;
+      const actorOrgRole =
+        !isCreator && before.org_id
+          ? await liveOrgMemberRole(trx, before.org_id, actorUserId)
+          : null;
+      const isOrgAdmin = actorOrgRole === "owner" || actorOrgRole === "admin";
+      if (!isCreator && !isOrgAdmin) {
+        throw notFound("The account shares no page with that id.");
+      }
+      resolved = await resolvePublishAccess(
+        trx,
+        {
+          pageId: id,
+          userId: actorUserId,
+          accessLevel: update.accessLevel,
+          requestedAccessLevel: update.accessLevel,
+          orgId: nextOrgId,
+          projectId: nextProjectId,
+          isUpdate: true,
+        },
+        extension,
+      );
+    }
+
+    const stripPreview = resolved.accessLevel !== "public";
+    return trx
+      .updateTable("pages")
+      .set({
+        access_level: resolved.accessLevel,
+        anyone: resolved.accessLevel === "public",
+        org_id: resolved.orgId,
+        project_id: resolved.projectId,
+        ...(stripPreview ? { title: null, shared_by: null, kind: null } : {}),
+        updated_at: new Date(),
+      })
+      .where("id", "=", id)
+      .returning([
+        "id",
+        "views",
+        "ended_at",
+        "expires_at",
+        "access_level",
+        "org_id",
+        "project_id",
+      ])
+      .executeTakeFirstOrThrow();
+  });
   return state(row);
 }
 
@@ -558,7 +972,12 @@ function proves(proof: string, viewerCheck: string): boolean {
 }
 
 export interface ShownPage {
+  id: string;
   storedAs: string;
+  userId: string;
+  accessLevel: PageAccessLevel;
+  orgId: string | null;
+  projectId: string | null;
 }
 
 /**
@@ -572,13 +991,102 @@ export async function shownPage(
 ): Promise<ShownPage> {
   const row = await db
     .selectFrom("pages")
-    .select(["stored_as", "viewer_check"])
+    .select([
+      "stored_as",
+      "viewer_check",
+      "user_id",
+      "access_level",
+      "org_id",
+      "project_id",
+    ])
     .where("id", "=", id)
     .where("ended_at", "is", null)
     .executeTakeFirst();
   if (!row?.stored_as || !proves(proof, row.viewer_check))
     throw notFound("No page is shared under that link.");
-  return { storedAs: row.stored_as };
+  return {
+    id,
+    storedAs: row.stored_as,
+    userId: row.user_id,
+    accessLevel: row.access_level,
+    orgId: row.org_id,
+    projectId: row.project_id,
+  };
+}
+
+/**
+ * Enforces live organization/project access after `shownPage` has already verified `X-Page-Proof`.
+ */
+export async function authorizePageView(
+  db: Kysely<Tables>,
+  page: ShownPage,
+  viewerUserId: string | null,
+  extension?: ServerExtension,
+): Promise<void> {
+  if (page.accessLevel === "public") return;
+
+  if (extension?.pageAccess?.authorizeView) {
+    const decision = await extension.pageAccess.authorizeView(db, {
+      pageId: page.id,
+      ownerUserId: page.userId,
+      accessLevel: page.accessLevel,
+      orgId: page.orgId,
+      projectId: page.projectId,
+      viewerUserId,
+    });
+    if (!decision.allowed) {
+      const status = decision.status ?? (viewerUserId ? 403 : 401);
+      const code =
+        decision.code ??
+        (status === 401 ? "org_sign_in_required" : "org_access_denied");
+      const message =
+        decision.message ??
+        (status === 401
+          ? "Sign in to view this organization page."
+          : "You do not have access to this organization page.");
+      throw new ApiFailure(
+        status,
+        code,
+        message,
+        decision.org ? { org: decision.org } : {},
+      );
+    }
+    return;
+  }
+
+  const org = await lookupOrgBranding(db, page.orgId);
+  if (!org) {
+    throw new ApiFailure(
+      403,
+      "org_access_denied",
+      "You do not have access to this organization page.",
+    );
+  }
+  if (!viewerUserId) {
+    throw new ApiFailure(
+      401,
+      "org_sign_in_required",
+      "Sign in to view this organization page.",
+      { org },
+    );
+  }
+  if (page.accessLevel === "project") {
+    throw new ApiFailure(
+      403,
+      "org_access_denied",
+      "You do not have access to this project page.",
+      { org },
+    );
+  }
+  const role = await liveOrgMemberRole(db, org.id, viewerUserId);
+  if (!role || role === "guest") {
+    throw new ApiFailure(
+      403,
+      "org_access_denied",
+      "You are not a member of this organization.",
+      { org },
+    );
+  }
 }
 
 export interface PreviewedPage {
@@ -588,7 +1096,7 @@ export interface PreviewedPage {
   kind: string | null;
 }
 
-/** What the live share at `id` previews as, or null when it is not live or its host sent no title. */
+/** What the live share at `id` previews as, or null when it is not live, not public, or its host sent no title. */
 export async function previewedPage(
   db: Kysely<Tables>,
   id: string,
@@ -597,6 +1105,7 @@ export async function previewedPage(
     .selectFrom("pages")
     .select(["user_id", "title", "shared_by", "kind"])
     .where("id", "=", id)
+    .where("access_level", "=", "public")
     .where("stored_as", "is not", null)
     .where("ended_at", "is", null)
     .executeTakeFirst();

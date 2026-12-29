@@ -513,6 +513,17 @@ export interface Tables {
     size: ColumnType<string, number, number>;
     viewer_check: string;
     anyone: boolean;
+    access_level: ColumnType<
+      "public" | "org" | "project",
+      "public" | "org" | "project" | undefined,
+      "public" | "org" | "project"
+    >;
+    org_id: ColumnType<string | null, string | null | undefined, string | null>;
+    project_id: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
     title: string | null;
     shared_by: string | null;
     kind: string | null;
@@ -530,6 +541,13 @@ export interface Tables {
     stored_by: string;
     viewer_check: string;
     anyone: boolean;
+    access_level: ColumnType<
+      "public" | "org" | "project",
+      "public" | "org" | "project" | undefined,
+      never
+    >;
+    org_id: ColumnType<string | null, string | null | undefined, never>;
+    project_id: ColumnType<string | null, string | null | undefined, never>;
     title: string | null;
     shared_by: string | null;
     kind: string | null;

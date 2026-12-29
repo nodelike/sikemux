@@ -633,6 +633,14 @@ pub enum ErrorCode {
     SameAccount,
     #[serde(rename = "device_pending_approval")]
     DevicePendingApproval,
+    #[serde(rename = "org_sign_in_required")]
+    OrgSignInRequired,
+    #[serde(rename = "org_access_denied")]
+    OrgAccessDenied,
+    #[serde(rename = "public_links_disabled")]
+    PublicLinksDisabled,
+    #[serde(rename = "attached_page_not_public")]
+    AttachedPageNotPublic,
     /// A value added after this build, which it cannot act on.
     #[serde(other)]
     Unknown,
@@ -649,6 +657,17 @@ pub struct ErrorDetail {
     /// Only with reverify_required: how recently the person must have proved their first factor.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reverify_within_minutes: Option<i64>,
+    /// Only with org_sign_in_required or org_access_denied (after viewer proof succeeds): safe org branding for the sign-in gate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org: Option<ErrorOrg>,
+}
+
+/// Safe org branding returned on org-gated page auth errors after proof succeeds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErrorOrg {
+    pub id: String,
+    pub name: String,
 }
 
 /// An account event's place in the log. Later events have larger ids.
@@ -2505,6 +2524,31 @@ pub enum PaddleEnvironment {
     Unknown,
 }
 
+/// Who may view a shared page holding its /p/<id>#<key> link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PageAccessLevel {
+    #[serde(rename = "public")]
+    Public,
+    #[serde(rename = "org")]
+    Org,
+    #[serde(rename = "project")]
+    Project,
+    /// A value added after this build, which it cannot act on.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Changes who may open an existing shared page without changing its URL.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageAccessUpdate {
+    pub access_level: PageAccessLevel,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+}
+
 /// An opaque asset identifier inside a chunked shared page.
 pub type PageAssetId = String;
 
@@ -2529,6 +2573,12 @@ pub struct PageShare {
     pub expires_at: i64,
     /// How many times a viewer has opened the page.
     pub views: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access_level: Option<PageAccessLevel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
 /// A shared page as it stands, and whether the host stopped it.
@@ -2541,6 +2591,12 @@ pub struct PageShareState {
     pub views: i64,
     /// The host stopped sharing it. An expired page is not ended; its expiresAt is past.
     pub ended: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access_level: Option<PageAccessLevel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
 /// A chunked-AEAD asset to upload directly to R2 for a shared page.
@@ -2589,6 +2645,12 @@ pub struct PageUploadStartRequest {
     pub shared_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access_level: Option<PageAccessLevel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     /// Byte length of the sealed manifest text to upload directly to R2.
     pub manifest_size: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3349,6 +3411,7 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "DeviceRole" => through::<DeviceRole>(json),
         "ErrorCode" => through::<ErrorCode>(json),
         "ErrorDetail" => through::<ErrorDetail>(json),
+        "ErrorOrg" => through::<ErrorOrg>(json),
         "EventId" => through::<EventId>(json),
         "ExternalRequestAction" => through::<ExternalRequestAction>(json),
         "ExternalRequestCreate" => through::<ExternalRequestCreate>(json),
@@ -3496,6 +3559,8 @@ pub(crate) fn round_trip(name: &str, json: &str) -> Option<super::RoundTrip> {
         "OrgTeamRename" => through::<OrgTeamRename>(json),
         "PaddleCheckout" => through::<PaddleCheckout>(json),
         "PaddleEnvironment" => through::<PaddleEnvironment>(json),
+        "PageAccessLevel" => through::<PageAccessLevel>(json),
+        "PageAccessUpdate" => through::<PageAccessUpdate>(json),
         "PageAssetId" => through::<PageAssetId>(json),
         "PageAssetUrl" => through::<PageAssetUrl>(json),
         "PageId" => through::<PageId>(json),
