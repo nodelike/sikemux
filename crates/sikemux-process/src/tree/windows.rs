@@ -113,6 +113,13 @@ pub(super) fn spawn_tree(
     Ok(child)
 }
 
+fn prune_tree(pid: u32, tree: &Arc<Tree>) {
+    let mut map = trees();
+    if map.get(&pid).is_some_and(|cur| Arc::ptr_eq(cur, tree)) {
+        map.remove(&pid);
+    }
+}
+
 pub(super) fn terminate_tree(pid: u32, force: bool) {
     if pid == 0 {
         return;
@@ -134,7 +141,7 @@ pub(super) fn terminate_tree(pid: u32, force: bool) {
                 TerminateJobObject(tree.job.0, KILLED);
             }
             if !tree.running() {
-                trees().remove(&pid);
+                prune_tree(pid, &tree);
             }
         }
         None => terminate_descendants(pid),
@@ -155,7 +162,7 @@ pub(super) fn terminate_owned_tree(pid: u32) {
         TerminateJobObject(tree.job.0, KILLED);
     }
     if !tree.running() {
-        trees().remove(&pid);
+        prune_tree(pid, &tree);
     }
 }
 
@@ -170,7 +177,7 @@ pub(super) fn owned_tree_running(pid: u32) -> bool {
     if tree.running() {
         return true;
     }
-    trees().remove(&pid);
+    prune_tree(pid, &tree);
     false
 }
 

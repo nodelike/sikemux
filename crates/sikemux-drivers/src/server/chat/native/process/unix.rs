@@ -168,18 +168,65 @@ impl Process {
         })
     }
 
-    /// A release that failed leaves the agent to be killed, and its exit
-    /// collected, as if it had never been tried.
+    /// A release that failed or was cancelled leaves the agent to be killed,
+    /// and its exit collected onto the existing watch channel, as if release
+    /// had never been tried.
     fn unrelease(&self) {
-        self.hand_over.reaping.locked().released = false;
-        let (exited, exit) = watch::channel(None);
-        drop(exit);
-        sikemux_base::runtime::spawn_task(reap(
+        let spawn_reaper = {
+            let mut reaping = self.hand_over.reaping.locked();
+            if !reaping.released || self.exit.borrow().is_some() {
+                reaping.released = false;
+                return;
+            }
+            reaping.released = false;
+            if reaping.active {
+                false
+            } else {
+                reaping.active = true;
+                true
+            }
+        };
+        if !spawn_reaper {
+            return;
+        }
+        if !sikemux_base::runtime::try_spawn(reap(
             self.pid,
             Exit,
             self.hand_over.reaping.clone(),
-            exited,
-        ));
+            self.hand_over.exited.clone(),
+        )) {
+            let pid = self.pid;
+            let exited = self.hand_over.exited.clone();
+            let reaping = self.hand_over.reaping.clone();
+            std::thread::spawn(move || {
+                let words = waitpid_blocking(pid);
+                let _ = exited.send(Some(words));
+                reaping.locked().active = false;
+            });
+        }
+    }
+
+    pub(super) fn resume_reaping(&self) {
+        self.unrelease();
+    }
+}
+
+fn waitpid_blocking(pid: u32) -> String {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return "The agent stopped".to_owned();
+    };
+    let mut raw = 0;
+    loop {
+        // SAFETY: waitpid writes one int status into `raw`; a pid that is not
+        // this process's child makes it fail at once.
+        let reaped = unsafe { libc::waitpid(pid, &mut raw, 0) };
+        if reaped > 0 {
+            let status = std::process::ExitStatus::from_raw(raw);
+            return exit_words(status.code());
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return "The agent stopped".to_owned();
+        }
     }
 }
 
@@ -206,13 +253,14 @@ pub async fn reap(
     pid: u32,
     _exit: Exit,
     reaping: Arc<Mutex<Reaping>>,
-    exited: watch::Sender<Option<String>>,
+    exited: Arc<watch::Sender<Option<String>>>,
 ) {
     let mut children = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()).ok();
     loop {
         {
-            let reaping = reaping.locked();
+            let mut reaping = reaping.locked();
             if reaping.released {
+                reaping.active = false;
                 return;
             }
             let mut raw = 0;
@@ -221,12 +269,14 @@ pub async fn reap(
             if reaped > 0 {
                 let status = std::process::ExitStatus::from_raw(raw);
                 let _ = exited.send(Some(exit_words(status.code())));
+                reaping.active = false;
                 return;
             }
             if reaped < 0
                 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
             {
                 let _ = exited.send(Some("The agent stopped".to_owned()));
+                reaping.active = false;
                 return;
             }
         }
