@@ -281,16 +281,25 @@ impl Replay {
         let budget = PAGE_BYTES;
         let turn_budget = MAX_REPLAY_BYTES as u64;
         let forward = |from: u64| {
+            let point_start = points
+                .iter()
+                .rev()
+                .find(|(index, _, _)| *index <= from)
+                .map_or((first, 0), |&(index, at, _)| (index, at));
             let start = points
                 .iter()
                 .rev()
                 .find(|(index, _, starts)| *index <= from && *starts)
-                .or_else(|| points.iter().rev().find(|(index, _, _)| *index <= from))
-                .map_or((first, 0), |&(index, at, _)| (index, at));
+                .map(|&(index, at, _)| (index, at))
+                .filter(|&(_, at)| point_start.1.saturating_sub(at) <= turn_budget)
+                .unwrap_or(point_start);
             let mut hi = next;
             let mut last_turn = None;
             let mut counted = 0;
             for &(index, at, starts) in points.iter().filter(|(index, _, _)| *index > start.0) {
+                if index <= from {
+                    continue;
+                }
                 let span = at.saturating_sub(start.1);
                 if starts {
                     counted += 1;
@@ -333,7 +342,7 @@ impl Replay {
                 let (mut turn, mut piece, mut counted) = (None, None, 0);
                 for &&(index, at, starts) in &earlier {
                     let limit = if turn.is_none() { turn_budget } else { budget };
-                    if to - at > limit {
+                    if to.saturating_sub(at) > limit {
                         break;
                     }
                     piece = Some(index);

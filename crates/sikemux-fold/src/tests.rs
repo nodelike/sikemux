@@ -6019,7 +6019,7 @@ fn quiet_stretch_groups_six_background_wakes_and_absorbs_sikemux_mail() {
         row.msg.fold = None;
         row.msg.team = None;
     }
-    turns::settle_all(&mut chat.fold.main.rows, false);
+    turns::settle_all(&mut chat.fold.main.rows, false, false);
     for ((live_fold, live_team), replayed) in live_snapshot.iter().zip(&chat.fold.main.rows) {
         assert_eq!(live_fold, &replayed.msg.fold);
         assert_eq!(live_team, &replayed.msg.team);
@@ -8306,5 +8306,222 @@ fn page_of_before_mid_turn_keeps_trigger_thinking_and_tool_calls_folded() {
     assert!(
         cut_page.rows[1].fold.is_some(),
         "cut mid-turn page before newer rows must not leak unfolded thinking/tool calls"
+    );
+}
+
+#[test]
+fn page_of_before_mid_turn_live_turn_stays_unsettled() {
+    let trigger_text = concat!(
+        "<agent-message from=\"Trigger\" agent-id=\"trigger\">\n",
+        "Daily 16:15 IST Post-Market Case Study & Paper Ledger (citadel)\n\n",
+        "Run post-market check.\n",
+        "</agent-message>"
+    );
+    let tool_done = |id: &str, title: &str, at: u64| ChatEvent {
+        kind: ChatEventKind::SessionUpdate,
+        payload: json!({
+            "sessionId": ROOT,
+            "at": at,
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": id,
+                "title": title,
+                "kind": "execute",
+                "status": "completed",
+            }
+        }),
+    };
+    let events: Vec<(u64, ChatEvent)> = vec![
+        (
+            10,
+            ChatEvent {
+                kind: ChatEventKind::Prompt,
+                payload: json!({ "text": trigger_text, "paths": [], "at": 1_000 }),
+            },
+        ),
+        (
+            11,
+            ChatEvent {
+                kind: ChatEventKind::TurnStarted,
+                payload: json!({ "at": 1_005 }),
+            },
+        ),
+        (
+            12,
+            ChatEvent {
+                kind: ChatEventKind::SessionUpdate,
+                payload: json!({
+                    "sessionId": ROOT,
+                    "at": 1_010,
+                    "update": {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "messageId": "step-1",
+                        "content": { "type": "text", "text": "Checking citadel first." }
+                    }
+                }),
+            },
+        ),
+        (13, tool_done("t1", "ssh citadel 'status'", 2_000)),
+        (
+            20,
+            ChatEvent {
+                kind: ChatEventKind::SessionUpdate,
+                payload: json!({
+                    "sessionId": ROOT,
+                    "at": 5_000,
+                    "update": {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "messageId": "step-2",
+                        "content": { "type": "text", "text": "Still streaming work." }
+                    }
+                }),
+            },
+        ),
+        (21, tool_done("t2", "ssh citadel 'tail'", 6_000)),
+    ];
+
+    let mut live = Fold::new(PermissionMode::WorkspaceWrite);
+    for (index, event) in &events {
+        let at = event.payload["at"].as_u64().unwrap_or_default();
+        live.apply(*index, event.kind, &event.payload, at);
+    }
+    live.flush();
+    assert!(live.head.running);
+
+    let full_page = live.page_of(&events, PageOf::Before(20), PAGE_BYTES, None, None, None);
+    assert_eq!(full_page.rows.len(), 2);
+    assert!(
+        full_page.rows[0].fold.is_none() && full_page.rows[1].fold.is_none(),
+        "live streaming turn must not be falsely settled on full-turn PageOf::Before"
+    );
+
+    let cut_events: Vec<(u64, ChatEvent)> = events
+        .iter()
+        .filter(|(index, _)| *index < 20)
+        .cloned()
+        .collect();
+    let cut_page = live.page_of(
+        &cut_events,
+        PageOf::Before(20),
+        PAGE_BYTES,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(cut_page.rows.len(), 2);
+    assert!(
+        cut_page.rows[0].fold.is_none() && cut_page.rows[1].fold.is_none(),
+        "live streaming turn must not be falsely settled on cut mid-turn PageOf::Before"
+    );
+}
+
+#[test]
+fn page_of_before_mid_turn_unfollowed_failed_last_turn_stays_open() {
+    let tool_done = |id: &str, title: &str, at: u64| ChatEvent {
+        kind: ChatEventKind::SessionUpdate,
+        payload: json!({
+            "sessionId": ROOT,
+            "at": at,
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": id,
+                "title": title,
+                "kind": "execute",
+                "status": "completed",
+            }
+        }),
+    };
+    let events: Vec<(u64, ChatEvent)> = vec![
+        (
+            10,
+            ChatEvent {
+                kind: ChatEventKind::Prompt,
+                payload: json!({ "text": "Run the check", "paths": [], "at": 1_000 }),
+            },
+        ),
+        (
+            11,
+            ChatEvent {
+                kind: ChatEventKind::TurnStarted,
+                payload: json!({ "at": 1_005 }),
+            },
+        ),
+        (
+            12,
+            ChatEvent {
+                kind: ChatEventKind::SessionUpdate,
+                payload: json!({
+                    "sessionId": ROOT,
+                    "at": 1_010,
+                    "update": {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "messageId": "step-1",
+                        "content": { "type": "text", "text": "Starting check." }
+                    }
+                }),
+            },
+        ),
+        (13, tool_done("t1", "ssh citadel 'status'", 2_000)),
+        (
+            20,
+            ChatEvent {
+                kind: ChatEventKind::SessionUpdate,
+                payload: json!({
+                    "sessionId": ROOT,
+                    "at": 5_000,
+                    "update": {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "messageId": "step-2",
+                        "content": { "type": "text", "text": "About to fail." }
+                    }
+                }),
+            },
+        ),
+        (21, tool_done("t2", "ssh citadel 'tail'", 6_000)),
+        (
+            22,
+            ChatEvent {
+                kind: ChatEventKind::Error,
+                payload: json!({ "message": "connection reset", "at": 7_000 }),
+            },
+        ),
+    ];
+
+    let mut live = Fold::new(PermissionMode::WorkspaceWrite);
+    for (index, event) in &events {
+        let at = event.payload["at"].as_u64().unwrap_or_default();
+        live.apply(*index, event.kind, &event.payload, at);
+    }
+    live.flush();
+    assert!(!live.head.running);
+    assert!(
+        live.main.rows.iter().all(|row| row.msg.fold.is_none()),
+        "unfollowed failed last turn stays open in live fold"
+    );
+
+    let full_page = live.page_of(&events, PageOf::Before(20), PAGE_BYTES, None, None, None);
+    assert_eq!(full_page.rows.len(), 2);
+    assert!(
+        full_page.rows[0].fold.is_none() && full_page.rows[1].fold.is_none(),
+        "unfollowed failed last turn must stay open on full-turn PageOf::Before"
+    );
+
+    let cut_events: Vec<(u64, ChatEvent)> = events
+        .iter()
+        .filter(|(index, _)| *index < 20)
+        .cloned()
+        .collect();
+    let cut_page = live.page_of(
+        &cut_events,
+        PageOf::Before(20),
+        PAGE_BYTES,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(cut_page.rows.len(), 2);
+    assert!(
+        cut_page.rows[0].fold.is_none() && cut_page.rows[1].fold.is_none(),
+        "unfollowed failed last turn must stay open on cut mid-turn PageOf::Before"
     );
 }

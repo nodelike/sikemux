@@ -1617,6 +1617,11 @@ impl Feed {
         self.inner.locked().replay.in_turn
     }
 
+    /// Drops a pending prompt expectation when a turn is cut off before `TurnStarted`.
+    pub fn clear_awaiting(&self) {
+        self.inner.locked().replay.awaiting = false;
+    }
+
     /// Whether every prompt the agent was sent has had its turn end, and no turn is open.
     pub fn settled(&self) -> bool {
         let inner = self.inner.locked();

@@ -1158,6 +1158,8 @@ impl Chat {
                     ChatEventKind::TurnCompleted,
                     turn_answer(StopReason::Cancelled),
                 );
+            } else {
+                self.feed.clear_awaiting();
             }
             if state.running() {
                 state.turn = Turn::Idle;

@@ -1467,10 +1467,10 @@ impl Fold {
 }
 
 /// The folds and lines of rows folded on their own, such as an earlier page.
-pub(super) fn settle_all(rows: &mut [Row], cut_end: bool) {
+pub(super) fn settle_all(rows: &mut [Row], running: bool, cut_end: bool) {
     if rows.is_empty() {
         return;
     }
-    settle_slice(rows, 0, false, cut_end, None, None);
+    settle_slice(rows, 0, running, cut_end, None, None);
     super::team::settle_page(rows);
 }

@@ -815,3 +815,110 @@ async fn rested_large_trigger_turn_reopens_folded_without_leaked_tool_calls() {
     }
     assert!(mid_rows[1].fold.as_ref().unwrap().stretch.is_some());
 }
+
+#[tokio::test]
+async fn clear_awaiting_restores_starts_turn_after_aborted_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let feed = Feed::new(
+        "chat-awaiting".into(),
+        PermissionMode::WorkspaceWrite,
+        Some(dir.path()),
+    );
+
+    // Emit a Prompt without TurnStarted (simulating a turn aborted before the agent started).
+    feed.emit(
+        ChatEventKind::Prompt,
+        json!({ "text": "first prompt", "paths": [], "at": 1_000 }),
+    );
+    assert!(!feed.in_turn());
+    assert!(!feed.settled());
+
+    feed.clear_awaiting();
+    assert!(feed.settled());
+
+    // The next turn's Prompt must once again mark `starts_turn = true`.
+    feed.emit(
+        ChatEventKind::Prompt,
+        json!({ "text": "second prompt", "paths": [], "at": 2_000 }),
+    );
+    feed.emit(ChatEventKind::TurnStarted, json!({ "at": 2_005 }));
+
+    let inner = feed.inner.lock().unwrap();
+    let starts: Vec<(ChatEventKind, bool)> = inner
+        .replay
+        .entries
+        .iter()
+        .map(|entry| (entry.event.kind, entry.starts_turn))
+        .collect();
+    assert_eq!(
+        starts,
+        vec![
+            (ChatEventKind::Prompt, true),
+            (ChatEventKind::Prompt, true),
+            (ChatEventKind::TurnStarted, false),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn forward_page_past_turn_budget_still_advances() {
+    let dir = tempfile::tempdir().unwrap();
+    let feed = Feed::new(
+        "chat-giant-forward".into(),
+        PermissionMode::WorkspaceWrite,
+        Some(dir.path()),
+    );
+    let large_output = "y".repeat(600_000);
+
+    // Build a single turn exceeding MAX_REPLAY_BYTES (8 MB): 16 * ~600 KB ~= 9.6 MB.
+    let mut mid_index = 0u64;
+    {
+        let mut inner = feed.inner.lock().unwrap();
+        inner.replay.push(
+            ChatEventKind::Prompt,
+            &json!({ "text": "giant turn", "paths": [], "at": 1_000 }),
+        );
+        inner
+            .replay
+            .push(ChatEventKind::TurnStarted, &json!({ "at": 1_005 }));
+        for step in 0..16u64 {
+            let idx = inner.replay.push(
+                ChatEventKind::SessionUpdate,
+                &json!({
+                    "sessionId": "s",
+                    "at": 2_000 + step * 1_000,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": format!("giant-{step}"),
+                        "title": format!("cmd {step}"),
+                        "kind": "execute",
+                        "status": "completed",
+                        "rawOutput": large_output
+                    }
+                }),
+            );
+            // Step 14 is ~8.4 MB into the single turn (past MAX_REPLAY_BYTES).
+            if step == 14 {
+                mid_index = idx;
+            }
+        }
+        inner.replay.push(
+            ChatEventKind::TurnCompleted,
+            &json!({ "stopReason": "end_turn", "at": 30_000 }),
+        );
+        inner.replay.settle();
+    }
+
+    let inner = feed.inner.lock().unwrap();
+    let planned = inner
+        .replay
+        .plan(PageOf::After(mid_index), 2)
+        .expect("plan succeeds");
+    assert!(
+        planned.hi > mid_index + 1,
+        "forward plan from >8MB into a turn must advance past `from` (lo={}, hi={}, from={})",
+        planned.lo,
+        planned.hi,
+        mid_index + 1
+    );
+}
