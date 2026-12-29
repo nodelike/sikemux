@@ -51,7 +51,7 @@ async fn to_terminal(core: &Arc<Core>, agent_id: &str) -> CoreResult<Value> {
     if let Some(chat) = core.chats().get(agent_id) {
         core.workspaces()
             .note_stopping(chat.agent_id(), chat.current_now());
-        if !core.chats().stop_if_idle(agent_id) {
+        if !core.chats().stop_if_idle_and_wait(agent_id).await {
             return Err(AT_WORK.into());
         }
         core.note_agent_gone(agent_id);

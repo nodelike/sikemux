@@ -110,6 +110,7 @@ pub struct Process {
     hand_over: HandOver,
     stderr_task: JoinHandle<Option<AgentOutput>>,
     released: bool,
+    stopped: AtomicBool,
     /// Whether what it writes to its error stream stays out of the chat, since it can name the
     /// account it runs on.
     private: bool,
@@ -221,6 +222,7 @@ impl Process {
                 },
                 stderr_task,
                 released: false,
+                stopped: AtomicBool::new(false),
                 private: !withheld(&launch.provider, &launch.env).is_empty(),
                 grace: None,
             },
@@ -237,6 +239,11 @@ impl Process {
 
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// A watch handle that resolves once the agent process has been reaped.
+    pub fn exit_watch(&self) -> watch::Receiver<Option<String>> {
+        self.exit.clone()
     }
 
     /// When stopped, the agent is asked to quit and only killed if it has not
@@ -266,23 +273,39 @@ impl Process {
     /// Stops the agent and waits until it has exited.
     pub async fn stop(&self) {
         const STOP_WAIT: Duration = Duration::from_secs(5);
+        let leaf = sikemux_process::cgroups::leaf_of(self.pid);
         if self.exit.borrow().is_some() {
+            // The direct child exited already, but wrapper-spawned descendants (such as
+            // `codex.cmd` -> `node.exe` -> `codex.exe` on Windows) may still hold thread locks.
+            sikemux_process::terminate_owned_tree(self.pid);
+            wait_owned_tree(self.pid, tokio::time::Instant::now() + STOP_WAIT).await;
+            if let Some(leaf) = leaf {
+                sikemux_process::cgroups::kill_leaf(&leaf);
+            }
+            self.stopped.store(true, Ordering::Release);
             return;
         }
-        let leaf = sikemux_process::cgroups::leaf_of(self.pid);
         if let Some(grace) = self.grace {
             sikemux_process::terminate_tree(self.pid, false);
             if tokio::time::timeout(grace, self.exited()).await.is_err() {
                 kill_group(self.pid);
-                let _ = tokio::time::timeout(STOP_WAIT, self.exited()).await;
+                let deadline = tokio::time::Instant::now() + STOP_WAIT;
+                let _ = tokio::time::timeout_at(deadline, self.exited()).await;
+                wait_owned_tree(self.pid, deadline).await;
+            } else {
+                sikemux_process::terminate_owned_tree(self.pid);
+                wait_owned_tree(self.pid, tokio::time::Instant::now() + STOP_WAIT).await;
             }
         } else {
             kill_group(self.pid);
-            let _ = tokio::time::timeout(STOP_WAIT, self.exited()).await;
+            let deadline = tokio::time::Instant::now() + STOP_WAIT;
+            let _ = tokio::time::timeout_at(deadline, self.exited()).await;
+            wait_owned_tree(self.pid, deadline).await;
         }
         if let Some(leaf) = leaf {
             sikemux_process::cgroups::kill_leaf(&leaf);
         }
+        self.stopped.store(true, Ordering::Release);
     }
 
     /// The last lines the agent wrote to its error stream.
@@ -374,10 +397,17 @@ fn quotes_source(line: &str) -> bool {
 impl Drop for Process {
     fn drop(&mut self) {
         self.stderr_task.abort();
-        if self.released || self.exit.borrow().is_some() {
+        if self.released || self.stopped.load(Ordering::Acquire) {
             return;
         }
         let leaf = sikemux_process::cgroups::leaf_of(self.pid);
+        if self.exit.borrow().is_some() {
+            sikemux_process::terminate_owned_tree(self.pid);
+            if let Some(leaf) = leaf {
+                sikemux_process::cgroups::kill_leaf(&leaf);
+            }
+            return;
+        }
         let waits = self.grace.zip(tokio::runtime::Handle::try_current().ok());
         let Some((grace, runtime)) = waits else {
             kill_group(self.pid);
@@ -407,6 +437,19 @@ impl Drop for Process {
 /// helpers it started as well as the agent itself.
 pub fn kill_group(pid: u32) {
     sikemux_process::terminate_tree(pid, true);
+}
+
+/// Waits until all processes in a tracked Windows job tree for `pid` have exited, or `deadline`
+/// elapses. Instant no-op on Unix.
+pub async fn wait_owned_tree(pid: u32, deadline: tokio::time::Instant) {
+    const POLL: Duration = Duration::from_millis(15);
+    while sikemux_process::owned_tree_running(pid) {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        tokio::time::sleep(POLL.min(deadline - now)).await;
+    }
 }
 
 async fn write_lines(
@@ -757,5 +800,37 @@ mod tests {
         assert!(!formatted.contains('\x1b'), "ANSI leaked: {formatted:?}");
         assert!(formatted.contains("thread already has an active writer"));
         assert!(formatted.contains("2026-12-26Z ERROR: thread-store conflict"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exit_watch_resolves_when_dropped_process_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let launch = ChatLaunch {
+            agent_id: "agent-exit-watch".into(),
+            provider: "codex".into(),
+            program: std::path::PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), "sleep 60".into()],
+            cwd: dir.path().to_path_buf(),
+            env: std::collections::BTreeMap::new(),
+            mcp_servers: Vec::new(),
+            resume_id: None,
+            permission_mode: crate::launch::PermissionMode::Auto,
+            model: None,
+            model_provider: None,
+            effort: None,
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        let (process, _writer, _lines) = Process::spawn(&launch, [], []).unwrap();
+        let mut exit = process.exit_watch();
+        assert!(exit.borrow().is_none());
+
+        drop(process);
+        let status = tokio::time::timeout(Duration::from_secs(2), exit.wait_for(Option::is_some))
+            .await
+            .expect("exit watch should resolve once dropped process is reaped")
+            .expect("watch channel should stay open until reap sends status");
+        assert!(status.is_some());
     }
 }

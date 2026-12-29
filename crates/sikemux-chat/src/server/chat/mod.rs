@@ -145,7 +145,7 @@ const NOT_RUNNING: &str = "This chat is not running";
 const STOPPED: &str = "This chat has stopped";
 
 /// How long a stop waits for an agent's process to be gone.
-const STOP_SETTLE: Duration = Duration::from_secs(2);
+const STOP_SETTLE: Duration = Duration::from_secs(5);
 /// How long a stopped turn may keep running before the agent is killed. The
 /// agent only reads a stop between steps, and a wedged tool never gets there.
 const CANCEL_GRACE: Duration = Duration::from_secs(10);
@@ -427,6 +427,8 @@ pub struct Chat {
     keeper: Keeper,
     /// The agent's process now.
     agent: Mutex<Option<KeptAgent>>,
+    /// Resolves once the agent's OS process has been reaped, so stops can wait for locks to clear.
+    agent_exit: Mutex<Option<(u32, watch::Receiver<Option<String>>)>>,
     /// When the agent was lately started again after it stopped by itself.
     restarts: Mutex<std::collections::VecDeque<std::time::Instant>>,
     /// What every app was last told the chat is doing.
@@ -508,6 +510,7 @@ impl Chat {
             cli_version: Mutex::new(None),
             keeper: Keeper::new(None, "test"),
             agent: Mutex::new(None),
+            agent_exit: Mutex::new(None),
             restarts: Mutex::new(Default::default()),
             published: Mutex::new(AgentState::Unknown),
             unstarted: AtomicBool::new(false),
@@ -1170,9 +1173,18 @@ impl Chat {
         agent.map(KeptAgent::processes).unwrap_or_default()
     }
 
-    pub fn note_agent(&self, pid: u32) {
+    pub fn note_agent(&self, pid: u32, exit: Option<watch::Receiver<Option<String>>>) {
         let mut agent = self.agent.locked();
         *agent = KeptAgent::of(pid);
+        *self.agent_exit.locked() = exit.map(|rx| (pid, rx));
+    }
+
+    pub(super) async fn wait_agent_exit(&self, deadline: tokio::time::Instant) {
+        let tracked = self.agent_exit.locked().clone();
+        if let Some((pid, mut exit)) = tracked {
+            let _ = tokio::time::timeout_at(deadline, exit.wait_for(Option::is_some)).await;
+            native::wait_owned_tree(pid, deadline).await;
+        }
     }
 
     /// Writes down where the chat stands, with how its loop says its turns go.
@@ -1984,9 +1996,11 @@ impl Chat {
         } else {
             "it was still starting".to_owned()
         };
+        let deadline = tokio::time::Instant::now() + STOP_SETTLE;
         if let Some(task) = Chats::halt(&self) {
-            let _ = tokio::time::timeout(STOP_SETTLE, task).await;
+            let _ = tokio::time::timeout_at(deadline, task).await;
         }
+        self.wait_agent_exit(deadline).await;
         HandOver::Resume(Box::new(ChatRecord {
             notice: Some(why),
             ..record

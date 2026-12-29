@@ -950,6 +950,10 @@ impl Backend for Muse {
         self.host.process.pid()
     }
 
+    fn exit_watch(&self) -> Option<tokio::sync::watch::Receiver<Option<String>>> {
+        Some(self.host.process.exit_watch())
+    }
+
     async fn stop(self) {
         let Self {
             host,

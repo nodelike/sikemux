@@ -941,6 +941,10 @@ impl Backend for Acp {
         self.process.pid()
     }
 
+    fn exit_watch(&self) -> Option<tokio::sync::watch::Receiver<Option<String>>> {
+        Some(self.process.exit_watch())
+    }
+
     fn reloadable(&self) -> bool {
         self.kept.can_load
     }

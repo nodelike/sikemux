@@ -126,14 +126,52 @@ pub(super) fn terminate_tree(pid: u32, force: bool) {
         interrupt(std::iter::once(pid).chain(members));
         return;
     }
-    let owned = trees().remove(&pid);
+    let owned = trees().get(&pid).cloned();
     match owned {
-        // SAFETY: the job handle is open.
-        Some(tree) => unsafe {
-            TerminateJobObject(tree.job.0, KILLED);
-        },
+        Some(tree) => {
+            // SAFETY: the job handle is open.
+            unsafe {
+                TerminateJobObject(tree.job.0, KILLED);
+            }
+            if !tree.running() {
+                trees().remove(&pid);
+            }
+        }
         None => terminate_descendants(pid),
     }
+}
+
+/// Terminates a still-tracked job tree without touching unrelated PIDs if `pid` was already
+/// released. Safe to call after the direct wrapper process has exited.
+pub(super) fn terminate_owned_tree(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    let Some(tree) = trees().get(&pid).cloned() else {
+        return;
+    };
+    // SAFETY: the job handle is open and `_head` keeps `pid` reserved until removal.
+    unsafe {
+        TerminateJobObject(tree.job.0, KILLED);
+    }
+    if !tree.running() {
+        trees().remove(&pid);
+    }
+}
+
+/// Whether a tracked Windows job tree still has active processes, pruning it once empty.
+pub(super) fn owned_tree_running(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let Some(tree) = trees().get(&pid).cloned() else {
+        return false;
+    };
+    if tree.running() {
+        return true;
+    }
+    trees().remove(&pid);
+    false
 }
 
 /// Stops `head` and every process below it, for a tree started before this process owned

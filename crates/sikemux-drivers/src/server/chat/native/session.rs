@@ -341,6 +341,12 @@ pub trait Backend: Sized + Send {
     /// The agent's process, which leads its own process group.
     fn pid(&self) -> u32;
 
+    /// A watch handle that resolves once the agent process has exited, so external stops can wait
+    /// for OS locks to clear before a replacement resumes the same session.
+    fn exit_watch(&self) -> Option<tokio::sync::watch::Receiver<Option<String>>> {
+        None
+    }
+
     /// Whether a new agent process can load this session, so the chat can go
     /// on in one after a sign-in or on another account.
     fn reloadable(&self) -> bool {

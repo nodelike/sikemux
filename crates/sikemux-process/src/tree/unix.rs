@@ -26,3 +26,9 @@ pub(super) fn terminate_tree(pid: u32, force: bool) {
         crate::cgroups::kill_leaf(&leaf);
     }
 }
+
+pub(super) fn terminate_owned_tree(_pid: u32) {}
+
+pub(super) fn owned_tree_running(_pid: u32) -> bool {
+    false
+}

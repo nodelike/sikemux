@@ -31,7 +31,7 @@ mod tree;
 pub mod user_environment;
 pub mod vars;
 
-pub use tree::{spawn_tree, terminate_tree};
+pub use tree::{owned_tree_running, spawn_tree, terminate_owned_tree, terminate_tree};
 
 #[derive(Debug)]
 pub enum ProcessRunError {

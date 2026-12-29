@@ -23,7 +23,7 @@ use super::rebind::Outcome;
 use super::{Chat, ChatCommand};
 
 pub use claude::{chosen_compact_window, saved_window, terminal_cache_env};
-pub use process::{kill_and_reap, kill_group, AgentRecord, Released};
+pub use process::{kill_and_reap, kill_group, wait_owned_tree, AgentRecord, Released};
 #[cfg(unix)]
 pub use session::Adopted;
 #[cfg(test)]

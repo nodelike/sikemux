@@ -422,7 +422,7 @@ async fn close_here(core: &Arc<Core>, chat: &Sent) -> Result<(), String> {
     if core.workspaces().agent(&chat.id).is_none() {
         return Ok(());
     }
-    if !core.chats().stop_if_idle(&chat.id) {
+    if !core.chats().stop_if_idle_and_wait(&chat.id).await {
         return Err("it began a turn".into());
     }
     workspace::close_agent(core, chat.id.clone()).map_err(|error| error.to_string())?;
@@ -480,7 +480,9 @@ pub(super) async fn untake_here(core: &Arc<Core>, untake: Untake) -> Answer {
                 remove_files(&taken.made);
                 continue;
             };
-            if !core.chats().stop_if_idle(&id) || workspace::close_agent(core, id).is_err() {
+            if !core.chats().stop_if_idle_and_wait(&id).await
+                || workspace::close_agent(core, id).is_err()
+            {
                 kept.push(agent.title);
                 continue;
             }

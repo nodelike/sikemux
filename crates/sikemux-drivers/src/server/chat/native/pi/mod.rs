@@ -987,6 +987,10 @@ impl Backend for Pi {
         self.process.pid()
     }
 
+    fn exit_watch(&self) -> Option<tokio::sync::watch::Receiver<Option<String>>> {
+        Some(self.process.exit_watch())
+    }
+
     async fn stop(self) {
         let Self {
             process,

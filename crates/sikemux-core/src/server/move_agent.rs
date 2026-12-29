@@ -64,7 +64,7 @@ pub(crate) async fn move_agent(core: &Arc<Core>, params: MoveParams) -> CoreResu
                     agent.provider
                 ))
             })?;
-        if chat && !core.chats().stop_if_idle(&agent.id) {
+        if chat && !core.chats().stop_if_idle_and_wait(&agent.id).await {
             return Err("the agent is at work; move it once its turn ends".into());
         }
         if let Some(terminal) = &terminal {

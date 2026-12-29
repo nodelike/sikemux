@@ -883,7 +883,7 @@ pub async fn run<B: Backend>(
             if replay.is_some() {
                 chat.start_prompted();
             }
-            chat.note_agent(backend.pid());
+            chat.note_agent(backend.pid(), backend.exit_watch());
             let start = state.start();
             let shown = (chat.core.upgrade())
                 .filter(|_| first && launch.resume_id.is_none())
@@ -914,7 +914,7 @@ pub async fn run<B: Backend>(
                 .and_then(|process| B::adopt(&launch, sink(false), kept, process));
             match adopted {
                 Ok(backend) => {
-                    chat.note_agent(backend.pid());
+                    chat.note_agent(backend.pid(), backend.exit_watch());
                     for asked in asked {
                         match serde_json::from_value(asked.reply.clone()) {
                             Ok(reply) => chat.hold_again(asked, backend.responder(reply)),
@@ -1068,7 +1068,10 @@ pub async fn run<B: Backend>(
                         } else {
                             if running.backend.needs_permission_sync() {
                                 match running.backend.sync_permission_mode().await {
-                                    Ok(()) => running.chat.note_agent(running.backend.pid()),
+                                    Ok(()) => running.chat.note_agent(
+                                        running.backend.pid(),
+                                        running.backend.exit_watch(),
+                                    ),
                                     Err(error) => {
                                         eprintln!(
                                             "sikemux core: deferred permission sync failed: {error}"
@@ -1262,7 +1265,8 @@ impl<B: Backend> Running<'_, B> {
                 );
             }
             self.backend.sync_permission_mode().await?;
-            self.chat.note_agent(self.backend.pid());
+            self.chat
+                .note_agent(self.backend.pid(), self.backend.exit_watch());
         }
         self.backend.compact().await
     }
@@ -1382,7 +1386,8 @@ impl<B: Backend> Running<'_, B> {
         let old = std::mem::replace(&mut self.backend, backend);
         old.stop().await;
         self.state.reloadable = self.backend.reloadable();
-        self.chat.note_agent(self.backend.pid());
+        self.chat
+            .note_agent(self.backend.pid(), self.backend.exit_watch());
         // Until the fresh session has answered, a restart takes the old one up again.
         rotation::rotated(&self.chat, from.clone(), self.footing());
         let at = sikemux_process::clock::epoch_ms();
@@ -1763,7 +1768,8 @@ impl<B: Backend> Running<'_, B> {
             } else {
                 match self.backend.sync_permission_mode().await {
                     Ok(()) => {
-                        self.chat.note_agent(self.backend.pid());
+                        self.chat
+                            .note_agent(self.backend.pid(), self.backend.exit_watch());
                         self.backend
                             .prompt(self.state.turn, Prompt::from(&replay))
                             .await
@@ -1995,7 +2001,8 @@ impl<B: Backend> Running<'_, B> {
                 self.chat.fail_turn(error_message(error));
                 return ControlFlow::Continue(());
             }
-            self.chat.note_agent(self.backend.pid());
+            self.chat
+                .note_agent(self.backend.pid(), self.backend.exit_watch());
         }
         if let Err(error) = self
             .backend
@@ -2833,7 +2840,8 @@ impl<B: Backend> Running<'_, B> {
                 }
             }
             self.pending_permission_mode = None;
-            self.chat.note_agent(self.backend.pid());
+            self.chat
+                .note_agent(self.backend.pid(), self.backend.exit_watch());
             self.chat.set_permission_mode(mode);
         }
         send_all(replies, result);
@@ -2884,7 +2892,8 @@ impl<B: Backend> Running<'_, B> {
         match apply_res {
             Ok(()) => {
                 self.pending_permission_mode = None;
-                self.chat.note_agent(self.backend.pid());
+                self.chat
+                    .note_agent(self.backend.pid(), self.backend.exit_watch());
                 ControlFlow::Continue(())
             }
             Err(error) => {
