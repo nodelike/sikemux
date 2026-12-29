@@ -190,13 +190,36 @@ pub(crate) async fn submit_request(
             .ok_or_else(|| CoreError::from(format!("vault entry {existing_id} was not found")))?
             .summary()
     } else {
-        let mut domains = params.domains;
-        if let Some(ref domain) = open.view.domain {
-            let norm = normalize_domain(domain);
-            if !norm.is_empty() && !domains.iter().any(|d| normalize_domain(d) == norm) {
-                domains.push(norm);
+        let domains = match open.view.category {
+            VaultCategory::Secrets => {
+                let mut domains = params.domains;
+                if let Some(ref domain) = open.view.domain {
+                    let norm = normalize_domain(domain);
+                    if !norm.is_empty() && !domains.iter().any(|d| normalize_domain(d) == norm) {
+                        domains.push(norm);
+                    }
+                }
+                domains
             }
-        }
+            VaultCategory::Payments => Vec::new(),
+            VaultCategory::Details | VaultCategory::Documents => {
+                // Request cards echo `open.view.domain` verbatim without a domain editor;
+                // drop that accidental first-site lock so Details/Documents stay portable.
+                let echoed = open
+                    .view
+                    .domain
+                    .as_deref()
+                    .map(normalize_domain)
+                    .filter(|d| !d.is_empty());
+                if echoed.as_deref().is_some_and(|req_dom| {
+                    matches!(params.domains.as_slice(), [only] if normalize_domain(only) == req_dom)
+                }) {
+                    Vec::new()
+                } else {
+                    params.domains
+                }
+            }
+        };
         let title = params
             .title
             .as_deref()
@@ -320,24 +343,26 @@ pub(crate) async fn answer_approval(
     peer: &crate::server::access::Peer,
     params: VaultApprovalAnswerParams,
 ) -> CoreResult<()> {
-    if !core
-        .agent_vault()
-        .flows
-        .locked()
-        .approvals
-        .contains_key(&params.id)
-    {
-        return Err(CoreError::from(
-            "that vault fill approval is no longer open",
-        ));
-    }
-    if params.approved {
-        core.remote()
-            .sign(
-                peer,
-                "Approve blind-filling payment card from Sikemux Vault.",
+    let sign_prompt = {
+        let flows = core.agent_vault().flows.locked();
+        let open = flows
+            .approvals
+            .get(&params.id)
+            .ok_or_else(|| CoreError::from("that vault fill approval is no longer open"))?;
+        if open.view.domain.is_empty() {
+            format!(
+                "Approve blind-filling '{}' from Sikemux Vault.",
+                open.view.entry_title
             )
-            .await?;
+        } else {
+            format!(
+                "Approve blind-filling '{}' on {} from Sikemux Vault.",
+                open.view.entry_title, open.view.domain
+            )
+        }
+    };
+    if params.approved {
+        core.remote().sign(peer, &sign_prompt).await?;
     }
     let open = {
         let mut flows = core.agent_vault().flows.locked();
@@ -425,7 +450,8 @@ pub(crate) fn targets_document_file(entry: &StoredEntry, field_key: Option<&str>
 }
 
 pub(crate) fn entry_allows_domain(entry: &StoredEntry, norm_domain: &str) -> bool {
-    if entry.domains.is_empty() {
+    // Payment cards are merchant-agnostic and always gated by explicit per-site approval.
+    if entry.category == VaultCategory::Payments || entry.domains.is_empty() {
         return true;
     }
     if norm_domain.is_empty() {

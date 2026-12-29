@@ -3833,3 +3833,506 @@ async fn vault_read_enforces_org_scope_isolation_org_taint_and_extracted_private
     .expect_err("Org Space Chief must not read Personal vault doc");
     assert!(err_space_chief.contains("personal vault document"));
 }
+
+#[tokio::test]
+async fn payments_cross_site_autofill_requires_per_site_approval_while_secrets_stay_domain_locked()
+{
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core = test_core(Some(dir.path()));
+
+    // Existing saved payment card stamped with a legacy first-site domain ("agoda.com").
+    let scapia = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Scapia Card".into(),
+            category: VaultCategory::Payments,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec!["agoda.com".into()],
+            fields: vec![
+                VaultFieldInput {
+                    key: "card_number".into(),
+                    label: "Card number".into(),
+                    kind: VaultFieldKind::CardNumber,
+                    sensitive: true,
+                    value: Some("4242 4242 4242 4242".into()),
+                    op_ref: None,
+                },
+                VaultFieldInput {
+                    key: "expiry".into(),
+                    label: "Expiry".into(),
+                    kind: VaultFieldKind::Expiry,
+                    sensitive: true,
+                    value: Some("09/29".into()),
+                    op_ref: None,
+                },
+            ],
+            document: None,
+            subtitle: None,
+            agent_readable: None,
+        },
+    )
+    .expect("upsert scapia");
+
+    // Secrets entry locked to the same domain ("agoda.com") MUST remain strictly domain-locked.
+    let agoda_login = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Agoda Login".into(),
+            category: VaultCategory::Secrets,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec!["agoda.com".into()],
+            fields: vec![
+                VaultFieldInput {
+                    key: "username".into(),
+                    label: "Email".into(),
+                    kind: VaultFieldKind::Email,
+                    sensitive: false,
+                    value: Some("kishore@example.com".into()),
+                    op_ref: None,
+                },
+                VaultFieldInput {
+                    key: "password".into(),
+                    label: "Password".into(),
+                    kind: VaultFieldKind::Password,
+                    sensitive: true,
+                    value: Some("agoda-only-secret-pw".into()),
+                    op_ref: None,
+                },
+            ],
+            document: None,
+            subtitle: None,
+            agent_readable: None,
+        },
+    )
+    .expect("upsert agoda login");
+
+    // 1. vault_list(domain: "github.com") discovers the Scapia card (with empty domains) and hides Agoda Login.
+    let listed = tool_list(
+        &core,
+        &HarnessRequest {
+            id: "list-gh".into(),
+            method: "vault.list".into(),
+            params: json!({ "domain": "github.com" }),
+            project: dir.path().to_string_lossy().into_owned(),
+            agent_id: Some("agent-1".into()),
+        },
+    )
+    .expect("tool_list");
+    let entries = listed["entries"].as_array().expect("entries array");
+    assert_eq!(entries.len(), 1);
+    let first_entry = entries.first().expect("first entry");
+    assert_eq!(first_entry["id"], json!(scapia.id));
+    assert_eq!(first_entry["category"], json!("payments"));
+    assert_eq!(first_entry["domains"], json!([]));
+
+    // 2. Filling Scapia Card on github.com is allowed AND triggers mandatory approval showing github.com.
+    let core_gh = Arc::clone(&core);
+    let card_ref = format!("vault:{}.card_number", scapia.id);
+    let gh_task = tokio::spawn(async move {
+        resolve_for_browser(
+            &core_gh,
+            VaultResolveBrowserParams {
+                agent_id: "agent-1".into(),
+                reference: card_ref,
+                domain: "https://github.com/settings/billing".into(),
+                tool: "browser.type".into(),
+                for_upload: false,
+            },
+        )
+        .await
+    });
+    let pending_gh = loop {
+        if let Some(first) = approvals(&core, VaultApprovalsParams::default())
+            .into_iter()
+            .next()
+        {
+            break first;
+        }
+        if gh_task.is_finished() {
+            panic!(
+                "gh_task exited before opening approval: {:?}",
+                gh_task.await
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    assert_eq!(pending_gh.category, VaultCategory::Payments);
+    assert_eq!(pending_gh.domain, "github.com");
+    assert!(
+        pending_gh.reason.contains("github.com") && pending_gh.reason.contains("Scapia Card"),
+        "approval reason must name card and target host: {}",
+        pending_gh.reason
+    );
+    answer_approval(
+        &core,
+        &Peer::App,
+        VaultApprovalAnswerParams {
+            id: pending_gh.id,
+            approved: true,
+            ephemeral_values: BTreeMap::new(),
+        },
+    )
+    .await
+    .expect("approve github.com fill");
+    match gh_task
+        .await
+        .expect("join")
+        .expect("resolved on github.com")
+    {
+        VaultResolvedBrowser::Text { value, .. } => assert_eq!(value, "4242 4242 4242 4242"),
+        other => panic!("expected Text payload, got {other:?}"),
+    }
+
+    // 3. Approving Scapia on github.com MUST NOT grant a lease for agoda.com: a fresh approval fires.
+    let core_agoda = Arc::clone(&core);
+    let exp_ref = format!("vault:{}.expiry", scapia.id);
+    let agoda_task = tokio::spawn(async move {
+        resolve_for_browser(
+            &core_agoda,
+            VaultResolveBrowserParams {
+                agent_id: "agent-1".into(),
+                reference: exp_ref,
+                domain: "https://www.agoda.com/checkout".into(),
+                tool: "browser.type".into(),
+                for_upload: false,
+            },
+        )
+        .await
+    });
+    let pending_agoda = loop {
+        if let Some(first) = approvals(&core, VaultApprovalsParams::default())
+            .into_iter()
+            .next()
+        {
+            break first;
+        }
+        if agoda_task.is_finished() {
+            panic!(
+                "agoda_task reused github.com lease instead of prompting: {:?}",
+                agoda_task.await
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    assert_eq!(pending_agoda.domain, "agoda.com");
+    answer_approval(
+        &core,
+        &Peer::App,
+        VaultApprovalAnswerParams {
+            id: pending_agoda.id,
+            approved: false,
+            ephemeral_values: BTreeMap::new(),
+        },
+    )
+    .await
+    .expect("decline agoda fill");
+    assert!(agoda_task.await.expect("join").is_err());
+
+    // 4. Secrets entry stored with domains: ["agoda.com"] MUST STILL be strictly rejected on github.com.
+    let secret_err = resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-1".into(),
+            reference: format!("vault:{}.password", agoda_login.id),
+            domain: "https://github.com/login".into(),
+            tool: "browser.type".into(),
+            for_upload: false,
+        },
+    )
+    .await
+    .expect_err("Secrets entry must remain strictly domain-locked on github.com");
+    assert!(
+        secret_err.message.contains("restricted to"),
+        "unexpected error: {secret_err}"
+    );
+    let cred_err = resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-1".into(),
+            reference: format!("vault:{}", agoda_login.id),
+            domain: "https://github.com/login".into(),
+            tool: "browser.dialog".into(),
+            for_upload: false,
+        },
+    )
+    .await
+    .expect_err("Secrets HTTP credentials must remain strictly domain-locked on github.com");
+    assert!(cred_err.message.contains("restricted to"));
+    assert!(approvals(&core, VaultApprovalsParams::default()).is_empty());
+
+    // Matching domain still works for Secrets without a prompt.
+    assert!(resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-1".into(),
+            reference: format!("vault:{}.password", agoda_login.id),
+            domain: "https://www.agoda.com/login".into(),
+            tool: "browser.type".into(),
+            for_upload: false,
+        },
+    )
+    .await
+    .is_ok());
+}
+
+#[tokio::test]
+async fn vault_request_only_domain_locks_secrets_not_payments_details_or_documents() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core = test_core(Some(dir.path()));
+    let project = dir.path().to_string_lossy().into_owned();
+
+    // Helper: fire vault_request with `domain`, submit as the request card does (echoing `req.domain`).
+    #[allow(clippy::too_many_arguments)]
+    async fn request_and_submit(
+        core: &Arc<Core>,
+        project: &str,
+        agent_id: &str,
+        category: &str,
+        title: &str,
+        req_domain: &str,
+        submit_domains: Vec<String>,
+        fields: Vec<VaultFieldInput>,
+        document: Option<VaultDocumentInput>,
+    ) -> sikemux_calls::vault::VaultEntrySummary {
+        let core_bg = Arc::clone(core);
+        let project_owned = project.to_owned();
+        let agent_owned = agent_id.to_owned();
+        let category_owned = category.to_owned();
+        let title_owned = title.to_owned();
+        let domain_owned = req_domain.to_owned();
+        let task = tokio::spawn(async move {
+            tool_request(
+                &core_bg,
+                &HarnessRequest {
+                    id: format!("req-{agent_owned}"),
+                    method: "vault.request".into(),
+                    params: json!({
+                        "category": category_owned,
+                        "title": title_owned,
+                        "domain": domain_owned,
+                        "waitMs": 5000
+                    }),
+                    project: project_owned,
+                    agent_id: Some(agent_owned),
+                },
+            )
+            .await
+        });
+        let pending = loop {
+            if let Some(first) = requests(
+                core,
+                VaultRequestsParams {
+                    agent_id: Some(agent_id.to_owned()),
+                },
+            )
+            .into_iter()
+            .next()
+            {
+                break first;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        assert_eq!(pending.domain.as_deref(), Some(req_domain));
+        let summary = submit_request(
+            core,
+            VaultRequestSubmitParams {
+                request_id: pending.id,
+                existing_entry_id: None,
+                title: None,
+                scope: None,
+                source: VaultSource::Sikemux,
+                domains: submit_domains,
+                fields,
+                document,
+                ephemeral: false,
+                agent_readable: None,
+            },
+        )
+        .await
+        .expect("submit_request");
+        let _ = task.await.expect("join").expect("tool_request");
+        summary
+    }
+
+    // 1. Payments request on agoda.com (even with echoed domain) saves with empty domains.
+    let card = request_and_submit(
+        &core,
+        &project,
+        "agent-pay",
+        "payments",
+        "Scapia Visa",
+        "agoda.com",
+        vec!["agoda.com".into()],
+        vec![VaultFieldInput {
+            key: "card_number".into(),
+            label: "Card number".into(),
+            kind: VaultFieldKind::CardNumber,
+            sensitive: true,
+            value: Some("4242 1111 2222 3333".into()),
+            op_ref: None,
+        }],
+        None,
+    )
+    .await;
+    assert!(
+        card.domains.is_empty(),
+        "Payments must not be domain-locked: {:?}",
+        card.domains
+    );
+
+    // 2. Details request on agoda.com (with echoed domain) saves with empty domains and works on github.com.
+    let details = request_and_submit(
+        &core,
+        &project,
+        "agent-det",
+        "details",
+        "Personal Profile",
+        "agoda.com",
+        vec!["agoda.com".into()],
+        vec![VaultFieldInput {
+            key: "full_name".into(),
+            label: "Full name".into(),
+            kind: VaultFieldKind::Text,
+            sensitive: false,
+            value: Some("Kishore".into()),
+            op_ref: None,
+        }],
+        None,
+    )
+    .await;
+    assert!(
+        details.domains.is_empty(),
+        "Details created via vault_request must not be locked to first site: {:?}",
+        details.domains
+    );
+    assert!(resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-det".into(),
+            reference: format!("vault:{}.full_name", details.id),
+            domain: "https://github.com/settings/profile".into(),
+            tool: "browser.type".into(),
+            for_upload: false,
+        },
+    )
+    .await
+    .is_ok());
+
+    // 3. Documents request on ixigo.com (with echoed domain) saves with empty domains and uploads on github.com.
+    let doc = request_and_submit(
+        &core,
+        &project,
+        "agent-doc",
+        "documents",
+        "Passport Scan",
+        "ixigo.com",
+        vec!["ixigo.com".into()],
+        vec![],
+        Some(VaultDocumentInput {
+            filename: "passport.pdf".into(),
+            mime_type: Some("application/pdf".into()),
+            source_path: None,
+            data_base64: Some(BASE64_STANDARD.encode(b"%PDF-1.7 passport")),
+        }),
+    )
+    .await;
+    assert!(
+        doc.domains.is_empty(),
+        "Documents created via vault_request must not be locked to first site: {:?}",
+        doc.domains
+    );
+    let uploaded = resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-doc".into(),
+            reference: format!("vault:{}", doc.id),
+            domain: "https://github.com/settings/kyc".into(),
+            tool: "browser.upload".into(),
+            for_upload: true,
+        },
+    )
+    .await
+    .expect("portable document uploads on github.com");
+    if let VaultResolvedBrowser::File { staged_path, .. } = uploaded {
+        let _ = std::fs::remove_file(staged_path);
+    }
+
+    // 4. Secrets request on agoda.com STILL stamps domains: ["agoda.com"] even when params.domains is empty.
+    let secret = request_and_submit(
+        &core,
+        &project,
+        "agent-sec",
+        "secrets",
+        "Agoda Account",
+        "agoda.com",
+        vec![],
+        vec![VaultFieldInput {
+            key: "password".into(),
+            label: "Password".into(),
+            kind: VaultFieldKind::Password,
+            sensitive: true,
+            value: Some("super-secret-agoda".into()),
+            op_ref: None,
+        }],
+        None,
+    )
+    .await;
+    assert_eq!(secret.domains, vec!["agoda.com".to_owned()]);
+    assert!(resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-sec".into(),
+            reference: format!("vault:{}.password", secret.id),
+            domain: "https://github.com/login".into(),
+            tool: "browser.type".into(),
+            for_upload: false,
+        },
+    )
+    .await
+    .is_err());
+
+    // 5. Explicit Settings restriction on Details (via upsert) is still honored (no approval gate on Details).
+    let restricted_details = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Tax Profile".into(),
+            category: VaultCategory::Details,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec!["incometax.gov.in".into()],
+            fields: vec![VaultFieldInput {
+                key: "pan".into(),
+                label: "PAN".into(),
+                kind: VaultFieldKind::TaxId,
+                sensitive: true,
+                value: Some("ABCDE1234F".into()),
+                op_ref: None,
+            }],
+            document: None,
+            subtitle: None,
+            agent_readable: None,
+        },
+    )
+    .expect("upsert restricted details");
+    let err = resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-det".into(),
+            reference: format!("vault:{}.pan", restricted_details.id),
+            domain: "https://github.com/billing".into(),
+            tool: "browser.type".into(),
+            for_upload: false,
+        },
+    )
+    .await
+    .expect_err("explicitly domain-restricted Details must still be enforced");
+    assert!(err.message.contains("restricted to"));
+}

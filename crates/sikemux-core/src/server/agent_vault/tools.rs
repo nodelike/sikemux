@@ -86,6 +86,11 @@ pub(crate) fn tool_list(core: &Core, request: &HarnessRequest) -> Result<Value, 
                     })
                 })
                 .collect();
+            let domains = if entry.category == VaultCategory::Payments {
+                Vec::new()
+            } else {
+                entry.domains
+            };
             let mut obj = json!({
                 "id": entry.id,
                 "ref": format!("vault:{}", entry.id),
@@ -93,7 +98,7 @@ pub(crate) fn tool_list(core: &Core, request: &HarnessRequest) -> Result<Value, 
                 "category": entry.category.as_str(),
                 "scope": entry.scope,
                 "source": entry.source.kind_str(),
-                "domains": entry.domains,
+                "domains": domains,
                 "deliveryMode": entry.delivery_mode,
                 "deliveryNote": entry.delivery_note,
                 "agentReadable": entry.agent_readable,

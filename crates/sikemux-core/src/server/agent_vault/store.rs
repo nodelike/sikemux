@@ -391,7 +391,8 @@ impl VaultStore {
                 let Some(ref target) = domain else {
                     return true;
                 };
-                entry.domains.is_empty()
+                entry.category == VaultCategory::Payments
+                    || entry.domains.is_empty()
                     || entry
                         .domains
                         .iter()
