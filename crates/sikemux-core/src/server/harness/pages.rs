@@ -1542,6 +1542,21 @@ pub(crate) async fn list_pages(
     }))
 }
 
+fn parse_requested_share_access(params: &Value) -> Result<Option<String>, String> {
+    match params
+        .get("access")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(level @ ("org" | "public")) => Ok(Some(level.to_owned())),
+        Some(other) => Err(format!(
+            "invalid access '{other}': expected 'org' or 'public'"
+        )),
+        None => Ok(None),
+    }
+}
+
 /// Shares a kept page, workspace deliverable file, or multi-item bundle through a sealed link,
 /// or stops sharing it, for an agent's `page_share` tool.
 pub(super) async fn share_page_tool(
@@ -1631,6 +1646,7 @@ pub(super) async fn share_page_tool(
             .map(str::trim)
             .filter(|t| !t.is_empty())
             .map(str::to_owned);
+        let requested_access = parse_requested_share_access(&request.params)?;
         enforce_deliverable_share_summary_egress(core, request, &sources).await?;
         let result = super::deliverables::share_deliverable(
             core,
@@ -1640,18 +1656,28 @@ pub(super) async fn share_page_tool(
                 told: true,
                 strip_speaker_notes: true,
                 share_id,
+                access_level: requested_access,
+                org_id: None,
+                project_id: None,
             },
         )
         .await
         .map_err(|error| error.to_string())?;
-        return Ok(json!({
+        let mut answer = json!({
             "shareId": result.share.share_id,
             "url": result.share.url,
             "title": result.share.title,
             "kind": result.share.kind,
             "itemCount": result.share.item_count,
             "items": result.items,
-        }));
+            "access": result.share.access_level.as_deref().unwrap_or("public"),
+        });
+        if let (Some(org_id), Some(object)) =
+            (result.share.org_id.as_deref(), answer.as_object_mut())
+        {
+            object.insert("orgId".into(), json!(org_id));
+        }
+        return Ok(answer);
     }
 
     let id = required_text(&request.params, "id")?.trim().to_owned();
@@ -1665,21 +1691,7 @@ pub(super) async fn share_page_tool(
         return Ok(json!({ "id": id, "stopped": true }));
     }
     enforce_page_share_summary_egress(core, request, &id).await?;
-    let requested_access = match request
-        .params
-        .get("access")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        Some(level @ ("org" | "public")) => Some(level.to_owned()),
-        Some(other) => {
-            return Err(format!(
-                "invalid access '{other}': expected 'org' or 'public'"
-            ));
-        }
-        None => None,
-    };
+    let requested_access = parse_requested_share_access(&request.params)?;
     let share = share_page(
         core,
         SharePageParams {

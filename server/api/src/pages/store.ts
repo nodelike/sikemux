@@ -127,6 +127,17 @@ interface ResolvedPageAccess {
   projectId: string | null;
 }
 
+function accessLevelStrictness(level: PageAccessLevel): number {
+  switch (level) {
+    case "public":
+      return 0;
+    case "org":
+      return 1;
+    case "project":
+      return 2;
+  }
+}
+
 async function resolvePublishAccess(
   db: Kysely<Tables> | Transaction<Tables>,
   params: {
@@ -137,11 +148,20 @@ async function resolvePublishAccess(
     orgId: string | null;
     projectId: string | null;
     isUpdate: boolean;
+    currentAccessLevel: PageAccessLevel | null;
+    currentOrgId: string | null;
+    currentProjectId: string | null;
   },
   extension?: ServerExtension,
 ): Promise<ResolvedPageAccess> {
   const rawOrgId = normalizeScopeId(params.orgId);
   const rawProjectId = normalizeScopeId(params.projectId);
+  const currentOrgId = normalizeScopeId(params.currentOrgId);
+  if (currentOrgId && rawOrgId !== currentOrgId) {
+    throw forbidden(
+      "Cannot remove or change the organization of an existing organization page.",
+    );
+  }
 
   if (extension?.pageAccess?.authorizePublish) {
     const decision = await extension.pageAccess.authorizePublish(db, {
@@ -152,6 +172,9 @@ async function resolvePublishAccess(
       orgId: rawOrgId,
       projectId: rawProjectId,
       isUpdate: params.isUpdate,
+      currentAccessLevel: params.currentAccessLevel,
+      currentOrgId,
+      currentProjectId: normalizeScopeId(params.currentProjectId),
     });
     if (!decision.allowed) {
       throw new ApiFailure(
@@ -170,6 +193,11 @@ async function resolvePublishAccess(
       decision.projectId !== undefined
         ? normalizeScopeId(decision.projectId)
         : rawProjectId;
+    if (currentOrgId && orgId !== currentOrgId) {
+      throw forbidden(
+        "Cannot remove or change the organization of an existing organization page.",
+      );
+    }
     if (accessLevel !== "public" && !orgId) {
       throw badRequest(
         "orgId is required when sharing a non-public organization page.",
@@ -297,6 +325,11 @@ export async function putPage(
         settings.orgId !== undefined
           ? normalizeScopeId(settings.orgId)
           : (before?.org_id ?? null);
+      if (before?.org_id && candidateOrgId !== before.org_id) {
+        throw forbidden(
+          "Cannot remove or change the organization of an existing organization page.",
+        );
+      }
       const candidateProjectId =
         settings.projectId !== undefined
           ? normalizeScopeId(settings.projectId)
@@ -311,6 +344,9 @@ export async function putPage(
           orgId: candidateOrgId,
           projectId: candidateProjectId,
           isUpdate: Boolean(before),
+          currentAccessLevel: before?.access_level ?? null,
+          currentOrgId: before?.org_id ?? null,
+          currentProjectId: before?.project_id ?? null,
         },
         extension,
       );
@@ -495,6 +531,11 @@ export async function startPageUpload(
       settings.orgId !== undefined
         ? normalizeScopeId(settings.orgId)
         : (before?.org_id ?? null);
+    if (before?.org_id && candidateOrgId !== before.org_id) {
+      throw forbidden(
+        "Cannot remove or change the organization of an existing organization page.",
+      );
+    }
     const candidateProjectId =
       settings.projectId !== undefined
         ? normalizeScopeId(settings.projectId)
@@ -509,6 +550,9 @@ export async function startPageUpload(
         orgId: candidateOrgId,
         projectId: candidateProjectId,
         isUpdate: Boolean(before),
+        currentAccessLevel: before?.access_level ?? null,
+        currentOrgId: before?.org_id ?? null,
+        currentProjectId: before?.project_id ?? null,
       },
       extension,
     );
@@ -664,7 +708,14 @@ export async function commitPageUpload(
 
     const before = await trx
       .selectFrom("pages")
-      .select(["user_id", "stored_as", "ended_at"])
+      .select([
+        "user_id",
+        "stored_as",
+        "ended_at",
+        "access_level",
+        "org_id",
+        "project_id",
+      ])
       .where("id", "=", id)
       .forUpdate()
       .executeTakeFirst();
@@ -684,16 +735,41 @@ export async function commitPageUpload(
         `An account shares at most ${MAX_LIVE_PAGES} pages at once. Stop one to share another.`,
       );
 
+    if (
+      before?.org_id &&
+      session.org_id !== null &&
+      session.org_id !== before.org_id
+    ) {
+      throw forbidden(
+        "Cannot remove or change the organization of an existing organization page.",
+      );
+    }
+    const lockedStricter =
+      before !== undefined &&
+      accessLevelStrictness(session.access_level) <
+        accessLevelStrictness(before.access_level);
+    const effectiveAccessLevel: PageAccessLevel = lockedStricter
+      ? before.access_level
+      : session.access_level;
+    const effectiveRequestedAccessLevel: PageAccessLevel | null = lockedStricter
+      ? null
+      : session.access_level;
+    const effectiveOrgId = before?.org_id ?? session.org_id;
+    const effectiveProjectId = before?.project_id ?? session.project_id;
+
     const resolved = await resolvePublishAccess(
       trx,
       {
         pageId: id,
         userId,
-        accessLevel: session.access_level,
-        requestedAccessLevel: session.access_level,
-        orgId: session.org_id,
-        projectId: session.project_id,
+        accessLevel: effectiveAccessLevel,
+        requestedAccessLevel: effectiveRequestedAccessLevel,
+        orgId: effectiveOrgId,
+        projectId: effectiveProjectId,
         isUpdate: Boolean(before),
+        currentAccessLevel: before?.access_level ?? null,
+        currentOrgId: before?.org_id ?? null,
+        currentProjectId: before?.project_id ?? null,
       },
       extension,
     );
@@ -867,10 +943,16 @@ export async function updatePageAccess(
       throw notFound("The account shares no page with that id.");
     }
 
-    const nextOrgId =
+    const requestedOrgId =
       update.orgId !== undefined
         ? normalizeScopeId(update.orgId)
         : before.org_id;
+    if (before.org_id && requestedOrgId !== before.org_id) {
+      throw forbidden(
+        "Cannot remove or change the organization of an existing organization page.",
+      );
+    }
+    const nextOrgId = before.org_id ?? requestedOrgId;
     const nextProjectId =
       update.projectId !== undefined
         ? normalizeScopeId(update.projectId)
@@ -906,6 +988,11 @@ export async function updatePageAccess(
         decision.projectId !== undefined
           ? normalizeScopeId(decision.projectId)
           : nextProjectId;
+      if (before.org_id && orgId !== before.org_id) {
+        throw forbidden(
+          "Cannot remove or change the organization of an existing organization page.",
+        );
+      }
       if (accessLevel !== "public" && !orgId) {
         throw badRequest(
           "orgId is required when switching a page to non-public access.",
@@ -914,12 +1001,24 @@ export async function updatePageAccess(
       resolved = { accessLevel, orgId, projectId };
     } else {
       const isCreator = actorUserId === before.user_id;
-      const actorOrgRole =
-        !isCreator && before.org_id
-          ? await liveOrgMemberRole(trx, before.org_id, actorUserId)
-          : null;
-      const isOrgAdmin = actorOrgRole === "owner" || actorOrgRole === "admin";
-      if (!isCreator && !isOrgAdmin) {
+      if (before.org_id) {
+        const actorOrgRole = await liveOrgMemberRole(
+          trx,
+          before.org_id,
+          actorUserId,
+        );
+        if (isCreator) {
+          if (!actorOrgRole || actorOrgRole === "guest") {
+            throw new ApiFailure(
+              403,
+              "org_access_denied",
+              "You must be an active non-guest member of this organization to change access for this page.",
+            );
+          }
+        } else if (actorOrgRole !== "owner" && actorOrgRole !== "admin") {
+          throw notFound("The account shares no page with that id.");
+        }
+      } else if (!isCreator) {
         throw notFound("The account shares no page with that id.");
       }
       resolved = await resolvePublishAccess(
@@ -932,6 +1031,9 @@ export async function updatePageAccess(
           orgId: nextOrgId,
           projectId: nextProjectId,
           isUpdate: true,
+          currentAccessLevel: before.access_level,
+          currentOrgId: before.org_id,
+          currentProjectId: before.project_id,
         },
         extension,
       );

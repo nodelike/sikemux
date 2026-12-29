@@ -268,6 +268,7 @@ interface FakeR2Object {
   body: Uint8Array;
   contentType: string;
   lastModifiedMs: number;
+  cacheControl?: string | null;
   sse?: string | null;
   kmsKeyId?: string | null;
 }
@@ -333,6 +334,7 @@ function createFakeR2(
         body: bytes,
         contentType: headers.get("content-type") ?? "application/octet-stream",
         lastModifiedMs: Date.now(),
+        cacheControl: headers.get("cache-control"),
         sse: headers.get("x-amz-server-side-encryption"),
         kmsKeyId: headers.get("x-amz-server-side-encryption-aws-kms-key-id"),
       });
@@ -1607,5 +1609,550 @@ describe("org-only shared pages, proof-first gate, 3-layer OG stripping & PageAc
     expect(await deniedPatch.json()).toMatchObject({
       error: { code: "public_links_disabled" },
     });
+  });
+
+  it("blocks offboarded creators from PATCHing access and prevents stripping/rebinding orgId across PATCH and upload paths", async () => {
+    const ORG_1 = randomUUID();
+    const ORG_2 = randomUUID();
+    const CREATOR = "user_offboarded";
+    await seedOrg(database.db, ORG_1, "Org One", [
+      { userId: CREATOR, role: "user" },
+      { userId: ADMIN, role: "admin" },
+    ]);
+    await seedOrg(database.db, ORG_2, "Org Two", [
+      { userId: CREATOR, role: "owner" },
+      { userId: ADMIN, role: "admin" },
+    ]);
+
+    const { client: r2, objects, fakeFetch } = createFakeR2();
+    const r2Stash = new StashFiles({ r2, key: randomBytes(32) });
+    const seenPublish: Array<{
+      isUpdate: boolean;
+      orgId: string | null;
+      currentOrgId: string | null;
+      currentAccessLevel: string | null;
+    }> = [];
+    const extApp = testApp(database, undefined, {
+      stash: r2Stash,
+      extension: {
+        pageAccess: {
+          async authorizePublish(db, input) {
+            seenPublish.push({
+              isUpdate: input.isUpdate,
+              orgId: input.orgId,
+              currentOrgId: input.currentOrgId,
+              currentAccessLevel: input.currentAccessLevel,
+            });
+            if (input.orgId) {
+              const member = await db
+                .selectFrom("org_users")
+                .select("role")
+                .where("org_id", "=", input.orgId)
+                .where("user_id", "=", input.userId)
+                .executeTakeFirst();
+              if (!member || member.role === "guest") {
+                return {
+                  allowed: false,
+                  status: 403,
+                  code: "org_access_denied",
+                };
+              }
+            }
+            return {
+              allowed: true,
+              accessLevel: input.accessLevel,
+              orgId: input.orgId,
+              projectId: input.projectId,
+            };
+          },
+        },
+      },
+    });
+    const creatorHost = await registered(extApp, CREATOR, "host");
+    const creatorToken = await sessionToken(CREATOR);
+    const adminToken = await sessionToken(ADMIN);
+
+    const creatorReq = (
+      path: string,
+      method: string,
+      body?: string,
+      extraHeaders: Record<string, string> = {},
+    ) => {
+      const bodyStr = body ?? "";
+      const sha = bodySha256(new TextEncoder().encode(bodyStr));
+      return extApp.request(path, {
+        method,
+        ...(body !== undefined ? { body } : {}),
+        headers: {
+          ...extraHeaders,
+          authorization: hostAuthorization(creatorHost, method, path, bodyStr),
+          ...(method === "PUT" ? { "x-body-sha256": sha } : {}),
+        },
+      });
+    };
+
+    const page = link();
+    expect(
+      (
+        await creatorReq(`/v1/pages/${page.id}`, "PUT", "c2VhbGVkLW9yZzE", {
+          "content-type": "application/octet-stream",
+          "x-page-viewer-check": page.check,
+          "x-page-access": "org",
+          "x-page-org-id": ORG_1,
+        })
+      ).status,
+    ).toBe(200);
+
+    // P2 #2: single-blob R2 put uses `private, no-store` (never `max-age=300, immutable`),
+    // and presigned GET URL includes `response-cache-control=private, no-store`.
+    const storedBlob = [...objects.values()][0];
+    expect(storedBlob?.cacheControl).toBe("private, no-store");
+    const signedGet = await extApp.request(`/v1/pages/${page.id}`, {
+      headers: {
+        "x-page-proof": page.proof,
+        authorization: `Bearer ${creatorToken}`,
+      },
+    });
+    expect(signedGet.status).toBe(302);
+    const signedLocation = new URL(signedGet.headers.get("location") ?? "");
+    expect(signedLocation.searchParams.get("X-Amz-Expires")).toBe("120");
+    expect(signedLocation.searchParams.get("response-cache-control")).toBe(
+      "private, no-store",
+    );
+
+    // P0: active creator and ORG_1 admin cannot strip or rebind org_id via PATCH.
+    for (const token of [creatorToken, adminToken]) {
+      const emptyOrgPatch = await extApp.request(
+        `/v1/pages/${page.id}/access`,
+        {
+          method: "PATCH",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ accessLevel: "public", orgId: "" }),
+        },
+      );
+      expect(emptyOrgPatch.status).toBe(400);
+
+      const rebindOrgPatch = await extApp.request(
+        `/v1/pages/${page.id}/access`,
+        {
+          method: "PATCH",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ accessLevel: "public", orgId: ORG_2 }),
+        },
+      );
+      expect(rebindOrgPatch.status).toBe(403);
+    }
+
+    // P1 #1: PUT and startPageUpload reject stripping or rebinding org_id on updates.
+    expect(
+      (
+        await creatorReq(`/v1/pages/${page.id}`, "PUT", "c2VhbGVkLWVkaXQ", {
+          "content-type": "application/octet-stream",
+          "x-page-viewer-check": page.check,
+          "x-page-access": "public",
+          "x-page-org-id": "",
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await creatorReq(`/v1/pages/${page.id}`, "PUT", "c2VhbGVkLWVkaXQ", {
+          "content-type": "application/octet-stream",
+          "x-page-viewer-check": page.check,
+          "x-page-access": "org",
+          "x-page-org-id": ORG_2,
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await creatorReq(
+          `/v1/pages/${page.id}/uploads`,
+          "POST",
+          JSON.stringify({
+            viewerCheck: page.check,
+            manifestSize: 16,
+            assets: [],
+            accessLevel: "public",
+            orgId: "",
+          }),
+          { "content-type": "application/json" },
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await creatorReq(
+          `/v1/pages/${page.id}/uploads`,
+          "POST",
+          JSON.stringify({
+            viewerCheck: page.check,
+            manifestSize: 16,
+            assets: [],
+            accessLevel: "org",
+            orgId: ORG_2,
+          }),
+          { "content-type": "application/json" },
+        )
+      ).status,
+    ).toBe(403);
+
+    // Legitimate PATCH toggle keeps ORG_1 and passes currentOrgId + currentAccessLevel to authorizePublish fallback.
+    seenPublish.length = 0;
+    const togglePublic = await extApp.request(`/v1/pages/${page.id}/access`, {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${creatorToken}`,
+      },
+      body: JSON.stringify({ accessLevel: "public" }),
+    });
+    expect(togglePublic.status).toBe(200);
+    expect(seenPublish[seenPublish.length - 1]).toEqual({
+      isUpdate: true,
+      orgId: ORG_1,
+      currentOrgId: ORG_1,
+      currentAccessLevel: "org",
+    });
+
+    // P1 #1 (TOCTOU): start chunked upload while page is public, then admin locks page to org before commit.
+    const manifestBytes = new TextEncoder().encode("c2VhbGVkLW1hbmlmZXN0");
+    const assetBytes = new Uint8Array(64).fill(9);
+    const startRes = await creatorReq(
+      `/v1/pages/${page.id}/uploads`,
+      "POST",
+      JSON.stringify({
+        viewerCheck: page.check,
+        title: "Leaked Title If Reverted",
+        manifestSize: manifestBytes.byteLength,
+        assets: [{ id: "a0", size: assetBytes.byteLength }],
+        accessLevel: "public",
+      }),
+      { "content-type": "application/json" },
+    );
+    expect(startRes.status).toBe(200);
+    const uploadSession = (await startRes.json()) as {
+      revision: string;
+      manifest: { url: string; contentType: string };
+      assets: Array<{ id: string; url: string; contentType: string }>;
+    };
+    const assetSlot = uploadSession.assets[0];
+    if (!assetSlot) throw new Error("expected asset upload slot");
+    expect(
+      (
+        await fakeFetch(uploadSession.manifest.url, {
+          method: "PUT",
+          headers: {
+            "content-type": uploadSession.manifest.contentType,
+            "content-length": String(manifestBytes.byteLength),
+          },
+          body: manifestBytes,
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await fakeFetch(assetSlot.url, {
+          method: "PUT",
+          headers: {
+            "content-type": assetSlot.contentType,
+            "content-length": String(assetBytes.byteLength),
+          },
+          body: assetBytes,
+        })
+      ).status,
+    ).toBe(200);
+
+    // Admin locks page public -> org while upload is in flight.
+    expect(
+      (
+        await extApp.request(`/v1/pages/${page.id}/access`, {
+          method: "PATCH",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${adminToken}`,
+          },
+          body: JSON.stringify({ accessLevel: "org" }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // Commit MUST NOT revert access_level to public or restore preview title.
+    const commitRes = await creatorReq(
+      `/v1/pages/${page.id}/uploads/${uploadSession.revision}/commit`,
+      "POST",
+    );
+    expect(commitRes.status).toBe(200);
+    expect(await commitRes.json()).toMatchObject({
+      accessLevel: "org",
+      orgId: ORG_1,
+    });
+    const unauthAfterCommit = await extApp.request(`/v1/pages/${page.id}`, {
+      headers: { "x-page-proof": page.proof },
+    });
+    expect(unauthAfterCommit.status).toBe(401);
+    const dbRowAfterCommit = await database.db
+      .selectFrom("pages")
+      .select(["access_level", "org_id", "title"])
+      .where("id", "=", page.id)
+      .executeTakeFirstOrThrow();
+    expect(dbRowAfterCommit).toEqual({
+      access_level: "org",
+      org_id: ORG_1,
+      title: null,
+    });
+
+    // Chunked asset presigned GET also carries response-cache-control=private, no-store.
+    const assetGetRes = await extApp.request(`/v1/pages/${page.id}/assets/a0`, {
+      headers: {
+        "x-page-proof": page.proof,
+        authorization: `Bearer ${creatorToken}`,
+      },
+    });
+    expect(assetGetRes.status).toBe(200);
+    const { url: signedAssetUrl } = (await assetGetRes.json()) as {
+      url: string;
+    };
+    const parsedAssetUrl = new URL(signedAssetUrl);
+    expect(parsedAssetUrl.searchParams.get("X-Amz-Expires")).toBe("120");
+    expect(parsedAssetUrl.searchParams.get("response-cache-control")).toBe(
+      "private, no-store",
+    );
+
+    // P0: Offboard CREATOR from ORG_1 (while keeping CREATOR in ORG_2).
+    // CREATOR must immediately lose ability to PATCH access or PUT/upload updates on ORG_1's page.
+    await database.db
+      .deleteFrom("org_users")
+      .where("org_id", "=", ORG_1)
+      .where("user_id", "=", CREATOR)
+      .execute();
+
+    // Test MIT default path (no extension) for offboarded creator PATCH.
+    const mitPatch = await app.request(`/v1/pages/${page.id}/access`, {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${creatorToken}`,
+      },
+      body: JSON.stringify({ accessLevel: "public" }),
+    });
+    expect(mitPatch.status).toBe(403);
+    expect(await mitPatch.json()).toMatchObject({
+      error: { code: "org_access_denied" },
+    });
+
+    // Offboarded creator also cannot PUT or startPageUpload on ORG_1's page.
+    expect(
+      (
+        await creatorReq(`/v1/pages/${page.id}`, "PUT", "c2VhbGVkLWV4", {
+          "content-type": "application/octet-stream",
+          "x-page-viewer-check": page.check,
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await creatorReq(
+          `/v1/pages/${page.id}/uploads`,
+          "POST",
+          JSON.stringify({
+            viewerCheck: page.check,
+            manifestSize: 16,
+            assets: [],
+          }),
+          { "content-type": "application/json" },
+        )
+      ).status,
+    ).toBe(403);
+
+    // Page stays locked to ORG_1.
+    const finalRow = await database.db
+      .selectFrom("pages")
+      .select(["access_level", "org_id"])
+      .where("id", "=", page.id)
+      .executeTakeFirstOrThrow();
+    expect(finalRow).toEqual({ access_level: "org", org_id: ORG_1 });
+  });
+
+  it("sets privacy headers on ?download= asset streams and invalidates public download tokens upon public -> org lockdown", async () => {
+    const ORG_ID = randomUUID();
+    await seedOrg(database.db, ORG_ID, "Proxy Lockdown Org", [
+      { userId: ARJUN, role: "user" },
+      { userId: ADMIN, role: "admin" },
+    ]);
+
+    const { client: s3, fakeFetch } = createFakeR2({
+      endpoint: "https://s3.us-east-1.amazonaws.com",
+      region: "us-east-1",
+      directBrowserReads: false,
+    });
+    const s3Stash = new StashFiles({ r2: s3, key: null });
+    const proxyApp = testApp(database, undefined, {
+      stash: s3Stash,
+      featureStash: false,
+    });
+    const proxyHost = await registered(proxyApp, ARJUN, "host");
+    const arjunToken = await sessionToken(ARJUN);
+    const adminToken = await sessionToken(ADMIN);
+
+    const hostReq = (path: string, method: string, body?: string) =>
+      proxyApp.request(path, {
+        method,
+        ...(body !== undefined ? { body } : {}),
+        headers: {
+          ...(body !== undefined ? { "content-type": "application/json" } : {}),
+          authorization: hostAuthorization(proxyHost, method, path, body ?? ""),
+        },
+      });
+
+    const page = link();
+    const manifestBytes = new TextEncoder().encode("c2VhbGVkLW1hbmlmZXN0");
+    const assetBytes = new Uint8Array(256);
+    for (let i = 0; i < assetBytes.length; i += 1) assetBytes[i] = i & 0xff;
+
+    const startRes = await hostReq(
+      `/v1/pages/${page.id}/uploads`,
+      "POST",
+      JSON.stringify({
+        viewerCheck: page.check,
+        manifestSize: manifestBytes.byteLength,
+        assets: [{ id: "a0", size: assetBytes.byteLength }],
+        accessLevel: "public",
+        orgId: ORG_ID,
+      }),
+    );
+    expect(startRes.status).toBe(200);
+    const session = (await startRes.json()) as {
+      revision: string;
+      manifest: { url: string; contentType: string };
+      assets: Array<{ id: string; url: string; contentType: string }>;
+    };
+    const assetSlot = session.assets[0];
+    if (!assetSlot) throw new Error("expected asset slot");
+    expect(
+      (
+        await fakeFetch(session.manifest.url, {
+          method: "PUT",
+          headers: {
+            "content-type": session.manifest.contentType,
+            "content-length": String(manifestBytes.byteLength),
+          },
+          body: manifestBytes,
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await fakeFetch(assetSlot.url, {
+          method: "PUT",
+          headers: {
+            "content-type": assetSlot.contentType,
+            "content-length": String(assetBytes.byteLength),
+          },
+          body: assetBytes,
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await hostReq(
+          `/v1/pages/${page.id}/uploads/${session.revision}/commit`,
+          "POST",
+        )
+      ).status,
+    ).toBe(200);
+
+    // 1. Mint a public ?download= token and verify it works while public.
+    const pubUrlRes = await proxyApp.request(`/v1/pages/${page.id}/assets/a0`, {
+      headers: { "x-page-proof": page.proof },
+    });
+    expect(pubUrlRes.status).toBe(200);
+    const { url: publicDownloadUrl } = (await pubUrlRes.json()) as {
+      url: string;
+    };
+    const parsedPubUrl = new URL(publicDownloadUrl);
+    const pubStreamRes = await proxyApp.request(
+      `${parsedPubUrl.pathname}${parsedPubUrl.search}`,
+    );
+    expect(pubStreamRes.status).toBe(200);
+    expect(new Uint8Array(await pubStreamRes.arrayBuffer())).toEqual(
+      assetBytes,
+    );
+
+    // 2. Admin locks page public -> org via PATCH.
+    expect(
+      (
+        await proxyApp.request(`/v1/pages/${page.id}/access`, {
+          method: "PATCH",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${adminToken}`,
+          },
+          body: JSON.stringify({ accessLevel: "org" }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // 3. Previously minted public ?download= token is rejected IMMEDIATELY with 403 + private headers.
+    const stalePubRes = await proxyApp.request(
+      `${parsedPubUrl.pathname}${parsedPubUrl.search}`,
+    );
+    expect(stalePubRes.status).toBe(403);
+    expect(stalePubRes.headers.get("cache-control")).toBe("private, no-store");
+    expect(stalePubRes.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(stalePubRes.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+
+    // 4. Fresh member-minted private ?download= token streams 200, 206, and 416 with privacy headers.
+    const privUrlRes = await proxyApp.request(
+      `/v1/pages/${page.id}/assets/a0`,
+      {
+        headers: {
+          "x-page-proof": page.proof,
+          authorization: `Bearer ${arjunToken}`,
+        },
+      },
+    );
+    expect(privUrlRes.status).toBe(200);
+    const { url: privateDownloadUrl } = (await privUrlRes.json()) as {
+      url: string;
+    };
+    const parsedPrivUrl = new URL(privateDownloadUrl);
+    const pathAndQuery = `${parsedPrivUrl.pathname}${parsedPrivUrl.search}`;
+
+    const fullPrivRes = await proxyApp.request(pathAndQuery);
+    expect(fullPrivRes.status).toBe(200);
+    expect(fullPrivRes.headers.get("cache-control")).toBe("private, no-store");
+    expect(fullPrivRes.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(fullPrivRes.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+    expect(new Uint8Array(await fullPrivRes.arrayBuffer())).toEqual(assetBytes);
+
+    const rangePrivRes = await proxyApp.request(pathAndQuery, {
+      headers: { range: "bytes=16-47" },
+    });
+    expect(rangePrivRes.status).toBe(206);
+    expect(rangePrivRes.headers.get("cache-control")).toBe("private, no-store");
+    expect(rangePrivRes.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(rangePrivRes.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+    expect(new Uint8Array(await rangePrivRes.arrayBuffer())).toEqual(
+      assetBytes.subarray(16, 48),
+    );
+
+    const invalidRangeRes = await proxyApp.request(pathAndQuery, {
+      headers: { range: "bytes=invalid" },
+    });
+    expect(invalidRangeRes.status).toBe(416);
+    expect(invalidRangeRes.headers.get("cache-control")).toBe(
+      "private, no-store",
+    );
+    expect(invalidRangeRes.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(invalidRangeRes.headers.get("x-robots-tag")).toBe(
+      "noindex, nofollow",
+    );
   });
 });

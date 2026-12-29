@@ -168,9 +168,44 @@ fn deliverable_share_access(
     server: &ServerContext,
     items: &[ShareSource],
     page_contexts: &HashMap<String, (String, String)>,
+    existing: Option<&StoredDeliverableShare>,
+    params: &ShareDeliverableParams,
 ) -> CoreResult<PageShareAccess> {
     let mut boundary_org: Option<String> = None;
     let mut project_id: Option<String> = None;
+
+    let explicit_level = match params
+        .access_level
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(level @ ("public" | "org" | "project")) => Some(level.to_owned()),
+        Some(other) => {
+            return Err(CoreError::from(format!(
+                "invalid access level '{other}': expected 'public' or 'org'"
+            )));
+        }
+        None => None,
+    };
+    let explicit_org = params
+        .org_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|org| {
+            if org.contains('/') {
+                server.raw_org_id(org)
+            } else {
+                Some(org.to_owned())
+            }
+        });
+    let explicit_project = params
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
 
     let record_org =
         |boundary_org: &mut Option<String>, raw_or_canonical: String| -> CoreResult<()> {
@@ -240,16 +275,38 @@ fn deliverable_share_access(
         }
     }
 
-    let access_level = if boundary_org.is_some() || !server.is_cloud() {
+    let existing_access = existing
+        .and_then(|stored| stored.access_level.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let existing_org = existing
+        .and_then(|stored| stored.org_id.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let existing_project = existing
+        .and_then(|stored| stored.project_id.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+
+    let access_level = if let Some(level) = explicit_level {
+        level
+    } else if let Some(prev) = existing_access {
+        prev
+    } else if boundary_org.is_some() || !server.is_cloud() {
         "org".to_owned()
     } else {
         "public".to_owned()
     };
+    let resolved_org = existing_org.or(explicit_org).or(boundary_org);
+    let resolved_project = explicit_project.or(project_id).or(existing_project);
 
     Ok(PageShareAccess {
         access_level: Some(access_level),
-        org_id: boundary_org,
-        project_id,
+        org_id: resolved_org,
+        project_id: resolved_project,
     })
 }
 
@@ -401,6 +458,9 @@ fn stored_to_view_on(server: &ServerContext, stored: &StoredDeliverableShare) ->
         created_at: stored.created_at,
         updated_at: stored.updated_at,
         problem: stored.problem.clone(),
+        access_level: stored.access_level.clone(),
+        org_id: stored.org_id.clone(),
+        project_id: stored.project_id.clone(),
     }
 }
 
@@ -487,6 +547,9 @@ fn page_link_to_deliverable_share(
         created_at: 0,
         updated_at: 0,
         problem: None,
+        access_level: link.access_level.clone(),
+        org_id: link.org_id.clone(),
+        project_id: link.project_id.clone(),
     }
 }
 
@@ -879,13 +942,13 @@ pub(crate) async fn share_deliverable(
                 SharePageParams {
                     id: id.clone(),
                     lifetime_ms: 0,
-                    anyone: true,
+                    anyone: params.access_level.as_deref() == Some("public"),
                     told: params.told,
                     theme: String::new(),
                     share_id: params.share_id.clone(),
-                    access_level: None,
-                    org_id: None,
-                    project_id: None,
+                    access_level: params.access_level.clone(),
+                    org_id: params.org_id.clone(),
+                    project_id: params.project_id.clone(),
                 },
             )
             .await?;
@@ -919,6 +982,9 @@ pub(crate) async fn share_deliverable(
                 created_at: now,
                 updated_at: now,
                 problem: page_share.problem,
+                access_level: page_share.access_level,
+                org_id: page_share.org_id,
+                project_id: page_share.project_id,
             };
             item.shared = link
                 .as_ref()
@@ -977,13 +1043,13 @@ pub(crate) async fn share_deliverable(
                                 SharePageParams {
                                     id: page_id.clone(),
                                     lifetime_ms: 0,
-                                    anyone: true,
+                                    anyone: params.access_level.as_deref() == Some("public"),
                                     told: params.told,
                                     theme: String::new(),
                                     share_id: None,
-                                    access_level: None,
-                                    org_id: None,
-                                    project_id: None,
+                                    access_level: params.access_level.clone(),
+                                    org_id: params.org_id.clone(),
+                                    project_id: params.project_id.clone(),
                                 },
                             )
                             .await?;
@@ -1016,6 +1082,9 @@ pub(crate) async fn share_deliverable(
                                 created_at: now,
                                 updated_at: now,
                                 problem: page_share.problem,
+                                access_level: page_share.access_level,
+                                org_id: page_share.org_id,
+                                project_id: page_share.project_id,
                             };
                             item.shared = link
                                 .as_ref()
@@ -1054,69 +1123,83 @@ pub(crate) async fn share_deliverable(
         .filter(|id| !id.is_empty())
         .map(str::to_owned);
     let now = epoch_ms();
-    let (mut share_id, mut link_key, created_at, was_existing, was_explicit) = if let Some(req_id) =
-        requested_share_id
-    {
-        let index = core.harness().page_index.clone();
-        let req_lookup = req_id.clone();
-        let local = blocking(move || {
-            if let Some(stored) = index
-                .deliverable_share_by_id(&req_lookup)
-                .map_err(CoreError::from)?
-            {
-                return Ok(Some((stored.share_id, stored.key, stored.created_at)));
-            }
-            if let Some(link) = index.share_by_id(&req_lookup).map_err(CoreError::from)? {
-                return Ok(Some((link.id, link.key, now)));
-            }
-            Ok(None)
-        })
-        .await?;
-        let found = match local {
-            Some(found) => Some(found),
-            None => {
-                if let Some(arc) = core.arc() {
-                    crate::server::hosts::pages::find_share_elsewhere(
-                        &arc,
-                        crate::server::hosts::pages::FindPageShareParams {
-                            share_id: Some(req_id.clone()),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .map(|link| (link.id, link.key, now))
-                } else {
-                    None
+    let (mut share_id, mut link_key, created_at, was_existing, was_explicit, existing_stored) =
+        if let Some(req_id) = requested_share_id {
+            let index = core.harness().page_index.clone();
+            let req_lookup = req_id.clone();
+            let local = blocking(move || {
+                if let Some(stored) = index
+                    .deliverable_share_by_id(&req_lookup)
+                    .map_err(CoreError::from)?
+                {
+                    let id = stored.share_id.clone();
+                    let key = stored.key.clone();
+                    let created = stored.created_at;
+                    return Ok(Some((id, key, created, Some(stored))));
                 }
-            }
-        };
-        let Some((id, key, created)) = found else {
-            return Err(format!(
+                if let Some(link) = index.share_by_id(&req_lookup).map_err(CoreError::from)? {
+                    return Ok(Some((link.id, link.key, now, None)));
+                }
+                Ok(None)
+            })
+            .await?;
+            let found = match local {
+                Some(found) => Some(found),
+                None => {
+                    if let Some(arc) = core.arc() {
+                        crate::server::hosts::pages::find_share_elsewhere(
+                            &arc,
+                            crate::server::hosts::pages::FindPageShareParams {
+                                share_id: Some(req_id.clone()),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .map(|link| (link.id, link.key, now, None))
+                    } else {
+                        None
+                    }
+                }
+            };
+            let Some((id, key, created, stored)) = found else {
+                return Err(format!(
                     "share {req_id} was not found on this host or linked hosts; its encryption key is required to update it in place"
                 )
                 .into());
-        };
-        (id, key, created, true, true)
-    } else {
-        let index = core.harness().page_index.clone();
-        let key_lookup = bundle.target_key.clone();
-        let existing = blocking(move || {
-            index
-                .deliverable_share_by_key(&key_lookup)
-                .map_err(CoreError::from)
-        })
-        .await?;
-        match existing {
-            Some(stored) => (stored.share_id, stored.key, stored.created_at, true, false),
-            None => {
-                let (id, key) = crate::server::share::page::new_link()?;
-                (id, key, now, false, false)
+            };
+            (id, key, created, true, true, stored)
+        } else {
+            let index = core.harness().page_index.clone();
+            let key_lookup = bundle.target_key.clone();
+            let existing = blocking(move || {
+                index
+                    .deliverable_share_by_key(&key_lookup)
+                    .map_err(CoreError::from)
+            })
+            .await?;
+            match existing {
+                Some(stored) => {
+                    let id = stored.share_id.clone();
+                    let key = stored.key.clone();
+                    let created = stored.created_at;
+                    (id, key, created, true, false, Some(stored))
+                }
+                None => {
+                    let (id, key) = crate::server::share::page::new_link()?;
+                    (id, key, now, false, false, None)
+                }
             }
-        }
-    };
+        };
 
     let server = server_for_deliverable(core, None, &params.items, &bundle.page_contexts)?;
-    let access = deliverable_share_access(core, &server, &params.items, &bundle.page_contexts)?;
+    let access = deliverable_share_access(
+        core,
+        &server,
+        &params.items,
+        &bundle.page_contexts,
+        existing_stored.as_ref(),
+        &params,
+    )?;
     let upload_once = |id: String, key: String| {
         let server = server.clone();
         let access = access.clone();
@@ -1221,10 +1304,13 @@ pub(crate) async fn share_deliverable(
         kind: bundle.kind.clone(),
         item_count: bundle.view_items.len() as u32,
         items_json: bundle.stored_items_json,
-        told: params.told,
+        told: params.told && access.is_public(),
         created_at,
         updated_at: now,
         problem: None,
+        access_level: access.access_level.clone(),
+        org_id: access.org_id.clone(),
+        project_id: access.project_id.clone(),
     };
     let share = stored_to_view_on(&server, &stored);
     let index_save = core.harness().page_index.clone();
