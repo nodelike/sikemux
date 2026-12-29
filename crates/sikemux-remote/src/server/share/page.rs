@@ -13,7 +13,10 @@ use std::time::Duration;
 use futures_util::Stream;
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
-use sikemux_accounts::protocol::{PageUploadAssetInput, PageUploadSession, PageUploadStartRequest};
+use sikemux_accounts::protocol::{
+    PageAccessLevel, PageAccessUpdate, PageUploadAssetInput, PageUploadSession,
+    PageUploadStartRequest,
+};
 use sikemux_pages::ShareAsset;
 use tokio::sync::{mpsc, Semaphore};
 use tokio::task::JoinSet;
@@ -138,6 +141,60 @@ pub struct Sharing {
     pub kind: Option<String>,
 }
 
+/// Access scope attached to a shared page upload.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PageShareAccess {
+    pub access_level: Option<String>,
+    pub org_id: Option<String>,
+    pub project_id: Option<String>,
+}
+
+impl PageShareAccess {
+    /// Whether this access scope allows public (unauthenticated) access and link previews.
+    pub fn is_public(&self) -> bool {
+        self.access_level
+            .as_deref()
+            .map(|level| level.eq_ignore_ascii_case("public"))
+            .unwrap_or(true)
+    }
+
+    pub fn protocol_level(&self) -> Option<PageAccessLevel> {
+        match self.access_level.as_deref()?.trim() {
+            "public" => Some(PageAccessLevel::Public),
+            "org" => Some(PageAccessLevel::Org),
+            "project" => Some(PageAccessLevel::Project),
+            _ => None,
+        }
+    }
+
+    fn append_headers(&self, headers: &mut Vec<(&'static str, String)>) {
+        if let Some(level) = self
+            .access_level
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            headers.push(("x-page-access", level.to_owned()));
+        }
+        if let Some(org_id) = self
+            .org_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            headers.push(("x-page-org-id", org_id.to_owned()));
+        }
+        if let Some(project_id) = self
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            headers.push(("x-page-project-id", project_id.to_owned()));
+        }
+    }
+}
+
 /// The start of `words`, as a header may carry it.
 fn encoded(words: &str) -> String {
     let start: String = words.chars().take(HEADER_CHARS).collect();
@@ -161,10 +218,31 @@ pub async fn put(
 /// Puts `html` under link `id` strictly through `server`.
 pub async fn put_on(
     server: &ServerContext,
+    link: (&str, &str),
+    title: &str,
+    html: &str,
+    sharing: Sharing,
+) -> Result<(), PutError> {
+    put_on_with_access(
+        server,
+        link,
+        title,
+        html,
+        sharing,
+        &PageShareAccess::default(),
+    )
+    .await
+}
+
+/// Puts `html` under link `id` strictly through `server` with explicit access scope.
+/// Strips all plaintext preview headers whenever `access` is non-public (layer 1 OG protection).
+pub async fn put_on_with_access(
+    server: &ServerContext,
     (id, key): (&str, &str),
     title: &str,
     html: &str,
     sharing: Sharing,
+    access: &PageShareAccess,
 ) -> Result<(), PutError> {
     if server.remote.signed_in_api().is_none() {
         return Err(PutError::SignedOut);
@@ -180,7 +258,9 @@ pub async fn put_on(
         return Err(PutError::Refused(TOO_LARGE_PROBLEM.into()));
     }
     let mut headers = vec![("x-page-viewer-check", seal.viewer_check().to_owned())];
-    if sharing.told {
+    access.append_headers(&mut headers);
+    let send_preview = sharing.told && access.is_public();
+    if send_preview {
         headers.push(("x-page-title", encoded(title)));
         if let Some(kind) = sharing
             .kind
@@ -486,11 +566,34 @@ pub async fn put_chunked(
 /// Uploads a v2 shared page manifest and its chunked-AEAD assets strictly through `server`.
 pub async fn put_chunked_on(
     server: &ServerContext,
+    link: (&str, &str),
+    title: &str,
+    html: &str,
+    assets: &[ShareAsset],
+    sharing: Sharing,
+) -> Result<(), PutError> {
+    put_chunked_on_with_access(
+        server,
+        link,
+        title,
+        html,
+        assets,
+        sharing,
+        &PageShareAccess::default(),
+    )
+    .await
+}
+
+/// Uploads a v2 shared page manifest and its chunked-AEAD assets strictly through `server` with
+/// explicit access scope. Strips preview metadata whenever `access` is non-public.
+pub async fn put_chunked_on_with_access(
+    server: &ServerContext,
     (id, key): (&str, &str),
     title: &str,
     html: &str,
     assets: &[ShareAsset],
     sharing: Sharing,
+    access: &PageShareAccess,
 ) -> Result<(), PutError> {
     if server.remote.signed_in_api().is_none() {
         return Err(PutError::SignedOut);
@@ -542,11 +645,9 @@ pub async fn put_chunked_on(
         return Err(PutError::Refused(TOO_LARGE_PROBLEM.into()));
     }
 
-    let preview_title = sharing
-        .told
-        .then(|| title.chars().take(HEADER_CHARS).collect::<String>());
-    let preview_shared_by = sharing
-        .told
+    let send_preview = sharing.told && access.is_public();
+    let preview_title = send_preview.then(|| title.chars().take(HEADER_CHARS).collect::<String>());
+    let preview_shared_by = send_preview
         .then(|| {
             server
                 .account
@@ -556,8 +657,7 @@ pub async fn put_chunked_on(
                 .map(|name| name.chars().take(HEADER_CHARS).collect::<String>())
         })
         .flatten();
-    let preview_kind = sharing
-        .told
+    let preview_kind = send_preview
         .then(|| {
             sharing
                 .kind
@@ -574,6 +674,9 @@ pub async fn put_chunked_on(
         title: preview_title,
         shared_by: preview_shared_by,
         kind: preview_kind,
+        access_level: access.protocol_level(),
+        org_id: access.org_id.clone(),
+        project_id: access.project_id.clone(),
         manifest_size: sealed_manifest.len() as i64,
         assets: Some(upload_inputs),
     };
@@ -734,6 +837,33 @@ pub async fn put_universal_chunked(
 #[allow(clippy::too_many_arguments)]
 pub async fn put_universal_chunked_on(
     server: &ServerContext,
+    link: (&str, &str),
+    title: &str,
+    kind: &str,
+    html: &str,
+    items: &[Value],
+    assets: &[ShareAsset],
+    sharing: Sharing,
+) -> Result<(), PutError> {
+    put_universal_chunked_on_with_access(
+        server,
+        link,
+        title,
+        kind,
+        html,
+        items,
+        assets,
+        sharing,
+        &PageShareAccess::default(),
+    )
+    .await
+}
+
+/// Uploads a v3 universal deliverable/bundle manifest and all its chunked-AEAD file/media assets
+/// strictly through `server` with explicit access scope.
+#[allow(clippy::too_many_arguments)]
+pub async fn put_universal_chunked_on_with_access(
+    server: &ServerContext,
     (id, key): (&str, &str),
     title: &str,
     kind: &str,
@@ -741,6 +871,7 @@ pub async fn put_universal_chunked_on(
     items: &[Value],
     assets: &[ShareAsset],
     sharing: Sharing,
+    access: &PageShareAccess,
 ) -> Result<(), PutError> {
     if server.remote.signed_in_api().is_none() {
         return Err(PutError::SignedOut);
@@ -794,11 +925,9 @@ pub async fn put_universal_chunked_on(
         return Err(PutError::Refused(TOO_LARGE_PROBLEM.into()));
     }
 
-    let preview_title = sharing
-        .told
-        .then(|| title.chars().take(HEADER_CHARS).collect::<String>());
-    let preview_shared_by = sharing
-        .told
+    let send_preview = sharing.told && access.is_public();
+    let preview_title = send_preview.then(|| title.chars().take(HEADER_CHARS).collect::<String>());
+    let preview_shared_by = send_preview
         .then(|| {
             server
                 .account
@@ -808,8 +937,7 @@ pub async fn put_universal_chunked_on(
                 .map(|name| name.chars().take(HEADER_CHARS).collect::<String>())
         })
         .flatten();
-    let preview_kind = sharing
-        .told
+    let preview_kind = send_preview
         .then(|| {
             sharing
                 .kind
@@ -828,6 +956,9 @@ pub async fn put_universal_chunked_on(
         title: preview_title,
         shared_by: preview_shared_by,
         kind: preview_kind,
+        access_level: access.protocol_level(),
+        org_id: access.org_id.clone(),
+        project_id: access.project_id.clone(),
         manifest_size: sealed_manifest.len() as i64,
         assets: Some(upload_inputs),
     };
@@ -986,6 +1117,33 @@ pub async fn put_universal_inline(
 #[allow(clippy::too_many_arguments)]
 pub async fn put_universal_inline_on(
     server: &ServerContext,
+    link: (&str, &str),
+    title: &str,
+    kind: &str,
+    html: &str,
+    items: &[Value],
+    assets: &[ShareAsset],
+    sharing: Sharing,
+) -> Result<(), PutError> {
+    put_universal_inline_on_with_access(
+        server,
+        link,
+        title,
+        kind,
+        html,
+        items,
+        assets,
+        sharing,
+        &PageShareAccess::default(),
+    )
+    .await
+}
+
+/// Fallback single-blob upload for v3 universal shares strictly through `server` with explicit
+/// access scope.
+#[allow(clippy::too_many_arguments)]
+pub async fn put_universal_inline_on_with_access(
+    server: &ServerContext,
     (id, key): (&str, &str),
     title: &str,
     kind: &str,
@@ -993,6 +1151,7 @@ pub async fn put_universal_inline_on(
     items: &[Value],
     assets: &[ShareAsset],
     sharing: Sharing,
+    access: &PageShareAccess,
 ) -> Result<(), PutError> {
     use base64::Engine as _;
 
@@ -1047,7 +1206,9 @@ pub async fn put_universal_inline_on(
     }
 
     let mut headers = vec![("x-page-viewer-check", seal.viewer_check().to_owned())];
-    if sharing.told {
+    access.append_headers(&mut headers);
+    let send_preview = sharing.told && access.is_public();
+    if send_preview {
         headers.push(("x-page-title", encoded(title)));
         let label = sharing.kind.as_deref().unwrap_or(kind);
         if !label.is_empty() && !label.contains('@') {
@@ -1096,6 +1257,54 @@ pub async fn put_universal_inline_on(
 pub async fn delete(core: &Core, id: &str) -> CoreResult<()> {
     let server = core.servers().primary();
     delete_on(&server, id).await
+}
+
+/// Updates access scope on an existing shared page in place via `PATCH /v1/pages/{id}/access`.
+pub async fn update_access_on(
+    server: &ServerContext,
+    id: &str,
+    access: &PageShareAccess,
+) -> CoreResult<()> {
+    let Some(level) = access.protocol_level() else {
+        return Err("accessLevel must be 'public', 'org', or 'project'".into());
+    };
+    let payload = PageAccessUpdate {
+        access_level: level,
+        org_id: access.org_id.clone(),
+        project_id: access.project_id.clone(),
+    };
+    let bytes = serde_json::to_vec(&payload).map_err(|error| CoreError::from(error.to_string()))?;
+    let upload = Upload {
+        bytes,
+        content_type: "application/json".into(),
+        headers: Vec::new(),
+    };
+    let answer = match host_send_any_on(
+        server,
+        Method::PATCH,
+        &format!("/v1/pages/{id}/access"),
+        Some(upload),
+    )
+    .await
+    {
+        Ok(answer) => answer,
+        Err(error) if error.is_unreachable() => {
+            return Err(CoreError {
+                unreachable: true,
+                ..CoreError::from(UNREACHABLE_PROBLEM)
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    let status = answer.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    if status == StatusCode::UNAUTHORIZED {
+        return Err(CoreError::from(SIGNED_OUT_PROBLEM));
+    }
+    let body = answer.text().await.unwrap_or_default();
+    Err(error_message(status, &body).into())
 }
 
 /// Ends link `id` strictly through `server`.

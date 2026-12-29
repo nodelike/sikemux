@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +14,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import { markDeleted } from "../src/account/deletion.ts";
 import type { Database } from "../src/db.ts";
+import type { ServerExtension } from "../src/extension.ts";
 import { removeDevice } from "../src/devices/removal.ts";
 import { bodySha256 } from "../src/devices/signature.ts";
 import {
@@ -34,6 +35,7 @@ import {
   type TestDevice,
 } from "./accounts.ts";
 import { APP_ORIGIN, log, testApp } from "./support.ts";
+import { sessionToken } from "./tokens.ts";
 
 const ARJUN = "user_arjun";
 
@@ -1002,5 +1004,608 @@ describe("direct-to-R2 chunked shared pages", () => {
       },
     });
     expect(stashUploadUnavailable.status).toBe(503);
+  });
+});
+
+async function seedOrg(
+  db: Database["db"],
+  orgId: string,
+  name: string,
+  members: Array<{
+    userId: string;
+    role: "owner" | "admin" | "user";
+  }>,
+) {
+  for (const m of members) {
+    await db
+      .insertInto("users")
+      .values({ id: m.userId })
+      .onConflict((oc) => oc.column("id").doNothing())
+      .execute();
+  }
+  await db
+    .insertInto("orgs")
+    .values({
+      id: orgId,
+      name,
+      created_by: members[0]?.userId ?? ARJUN,
+    })
+    .execute();
+  for (const m of members) {
+    await db
+      .insertInto("org_users")
+      .values({
+        org_id: orgId,
+        user_id: m.userId,
+        role: m.role,
+        invited_by: null,
+        owns: [],
+      })
+      .execute();
+  }
+}
+
+describe("org-only shared pages, proof-first gate, 3-layer OG stripping & PageAccessExtension", () => {
+  const MEMBER = "user_member";
+  const ADMIN = "user_admin";
+  const OUTSIDER = "user_outsider";
+
+  it("enforces proof-first auth gate, live membership check, instant revocation, and 120s R2 presign TTL", async () => {
+    const ORG_ID = randomUUID();
+    await seedOrg(database.db, ORG_ID, "Acme Corp", [
+      { userId: ARJUN, role: "user" },
+      { userId: MEMBER, role: "user" },
+    ]);
+
+    const { client: r2, fakeFetch } = createFakeR2();
+    const r2Stash = new StashFiles({ r2, key: randomBytes(32) });
+    const orgApp = testApp(database, undefined, { stash: r2Stash });
+    const orgHost = await registered(orgApp, ARJUN, "host");
+
+    const hostReq = (
+      path: string,
+      method: string,
+      payload?: unknown,
+      extraHeaders: Record<string, string> = {},
+    ) => {
+      const bodyStr =
+        payload === undefined
+          ? ""
+          : typeof payload === "string"
+            ? payload
+            : JSON.stringify(payload);
+      const sha = bodySha256(new TextEncoder().encode(bodyStr));
+      return orgApp.request(path, {
+        method,
+        ...(bodyStr ? { body: bodyStr } : {}),
+        headers: {
+          ...(payload !== undefined && typeof payload !== "string"
+            ? { "content-type": "application/json" }
+            : {}),
+          ...extraHeaders,
+          authorization: hostAuthorization(orgHost, method, path, bodyStr),
+          ...(method === "PUT" ? { "x-body-sha256": sha } : {}),
+        },
+      });
+    };
+
+    const page = link();
+    const putRes = await hostReq(
+      `/v1/pages/${page.id}`,
+      "PUT",
+      "c2VhbGVkLW9yZw",
+      {
+        "content-type": "application/octet-stream",
+        "x-page-viewer-check": page.check,
+        "x-page-access": "org",
+        "x-page-org-id": ORG_ID,
+      },
+    );
+    expect(putRes.status).toBe(200);
+    expect(await putRes.json()).toMatchObject({
+      accessLevel: "org",
+      orgId: ORG_ID,
+    });
+
+    // 1. Missing or wrong X-Page-Proof returns identical 404 (zero existence / org oracle).
+    const noProof = await orgApp.request(`/v1/pages/${page.id}`);
+    const wrongProof = await orgApp.request(`/v1/pages/${page.id}`, {
+      headers: { "x-page-proof": link().proof },
+    });
+    const nonexistent = await orgApp.request(`/v1/pages/${link().id}`, {
+      headers: { "x-page-proof": link().proof },
+    });
+    expect([noProof.status, wrongProof.status, nonexistent.status]).toEqual([
+      404, 404, 404,
+    ]);
+    const noProofJson = (await noProof.json()) as {
+      error: { code: string; message: string; org?: unknown };
+    };
+    const nonexistentJson = (await nonexistent.json()) as {
+      error: { code: string; message: string; org?: unknown };
+    };
+    expect(noProofJson.error.org).toBeUndefined();
+    expect(JSON.stringify(noProofJson)).not.toContain("Acme Corp");
+    expect(JSON.stringify(noProofJson)).not.toContain(ORG_ID);
+    expect([noProofJson.error.code, noProofJson.error.message]).toEqual([
+      nonexistentJson.error.code,
+      nonexistentJson.error.message,
+    ]);
+
+    // 2. Valid proof without auth returns 401 org_sign_in_required with safe org branding & private headers.
+    const unauth = await orgApp.request(`/v1/pages/${page.id}`, {
+      headers: { "x-page-proof": page.proof },
+    });
+    expect(unauth.status).toBe(401);
+    expect(unauth.headers.get("cache-control")).toBe("private, no-store");
+    expect(unauth.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(unauth.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+    expect(await unauth.json()).toMatchObject({
+      error: {
+        code: "org_sign_in_required",
+        org: { id: ORG_ID, name: "Acme Corp" },
+      },
+    });
+
+    // 3. Valid proof + outsider Bearer returns 403 org_access_denied.
+    const outsiderToken = await sessionToken(OUTSIDER);
+    const outsiderRes = await orgApp.request(`/v1/pages/${page.id}`, {
+      headers: {
+        "x-page-proof": page.proof,
+        authorization: `Bearer ${outsiderToken}`,
+      },
+    });
+    expect(outsiderRes.status).toBe(403);
+    expect(await outsiderRes.json()).toMatchObject({
+      error: {
+        code: "org_access_denied",
+        org: { id: ORG_ID, name: "Acme Corp" },
+      },
+    });
+
+    // 4. Active org member gets 302 redirect to a short-lived (120s) presigned R2 URL + ETag.
+    const memberToken = await sessionToken(MEMBER);
+    const memberRes = await orgApp.request(`/v1/pages/${page.id}`, {
+      headers: {
+        "x-page-proof": page.proof,
+        authorization: `Bearer ${memberToken}`,
+      },
+    });
+    expect(memberRes.status).toBe(302);
+    expect(memberRes.headers.get("cache-control")).toBe("private, no-store");
+    expect(memberRes.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(memberRes.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+    const etag = memberRes.headers.get("etag");
+    expect(etag).toBeTruthy();
+    const redirectUrl = memberRes.headers.get("location");
+    expect(redirectUrl).toBeTruthy();
+    expect(new URL(redirectUrl ?? "").searchParams.get("X-Amz-Expires")).toBe(
+      "120",
+    );
+    const fetched = await fakeFetch(redirectUrl ?? "");
+    expect(fetched.status).toBe(200);
+    expect(await fetched.text()).toBe("c2VhbGVkLW9yZw");
+
+    // 5. Instant revocation: removing member from org_users denies immediately with 403 (NOT 304)
+    //    even while presenting the still-valid JWT and cached ETag.
+    await database.db
+      .deleteFrom("org_users")
+      .where("org_id", "=", ORG_ID)
+      .where("user_id", "=", MEMBER)
+      .execute();
+
+    const revokedRes = await orgApp.request(`/v1/pages/${page.id}`, {
+      headers: {
+        "x-page-proof": page.proof,
+        authorization: `Bearer ${memberToken}`,
+        ...(etag ? { "if-none-match": etag } : {}),
+      },
+    });
+    expect(revokedRes.status).toBe(403);
+    expect(await revokedRes.json()).toMatchObject({
+      error: { code: "org_access_denied" },
+    });
+
+    // 6. Chunked R2 org-only page: proof-first gate on /assets/:assetId + 120s presign TTL.
+    const r2Page = link();
+    const manifestBytes = new TextEncoder().encode("c2VhbGVkLW1hbmlmZXN0");
+    const assetBytes = new Uint8Array(256).fill(3);
+    const startRes = await hostReq(`/v1/pages/${r2Page.id}/uploads`, "POST", {
+      viewerCheck: r2Page.check,
+      accessLevel: "org",
+      orgId: ORG_ID,
+      title: "Secret R2 Title",
+      sharedBy: "Arjun",
+      kind: "Report",
+      manifestSize: manifestBytes.byteLength,
+      assets: [{ id: "a0", size: assetBytes.byteLength }],
+    });
+    expect(startRes.status).toBe(200);
+    const uploadSession = (await startRes.json()) as {
+      revision: string;
+      manifest: { url: string; contentType: string };
+      assets: Array<{ id: string; url: string; contentType: string }>;
+    };
+    await fakeFetch(uploadSession.manifest.url, {
+      method: "PUT",
+      headers: {
+        "content-type": uploadSession.manifest.contentType,
+        "content-length": String(manifestBytes.byteLength),
+      },
+      body: manifestBytes,
+    });
+    const assetTarget = uploadSession.assets[0];
+    if (!assetTarget) throw new Error("expected asset target");
+    await fakeFetch(assetTarget.url, {
+      method: "PUT",
+      headers: {
+        "content-type": assetTarget.contentType,
+        "content-length": String(assetBytes.byteLength),
+      },
+      body: assetBytes,
+    });
+    expect(
+      (
+        await hostReq(
+          `/v1/pages/${r2Page.id}/uploads/${uploadSession.revision}/commit`,
+          "POST",
+        )
+      ).status,
+    ).toBe(200);
+
+    // Asset endpoint: wrong proof -> 404; valid proof without auth -> 401; active member -> 200 with 120s TTL.
+    expect(
+      (
+        await orgApp.request(`/v1/pages/${r2Page.id}/assets/a0`, {
+          headers: { "x-page-proof": link().proof },
+        })
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await orgApp.request(`/v1/pages/${r2Page.id}/assets/a0`, {
+          headers: { "x-page-proof": r2Page.proof },
+        })
+      ).status,
+    ).toBe(401);
+
+    const arjunToken = await sessionToken(ARJUN);
+    const assetRes = await orgApp.request(`/v1/pages/${r2Page.id}/assets/a0`, {
+      headers: {
+        "x-page-proof": r2Page.proof,
+        authorization: `Bearer ${arjunToken}`,
+      },
+    });
+    expect(assetRes.status).toBe(200);
+    expect(assetRes.headers.get("cache-control")).toBe("private, no-store");
+    const assetJson = (await assetRes.json()) as { url: string };
+    expect(new URL(assetJson.url).searchParams.get("X-Amz-Expires")).toBe(
+      "120",
+    );
+
+    const manifestUrlRes = await orgApp.request(`/v1/pages/${r2Page.id}`, {
+      headers: {
+        accept: "application/vnd.sikemux.page-url+json",
+        "x-page-proof": r2Page.proof,
+        authorization: `Bearer ${arjunToken}`,
+      },
+    });
+    expect(manifestUrlRes.status).toBe(200);
+    const manifestJson = (await manifestUrlRes.json()) as { url: string };
+    expect(new URL(manifestJson.url).searchParams.get("X-Amz-Expires")).toBe(
+      "120",
+    );
+
+    // Upload metadata stripped on org R2 page.
+    const r2Row = await database.db
+      .selectFrom("pages")
+      .select(["title", "shared_by", "kind", "access_level"])
+      .where("id", "=", r2Page.id)
+      .executeTakeFirstOrThrow();
+    expect(r2Row).toEqual({
+      title: null,
+      shared_by: null,
+      kind: null,
+      access_level: "org",
+    });
+  });
+
+  it("enforces 3-layer OG stripping on org-only pages and clears metadata on public -> org transition", async () => {
+    const ORG_ID = randomUUID();
+    await seedOrg(database.db, ORG_ID, "Acme Corp", [
+      { userId: ARJUN, role: "user" },
+    ]);
+    const previewApp = testApp(database, undefined, {
+      stash,
+      previews: {
+        template:
+          '<title>__TITLE__</title><meta name="og:description" content="__ABOUT__">',
+        drawer: {
+          picture: async () => Buffer.from("fake-png"),
+        } as unknown as NonNullable<
+          Parameters<typeof testApp>[2]
+        >["previews"] extends infer P
+          ? P extends { drawer: infer D }
+            ? D
+            : never
+          : never,
+      },
+    });
+    const previewHost = await registered(previewApp, ARJUN, "host");
+    const hostPut = (
+      page: ReturnType<typeof link>,
+      extraHeaders: Record<string, string>,
+    ) => {
+      const path = `/v1/pages/${page.id}`;
+      const bodyStr = "c2VhbGVk";
+      return previewApp.request(path, {
+        method: "PUT",
+        body: bodyStr,
+        headers: {
+          "content-type": "application/octet-stream",
+          "x-body-sha256": bodySha256(new TextEncoder().encode(bodyStr)),
+          "x-page-viewer-check": page.check,
+          authorization: hostAuthorization(previewHost, "PUT", path, bodyStr),
+          ...extraHeaders,
+        },
+      });
+    };
+
+    // Layer 2: PUT for org page strips title, shared_by, kind before storing in DB.
+    const orgPage = link();
+    expect(
+      (
+        await hostPut(orgPage, {
+          "x-page-access": "org",
+          "x-page-org-id": ORG_ID,
+          "x-page-title": "Confidential M&A Plan",
+          "x-page-shared-by": "Arjun",
+          "x-page-kind": "Deck",
+        })
+      ).status,
+    ).toBe(200);
+    const storedOrg = await database.db
+      .selectFrom("pages")
+      .select(["title", "shared_by", "kind", "access_level"])
+      .where("id", "=", orgPage.id)
+      .executeTakeFirstOrThrow();
+    expect(storedOrg).toEqual({
+      title: null,
+      shared_by: null,
+      kind: null,
+      access_level: "org",
+    });
+
+    // Layer 3: Even if DB somehow contains a title on a non-public row, preview routes return 404.
+    await database.db
+      .updateTable("pages")
+      .set({ title: "Leaked Title", shared_by: "Arjun", kind: "Deck" })
+      .where("id", "=", orgPage.id)
+      .execute();
+    expect(
+      (await previewApp.request(`/internal/shared-pages/${orgPage.id}`)).status,
+    ).toBe(404);
+    expect(
+      (
+        await previewApp.request(
+          `/internal/shared-pages/${orgPage.id}/preview.png`,
+        )
+      ).status,
+    ).toBe(404);
+
+    // Public page gets OG preview; switching public -> org via PATCH immediately strips DB fields & 404s preview.
+    const pubPage = link();
+    expect(
+      (
+        await hostPut(pubPage, {
+          "x-page-access": "public",
+          "x-page-org-id": ORG_ID,
+          "x-page-title": "Public Launch Notes",
+          "x-page-shared-by": "Arjun",
+          "x-page-kind": "Artifact",
+        })
+      ).status,
+    ).toBe(200);
+    const pubPreview = await previewApp.request(
+      `/internal/shared-pages/${pubPage.id}`,
+    );
+    expect(pubPreview.status).toBe(200);
+    expect(await pubPreview.text()).toContain("Public Launch Notes");
+
+    const arjunToken = await sessionToken(ARJUN);
+    const lockdown = await previewApp.request(
+      `/v1/pages/${pubPage.id}/access`,
+      {
+        method: "PATCH",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${arjunToken}`,
+        },
+        body: JSON.stringify({ accessLevel: "org", orgId: ORG_ID }),
+      },
+    );
+    expect(lockdown.status).toBe(200);
+    expect(await lockdown.json()).toMatchObject({
+      accessLevel: "org",
+      orgId: ORG_ID,
+    });
+    const afterLockdown = await database.db
+      .selectFrom("pages")
+      .select(["title", "shared_by", "kind"])
+      .where("id", "=", pubPage.id)
+      .executeTakeFirstOrThrow();
+    expect(afterLockdown).toEqual({
+      title: null,
+      shared_by: null,
+      kind: null,
+    });
+    expect(
+      (await previewApp.request(`/internal/shared-pages/${pubPage.id}`)).status,
+    ).toBe(404);
+  });
+
+  it("supports PATCH /v1/pages/:id/access scope switching, org-admin lockdown, and PageAccessExtension policy hooks", async () => {
+    const ORG_ID = randomUUID();
+    await seedOrg(database.db, ORG_ID, "Acme Corp", [
+      { userId: ARJUN, role: "user" },
+      { userId: ADMIN, role: "admin" },
+    ]);
+
+    // 1. MIT default: creator switches org <-> public, org admin locks down member's public page, outsider gets 404.
+    const page = link();
+    expect(
+      (
+        await asHost(`/v1/pages/${page.id}`, "PUT", {
+          body: "c2VhbGVk",
+          headers: {
+            "content-type": "application/octet-stream",
+            "x-page-viewer-check": page.check,
+            "x-page-access": "org",
+            "x-page-org-id": ORG_ID,
+          },
+        })
+      ).status,
+    ).toBe(200);
+
+    // Outsider cannot PATCH access (404).
+    const outsiderToken = await sessionToken(OUTSIDER);
+    expect(
+      (
+        await app.request(`/v1/pages/${page.id}/access`, {
+          method: "PATCH",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${outsiderToken}`,
+          },
+          body: JSON.stringify({ accessLevel: "public" }),
+        })
+      ).status,
+    ).toBe(404);
+
+    // Creator switches org -> public in place; link now opens without auth.
+    const arjunToken = await sessionToken(ARJUN);
+    const makePublic = await app.request(`/v1/pages/${page.id}/access`, {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${arjunToken}`,
+      },
+      body: JSON.stringify({ accessLevel: "public" }),
+    });
+    expect(makePublic.status).toBe(200);
+    expect(await makePublic.json()).toMatchObject({
+      accessLevel: "public",
+      orgId: ORG_ID,
+    });
+    expect((await view(page.id, page.proof)).status).toBe(200);
+
+    // Org admin locks down creator's public page back to org; unauth view returns 401 immediately.
+    const adminToken = await sessionToken(ADMIN);
+    const adminLock = await app.request(`/v1/pages/${page.id}/access`, {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({ accessLevel: "org" }),
+    });
+    expect(adminLock.status).toBe(200);
+    expect(await adminLock.json()).toMatchObject({
+      accessLevel: "org",
+      orgId: ORG_ID,
+    });
+    expect((await view(page.id, page.proof)).status).toBe(401);
+
+    // 2. PageAccessExtension seam: EE policy (allowPublicLinks: false + single-tenant auto-binding).
+    const eeExtension: ServerExtension = {
+      pageAccess: {
+        async authorizePublish(_db, input) {
+          if (input.requestedAccessLevel === "public") {
+            return {
+              allowed: false,
+              status: 403,
+              code: "public_links_disabled",
+              message: "Public links are disabled by organization policy.",
+            };
+          }
+          // Single-tenant OIDC auto-binding: default to org + ORG_ID when client omits headers.
+          return {
+            allowed: true,
+            accessLevel: "org",
+            orgId: input.orgId ?? ORG_ID,
+            projectId: input.projectId,
+          };
+        },
+        async authorizeChangeAccess(_db, input) {
+          if (input.nextAccessLevel === "public") {
+            return {
+              allowed: false,
+              status: 403,
+              code: "public_links_disabled",
+              message: "Public links are disabled by organization policy.",
+            };
+          }
+          return {
+            allowed: true,
+            accessLevel: input.nextAccessLevel,
+            orgId: input.nextOrgId ?? input.currentOrgId ?? ORG_ID,
+            projectId: input.nextProjectId ?? input.currentProjectId,
+          };
+        },
+      },
+    };
+    const eeApp = testApp(database, undefined, {
+      stash,
+      extension: eeExtension,
+    });
+    const eeHost = await registered(eeApp, ARJUN, "host");
+    const eePut = (
+      target: ReturnType<typeof link>,
+      extraHeaders: Record<string, string> = {},
+    ) => {
+      const path = `/v1/pages/${target.id}`;
+      const bodyStr = "c2VhbGVk";
+      return eeApp.request(path, {
+        method: "PUT",
+        body: bodyStr,
+        headers: {
+          "content-type": "application/octet-stream",
+          "x-body-sha256": bodySha256(new TextEncoder().encode(bodyStr)),
+          "x-page-viewer-check": target.check,
+          authorization: hostAuthorization(eeHost, "PUT", path, bodyStr),
+          ...extraHeaders,
+        },
+      });
+    };
+
+    // Omitting x-page-access / x-page-org-id auto-binds to org + ORG_ID on EE.
+    const autoPage = link();
+    const autoRes = await eePut(autoPage);
+    expect(autoRes.status).toBe(200);
+    expect(await autoRes.json()).toMatchObject({
+      accessLevel: "org",
+      orgId: ORG_ID,
+    });
+
+    // Explicitly requesting public on PUT is refused with 403 public_links_disabled.
+    const deniedPub = await eePut(link(), { "x-page-access": "public" });
+    expect(deniedPub.status).toBe(403);
+    expect(await deniedPub.json()).toMatchObject({
+      error: { code: "public_links_disabled" },
+    });
+
+    // Attempting PATCH to public is also refused with 403 public_links_disabled.
+    const deniedPatch = await eeApp.request(`/v1/pages/${autoPage.id}/access`, {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${arjunToken}`,
+      },
+      body: JSON.stringify({ accessLevel: "public" }),
+    });
+    expect(deniedPatch.status).toBe(403);
+    expect(await deniedPatch.json()).toMatchObject({
+      error: { code: "public_links_disabled" },
+    });
   });
 });

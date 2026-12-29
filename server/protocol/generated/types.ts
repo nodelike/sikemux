@@ -639,7 +639,11 @@ export type ErrorCode =
   | "reverify_required"
   | "address_proven"
   | "same_account"
-  | "device_pending_approval";
+  | "device_pending_approval"
+  | "org_sign_in_required"
+  | "org_access_denied"
+  | "public_links_disabled"
+  | "attached_page_not_public";
 export const errorCodeValues: readonly ErrorCode[] = [
   "bad_request",
   "unauthorized",
@@ -654,6 +658,10 @@ export const errorCodeValues: readonly ErrorCode[] = [
   "address_proven",
   "same_account",
   "device_pending_approval",
+  "org_sign_in_required",
+  "org_access_denied",
+  "public_links_disabled",
+  "attached_page_not_public",
 ];
 
 export interface ErrorDetail {
@@ -664,6 +672,14 @@ export interface ErrorDetail {
   requestId: string;
   /** Only with reverify_required: how recently the person must have proved their first factor. */
   reverifyWithinMinutes?: number;
+  /** Only with org_sign_in_required or org_access_denied (after viewer proof succeeds): safe org branding for the sign-in gate. */
+  org?: ErrorOrg;
+}
+
+/** Safe org branding returned on org-gated page auth errors after proof succeeds. */
+export interface ErrorOrg {
+  id: string;
+  name: string;
 }
 
 /** An account event's place in the log. Later events have larger ids. */
@@ -2550,6 +2566,21 @@ export const paddleEnvironmentValues: readonly PaddleEnvironment[] = [
   "production",
 ];
 
+/** Who may view a shared page holding its /p/<id>#<key> link. */
+export type PageAccessLevel = "public" | "org" | "project";
+export const pageAccessLevelValues: readonly PageAccessLevel[] = [
+  "public",
+  "org",
+  "project",
+];
+
+/** Changes who may open an existing shared page without changing its URL. */
+export interface PageAccessUpdate {
+  accessLevel: PageAccessLevel;
+  orgId?: string;
+  projectId?: string;
+}
+
 /** An opaque asset identifier inside a chunked shared page. */
 export type PageAssetId = string;
 
@@ -2570,6 +2601,9 @@ export interface PageShare {
   expiresAt: number;
   /** How many times a viewer has opened the page. */
   views: number;
+  accessLevel?: PageAccessLevel;
+  orgId?: string;
+  projectId?: string;
 }
 
 /** A shared page as it stands, and whether the host stopped it. */
@@ -2580,6 +2614,9 @@ export interface PageShareState {
   views: number;
   /** The host stopped sharing it. An expired page is not ended; its expiresAt is past. */
   ended: boolean;
+  accessLevel?: PageAccessLevel;
+  orgId?: string;
+  projectId?: string;
 }
 
 /** A chunked-AEAD asset to upload directly to R2 for a shared page. */
@@ -2615,6 +2652,9 @@ export interface PageUploadStartRequest {
   title?: string;
   sharedBy?: string;
   kind?: string;
+  accessLevel?: PageAccessLevel;
+  orgId?: string;
+  projectId?: string;
   /** Byte length of the sealed manifest text to upload directly to R2. */
   manifestSize: number;
   assets?: PageUploadAssetInput[];
@@ -4111,6 +4151,7 @@ export interface Definitions {
   DeviceRole: DeviceRole;
   ErrorCode: ErrorCode;
   ErrorDetail: ErrorDetail;
+  ErrorOrg: ErrorOrg;
   EventId: EventId;
   ExternalRequestAction: ExternalRequestAction;
   ExternalRequestCreate: ExternalRequestCreate;
@@ -4333,6 +4374,8 @@ export interface Definitions {
   OrgWrappedKey: OrgWrappedKey;
   PaddleCheckout: PaddleCheckout;
   PaddleEnvironment: PaddleEnvironment;
+  PageAccessLevel: PageAccessLevel;
+  PageAccessUpdate: PageAccessUpdate;
   PageAssetId: PageAssetId;
   PageAssetUrl: PageAssetUrl;
   PageId: PageId;

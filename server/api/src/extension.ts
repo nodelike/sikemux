@@ -2,6 +2,8 @@ import type {
   Account,
   Channel,
   DeviceRole,
+  ErrorCode,
+  PageAccessLevel,
   Platform,
   TeamAccess,
 } from "@sikemux/protocol";
@@ -140,6 +142,84 @@ export interface CloudStateScopeExtension {
   ) => Promise<void>;
 }
 
+export type { PageAccessLevel };
+
+export interface PageAccessPublishDecision {
+  allowed: boolean;
+  /** Resolved access level after applying org policy / single-tenant OIDC defaults. */
+  accessLevel?: PageAccessLevel;
+  /** Resolved org ID (e.g. auto-bound tenant org on self-hosted OIDC). */
+  orgId?: string | null;
+  /** Resolved project ID (optional). */
+  projectId?: string | null;
+  status?: 400 | 401 | 403;
+  code?: ErrorCode;
+  message?: string;
+}
+
+export interface PageAccessViewDecision {
+  allowed: boolean;
+  status?: 401 | 403;
+  code?: "org_sign_in_required" | "org_access_denied";
+  message?: string;
+  /** Safe org branding shown on the sign-in / access-denied gate (only after X-Page-Proof passes). */
+  org?: { id: string; name: string };
+}
+
+export interface PageAccessExtension {
+  /**
+   * Authorizes publishing (or updating) a shared page and resolves its effective access scope
+   * (enforcing org policy such as `allowPublicLinks`, `defaultLinkAccess`, and single-tenant
+   * OIDC org auto-binding).
+   */
+  authorizePublish?: (
+    db: Kysely<Tables> | Transaction<Tables>,
+    params: {
+      pageId: string;
+      userId: string;
+      accessLevel: PageAccessLevel;
+      /** Explicit access level sent by the client, or null when omitted. */
+      requestedAccessLevel: PageAccessLevel | null;
+      orgId: string | null;
+      projectId: string | null;
+      isUpdate: boolean;
+    },
+  ) => Promise<PageAccessPublishDecision>;
+  /**
+   * Authorizes viewing a non-public shared page after `X-Page-Proof` has been verified.
+   * Must enforce live membership (never trusting stale JWT claims).
+   */
+  authorizeView?: (
+    db: Kysely<Tables>,
+    params: {
+      pageId: string;
+      ownerUserId: string;
+      accessLevel: Exclude<PageAccessLevel, "public">;
+      orgId: string | null;
+      projectId: string | null;
+      viewerUserId: string | null;
+    },
+  ) => Promise<PageAccessViewDecision>;
+  /**
+   * Authorizes in-place access scope switching via `PATCH /v1/pages/:id/access`
+   * (creator/owner or org admin) and enforces org link-sharing policy.
+   */
+  authorizeChangeAccess?: (
+    db: Kysely<Tables> | Transaction<Tables>,
+    params: {
+      pageId: string;
+      actorUserId: string;
+      ownerUserId: string;
+      currentAccessLevel: PageAccessLevel;
+      currentOrgId: string | null;
+      currentProjectId: string | null;
+      nextAccessLevel: PageAccessLevel;
+      nextOrgId: string | null;
+      nextProjectId: string | null;
+    },
+  ) => Promise<PageAccessPublishDecision>;
+}
+
 /**
  * Additive composition seam for extensions built on top of the MIT solo server.
  * Every hook is optional and falls back to solo behavior when omitted.
@@ -154,6 +234,8 @@ export interface ServerExtension {
   extraCorsHeaders?: readonly string[];
   /** Optional Cloud State scope authorization and membership provider (e.g. EE project grants). */
   cloudStateScope?: CloudStateScopeExtension;
+  /** Optional shared-page access policy and live org-membership gate (e.g. EE org-only links). */
+  pageAccess?: PageAccessExtension;
   /** Mounted before the per-IP rate limiter (for external webhooks with their own limits). */
   registerPreLimitRoutes?: (app: Hono<Env>, services: Services) => void;
   /** Optional middleware hook mounted after CORS and before /v1 routes (e.g. license entitlement & seat-cap guards). */

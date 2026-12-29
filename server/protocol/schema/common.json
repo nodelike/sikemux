@@ -27,9 +27,23 @@
           "description": "Only with reverify_required: how recently the person must have proved their first factor.",
           "type": "integer",
           "minimum": 1
+        },
+        "org": {
+          "description": "Only with org_sign_in_required or org_access_denied (after viewer proof succeeds): safe org branding for the sign-in gate.",
+          "$ref": "#/$defs/ErrorOrg"
         }
       },
       "required": ["code", "message", "requestId"],
+      "additionalProperties": false
+    },
+    "ErrorOrg": {
+      "description": "Safe org branding returned on org-gated page auth errors after proof succeeds.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" }
+      },
+      "required": ["id", "name"],
       "additionalProperties": false
     },
     "ErrorCode": {
@@ -47,7 +61,11 @@
         "reverify_required",
         "address_proven",
         "same_account",
-        "device_pending_approval"
+        "device_pending_approval",
+        "org_sign_in_required",
+        "org_access_denied",
+        "public_links_disabled",
+        "attached_page_not_public"
       ]
     }
   }

@@ -2016,6 +2016,36 @@
       }
     },
     {
+      "method": "patch",
+      "path": "/v1/pages/{id}/access",
+      "operationId": "updatePageAccess",
+      "summary": "Switch an existing shared page's access scope (public, org, or project) in place without changing its URL.",
+      "auth": "sessionOrHost",
+      "request": "PageAccessUpdate",
+      "responses": {
+        "200": {
+          "description": "Access updated.",
+          "body": "PageShareState"
+        },
+        "400": {
+          "description": "The page id or access payload is invalid.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Org policy forbids this access level or the caller is not permitted.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "No live page with that id is manageable by this caller.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "Too many access updates in the last minute.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
       "method": "get",
       "path": "/v1/pages/{id}/state",
       "operationId": "getPageState",

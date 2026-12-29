@@ -669,8 +669,8 @@ export function requireRecentSignIn(): MiddlewareHandler<AuthEnv> {
  * signed `SikemuxHost` / `SikemuxDevice` request). Returns null when no `Authorization` header is
  * sent, and throws 401 when one is present but invalid.
  */
-export async function optionalIdentity(
-  c: Context<Env>,
+export async function optionalIdentity<E extends Env = Env>(
+  c: Context<E>,
   verifier: Verifier,
   db: Kysely<Tables>,
   replayStore?: SignatureReplayStore,
@@ -698,9 +698,10 @@ export async function optionalIdentity(
       "Authorization must be Bearer <token>, SikemuxHost, or SikemuxDevice.",
     );
   }
-  c.set(
+  const envCtx = c as unknown as Context<Env>;
+  envCtx.set(
     "log",
-    c.get("log").child({ userId: identity.userId, via: identity.via }),
+    envCtx.get("log").child({ userId: identity.userId, via: identity.via }),
   );
   reportAs(identity.userId);
   return identity;

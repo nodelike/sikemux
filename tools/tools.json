@@ -972,6 +972,11 @@
         },
         "shareId": {"type": "string", "minLength": 22, "maxLength": 22},
         "title": {"type": "string", "minLength": 1, "maxLength": 120},
+        "access": {
+          "description": "Who may view the link: 'org' (default on org projects and self-hosted servers) or 'public' (anyone with the link).",
+          "type": "string",
+          "enum": ["org", "public"]
+        },
         "stop": {"type": "boolean"}
       },
       "required": [],

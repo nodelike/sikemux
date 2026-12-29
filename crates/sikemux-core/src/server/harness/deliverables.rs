@@ -793,6 +793,9 @@ pub(crate) async fn share_deliverable(
                     told: params.told,
                     theme: String::new(),
                     share_id: params.share_id.clone(),
+                    access_level: None,
+                    org_id: None,
+                    project_id: None,
                 },
             )
             .await?;
@@ -888,6 +891,9 @@ pub(crate) async fn share_deliverable(
                                     told: params.told,
                                     theme: String::new(),
                                     share_id: None,
+                                    access_level: None,
+                                    org_id: None,
+                                    project_id: None,
                                 },
                             )
                             .await?;

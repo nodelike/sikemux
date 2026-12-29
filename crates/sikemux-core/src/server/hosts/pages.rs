@@ -51,6 +51,12 @@ pub(crate) struct SyncedShare {
     pub key: String,
     #[serde(default)]
     pub told: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -970,6 +976,9 @@ pub(crate) async fn sync_share_to_linked_hosts(
             id: link.id,
             key: link.key,
             told: link.told,
+            access_level: link.access_level,
+            org_id: link.org_id,
+            project_id: link.project_id,
         }),
     };
     let params = params_of::<asks::SyncPageShare>(&payload);
@@ -1014,6 +1023,9 @@ pub(super) async fn sync_share_here(core: &Arc<Core>, params: SyncPageShareParam
                 key: synced.key,
                 theme: String::new(),
                 told: synced.told,
+                access_level: synced.access_level,
+                org_id: synced.org_id,
+                project_id: synced.project_id,
             };
             let updated = blocking(move || {
                 index
@@ -1092,6 +1104,9 @@ pub(crate) async fn find_share_elsewhere(
                 key: synced.key,
                 theme: String::new(),
                 told: synced.told,
+                access_level: synced.access_level,
+                org_id: synced.org_id,
+                project_id: synced.project_id,
             });
             break;
         }
@@ -1121,6 +1136,9 @@ pub(super) async fn find_share_here(core: &Arc<Core>, params: FindPageShareParam
                     id: link.id,
                     key: link.key,
                     told: link.told,
+                    access_level: link.access_level,
+                    org_id: link.org_id,
+                    project_id: link.project_id,
                 }));
             }
             if let Some(stored) = index
@@ -1131,6 +1149,9 @@ pub(super) async fn find_share_here(core: &Arc<Core>, params: FindPageShareParam
                     id: stored.share_id,
                     key: stored.key,
                     told: stored.told,
+                    access_level: None,
+                    org_id: None,
+                    project_id: None,
                 }));
             }
             return Ok(None);
@@ -1149,6 +1170,9 @@ pub(super) async fn find_share_here(core: &Arc<Core>, params: FindPageShareParam
                     id: link.id,
                     key: link.key,
                     told: link.told,
+                    access_level: link.access_level,
+                    org_id: link.org_id,
+                    project_id: link.project_id,
                 }));
             }
             let key = format!("page:{page_id}");
@@ -1160,6 +1184,9 @@ pub(super) async fn find_share_here(core: &Arc<Core>, params: FindPageShareParam
                     id: stored.share_id,
                     key: stored.key,
                     told: stored.told,
+                    access_level: None,
+                    org_id: None,
+                    project_id: None,
                 }));
             }
         }
@@ -1175,6 +1202,9 @@ pub(super) async fn find_share_here(core: &Arc<Core>, params: FindPageShareParam
                     id: link.id,
                     key: link.key,
                     told: link.told,
+                    access_level: link.access_level,
+                    org_id: link.org_id,
+                    project_id: link.project_id,
                 }));
             }
         }
@@ -1278,6 +1308,9 @@ fn build_meta(
             id: link.id,
             key: link.key,
             told: link.told,
+            access_level: link.access_level,
+            org_id: link.org_id,
+            project_id: link.project_id,
         });
     PageMeta {
         id: id.to_owned(),
@@ -1457,6 +1490,9 @@ fn store_unpacked(core: &Core, meta: &PageMeta, notify_chief: bool) {
                 key: share.key.clone(),
                 theme: String::new(),
                 told: share.told,
+                access_level: share.access_level.clone(),
+                org_id: share.org_id.clone(),
+                project_id: share.project_id.clone(),
             };
             let _ = index.record_synced_share(&meta.id, &meta.agent, &meta.title, &link);
         }

@@ -6,15 +6,17 @@ export interface ShareLink {
 
 const ID = /^[A-Za-z0-9_-]{22}$/;
 const KEY = /^[A-Za-z0-9_-]{43}$/;
+const TRAILING_PUNCTUATION = /(?:[.,;:!?)>\]]|%3[Ee]|%5[Dd]|%29|%2[Cc]|%3[Bb]|%3[Aa]|%21|%3[Ff])+$/;
 
-function readLink(text: string, idIn: (url: URL) => string | undefined): ShareLink | null {
+function readLink(text: string, idIn: (url: URL) => string | undefined, trimTrailingPunctuation = false): ShareLink | null {
     let url: URL;
     try {
         url = new URL(text.trim());
     } catch {
         return null;
     }
-    const key = url.hash.slice(1);
+    let key = url.hash.slice(1);
+    if (trimTrailingPunctuation) key = key.replace(TRAILING_PUNCTUATION, "");
     const id = idIn(url);
     if (!id || !ID.test(id) || !KEY.test(key)) return null;
     return { id, key };
@@ -34,7 +36,7 @@ export function parseShareLink(text: string): ShareLink | null {
 
 /** Reads a shared page's link, `https://app.sikemux.com/p/<id>#<key>`. Anything else is null. */
 export function parsePageLink(text: string): ShareLink | null {
-    return readLink(text, (url) => /^\/p\/([^/]+)\/?$/.exec(url.pathname)?.[1]);
+    return readLink(text, (url) => /^\/p\/([^/]+)\/?$/.exec(url.pathname)?.[1], true);
 }
 
 /** The link an installed app opens a share from. */

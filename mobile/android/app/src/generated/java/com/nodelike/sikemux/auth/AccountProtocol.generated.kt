@@ -211,6 +211,10 @@ enum class ErrorCode(
     AddressProven("address_proven"),
     SameAccount("same_account"),
     DevicePendingApproval("device_pending_approval"),
+    OrgSignInRequired("org_sign_in_required"),
+    OrgAccessDenied("org_access_denied"),
+    PublicLinksDisabled("public_links_disabled"),
+    AttachedPageNotPublic("attached_page_not_public"),
 
     /** A value added after this build, which it cannot act on. */
     Unknown("unknown"),
@@ -243,6 +247,19 @@ data class ErrorDetail(
     val requestId: String,
     /** Only with reverify_required: how recently the person must have proved their first factor. */
     val reverifyWithinMinutes: Long? = null,
+    /**
+     * Only with org_sign_in_required or org_access_denied (after viewer proof succeeds): safe org branding for the
+     * sign-in gate.
+     */
+    val org: ErrorOrg? = null,
+)
+
+/** Safe org branding returned on org-gated page auth errors after proof succeeds. */
+@Immutable
+@Serializable
+data class ErrorOrg(
+    val id: String,
+    val name: String,
 )
 
 /** Whether to ask a new account's person if they already have an account. */

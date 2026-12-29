@@ -37,6 +37,7 @@ const DELIVERABLE_SHARES_VERSION: i64 = 6;
 const PROJECT_GROUPS_VERSION: i64 = 7;
 const ASSET_REF_ANCHORS_VERSION: i64 = 8;
 const DERIVED_FROM_VERSION: i64 = 9;
+const PAGE_SHARE_ACCESS_VERSION: i64 = 10;
 const WAL_SIZE_LIMIT: i64 = 8 * 1024 * 1024;
 const SWEEP_EVERY: Duration = Duration::from_secs(60 * 60);
 /// How many pages an agent's page_list gives.
@@ -335,6 +336,9 @@ pub(crate) struct Link {
     pub theme: String,
     /// Whether the page's title and the sharer's name go with it unsealed, for the link's preview.
     pub told: bool,
+    pub access_level: Option<String>,
+    pub org_id: Option<String>,
+    pub project_id: Option<String>,
 }
 
 /// A shared deliverable file or multi-item bundle recorded in the local pages index.
@@ -1846,7 +1850,8 @@ impl PageIndex {
             };
             let mut sql = format!(
                 "SELECT p.id, p.title, p.project, p.name, p.at, p.versions, p.group_pinned, p.call, p.settled,
-                    p.seen, s.id, s.key, s.problem, p.agent, p.from_teammate, p.versions, p.id, p.group_scope, p.asset_kind FROM (
+                    p.seen, s.id, s.key, s.problem, p.agent, p.from_teammate, p.versions, p.id, p.group_scope, p.asset_kind,
+                    s.access_level, s.org_id, s.project_id FROM (
                     SELECT *,
                         {scope_bare} AS group_scope,
                         COUNT(*) OVER version AS versions,
@@ -1937,7 +1942,7 @@ impl PageIndex {
                 (SELECT l.id FROM pages AS l
                  WHERE {scope_l} = {scope_p} AND l.title = p.title
                  ORDER BY l.at DESC, l.rowid DESC LIMIT 1),
-                NULL, p.asset_kind
+                NULL, p.asset_kind, s.access_level, s.org_id, s.project_id
              FROM pages AS p
              LEFT JOIN page_shares AS s
                  ON (s.scope, s.title) = ({scope_p}, p.title)
@@ -2104,7 +2109,7 @@ impl PageIndex {
 
     pub(crate) fn share_status(&self, id: &str) -> Result<Option<(Link, Option<String>)>, String> {
         let sql = format!(
-            "SELECT s.id, s.key, s.theme, s.told, s.problem FROM page_shares AS s
+            "SELECT s.id, s.key, s.theme, s.told, s.problem, s.access_level, s.org_id, s.project_id FROM page_shares AS s
              JOIN pages AS p ON (s.scope, s.title) = ({}, p.title)
              WHERE p.id = ?1",
             page_scope_sql("p")
@@ -2118,6 +2123,9 @@ impl PageIndex {
                             key: row.get(1)?,
                             theme: row.get(2)?,
                             told: row.get(3)?,
+                            access_level: row.get(5)?,
+                            org_id: row.get(6)?,
+                            project_id: row.get(7)?,
                         },
                         row.get(4)?,
                     ))
@@ -2131,7 +2139,7 @@ impl PageIndex {
         self.with(|connection| {
             connection
                 .query_row(
-                    "SELECT id, key, theme, told FROM page_shares WHERE id = ?1 LIMIT 1",
+                    "SELECT id, key, theme, told, access_level, org_id, project_id FROM page_shares WHERE id = ?1 LIMIT 1",
                     [share_id],
                     |row| {
                         Ok(Link {
@@ -2139,6 +2147,9 @@ impl PageIndex {
                             key: row.get(1)?,
                             theme: row.get(2)?,
                             told: row.get(3)?,
+                            access_level: row.get(4)?,
+                            org_id: row.get(5)?,
+                            project_id: row.get(6)?,
                         })
                     },
                 )
@@ -2149,7 +2160,7 @@ impl PageIndex {
 
     pub(crate) fn share_by_group(&self, agent: &str, title: &str) -> Result<Option<Link>, String> {
         let sql = format!(
-            "SELECT s.id, s.key, s.theme, s.told
+            "SELECT s.id, s.key, s.theme, s.told, s.access_level, s.org_id, s.project_id
              FROM page_shares AS s
              JOIN pages AS p ON (s.scope, s.title) = ({}, p.title)
              WHERE p.agent = ?1 AND p.title = ?2
@@ -2165,6 +2176,9 @@ impl PageIndex {
                         key: row.get(1)?,
                         theme: row.get(2)?,
                         told: row.get(3)?,
+                        access_level: row.get(4)?,
+                        org_id: row.get(5)?,
+                        project_id: row.get(6)?,
                     })
                 })
                 .optional()
@@ -2175,7 +2189,7 @@ impl PageIndex {
             let agent_scope = format!("agent:{agent}");
             connection
                 .query_row(
-                    "SELECT id, key, theme, told FROM page_shares WHERE scope = ?1 AND title = ?2",
+                    "SELECT id, key, theme, told, access_level, org_id, project_id FROM page_shares WHERE scope = ?1 AND title = ?2",
                     params![agent_scope, title],
                     |row| {
                         Ok(Link {
@@ -2183,6 +2197,9 @@ impl PageIndex {
                             key: row.get(1)?,
                             theme: row.get(2)?,
                             told: row.get(3)?,
+                            access_level: row.get(4)?,
+                            org_id: row.get(5)?,
+                            project_id: row.get(6)?,
                         })
                     },
                 )
@@ -2231,7 +2248,7 @@ impl PageIndex {
         self.with(|connection| {
             connection
                 .query_row(
-                    "SELECT id, key, theme, told FROM page_shares WHERE scope = ?1 AND title = ?2 LIMIT 1",
+                    "SELECT id, key, theme, told, access_level, org_id, project_id FROM page_shares WHERE scope = ?1 AND title = ?2 LIMIT 1",
                     params![scope, title],
                     |row| {
                         Ok(Link {
@@ -2239,6 +2256,9 @@ impl PageIndex {
                             key: row.get(1)?,
                             theme: row.get(2)?,
                             told: row.get(3)?,
+                            access_level: row.get(4)?,
+                            org_id: row.get(5)?,
+                            project_id: row.get(6)?,
                         })
                     },
                 )
@@ -2300,7 +2320,7 @@ impl PageIndex {
             "SELECT (SELECT p.id FROM pages AS p
                      WHERE {} = s.scope AND p.title = s.title
                      ORDER BY p.at DESC, p.rowid DESC LIMIT 1) AS latest_id,
-                    s.id, s.key, s.theme, s.told
+                    s.id, s.key, s.theme, s.told, s.access_level, s.org_id, s.project_id
              FROM page_shares AS s",
             page_scope_sql("p")
         );
@@ -2316,6 +2336,9 @@ impl PageIndex {
                         key: row.get(2)?,
                         theme: row.get(3)?,
                         told: row.get(4)?,
+                        access_level: row.get(5)?,
+                        org_id: row.get(6)?,
+                        project_id: row.get(7)?,
                     };
                     Ok(latest_id.map(|id| (id, link)))
                 })
@@ -2367,10 +2390,23 @@ impl PageIndex {
                 params![link.id, scope, title],
             )
             .map_err(|error| error.to_string())?;
+            let anyone = link.access_level.as_deref().unwrap_or("public") == "public";
             tx.execute(
-                "INSERT INTO page_shares (scope, title, id, key, anyone, expires, theme, behind, problem, told)
-                 VALUES (?1, ?2, ?3, ?4, 1, 0, ?5, ?6, NULL, ?7)",
-                params![scope, title, link.id, link.key, link.theme, behind, link.told],
+                "INSERT INTO page_shares (scope, title, id, key, anyone, expires, theme, behind, problem, told, access_level, org_id, project_id)
+                 VALUES (?1, ?2, ?3, ?4, ?8, 0, ?5, ?6, NULL, ?7, ?9, ?10, ?11)",
+                params![
+                    scope,
+                    title,
+                    link.id,
+                    link.key,
+                    link.theme,
+                    behind,
+                    link.told,
+                    anyone,
+                    link.access_level,
+                    link.org_id,
+                    link.project_id,
+                ],
             )
             .map_err(|error| error.to_string())?;
             tx.execute(
@@ -2431,9 +2467,10 @@ impl PageIndex {
                 [&link.id],
             )
             .map_err(|error| error.to_string())?;
+            let anyone = link.access_level.as_deref().unwrap_or("public") == "public";
             tx.execute(
-                "INSERT INTO page_shares (scope, title, id, key, anyone, expires, theme, behind, problem, told)
-                 VALUES (?1, ?2, ?3, ?4, 1, 0, ?5, 0, NULL, ?6)
+                "INSERT INTO page_shares (scope, title, id, key, anyone, expires, theme, behind, problem, told, access_level, org_id, project_id)
+                 VALUES (?1, ?2, ?3, ?4, ?7, 0, ?5, 0, NULL, ?6, ?8, ?9, ?10)
                  ON CONFLICT(scope, title) DO UPDATE SET
                      id = excluded.id,
                      key = excluded.key,
@@ -2441,6 +2478,9 @@ impl PageIndex {
                      expires = excluded.expires,
                      theme = excluded.theme,
                      told = excluded.told,
+                     access_level = excluded.access_level,
+                     org_id = excluded.org_id,
+                     project_id = excluded.project_id,
                      behind = 0,
                      problem = NULL",
                 params![
@@ -2450,6 +2490,10 @@ impl PageIndex {
                     link.key,
                     link.theme,
                     link.told,
+                    anyone,
+                    link.access_level,
+                    link.org_id,
+                    link.project_id,
                 ],
             )
             .map_err(|error| error.to_string())?;
@@ -2560,8 +2604,8 @@ impl PageIndex {
             page_scope_sql("p")
         );
         let upsert_sql = format!(
-            "INSERT INTO page_shares (scope, title, id, key, anyone, expires, theme, behind, problem, told)
-             SELECT {}, p.title, ?2, ?3, ?4, ?5, ?6, 0, NULL, ?8 FROM pages AS p WHERE p.id = ?1
+            "INSERT INTO page_shares (scope, title, id, key, anyone, expires, theme, behind, problem, told, access_level, org_id, project_id)
+             SELECT {}, p.title, ?2, ?3, ?4, ?5, ?6, 0, NULL, ?8, ?9, ?10, ?11 FROM pages AS p WHERE p.id = ?1
              ON CONFLICT(scope, title) DO UPDATE SET
                  id = excluded.id,
                  key = excluded.key,
@@ -2569,6 +2613,9 @@ impl PageIndex {
                  expires = excluded.expires,
                  theme = excluded.theme,
                  told = excluded.told,
+                 access_level = excluded.access_level,
+                 org_id = excluded.org_id,
+                 project_id = excluded.project_id,
                  behind = CASE
                      WHEN page_shares.id = excluded.id AND page_shares.behind = ?7 THEN 0
                      WHEN page_shares.id != excluded.id THEN 0
@@ -2600,17 +2647,21 @@ impl PageIndex {
                 [&link.id],
             )
             .map_err(|error| error.to_string())?;
+            let anyone = link.access_level.as_deref().unwrap_or("public") == "public";
             tx.execute(
                 &upsert_sql,
                 params![
                     id,
                     link.id,
                     link.key,
-                    true,
+                    anyone,
                     0_i64,
                     link.theme,
                     expected_behind.unwrap_or(0),
-                    link.told
+                    link.told,
+                    link.access_level,
+                    link.org_id,
+                    link.project_id,
                 ],
             )
             .map_err(|error| error.to_string())?;
@@ -2646,7 +2697,8 @@ impl PageIndex {
     /// The share `link_id` if it is still behind and not refused, with its newest page version.
     pub(crate) fn pending_for(&self, link_id: &str) -> Result<Option<PendingShare>, String> {
         let sql = format!(
-            "SELECT s.id, s.key, s.theme, s.behind, s.title, p.id, p.title, s.told
+            "SELECT s.id, s.key, s.theme, s.behind, s.title, p.id, p.title, s.told,
+                    s.access_level, s.org_id, s.project_id
              FROM page_shares AS s
              LEFT JOIN pages AS p
                  ON {} = s.scope AND p.title = s.title
@@ -2665,6 +2717,9 @@ impl PageIndex {
                             key: row.get(1)?,
                             theme: row.get(2)?,
                             told: row.get(7)?,
+                            access_level: row.get(8)?,
+                            org_id: row.get(9)?,
+                            project_id: row.get(10)?,
                         },
                         behind: row.get(3)?,
                         title: page_title.unwrap_or(row.get(4)?),
@@ -2919,8 +2974,10 @@ impl PageIndex {
                     let _ = insert.execute(params![id, title, at, now]);
                 }
             }
-            tx.execute_batch(&format!("PRAGMA user_version = {DERIVED_FROM_VERSION};"))
-                .map_err(|error| error.to_string())?;
+            tx.execute_batch(&format!(
+                "PRAGMA user_version = {PAGE_SHARE_ACCESS_VERSION};"
+            ))
+            .map_err(|error| error.to_string())?;
             tx.commit().map_err(|error| error.to_string())
         })
     }
@@ -2987,6 +3044,9 @@ fn open(path: &Path) -> Result<Connection, String> {
                     behind INTEGER NOT NULL DEFAULT 0,
                     problem TEXT,
                     told INTEGER NOT NULL DEFAULT 0,
+                    access_level TEXT,
+                    org_id TEXT,
+                    project_id TEXT,
                     PRIMARY KEY (scope, title)
                 );
                 CREATE INDEX IF NOT EXISTS page_shares_by_id ON page_shares(id);",
@@ -3001,15 +3061,16 @@ fn open(path: &Path) -> Result<Connection, String> {
         migrate_project_groups(&mut connection).map_err(failed)?;
         assets::migrate_asset_ref_anchors(&mut connection).map_err(failed)?;
         add_derived_from(&mut connection).map_err(failed)?;
+        add_page_share_access(&mut connection).map_err(failed)?;
         let next = if version == 1 {
-            DERIVED_FROM_VERSION
+            PAGE_SHARE_ACCESS_VERSION
         } else {
             SCHEMA_VERSION
         };
         connection
             .execute_batch(&format!("PRAGMA user_version = {next};"))
             .map_err(failed)?;
-    } else if version < DERIVED_FROM_VERSION {
+    } else if version < PAGE_SHARE_ACCESS_VERSION {
         if version < PINNED_VERSION {
             add_pinned(&mut connection).map_err(failed)?;
         }
@@ -3025,14 +3086,41 @@ fn open(path: &Path) -> Result<Connection, String> {
         if version < ASSET_REF_ANCHORS_VERSION {
             assets::migrate_asset_ref_anchors(&mut connection).map_err(failed)?;
         }
-        add_derived_from(&mut connection).map_err(failed)?;
+        if version < DERIVED_FROM_VERSION {
+            add_derived_from(&mut connection).map_err(failed)?;
+        }
+        add_page_share_access(&mut connection).map_err(failed)?;
         if version >= BACKFILLED_VERSION {
             connection
-                .execute_batch(&format!("PRAGMA user_version = {DERIVED_FROM_VERSION};"))
+                .execute_batch(&format!(
+                    "PRAGMA user_version = {PAGE_SHARE_ACCESS_VERSION};"
+                ))
                 .map_err(failed)?;
         }
     }
     Ok(connection)
+}
+
+fn add_page_share_access(connection: &mut Connection) -> rusqlite::Result<()> {
+    let has = |connection: &Connection| {
+        connection.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('page_shares') WHERE name = 'access_level'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+    };
+    if has(connection)? > 0 {
+        return Ok(());
+    }
+    let adding = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if has(&adding)? == 0 {
+        adding.execute_batch(
+            "ALTER TABLE page_shares ADD COLUMN access_level TEXT;
+             ALTER TABLE page_shares ADD COLUMN org_id TEXT;
+             ALTER TABLE page_shares ADD COLUMN project_id TEXT;",
+        )?;
+    }
+    adding.commit()
 }
 
 fn add_derived_from(connection: &mut Connection) -> rusqlite::Result<()> {
@@ -3263,7 +3351,7 @@ fn add_lifetimes(connection: &mut Connection) -> rusqlite::Result<()> {
 
 fn share_of_with(connection: &Connection, id: &str) -> Result<Option<Link>, String> {
     let sql = format!(
-        "SELECT s.id, s.key, s.theme, s.told FROM page_shares AS s
+        "SELECT s.id, s.key, s.theme, s.told, s.access_level, s.org_id, s.project_id FROM page_shares AS s
          JOIN pages AS p ON (s.scope, s.title) = ({}, p.title)
          WHERE p.id = ?1",
         page_scope_sql("p")
@@ -3275,6 +3363,9 @@ fn share_of_with(connection: &Connection, id: &str) -> Result<Option<Link>, Stri
                 key: row.get(1)?,
                 theme: row.get(2)?,
                 told: row.get(3)?,
+                access_level: row.get(4)?,
+                org_id: row.get(5)?,
+                project_id: row.get(6)?,
             })
         })
         .optional()
@@ -3298,12 +3389,21 @@ fn listed_row(row: &rusqlite::Row) -> rusqlite::Result<ListedPage> {
         pinned: row.get(6)?,
         life: PageLife::Kept,
         shared: match row.get::<_, Option<String>>(10)? {
-            Some(link) => Some(PageShare {
-                url: crate::server::share::page::url(&link, &row.get::<_, String>(11)?),
-                anyone: true,
-                expires_at: 0,
-                problem: row.get(12)?,
-            }),
+            Some(link) => {
+                let access_level: Option<String> = row.get(19)?;
+                let org_id: Option<String> = row.get(20)?;
+                let project_id: Option<String> = row.get(21)?;
+                let anyone = access_level.as_deref().unwrap_or("public") == "public";
+                Some(PageShare {
+                    url: crate::server::share::page::url(&link, &row.get::<_, String>(11)?),
+                    anyone,
+                    expires_at: 0,
+                    problem: row.get(12)?,
+                    access_level,
+                    org_id,
+                    project_id,
+                })
+            }
             None => None,
         },
         from_teammate,

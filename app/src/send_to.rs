@@ -1032,6 +1032,9 @@ impl Workbench {
             told: true,
             theme: String::new(),
             share_id: None,
+            access_level: None,
+            org_id: None,
+            project_id: None,
         });
         self.set_link_work(Some(LinkWork::Making), cx);
         let id = id.to_owned();

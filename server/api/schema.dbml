@@ -874,10 +874,15 @@ Table pages {
   title text [note: '(char_length(title) >= 1) AND (char_length(title) <= 200)']
   shared_by text [note: '(char_length(shared_by) >= 1) AND (char_length(shared_by) <= 80)']
   kind text [note: '(char_length(kind) >= 1) AND (char_length(kind) <= 40)']
+  access_level text [not null, default: 'public', note: 'access_level = ANY (ARRAY[\'public\', \'org\', \'project\'])']
+  org_id text
+  project_id text
 
   indexes {
     expires_at [name: 'pages_expiry']
     user_id [name: 'pages_live', note: 'where (ended_at IS NULL)']
+    (org_id, created_at) [name: 'pages_live_org_idx', note: 'created_at desc; where ((ended_at IS NULL) AND (org_id IS NOT NULL))']
+    (org_id, project_id, created_at) [name: 'pages_live_project_idx', note: 'created_at desc; where ((ended_at IS NULL) AND (project_id IS NOT NULL))']
   }
 }
 
@@ -943,6 +948,9 @@ Table page_uploads {
   expires_at timestamptz [not null]
   created_at timestamptz [not null, default: `now()`]
   kind text [note: '(char_length(kind) >= 1) AND (char_length(kind) <= 40)']
+  access_level text [not null, default: 'public', note: 'access_level = ANY (ARRAY[\'public\', \'org\', \'project\'])']
+  org_id text
+  project_id text
 
   indexes {
     expires_at [name: 'page_uploads_expiry']

@@ -255,6 +255,9 @@ fn promoted_artifacts_never_auto_expire_after_sixty_days() {
                 key: "share-key".into(),
                 theme: String::new(),
                 told: true,
+                access_level: None,
+                org_id: None,
+                project_id: None,
             },
             None,
         )
@@ -323,6 +326,9 @@ fn cross_agent_same_project_versions_group_pin_share_and_migrate_cleanly() {
                 key: "k1".into(),
                 theme: String::new(),
                 told: true,
+                access_level: None,
+                org_id: None,
+                project_id: None,
             },
             None,
         )

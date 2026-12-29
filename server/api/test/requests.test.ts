@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -793,5 +793,56 @@ describe("external magic approval links (/v1/requests)", () => {
       .where("revoked_at", "is", null)
       .execute();
     expect(activeInChain).toHaveLength(0);
+  });
+
+  it("rejects attaching non-public org-only pages to external /r/ requests", async () => {
+    const orgId = randomUUID();
+    await database.db
+      .insertInto("orgs")
+      .values({
+        id: orgId,
+        name: "Acme Corp",
+        created_by: ARJUN,
+      })
+      .execute();
+    await database.db
+      .insertInto("org_users")
+      .values({
+        org_id: orgId,
+        user_id: ARJUN,
+        role: "user",
+        invited_by: null,
+        owns: [],
+      })
+      .execute();
+
+    const orgPageId = randomBytes(16).toString("base64url");
+    const key = randomBytes(32);
+    const mac = createHmac("sha256", key)
+      .update(`sikemux-share-viewer|v1|${orgPageId}`)
+      .digest();
+    const check = createHash("sha256").update(mac).digest("hex");
+    const putOrgPage = await asHost(
+      host,
+      `/v1/pages/${orgPageId}`,
+      "PUT",
+      "c2VhbGVkLW9yZw",
+      {
+        "content-type": "application/octet-stream",
+        "x-page-viewer-check": check,
+        "x-page-access": "org",
+        "x-page-org-id": orgId,
+      },
+    );
+    expect(putOrgPage.status).toBe(200);
+
+    const rejected = await asHost(host, "/v1/requests", "POST", {
+      title: "External Vendor Review",
+      pageId: orgPageId,
+    });
+    expect(rejected.status).toBe(400);
+    expect(await rejected.json()).toMatchObject({
+      error: { code: "attached_page_not_public" },
+    });
   });
 });
