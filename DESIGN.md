@@ -36,7 +36,12 @@ made for other apps.
   pressed the old preview dims and the option titles and `Pick` go quiet, while `Open` and the
   reasons stay readable. The artifact's name shortens, then its pill gives way to "is updating…",
   before the line wraps, and no banner goes on top. On a narrow desk the buttons go under the line.
-  Lists say the same line in place of the asker, and no count, dot or bell counts the ask.
+  No count, dot or bell counts the ask.
+- An ask's row over the composer, in Asks and under the bell never changes shape while it is being
+  updated: same height, asker and words. The dots take the bell's place, or stand before `updating`
+  in a row with no bell. `updating` goes at the end before the time, with the agent's pill after it
+  when that agent is not the asker. In a tight row the words shorten, then the pill leaves, then
+  `updating`; the row never takes a second line.
 - One dimmer, `theme::scrim()`, lies over the window. A dialog opened over another takes its
   place, and closing it brings the first one back; the window never darkens twice.
 - The top bar is 36 tall: the window buttons, back and forward, open space that drags the window,

@@ -2,7 +2,7 @@ use gpui_kit::{
     point, size, AvailableSpace, Bounds, Element, ElementId, GlobalElementId, InspectorElementId,
     LayoutId, Pixels, Style,
 };
-use sikemux_view::calls::{CallUpdateState, CallUpdating};
+use sikemux_view::calls::{CallAsker, CallUpdateState, CallUpdating};
 
 use super::*;
 
@@ -10,6 +10,8 @@ const LINE: f32 = 22.;
 const GAP: f32 = 6.;
 /// The least an artifact's pill reads at; with less room it leaves the line.
 const PILL_LEAST: f32 = 72.;
+/// What an ask's words keep in a list row while the [`tail`] beside them gives way.
+pub(super) const WORDS_ROOM: f32 = 160.;
 const JUST_NOW_MS: u64 = 60_000;
 /// How far a preview or an option dims while a new version of it is on its way.
 pub(super) const STALE: f32 = 0.45;
@@ -38,38 +40,14 @@ pub(super) fn status(
         .whitespace_nowrap()
         .text_size(theme::ui_text(12.5))
         .text_color(t.text_secondary);
-    let words = |words: &'static str| {
-        div()
-            .h(px(LINE))
-            .flex()
-            .flex_none()
-            .items_center()
-            .child(words)
-    };
-    let agent = div()
-        .h(px(LINE))
-        .flex()
-        .flex_none()
-        .items_center()
-        .child(agent);
+    let agent = part(agent);
     match updating.state {
-        CallUpdateState::Replied => Some(line.child(agent).child(words(t!("has your reply")))),
+        CallUpdateState::Replied => Some(line.child(agent).child(part(t!("has your reply")))),
         CallUpdateState::Updating => {
-            let dots =
-                div()
-                    .h(px(LINE))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .child(ui::state_mark::twinkle(
-                        SharedString::from(format!("call-updating-{}", call.id)),
-                        t.live,
-                        1.,
-                    ));
-            let line = line.child(dots).child(agent);
+            let line = line.child(part(dots(&call.id, t))).child(agent);
             Some(match artifact(call, updating, dismiss, face, bench, cx) {
                 Some(artifact) => line.child(Updates {
-                    words: words(t!("is updating")).into_any_element(),
+                    words: part(t!("is updating")).into_any_element(),
                     artifact: div()
                         .w_full()
                         .h(px(LINE))
@@ -77,18 +55,77 @@ pub(super) fn status(
                         .items_center()
                         .child(artifact)
                         .into_any_element(),
-                    alone: words(t!("is updating…")).into_any_element(),
+                    alone: part(t!("is updating…")).into_any_element(),
                 }),
-                None => line.child(words(t!("is updating this ask"))),
+                None => line.child(part(t!("is updating this ask"))),
             })
         }
         CallUpdateState::StoppedWithoutUpdate => Some(
             line.child(agent)
-                .child(words(t!("stopped")))
-                .child(words(t!(", no new version")).ml(px(-GAP))),
+                .child(part(t!("stopped")))
+                .child(part(t!(", no new version")).ml(px(-GAP))),
         ),
         CallUpdateState::Updated | CallUpdateState::Unknown => None,
     }
+}
+
+/// What a list row adds before its time while `call` is being updated: `updating`, after the dots
+/// where the row has no bell for them to replace, and the agent at it when that is not the asker.
+/// With less room its parts leave from the last one back, so the row keeps one line.
+pub(super) fn tail(
+    call: &PersonCall,
+    dotted: bool,
+    pill: impl FnOnce(&CallAsker) -> Option<AnyElement>,
+    t: &Tokens,
+) -> Option<gpui_kit::Div> {
+    let agent = &call.updating.as_ref().filter(|_| call.is_updating())?.agent;
+    let other = agent.agent_id != call.asker.agent_id;
+    Some(
+        div()
+            .flex_shrink(100.)
+            .min_w_0()
+            .h(px(LINE))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_end()
+            .gap_x(px(GAP))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_size(theme::ui_text(12.))
+            .text_color(t.text_secondary)
+            .children(dotted.then(|| part(dots(&call.id, t))))
+            .child(part(t!("updating")))
+            .children(other.then(|| pill(agent)).flatten().map(part)),
+    )
+}
+
+/// The dots in the room a row's bell takes, so nothing beside them moves.
+pub(super) fn bell_dots(key: &str, t: &Tokens) -> gpui_kit::Div {
+    div()
+        .w(px(12.))
+        .flex_none()
+        .flex()
+        .justify_center()
+        .child(div().flex_none().child(dots(key, t)))
+}
+
+fn dots(key: &str, t: &Tokens) -> AnyElement {
+    ui::state_mark::twinkle(
+        SharedString::from(format!("call-updating-{key}")),
+        t.live,
+        1.,
+    )
+}
+
+/// One piece of an updating line, as tall as the line so that a wrapped one is out of sight.
+fn part(piece: impl IntoElement) -> gpui_kit::Div {
+    div()
+        .h(px(LINE))
+        .flex()
+        .flex_none()
+        .items_center()
+        .child(piece)
 }
 
 /// The end of an updating line: `words` and the `artifact` they name in the room left, or
