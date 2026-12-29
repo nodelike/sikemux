@@ -280,9 +280,11 @@ fn workspace_item(workspace: Workspace, at: usize, chosen: bool) -> PopupMenuIte
             )
             .child(
                 div()
+                    .id(("switch-name", at))
                     .flex_1()
                     .min_w_0()
                     .truncate()
+                    .tooltip(ui::tooltip(workspace.name.clone()))
                     .child(workspace.name.clone()),
             )
             .when(workspace.lapsed, |row| {
@@ -291,7 +293,7 @@ fn workspace_item(workspace: Workspace, at: usize, chosen: bool) -> PopupMenuIte
             .children((workspace.offline.as_ref()).map(|server| {
                 crate::servers::offline_ring(&format!("switch-{}", workspace.name), server, cx)
             }))
-            .when(workspace.online > 0, |row| {
+            .when(workspace.offline.is_none() && workspace.online > 0, |row| {
                 row.child(
                     quiet_words(t!("{count} online", count = workspace.online), t)
                         .font_features(crate::theme::tabular()),

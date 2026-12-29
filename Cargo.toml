@@ -232,8 +232,9 @@ gpui-pre-wgpu = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6
 gpui-pre-windows = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
 gpui-pre-ztracing = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
 gpui-pre-ztracing-macro = { git = "https://github.com/sikemux/gpui", rev = "2ec20a35803ae6eca267e8e0b0930bcfb74b9dfb" }
-# GPUI Kit with section-scoped small menu icons, the pointing hand on every click, a find field that keeps
-# the first typed character, and toasts above dialogs; all its crates come from the one commit, so they share types.
+# GPUI Kit with section-scoped small menu icons, menu rows that shorten with an ellipsis, the pointing hand on every
+# click, a find field that keeps the first typed character, and toasts above dialogs; all its crates come from the one
+# commit, so they share types.
 gpui-base = { git = "https://github.com/sikemux/gpui-kit", rev = "41f7ffe6bbd061c3d733dc0a872626ae5b10101a" }
 gpui-component = { git = "https://github.com/sikemux/gpui-kit", rev = "41f7ffe6bbd061c3d733dc0a872626ae5b10101a" }
 gpui-component-macros = { git = "https://github.com/sikemux/gpui-kit", rev = "41f7ffe6bbd061c3d733dc0a872626ae5b10101a" }
