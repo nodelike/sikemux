@@ -265,6 +265,15 @@ impl RemoteMcpManager {
         names
     }
 
+    pub fn configured_connectors(&self) -> Vec<(String, String)> {
+        let state = self.state.read_locked();
+        state
+            .servers
+            .values()
+            .map(|server| (server.id.clone(), server.name.clone()))
+            .collect()
+    }
+
     pub fn listed(&self, disabled: &HashSet<String>) -> Vec<Listed> {
         let state = self.state.read_locked();
         let mut out = Vec::with_capacity(presets::PRESETS.len() + state.servers.len());

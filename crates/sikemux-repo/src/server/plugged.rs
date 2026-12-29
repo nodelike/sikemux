@@ -135,6 +135,11 @@ pub trait Plugins: Send + Sync {
     fn remote_names(&self) -> Vec<String> {
         Vec::new()
     }
+    /// Configured Remote MCP connectors as `(plugin_id, display_name)` pairs
+    /// (excludes unconfigured curated presets).
+    fn configured_remotes(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
     /// Whether `plugin` is handled by the Remote MCP connector engine.
     fn is_remote_mcp(&self, _plugin: &str) -> bool {
         false

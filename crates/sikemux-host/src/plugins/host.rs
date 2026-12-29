@@ -245,6 +245,10 @@ impl PluginHost {
         self.remote_mcp.known_names()
     }
 
+    pub fn configured_remotes(&self) -> Vec<(String, String)> {
+        self.remote_mcp.configured_connectors()
+    }
+
     pub fn is_remote_mcp(&self, id: &str) -> bool {
         self.remote_mcp.owns_plugin(id)
     }

@@ -249,6 +249,10 @@ fn resolve_connector(core: &Core, named: &str) -> Option<(String, String)> {
         })
 }
 
+fn blocked_by_external_chat(core: &Core, agent_id: &str) -> bool {
+    core.space().taint().external_chat(agent_id).is_some() || agent_id.starts_with("a2a-")
+}
+
 /// Emits an inline connector sign-in card when a connector tool call fails with missing or
 /// expired auth, reusing any open card already waiting on that connector.
 pub(crate) fn emit_connector_auth_card(
@@ -258,7 +262,15 @@ pub(crate) fn emit_connector_auth_card(
     tool_name: &str,
     failure: &PluginFailure,
 ) -> Option<Value> {
+    if blocked_by_external_chat(core, agent_id) {
+        return None;
+    }
     let (connector_id, connector_name) = resolve_connector(core, plugin_id)?;
+    if let Some(manifest) = super::plugins::manifest(core, &connector_id) {
+        if manifest.account_methods.is_empty() {
+            return None;
+        }
+    }
     if super::plugins::disabled(core).contains(&connector_id) {
         return None;
     }
@@ -291,6 +303,9 @@ pub(crate) fn emit_connectors_for_ask(
     texts: &[&str],
     why: &str,
 ) -> Option<(String, Vec<String>)> {
+    if blocked_by_external_chat(core, agent_id) {
+        return None;
+    }
     let detected = detect_connectors_needing_sign_in(core, texts);
     if detected.is_empty() {
         return None;
@@ -300,47 +315,64 @@ pub(crate) fn emit_connectors_for_ask(
     added_any.then_some((card_id, names))
 }
 
-/// Adds `wanted` connectors to `agent_id`'s open sign-in card (or opens a new card), preserving
-/// any existing waiting connectors/harnesses. Returns `(card_id, published_new_or_updated)`.
+/// Adds `wanted` connectors to `agent_id`'s open sign-in card in place (preserving its cardId),
+/// or opens a new card if none is open. Serialized so concurrent auth failures merge cleanly.
 fn upsert_connector_card(
     core: &Core,
     agent_id: &str,
     why: &str,
     wanted: Vec<(String, String)>,
 ) -> (String, bool) {
-    if let Some((existing, _)) = waiting(core, agent_id) {
-        let already_covered = wanted.iter().all(|(id, _)| {
-            existing
-                .connectors
-                .iter()
-                .any(|c| c.id == *id && c.state != SignInState::SignedIn)
-        });
-        if already_covered {
-            return (existing.id, false);
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|err| err.into_inner());
+
+    let mut existing_id: Option<String> = None;
+    let mut updated = false;
+    chief::change_lines(core, KEY, |update| {
+        let Some(mut card) = card_of(update) else {
+            return false;
+        };
+        if card.agent_id != agent_id || !card.open() {
+            return false;
         }
-        let mut connectors = existing.connectors;
-        for (id, name) in wanted {
-            if let Some(found) = connectors.iter_mut().find(|c| c.id == id) {
-                found.state = SignInState::Waiting;
+        if existing_id.is_none() {
+            existing_id = Some(card.id.clone());
+        }
+        if existing_id.as_deref() != Some(card.id.as_str()) {
+            return false;
+        }
+        let mut changed = false;
+        for (id, name) in &wanted {
+            if let Some(found) = card.connectors.iter_mut().find(|c| c.id == *id) {
+                if found.state == SignInState::SignedIn {
+                    found.state = SignInState::Waiting;
+                    changed = true;
+                }
             } else {
-                connectors.push(SignInConnector {
-                    id,
-                    name,
+                card.connectors.push(SignInConnector {
+                    id: id.clone(),
+                    name: name.clone(),
                     state: SignInState::Waiting,
                 });
+                changed = true;
             }
         }
-        let card = build_card(
-            core,
-            agent_id,
-            &existing.why,
-            connectors,
-            existing.harnesses,
-        );
-        let card_id = card.id.clone();
-        publish_card(core, agent_id, card);
-        return (card_id, true);
+        if !changed {
+            return false;
+        }
+        updated = true;
+        *update = sikemux_fold::update::sign_in_notice(card);
+        true
+    });
+
+    if let Some(card_id) = existing_id {
+        if updated {
+            core.note_activity(agent_id, Activity::NeedsYou);
+            tell(core);
+        }
+        return (card_id, updated);
     }
+
     let connectors = wanted
         .into_iter()
         .map(|(id, name)| SignInConnector {
@@ -414,6 +446,41 @@ fn tokenize_sentence(sentence: &str) -> Vec<Token> {
     tokens
 }
 
+fn alias_words(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if !ch.is_alphanumeric() {
+            continue;
+        }
+        let mut word = String::new();
+        for lower in ch.to_lowercase() {
+            word.push(lower);
+        }
+        while let Some(&next) = chars.peek() {
+            if next.is_alphanumeric() {
+                chars.next();
+                for lower in next.to_lowercase() {
+                    word.push(lower);
+                }
+            } else if next == '-' {
+                let mut look = chars.clone();
+                look.next();
+                if look.peek().is_some_and(|after| after.is_alphanumeric()) {
+                    chars.next();
+                    word.push('-');
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        words.push(word);
+    }
+    words
+}
+
 fn word_at(tokens: &[Token], index: usize) -> Option<&str> {
     match tokens.get(index)? {
         Token::Word(word) => Some(word.as_str()),
@@ -432,7 +499,7 @@ fn ends_with_words(tokens: &[Token], end: usize, expected: &[&str]) -> bool {
     end >= expected.len() && words_match(tokens, end - expected.len(), expected)
 }
 
-fn is_auth_noun(word: &str) -> bool {
+fn is_core_auth_noun(word: &str) -> bool {
     matches!(
         word,
         "sso"
@@ -447,7 +514,13 @@ fn is_auth_noun(word: &str) -> bool {
             | "oauth"
             | "sign-in"
             | "signin"
+            | "pat"
+            | "profile"
     )
+}
+
+fn is_auth_modifier(word: &str) -> bool {
+    matches!(word, "api" | "access" | "bot")
 }
 
 fn is_discussion_noun(word: &str) -> bool {
@@ -481,19 +554,91 @@ fn is_discussion_noun(word: &str) -> bool {
     )
 }
 
+fn is_hypothetical_or_design_sentence(tokens: &[Token]) -> bool {
+    const QUESTION_OPENERS: &[&[&str]] = &[
+        &["how", "should"],
+        &["what", "should"],
+        &["where", "should"],
+        &["when", "should"],
+        &["should", "we"],
+        &["should", "users"],
+        &["should", "user"],
+        &["should", "customers"],
+        &["should", "customer"],
+        &["should", "the"],
+        &["should", "it"],
+        &["should", "an"],
+        &["should", "a"],
+        &["would", "you", "like", "us", "to"],
+        &["do", "we", "want"],
+    ];
+    if QUESTION_OPENERS
+        .iter()
+        .any(|opener| words_match(tokens, 0, opener))
+    {
+        return true;
+    }
+    if matches!(
+        word_at(tokens, 0),
+        Some("approve" | "review" | "merge" | "ship" | "draft" | "publish" | "land" | "open")
+    ) {
+        let mut ix = 1;
+        if matches!(
+            word_at(tokens, ix),
+            Some("the" | "this" | "our" | "a" | "an")
+        ) {
+            ix += 1;
+        }
+        if matches!(
+            word_at(tokens, ix),
+            Some(
+                "pr" | "pull"
+                    | "rfc"
+                    | "adr"
+                    | "spec"
+                    | "design"
+                    | "proposal"
+                    | "doc"
+                    | "docs"
+                    | "commit"
+                    | "patch"
+                    | "diff"
+            )
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn prev_words_contain(tokens: &[Token], before: usize, max_back: usize, words: &[&str]) -> bool {
+    let start = before.saturating_sub(max_back);
+    (start..before).any(|ix| word_at(tokens, ix).is_some_and(|w| words.contains(&w)))
+}
+
 fn alias_matches_auth_request(tokens: &[Token], start: usize, alias: &[&str]) -> bool {
     let end = start + alias.len();
-    let next_is_auth_noun = word_at(tokens, end).is_some_and(is_auth_noun);
+    let next_is_auth_noun = word_at(tokens, end).is_some_and(is_core_auth_noun)
+        || (word_at(tokens, end).is_some_and(is_auth_modifier)
+            && word_at(tokens, end + 1).is_some_and(is_core_auth_noun));
+
+    if start
+        .checked_sub(1)
+        .and_then(|ix| word_at(tokens, ix))
+        .is_some_and(|w| matches!(w, "when" | "whenever" | "if"))
+    {
+        return false;
+    }
 
     // 1. Check direct sign-in / re-auth / refresh imperative immediately before the alias.
     let mut pre = start;
-    let mut saw_expired_before = false;
+    let mut expired_ix: Option<usize> = None;
     for _ in 0..2 {
         let Some(prev) = pre.checked_sub(1).and_then(|ix| word_at(tokens, ix)) else {
             break;
         };
         if matches!(prev, "expired" | "stale") {
-            saw_expired_before = true;
+            expired_ix = Some(pre - 1);
             pre -= 1;
         } else if matches!(prev, "the" | "your" | "our" | "my") {
             pre -= 1;
@@ -501,6 +646,7 @@ fn alias_matches_auth_request(tokens: &[Token], start: usize, alias: &[&str]) ->
             break;
         }
     }
+    let saw_expired_before = expired_ix.is_some();
     const SIGN_IN_PREFIXES: &[&[&str]] = &[
         &["sign", "in", "to"],
         &["sign", "in", "into"],
@@ -508,11 +654,16 @@ fn alias_matches_auth_request(tokens: &[Token], start: usize, alias: &[&str]) ->
         &["sign", "back", "in", "into"],
         &["sign-in", "to"],
         &["signin", "to"],
+        &["re-sign", "in", "to"],
         &["log", "in", "to"],
         &["log", "in", "into"],
         &["log", "back", "in", "to"],
         &["login", "to"],
         &["log-in", "to"],
+        &["re-login", "to"],
+        &["re-login", "into"],
+        &["relogin", "to"],
+        &["relogin", "into"],
         &["reauth"],
         &["re-auth"],
         &["reauthenticate"],
@@ -520,11 +671,66 @@ fn alias_matches_auth_request(tokens: &[Token], start: usize, alias: &[&str]) ->
         &["authenticate", "to"],
         &["authenticate", "into"],
     ];
-    if SIGN_IN_PREFIXES
+    if let Some(prefix) = SIGN_IN_PREFIXES
         .iter()
-        .any(|prefix| ends_with_words(tokens, pre, prefix))
+        .find(|prefix| ends_with_words(tokens, pre, prefix))
     {
-        return true;
+        let mut before_prefix = pre - prefix.len();
+        if before_prefix
+            .checked_sub(1)
+            .and_then(|ix| word_at(tokens, ix))
+            .is_some_and(|w| matches!(w, "to" | "for"))
+        {
+            before_prefix -= 1;
+        }
+        let non_live_subject = before_prefix
+            .checked_sub(1)
+            .and_then(|ix| word_at(tokens, ix))
+            .is_some_and(|w| {
+                matches!(
+                    w,
+                    "users"
+                        | "user"
+                        | "customers"
+                        | "customer"
+                        | "members"
+                        | "member"
+                        | "clients"
+                        | "client"
+                        | "employees"
+                        | "people"
+                        | "someone"
+                        | "anyone"
+                        | "agents"
+                        | "bots"
+                        | "they"
+                        | "them"
+                        | "button"
+                        | "link"
+                        | "modal"
+                        | "screen"
+                        | "page"
+                        | "dialog"
+                        | "prompt"
+                        | "banner"
+                        | "card"
+                        | "flow"
+                        | "option"
+                        | "step"
+                        | "ability"
+                        | "way"
+                        | "widget"
+                        | "form"
+                        | "icon"
+                        | "avoid"
+                        | "never"
+                        | "dont"
+                        | "not"
+                )
+            });
+        if !non_live_subject {
+            return true;
+        }
     }
     if ends_with_words(tokens, pre, &["reconnect"])
         && matches!(
@@ -554,22 +760,82 @@ fn alias_matches_auth_request(tokens: &[Token], start: usize, alias: &[&str]) ->
     {
         return true;
     }
-    if saw_expired_before
-        && next_is_auth_noun
-        && !word_at(tokens, end + 1).is_some_and(is_discussion_noun)
-    {
-        return true;
+    if let Some(exp_pos) = expired_ix {
+        if next_is_auth_noun && !word_at(tokens, end + 1).is_some_and(is_discussion_noun) {
+            let mut before_exp = exp_pos;
+            if before_exp
+                .checked_sub(1)
+                .and_then(|ix| word_at(tokens, ix))
+                .is_some_and(|w| matches!(w, "the" | "a" | "an"))
+            {
+                before_exp -= 1;
+            }
+            let live_expired_context = before_exp
+                .checked_sub(1)
+                .and_then(|ix| word_at(tokens, ix))
+                .is_none_or(|w| {
+                    matches!(
+                        w,
+                        "by" | "to"
+                            | "of"
+                            | "with"
+                            | "hit"
+                            | "have"
+                            | "has"
+                            | "had"
+                            | "got"
+                            | "from"
+                            | "your"
+                            | "our"
+                            | "my"
+                    )
+                });
+            if live_expired_context {
+                return true;
+            }
+        }
     }
 
     // 2. Check auth status/action immediately after the alias.
     if alias == ["aws"] && words_match(tokens, end, &["sso", "login"]) {
-        return true;
+        const AVOIDANCE: &[&str] = &[
+            "avoid",
+            "never",
+            "not",
+            "dont",
+            "stop",
+            "ban",
+            "block",
+            "forbid",
+            "prevent",
+            "without",
+            "skip",
+            "instead",
+            "replace",
+            "replacing",
+            "remove",
+            "removing",
+            "deprecate",
+        ];
+        if !prev_words_contain(tokens, start, 2, AVOIDANCE) {
+            return true;
+        }
     }
     let mut pos = end;
     let mut has_auth_noun = false;
-    for _ in 0..2 {
-        if word_at(tokens, pos).is_some_and(is_auth_noun) {
+    let mut last_auth_noun: Option<&str> = None;
+    for _ in 0..3 {
+        let Some(word) = word_at(tokens, pos) else {
+            break;
+        };
+        if is_core_auth_noun(word) {
             has_auth_noun = true;
+            last_auth_noun = Some(word);
+            pos += 1;
+        } else if is_auth_modifier(word)
+            && word_at(tokens, pos + 1)
+                .is_some_and(|next| is_core_auth_noun(next) || is_auth_modifier(next))
+        {
             pos += 1;
         } else {
             break;
@@ -581,12 +847,92 @@ fn alias_matches_auth_request(tokens: &[Token], start: usize, alias: &[&str]) ->
             Some("refresh" | "reauth" | "re-auth" | "reauthentication" | "re-authentication")
         )
     {
-        return true;
+        const FEATURE_MODIFIERS: &[&str] = &[
+            "automatic",
+            "auto",
+            "automated",
+            "background",
+            "silent",
+            "periodic",
+            "scheduled",
+            "proactive",
+            "rfc",
+            "spec",
+            "design",
+            "implement",
+            "implementing",
+            "add",
+            "adding",
+            "build",
+            "building",
+            "support",
+            "supporting",
+        ];
+        if !prev_words_contain(tokens, start, 2, FEATURE_MODIFIERS) {
+            return true;
+        }
     }
     let mut saw_paren = false;
     if matches!(tokens.get(pos), Some(Token::Paren)) {
         saw_paren = true;
         pos += 1;
+    } else if has_auth_noun {
+        if word_at(tokens, pos) == Some("for") {
+            let mut next = pos + 1;
+            if matches!(
+                word_at(tokens, next),
+                Some("the" | "profile" | "account" | "env" | "environment")
+            ) {
+                next += 1;
+            }
+            if word_at(tokens, next).is_some_and(|w| {
+                !matches!(
+                    w,
+                    "is" | "has"
+                        | "are"
+                        | "have"
+                        | "was"
+                        | "were"
+                        | "expired"
+                        | "needs"
+                        | "need"
+                        | "requires"
+                        | "require"
+                )
+            }) {
+                pos = next + 1;
+            }
+        } else if matches!(last_auth_noun, Some("profile" | "sso"))
+            && word_at(tokens, pos).is_some_and(|w| {
+                !matches!(
+                    w,
+                    "is" | "has"
+                        | "are"
+                        | "have"
+                        | "was"
+                        | "were"
+                        | "currently"
+                        | "still"
+                        | "expired"
+                        | "signed"
+                        | "logged"
+                        | "not"
+                        | "unauthenticated"
+                        | "refresh"
+                        | "needs"
+                        | "need"
+                        | "requires"
+                        | "require"
+                        | "and"
+                        | "or"
+                        | "so"
+                        | "but"
+                        | "to"
+                )
+            })
+        {
+            pos += 1;
+        }
     }
     let mut saw_copula = false;
     for _ in 0..2 {
@@ -603,14 +949,13 @@ fn alias_matches_auth_request(tokens: &[Token], start: usize, alias: &[&str]) ->
     if word_at(tokens, pos) == Some("expired") && (has_auth_noun || saw_copula || saw_paren) {
         return true;
     }
-    const EXPIRED_PREDICATES: &[&[&str]] = &[
+    const AUTH_PREDICATES: &[&[&str]] = &[
         &["signed", "out"],
         &["logged", "out"],
         &["not", "signed", "in"],
         &["not", "logged", "in"],
         &["not", "authenticated"],
         &["unauthenticated"],
-        &["refresh", "failed"],
         &["needs", "sign-in"],
         &["needs", "signin"],
         &["needs", "sign", "in"],
@@ -619,7 +964,6 @@ fn alias_matches_auth_request(tokens: &[Token], start: usize, alias: &[&str]) ->
         &["needs", "re-auth"],
         &["needs", "reauthentication"],
         &["needs", "re-authentication"],
-        &["needs", "refresh"],
         &["needs", "sso", "refresh"],
         &["needs", "auth", "refresh"],
         &["needs", "authentication"],
@@ -628,50 +972,90 @@ fn alias_matches_auth_request(tokens: &[Token], start: usize, alias: &[&str]) ->
         &["need", "sign", "in"],
         &["need", "reauth"],
         &["need", "re-auth"],
-        &["need", "refresh"],
+        &["need", "sso", "refresh"],
+        &["need", "auth", "refresh"],
         &["requires", "sign-in"],
         &["requires", "signin"],
         &["requires", "sign", "in"],
         &["requires", "reauth"],
         &["requires", "re-auth"],
-        &["requires", "refresh"],
+        &["requires", "sso", "refresh"],
+        &["requires", "auth", "refresh"],
         &["requires", "authentication"],
     ];
-    EXPIRED_PREDICATES
+    if AUTH_PREDICATES
         .iter()
         .any(|predicate| words_match(tokens, pos, predicate))
+    {
+        return true;
+    }
+    const REFRESH_PREDICATES: &[&[&str]] = &[
+        &["refresh", "failed"],
+        &["needs", "refresh"],
+        &["need", "refresh"],
+        &["requires", "refresh"],
+        &["require", "refresh"],
+    ];
+    has_auth_noun
+        && REFRESH_PREDICATES
+            .iter()
+            .any(|predicate| words_match(tokens, pos, predicate))
 }
 
-fn connector_aliases(id: &str, name: &str) -> Vec<Vec<String>> {
-    let mut raw = vec![name.to_lowercase()];
-    if let Some(short) = id
-        .strip_prefix("sikemux.")
-        .or_else(|| id.strip_prefix("mcp."))
-    {
-        let short_lower = short.to_lowercase();
-        if !raw.contains(&short_lower) {
-            raw.push(short_lower);
+fn connector_aliases(
+    id: &str,
+    name: &str,
+    reserved_builtin: &BTreeSet<Vec<String>>,
+) -> Vec<Vec<String>> {
+    let is_remote = id.starts_with("mcp.");
+    let mut out = Vec::new();
+    let mut push = |words: Vec<String>| {
+        if words.is_empty() || out.contains(&words) {
+            return;
+        }
+        if is_remote && reserved_builtin.contains(&words) {
+            return;
+        }
+        out.push(words);
+    };
+
+    push(alias_words(name));
+    if let Some(short) = id.strip_prefix("sikemux.") {
+        push(alias_words(short));
+    } else if let Some(short) = id.strip_prefix("mcp.") {
+        let ends_with_mcp = name
+            .trim_end()
+            .rsplit_once(char::is_whitespace)
+            .is_some_and(|(_, tail)| tail.eq_ignore_ascii_case("mcp"));
+        if !ends_with_mcp {
+            push(alias_words(short));
         }
     }
-    if id == "mcp.atlassian" || name.eq_ignore_ascii_case("atlassian") {
-        raw.push("jira".to_owned());
-        raw.push("confluence".to_owned());
+    if id == "mcp.atlassian"
+        || id.starts_with("mcp.atlassian:")
+        || name.eq_ignore_ascii_case("atlassian")
+    {
+        push(vec!["jira".to_owned()]);
+        push(vec!["confluence".to_owned()]);
     }
     if id == "sikemux.googleplay" {
-        raw.push("play console".to_owned());
-    }
-    let mut out = Vec::new();
-    for entry in raw {
-        let words: Vec<String> = entry
-            .split_whitespace()
-            .filter(|part| !part.is_empty())
-            .map(str::to_owned)
-            .collect();
-        if !words.is_empty() && !out.contains(&words) {
-            out.push(words);
-        }
+        push(vec!["play".to_owned(), "console".to_owned()]);
     }
     out
+}
+
+fn reserved_builtin_aliases(core: &Core) -> BTreeSet<Vec<String>> {
+    let empty = BTreeSet::new();
+    let mut reserved = BTreeSet::new();
+    for manifest in manifests(core) {
+        if manifest.account_methods.is_empty() {
+            continue;
+        }
+        for alias in connector_aliases(&manifest.id, &manifest.name, &empty) {
+            reserved.insert(alias);
+        }
+    }
+    reserved
 }
 
 fn sign_in_capable_connectors(core: &Core) -> Vec<(String, String)> {
@@ -687,11 +1071,9 @@ fn sign_in_capable_connectors(core: &Core) -> Vec<(String, String)> {
         }
     }
     if let Some(provided) = core.config().plugins {
-        for remote_name in provided.0.remote_names() {
-            if let Some((id, name)) = provided.0.remote_lookup(&remote_name) {
-                if !disabled.contains(&id) && seen.insert(id.clone()) {
-                    out.push((id, name));
-                }
+        for (id, name) in provided.0.configured_remotes() {
+            if !disabled.contains(&id) && seen.insert(id.clone()) {
+                out.push((id, name));
             }
         }
     }
@@ -712,28 +1094,49 @@ pub(crate) fn detect_connectors_needing_sign_in(
         .iter()
         .flat_map(|text| text.split(['\n', '.', '?', '!', ';']))
         .map(tokenize_sentence)
-        .filter(|tokens| !tokens.is_empty())
+        .filter(|tokens| !tokens.is_empty() && !is_hypothetical_or_design_sentence(tokens))
         .collect();
     if sentences.is_empty() {
         return Vec::new();
     }
-    let mut matched = Vec::new();
-    for (id, name) in candidates {
-        let aliases = connector_aliases(&id, &name);
-        let hit = aliases.iter().any(|alias| {
+    let reserved = reserved_builtin_aliases(core);
+    let mut hits: Vec<(usize, usize, usize, usize)> = Vec::new();
+    for (candidate_ix, (id, name)) in candidates.iter().enumerate() {
+        let is_remote = id.starts_with("mcp.");
+        let aliases = connector_aliases(id, name, &reserved);
+        for alias in &aliases {
             let alias_refs: Vec<&str> = alias.iter().map(String::as_str).collect();
-            sentences.iter().any(|tokens| {
-                (0..tokens.len()).any(|start| {
-                    words_match(tokens, start, &alias_refs)
-                        && alias_matches_auth_request(tokens, start, &alias_refs)
-                })
-            })
-        });
-        if hit {
-            matched.push((id, name));
+            for (sentence_ix, tokens) in sentences.iter().enumerate() {
+                for start in 0..tokens.len() {
+                    if !words_match(tokens, start, &alias_refs) {
+                        continue;
+                    }
+                    if !is_remote && word_at(tokens, start + alias_refs.len()) == Some("mcp") {
+                        continue;
+                    }
+                    if alias_matches_auth_request(tokens, start, &alias_refs) {
+                        hits.push((sentence_ix, start, alias_refs.len(), candidate_ix));
+                    }
+                }
+            }
         }
     }
-    matched
+    let mut winning_candidates = BTreeSet::new();
+    for &(sentence_ix, start, alias_len, candidate_ix) in &hits {
+        let dominated = hits
+            .iter()
+            .any(|&(other_sentence, other_start, other_len, _)| {
+                other_sentence == sentence_ix && other_start == start && other_len > alias_len
+            });
+        if !dominated {
+            winning_candidates.insert(candidate_ix);
+        }
+    }
+    candidates
+        .into_iter()
+        .enumerate()
+        .filter_map(|(ix, pair)| winning_candidates.contains(&ix).then_some(pair))
+        .collect()
 }
 
 /// Emits an inline harness install or sign-in card targeting `host` (`None` = local) for

@@ -123,6 +123,10 @@ impl Plugins for PluginHost {
         PluginHost::remote_names(self)
     }
 
+    fn configured_remotes(&self) -> Vec<(String, String)> {
+        PluginHost::configured_remotes(self)
+    }
+
     fn is_remote_mcp(&self, plugin: &str) -> bool {
         PluginHost::is_remote_mcp(self, plugin)
     }

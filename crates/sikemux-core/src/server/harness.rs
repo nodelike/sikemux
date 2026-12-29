@@ -915,7 +915,7 @@ async fn dispatch(
     if let Some(answered) = super::hosts::record::tool_write(core, &request).await {
         if let Some(guard) = matched_mandate.take() {
             match &answered {
-                Ok(val) if !is_pending_approval_envelope(val) => {
+                Ok(val) if !is_deferred_outcome_envelope(val) => {
                     guard.commit_auto(request.agent_id.as_deref());
                 }
                 _ => {
@@ -1462,7 +1462,7 @@ async fn dispatch(
                 .record_tab_url(agent_for_taint.as_deref(), tab_id, nav_url);
         }
         if let Some(guard) = matched_mandate.take() {
-            if !is_pending_approval_envelope(value) {
+            if !is_deferred_outcome_envelope(value) {
                 guard.commit_auto(agent_for_taint.as_deref());
             } else {
                 guard.release();
@@ -1489,16 +1489,18 @@ async fn dispatch(
             }
         }
     }
-    if outcome.is_ok() {
-        if let Some(agent_id) = agent_for_taint.as_deref() {
-            let key = super::advisor::budget_key_for_agent(core, agent_id);
-            let _ = core.harness().advisor.observe_tool_outcome(
-                &key,
-                &method_for_taint,
-                true,
-                None,
-                false,
-            );
+    if let Ok(value) = &outcome {
+        if !is_deferred_outcome_envelope(value) {
+            if let Some(agent_id) = agent_for_taint.as_deref() {
+                let key = super::advisor::budget_key_for_agent(core, agent_id);
+                let _ = core.harness().advisor.observe_tool_outcome(
+                    &key,
+                    &method_for_taint,
+                    true,
+                    None,
+                    false,
+                );
+            }
         }
     }
     outcome
@@ -2092,6 +2094,14 @@ fn is_pending_approval_envelope(value: &Value) -> bool {
     value.get("bundled").and_then(Value::as_bool) == Some(true)
 }
 
+fn is_needs_sign_in_envelope(value: &Value) -> bool {
+    value.get("needsSignIn").and_then(Value::as_bool) == Some(true)
+}
+
+fn is_deferred_outcome_envelope(value: &Value) -> bool {
+    is_pending_approval_envelope(value) || is_needs_sign_in_envelope(value)
+}
+
 fn is_local_browser_outcome(value: &Value) -> bool {
     value
         .get("url")
@@ -2170,7 +2180,7 @@ fn record_taint_with_tool(
         }
         "plugins.call" => {
             if plugin_tool.is_some_and(is_first_party_ops_plugin)
-                || outcome.is_some_and(is_pending_approval_envelope)
+                || outcome.is_some_and(is_deferred_outcome_envelope)
             {
                 return;
             }

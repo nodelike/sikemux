@@ -837,26 +837,28 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
             .to_owned();
         messages::group::note_person_ask_and_flush(core, &agent_id, summary).await;
     }
-    let auto_sign_in = if question.tab.is_none() && !simulator_named {
-        let mut texts: Vec<&str> = Vec::with_capacity(2 + question.choices.len() * 2);
-        if let Some(header) = question.header.as_deref() {
-            texts.push(header);
-        }
-        texts.push(&question.text);
-        for choice in &question.choices {
-            texts.push(&choice.label);
-            if let Some(detail) = choice.detail.as_deref() {
-                texts.push(detail);
+    let auto_sign_in =
+        if question.asks_person() && question.blocked && question.tab.is_none() && !simulator_named
+        {
+            let mut texts: Vec<&str> = Vec::with_capacity(2 + question.choices.len() * 2);
+            if let Some(header) = question.header.as_deref() {
+                texts.push(header);
             }
-        }
-        let why = question
-            .header
-            .as_deref()
-            .unwrap_or_else(|| question.text.lines().next().unwrap_or(&question.text));
-        super::sign_in_asks::emit_connectors_for_ask(core, &agent_id, &texts, why)
-    } else {
-        None
-    };
+            texts.push(&question.text);
+            for choice in &question.choices {
+                texts.push(&choice.label);
+                if let Some(detail) = choice.detail.as_deref() {
+                    texts.push(detail);
+                }
+            }
+            let why = question
+                .header
+                .as_deref()
+                .unwrap_or_else(|| question.text.lines().next().unwrap_or(&question.text));
+            super::sign_in_asks::emit_connectors_for_ask(core, &agent_id, &texts, why)
+        } else {
+            None
+        };
     let mut note = left_off(
         sent_note(&question),
         about_wanted.filter(|_| question.about.is_none()),
