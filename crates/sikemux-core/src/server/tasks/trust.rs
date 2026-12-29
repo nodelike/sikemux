@@ -7,6 +7,9 @@ use crate::server::changed::ChangedCore;
 use crate::server::chat_state::ChatParts;
 use crate::server::parts::Parts;
 use crate::server::workspace_state::WorkspaceParts;
+use std::net::IpAddr;
+
+pub(crate) const MAX_LOOPBACK_PORTS: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -16,15 +19,46 @@ pub(crate) struct TrustedTask {
     pub command: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TrustedLoopbackPort {
+    pub project: String,
+    pub port: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TrustGrant {
+    Command(TrustedTask),
+    LoopbackPorts { project: String, ports: Vec<u16> },
+    UncontainedOnce { execution_id: String },
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct TrustAsk {
     pub title: String,
     pub body: String,
     pub commands: Vec<TrustCommand>,
     pub confirm_label: String,
-    pub grant: TrustedTask,
+    pub grant: TrustGrant,
     /// When true, approval applies only to this single execution and is never persisted.
     pub one_shot: bool,
+}
+
+fn agent_label(core: &Core, agent_id: &str) -> String {
+    (core.names().name(agent_id)).map_or_else(|| "this agent".to_owned(), |name| format!("@{name}"))
+}
+
+fn project_label(core: &Core, main_project: &str) -> String {
+    core.workspaces()
+        .project_info(main_project)
+        .map(|project| project.name)
+        .or_else(|| {
+            Path::new(main_project)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| main_project.to_owned())
 }
 
 fn command_ask(
@@ -35,8 +69,7 @@ fn command_ask(
     label: &str,
     command: &str,
 ) -> TrustAsk {
-    let who = (core.names().name(agent_id))
-        .map_or_else(|| "this agent".to_owned(), |name| format!("@{name}"));
+    let who = agent_label(core, agent_id);
     TrustAsk {
         title: format!("Let {who} run this command?"),
         body: "The agent's chat asks before commands. Allowing one covers it in this project from now on.".into(),
@@ -45,11 +78,11 @@ fn command_ask(
             command: command.to_owned(),
         }],
         confirm_label: "Run command".into(),
-        grant: TrustedTask {
+        grant: TrustGrant::Command(TrustedTask {
             project: project.to_owned(),
             cwd: cwd.to_owned(),
             command: command.to_owned(),
-        },
+        }),
         one_shot: false,
     }
 }
@@ -63,8 +96,7 @@ fn policy_command_ask(
     command: &str,
     reason: &str,
 ) -> TrustAsk {
-    let who = (core.names().name(agent_id))
-        .map_or_else(|| "this agent".to_owned(), |name| format!("@{name}"));
+    let who = agent_label(core, agent_id);
     TrustAsk {
         title: format!("Approve command for {who}?"),
         body: format!("{reason} Explicit one-time approval is required to run it."),
@@ -73,13 +105,276 @@ fn policy_command_ask(
             command: command.to_owned(),
         }],
         confirm_label: "Run once".into(),
-        grant: TrustedTask {
+        grant: TrustGrant::Command(TrustedTask {
             project: project.to_owned(),
             cwd: cwd.to_owned(),
             command: command.to_owned(),
+        }),
+        one_shot: true,
+    }
+}
+
+fn saved_db_labels_for_ports(core: &Core, ports: &[u16]) -> HashMap<u16, String> {
+    let Some(data_dir) = core.config().data_dir.as_deref() else {
+        return HashMap::new();
+    };
+    let path = data_dir
+        .join("plugins")
+        .join("sikemux.database")
+        .join("profiles.json");
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+        return HashMap::new();
+    };
+    let Some(profiles) = parsed.get("profiles").and_then(Value::as_array) else {
+        return HashMap::new();
+    };
+    let mut labels = HashMap::new();
+    for profile in profiles {
+        let Some(engine) = profile.get("engine").and_then(Value::as_str) else {
+            continue;
+        };
+        let default_port = match engine {
+            "postgres" => 5432u16,
+            "mysql" => 3306u16,
+            _ => continue,
+        };
+        let Some(host) = profile.get("host").and_then(Value::as_str).map(str::trim) else {
+            continue;
+        };
+        let is_loopback = host.eq_ignore_ascii_case("localhost")
+            || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        if !is_loopback {
+            continue;
+        }
+        let port = profile
+            .get("port")
+            .and_then(Value::as_u64)
+            .and_then(|value| u16::try_from(value).ok())
+            .unwrap_or(default_port);
+        if !ports.contains(&port) {
+            continue;
+        }
+        let Some(name) = profile
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        else {
+            continue;
+        };
+        labels.entry(port).or_insert_with(|| name.to_owned());
+    }
+    labels
+}
+
+fn loopback_ports_ask(
+    core: &Core,
+    agent_id: &str,
+    main_project: &str,
+    task: &Definition,
+    ports: Vec<u16>,
+) -> TrustAsk {
+    let who = agent_label(core, agent_id);
+    let project_name = project_label(core, main_project);
+    let ports_text = ports
+        .iter()
+        .map(u16::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let db_labels = saved_db_labels_for_ports(core, &ports);
+    let targets = ports
+        .iter()
+        .map(|port| match db_labels.get(port) {
+            Some(label) => format!("localhost:{port} ({label})"),
+            None => format!("localhost:{port}"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    TrustAsk {
+        title: format!("Allow {who} in {project_name} to reach localhost:{ports_text}?"),
+        body: format!(
+            "Allows sandboxed processes in {project_name} to connect to {targets}. Saved for this project; the process stays inside the sandbox."
+        ),
+        commands: vec![TrustCommand {
+            label: task.label.clone(),
+            command: task.command.clone(),
+        }],
+        confirm_label: "Allow localhost".into(),
+        grant: TrustGrant::LoopbackPorts {
+            project: main_project.to_owned(),
+            ports,
+        },
+        one_shot: false,
+    }
+}
+
+fn uncontained_once_ask(
+    core: &Core,
+    agent_id: &str,
+    execution_id: &str,
+    task: &Definition,
+) -> TrustAsk {
+    let who = agent_label(core, agent_id);
+    TrustAsk {
+        title: format!("Let {who} run this command outside the sandbox?"),
+        body: "Runs outside the sandbox with your full local network and filesystem access (one-time approval, never saved).".into(),
+        commands: vec![
+            TrustCommand {
+                label: task.label.clone(),
+                command: task.command.clone(),
+            },
+            TrustCommand {
+                label: "Directory".into(),
+                command: task.cwd.to_string_lossy().into_owned(),
+            },
+        ],
+        confirm_label: "Run uncontained once".into(),
+        grant: TrustGrant::UncontainedOnce {
+            execution_id: execution_id.to_owned(),
         },
         one_shot: true,
     }
+}
+
+pub(crate) fn validate_loopback_ports_with_own_ports(
+    ports: &[u16],
+    own_ports: Option<&HashSet<u16>>,
+) -> Result<(), String> {
+    if ports.is_empty() || ports.len() > MAX_LOOPBACK_PORTS {
+        return Err(format!(
+            "loopbackPorts must contain between 1 and {MAX_LOOPBACK_PORTS} unique ports"
+        ));
+    }
+    if ports.iter().any(|&port| port == 0 || port == 53) {
+        return Err("loopbackPorts cannot include port 0 or DNS port 53".into());
+    }
+    let Some(core_ports) = own_ports else {
+        return Err(
+            "Cannot verify Sikemux internal ports right now; refusing loopbackPorts fail-closed"
+                .into(),
+        );
+    };
+    if let Some(&forbidden) = ports.iter().find(|port| core_ports.contains(port)) {
+        return Err(format!(
+            "Port {forbidden} belongs to Sikemux itself and cannot be opened via loopbackPorts"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates `loopbackPorts` and `uncontained` synchronously before creating a run or trust ask.
+pub(crate) fn validate_containment_request(
+    core: &Core,
+    cwd: &Path,
+    agent_id: Option<&str>,
+    loopback_ports: &[u16],
+    uncontained: bool,
+) -> Result<(), String> {
+    if !loopback_ports.is_empty() && uncontained {
+        return Err("Pass either loopbackPorts or uncontained, not both".into());
+    }
+    if loopback_ports.is_empty() && !uncontained {
+        return Ok(());
+    }
+    if !loopback_ports.is_empty() {
+        validate_loopback_ports_with_own_ports(loopback_ports, ports::own_ports().as_ref())?;
+    }
+    let Some(agent_id) = agent_id else {
+        return Ok(());
+    };
+    let org_policy = crate::server::yolo_policy::resolve_for_cwd(core, cwd)
+        .or_else(|| crate::server::yolo_policy::resolve_for_agent(core, agent_id))
+        .unwrap_or_default();
+    let taint = core.space().taint().state(agent_id);
+    let env_override = std::env::var("SIKEMUX_SANDBOX").ok();
+    let desired = crate::server::launching::desired_sandbox_mode(
+        &org_policy,
+        &taint,
+        env_override.as_deref(),
+    );
+
+    if !loopback_ports.is_empty() {
+        if taint.external_chat.is_some() {
+            return Err("External-chat tainted agents cannot request loopbackPorts".into());
+        }
+        if let Some(reason) = crate::server::launching::org_blocks_loopback_ports(&org_policy) {
+            return Err(reason.into());
+        }
+        if desired == Some(sikemux_sandbox::SandboxMode::ReadOnly) {
+            return Err("Read-only sandbox mode forbids loopbackPorts".into());
+        }
+    } else if uncontained {
+        if taint.external_chat.is_some() {
+            return Err("External-chat tainted agents cannot request uncontained launches".into());
+        }
+        if let Some(reason) = crate::server::launching::org_blocks_uncontained(&org_policy) {
+            return Err(reason.into());
+        }
+    }
+    Ok(())
+}
+
+/// Returns the trust ask needed for `loopbackPorts` or `uncontained: true`, if containment
+/// applies and human approval is still required.
+pub(super) fn containment_trust_for(
+    core: &Core,
+    project: &Path,
+    task: &Definition,
+    run: &Run,
+) -> Result<Option<TrustAsk>, String> {
+    validate_containment_request(
+        core,
+        &task.cwd,
+        run.agent_id.as_deref(),
+        &run.loopback_ports,
+        run.uncontained,
+    )?;
+    if run.loopback_ports.is_empty() && !run.uncontained {
+        return Ok(None);
+    }
+    let Some(agent_id) = run.agent_id.as_deref() else {
+        return Ok(None);
+    };
+    let org_policy = crate::server::yolo_policy::resolve_for_cwd(core, &task.cwd)
+        .or_else(|| crate::server::yolo_policy::resolve_for_agent(core, agent_id))
+        .unwrap_or_default();
+    let taint = core.space().taint().state(agent_id);
+    let env_override = std::env::var("SIKEMUX_SANDBOX").ok();
+    if crate::server::launching::desired_sandbox_mode(&org_policy, &taint, env_override.as_deref())
+        .is_none()
+    {
+        return Ok(None);
+    }
+
+    if !run.loopback_ports.is_empty() {
+        let main_project = main_project_root(core, project, &task.cwd);
+        let missing: Vec<u16> = run
+            .loopback_ports
+            .iter()
+            .copied()
+            .filter(|port| !core.tasks().trusts_loopback_port(&main_project, *port))
+            .collect();
+        if missing.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(loopback_ports_ask(
+            core,
+            agent_id,
+            &main_project,
+            task,
+            missing,
+        )));
+    }
+
+    Ok(Some(uncontained_once_ask(
+        core,
+        agent_id,
+        &run.execution_id,
+        task,
+    )))
 }
 
 /// The mode the agent runs in now; its chat knows of a change first.
@@ -267,25 +562,42 @@ pub(crate) fn answer_trust(
     trust: bool,
     answered_by: Option<String>,
 ) -> CoreResult<()> {
-    let asked = {
+    let (asked, save) = {
         let mut state = core.tasks().state.locked();
         let asked = state
             .asking
             .remove(id)
             .ok_or("Nothing waits on that answer any more")?;
-        if trust && asked.ask.one_shot {
-            state.one_shot_approved.insert(asked.id.clone());
-        }
-        asked
+        let save = if trust {
+            if asked.ask.one_shot {
+                state.one_shot_approved.insert(asked.id.clone());
+                if let TrustGrant::UncontainedOnce { ref execution_id } = asked.ask.grant {
+                    state.uncontained_once.insert(execution_id.clone());
+                }
+                None
+            } else {
+                core.tasks()
+                    .grant_locked(&mut state, asked.ask.grant.clone(), answered_by)
+            }
+        } else {
+            None
+        };
+        (asked, save)
     };
     if trust {
+        if let Some(save) = save {
+            save.write_blocking();
+        }
         if !asked.ask.one_shot {
-            core.tasks().grant(asked.ask.grant, answered_by);
             core.changed(What::ReadIn(Topic::Tasks, Some(&asked.project), None));
         }
     } else if let Some(execution_id) = &asked.execution_id {
-        core.harness()
-            .launch_failed(execution_id, "Command was not approved");
+        let reason = match &asked.ask.grant {
+            TrustGrant::Command(_) => "Command was not approved",
+            TrustGrant::LoopbackPorts { .. } => "Localhost port access was not approved",
+            TrustGrant::UncontainedOnce { .. } => "Uncontained launch was not approved",
+        };
+        core.harness().launch_failed(execution_id, reason);
     }
     core.harness().changed();
     Ok(())

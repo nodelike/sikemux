@@ -1130,6 +1130,8 @@ fn make_running_run(
         ready_when: None,
         launch_spec: None,
         error: None,
+        loopback_ports: Vec::new(),
+        uncontained: false,
     }
 }
 

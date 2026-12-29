@@ -1547,6 +1547,16 @@ async fn prepare_containment(
         return Ok((None, None, false));
     };
 
+    if let SpawnTarget::Task { request } = target {
+        if taint.external_chat.is_none() && org_blocks_uncontained(&org_policy).is_none() {
+            if core.tasks().take_uncontained_once(&request.execution_id) {
+                return Ok((None, None, false));
+            }
+        } else {
+            core.tasks().clear_uncontained_once(&request.execution_id);
+        }
+    }
+
     let workspace_loopback_allowed = mode == sikemux_sandbox::SandboxMode::WorkspaceWrite
         && taint.external_chat.is_none()
         && !project_dir.as_os_str().is_empty();
@@ -1760,6 +1770,35 @@ fn ensure_private_non_symlink_dir(path: &Path) -> Option<PathBuf> {
     }
 }
 
+pub(crate) fn org_blocks_loopback_ports(
+    org_policy: &sikemux_drivers::policy::OrgAutonomyPolicy,
+) -> Option<&'static str> {
+    if org_policy.egress_mode == sikemux_drivers::policy::EgressMode::Offline {
+        return Some("Offline organization policy forbids loopbackPorts");
+    }
+    if org_policy.effective_shell_risk_cap() == sikemux_drivers::policy::ShellRiskCap::ReadOnly {
+        return Some("Read-only organization shell risk policy forbids loopbackPorts");
+    }
+    None
+}
+
+pub(crate) fn org_blocks_uncontained(
+    org_policy: &sikemux_drivers::policy::OrgAutonomyPolicy,
+) -> Option<&'static str> {
+    if org_policy.egress_mode == sikemux_drivers::policy::EgressMode::Offline {
+        return Some("Offline organization policy forbids uncontained process launches");
+    }
+    if org_policy.enforce_fail_closed {
+        return Some("Fail-closed organization policy forbids uncontained process launches");
+    }
+    if org_policy.effective_shell_risk_cap() == sikemux_drivers::policy::ShellRiskCap::ReadOnly {
+        return Some(
+            "Read-only organization shell risk policy forbids uncontained process launches",
+        );
+    }
+    None
+}
+
 pub(crate) fn desired_sandbox_mode(
     org_policy: &sikemux_drivers::policy::OrgAutonomyPolicy,
     taint: &super::space::taint::TaintState,
@@ -1888,6 +1927,16 @@ fn workspace_loopback_ports_with_own_ports(
                 allowed.push(port);
             }
         }
+    }
+
+    // Merge host-owned per-project trusted loopback ports (from task-trust.json) through the same
+    // fail-closed filter.
+    let main_project = super::tasks::main_project_root(core, project_dir, cwd);
+    for port in core.tasks().trusted_loopback_ports(&main_project) {
+        if port == 0 || port == 53 || core_ports.contains(&port) {
+            continue;
+        }
+        allowed.push(port);
     }
 
     allowed.sort_unstable();
