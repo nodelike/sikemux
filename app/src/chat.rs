@@ -88,8 +88,8 @@ mod rotation;
 mod row_state;
 pub(crate) mod sync;
 pub(crate) use attach::{
-    agent_pill, agent_pill_of, named, named_agents, pill, site_icon, unknown_agent_pill,
-    with_agent_chips, Made, Mention, SNIP_NAME,
+    agent_pill, agent_pill_of, artifact_pill, named, named_agents, pill, site_icon,
+    unknown_agent_pill, with_agent_chips, Made, Mention, SNIP_NAME,
 };
 pub(crate) use composing::{append, StashState};
 pub(crate) use mention::find_mention_ranges;

@@ -17,7 +17,9 @@ use gpui_kit::{
 };
 use gpui_transcript::DocSelect;
 use sikemux_calls::call;
-use sikemux_view::calls::{AnswerCallParams, CallOption, CallResult, CallState, PersonCall};
+use sikemux_view::calls::{
+    AnswerCallParams, CallOption, CallPage, CallResult, CallState, PersonCall,
+};
 
 use crate::chat::Press;
 use crate::core::Target;
@@ -35,6 +37,7 @@ mod page;
 mod popover;
 mod prose;
 pub(crate) mod reply;
+mod updating;
 pub(crate) use actions::AskWanted;
 use card::*;
 pub(crate) use page::{
@@ -125,6 +128,8 @@ pub struct Cards {
     held: HashMap<String, Held>,
     /// The options explicitly chosen by the person on each call (never pre-bound to the agent's pick).
     chosen: HashMap<String, Vec<String>>,
+    /// The update each call was answered through anyway, by when that update began.
+    answering_anyway: HashMap<String, u64>,
     /// Calls answered locally whose authoritative `DeviceView` removal has not yet arrived.
     optimistic: HashMap<String, OptimisticAnswer>,
     session_outcomes: Vec<DeckOutcome>,
@@ -175,7 +180,24 @@ pub struct GoWith(pub String);
 impl EventEmitter<GoWith> for Cards {}
 
 impl Cards {
+    /// Whether `call`'s choices wait for its agent to finish updating it.
+    pub(crate) fn waits_for_update(&self, call: &PersonCall) -> bool {
+        call.is_updating()
+            && (call.updating.as_ref())
+                .is_some_and(|updating| self.answering_anyway.get(&call.id) != Some(&updating.at))
+    }
+
+    pub(crate) fn answer_anyway(&mut self, call: &PersonCall, cx: &mut Context<Self>) {
+        if let Some(updating) = &call.updating {
+            self.answering_anyway.insert(call.id.clone(), updating.at);
+            cx.notify();
+        }
+    }
+
     pub(crate) fn chosen(&self, call: &PersonCall) -> Vec<String> {
+        if self.waits_for_update(call) {
+            return Vec::new();
+        }
         self.chosen.get(&call.id).cloned().unwrap_or_default()
     }
 
@@ -247,7 +269,7 @@ impl Cards {
     /// row, and the arrows move the chosen row. Says whether it took it.
     fn press(&mut self, call: &PersonCall, press: Press, cx: &mut Context<Self>) -> bool {
         let count = call.options.len();
-        if count == 0 {
+        if count == 0 || self.waits_for_update(call) {
             return false;
         }
         let position = |id: &String| call.options.iter().position(|option| &option.id == id);
@@ -276,6 +298,9 @@ impl Cards {
 
     /// Chooses an option, or clears the one chosen.
     fn choose(&mut self, call: &PersonCall, option: &str, cx: &mut Context<Self>) {
+        if self.waits_for_update(call) {
+            return;
+        }
         self.toggle(call, option);
         cx.notify();
     }
@@ -367,11 +392,16 @@ impl Cards {
         .detach();
     }
 
-    fn page_picture_cached(&self, id: &str) -> Option<std::sync::Arc<gpui_kit::Image>> {
-        self.page_pictures.get(id).cloned().flatten()
+    fn page_picture_cached(&self, page: &CallPage) -> Option<std::sync::Arc<gpui_kit::Image>> {
+        self.page_pictures
+            .get(&picture_key(page))
+            .cloned()
+            .flatten()
     }
 
-    fn needs_page_picture(&self, id: &str) -> bool {
+    fn needs_page_picture(&self, page: &CallPage) -> bool {
+        let id = picture_key(page);
+        let id = id.as_str();
         !self.page_pictures.contains_key(id)
             && !self.page_pictures_loading.contains(id)
             && self
@@ -394,14 +424,14 @@ impl Cards {
         self.page_pictures.insert(id, picture);
     }
 
-    fn load_page_picture(&mut self, id: &str, target: &Target, cx: &mut Context<Self>) {
-        if !self.needs_page_picture(id) {
+    fn load_page_picture(&mut self, page: &CallPage, target: &Target, cx: &mut Context<Self>) {
+        if !self.needs_page_picture(page) {
             return;
         }
-        let id = id.to_owned();
+        let id = picture_key(page);
         self.page_pictures_loading.insert(id.clone());
-        let answer =
-            target.request_typed::<call::ReadPage>(sikemux_calls::harness::PageParams::new(&id));
+        let answer = target
+            .request_typed::<call::ReadPage>(sikemux_calls::harness::PageParams::new(&page.id));
         cx.spawn(async move |cards, cx| {
             let Ok(answer) = answer.await else {
                 let _ = cards.update(cx, |cards, _| {
@@ -497,6 +527,8 @@ impl Cards {
         });
         self.held.retain(|id, _| open.contains(id.as_str()));
         self.chosen.retain(|id, _| open.contains(id.as_str()));
+        self.answering_anyway
+            .retain(|id, _| open.contains(id.as_str()));
         if self.opened.as_deref().is_some_and(|id| !open.contains(id)) {
             self.opened = None;
         }
@@ -509,6 +541,11 @@ impl Cards {
             self.popover_select.clear();
         }
     }
+}
+
+/// A page's picture is kept per version, so a new version draws its own.
+fn picture_key(page: &CallPage) -> String {
+    format!("{}@{}", page.id, page.version.unwrap_or_default())
 }
 
 #[derive(Default)]

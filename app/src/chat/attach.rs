@@ -15,8 +15,8 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, AnimationExt, AnyElement, App, AppContext, Axis, ClipboardEntry, ClipboardItem,
     Context, Div, DragMoveEvent, ExternalPaths, FontStyle, FontWeight, Hsla, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, PathPromptOptions, Pixels, SharedString, Styled,
-    StyledImage, WeakEntity, Window,
+    IntoElement, MouseButton, ParentElement, PathPromptOptions, Pixels, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, WeakEntity, Window,
 };
 use gpui_transcript::FilePress;
 use sikemux_view::chat::{
@@ -1036,6 +1036,34 @@ pub(crate) fn unknown_agent_pill(
         bench,
     )
     .into_any_element()
+}
+
+/// The chip of the artifact `id`: its name shortens to the room it has, whole on hover, and a
+/// click runs `open`.
+pub(crate) fn artifact_pill(
+    id: &str,
+    title: SharedString,
+    size: f32,
+    open: impl Fn(&mut Window, &mut App) + 'static,
+    cx: &App,
+) -> gpui_kit::Stateful<Div> {
+    let t = Tokens::get(cx);
+    let mark = ui::icon(Icon::Presentation, size + 1.)
+        .text_color(t.text_tertiary)
+        .into_any_element();
+    let hover = lifted(t.surface_raised, cx);
+    chip_face(title.clone(), None, false, mark, cx)
+        .text_size(theme::ui_text(size))
+        .id(SharedString::from(format!("artifact-pill:{id}")))
+        .hover(move |chip| chip.bg(hover))
+        .tooltip(ui::tooltip(title))
+        .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation()
+        })
+        .clicks(move |_, window, cx| {
+            cx.stop_propagation();
+            open(window, cx);
+        })
 }
 
 /// A step over `ground`.

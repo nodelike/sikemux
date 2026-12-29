@@ -94,7 +94,7 @@ pub(super) fn tabs(
             };
             let open = opens_page(&page.id, looks);
             let open_pinned = opens_page_pinned(&page.id, looks);
-            tab_row_with_pin(page, picture, place, at > 0, open, Some(open_pinned), cx)
+            tab_row_with_pin(page, picture, place, at > 0, open, Some(open_pinned), cx).render(cx)
         })
         .collect();
     tab_frame(frame_id(first, looks), rows, cx)
@@ -135,7 +135,7 @@ pub(crate) fn tab_row(
     below_another: bool,
     open: Opens,
     cx: &App,
-) -> AnyElement {
+) -> Row {
     tab_row_with_pin(page, picture, place, below_another, open, None, cx)
 }
 
@@ -147,7 +147,7 @@ pub(crate) fn tab_row_with_pin(
     open: Opens,
     open_pinned: Option<Opens>,
     cx: &App,
-) -> AnyElement {
+) -> Row {
     let t = Tokens::get(cx);
     let thumb = match picture {
         Some(picture) => img(picture)
@@ -173,7 +173,6 @@ pub(crate) fn tab_row_with_pin(
         open: Some(open),
         open_pinned,
     }
-    .render(cx)
 }
 
 /// A row in the look of a page's: `thumb` framed at the left, `title` over `mark`, `meta` and
@@ -407,7 +406,7 @@ mod tests {
         };
         let opened = opened.clone();
         let open: Opens = Rc::new(move |_, _| opened.set(opened.get() + 1));
-        tab_row(&page, None, "In a tab".into(), false, open, cx)
+        tab_row(&page, None, "In a tab".into(), false, open, cx).render(cx)
     }
 
     struct Card(Rc<Cell<u32>>);

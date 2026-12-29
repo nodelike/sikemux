@@ -1,0 +1,222 @@
+[
+ {
+  "when": "put the cache questions to me",
+  "steps": [
+   {
+    "tool": "mcp__sikemux-tools__page_show",
+    "call": "page.show",
+    "input": {
+     "path": "notes/expiry.html",
+     "title": "How long a page stays cached"
+    },
+    "ms": 300
+   },
+   {
+    "tool": "mcp__sikemux-tools__ask",
+    "call": "agent.ask",
+    "input": {
+     "title": "Cache expiry",
+     "question": "How long should a cached product page live?",
+     "kind": "taste",
+     "page": "$page",
+     "blocked": false,
+     "pick": "An hour",
+     "choices": [
+      {
+       "label": "An hour",
+       "detail": "A missed price change shows within the hour."
+      },
+      {
+       "label": "A day",
+       "detail": "Fewer renders, older prices."
+      }
+     ]
+    },
+    "ms": 300
+   },
+   {
+    "tool": "mcp__sikemux-tools__page_show",
+    "call": "page.show",
+    "input": {
+     "path": "notes/store.html",
+     "title": "Product page cache: Redis or SQLite, measured on staging with 2,000 product pages and three app servers"
+    },
+    "ms": 300
+   },
+   {
+    "tool": "mcp__sikemux-tools__ask",
+    "call": "agent.ask",
+    "input": {
+     "title": "Cache store",
+     "question": "Which store should the product page cache use?",
+     "kind": "taste",
+     "page": "$page",
+     "blocked": false,
+     "pick": "Redis",
+     "choices": [
+      {
+       "label": "Redis",
+       "detail": "41 ms a page, one copy to clear."
+      },
+      {
+       "label": "SQLite",
+       "detail": "212 ms a page, a copy on every app server."
+      }
+     ]
+    },
+    "ms": 300
+   },
+   {
+    "tool": "mcp__sikemux-tools__page_show",
+    "call": "page.show",
+    "input": {
+     "path": "notes/home.html",
+     "title": "Empty projects page, three ways"
+    },
+    "ms": 300
+   },
+   {
+    "tool": "mcp__sikemux-tools__ask",
+    "call": "agent.ask",
+    "input": {
+     "title": "Empty projects page",
+     "question": "Which empty projects page should we build?",
+     "kind": "taste",
+     "page": "$page",
+     "blocked": false,
+     "pick": "Guided",
+     "choices": [
+      {
+       "label": "Friendly",
+       "detail": "Warm, but one path only."
+      },
+      {
+       "label": "Guided",
+       "detail": "The first deploy in a click or two."
+      },
+      {
+       "label": "Drop zone",
+       "detail": "Fast for people who know it."
+      }
+     ]
+    },
+    "ms": 300
+   },
+   {
+    "say": "Three asks are up: the store, the expiry and the empty projects page."
+   }
+  ]
+ },
+ {
+  "when": "look at the expiry again",
+  "steps": [
+   {
+    "tool": "mcp__sikemux-tools__ask",
+    "call": "agent.ask",
+    "input": {
+     "edit": "Cache expiry",
+     "updating": true
+    },
+    "ms": 300
+   },
+   {
+    "tool": "Bash",
+    "input": {
+     "command": "node scripts/bench-cache.mjs --expiry",
+     "description": "Measure misses by expiry"
+    },
+    "ms": 500,
+    "result": "no change"
+   },
+   {
+    "say": "The numbers hold, so the ask stands as it is."
+   }
+  ]
+ },
+ {
+  "when": "cover the in-memory store too",
+  "steps": [
+   {
+    "tool": "mcp__sikemux-tools__ask",
+    "call": "agent.ask",
+    "input": {
+     "edit": "Empty projects page",
+     "updating": true
+    },
+    "ms": 300
+   },
+   {
+    "tool": "mcp__sikemux-tools__page_show",
+    "call": "page.show",
+    "input": {
+     "path": "notes/home-list.html",
+     "title": "Empty projects page, three ways",
+     "id": "$page"
+    },
+    "ms": 300
+   },
+   {
+    "tool": "mcp__sikemux-tools__ask",
+    "call": "agent.ask",
+    "input": {
+     "edit": "Cache store",
+     "updating": true
+    },
+    "ms": 300
+   },
+   {
+    "tool": "Bash",
+    "input": {
+     "command": "node scripts/bench-cache.mjs --memory",
+     "description": "Measure the in-memory store"
+    },
+    "ms": 600000,
+    "result": ""
+   }
+  ]
+ },
+ {
+  "when": "ask me when prices import",
+  "steps": [
+   {
+    "tool": "mcp__sikemux-tools__ask",
+    "call": "agent.ask",
+    "input": {
+     "title": "Price import",
+     "question": "When should the price import run?",
+     "kind": "taste",
+     "blocked": false,
+     "pick": "At night",
+     "choices": [
+      {
+       "label": "At night",
+       "detail": "Nobody shops while it runs."
+      },
+      {
+       "label": "Every hour",
+       "detail": "Fresh prices, a slower shop."
+      }
+     ]
+    },
+    "ms": 300
+   },
+   {
+    "say": "The ask is up."
+   }
+  ]
+ },
+ {
+  "when": "count the slow hours first",
+  "steps": [
+   {
+    "tool": "Bash",
+    "input": {
+     "command": "node scripts/slow-hours.mjs",
+     "description": "Count the slow hours"
+    },
+    "ms": 600000,
+    "result": ""
+   }
+  ]
+ }
+]

@@ -31,6 +31,11 @@ made for other apps.
   ask shows its keys.
 - Once something is written, an ask's composer holds an outlined `Ask in chat`, which leaves the
   ask open, and a filled `Answer`, and the buttons over it fold away.
+- While an ask's agent works a new version in, its bottom bar says so in one line, dots then the
+  agent's and the artifact's own pills, beside `Later` and `Answer anyway`. The choices dim until
+  that is pressed, the artifact's name shortens before the line wraps, and no banner goes on top.
+  On a narrow desk the buttons go under the line. Lists say the same line in place of the asker,
+  and no count or bell counts the ask.
 - One dimmer, `theme::scrim()`, lies over the window. A dialog opened over another takes its
   place, and closing it brings the first one back; the window never darkens twice.
 - The top bar is 36 tall: the window buttons, back and forward, open space that drags the window,

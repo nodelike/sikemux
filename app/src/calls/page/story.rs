@@ -81,7 +81,9 @@ pub(super) fn story_card(
         false => prose.question("call-page", &call.id, px(10.), window, cx),
     }
     .mt(px(10.));
-    let hero = hero_preview(call, active_opt.as_ref(), through, &t, cx);
+    let waiting = through.cards.read(cx).waits_for_update(call);
+    let hero = hero_preview(call, active_opt.as_ref(), through, &t, cx)
+        .map(|hero| hero.when(waiting, |hero| hero.opacity(updating::STALE)));
     let link = (call.link.as_ref())
         .filter(|link| {
             !call.tab.as_ref().is_some_and(|tab| {
@@ -93,7 +95,7 @@ pub(super) fn story_card(
     let tiles = has_tiles.then(|| {
         div()
             .mt(px(12.))
-            .child(tiles(call, &chosen, sending, through, &t))
+            .child(tiles(call, &chosen, sending, through, &t, cx))
     });
     let context = context_block(call, has_tiles, through, prose, window, &t, cx);
     let banner = forwarded_ask_banner(call, through, &t, cx);
@@ -302,6 +304,7 @@ fn hero_preview(
         .enumerate()
         .filter(|(_, opt)| opt.picture.is_some())
         .collect();
+    let waiting = through.cards.read(cx).waits_for_update(call);
     if !pictured_opts.is_empty() {
         let active_ix = active_opt
             .and_then(|opt| pictured_opts.iter().position(|(_, item)| item.id == opt.id))
@@ -327,6 +330,7 @@ fn hero_preview(
                 "call-hero-dot-{}-{ix}",
                 call.id
             )))
+            .disabled(waiting)
             .size(px(8.))
             .rounded_full()
             .bg(if on { t.accent } else { t.line })

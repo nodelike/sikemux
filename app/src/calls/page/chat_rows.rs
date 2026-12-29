@@ -12,7 +12,10 @@ pub(crate) fn chat_fold(
     cx: &App,
 ) -> AnyElement {
     let t = Tokens::get(cx);
-    let Some(newest) = calls.iter().max_by_key(|call| call.raised_at) else {
+    let waits = (calls.iter()).filter(|call| !call.is_updating()).count();
+    let waiting = waits > 0;
+    let newest = (calls.iter()).max_by_key(|call| (!call.is_updating(), call.raised_at));
+    let Some(newest) = newest else {
         return div().into_any_element();
     };
     let one_asker = (calls.iter()).all(|call| call.asker.agent_id == newest.asker.agent_id);
@@ -58,7 +61,11 @@ pub(crate) fn chat_fold(
         (asker.into_iter().flatten()).chain([div().flex_1().into_any_element()])
     });
     let hover = t.surface_hover;
-    let count = t!("{count} asks", count = calls.len());
+    let count = match waits {
+        1 => t!("1 ask").to_owned(),
+        2.. => t!("{count} asks", count = waits),
+        0 => t!("{count} asks being updated", count = calls.len()),
+    };
     let head = BaseButton::new("call-chat-fold")
         .accessibility_label(count.clone())
         .w_full()
@@ -72,7 +79,10 @@ pub(crate) fn chat_fold(
         .text_color(t.text_primary)
         .hover(move |style| style.bg(hover))
         .on_click(move |_, _, cx| toggle(cx))
-        .child(ui::icon(Icon::Bell, 12.).text_color(t.warn))
+        .child(ui::icon(Icon::Bell, 12.).text_color(match waiting {
+            true => t.warn,
+            false => t.text_tertiary,
+        }))
         .child(
             div()
                 .flex_none()
@@ -146,22 +156,31 @@ pub(crate) fn chat_row(
         .text_color(t.text_secondary)
         .opacity(0.)
         .group_hover(CHAT_ROW, |style| style.opacity(1.));
+    let tag = updating::row_tag(call, t);
+    let tagged = tag.is_some();
     let age = div()
-        .absolute()
-        .right_0()
-        .top_0()
-        .bottom_0()
+        .when(!tagged, |age| age.absolute().right_0().top_0().bottom_0())
         .flex()
         .items_center()
         .text_size(theme::ui_text(11.5))
         .font_features(theme::tabular())
         .text_color(t.text_tertiary)
         .group_hover(CHAT_ROW, |style| style.opacity(0.))
-        .child(prose::age(call));
+        .child(match (tag, updating::elapsed(call)) {
+            (Some(tag), _) => tag.into_any_element(),
+            (None, Some(elapsed)) => elapsed.into_any_element(),
+            (None, None) => prose::age(call).into_any_element(),
+        });
+    let status = call.is_updating().then(|| {
+        updating::pill(call, through.target, through.bench, cx)
+            .and_then(|agent| updating::status(call, agent, None, through.bench, cx))
+    });
+    let status = status.flatten();
+    let updates = status.is_some();
     let alone = matches!(frame, RowFrame::Own | RowFrame::Unnamed);
-    let asker = (frame != RowFrame::Unnamed)
+    let asker = (frame != RowFrame::Unnamed && !updates)
         .then(|| list::asker_pill(call, through.target, through.bench, cx));
-    let bell = alone.then(|| ui::icon(Icon::Bell, 12.).text_color(t.warn));
+    let bell = (alone && !updates).then(|| ui::icon(Icon::Bell, 12.).text_color(t.warn));
     let headline = prose::plain_headline(call);
     let (tab_profile, tab_action) =
         match list::tab_row_controls(call, through.target, through.bench, "call-chat", t, cx) {
@@ -197,14 +216,14 @@ pub(crate) fn chat_row(
         })
         .children(bell)
         .children(asker)
-        .child(
+        .child(status.unwrap_or_else(|| {
             div()
                 .flex_1()
                 .min_w_0()
                 .truncate()
                 .line_height(relative(ui::LABEL_LINE))
-                .child(headline),
-        )
+                .child(headline)
+        }))
         .children(super::work_tag(call, true, t))
         .children(tab_profile)
         .map(|row| match tab_action {
@@ -218,7 +237,7 @@ pub(crate) fn chat_row(
                     .items_center()
                     .justify_end()
                     .min_w(px(48.))
-                    .child(room_for_label)
+                    .children((!tagged).then_some(room_for_label))
                     .child(age)
                     .child(open_in_calls),
             ),

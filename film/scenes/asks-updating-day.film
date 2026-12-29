@@ -1,0 +1,71 @@
+# Asks while their agent works a new version in: one still being updated, one updated and one whose
+# agent stopped without a change, on the Asks page, in the chat and under the bell, in light.
+stage 1440 900
+window 1440 900
+prefer themeId aura-day
+prefer starAsked true
+replies asks-updating.json
+project storefront shop
+patch asks-updating.diff
+chat Wren
+title "Cache the product pages"
+say "Put the cache questions to me."
+settle 8
+front Wren
+settle 2
+snap asks-updating-day-asked
+say "Look at the expiry again."
+settle 6
+say "Cover the in-memory store too."
+settle 6
+snap asks-updating-day-chat
+click 660,663
+move 520,300 0.3
+settle 2
+snap asks-updating-day-strip
+click 660,552
+settle 1
+move "Asks"
+settle 1
+click "Asks" 0.1
+move 520,300 0.3
+settle 2
+snap asks-updating-day-bell
+click 1202,475
+move 520,300 0.3
+settle 2
+snap asks-updating-day-card
+click 150,700
+settle 1
+click 730,60
+move 900,560 0.3
+settle 2
+snap asks-updating-day-desk
+click 759,168
+move 900,560 0.3
+settle 2
+snap asks-updating-day-narrow
+click 747,97
+settle 1
+click 1090,63
+move 520,560 0.3
+settle 2
+snap asks-updating-day-list
+click 500,180
+move 520,560 0.3
+settle 3
+snap asks-updating-day-held
+click "Answer anyway"
+move 520,560 0.3
+settle 1
+snap asks-updating-day-anyway
+click 335,446
+move 520,560 0.3
+settle 3
+snap asks-updating-day-previous
+click 1084,446
+settle 2
+click 1084,446
+move 520,560 0.3
+settle 3
+snap asks-updating-day-next
