@@ -267,6 +267,11 @@ pub(super) async fn reopen_here(
         .take(host, |post| post.key.as_deref() == Some("team"));
     let lead = &params.lead;
     let session = saved.session_id.clone();
+    let profile = core
+        .workspaces()
+        .closed_agent(&params.agent_id)
+        .and_then(|was| was.profile_id)
+        .or_else(|| ran.profile.clone());
     let plan = ForHost {
         agent_id: params.agent_id.clone(),
         name: params.name.clone(),
@@ -285,7 +290,8 @@ pub(super) async fn reopen_here(
         reports: params.reports,
         cwd: resumed.cwd,
         prompt: params.prompt,
-        launcher: (ran.profile.as_deref())
+        launcher: profile
+            .as_deref()
             .map(|profile| LauncherId::on(&ran.provider, profile).to_string()),
         resume: Some(saved),
         dynamic_tail: params.dynamic_tail,

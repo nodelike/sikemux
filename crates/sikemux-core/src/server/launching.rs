@@ -1090,19 +1090,25 @@ pub(crate) async fn person_reopens(core: &Arc<Core>, agent_id: String) -> CoreRe
     Ok(taken)
 }
 
+fn ran_for_reopen(core: &Core, agent_id: &str) -> CoreResult<crate::server::names::RanSession> {
+    let mut ran = (core.names().ran_session(agent_id))
+        .ok_or_else(|| CoreError::from("Sikemux no longer keeps which session it ran"))?;
+    if let Some(profile) = core
+        .workspaces()
+        .closed_agent(agent_id)
+        .and_then(|was| was.profile_id)
+    {
+        ran.profile = Some(profile);
+    }
+    Ok(ran)
+}
+
 async fn take_up_again(core: &Arc<Core>, agent_id: String) -> CoreResult<SessionTaken> {
     let project_of = |agent: &str| core.workspaces().agent_projects().remove(agent);
     if let Some(project) = project_of(&agent_id) {
         return Ok(SessionTaken { agent_id, project });
     }
-    let mut ran = (core.names().ran_session(&agent_id))
-        .ok_or_else(|| CoreError::from("Sikemux no longer keeps which session it ran"))?;
-    if ran.profile.is_none() {
-        ran.profile = core
-            .workspaces()
-            .closed_agent(&agent_id)
-            .and_then(|was| was.profile_id);
-    }
+    let ran = ran_for_reopen(core, &agent_id)?;
     let saved = {
         let (core, session, cli) = (core.clone(), ran.session_id.clone(), ran.provider.clone());
         blocking(move || super::saved::locate(&core, &session, Some(&cli)).map_err(Into::into))
@@ -2265,5 +2271,112 @@ mod reopen_account_tests {
         };
         prefer_ran_launcher(&core, &mut choice);
         assert_eq!(choice.launcher, "antigravity:builtin-antigravity");
+    }
+
+    #[tokio::test]
+    async fn take_up_again_prefers_moved_closed_agent_profile_over_stale_ran_profile() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let proj = sikemux_process::files::real_path(dir.path()).unwrap();
+        let project = add_project(&core, AddProjectParams::at(proj.clone()))
+            .await
+            .unwrap();
+        let mut selected = BTreeMap::new();
+        selected.insert("claude".into(), "builtin-claude".into());
+        core.workspaces()
+            .set_accounts(Book {
+                profiles: vec![Profile {
+                    id: "profile-moved".into(),
+                    name: "Claude Moved".into(),
+                    provider: "claude".into(),
+                    accent: "#d97757".into(),
+                    executable_path: None,
+                    config_path: Some(proj.join("moved").to_string_lossy().into_owned()),
+                    environment_keys: Vec::new(),
+                }],
+                selected,
+                smart: true,
+                projects: BTreeMap::new(),
+            })
+            .unwrap();
+        core.workspaces().set_launchers(vec![
+            Launcher {
+                id: "claude:builtin-claude".into(),
+                label: "Claude".into(),
+                agent: AgentSpec::new("claude"),
+                permission_mode: PermissionMode::Bypass,
+                status: None,
+                program: Some("/usr/bin/true".into()),
+            },
+            Launcher {
+                id: "claude:profile-moved".into(),
+                label: "Claude Moved".into(),
+                agent: AgentSpec {
+                    config_path: Some(proj.join("moved").to_string_lossy().into_owned()),
+                    ..AgentSpec::new("claude")
+                },
+                permission_mode: PermissionMode::Bypass,
+                status: None,
+                program: Some("/usr/bin/true".into()),
+            },
+        ]);
+
+        let mut agent = new_agent(
+            "agent-moved".into(),
+            "claude".into(),
+            project.id.clone(),
+            proj.clone(),
+            PermissionMode::Bypass,
+        );
+        agent.profile_id = Some("builtin-claude".into());
+        agent.resume_id = Some("sess-moved".into());
+        core.workspaces().put_agent(agent).unwrap();
+        core.names().give(
+            Starting {
+                agent_id: "agent-moved",
+                project: proj.to_string_lossy().into_owned(),
+                provider: Some("claude"),
+                resume_id: Some("sess-moved"),
+            },
+            core.open_agents(),
+        );
+        core.names().note_session("agent-moved", "sess-moved");
+        core.names().note_runs(vec![(
+            "agent-moved".into(),
+            Some("builtin-claude".into()),
+            false,
+        )]);
+        // Freeze the pre-move profile in names.closed, then move the agent's profile before close
+        // so closed_agent carries profile-moved while ran_session still carries builtin-claude.
+        core.names().settle(std::collections::HashSet::new());
+        core.workspaces()
+            .edit_agent("agent-moved", |agent| {
+                agent.profile_id = Some("profile-moved".into());
+            })
+            .unwrap();
+        close_agent(&core, "agent-moved".into()).unwrap();
+
+        assert_eq!(
+            core.names()
+                .ran_session("agent-moved")
+                .and_then(|ran| ran.profile)
+                .as_deref(),
+            Some("builtin-claude")
+        );
+        assert_eq!(
+            core.workspaces()
+                .closed_agent("agent-moved")
+                .and_then(|was| was.profile_id)
+                .as_deref(),
+            Some("profile-moved")
+        );
+
+        let ran = ran_for_reopen(&core, "agent-moved").unwrap();
+        assert_eq!(ran.profile.as_deref(), Some("profile-moved"));
+        let choice = core
+            .workspaces()
+            .ran_choice(&ran, None, &[], &Vec::new())
+            .unwrap();
+        assert_eq!(choice.launcher, "claude:profile-moved");
     }
 }

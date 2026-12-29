@@ -280,29 +280,20 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
         launcher: plan.launcher.clone(),
         permission_mode: effective_mode,
     };
-    let (mut launch, mut launcher) = core.workspaces().worker_launch(
+    let resumed_profile = plan
+        .resume
+        .as_ref()
+        .and(plan.launcher.as_deref())
+        .and_then(|id| LauncherId::parse(id).account);
+    let (mut launch, launcher) = worker_launch_with_resumed_profile(
+        core,
         &lead,
         &plan.provider,
         &plan.cwd,
         plan.model.clone(),
         Paid::By(None),
+        resumed_profile,
     )?;
-    if plan.resume.is_some() {
-        if let Some(profile) = plan
-            .launcher
-            .as_deref()
-            .and_then(|id| LauncherId::parse(id).account)
-        {
-            restore_resumed_account(
-                core,
-                &plan.provider,
-                &plan.cwd,
-                profile,
-                &mut launch,
-                &mut launcher,
-            );
-        }
-    }
     if let Some(effort) = plan.effort.clone() {
         launch.effort = Some(effort);
     } else if plan.resume.is_none() && launch.effort.is_none() {
@@ -508,32 +499,47 @@ pub(super) fn start(
         (None, None) => (model, Paid::AsLead),
     };
     let as_lead = matches!(paid, Paid::AsLead);
-    let (mut launch, mut launcher) = core
-        .workspaces()
-        .worker_launch(&lead, &provider, &cwd, model, paid)?;
+    let resumed_profile = resume.and_then(|saved| {
+        was.as_ref()
+            .and_then(|was| was.profile_id.clone())
+            .or_else(|| {
+                let agent_id =
+                    (core.names()).returning_id(Some(&saved.cli), &saved.session_id, open(core));
+                core.names().ran_session(&agent_id)?.profile
+            })
+    });
+    let (mut launch, mut launcher) = worker_launch_with_resumed_profile(
+        core,
+        &lead,
+        &provider,
+        &cwd,
+        model,
+        paid,
+        resumed_profile.as_deref(),
+    )?;
     let route = launch.model_provider.as_deref();
     if let Some(why) = super::super::org_routes::refused(core, &cwd, route, launch.model.as_deref())
     {
         if !as_lead {
             return Err(why);
         }
-        (launch, launcher) =
-            (core.workspaces()).worker_launch(&lead, &provider, &cwd, None, Paid::By(None))?;
+        (launch, launcher) = worker_launch_with_resumed_profile(
+            core,
+            &lead,
+            &provider,
+            &cwd,
+            None,
+            Paid::By(None),
+            resumed_profile.as_deref(),
+        )?;
     }
     if resume.is_none() && launch.model_provider.is_none() {
         place_worker(core, &provider, &cwd, &mut launch, &mut launcher);
-    } else if let Some(saved) = resume.filter(|_| launch.model_provider.is_none()) {
-        let resumed_profile = was
-            .as_ref()
-            .and_then(|was| was.profile_id.clone())
-            .or_else(|| {
-                let agent_id =
-                    (core.names()).returning_id(Some(&saved.cli), &saved.session_id, open(core));
-                core.names().ran_session(&agent_id)?.profile
-            });
-        if let Some(profile) = resumed_profile.as_deref() {
-            restore_resumed_account(core, &provider, &cwd, profile, &mut launch, &mut launcher);
-        }
+    } else if let Some(profile) = resumed_profile
+        .as_deref()
+        .filter(|_| launch.model_provider.is_none())
+    {
+        restore_resumed_account(core, &provider, &cwd, profile, &mut launch, &mut launcher)?;
     }
     if let Some(was) = &was {
         launch.effort = was.effort.clone();
@@ -850,6 +856,79 @@ fn place_worker(
     *launcher = Some(id);
 }
 
+fn current_account_of(core: &Core, provider: &str, launch: &ChatLaunch) -> Option<String> {
+    let book = core.workspaces().accounts().unwrap_or_default();
+    let folder = crate::launch::named_account(provider, &launch.env);
+    (sikemux_agents::agent_accounts::account_in(&book, provider, folder).map(|profile| profile.id))
+        .or_else(|| launch.account.as_ref().map(|account| account.id.clone()))
+        .or_else(|| folder.is_none().then(|| book.chosen(provider)))
+}
+
+/// Resolves the launcher for a resumed worker's original account profile.
+/// Returns `Ok(None)` if that profile was removed from the host (allowing graceful fallback),
+/// or `Err(refusal)` if it still exists on the host but is refused (never silently switching
+/// accounts).
+fn resumed_profile_launcher(
+    core: &Core,
+    provider: &str,
+    profile: &str,
+) -> Result<Option<crate::server::workspace::Launcher>, String> {
+    let id = LauncherId::on(provider, profile).to_string();
+    let Ok(picked) = core.workspaces().launcher(&id) else {
+        return Ok(None);
+    };
+    if picked.id != id {
+        return Ok(None);
+    }
+    if let Some(refusal) = picked.refusal() {
+        return Err(refusal);
+    }
+    Ok(Some(picked))
+}
+
+/// Resolves a resumed worker's original profile before `worker_launch` so manual-mode refusal on
+/// an unrelated selected account does not block resuming on a healthy original profile, and a
+/// refused original profile surfaces its refusal instead of silently falling back.
+fn worker_launch_with_resumed_profile(
+    core: &Core,
+    lead: &Lead,
+    provider: &str,
+    cwd: &Path,
+    model: Option<String>,
+    paid: Paid,
+    resumed_profile: Option<&str>,
+) -> Result<(ChatLaunch, Option<String>), String> {
+    let same = lead.provider == provider;
+    let lead_own = lead.launch.as_ref().filter(|_| same);
+    let lead_route = lead_own.and_then(|own| own.model_provider.clone());
+    let route = match &paid {
+        Paid::AsLead => lead_route.clone(),
+        Paid::By(route) => route.clone(),
+    };
+    if let Some(profile) = resumed_profile.filter(|_| route.is_none()) {
+        if let Some(picked) = resumed_profile_launcher(core, provider, profile)? {
+            let as_lead = route == lead_route;
+            let model = model.or_else(|| {
+                lead_own
+                    .filter(|_| as_lead)
+                    .and_then(|own| own.model.clone())
+            });
+            let program = super::super::workspace::still_there(&picked)?;
+            let mut launch = core
+                .workspaces()
+                .chat_launch(&picked, program, cwd, None, model)?;
+            let mode = lead
+                .permission_mode
+                .or_else(|| lead_own.map(|own| own.permission_mode))
+                .unwrap_or(picked.permission_mode);
+            launch.permission_mode = crate::server::workspace::clamp_for_provider(provider, mode);
+            return Ok((launch, Some(picked.id)));
+        }
+    }
+    core.workspaces()
+        .worker_launch(lead, provider, cwd, model, paid)
+}
+
 /// Keeps a resumed worker on the account profile it originally ran on when that launcher is still
 /// offered, instead of inheriting its lead's current account or the selected default.
 fn restore_resumed_account(
@@ -859,29 +938,23 @@ fn restore_resumed_account(
     profile: &str,
     launch: &mut ChatLaunch,
     launcher: &mut Option<String>,
-) {
-    let id = LauncherId::on(provider, profile).to_string();
-    if launcher.as_deref() == Some(id.as_str()) {
-        return;
-    }
-    let Ok(picked) = core.workspaces().launcher(&id) else {
-        return;
+) -> Result<(), String> {
+    let Some(picked) = resumed_profile_launcher(core, provider, profile)? else {
+        return Ok(());
     };
-    if picked.id != id || picked.refusal().is_some() {
-        return;
+    let id = picked.id.clone();
+    let current = current_account_of(core, provider, launch);
+    if current.as_deref() == Some(profile) && launcher.as_deref() == Some(id.as_str()) {
+        return Ok(());
     }
-    let Ok(program) = super::super::workspace::still_there(&picked) else {
-        return;
-    };
-    let Ok(mut rebuilt) =
+    let program = super::super::workspace::still_there(&picked)?;
+    let mut rebuilt =
         core.workspaces()
-            .chat_launch(&picked, program, cwd, None, launch.model.clone())
-    else {
-        return;
-    };
+            .chat_launch(&picked, program, cwd, None, launch.model.clone())?;
     rebuilt.permission_mode = launch.permission_mode;
     *launch = rebuilt;
     *launcher = Some(id);
+    Ok(())
 }
 
 fn cwd_matches_repo(cwd: &Path, repo_path: &Path) -> bool {
@@ -1080,18 +1153,20 @@ pub(super) async fn hand_task(
 #[cfg(test)]
 mod resume_account_tests {
     use super::*;
+    use crate::agent_accounts::status::AgentStatus;
     use crate::agent_accounts::{Book, Profile};
     use crate::launch::AgentSpec;
     use crate::server::workspace::Launcher;
     use crate::server::ServerCore;
     use std::collections::BTreeMap;
 
-    #[test]
-    fn restore_resumed_account_keeps_workers_original_profile() {
-        let core = Core::new(Default::default(), None).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let proj = sikemux_process::files::real_path(dir.path()).unwrap();
-        let acct2_dir = proj.join("acct2");
+    fn two_antigravity_accounts(
+        core: &Core,
+        acct2_dir: &Path,
+        smart: bool,
+        builtin_status: Option<AgentStatus>,
+        acct2_status: Option<AgentStatus>,
+    ) {
         let mut selected = BTreeMap::new();
         selected.insert("antigravity".into(), "profile-1a212e8b79d".into());
         core.workspaces()
@@ -1106,7 +1181,7 @@ mod resume_account_tests {
                     environment_keys: Vec::new(),
                 }],
                 selected,
-                smart: true,
+                smart,
                 projects: BTreeMap::new(),
             })
             .unwrap();
@@ -1116,7 +1191,7 @@ mod resume_account_tests {
                 label: "Antigravity".into(),
                 agent: AgentSpec::new("antigravity"),
                 permission_mode: PermissionMode::Bypass,
-                status: None,
+                status: builtin_status,
                 program: Some("/usr/bin/true".into()),
             },
             Launcher {
@@ -1127,10 +1202,19 @@ mod resume_account_tests {
                     ..AgentSpec::new("antigravity")
                 },
                 permission_mode: PermissionMode::Bypass,
-                status: None,
+                status: acct2_status,
                 program: Some("/usr/bin/true".into()),
             },
         ]);
+    }
+
+    #[test]
+    fn restore_resumed_account_keeps_workers_original_profile() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let proj = sikemux_process::files::real_path(dir.path()).unwrap();
+        let acct2_dir = proj.join("acct2");
+        two_antigravity_accounts(&core, &acct2_dir, true, None, None);
 
         let exhausted = core
             .workspaces()
@@ -1157,7 +1241,178 @@ mod resume_account_tests {
             "builtin-antigravity",
             &mut launch,
             &mut launcher,
+        )
+        .unwrap();
+        assert_eq!(launcher.as_deref(), Some("antigravity:builtin-antigravity"));
+        assert_eq!(
+            crate::launch::named_account("antigravity", &launch.env),
+            None
         );
+        assert_eq!(launch.permission_mode, PermissionMode::WorkspaceWrite);
+        assert_eq!(launch.model.as_deref(), Some("gemini-4-neon"));
+    }
+
+    #[test]
+    fn restore_resumed_account_rebuilds_when_launcher_is_stale_after_lead_moved_accounts() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let proj = sikemux_process::files::real_path(dir.path()).unwrap();
+        let acct2_dir = proj.join("acct2");
+        two_antigravity_accounts(&core, &acct2_dir, true, None, None);
+
+        let acct2 = core
+            .workspaces()
+            .launcher("antigravity:profile-1a212e8b79d")
+            .unwrap();
+        let mut launch = core
+            .workspaces()
+            .chat_launch(
+                &acct2,
+                PathBuf::from("/usr/bin/true"),
+                &proj,
+                None,
+                Some("gemini-4-neon".into()),
+            )
+            .unwrap();
+        launch.permission_mode = PermissionMode::WorkspaceWrite;
+        // Immutable Chat::origin.launcher stayed on builtin-antigravity after lead moved to acct2.
+        let mut launcher = Some("antigravity:builtin-antigravity".to_owned());
+        assert_eq!(
+            crate::launch::named_account("antigravity", &launch.env),
+            Some(acct2_dir.to_string_lossy().as_ref())
+        );
+
+        restore_resumed_account(
+            &core,
+            "antigravity",
+            &proj,
+            "builtin-antigravity",
+            &mut launch,
+            &mut launcher,
+        )
+        .unwrap();
+        assert_eq!(launcher.as_deref(), Some("antigravity:builtin-antigravity"));
+        assert_eq!(
+            crate::launch::named_account("antigravity", &launch.env),
+            None
+        );
+        assert_eq!(launch.permission_mode, PermissionMode::WorkspaceWrite);
+        assert_eq!(launch.model.as_deref(), Some("gemini-4-neon"));
+    }
+
+    #[test]
+    fn restore_resumed_account_surfaces_refusal_instead_of_falling_back_to_other_account() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let proj = sikemux_process::files::real_path(dir.path()).unwrap();
+        let acct2_dir = proj.join("acct2");
+        two_antigravity_accounts(
+            &core,
+            &acct2_dir,
+            true,
+            Some(AgentStatus::SignedOut { reason: None }),
+            None,
+        );
+
+        let acct2 = core
+            .workspaces()
+            .launcher("antigravity:profile-1a212e8b79d")
+            .unwrap();
+        let mut launch = core
+            .workspaces()
+            .chat_launch(&acct2, PathBuf::from("/usr/bin/true"), &proj, None, None)
+            .unwrap();
+        let mut launcher = Some("antigravity:profile-1a212e8b79d".to_owned());
+
+        let err = restore_resumed_account(
+            &core,
+            "antigravity",
+            &proj,
+            "builtin-antigravity",
+            &mut launch,
+            &mut launcher,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("signed out"),
+            "expected refusal error, got: {err}"
+        );
+
+        let lead = Lead {
+            provider: String::new(),
+            launch: None,
+            launcher: Some("antigravity:profile-1a212e8b79d".into()),
+            permission_mode: Some(PermissionMode::WorkspaceWrite),
+        };
+        let err = worker_launch_with_resumed_profile(
+            &core,
+            &lead,
+            "antigravity",
+            &proj,
+            None,
+            Paid::By(None),
+            Some("builtin-antigravity"),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("signed out"),
+            "expected refusal error, got: {err}"
+        );
+
+        // If the original profile was deleted/removed from the host, graceful fallback remains ok.
+        let (_, fallback_launcher) = worker_launch_with_resumed_profile(
+            &core,
+            &lead,
+            "antigravity",
+            &proj,
+            None,
+            Paid::By(None),
+            Some("profile-deleted"),
+        )
+        .unwrap();
+        assert_eq!(
+            fallback_launcher.as_deref(),
+            Some("antigravity:profile-1a212e8b79d")
+        );
+    }
+
+    #[test]
+    fn worker_launch_with_resumed_profile_ignores_refused_selected_account_in_manual_mode() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let proj = sikemux_process::files::real_path(dir.path()).unwrap();
+        let acct2_dir = proj.join("acct2");
+        // Manual mode (smart = false) with selected acct2 signed out, original builtin healthy.
+        two_antigravity_accounts(
+            &core,
+            &acct2_dir,
+            false,
+            None,
+            Some(AgentStatus::SignedOut { reason: None }),
+        );
+
+        let lead = Lead {
+            provider: String::new(),
+            launch: None,
+            launcher: Some("antigravity:builtin-antigravity".into()),
+            permission_mode: Some(PermissionMode::WorkspaceWrite),
+        };
+        let blocked = core
+            .workspaces()
+            .worker_launch(&lead, "antigravity", &proj, None, Paid::By(None))
+            .unwrap_err();
+        assert!(blocked.contains("signed out"));
+
+        let (launch, launcher) = worker_launch_with_resumed_profile(
+            &core,
+            &lead,
+            "antigravity",
+            &proj,
+            Some("gemini-4-neon".into()),
+            Paid::By(None),
+            Some("builtin-antigravity"),
+        )
+        .unwrap();
         assert_eq!(launcher.as_deref(), Some("antigravity:builtin-antigravity"));
         assert_eq!(
             crate::launch::named_account("antigravity", &launch.env),
