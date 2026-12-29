@@ -166,6 +166,12 @@ impl Driver {
             if antigravity::is_suppressed_error_notice(&update) {
                 return;
             }
+            if let Some(model_err) = antigravity::unknown_model_key_notice(&update) {
+                if !self.sink.reloading() {
+                    self.turns.locked().unknown_model_key = Some(model_err);
+                }
+                return;
+            }
             if !self.sink.reloading() {
                 if antigravity::is_network_issue_notice(&update) {
                     let retry_attempt = {
@@ -191,31 +197,22 @@ impl Driver {
                     }
                     return;
                 }
-                if matches!(
-                    UpdateKind::of(&update),
-                    Some(
-                        UpdateKind::AgentMessageChunk
-                            | UpdateKind::AgentThoughtChunk
-                            | UpdateKind::ToolCall
-                    )
-                ) {
+                let has_real_output = match UpdateKind::of(&update) {
+                    Some(UpdateKind::AgentMessageChunk) => update
+                        .pointer("/content/text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| !text.trim().is_empty()),
+                    Some(UpdateKind::AgentThoughtChunk | UpdateKind::ToolCall) => true,
+                    _ => false,
+                };
+                if has_real_output {
                     let mut turns = self.turns.locked();
                     turns.saw_network_notice = false;
                     turns.network_retry_attempt = 0;
+                    turns.unknown_model_key = None;
                 }
             }
             self.track_antigravity_tool(&update);
-            if !self.sink.reloading()
-                && UpdateKind::of(&update) == Some(UpdateKind::AgentMessageChunk)
-            {
-                if let Some(text) = update
-                    .pointer("/content/text")
-                    .and_then(Value::as_str)
-                    .filter(|text| antigravity::is_unknown_model_key_text(text))
-                {
-                    self.turns.locked().unknown_model_key = Some(text.trim().to_owned());
-                }
-            }
             if !self.sink.reloading() {
                 self.asked_questions.record(&update);
             }

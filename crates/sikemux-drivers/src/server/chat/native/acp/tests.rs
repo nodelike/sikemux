@@ -1810,6 +1810,162 @@ async fn antigravity_streamed_unknown_model_key_never_classifies_as_auth_require
             ..
         }
     ));
+    assert!(
+        sink.updates.locked().is_empty(),
+        "canned unknown-model warning chunks must never leak into the transcript"
+    );
+}
+
+#[tokio::test]
+async fn antigravity_suppresses_unknown_model_key_warning_burst_and_recovers() {
+    let (mut driver, sink, _rx) = test_driver();
+    let chunk = "\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found\n";
+
+    // Reproduce Studio @Chief 01:08 IST: 5 repeated canned MODEL_PLACEHOLDER_M532 chunks
+    // across retry attempts must not leak a single warning row into the transcript, while
+    // still driving RestartSession so the session loop retries cleanly.
+    for (idx, step) in (12790..=12798).step_by(2).enumerate() {
+        let turn = 50 + idx as u64;
+        {
+            let mut turns = driver.turns.locked();
+            turns.prompted = turn;
+            turns.unanswered = 1;
+            turns.session_id = "64009b89-07aa-47cc-9036-540e3679c65b".to_owned();
+            turns.turn_had_tools = false;
+            turns.model_catalog_empty = true;
+            turns.unknown_model_key = None;
+        }
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "64009b89-07aa-47cc-9036-540e3679c65b",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": chunk },
+                    "messageId": format!("step-{step}")
+                }
+            }
+        }));
+        driver
+            .finish_antigravity_turn(turn, json!({ "stopReason": "end_turn" }), None)
+            .await;
+        let (got_turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+            .await
+            .expect("each failed attempt ends with RestartSession");
+        assert_eq!(got_turn, turn);
+        match end {
+            TurnEnd::RestartSession {
+                failure, reason, ..
+            } => {
+                assert_eq!(
+                    failure.title,
+                    "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found"
+                );
+                assert_eq!(
+                    reason,
+                    RestartReason::Catalog {
+                        offline_if_repeated: true
+                    }
+                );
+            }
+            _ => panic!("expected TurnEnd::RestartSession on attempt {idx}"),
+        }
+    }
+    assert!(
+        sink.updates.locked().is_empty(),
+        "none of the 5 canned unknown-model warning rows may reach the transcript"
+    );
+
+    // If agy emits the canned warning and then recovers internally with real output in the
+    // same turn, the warning stays suppressed and real output clears unknown_model_key so the
+    // turn completes cleanly.
+    {
+        let mut turns = driver.turns.locked();
+        turns.prompted = 60;
+        turns.unanswered = 1;
+        turns.turn_had_tools = false;
+        turns.model_catalog_empty = false;
+        turns.unknown_model_key = None;
+    }
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "64009b89-07aa-47cc-9036-540e3679c65b",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": chunk }
+            }
+        }
+    }));
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "64009b89-07aa-47cc-9036-540e3679c65b",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Merged PR #3758 (CIQ-1635)." }
+            }
+        }
+    }));
+    driver
+        .finish_antigravity_turn(60, json!({ "stopReason": "end_turn" }), None)
+        .await;
+    let (got_turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+        .await
+        .expect("recovered turn completes cleanly");
+    assert_eq!(got_turn, 60);
+    assert!(matches!(end, TurnEnd::Completed(_)));
+    let delivered: Vec<String> = sink
+        .updates
+        .locked()
+        .iter()
+        .filter_map(|u| u.pointer("/content/text").and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(delivered, vec!["Merged PR #3758 (CIQ-1635)."]);
+
+    // Normal assistant prose quoting the error text must pass straight through and never
+    // trigger a false RestartSession.
+    sink.updates.locked().clear();
+    {
+        let mut turns = driver.turns.locked();
+        turns.prompted = 61;
+        turns.unanswered = 1;
+        turns.turn_had_tools = false;
+        turns.model_catalog_empty = false;
+        turns.unknown_model_key = None;
+    }
+    let explanation = "I fixed `failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found`.";
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "64009b89-07aa-47cc-9036-540e3679c65b",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": explanation }
+            }
+        }
+    }));
+    driver
+        .finish_antigravity_turn(61, json!({ "stopReason": "end_turn" }), None)
+        .await;
+    let (got_turn, end) = tokio::time::timeout(Duration::from_secs(1), sink.next_end())
+        .await
+        .expect("prose mentioning unknown model key completes normally");
+    assert_eq!(got_turn, 61);
+    assert!(matches!(end, TurnEnd::Completed(_)));
+    let delivered: Vec<String> = sink
+        .updates
+        .locked()
+        .iter()
+        .filter_map(|u| u.pointer("/content/text").and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(delivered, vec![explanation]);
 }
 
 #[test]

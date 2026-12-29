@@ -4130,3 +4130,304 @@ async fn mid_turn_clamp_cancels_blocks_steer_and_rebinds_fail_closed_on_backend_
         "non-reloadable backend (e.g. Hermes !can_load) must restart fresh without resume_id"
     );
 }
+
+struct OfflineCatalogBurstState {
+    /// Number of startups that return mode-only empty-catalog configOptions before DNS recovers.
+    empty_starts_left: std::sync::atomic::AtomicUsize,
+    start_count: std::sync::atomic::AtomicUsize,
+    prompt_count: std::sync::atomic::AtomicUsize,
+    prompts: std::sync::Mutex<Vec<Prompt>>,
+}
+
+static OFFLINE_BURST: std::sync::Mutex<Option<Arc<OfflineCatalogBurstState>>> =
+    std::sync::Mutex::new(None);
+static OFFLINE_BURST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct OfflineCatalogBurstBackend {
+    sink: Sink,
+    state: Arc<OfflineCatalogBurstState>,
+}
+
+impl Backend for OfflineCatalogBurstBackend {
+    type Reply = Value;
+
+    async fn start(
+        launch: &ChatLaunch,
+        _brief: Option<&str>,
+        sink: Sink,
+    ) -> Result<(Self, Opened), String> {
+        let state = OFFLINE_BURST
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("OfflineCatalogBurstState installed");
+        state.start_count.fetch_add(1, Ordering::AcqRel);
+        let remaining = state.empty_starts_left.load(Ordering::Acquire);
+        let offline = if remaining > 0 {
+            state.empty_starts_left.fetch_sub(1, Ordering::AcqRel);
+            true
+        } else {
+            false
+        };
+        let setup = if offline {
+            json!({
+                "configOptions": [{
+                    "id": "mode",
+                    "currentValue": "default",
+                    "options": [{ "value": "default", "name": "Default" }]
+                }]
+            })
+        } else {
+            json!({
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "currentValue": "gemini-4-neon",
+                        "options": [{ "value": "gemini-4-neon", "name": "Gemini Neon" }]
+                    },
+                    {
+                        "id": "thought_level",
+                        "currentValue": "high",
+                        "options": [{ "value": "high", "name": "High" }]
+                    },
+                    {
+                        "id": "mode",
+                        "currentValue": "default",
+                        "options": [{ "value": "default", "name": "Default" }]
+                    }
+                ]
+            })
+        };
+        Ok((
+            Self { sink, state },
+            Opened {
+                session_id: launch
+                    .resume_id
+                    .clone()
+                    .unwrap_or_else(|| "64009b89-07aa-47cc-9036-540e3679c65b".to_owned()),
+                capabilities: json!({}),
+                setup,
+            },
+        ))
+    }
+
+    async fn prompt(&mut self, turn: u64, prompt: Prompt) -> Result<(), String> {
+        self.state.prompt_count.fetch_add(1, Ordering::AcqRel);
+        self.state.prompts.lock().unwrap().push(prompt);
+        self.sink.update(
+            "64009b89-07aa-47cc-9036-540e3679c65b",
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Merged PR #3758 (CIQ-1635)." }
+            }),
+        );
+        self.sink.end_turn(
+            turn,
+            TurnEnd::Completed(json!({ "stopReason": "end_turn" })),
+        );
+        Ok(())
+    }
+
+    fn steer(
+        &mut self,
+        _prompt: Prompt,
+    ) -> impl std::future::Future<Output = Result<Steered, String>> + Send + 'static {
+        std::future::ready(Ok(Steered::PromptRequired))
+    }
+
+    async fn cancel(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_permission_mode(&mut self, _mode: PermissionMode) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn set_config(&mut self, _config_id: &str, _value: &str) -> Result<Value, String> {
+        Ok(Value::Null)
+    }
+
+    async fn stop_task(&mut self, _task_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn rewind(&mut self, _message_id: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    async fn closed(&self) -> String {
+        std::future::pending().await
+    }
+
+    fn pid(&self) -> u32 {
+        1
+    }
+
+    async fn release(self) -> Result<(Value, Released), String> {
+        Err("unused".into())
+    }
+
+    fn adopt(
+        _launch: &ChatLaunch,
+        _sink: Sink,
+        _state: Value,
+        _agent: (Process, Writer, Lines),
+    ) -> Result<Self, String> {
+        Err("unused".into())
+    }
+
+    fn responder(&self, _reply: Self::Reply) -> Respond {
+        Box::new(|_| {})
+    }
+}
+
+#[tokio::test]
+async fn antigravity_offline_catalog_retry_burst_skips_empty_prompt_and_recovers_cleanly() {
+    let _guard = OFFLINE_BURST_LOCK.lock().await;
+    // Reproduce Studio @Chief 01:08 IST: initial start + 5 backoff rebinds while DNS is down
+    // all return an empty model catalog; the 6th rebind sees DNS back with a hydrated catalog.
+    let state = Arc::new(OfflineCatalogBurstState {
+        empty_starts_left: std::sync::atomic::AtomicUsize::new(6),
+        start_count: std::sync::atomic::AtomicUsize::new(0),
+        prompt_count: std::sync::atomic::AtomicUsize::new(0),
+        prompts: std::sync::Mutex::new(Vec::new()),
+    });
+    *OFFLINE_BURST.lock().unwrap() = Some(state.clone());
+
+    let mut launch = antigravity_launch();
+    launch.resume_id = Some("64009b89-07aa-47cc-9036-540e3679c65b".to_owned());
+    let (chat, mut rx) = Chat::for_test(launch.clone(), true);
+    chat.set_network_retry_policy(NetworkRetryPolicy {
+        delays: vec![std::time::Duration::from_millis(5)],
+        max_window: std::time::Duration::from_secs(10),
+        max_attempts: None,
+    });
+
+    let trigger_text = "marketingiq-web PR #3758 CI #3 (CIQ-1635)";
+    let _ = chat.send(ChatCommand::Prompt {
+        message_id: Some("trg-12070".to_owned()),
+        text: trigger_text.to_owned(),
+        paths: Vec::new(),
+        context: Vec::new(),
+        shown: false,
+        whose: Whose::of(false),
+    });
+
+    let mut current_launch = launch.clone();
+    let mut current_rebind: Option<Box<Rebind>> = None;
+    let chat_loop = chat.clone();
+    let runner = tokio::spawn(async move {
+        loop {
+            match run::<OfflineCatalogBurstBackend>(
+                chat_loop.clone(),
+                current_launch.clone(),
+                &mut rx,
+                Begin::Start {
+                    rebind: current_rebind.take(),
+                    notice: None,
+                },
+            )
+            .await
+            {
+                Ok(Outcome::Rebind(rebind)) => {
+                    current_launch = rebind.launch.clone();
+                    current_rebind = Some(rebind);
+                }
+                other => break other,
+            }
+        }
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if chat.feed.last_answer().as_deref() == Some("Merged PR #3758 (CIQ-1635).")
+                && !chat.prompted()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Studio @Chief 01:08 offline catalog burst must recover cleanly once online");
+
+    runner.abort();
+    assert_eq!(
+        state.start_count.load(Ordering::Acquire),
+        7,
+        "1 initial degraded start + 5 offline retry rebinds + 1 hydrated online start"
+    );
+    assert_eq!(
+        state.prompt_count.load(Ordering::Acquire),
+        1,
+        "must never dispatch session/prompt into an empty-catalog Antigravity process across offline retries"
+    );
+    assert_eq!(state.prompts.lock().unwrap()[0].text, trigger_text);
+    assert!(!chat.offline_failed.load(Ordering::Acquire));
+    assert!(!chat.retry_waits.load(Ordering::Acquire));
+    assert_eq!(chat.feed.reconnecting(), None);
+
+    // Also verify bounded exhaustion: if the retry policy expires while Antigravity remains
+    // stuck with an empty catalog, the permanent offline failure surfaces cleanly.
+    let exhausted_state = Arc::new(OfflineCatalogBurstState {
+        empty_starts_left: std::sync::atomic::AtomicUsize::new(10),
+        start_count: std::sync::atomic::AtomicUsize::new(0),
+        prompt_count: std::sync::atomic::AtomicUsize::new(0),
+        prompts: std::sync::Mutex::new(Vec::new()),
+    });
+    *OFFLINE_BURST.lock().unwrap() = Some(exhausted_state.clone());
+
+    let (chat_ex, mut rx_ex) = Chat::for_test(launch.clone(), true);
+    chat_ex.set_network_retry_policy(NetworkRetryPolicy {
+        delays: vec![std::time::Duration::from_millis(5)],
+        max_window: std::time::Duration::from_secs(10),
+        max_attempts: Some(2),
+    });
+    let _ = chat_ex.send(ChatCommand::Prompt {
+        message_id: Some("trg-exhaust".to_owned()),
+        text: "still offline".to_owned(),
+        paths: Vec::new(),
+        context: Vec::new(),
+        shown: false,
+        whose: Whose::of(false),
+    });
+    let mut ex_launch = launch;
+    let mut ex_rebind: Option<Box<Rebind>> = None;
+    let chat_ex_loop = chat_ex.clone();
+    let ex_runner = tokio::spawn(async move {
+        loop {
+            match run::<OfflineCatalogBurstBackend>(
+                chat_ex_loop.clone(),
+                ex_launch.clone(),
+                &mut rx_ex,
+                Begin::Start {
+                    rebind: ex_rebind.take(),
+                    notice: None,
+                },
+            )
+            .await
+            {
+                Ok(Outcome::Rebind(rebind)) => {
+                    ex_launch = rebind.launch.clone();
+                    ex_rebind = Some(rebind);
+                }
+                other => break other,
+            }
+        }
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if chat_ex.retry_waits.load(Ordering::Acquire) && !chat_ex.prompted() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("exhausted offline catalog retries must surface failure with Retry available");
+
+    ex_runner.abort();
+    assert!(chat_ex.offline_failed.load(Ordering::Acquire));
+    assert_eq!(exhausted_state.prompt_count.load(Ordering::Acquire), 0);
+}

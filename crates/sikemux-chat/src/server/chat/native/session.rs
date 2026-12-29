@@ -1174,6 +1174,12 @@ enum Summarise {
 }
 
 impl<B: Backend> Running<'_, B> {
+    fn empty_antigravity_catalog(&self) -> bool {
+        self.provider == "antigravity"
+            && self.state.setup.get("configOptions").is_some()
+            && !crate::acp::pickers::offers_any(&self.state.setup, "model")
+    }
+
     /// Waits out a stop asked before this core took the chat over, and sends the prompt the
     /// agent was started again to carry on with.
     async fn opened(&mut self, replay: Option<Replay>) -> ControlFlow<Outcome> {
@@ -1192,6 +1198,25 @@ impl<B: Backend> Running<'_, B> {
             if replay.announce {
                 self.take_calm_reports(&mut replay);
                 self.show(&replay);
+            }
+            if self.state.catalog_restarted && self.empty_antigravity_catalog() {
+                if replay.announce {
+                    self.chat.begin_turn();
+                }
+                self.state.last_prompt = Some(Replay {
+                    announce: false,
+                    ..replay
+                });
+                if self.schedule_network_retry(true) {
+                    return ControlFlow::Continue(());
+                }
+                self.fail_network_permanently(
+                    Failure::lost_connection(
+                        "Antigravity could not load its model catalog while offline",
+                    ),
+                    None,
+                );
+                return ControlFlow::Continue(());
             }
             if !crate::server::chat::prompt::is_command(&replay.text) {
                 self.rotate_if_due().await;
@@ -2562,9 +2587,7 @@ impl<B: Backend> Running<'_, B> {
         let sign_in_changed = changed.is_some()
             && self.state.signed_in_at_start.is_some()
             && changed != self.state.signed_in_at_start;
-        let empty_antigravity_catalog = self.provider == "antigravity"
-            && self.state.setup.get("configOptions").is_some()
-            && !crate::acp::pickers::offers_any(&self.state.setup, "model");
+        let empty_antigravity_catalog = self.empty_antigravity_catalog();
         if self.state.reloadable
             && (sign_in_changed || self.state.rebind_for_mcp || empty_antigravity_catalog)
         {

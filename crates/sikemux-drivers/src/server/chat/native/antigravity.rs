@@ -880,6 +880,28 @@ pub(super) fn is_suppressed_error_notice(update: &Value) -> bool {
         && (text.contains("do not have a valid license") || text.contains("(#3501)"))
 }
 
+/// Canned executor-construction warning Antigravity streams into `agent_message_chunk` before
+/// failing a turn with an unknown model key or missing plan model. Suppressing it keeps retries
+/// from leaking raw `⚠ failed to construct executor: ...` rows into the transcript while
+/// returning the cleaned error text for turn-end classification.
+pub(super) fn unknown_model_key_notice(update: &Value) -> Option<String> {
+    if update.get("sessionUpdate").and_then(Value::as_str) != Some("agent_message_chunk") {
+        return None;
+    }
+    let text = update
+        .pointer("/content/text")
+        .and_then(Value::as_str)
+        .map(str::trim)?;
+    if text.len() > 300 || text.contains('\n') {
+        return None;
+    }
+    let body = text
+        .strip_prefix('⚠')?
+        .trim_start_matches('\u{fe0f}')
+        .trim();
+    is_unknown_model_key_text(body).then(|| body.to_owned())
+}
+
 /// What the person reads when Google's server cut off an answer it had already given in full.
 pub(super) const DROPPED_ANSWER: &str =
     "Google's server dropped Antigravity's answer at the last moment, so nothing in it ran";
