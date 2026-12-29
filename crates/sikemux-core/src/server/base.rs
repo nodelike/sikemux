@@ -415,7 +415,9 @@ pub(super) fn chat_above() -> ChatAbove {
         locate_saved: saved::locate,
         note_elsewhere: team_told::note_elsewhere,
         mention_elsewhere,
-        find_elsewhere: |core, agent_id| Box::pin(super::hosts::peers::find(core, agent_id)),
+        find_elsewhere: |core, caller, agent_id| {
+            Box::pin(super::hosts::peers::find(core, caller, "", agent_id, false))
+        },
         open_work: team_told::open_work,
         carryover_working_state: team_told::carryover_working_state,
         carryover_assets: team_told::carryover_assets,

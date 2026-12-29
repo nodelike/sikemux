@@ -402,7 +402,8 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                 .into(),
         );
     }
-    super::hosts::peers::find(core, &to).await;
+    let caller_project = super::caller::project_of(core, request);
+    super::hosts::peers::find(core, &from, &caller_project, &to, true).await;
     let found = {
         let (core, request, answers) = (core.clone(), request.clone(), answers.clone());
         blocking(move || {
@@ -600,7 +601,15 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         }
     }
     if target.reach == Reach::Remote {
-        let sent = carry(core, &target, letter, answers, run_on.map(str::to_owned)).await?;
+        let sent = carry(
+            core,
+            &caller_project,
+            &target,
+            letter,
+            answers,
+            run_on.map(str::to_owned),
+        )
+        .await?;
         if let Some(ask_id) = updating_ask {
             mark_updating_for_target(core, &ask_id, &target);
         }
@@ -1171,6 +1180,7 @@ async fn settle_answer(
 /// two agents that keep messaging each other across hosts are held too.
 async fn carry(
     core: &Arc<Core>,
+    caller_project: &str,
     target: &Listed,
     letter: Letter,
     question: Option<Answering>,
@@ -1195,11 +1205,11 @@ async fn carry(
         after_turn: false,
     };
     let from_boundary = Sender::of(&letter.from_id).is_none().then(|| {
-        let sender_project = core
-            .names()
-            .get(&letter.from_id)
-            .map(|named| named.project)
-            .unwrap_or_default();
+        let sender_project = if !caller_project.is_empty() {
+            caller_project.to_owned()
+        } else {
+            super::roster::project_of_agent(core, &letter.from_id)
+        };
         super::roster::agent_boundary_snapshot(core, &letter.from_id, &sender_project)
     });
     let sent = super::hosts::route::deliver(
@@ -1301,26 +1311,35 @@ pub(crate) async fn from_host(
         let core = core.clone();
         let from_id = carried.from_id.clone();
         let from_boundary = carried.from_boundary.clone();
-        let check_boundary = carried.kind == MessageKind::Message
-            && from_boundary.is_some()
-            && Sender::of(&from_id).is_none()
-            && carried.answered.is_none()
-            && carried.question.is_none();
+        let kind = carried.kind;
+        let has_answered = carried.answered.is_some();
+        let question_id = carried.question.as_ref().map(|q| q.id.clone());
         blocking(move || {
             let target = listed(&core)
                 .into_iter()
                 .find(|agent| agent.agent_id == to && agent.reach != Reach::Remote)
                 .or_else(|| resting_target(&core, &to))
                 .ok_or_else(|| crate::server::CoreError::from("that agent is not on this host"))?;
-            let grant = if check_boundary && core.hosts().team.get(&from_id).is_none() {
-                super::roster::check_space_access_grant_with_caller_boundary(
+            let verified_question = question_id.as_deref().is_some_and(|id| {
+                core.harness()
+                    .questions
+                    .asked_of(&from_id, &target.agent_id, id)
+                    .is_some()
+            });
+            let grant = if Sender::of(&from_id).is_none() && !verified_question {
+                let mode = if kind == MessageKind::Message && !has_answered && question_id.is_none()
+                {
+                    AccessMode::Send { explicit_id: true }
+                } else {
+                    AccessMode::Send { explicit_id: false }
+                };
+                super::roster::check_remote_space_access(
                     &core,
                     &from_id,
-                    "",
                     from_boundary.as_ref(),
                     &target.project,
                     &target.agent_id,
-                    AccessMode::Send { explicit_id: true },
+                    mode,
                 )
                 .map_err(crate::server::CoreError::from)?
             } else {
@@ -1523,9 +1542,9 @@ pub(crate) async fn answer(
         return Box::pin(deliver(core, &target, letter)).await;
     }
     if target.reach == Reach::Remote {
-        let mut delivered = carry(core, &target, letter, None, None).await?;
+        let mut delivered = carry(core, "", &target, letter, None, None).await?;
         for letter in rest {
-            delivered = carry(core, &target, letter, None, None).await?;
+            delivered = carry(core, "", &target, letter, None, None).await?;
         }
         return Ok(delivered);
     }

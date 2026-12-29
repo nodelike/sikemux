@@ -900,44 +900,56 @@ pub(super) async fn deliver_here(
     } else {
         None
     };
-    if !teammate && !answer_copy {
-        super::peers::heard_from(
-            core,
-            host,
-            &carried.from_id,
-            &carried.from_name,
-            &carried.cli,
+    let peer_record = (!teammate && !answer_copy).then(|| {
+        (
+            carried.from_id.clone(),
+            carried.from_name.clone(),
+            carried.cli.clone(),
             carried.from_boundary.clone(),
-        );
+        )
+    });
+    let report_status =
+        (carried.kind == MessageKind::Report && !carried.cli.is_empty()).then(|| {
+            (
+                carried.cli.clone(),
+                super::machine::is_failure_report_with_auth_expired(&carried.text),
+                super::machine::is_failure_report(&carried.text),
+            )
+        });
+    let host_name = (teammate || !answer_copy).then(|| name_of(core, host));
+    let delivered = messages::from_host(core, host_name.as_deref(), carried, landed).await?;
+    if let Some((from_id, from_name, cli, boundary)) = peer_record {
+        super::peers::heard_from(core, host, &from_id, &from_name, &cli, boundary);
     }
-    if carried.kind == MessageKind::Report && !carried.cli.is_empty() {
-        if super::machine::is_failure_report_with_auth_expired(&carried.text) {
+    if let Some((cli, auth_expired, is_failure)) = report_status {
+        if auth_expired {
             core.hosts()
                 .machines
-                .mark_auth_expired(host, &carried.cli, epoch_ms());
+                .mark_auth_expired(host, &cli, epoch_ms());
             super::machine::ask_status(core, host);
-        } else if !super::machine::is_failure_report(&carried.text)
-            && core.hosts().machines.clear_auth_expired(host, &carried.cli)
-        {
+        } else if !is_failure && core.hosts().machines.clear_auth_expired(host, &cli) {
             super::machine::ask_status(core, host);
         }
     }
-    let host = (teammate || !answer_copy).then(|| name_of(core, host));
-    messages::from_host(core, host.as_deref(), carried, landed).await
+    Ok(delivered)
 }
 
 /// What `caller` reads of `agent_id`, an agent on another host.
 pub(crate) async fn read(
     core: &Arc<Core>,
     caller: &str,
+    caller_project: &str,
     agent_id: &str,
     cursor: Option<String>,
 ) -> Result<Value, String> {
     let (host, shown) = placed(core, agent_id)?;
+    let caller_boundary = (!caller.is_empty())
+        .then(|| crate::server::roster::agent_boundary_snapshot(core, caller, caller_project));
     let params = params_of::<asks::Read>(&ReadParams {
         caller: caller.to_owned(),
         agent_id: agent_id.to_owned(),
         cursor,
+        caller_boundary,
     });
     let mut answer = ask(core, &host, asks::Read::METHOD, params, None, ASK_WAIT)
         .await
@@ -957,13 +969,43 @@ pub(crate) async fn read(
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ReadParams {
-    caller: String,
-    agent_id: String,
-    cursor: Option<String>,
+    pub(super) caller: String,
+    pub(super) agent_id: String,
+    pub(super) cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) caller_boundary: Option<super::peers::PeerBoundary>,
 }
 
 /// What an agent on one of the person's own linked hosts reads of an agent here.
 pub(super) async fn read_here(core: &Arc<Core>, params: ReadParams) -> Result<Value, String> {
+    {
+        let core = core.clone();
+        let caller = params.caller.clone();
+        let agent_id = params.agent_id.clone();
+        let caller_boundary = params.caller_boundary.clone();
+        blocking(move || {
+            let target_project = crate::server::roster::listed(&core)
+                .into_iter()
+                .find(|agent| {
+                    agent.agent_id == agent_id
+                        && agent.reach != crate::server::roster::Reach::Remote
+                })
+                .map(|agent| agent.project)
+                .unwrap_or_else(|| crate::server::roster::project_of_agent(&core, &agent_id));
+            crate::server::roster::check_remote_space_access(
+                &core,
+                &caller,
+                caller_boundary.as_ref(),
+                &target_project,
+                &agent_id,
+                crate::server::roster::AccessMode::Read,
+            )
+            .map(|_| ())
+            .map_err(crate::server::CoreError::from)
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    }
     follow::read_here(core, params.agent_id, params.cursor).await
 }
 

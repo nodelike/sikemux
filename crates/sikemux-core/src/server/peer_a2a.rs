@@ -5170,7 +5170,6 @@ mod tests {
                 true,
                 "Project A sensitive incident note DO_NOT_LEAK",
             ),
-            (&folder_a, "personal", false, "Personal note DO_NOT_LEAK"),
             (
                 &folder_b,
                 "project",
@@ -5196,6 +5195,24 @@ mod tests {
             .await
             .expect("seed memory");
         }
+        crate::server::memory::person_add(
+            &core,
+            crate::server::access::Peer::Local,
+            crate::server::memory::MemoryAddParams {
+                project: folder_a.clone(),
+                entry: crate::server::memory::NewMemory::Knowledge {
+                    text: "Personal note DO_NOT_LEAK".into(),
+                    about: Vec::new(),
+                    sensitive: false,
+                    check: None,
+                    store: sikemux_view::memory::Store::Personal,
+                    pinned: false,
+                    supersedes: None,
+                },
+            },
+        )
+        .await
+        .expect("seed personal memory");
 
         // Seed research sources in bound project A, project B, and personal store.
         let src_a = crate::server::memory::research::tool_ingest(

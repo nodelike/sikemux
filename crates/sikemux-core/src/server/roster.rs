@@ -1046,15 +1046,24 @@ pub(crate) enum SpaceAccessGrant {
 }
 
 fn team_root(core: &Core, agent_id: &str) -> String {
-    if let Some(parent) = core
-        .hosts()
-        .team
-        .get(agent_id)
-        .and_then(|foreign| foreign.parent)
-    {
-        return core.names().team_of(&parent);
+    let mut current = agent_id.to_owned();
+    for _ in 0..16 {
+        if let Some(parent) = core
+            .hosts()
+            .team
+            .get(&current)
+            .and_then(|foreign| foreign.parent)
+        {
+            current = parent;
+            continue;
+        }
+        let next = core.names().team_of(&current);
+        if next == current {
+            break;
+        }
+        current = next;
     }
-    core.names().team_of(agent_id)
+    current
 }
 
 pub(crate) fn same_team(core: &Core, caller: &str, target_agent_id: &str) -> bool {
@@ -1067,6 +1076,23 @@ pub(crate) fn same_team(core: &Core, caller: &str, target_agent_id: &str) -> boo
     team_root(core, target_agent_id) == team_root(core, caller)
         || started_by(core, target_agent_id, caller)
         || started_by(core, caller, target_agent_id)
+}
+
+pub(crate) fn project_of_agent(core: &Core, agent_id: &str) -> String {
+    if agent_id.is_empty() {
+        return String::new();
+    }
+    core.names()
+        .get(agent_id)
+        .map(|named| named.project)
+        .filter(|project| !project.is_empty())
+        .or_else(|| {
+            core.workspaces()
+                .agent(agent_id)
+                .map(|agent| agent.project)
+                .filter(|project| !project.is_empty())
+        })
+        .unwrap_or_default()
 }
 
 fn resolve_agent_boundary(
@@ -1084,20 +1110,25 @@ fn resolve_agent_boundary(
             .then(|| core.hosts().peers.boundary(agent_id))
             .flatten()
     });
+    let effective_project = if !project_path.is_empty() {
+        project_path.to_owned()
+    } else {
+        project_of_agent(core, agent_id)
+    };
     let local_org = super::shares::caller_boundary_org(
         core,
         (!agent_id.is_empty()).then_some(agent_id),
-        project_path,
+        &effective_project,
     );
     let org = local_org
         .or_else(|| remote.as_ref().and_then(|boundary| boundary.org_id.clone()))
         .map(|org| super::space::taint::canonical_org_key(&org))
         .filter(|org| !org.is_empty());
 
-    let local_space = (!project_path.is_empty())
+    let local_space = (!effective_project.is_empty())
         .then(|| {
             core.workspaces()
-                .space_of_path(std::path::Path::new(project_path))
+                .space_of_path(std::path::Path::new(&effective_project))
         })
         .flatten()
         .or_else(|| {
@@ -1127,7 +1158,71 @@ pub(crate) fn agent_boundary_snapshot(
     project_path: &str,
 ) -> super::hosts::peers::PeerBoundary {
     let (org_id, _, space_id) = resolve_agent_boundary(core, agent_id, project_path, None);
-    super::hosts::peers::PeerBoundary { org_id, space_id }
+    let taint = if agent_id.is_empty() {
+        Default::default()
+    } else {
+        let state = core.space().taint().state(agent_id);
+        super::hosts::peers::PeerTaint {
+            read_private: state.read_private,
+            read_personal_vault: state.read_personal_vault,
+            read_orgs: state.read_orgs,
+            read_summary_only_scopes: state.read_summary_only_scopes,
+        }
+    };
+    super::hosts::peers::PeerBoundary {
+        org_id,
+        space_id,
+        taint,
+    }
+}
+
+pub(crate) fn target_boundary_snapshot(
+    core: &Core,
+    agent_id: &str,
+    project_path: &str,
+) -> super::hosts::peers::PeerBoundary {
+    let (org_id, _, space_id) = resolve_agent_boundary(core, agent_id, project_path, None);
+    super::hosts::peers::PeerBoundary {
+        org_id,
+        space_id,
+        taint: Default::default(),
+    }
+}
+
+/// Enforces Space/Org isolation on a serving host for an inbound linked-host request (`from_host`,
+/// `peers::here`, `route::read_here`). Fails closed when a non-team remote caller omits
+/// `caller_boundary` while targeting an agent inside an Org or Space.
+pub(crate) fn check_remote_space_access(
+    core: &Core,
+    caller: &str,
+    caller_boundary: Option<&super::hosts::peers::PeerBoundary>,
+    target_project: &str,
+    target_agent_id: &str,
+    mode: AccessMode,
+) -> Result<SpaceAccessGrant, String> {
+    if same_team(core, caller, target_agent_id) {
+        return Ok(SpaceAccessGrant::Normal);
+    }
+    let Some(boundary) = caller_boundary else {
+        let (target_org, _, target_space_id) =
+            resolve_agent_boundary(core, target_agent_id, target_project, None);
+        if target_org.is_some() || target_space_id.is_some() {
+            return Err(
+                "Home/Work boundary guard refused remote agent access without sender Space boundary metadata."
+                    .into(),
+            );
+        }
+        return Ok(SpaceAccessGrant::Normal);
+    };
+    check_space_access_grant_with_caller_boundary(
+        core,
+        caller,
+        "",
+        Some(boundary),
+        target_project,
+        target_agent_id,
+        mode,
+    )
 }
 
 /// Enforces Space and Work/Personal org boundaries on cross-project agent discovery, reading,
@@ -1191,21 +1286,30 @@ pub(crate) fn check_space_access_grant_with_caller_boundary(
     let (target_org, target_space, target_space_id) =
         resolve_agent_boundary(core, target_agent_id, target_project, None);
 
-    if (caller_project.is_empty() || target_project.is_empty())
-        && caller_org.is_none()
-        && target_org.is_none()
-        && caller_space_id.is_none()
-        && target_space_id.is_none()
-    {
-        return Ok(SpaceAccessGrant::Normal);
-    }
-
     let crosses_boundary = caller_org != target_org || caller_space_id != target_space_id;
-    let taint = if caller.is_empty() {
+    let mut taint = if caller.is_empty() {
         Default::default()
     } else {
         core.space().taint().state(caller)
     };
+    if let Some(carried_taint) = caller_boundary.map(|boundary| &boundary.taint) {
+        taint.read_private |= carried_taint.read_private;
+        taint.read_personal_vault |= carried_taint.read_personal_vault;
+        for org in &carried_taint.read_orgs {
+            if !taint.read_orgs.iter().any(|existing| existing == org) {
+                taint.read_orgs.push(org.clone());
+            }
+        }
+        for scope in &carried_taint.read_summary_only_scopes {
+            if !taint
+                .read_summary_only_scopes
+                .iter()
+                .any(|existing| existing == scope)
+            {
+                taint.read_summary_only_scopes.push(scope.clone());
+            }
+        }
+    }
     if crosses_boundary && !taint.read_summary_only_scopes.is_empty() {
         return Err(
             "Home/Work boundary guard refused cross-Space agent access from session holding summary-only confidential data."
@@ -1238,6 +1342,15 @@ pub(crate) fn check_space_access_grant_with_caller_boundary(
                 ));
             }
         }
+    }
+
+    if (caller_project.is_empty() || target_project.is_empty())
+        && caller_org.is_none()
+        && target_org.is_none()
+        && caller_space_id.is_none()
+        && target_space_id.is_none()
+    {
+        return Ok(SpaceAccessGrant::Normal);
     }
 
     let boundary_err: Option<String> = if caller_org != target_org {

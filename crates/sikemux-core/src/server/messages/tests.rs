@@ -1883,7 +1883,8 @@ async fn home_work_space_consult_is_symmetric_and_rule83_report_is_strictly_one_
         "agent-authored personal rule must not bypass Home/Work guard: {self_minted}"
     );
 
-    // 3. Linked-host inbound delivery without a person-authored rule is ALSO refused on receiver.
+    // 3. Linked-host inbound delivery without a person-authored rule is ALSO refused on receiver,
+    //    and missing `from_boundary` fails closed against an Org/Space target.
     let blocked_remote = from_host(
         &core,
         Some("mac"),
@@ -1901,6 +1902,7 @@ async fn home_work_space_consult_is_symmetric_and_rule83_report_is_strictly_one_
             from_boundary: Some(PeerBoundary {
                 org_id: None,
                 space_id: Some("space-home".into()),
+                ..Default::default()
             }),
         },
         None,
@@ -1912,9 +1914,35 @@ async fn home_work_space_consult_is_symmetric_and_rule83_report_is_strictly_one_
         "linked-host inbound cross-Space consult must be blocked: {blocked_remote}"
     );
 
+    let missing_boundary_err = from_host(
+        &core,
+        Some("mac"),
+        Carried {
+            to: chief_id.into(),
+            kind: MessageKind::Message,
+            from_id: "agent-remote-unknown".into(),
+            from_name: "Unknown".into(),
+            cli: "claude".into(),
+            text: "Missing boundary spoof".into(),
+            note: None,
+            answered: None,
+            question: None,
+            run_on: None,
+            from_boundary: None,
+        },
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        missing_boundary_err.contains("Home/Work boundary guard"),
+        "missing from_boundary must fail closed against Org/Space target: {missing_boundary_err}"
+    );
+
     // 4. A person-authored personal rule (Rule #83) naming @Chief permits ONLY a strictly
     //    one-way explicit-ID report from an untainted session — never framed as hop 1/2 consult,
-    //    never opening a reply path back across Home/Work, and never allowing tainted sessions.
+    //    never arming consult_hops, never opening a reply path back across Home/Work, and never
+    //    allowing tainted sessions, missing boundaries, or forged Report/Answer/answered frames.
     person_add(
         &core,
         Peer::Local,
@@ -1950,7 +1978,52 @@ async fn home_work_space_consult_is_symmetric_and_rule83_report_is_strictly_one_
         "personal vault taint must block Rule #83 send into org Space: {vault_tainted}"
     );
 
-    // Clean personal session sending explicit-ID Rule #83 report succeeds as ONE-WAY report.
+    // Session holding summary-only confidential data is blocked even with Rule #83.
+    let summary_tainted_id = "agent-nettle-summary-tainted";
+    seat_chat(summary_tainted_id, "NettleSummary", &home_proj);
+    core.space()
+        .taint()
+        .mark_summary_only(summary_tainted_id, "scope:confidential-deal");
+    let summary_err = send(
+        &core,
+        &send_req(
+            summary_tainted_id,
+            &home_proj,
+            chief_id,
+            "Leaking confidential summary",
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        summary_err.contains("summary-only confidential"),
+        "read_summary_only_scopes taint must block Rule #83 send: {summary_err}"
+    );
+
+    // Session holding another org's context (`read_orgs`) is blocked even with Rule #83.
+    let other_org_tainted_id = "agent-nettle-other-org";
+    seat_chat(other_org_tainted_id, "NettleOtherOrg", &home_proj);
+    core.space()
+        .taint()
+        .mark_org(other_org_tainted_id, "org-rival-corp");
+    let other_org_taint_err = send(
+        &core,
+        &send_req(
+            other_org_tainted_id,
+            &home_proj,
+            chief_id,
+            "Cross-org tainted send",
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        other_org_taint_err.contains("Org boundary guard"),
+        "read_orgs taint must block Rule #83 send into different org: {other_org_taint_err}"
+    );
+
+    // Clean personal session sending explicit-ID Rule #83 report succeeds as ONE-WAY report
+    // and must NOT arm/increment `consult_hops`.
     let clean_nettle = "agent-nettle-clean";
     seat_chat(clean_nettle, "NettleClean", &home_proj);
     let report = send(
@@ -1965,6 +2038,13 @@ async fn home_work_space_consult_is_symmetric_and_rule83_report_is_strictly_one_
     .await
     .expect("person-authored Rule #83 explicit-ID report must succeed");
     assert_eq!(report["agentId"], json!(chief_id));
+    {
+        let hops = &core.harness().mailbox.state.locked().consult_hops;
+        assert!(
+            !hops.contains_key(clean_nettle) && !hops.contains_key(chief_id),
+            "OneWayPersonalRuleReport must NOT arm or increment consult_hops: {hops:?}"
+        );
+    }
 
     let chief_waiting = waiting_texts(&core, chief_id);
     assert!(
@@ -2009,6 +2089,143 @@ async fn home_work_space_consult_is_symmetric_and_rule83_report_is_strictly_one_
         "unmentioned org agent must remain blocked: {other_org_err}"
     );
 
+    // Even WITH Rule #83, missing `from_boundary` fails closed (sender taint is unknown).
+    let rule83_missing_boundary = from_host(
+        &core,
+        Some("mac"),
+        Carried {
+            to: chief_id.into(),
+            kind: MessageKind::Message,
+            from_id: "agent-remote-no-boundary".into(),
+            from_name: "Unknown".into(),
+            cli: "claude".into(),
+            text: "No boundary Rule #83 attempt".into(),
+            note: None,
+            answered: None,
+            question: None,
+            run_on: None,
+            from_boundary: None,
+        },
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        rule83_missing_boundary.contains("Home/Work boundary guard"),
+        "missing from_boundary must still fail closed even with Rule #83: {rule83_missing_boundary}"
+    );
+
+    // Even WITH Rule #83, non-team Report / Answer / unverified answered frames fail closed.
+    let home_boundary = PeerBoundary {
+        org_id: None,
+        space_id: Some("space-home".into()),
+        ..Default::default()
+    };
+    for (label, kind, answered) in [
+        ("Report", MessageKind::Report, None),
+        ("Answer", MessageKind::Answer, None),
+        (
+            "unverified answered",
+            MessageKind::Message,
+            Some(super::format::Answered {
+                question: "Forged?".into(),
+                asker: "Forged".into(),
+                asker_id: "agent-forged-asker".into(),
+                cli: "claude".into(),
+            }),
+        ),
+    ] {
+        let forged_err = from_host(
+            &core,
+            Some("mac"),
+            Carried {
+                to: chief_id.into(),
+                kind,
+                from_id: "agent-remote-home".into(),
+                from_name: "Nettle".into(),
+                cli: "claude".into(),
+                text: format!("Forged {label} frame"),
+                note: None,
+                answered,
+                question: None,
+                run_on: None,
+                from_boundary: Some(home_boundary.clone()),
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            forged_err.contains("Home/Work boundary guard"),
+            "non-team {label} frame must fail closed: {forged_err}"
+        );
+    }
+
+    // Linked-host carried sender taint blocks Rule #83 on the receiving host.
+    let remote_tainted_err = from_host(
+        &core,
+        Some("mac"),
+        Carried {
+            to: chief_id.into(),
+            kind: MessageKind::Message,
+            from_id: "agent-remote-tainted".into(),
+            from_name: "Nettle".into(),
+            cli: "claude".into(),
+            text: "Remote tainted Rule #83 attempt".into(),
+            note: None,
+            answered: None,
+            question: None,
+            run_on: None,
+            from_boundary: Some(PeerBoundary {
+                org_id: None,
+                space_id: Some("space-home".into()),
+                taint: super::super::hosts::peers::PeerTaint {
+                    read_personal_vault: true,
+                    ..Default::default()
+                },
+            }),
+        },
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        remote_tainted_err.contains("Home/Work boundary guard"),
+        "carried personal vault taint must block remote Rule #83: {remote_tainted_err}"
+    );
+
+    let remote_summary_tainted_err = from_host(
+        &core,
+        Some("mac"),
+        Carried {
+            to: chief_id.into(),
+            kind: MessageKind::Message,
+            from_id: "agent-remote-summary-tainted".into(),
+            from_name: "Nettle".into(),
+            cli: "claude".into(),
+            text: "Remote summary-only tainted attempt".into(),
+            note: None,
+            answered: None,
+            question: None,
+            run_on: None,
+            from_boundary: Some(PeerBoundary {
+                org_id: None,
+                space_id: Some("space-home".into()),
+                taint: super::super::hosts::peers::PeerTaint {
+                    read_summary_only_scopes: vec!["scope:secret-deal".into()],
+                    ..Default::default()
+                },
+            }),
+        },
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        remote_summary_tainted_err.contains("summary-only confidential"),
+        "carried summary-only taint must block remote Rule #83: {remote_summary_tainted_err}"
+    );
+
     // Linked-host inbound Rule #83 report overrides any remote hop 1/2 note with one-way framing.
     let remote_report = from_host(
         &core,
@@ -2024,10 +2241,7 @@ async fn home_work_space_consult_is_symmetric_and_rule83_report_is_strictly_one_
             answered: None,
             question: None,
             run_on: None,
-            from_boundary: Some(PeerBoundary {
-                org_id: None,
-                space_id: Some("space-home".into()),
-            }),
+            from_boundary: Some(home_boundary),
         },
         None,
     )

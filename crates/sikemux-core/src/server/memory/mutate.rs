@@ -6,6 +6,7 @@ use sikemux_view::memory::{Knowledge, Learned, MemoryCheck, MemoryRule, Stale, S
 
 use super::super::board::goal;
 use super::super::parts::Parts;
+use super::super::workspace_state::WorkspaceParts;
 use super::super::Core;
 use super::tools::{said_by_person, BRING_BACK};
 use super::{
@@ -115,6 +116,104 @@ pub(super) fn check_add_org_boundaries(
     }
 }
 
+#[derive(Default)]
+struct CallerWorkspaceBoundary {
+    space_id: Option<String>,
+    space_org: Option<String>,
+    boundary_org: Option<String>,
+}
+
+fn check_agent_write_boundaries_with_state(
+    core: &Core,
+    state: &State,
+    agent_id: &str,
+    project: &str,
+    store: Store,
+    workspace: &CallerWorkspaceBoundary,
+) -> Result<(), String> {
+    let caller_space = state
+        .space_id_of(project)
+        .map(str::to_owned)
+        .or_else(|| workspace.space_id.clone());
+    let space_org = caller_space
+        .as_deref()
+        .and_then(|sid| state.space_orgs.get(sid).cloned().flatten())
+        .or_else(|| workspace.space_org.clone());
+    let mut project_orgs: Vec<String> = Vec::new();
+    if let Some(org) = space_org.as_deref().filter(|o| !o.is_empty()) {
+        project_orgs.push(org.to_owned());
+    }
+    if let Some(org) = workspace
+        .boundary_org
+        .as_deref()
+        .filter(|org| !org.is_empty())
+        .map(str::to_owned)
+    {
+        if !project_orgs.contains(&org) {
+            project_orgs.push(org);
+        }
+    }
+    for shared in state.org_shared(project) {
+        if !shared.org.is_empty() && !project_orgs.contains(&shared.org) {
+            project_orgs.push(shared.org.clone());
+        }
+    }
+    check_add_org_boundaries(
+        core.space().taint(),
+        agent_id,
+        caller_space.as_deref(),
+        space_org.as_deref(),
+        &project_orgs,
+        store,
+    )?;
+    if store == Store::Personal {
+        let taint = core.space().taint().state(agent_id);
+        if taint.read_untrusted {
+            return Err(
+                "Home/Work boundary guard refused write to personal scope: session read untrusted external content."
+                    .into(),
+            );
+        }
+        if !taint.read_summary_only_scopes.is_empty() {
+            return Err(
+                "Home/Work boundary guard refused write to personal scope: session holds summary-only confidential data."
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn caller_workspace_boundary(
+    core: &Core,
+    agent_id: &str,
+    project: &str,
+) -> CallerWorkspaceBoundary {
+    let space = (!project.is_empty())
+        .then(|| {
+            core.workspaces()
+                .space_of_path(std::path::Path::new(project))
+        })
+        .flatten()
+        .or_else(|| core.workspaces().space_of_chief(agent_id));
+    CallerWorkspaceBoundary {
+        space_id: space.as_ref().map(|s| s.id.clone()),
+        space_org: space.and_then(|s| s.org_id),
+        boundary_org: crate::server::shares::caller_boundary_org(core, Some(agent_id), project),
+    }
+}
+
+pub(super) fn check_agent_memory_write(
+    core: &Core,
+    agent_id: &str,
+    project: &str,
+    store: Store,
+) -> Result<(), String> {
+    let workspace = caller_workspace_boundary(core, agent_id, project);
+    let state = core.memory().state.locked();
+    check_agent_write_boundaries_with_state(core, &state, agent_id, project, store, &workspace)
+}
+
 pub(super) fn holding_or_personal<'a>(
     state: &'a mut State,
     key: &str,
@@ -154,33 +253,23 @@ fn adding(
             (to_keep(text, "text", MAX_TEXT_CHARS)?, *store)
         }
     };
+    let acting_agent = learned
+        .agent
+        .clone()
+        .or_else(|| learned.with.as_ref().map(|said| said.agent.clone()));
+    let caller_ws = acting_agent
+        .as_deref()
+        .map(|agent_id| caller_workspace_boundary(core, agent_id, project));
     let mut state = core.memory().state.locked();
     let store = if raw_store == Store::Project && state.is_space_home(project) {
         Store::Space
     } else {
         raw_store
     };
-    if let Some(agent_id) = learned.agent.as_deref() {
-        let caller_space = state.space_id_of(project).map(str::to_owned);
-        let space_org = caller_space
-            .as_deref()
-            .and_then(|sid| state.space_orgs.get(sid).cloned().flatten());
-        let mut project_orgs: Vec<String> = Vec::new();
-        if let Some(org) = space_org.as_deref().filter(|o| !o.is_empty()) {
-            project_orgs.push(org.to_owned());
-        }
-        for shared in state.org_shared(project) {
-            if !shared.org.is_empty() && !project_orgs.contains(&shared.org) {
-                project_orgs.push(shared.org.clone());
-            }
-        }
-        check_add_org_boundaries(
-            core.space().taint(),
-            agent_id,
-            caller_space.as_deref(),
-            space_org.as_deref(),
-            &project_orgs,
-            store,
+    if let Some(agent_id) = acting_agent.as_deref() {
+        let workspace = caller_ws.unwrap_or_default();
+        check_agent_write_boundaries_with_state(
+            core, &state, agent_id, project, store, &workspace,
         )?;
     }
     let mut writer = None;
@@ -548,11 +637,23 @@ pub(super) fn change(
         (Some(agent), Some(text)) => said_by_person(core, agent, text),
         _ => false,
     };
+    let caller_ws = by
+        .agent
+        .as_deref()
+        .map(|agent_id| caller_workspace_boundary(core, agent_id, project));
     let mut state = core.memory().state.locked();
     if state.promoting == Some(id) {
         return Err(format!("#{id} is being promoted to the workspace playbook"));
     }
     let key = state.key_holding(project, id)?;
+    if let Some(agent_id) = by.agent.as_deref() {
+        if let Some(store) = state.held.get(&key).map(|held| held.store) {
+            let workspace = caller_ws.unwrap_or_default();
+            check_agent_write_boundaries_with_state(
+                core, &state, agent_id, project, store, &workspace,
+            )?;
+        }
+    }
     let persons_rule = (state.held.get(&key))
         .and_then(|held| held.rules.iter().find(|rule| rule.id == id))
         .filter(|rule| rule.learned.agent.is_none());

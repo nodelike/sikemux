@@ -1814,23 +1814,43 @@ pub(crate) fn card_memory_signals(
     signals
 }
 
-/// Whether an active, person-authored personal rule or pinned personal fact explicitly names
-/// `agent_id` (e.g. a person's cross-project bug-report rule targeting Sikemux's `@Chief`).
+pub(super) fn is_agent_id_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'
+}
+
+pub(super) fn contains_id_token(text: &str, needle: &str) -> bool {
+    let needle = needle.trim();
+    if needle.len() < 6 {
+        return false;
+    }
+    text.match_indices(needle).any(|(at, _)| {
+        let before = text.get(..at).and_then(|head| head.chars().next_back());
+        let after = text
+            .get(at + needle.len()..)
+            .and_then(|tail| tail.chars().next());
+        !before.is_some_and(is_agent_id_char) && !after.is_some_and(is_agent_id_char)
+    })
+}
+
+/// Extracts all `agent-...` identifier tokens (matching `contains_id_token` boundaries) from `text`.
+pub(super) fn agent_id_tokens(text: &str) -> Vec<&str> {
+    text.split(|ch: char| !is_agent_id_char(ch))
+        .filter(|tok| {
+            tok.len() >= 6
+                && tok
+                    .get(..6)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("agent-"))
+        })
+        .collect()
+}
+
+/// Whether an active, non-stale, person-authored personal rule explicitly names `agent_id`
+/// (e.g. a person's cross-project bug-report rule targeting Sikemux's `@Chief`).
 pub(crate) fn personal_rule_mentions_agent(core: &Core, agent_id: &str) -> bool {
     let needle = agent_id.trim();
     if needle.len() < 6 {
         return false;
     }
-    let matches_token = |text: &str| {
-        text.match_indices(needle).any(|(at, _)| {
-            let before = text.get(..at).and_then(|head| head.chars().next_back());
-            let after = text
-                .get(at + needle.len()..)
-                .and_then(|tail| tail.chars().next());
-            let is_id_char = |ch: char| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_';
-            !before.is_some_and(is_id_char) && !after.is_some_and(is_id_char)
-        })
-    };
     let state = core.memory().state.locked();
     let Some(personal) = state.held.get(PERSONAL) else {
         return false;
@@ -1839,13 +1859,7 @@ pub(crate) fn personal_rule_mentions_agent(core: &Core, agent_id: &str) -> bool 
         rule.superseded_by.is_none()
             && rule.stale.is_none()
             && rule.learned.agent.is_none()
-            && matches_token(&rule.text)
-    }) || personal.knowledge.iter().any(|known| {
-        known.superseded_by.is_none()
-            && known.stale.is_none()
-            && known.pinned
-            && known.learned.agent.is_none()
-            && matches_token(&known.text)
+            && contains_id_token(&rule.text, needle)
     })
 }
 

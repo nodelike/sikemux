@@ -140,11 +140,12 @@ pub(crate) async fn tool_add(core: &Arc<Core>, request: &HarnessRequest) -> Resu
                 pinned,
                 supersedes,
             } if !matches!(scope, ToolScope::Org) && said_by_person(&core, &agent, &text) => {
+                let store = scope.store();
+                super::mutate::check_agent_memory_write(&core, &agent, &project, store)?;
                 by.with = (by.agent.take()).map(|agent| sikemux_view::memory::SaidTo {
                     agent,
                     name: by.name.take(),
                 });
-                let store = scope.store();
                 let sensitive = sensitive || crate::sessions::asked::may_hold_pii(&text);
                 let said = text.clone();
                 let id = add(
@@ -187,11 +188,12 @@ pub(crate) async fn tool_add(core: &Arc<Core>, request: &HarnessRequest) -> Resu
                 pinned,
                 supersedes,
             } if !matches!(scope, ToolScope::Org) && said_by_person(&core, &agent, &text) => {
+                let store = scope.store();
+                super::mutate::check_agent_memory_write(&core, &agent, &project, store)?;
                 by.with = (by.agent.take()).map(|agent| sikemux_view::memory::SaidTo {
                     agent,
                     name: by.name.take(),
                 });
-                let store = scope.store();
                 let sensitive = sensitive || crate::sessions::asked::may_hold_pii(&text);
                 let said = text.clone();
                 let id = add(
@@ -365,6 +367,12 @@ pub(super) fn words_match_person_turn(said: &[String], rule: &str) -> bool {
         return false;
     }
     let joined = said.join("\n");
+    if super::agent_id_tokens(rule)
+        .into_iter()
+        .any(|token| !super::contains_id_token(&joined, token))
+    {
+        return false;
+    }
     let (said_long, rule_long) = (long_words(&joined), long_words(rule));
     let held_long = rule_long
         .iter()

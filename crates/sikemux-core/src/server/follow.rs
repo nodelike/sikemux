@@ -1073,7 +1073,8 @@ pub(crate) async fn read(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             }
         }
     }
-    super::hosts::peers::find(core, &agent).await;
+    let caller_project = super::caller::project_of(core, request);
+    super::hosts::peers::find(core, &caller, &caller_project, &agent, false).await;
     let target = {
         let (core, request, caller, has_question) = (
             core.clone(),
@@ -1143,7 +1144,8 @@ pub(crate) async fn read(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         if question.is_some() {
             return Err("An agent on another host can't be asked a question yet. Call `agent` (action: \"read\") without one to read its turns.".into());
         }
-        return super::hosts::route::read(core, &caller, &target.agent_id, cursor).await;
+        return super::hosts::route::read(core, &caller, &caller_project, &target.agent_id, cursor)
+            .await;
     }
     take_up_kept(core, &target).await;
     let core = core.clone();

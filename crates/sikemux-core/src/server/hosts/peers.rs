@@ -25,9 +25,42 @@ use super::{ask, name_of};
 const FIND_WAIT: Duration = Duration::from_secs(3);
 
 #[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct LinkedAgentParams {
     /// The agent's id or name.
-    agent: String,
+    pub(crate) agent: String,
+    /// Caller agent id on the asking host (used for Space isolation on the serving host).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) caller: Option<String>,
+    /// Caller's Org/Space boundary and taint metadata so the serving host enforces the same fence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) caller_boundary: Option<PeerBoundary>,
+    /// True when looking up an explicit agent id for `agent_send`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) for_send: bool,
+}
+
+/// Compact cross-Space taint summary carried on `PeerBoundary` across linked hosts.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PeerTaint {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) read_private: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) read_personal_vault: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) read_orgs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) read_summary_only_scopes: Vec<String>,
+}
+
+impl PeerTaint {
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.read_private
+            && !self.read_personal_vault
+            && self.read_orgs.is_empty()
+            && self.read_summary_only_scopes.is_empty()
+    }
 }
 
 /// Org/Space boundary metadata for a remote agent on a linked host.
@@ -38,6 +71,8 @@ pub(crate) struct PeerBoundary {
     pub(crate) org_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) space_id: Option<String>,
+    #[serde(default, skip_serializing_if = "PeerTaint::is_empty")]
+    pub(crate) taint: PeerTaint,
 }
 
 /// One of a host's own agents, as it tells another host that asked for it.
@@ -147,22 +182,42 @@ pub(crate) fn heard_from(
 
 /// Asks the linked hosts for the agent `wanted` names, by id, name or `Name on host`, when
 /// this host knows none by it, and keeps each one they run.
-pub(crate) async fn find(core: &Arc<Core>, wanted: &str) {
+pub(crate) async fn find(
+    core: &Arc<Core>,
+    caller: &str,
+    caller_project: &str,
+    wanted: &str,
+    for_send: bool,
+) {
     let wanted = wanted.trim().trim_start_matches('@').to_owned();
-    let hosts = {
-        let (core, wanted) = (core.clone(), wanted.clone());
-        blocking(move || Ok(unknown_on(&core, &wanted)))
-            .await
-            .unwrap_or_default()
+    let (hosts, caller_boundary) = {
+        let (core, wanted, caller, caller_project) = (
+            core.clone(),
+            wanted.clone(),
+            caller.to_owned(),
+            caller_project.to_owned(),
+        );
+        blocking(move || {
+            let hosts = unknown_on(&core, &wanted);
+            let boundary = (!caller.is_empty())
+                .then(|| roster::agent_boundary_snapshot(&core, &caller, &caller_project));
+            Ok((hosts, boundary))
+        })
+        .await
+        .unwrap_or_default()
     };
     if hosts.is_empty() {
         return;
     }
     let name = super::super::messages::on_host(&wanted).0.to_owned();
+    let caller_id = (!caller.is_empty()).then(|| caller.to_owned());
     let mut asking = JoinSet::new();
     for host in hosts {
         let params = params_of::<asks::Agent>(&LinkedAgentParams {
             agent: name.clone(),
+            caller: caller_id.clone(),
+            caller_boundary: caller_boundary.clone(),
+            for_send,
         });
         let core = core.clone();
         asking.spawn(async move {
@@ -224,8 +279,10 @@ fn unknown_on(core: &Core, wanted: &str) -> Vec<String> {
         .collect()
 }
 
-/// This host's own agents a linked host asked for, by id or name.
+/// This host's own agents a linked host asked for, by id or name, filtered by the caller's
+/// Space/Org boundary (failing closed when targeting an Org/Space agent without caller boundary).
 pub(super) fn here(core: &Core, params: LinkedAgentParams) -> Answer {
+    let caller = params.caller.as_deref().unwrap_or("");
     let projects = core.workspaces().project_names();
     let found: Vec<Found> = (roster::listed(core).into_iter())
         .filter(|agent| agent.reach != Reach::Remote)
@@ -234,8 +291,24 @@ pub(super) fn here(core: &Core, params: LinkedAgentParams) -> Answer {
                 || (agent.name.as_deref())
                     .is_some_and(|name| name.eq_ignore_ascii_case(&params.agent))
         })
+        .filter(|agent| {
+            let mode = if params.for_send && agent.agent_id == params.agent {
+                roster::AccessMode::Send { explicit_id: true }
+            } else {
+                roster::AccessMode::List
+            };
+            roster::check_remote_space_access(
+                core,
+                caller,
+                params.caller_boundary.as_ref(),
+                &agent.project,
+                &agent.agent_id,
+                mode,
+            )
+            .is_ok()
+        })
         .map(|agent| {
-            let boundary = Some(roster::agent_boundary_snapshot(
+            let boundary = Some(roster::target_boundary_snapshot(
                 core,
                 &agent.agent_id,
                 &agent.project,
@@ -257,9 +330,24 @@ pub(super) fn here(core: &Core, params: LinkedAgentParams) -> Answer {
     serde_json::to_value(found).map_err(|error| error.to_string())
 }
 
-/// The note for an agent on a linked host that a mention names.
-pub(crate) fn note(core: &Core, id: &str) -> Option<String> {
+/// The note for an agent on a linked host that a mention names, gated on `caller`'s Space access.
+pub(crate) fn note(core: &Core, caller: &str, id: &str) -> Option<String> {
     let (host, agent) = core.hosts().peers.get(id)?;
+    if !caller.is_empty() {
+        let caller_project = roster::project_of_agent(core, caller);
+        if roster::check_space_access(
+            core,
+            caller,
+            &caller_project,
+            &agent.project,
+            &agent.agent_id,
+            roster::AccessMode::Read,
+        )
+        .is_err()
+        {
+            return None;
+        }
+    }
     let host = name_of(core, &host);
     let name = agent.name.as_deref().unwrap_or(id);
     let to = format!("{name} on {host}");
