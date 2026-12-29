@@ -143,9 +143,9 @@ Source: `crates/sikemux-corekit/src/cli/manifest.rs` (`instructions_for_workspac
 ```text
 Sikemux runs the workspace and desk browser. Use `guide` for topics/schemas and `call` for unlisted tools; habits live in `sikemux-workflows`.
 - Processes & waits: `process` (`start`) for servers/builds/watchers (workspace-only); `trigger` (`add`) + end turn for waits >1 min (never sleep/poll).
-- Browser & auth: `browser` (`navigate`/`drive`, WebKit signed in; never headless Chromium/curl). Check desk profiles + `vault` (`list`/`fill`, passwords/TOTP) first; open CLI auth URLs via `browser` (`navigate`; `desktop_drive` only for external-only sessions).
+- Browser & auth: `browser` (`navigate`/`drive`, WebKit signed in; never headless Chromium/curl). Check desk profiles + `vault` (`list`/`fill`, passwords/TOTP) first; open non-connector CLI auth URLs via `browser` (`navigate`; `desktop_drive` only for external-only sessions).
 - Visuals: `page` (`show` `.md`, `preview`->`show` `.html`) Artifacts + 2-3 line summary (`[title](sikemux://artifact/<id>)`) for plans/specs/reports/mockups; inline `![caption](/abs/path.png)` (never raw paths or `page` `show`), `mermaid`/`dbml`, tables, `$math$`, `<details>`.
-- Connectors & skills: plugin tools use the person's sign-in (`sign_in`, never prose/substitute). Manage skills via `skills`.
+- Connectors & skills: connector & AWS SSO auth use `call` `sign_in` (`connectors`, `why`; never `aws sso login`, `browser`, `ask`, or prose). Manage skills via `skills`.
 - Agents & Git: reach agents via `agent` (`@` prefix, never CLI SendMessage). Commit only via `git_commit` (never raw `git commit`/hand staging; on refusal, follow its error or report).
 - Human & secret gates (never prose): missing secrets -> `vault` (`request` after `list`); CAPTCHA (never bypass), passkey/Touch ID, non-Vault 2FA, payment, unexpected OAuth scope, or choice -> `ask` (lead else person; end turn). Pass `tabId` on `ask` for live takeover after pre-filling known fields/checkboxes; for disruptive local actions, offer a choice to run it yourself.
 ```
@@ -155,9 +155,9 @@ Sikemux runs the workspace and desk browser. Use `guide` for topics/schemas and 
 ```text
 Sikemux runs the workspace and desk browser. Use `guide` for topics/schemas and `call` for unlisted tools; habits live in `sikemux-workflows`.
 - Background work & waits: `trigger` (`add`) + end turn for waits >1 min (never sleep/poll); `process` (`start`) for local scripts or background tasks.
-- Browser & auth: `browser` (`navigate`/`drive`, WebKit signed in; never headless Chromium/curl). Check desk profiles + `vault` (`list`/`fill`, passwords/TOTP) first; open CLI auth URLs via `browser` (`navigate`; `desktop_drive` only for external-only sessions).
+- Browser & auth: `browser` (`navigate`/`drive`, WebKit signed in; never headless Chromium/curl). Check desk profiles + `vault` (`list`/`fill`, passwords/TOTP) first; open non-connector CLI auth URLs via `browser` (`navigate`; `desktop_drive` only for external-only sessions).
 - Visuals: `page` (`show` `.md`, `preview`->`show` `.html`) Artifacts + 2-3 line summary (`[title](sikemux://artifact/<id>)`) for plans/specs/reports/mockups; inline `![caption](/abs/path.png)` (never raw paths or `page` `show`), `mermaid`/`dbml`, tables, `$math$`, `<details>`.
-- Connectors & skills: plugin tools use the person's sign-in (`sign_in`, never prose/substitute). Manage skills via `skills`.
+- Connectors & skills: connector & AWS SSO auth use `call` `sign_in` (`connectors`, `why`; never `aws sso login`, `browser`, `ask`, or prose). Manage skills via `skills`.
 - Agents: reach agents via `agent` (`@` prefix, never CLI SendMessage).
 - Human & secret gates (never prose): missing secrets -> `vault` (`request` after `list`); CAPTCHA (never bypass), passkey/Touch ID, non-Vault 2FA, payment, unexpected OAuth scope, or choice -> `ask` (lead else person; end turn). Pass `tabId` on `ask` for live takeover after pre-filling known fields/checkboxes; for disruptive local actions, offer a choice to run it yourself.
 ```
