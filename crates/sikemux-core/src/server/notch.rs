@@ -995,11 +995,10 @@ mod mac {
                     *watch = None;
                     core.notch().watching.store(false, Ordering::Release);
                     let dir = state_dir.to_path_buf();
-                    let _ =
-                        sikemux_base::runtime::spawn_blocking_detached(move || {
-                            stop(&dir, tracked_pid)
-                        })
-                        .await;
+                    let _ = sikemux_base::runtime::spawn_blocking_detached(move || {
+                        stop(&dir, tracked_pid)
+                    })
+                    .await;
                 }
                 Action::Start { replace_existing } => {
                     *watch = None;
