@@ -47,6 +47,13 @@ struct PendingSignal {
 }
 
 #[cfg(target_os = "macos")]
+impl PendingSignal {
+    fn any(&self) -> bool {
+        self.window_registered || self.preference_changed || self.poke
+    }
+}
+
+#[cfg(target_os = "macos")]
 pub(crate) struct Notch {
     wake: Notify,
     pending: Mutex<PendingSignal>,
@@ -136,6 +143,10 @@ enum Status {
         pid: u32,
         started_at: Instant,
     },
+    DeferredExit {
+        exited_pid: u32,
+        stable_uptime: bool,
+    },
     Backoff {
         until: Instant,
         prev_pid: Option<u32>,
@@ -187,6 +198,14 @@ enum BackoffReady {
 }
 
 #[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ThawAction {
+    None,
+    ResolveExit { exited_pid: u32 },
+    VerifyRunning { pid: u32 },
+}
+
+#[cfg(any(target_os = "macos", test))]
 struct Supervisor {
     desired: bool,
     started_once: bool,
@@ -221,7 +240,52 @@ impl Supervisor {
     }
 
     fn should_recheck_on_poke(&self) -> bool {
-        self.desired && matches!(self.status, Status::Yielded { .. })
+        self.desired
+            && matches!(
+                self.status,
+                Status::Yielded { .. } | Status::DeferredExit { .. }
+            )
+    }
+
+    fn needs_recovery(&self, watch_attached: bool) -> bool {
+        matches!(self.status, Status::DeferredExit { .. })
+            || (!watch_attached && matches!(self.status, Status::Running { .. }))
+    }
+
+    fn on_exit_while_frozen(&mut self, exited_pid: u32, now: Instant) {
+        if !self.desired {
+            self.status = Status::Idle;
+            return;
+        }
+        let stable_uptime = match self.status {
+            Status::Running { pid, started_at } if pid == exited_pid => {
+                now.saturating_duration_since(started_at) >= STABLE_UPTIME
+            }
+            _ => false,
+        };
+        self.status = Status::DeferredExit {
+            exited_pid,
+            stable_uptime,
+        };
+    }
+
+    fn on_thaw(&mut self, enabled: bool, watch_attached: bool) -> ThawAction {
+        if !enabled {
+            if matches!(self.status, Status::DeferredExit { .. })
+                || (!watch_attached && matches!(self.status, Status::Running { .. }))
+            {
+                self.desired = false;
+                self.started_once = false;
+                self.consecutive_failures = 0;
+                self.status = Status::Idle;
+            }
+            return ThawAction::None;
+        }
+        match self.status {
+            Status::DeferredExit { exited_pid, .. } => ThawAction::ResolveExit { exited_pid },
+            Status::Running { pid, .. } if !watch_attached => ThawAction::VerifyRunning { pid },
+            _ => ThawAction::None,
+        }
     }
 
     fn on_follow(&mut self, enabled: bool, reason: FollowReason) -> Action {
@@ -257,7 +321,7 @@ impl Supervisor {
                     Action::None
                 }
             }
-            Status::Yielded { .. } => {
+            Status::Yielded { .. } | Status::DeferredExit { .. } => {
                 if was_disabled {
                     self.consecutive_failures = 0;
                     self.status = Status::Starting;
@@ -334,11 +398,15 @@ impl Supervisor {
             self.status = Status::Idle;
             return ExitOutcome::IgnoredDisabled;
         }
-        let uptime = match self.status {
+        let was_stable = match self.status {
             Status::Running { pid, started_at } if pid == exited_pid => {
-                Some(now.saturating_duration_since(started_at))
+                now.saturating_duration_since(started_at) >= STABLE_UPTIME
             }
-            _ => None,
+            Status::DeferredExit {
+                exited_pid: pid,
+                stable_uptime,
+            } if pid == exited_pid => stable_uptime,
+            _ => false,
         };
         if let Some(holder) = lock_holder {
             if holder != exited_pid {
@@ -352,7 +420,7 @@ impl Supervisor {
                 };
             }
         }
-        if uptime.is_some_and(|duration| duration >= STABLE_UPTIME) {
+        if was_stable {
             self.consecutive_failures = 0;
         }
         self.schedule_backoff(Some(exited_pid), now)
@@ -426,7 +494,7 @@ mod mac {
     use tokio::io::Interest;
 
     use super::{
-        Action, BackoffReady, ExitOutcome, FollowReason, PendingSignal, Supervisor,
+        Action, BackoffReady, ExitOutcome, FollowReason, PendingSignal, Supervisor, ThawAction,
         MAX_CONSECUTIVE_RESTARTS, POKE_MIN_INTERVAL,
     };
     use crate::server::local_peer::{BUNDLED_NOTCH, NOTCH_EXECUTABLE};
@@ -685,19 +753,63 @@ mod mac {
             .and_then(|pid| u32::try_from(pid).ok())
     }
 
+    /// Confirms `pid` still runs the notch helper before signalling it, avoiding
+    /// PID-reuse races after `detached::spawn`'s reaper thread collects an exit.
+    pub(super) fn is_notch_process(pid: u32) -> bool {
+        use std::ffi::{c_void, OsStr, OsString};
+        use std::os::unix::ffi::OsStrExt;
+
+        let Ok(raw_pid) = libc::c_int::try_from(pid) else {
+            return false;
+        };
+        if raw_pid <= 0 {
+            return false;
+        }
+        let mut buffer = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        // SAFETY: the buffer's length is passed alongside it.
+        let length = unsafe {
+            libc::proc_pidpath(
+                raw_pid,
+                buffer.as_mut_ptr().cast::<c_void>(),
+                buffer.len() as u32,
+            )
+        };
+        let Some(length) = usize::try_from(length).ok().filter(|length| *length > 0) else {
+            return false;
+        };
+        let Some(bytes) = buffer.get(..length) else {
+            return false;
+        };
+        let Some(name) = Path::new(OsStr::from_bytes(bytes)).file_name() else {
+            return false;
+        };
+        if name == OsStr::new(NOTCH_EXECUTABLE) {
+            return true;
+        }
+        std::env::var_os("SIKEMUX_NOTCH_EXECUTABLE")
+            .and_then(|value| PathBuf::from(value).file_name().map(OsString::from))
+            .is_some_and(|override_name| name == override_name.as_os_str())
+    }
+
+    fn terminate_if_notch(pid: u32) {
+        if !is_notch_process(pid) {
+            return;
+        }
+        if let Ok(raw_pid) = libc::pid_t::try_from(pid) {
+            if raw_pid > 0 {
+                // SAFETY: pid was just verified as a live notch helper via proc_pidpath.
+                unsafe { libc::kill(raw_pid, libc::SIGTERM) };
+            }
+        }
+    }
+
     fn stop(state_dir: &Path, tracked_pid: Option<u32>) {
         let holder = running(state_dir);
-        if let Some(pid) = holder.and_then(|pid| libc::pid_t::try_from(pid).ok()) {
-            // SAFETY: kill sends SIGTERM to the process holding the helper's lock.
-            unsafe { libc::kill(pid, libc::SIGTERM) };
+        if let Some(pid) = holder {
+            terminate_if_notch(pid);
         }
         if let Some(tracked) = tracked_pid.filter(|pid| Some(*pid) != holder) {
-            if let Ok(pid) = libc::pid_t::try_from(tracked) {
-                if pid > 0 {
-                    // SAFETY: kill sends SIGTERM to the helper process this core spawned.
-                    unsafe { libc::kill(pid, libc::SIGTERM) };
-                }
-            }
+            terminate_if_notch(tracked);
         }
     }
 
@@ -871,6 +983,64 @@ mod mac {
             if *shutdown.borrow() {
                 break;
             }
+            let is_frozen = *frozen.borrow();
+            if !is_frozen {
+                let signal = std::mem::take(&mut *core.notch().pending.locked());
+                if signal.any() {
+                    let enabled = core.preferences().get().notch.enabled;
+                    handle_signal(
+                        &core,
+                        &socket,
+                        &state_dir,
+                        enabled,
+                        signal,
+                        &mut supervisor,
+                        &mut watch,
+                        &mut last_poke_check,
+                    )
+                    .await;
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                    if *frozen.borrow() {
+                        continue;
+                    }
+                }
+                if supervisor.needs_recovery(watch.is_some()) {
+                    let enabled = core.preferences().get().notch.enabled;
+                    match supervisor.on_thaw(enabled, watch.is_some()) {
+                        ThawAction::None => {}
+                        ThawAction::ResolveExit { exited_pid } => {
+                            let holder = check_lock_holder(&state_dir).await;
+                            if *shutdown.borrow() {
+                                break;
+                            }
+                            if *frozen.borrow() {
+                                continue;
+                            }
+                            let outcome =
+                                supervisor.on_helper_exited(exited_pid, holder, Instant::now());
+                            log_exit_outcome(&outcome, "exited while frozen");
+                        }
+                        ThawAction::VerifyRunning { pid } => {
+                            if watch.is_none() || !pid_alive(pid) {
+                                watch = None;
+                                core.notch().watching.store(false, Ordering::Release);
+                                let holder = check_lock_holder(&state_dir).await;
+                                if *shutdown.borrow() {
+                                    break;
+                                }
+                                if *frozen.borrow() {
+                                    continue;
+                                }
+                                let outcome =
+                                    supervisor.on_helper_exited(pid, holder, Instant::now());
+                                log_exit_outcome(&outcome, &ExitDetail::AlreadyGone.to_string());
+                            }
+                        }
+                    }
+                }
+            }
             core.notch()
                 .watching
                 .store(watch.is_some(), Ordering::Release);
@@ -891,30 +1061,7 @@ mod mac {
                         break;
                     }
                 }
-                _ = core.notch().wake.notified() => {
-                    let signal = std::mem::take(&mut *core.notch().pending.locked());
-                    if *shutdown.borrow() || *frozen.borrow() {
-                        if signal.window_registered || signal.preference_changed {
-                            // Preserve follow requests that arrived mid-handover until thaw.
-                            let mut pending = core.notch().pending.locked();
-                            pending.window_registered |= signal.window_registered;
-                            pending.preference_changed |= signal.preference_changed;
-                        }
-                        continue;
-                    }
-                    let enabled = core.preferences().get().notch.enabled;
-                    handle_signal(
-                        &core,
-                        &socket,
-                        &state_dir,
-                        enabled,
-                        signal,
-                        &mut supervisor,
-                        &mut watch,
-                        &mut last_poke_check,
-                    )
-                    .await;
-                }
+                _ = core.notch().wake.notified(), if !is_frozen => {}
                 exited = async {
                     match watch.as_ref() {
                         Some(active) => active.wait_exit().await,
@@ -923,10 +1070,14 @@ mod mac {
                 }, if watch.is_some() && !is_frozen => {
                     watch = None;
                     core.notch().watching.store(false, Ordering::Release);
-                    if *shutdown.borrow() || *frozen.borrow() {
-                        continue;
+                    if *shutdown.borrow() {
+                        break;
                     }
                     let (exited_pid, detail) = exited;
+                    if *frozen.borrow() {
+                        supervisor.on_exit_while_frozen(exited_pid, Instant::now());
+                        continue;
+                    }
                     if !core.preferences().get().notch.enabled {
                         let _ = supervisor.on_follow(false, FollowReason::PreferenceChanged);
                         continue;
@@ -1052,8 +1203,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        Action, BackoffReady, ExitOutcome, FollowReason, Status, Supervisor, BACKOFF_STEPS,
-        MAX_CONSECUTIVE_RESTARTS, STABLE_UPTIME,
+        Action, BackoffReady, ExitOutcome, FollowReason, Status, Supervisor, ThawAction,
+        BACKOFF_STEPS, MAX_CONSECUTIVE_RESTARTS, STABLE_UPTIME,
     };
 
     #[test]
@@ -1307,6 +1458,174 @@ mod tests {
             sup.on_follow(true, FollowReason::WindowRegistered),
             Action::VerifyRunning { pid: 3002 }
         );
+    }
+
+    #[test]
+    fn freeze_exit_recovers_on_thaw_and_yields_to_handover_holder() {
+        let mut sup = Supervisor::new();
+        let mut now = Instant::now();
+
+        assert_eq!(
+            sup.on_follow(true, FollowReason::WindowRegistered),
+            Action::Start {
+                replace_existing: true
+            }
+        );
+        sup.on_started(4001, now);
+        assert!(!sup.needs_recovery(true));
+        assert_eq!(sup.on_thaw(true, true), ThawAction::None);
+
+        // First quick failure escalates backoff to attempt 1.
+        now += Duration::from_secs(2);
+        assert_eq!(
+            sup.on_helper_exited(4001, None, now),
+            ExitOutcome::RestartAfter {
+                prev_pid: Some(4001),
+                delay: Duration::from_secs(2),
+                attempt: 1,
+            }
+        );
+        now += Duration::from_secs(2);
+        assert!(matches!(
+            sup.on_backoff_elapsed(None),
+            BackoffReady::Start { attempt: 1, .. }
+        ));
+        sup.on_started(4002, now);
+
+        // Helper exits after a short uptime right as freeze begins: never stays wedged in Running.
+        now += Duration::from_secs(5);
+        sup.on_exit_while_frozen(4002, now);
+        assert!(sup.needs_recovery(false));
+        assert!(sup.should_recheck_on_poke());
+        assert_eq!(
+            sup.on_thaw(true, false),
+            ThawAction::ResolveExit { exited_pid: 4002 }
+        );
+        // Short uptime before freeze preserves failure count -> escalates to attempt 2 (5s).
+        now += Duration::from_secs(1);
+        assert_eq!(
+            sup.on_helper_exited(4002, None, now),
+            ExitOutcome::RestartAfter {
+                prev_pid: Some(4002),
+                delay: Duration::from_secs(5),
+                attempt: 2,
+            }
+        );
+        now += Duration::from_secs(5);
+        assert!(matches!(
+            sup.on_backoff_elapsed(None),
+            BackoffReady::Start { attempt: 2, .. }
+        ));
+        sup.on_started(4003, now);
+
+        // Helper runs past STABLE_UPTIME then exits as freeze begins; thaw resets backoff to 2s.
+        now += STABLE_UPTIME;
+        sup.on_exit_while_frozen(4003, now);
+        assert_eq!(
+            sup.on_thaw(true, false),
+            ThawAction::ResolveExit { exited_pid: 4003 }
+        );
+        assert_eq!(
+            sup.on_helper_exited(4003, None, now + Duration::from_secs(1)),
+            ExitOutcome::RestartAfter {
+                prev_pid: Some(4003),
+                delay: Duration::from_secs(2),
+                attempt: 1,
+            }
+        );
+
+        // If a newer core's helper took over notch.lock during freeze, thaw yields instead of fighting.
+        sup.on_started(4004, now);
+        sup.on_exit_while_frozen(4004, now + Duration::from_secs(1));
+        assert_eq!(
+            sup.on_thaw(true, false),
+            ThawAction::ResolveExit { exited_pid: 4004 }
+        );
+        assert_eq!(
+            sup.on_helper_exited(4004, Some(9001), now + Duration::from_secs(2)),
+            ExitOutcome::Yielded {
+                exited_pid: 4004,
+                lock_holder: 9001,
+            }
+        );
+
+        // Window registration arriving after a freeze exit checks the lock directly.
+        sup.on_started(4005, now);
+        sup.on_exit_while_frozen(4005, now + Duration::from_secs(1));
+        assert_eq!(
+            sup.on_follow(true, FollowReason::WindowRegistered),
+            Action::CheckLock
+        );
+
+        // Unwatched Running state recovers on thaw, and disabled thaw clears deferred state.
+        sup.on_started(4006, now);
+        assert!(sup.needs_recovery(false));
+        assert_eq!(
+            sup.on_thaw(true, false),
+            ThawAction::VerifyRunning { pid: 4006 }
+        );
+        sup.on_exit_while_frozen(4006, now + Duration::from_secs(1));
+        assert_eq!(sup.on_thaw(false, false), ThawAction::None);
+        assert_eq!(sup.status, Status::Idle);
+    }
+
+    #[tokio::test]
+    async fn frozen_select_preserves_pending_wakeup_until_thaw() {
+        use std::sync::{Arc, Mutex};
+        use tokio::sync::{watch, Notify};
+
+        let (frozen_tx, mut frozen_rx) = watch::channel(true);
+        let wake = Arc::new(Notify::new());
+        let pending = Arc::new(Mutex::new(false));
+        let handled = Arc::new(Notify::new());
+
+        let wake_loop = wake.clone();
+        let pending_loop = pending.clone();
+        let handled_loop = handled.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let is_frozen = *frozen_rx.borrow();
+                if !is_frozen {
+                    let take = {
+                        let mut guard = pending_loop.lock().unwrap_or_else(|e| e.into_inner());
+                        std::mem::take(&mut *guard)
+                    };
+                    if take {
+                        handled_loop.notify_one();
+                        return;
+                    }
+                }
+                tokio::select! {
+                    changed = frozen_rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                    _ = wake_loop.notified(), if !is_frozen => {}
+                }
+            }
+        });
+
+        // Signal arrives while frozen: must remain buffered, not dropped.
+        tokio::task::yield_now().await;
+        *pending.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        wake.notify_one();
+        tokio::task::yield_now().await;
+        assert!(*pending.lock().unwrap_or_else(|e| e.into_inner()));
+
+        // Thaw delivers the preserved wakeup immediately without a second notify.
+        assert!(frozen_tx.send(false).is_ok());
+        tokio::time::timeout(Duration::from_secs(2), handled.notified())
+            .await
+            .expect("preserved wakeup should drain on thaw");
+        let _ = task.await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn proc_pidpath_guard_rejects_non_notch_process() {
+        assert!(!super::mac::is_notch_process(0));
+        assert!(!super::mac::is_notch_process(std::process::id()));
     }
 
     #[cfg(target_os = "macos")]

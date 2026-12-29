@@ -44,21 +44,19 @@ public func runNotch(_ arguments: [String]) -> Never {
 }
 
 private let leavingLock = NSLock()
-private var isLeaving = false
+private var didLeave = false
 
-private func claimLeaving() -> Bool {
+private func finishLeaving(reason: String) {
     leavingLock.lock()
     defer { leavingLock.unlock() }
-    guard !isLeaving else { return false }
-    isLeaving = true
-    return true
+    guard !didLeave else { return }
+    didLeave = true
+    NotchLog.write("exiting: \(reason)")
+    CrashReports.stop()
 }
 
 private func leave(reason: String) -> Never {
-    if claimLeaving() {
-        NotchLog.write("exiting: \(reason)")
-        CrashReports.stop()
-    }
+    finishLeaving(reason: reason)
     exit(0)
 }
 
@@ -100,9 +98,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        if claimLeaving() {
-            NotchLog.write("exiting: applicationWillTerminate")
-            CrashReports.stop()
-        }
+        finishLeaving(reason: "applicationWillTerminate")
     }
 }
