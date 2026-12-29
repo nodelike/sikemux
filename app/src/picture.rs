@@ -571,19 +571,40 @@ impl OrgLogos {
         }
     }
 
-    pub fn follow(&mut self, orgs: &[sikemux_view::device::AccountOrg]) -> Vec<String> {
-        self.follow_at(orgs, Instant::now())
+    pub fn follow_with_links(
+        &mut self,
+        orgs: &[sikemux_view::device::AccountOrg],
+        project_logos: &[(String, String)],
+    ) -> Vec<String> {
+        self.follow_at_with_links(orgs, project_logos, Instant::now())
     }
 
+    #[cfg(test)]
     fn follow_at(
         &mut self,
         orgs: &[sikemux_view::device::AccountOrg],
         now: Instant,
     ) -> Vec<String> {
-        let wanted: HashMap<String, String> = orgs
+        self.follow_at_with_links(orgs, &[], now)
+    }
+
+    fn follow_at_with_links(
+        &mut self,
+        orgs: &[sikemux_view::device::AccountOrg],
+        project_logos: &[(String, String)],
+        now: Instant,
+    ) -> Vec<String> {
+        let mut wanted: HashMap<String, String> = orgs
             .iter()
             .filter_map(|org| Some((org.id.clone(), org.logo.clone()?)))
             .collect();
+        for (org_id, logo_id) in project_logos {
+            if !org_id.is_empty() && !logo_id.is_empty() {
+                wanted
+                    .entry(org_id.clone())
+                    .or_insert_with(|| logo_id.clone());
+            }
+        }
         let has_due_retry = self
             .logos
             .values()

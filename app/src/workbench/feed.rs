@@ -1121,12 +1121,26 @@ impl Workbench {
 
     /// Asks for the account's picture and org logos when this window does not hold them yet.
     pub(crate) fn watch_picture(&mut self, cx: &mut Context<Self>) {
-        let account = self.this_view().and_then(|view| view.account.as_deref());
+        let view = self.this_view();
+        let account = view.and_then(|view| view.account.as_deref());
         let hash = account.and_then(|account| account.picture_hash.clone());
         let orgs = crate::servers::orgs(self);
+        let project_logos: Vec<(String, String)> = view
+            .map(|view| {
+                view.workspace
+                    .projects
+                    .iter()
+                    .filter_map(|project| {
+                        let link = project.org_project.as_ref()?;
+                        let logo = link.org_logo.as_ref()?;
+                        Some((link.org_id.clone(), logo.clone()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let fetch = cx
             .default_global::<crate::picture::OrgLogos>()
-            .follow(&orgs);
+            .follow_with_links(&orgs, &project_logos);
         self.picture.follow(hash, &self.asks);
         for logo in fetch {
             let asked = Target::here(&self.asks)

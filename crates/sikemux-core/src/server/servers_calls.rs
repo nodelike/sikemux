@@ -22,6 +22,7 @@ use super::access::Peer;
 use super::account;
 use super::changed::{ChangedCore, Topic, What};
 use super::hooks;
+use super::parts::Parts;
 use super::registry::{ServerContext, ServerEntry};
 use super::remote;
 use super::remote_state::RemoteParts;
@@ -47,10 +48,10 @@ fn non_empty_trimmed(value: Option<&str>) -> Option<String> {
 
 fn resolve_server(core: &Core, server_id: &str) -> CoreResult<Arc<ServerContext>> {
     let parsed = ServerId::parse_id(server_id)
-        .ok_or_else(|| CoreError::from(format!("invalid server_id: {server_id}")))?;
+        .ok_or_else(|| CoreError::from("That server identifier is not valid."))?;
     core.servers()
         .get(&parsed)
-        .ok_or_else(|| CoreError::from(format!("server {server_id} is not configured")))
+        .ok_or_else(|| CoreError::from("That server is no longer configured."))
 }
 
 async fn ensure_runtime_started(core: &Arc<Core>, server: &Arc<ServerContext>) {
@@ -206,6 +207,8 @@ pub(crate) async fn sign_in_finish(
 ) -> CoreResult<ServerAccountView> {
     let server = resolve_server(core, &params.server_id)?;
     let _account = account::sign_in_finished_on(&server).await?;
+    core.org_catalog_sync()
+        .clear_etags_for_server(&server.server_id);
     // Whoever waited for this asks for the organizations' projects next.
     if let Some(orgs) = account::read_orgs_on(core, &server).await {
         let (core, server) = (core.clone(), server.clone());
@@ -241,6 +244,7 @@ pub(crate) async fn sign_out(
     share::stop_all_on(core, &server);
     account::sign_out_on(core, &server, peer).await?;
     core.vault().orgs().clear_server(&server.server_id);
+    core.org_catalog_sync().clear_server(&server.server_id);
     super::memory::mirror::wipe_server(core, server.server_id.as_str());
     core.changed(What::Read(Topic::Account));
     Ok(())
@@ -249,13 +253,24 @@ pub(crate) async fn sign_out(
 /// `servers.remove`: cleanly tears down `server_id`'s entire isolated plane (`iroh::Endpoint`,
 /// `/v1/live`, `/v1/share`, `/v1/hooks/live`, Ed25519 host key, direct peer cache, Org Vault
 /// cache, and `<data_dir>/servers/<server_id>/` files) without touching any other server.
+///
+/// Detaches the server from `ServerRegistry` first and succeeds idempotently if `server_id` was
+/// already removed by an earlier or racing call, so slow teardown against a retired server never
+/// leaves a stale clickable row or surfaces a duplicate-remove error.
 pub(crate) async fn remove(
     core: &Arc<Core>,
     params: ServerIdParams,
     peer: &Peer,
 ) -> CoreResult<()> {
-    let server = resolve_server(core, &params.server_id)?;
-    let server_id = server.server_id.clone();
+    let server_id = ServerId::parse_id(&params.server_id)
+        .ok_or_else(|| CoreError::from("That server identifier is not valid."))?;
+    let Some(server) = core.servers().remove(&server_id)? else {
+        return Ok(());
+    };
+
+    core.org_catalog_sync().clear_server(&server_id);
+    core.changed(What::Read(Topic::Account));
+    super::org_catalog::sync::wake(core);
 
     account::cancel_sign_in_on(&server);
     hooks::disconnect_server(core, &server_id);
@@ -266,14 +281,15 @@ pub(crate) async fn remove(
 
     remote::teardown_server(core, &server).await;
     core.vault().orgs().clear_server(&server_id);
+    core.org_catalog_sync().clear_server(&server_id);
     super::memory::mirror::wipe_server(core, server_id.as_str());
 
     if let Some(root_dir) = &server.root_dir {
         let _ = tokio::fs::remove_dir_all(root_dir).await;
     }
 
-    let _ = core.servers().remove(&server_id)?;
     core.changed(What::Read(Topic::Account));
+    super::org_catalog::sync::wake(core);
     Ok(())
 }
 
@@ -558,6 +574,106 @@ mod tests {
         assert_eq!(
             account.orgs[0].logo.as_deref(),
             Some("8ca15963-d1ba-4590-892e-db18bce7fac1")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remove_is_idempotent_clears_catalog_cache_and_hides_raw_server_ids() {
+        use sikemux_calls::org_catalog::{
+            BitbucketLocalMode, OrgCatalogResponse, ProjectCreationPolicy,
+        };
+        use sikemux_view::device::OrgRole;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+        let ee_entry =
+            ServerEntry::from_origin("https://api.sikemux.swishx.com", None, None, false).unwrap();
+        let ee = core.servers().add_or_update(ee_entry, false).unwrap();
+        let ee_id = ee.server_id.as_str().to_owned();
+        let ee_org = ee.canonical_org_id("b76b693f-80fb-4048-a6cb-335a6d71610f");
+
+        core.org_catalog_sync().store_cached(
+            ee_org.clone(),
+            OrgCatalogResponse {
+                org_id: ee_org.clone(),
+                org_role: OrgRole::Member,
+                can_create_projects: true,
+                project_creation: ProjectCreationPolicy::EveryMember,
+                bitbucket_local_mode: BitbucketLocalMode::Proxy,
+                org_vcs_boundaries: Vec::new(),
+                revocation_epoch: 1,
+                projects: Vec::new(),
+            },
+            Some("\"etag-swishx\"".into()),
+            1_000,
+        );
+        assert!(core.org_catalog_sync().cached(&ee_org).is_some());
+
+        // Concurrent and repeated removals must all succeed cleanly without error.
+        let peer_a = Peer::Local;
+        let peer_b = Peer::Local;
+        let (first, second) = tokio::join!(
+            remove(
+                &core,
+                ServerIdParams {
+                    server_id: ee_id.clone(),
+                },
+                &peer_a,
+            ),
+            remove(
+                &core,
+                ServerIdParams {
+                    server_id: ee_id.clone(),
+                },
+                &peer_b,
+            ),
+        );
+        first.expect("first remove must succeed");
+        second.expect("concurrent duplicate remove must succeed idempotently");
+        remove(
+            &core,
+            ServerIdParams {
+                server_id: ee_id.clone(),
+            },
+            &Peer::Local,
+        )
+        .await
+        .expect("subsequent remove on already-removed server must succeed idempotently");
+
+        assert!(core.servers().get(&ee.server_id).is_none());
+        assert!(
+            core.org_catalog_sync().cached(&ee_org).is_none(),
+            "removing a server must clear its cached org catalogs"
+        );
+
+        // Non-remove calls against a missing or invalid server ID must never leak raw `srv_...` IDs.
+        let missing_err = sign_in_cancel(
+            &core,
+            ServerIdParams {
+                server_id: ee_id.clone(),
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            !missing_err.contains(&ee_id) && !missing_err.contains("srv_"),
+            "missing-server error leaked internal ID: {missing_err}"
+        );
+
+        let invalid_err = sign_in_cancel(
+            &core,
+            ServerIdParams {
+                server_id: "srv_not_valid_token".into(),
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            !invalid_err.contains("srv_not_valid_token") && !invalid_err.contains("srv_"),
+            "invalid-server error leaked internal ID: {invalid_err}"
         );
     }
 }

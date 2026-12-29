@@ -268,13 +268,58 @@ impl CatalogSync {
     }
 
     pub(crate) fn remove_cached_project(&self, canonical_org: &str, org_project_id: &str) {
+        let mut invalidated = false;
+        {
+            let mut catalogs = self.catalogs.locked();
+            for (org, cached) in catalogs.iter_mut() {
+                if org_ids_match(org, canonical_org) {
+                    let before = cached.catalog.projects.len();
+                    cached
+                        .catalog
+                        .projects
+                        .retain(|project| project.id != org_project_id);
+                    if cached.catalog.projects.len() != before {
+                        cached.etag = None;
+                        invalidated = true;
+                    }
+                }
+            }
+        }
+        if invalidated {
+            self.etags
+                .locked()
+                .retain(|org, _| !org_ids_match(org, canonical_org));
+        }
+    }
+
+    pub(crate) fn remove_cached_org(&self, canonical_org: &str) {
+        self.etags
+            .locked()
+            .retain(|org, _| !org_ids_match(org, canonical_org));
+        self.catalogs
+            .locked()
+            .retain(|org, _| !org_ids_match(org, canonical_org));
+    }
+
+    pub(crate) fn clear_server(&self, server_id: &sikemux_accounts::ServerId) {
+        let matches = |org: &str| {
+            sikemux_accounts::OrgRef::parse(org)
+                .is_some_and(|parsed| parsed.server_id == *server_id)
+        };
+        self.etags.locked().retain(|org, _| !matches(org));
+        self.catalogs.locked().retain(|org, _| !matches(org));
+    }
+
+    pub(crate) fn clear_etags_for_server(&self, server_id: &sikemux_accounts::ServerId) {
+        let matches = |org: &str| {
+            sikemux_accounts::OrgRef::parse(org)
+                .is_some_and(|parsed| parsed.server_id == *server_id)
+        };
+        self.etags.locked().retain(|org, _| !matches(org));
         let mut catalogs = self.catalogs.locked();
         for (org, cached) in catalogs.iter_mut() {
-            if org_ids_match(org, canonical_org) {
-                cached
-                    .catalog
-                    .projects
-                    .retain(|project| project.id != org_project_id);
+            if matches(org) {
+                cached.etag = None;
             }
         }
     }
@@ -1161,6 +1206,55 @@ pub(crate) fn reconcile_org_catalog(
     )
 }
 
+fn cross_org_same_raw_org_and_project(
+    old_link: &OrgProjectLink,
+    canonical_org: &str,
+    cproj: &OrgCatalogProject,
+    hints: &ReconcileHints<'_>,
+) -> bool {
+    if old_link.org_project_id.trim().is_empty() || old_link.org_project_id != cproj.id {
+        return false;
+    }
+    let (Some(old_ref), Some(new_ref)) = (
+        sikemux_accounts::OrgRef::parse(&old_link.org_id),
+        sikemux_accounts::OrgRef::parse(canonical_org),
+    ) else {
+        return false;
+    };
+    if old_ref.server_id == new_ref.server_id
+        || old_ref.org_id.is_empty()
+        || old_ref.org_id != new_ref.org_id
+    {
+        return false;
+    }
+    if let (Some(old_name), Some(new_name)) = (
+        resolve_old_org_name(old_link, hints.org_names),
+        hints
+            .canonical_org_name
+            .map(str::trim)
+            .filter(|name| !name.is_empty()),
+    ) {
+        if !org_names_match(old_name, new_name) {
+            return false;
+        }
+    }
+    true
+}
+
+fn record_hint(
+    hinted_indices: &mut HashMap<usize, (u8, OrgMatchHint)>,
+    idx: usize,
+    priority: u8,
+    hint: OrgMatchHint,
+) {
+    match hinted_indices.get(&idx) {
+        Some((existing_priority, _)) if *existing_priority >= priority => {}
+        _ => {
+            hinted_indices.insert(idx, (priority, hint));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn find_cross_org_candidates(
     projects: &[ProjectInfo],
@@ -1194,7 +1288,36 @@ fn find_cross_org_candidates(
         true
     };
 
-    let cross_repo_matches: Vec<(usize, Option<String>)> = if !catalog_repo_ids.is_empty() {
+    let exact_id_matches: Vec<(usize, Option<String>)> = projects
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, project)| {
+            if !is_eligible(project) {
+                return None;
+            }
+            let old_link = project.org_project.as_ref()?;
+            if !cross_org_same_raw_org_and_project(old_link, canonical_org, cproj, hints) {
+                return None;
+            }
+            let matched_repo = if !catalog_repo_ids.is_empty() {
+                let local_ids = project_identities_in_memory(project, known_identities, is_managed);
+                cproj
+                    .repos
+                    .iter()
+                    .filter_map(catalog_repo_identity)
+                    .find(|want| local_ids.contains(want.as_str()))
+            } else {
+                None
+            };
+            Some((idx, matched_repo))
+        })
+        .collect();
+
+    if !exact_id_matches.is_empty() {
+        return exact_id_matches;
+    }
+
+    let mut matches: Vec<(usize, Option<String>)> = if !catalog_repo_ids.is_empty() {
         projects
             .iter()
             .enumerate()
@@ -1215,34 +1338,25 @@ fn find_cross_org_candidates(
         Vec::new()
     };
 
-    if !cross_repo_matches.is_empty() {
-        return cross_repo_matches;
-    }
-
-    let Some(new_org_name) = hints
+    if let Some(new_org_name) = hints
         .canonical_org_name
         .map(str::trim)
         .filter(|name| !name.is_empty())
-    else {
-        return Vec::new();
-    };
-    let want_slug = slug_key(&cproj.slug);
-    let want_name = slug_key(&cproj.name);
-    projects
-        .iter()
-        .enumerate()
-        .filter(|(_, project)| {
-            if !is_eligible(project) {
-                return false;
+    {
+        let want_slug = slug_key(&cproj.slug);
+        let want_name = slug_key(&cproj.name);
+        for (idx, project) in projects.iter().enumerate() {
+            if matches.iter().any(|(existing, _)| *existing == idx) || !is_eligible(project) {
+                continue;
             }
             let Some(old_link) = project.org_project.as_ref() else {
-                return false;
+                continue;
             };
             let Some(old_org_name) = resolve_old_org_name(old_link, hints.org_names) else {
-                return false;
+                continue;
             };
             if !org_names_match(old_org_name, new_org_name) {
-                return false;
+                continue;
             }
             let old_slug = slug_key(&old_link.slug);
             let p_name = slug_key(&project.name);
@@ -1255,13 +1369,17 @@ fn find_cross_org_candidates(
             } else {
                 String::new()
             };
-            (!want_slug.is_empty()
+            let name_or_slug_matches = (!want_slug.is_empty()
                 && (old_slug == want_slug || p_name == want_slug || p_folder == want_slug))
                 || (!want_name.is_empty()
-                    && (old_slug == want_name || p_name == want_name || p_folder == want_name))
-        })
-        .map(|(idx, _)| (idx, None))
-        .collect()
+                    && (old_slug == want_name || p_name == want_name || p_folder == want_name));
+            if name_or_slug_matches {
+                matches.push((idx, None));
+            }
+        }
+    }
+
+    matches
 }
 
 fn cross_org_same_org_name(old_link: &OrgProjectLink, hints: &ReconcileHints<'_>) -> bool {
@@ -1300,23 +1418,40 @@ fn select_unambiguous_cross_org_rebind(
     absorbed_stub_ids: &HashSet<String>,
     is_managed: &impl Fn(&Path) -> bool,
 ) -> Option<usize> {
-    // When a local folder holds checkouts of other catalog projects' repos, repo overlap alone
-    // looks ambiguous; disambiguate when the same-named org has a unique active slug/name match
-    // agreeing with repo overlap and an inactive old link.
-    let slug_matches: Vec<usize> = cross_candidates
+    // Same-DB server cutover preserves `(raw_org_id, org_project_id)` across servers even for
+    // 0-repo, renamed, or nested-checkout projects. Never hijack an active link.
+    let exact_id_matches: Vec<usize> = cross_candidates
         .iter()
-        .filter_map(|(idx, matched_repo)| {
-            matched_repo.as_ref()?;
+        .filter_map(|(idx, _)| {
             let candidate = projects.get(*idx)?;
             let old_link = candidate.org_project.as_ref()?;
-            cross_org_link_matches_slug_or_name(candidate, old_link, cproj).then_some(*idx)
+            cross_org_same_raw_org_and_project(old_link, canonical_org, cproj, hints)
+                .then_some(*idx)
+        })
+        .collect();
+    if let [idx] = exact_id_matches.as_slice() {
+        let candidate = projects.get(*idx)?;
+        let old_link = candidate.org_project.as_ref()?;
+        return (!old_link.is_active()).then_some(*idx);
+    }
+
+    // When a local folder holds checkouts of other catalog projects' repos (or an uncloned/
+    // 0-repo sibling shares the same org), repo overlap alone looks ambiguous; disambiguate when
+    // the same-named org has a unique slug/name match with an inactive old link.
+    let slug_matches: Vec<usize> = cross_candidates
+        .iter()
+        .filter_map(|(idx, _)| {
+            let candidate = projects.get(*idx)?;
+            let old_link = candidate.org_project.as_ref()?;
+            (cross_org_same_org_name(old_link, hints)
+                && cross_org_link_matches_slug_or_name(candidate, old_link, cproj))
+            .then_some(*idx)
         })
         .collect();
     if let [idx] = slug_matches.as_slice() {
         let candidate = projects.get(*idx)?;
         let old_link = candidate.org_project.as_ref()?;
         if !old_link.is_active()
-            && cross_org_same_org_name(old_link, hints)
             && !catalog.projects.iter().any(|other| {
                 other.id != cproj.id
                     && other.status == OrgProjectStatus::Active
@@ -1501,7 +1636,7 @@ pub(crate) fn reconcile_org_catalog_with_hints(
     let mut outcome = ReconcileOutcome::default();
     let identity_to_path = build_identity_to_path(projects, known_identities, &is_managed);
     let mut seen_ids: HashSet<&str> = HashSet::new();
-    let mut hinted_indices: HashMap<usize, OrgMatchHint> = HashMap::new();
+    let mut hinted_indices: HashMap<usize, (u8, OrgMatchHint)> = HashMap::new();
     let mut absorbed_source_ids: HashSet<String> = HashSet::new();
     let mut absorbed_stub_ids: HashSet<String> = HashSet::new();
 
@@ -1891,8 +2026,10 @@ pub(crate) fn reconcile_org_catalog_with_hints(
         if candidates.len() > 1 {
             // Ambiguous: expose OrgMatchHint on each candidate rather than spawning a duplicate.
             for (idx, matched_repo_identity) in candidates {
-                hinted_indices.insert(
+                record_hint(
+                    &mut hinted_indices,
                     idx,
+                    1,
                     OrgMatchHint {
                         org_id: canonical_org.to_owned(),
                         org_project_id: cproj.id.clone(),
@@ -1953,10 +2090,33 @@ pub(crate) fn reconcile_org_catalog_with_hints(
                 }
             } else {
                 // Active old org or ambiguous cross-org match: never silently hijack; surface a
-                // cross-server OrgMatchHint so the user/client can rebind cleanly.
+                // cross-server OrgMatchHint so the user/client can rebind cleanly without weaker
+                // nested-repo overlap overwriting an exact project match.
                 for (idx, matched_repo_identity) in cross_candidates {
-                    hinted_indices.insert(
+                    let priority = projects
+                        .get(idx)
+                        .and_then(|project| {
+                            let old_link = project.org_project.as_ref()?;
+                            if cross_org_same_raw_org_and_project(
+                                old_link,
+                                canonical_org,
+                                cproj,
+                                hints,
+                            ) {
+                                Some(3)
+                            } else if cross_org_same_org_name(old_link, hints)
+                                && cross_org_link_matches_slug_or_name(project, old_link, cproj)
+                            {
+                                Some(2)
+                            } else {
+                                Some(0)
+                            }
+                        })
+                        .unwrap_or(0);
+                    record_hint(
+                        &mut hinted_indices,
                         idx,
+                        priority,
                         OrgMatchHint {
                             org_id: canonical_org.to_owned(),
                             org_project_id: cproj.id.clone(),
@@ -2009,7 +2169,7 @@ pub(crate) fn reconcile_org_catalog_with_hints(
 
     // Apply ambiguous match hints and clear stale hints for this org.
     for (idx, project) in projects.iter_mut().enumerate() {
-        if let Some(hint) = hinted_indices.remove(&idx) {
+        if let Some((_, hint)) = hinted_indices.remove(&idx) {
             if project.org_match_hint.as_ref() != Some(&hint) {
                 project.org_match_hint = Some(hint);
                 outcome.changed = true;
@@ -2934,8 +3094,12 @@ pub(crate) async fn purge_revoked_org_project(core: &Arc<Core>, revoked: &Revoke
         &revoked.org_project_id,
         revoked.whole_org_revoked,
     );
-    core.org_catalog_sync()
-        .remove_cached_project(&canonical_org, &revoked.org_project_id);
+    if revoked.whole_org_revoked {
+        core.org_catalog_sync().remove_cached_org(&canonical_org);
+    } else {
+        core.org_catalog_sync()
+            .remove_cached_project(&canonical_org, &revoked.org_project_id);
+    }
 }
 
 fn purge_git_credential_helpers(
@@ -3161,11 +3325,20 @@ fn reconcile_single_org_in_workspace(
         .org_catalog_sync()
         .in_flight_project_ids_for(canonical_org);
     let busy = busy_project_ids(core);
-    let known_org = shares::known_org(core, canonical_org);
+    let shown_orgs = core.servers().shown_orgs();
+    let known_org = shares::known_org(core, canonical_org).or_else(|| {
+        shown_orgs
+            .iter()
+            .find(|org| shares::orgs_equal(core, &org.id, canonical_org))
+            .cloned()
+    });
     let mut org_names: HashMap<String, String> = shares::orgs(core)
         .into_iter()
         .map(|org| (org.id, org.name))
         .collect();
+    for org in shown_orgs {
+        org_names.entry(org.id).or_insert(org.name);
+    }
     for space in core.workspaces().spaces() {
         let Some(org_id) = space.org_id.as_deref() else {
             continue;
@@ -3694,31 +3867,38 @@ pub(crate) async fn sync_all(
     if only_org.is_none() {
         let still = core.workspaces().standing_still();
         if still.is_ok() {
-            let active_set: HashSet<String> = shown_orgs.into_iter().map(|org| org.id).collect();
+            let active_set: HashSet<String> = shown_orgs.iter().map(|org| org.id.clone()).collect();
             super::requests::settle_removed_org_project_request_asks(core, &active_set);
             let workspaces = core.workspaces();
             let org_revoked = workspaces.mutate_projects(|projects, spaces, _| {
-                // Preserve org display names before whole-org revocation so 0-repo projects can
-                // still match and auto-rebind after delayed membership. Prefer the authoritative
-                // org name; only fall back to a dedicated non-"Work" org Space when the org is no
-                // longer in `active_set`.
+                // Preserve org display names and logos before whole-org revocation so 0-repo
+                // projects can still match, auto-rebind, and show their org mark after delayed
+                // membership. Prefer the authoritative org record; only fall back to a dedicated
+                // non-"Work" org Space when the org is no longer in `active_set`.
                 for project in projects.iter_mut() {
                     let Some(link) = project.org_project.as_mut() else {
                         continue;
                     };
-                    if link.org_name.is_some() {
-                        continue;
-                    }
-                    if let Some(name) = shares::org_name(core, &link.org_id) {
-                        let trimmed = name.trim();
-                        if !trimmed.is_empty() {
-                            link.org_name = Some(trimmed.to_owned());
-                            continue;
+                    if let Some(org) = shares::known_org(core, &link.org_id).or_else(|| {
+                        shown_orgs
+                            .iter()
+                            .find(|org| shares::orgs_equal(core, &org.id, &link.org_id))
+                            .cloned()
+                    }) {
+                        if link.org_name.is_none() {
+                            let trimmed = org.name.trim();
+                            if !trimmed.is_empty() {
+                                link.org_name = Some(trimmed.to_owned());
+                            }
+                        }
+                        if link.org_logo.is_none() {
+                            link.org_logo = org.logo;
                         }
                     }
-                    if active_set
-                        .iter()
-                        .any(|active| org_ids_match(active, &link.org_id))
+                    if link.org_name.is_some()
+                        || active_set
+                            .iter()
+                            .any(|active| org_ids_match(active, &link.org_id))
                     {
                         continue;
                     }
@@ -3736,14 +3916,13 @@ pub(crate) async fn sync_all(
                 Ok(revoke_removed_orgs_detailed(
                     projects,
                     &active_set,
-                    |org_id| {
-                        core.servers()
-                            .for_org_str(org_id)
-                            .map(|(server, _)| server)
-                            .unwrap_or_else(|| core.servers().primary())
-                            .account
-                            .shown()
-                            .is_some()
+                    |org_id| match core.servers().for_org_str(org_id) {
+                        Some((server, _)) => server.account.shown().is_some(),
+                        None => {
+                            sikemux_accounts::OrgRef::parse(org_id).is_some_and(|parsed| {
+                                core.servers().get(&parsed.server_id).is_none()
+                            }) || core.servers().primary().account.shown().is_some()
+                        }
                     },
                     |path| workspaces.is_managed_project(path),
                     now_ms,
@@ -9179,5 +9358,537 @@ mod tests {
             !yolo_policy::check_agent_bypass(&core, "ag-columbus", ActionScope::Internal)
                 .is_allowed()
         );
+    }
+
+    #[tokio::test]
+    async fn server_domain_cutover_rebinds_all_projects_without_cloud_signin() {
+        use crate::server::registry::ServerEntry;
+        use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+        use sikemux_view::device::{AccountInfo, AccountOrg};
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let studio_dir = dir.path().join("marketingiq");
+        let infra_dir = dir.path().join("terraform");
+        let platform_web_dir = studio_dir.join("platform-web");
+        let academy_web_dir = studio_dir.join("sales-academy-web");
+        let channeliq_dir = dir.path().join("channeliq");
+        let docs_dir = dir.path().join("ops-docs");
+        let other_org_dir = dir.path().join("other-org");
+        for d in [
+            &data,
+            &studio_dir,
+            &infra_dir,
+            &platform_web_dir,
+            &academy_web_dir,
+            &channeliq_dir,
+            &docs_dir,
+            &other_org_dir,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+        // Cloud (primary) stays signed out throughout (pure self-hosted Enterprise user).
+        assert!(core.servers().primary().account.shown().is_none());
+
+        let old_entry =
+            ServerEntry::from_origin("https://api.sikemux.swishx.com", None, None, false).unwrap();
+        let old_srv = core.servers().add_or_update(old_entry, false).unwrap();
+        let raw_org_id = "b76b693f-80fb-4048-a6cb-335a6d71610f";
+        let old_org = old_srv.canonical_org_id(raw_org_id);
+        let logo_id = "8ca15963-d1ba-4590-892e-db18bce7fac1";
+
+        let studio_proj = add_project(&core, AddProjectParams::at(studio_dir.clone()))
+            .await
+            .unwrap();
+        let infra_proj = add_project(&core, AddProjectParams::at(infra_dir.clone()))
+            .await
+            .unwrap();
+        let academy_dir = core.workspaces().project_dir("academy-managed");
+        std::fs::create_dir_all(&academy_dir).unwrap();
+        let academy_proj = add_project(&core, AddProjectParams::at(academy_dir.clone()))
+            .await
+            .unwrap();
+        let channeliq_proj = add_project(&core, AddProjectParams::at(channeliq_dir.clone()))
+            .await
+            .unwrap();
+        let docs_proj = add_project(&core, AddProjectParams::at(docs_dir.clone()))
+            .await
+            .unwrap();
+        let other_proj = add_project(&core, AddProjectParams::at(other_org_dir.clone()))
+            .await
+            .unwrap();
+
+        let mk_attached =
+            |id: &str, name: &str, path: Option<PathBuf>, slug: &str, url: &str| AttachedRepo {
+                id: format!("org-repo-{id}"),
+                name: name.into(),
+                path,
+                primary: true,
+                identity: Some(format!("github.com/{slug}")),
+                git: None,
+                code_host: None,
+                org_repo_id: Some(id.into()),
+                remote_url: Some(url.into()),
+                repo_slug: Some(slug.into()),
+                provider: Some(GitProvider::Github),
+                default_branch: Some("main".into()),
+                suggested_local_path: None,
+                existing_project: None,
+            };
+
+        let c_studio = catalog_project(
+            "262ff0f1-302e-435b-8c96-d5ece0603303",
+            "studio",
+            "Studio",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![(
+                "r-studio",
+                "swishx/marketingiq",
+                "https://github.com/swishx/marketingiq.git",
+            )],
+        );
+        let c_infra = catalog_project(
+            "a8aecc46-818d-483d-9625-44ee227e8d75",
+            "infra",
+            "Infra",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![
+                (
+                    "r-tf",
+                    "swishx/terraform",
+                    "https://github.com/swishx/terraform.git",
+                ),
+                (
+                    "r-pw",
+                    "swishx/platform-web",
+                    "https://github.com/swishx/platform-web.git",
+                ),
+            ],
+        );
+        let c_academy = catalog_project(
+            "c41d60d7-fd97-4b98-9837-49d70ccba351",
+            "academy",
+            "Academy",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![(
+                "r-acad",
+                "swishx/sales-academy-web",
+                "https://github.com/swishx/sales-academy-web.git",
+            )],
+        );
+        let c_channeliq = catalog_project(
+            "89601df0-72cb-4098-95e9-f8aa3dfc0f4f",
+            "channeliq",
+            "ChannelIQ",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![(
+                "r-ciq",
+                "swishx/channeliq",
+                "https://github.com/swishx/channeliq.git",
+            )],
+        );
+        let c_docs = catalog_project(
+            "55555555-5555-4555-8555-555555555555",
+            "ops-docs",
+            "Ops Docs",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![],
+        );
+        let c_other = catalog_project(
+            "99999999-9999-4999-8999-999999999999",
+            "studio",
+            "Studio",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![],
+        );
+
+        // Keep an unrelated signed-in server with a differently named org that must stay untouched.
+        let keep_entry =
+            ServerEntry::from_origin("https://sikemux.other.example", None, None, false).unwrap();
+        let keep_srv = core.servers().add_or_update(keep_entry, false).unwrap();
+        let other_org = keep_srv.canonical_org_id("org-other");
+        keep_srv.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: vec![AccountOrg {
+                id: other_org.clone(),
+                name: "OtherCorp".into(),
+                role: OrgRole::Member,
+                active: true,
+                preview: false,
+                hidden: false,
+                logo: None,
+            }],
+        });
+
+        core.workspaces()
+            .mutate_projects(|projects, _, _| {
+                for p in projects.iter_mut() {
+                    if p.id == studio_proj.id {
+                        p.name = "Studio".into();
+                        let mut link = build_org_link(&old_org, &c_studio, 1_000);
+                        link.org_name = Some("SwishX".into());
+                        link.org_logo = Some(logo_id.into());
+                        p.org_project = Some(link);
+                        p.repos = vec![
+                            mk_attached(
+                                "r-studio",
+                                "marketingiq",
+                                Some(studio_dir.clone()),
+                                "swishx/marketingiq",
+                                "https://github.com/swishx/marketingiq.git",
+                            ),
+                            mk_attached(
+                                "r-pw-nested",
+                                "platform-web",
+                                Some(platform_web_dir.clone()),
+                                "swishx/platform-web",
+                                "https://github.com/swishx/platform-web.git",
+                            ),
+                        ];
+                    } else if p.id == infra_proj.id {
+                        p.name = "Infra".into();
+                        let mut link = build_org_link(&old_org, &c_infra, 1_000);
+                        link.org_name = Some("SwishX".into());
+                        link.org_logo = Some(logo_id.into());
+                        p.org_project = Some(link);
+                        p.repos = vec![
+                            mk_attached(
+                                "r-tf",
+                                "terraform",
+                                Some(infra_dir.clone()),
+                                "swishx/terraform",
+                                "https://github.com/swishx/terraform.git",
+                            ),
+                            mk_attached(
+                                "r-pw",
+                                "platform-web",
+                                Some(platform_web_dir.clone()),
+                                "swishx/platform-web",
+                                "https://github.com/swishx/platform-web.git",
+                            ),
+                        ];
+                    } else if p.id == academy_proj.id {
+                        p.name = "Academy".into();
+                        let mut link = build_org_link(&old_org, &c_academy, 1_000);
+                        link.org_name = Some("SwishX".into());
+                        link.org_logo = Some(logo_id.into());
+                        p.org_project = Some(link);
+                        p.repos = vec![mk_attached(
+                            "r-acad",
+                            "sales-academy-web",
+                            Some(academy_web_dir.clone()),
+                            "swishx/sales-academy-web",
+                            "https://github.com/swishx/sales-academy-web.git",
+                        )];
+                    } else if p.id == channeliq_proj.id {
+                        p.name = "ChannelIQ".into();
+                        let mut link = build_org_link(&old_org, &c_channeliq, 1_000);
+                        link.org_name = Some("SwishX".into());
+                        link.org_logo = Some(logo_id.into());
+                        p.org_project = Some(link);
+                        p.repos = vec![mk_attached(
+                            "r-ciq",
+                            "channeliq",
+                            Some(channeliq_dir.clone()),
+                            "swishx/channeliq",
+                            "https://github.com/swishx/channeliq.git",
+                        )];
+                    } else if p.id == docs_proj.id {
+                        // 0-repo project renamed locally and missing org_name on the old link.
+                        p.name = "My Local Ops Notes".into();
+                        let mut link = build_org_link(&old_org, &c_docs, 1_000);
+                        link.slug = "old-ops-slug".into();
+                        link.org_name = None;
+                        p.org_project = Some(link);
+                    } else if p.id == other_proj.id {
+                        p.name = "Studio".into();
+                        let mut link = build_org_link(&other_org, &c_other, 1_000);
+                        link.org_name = Some("OtherCorp".into());
+                        p.org_project = Some(link);
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        // Remove the retired server (`api.sikemux.swishx.com`) while Cloud stays signed out.
+        core.servers().remove(&old_srv.server_id).unwrap();
+        let revoke_summary = sync_all(&core, None, true).await.unwrap();
+        assert_eq!(
+            revoke_summary.projects_revoked, 5,
+            "removing a self-hosted server must revoke its links even when Cloud is signed out"
+        );
+
+        // Connect replacement server (`sikemux-api.swishxhq.com`) hosting the same org DB.
+        let new_entry =
+            ServerEntry::from_origin("https://sikemux-api.swishxhq.com", None, None, false)
+                .unwrap();
+        let new_srv = core.servers().add_or_update(new_entry, false).unwrap();
+        let new_org = new_srv.canonical_org_id(raw_org_id);
+        new_srv.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: vec![AccountOrg {
+                id: new_org.clone(),
+                name: "SwishX".into(),
+                role: OrgRole::Member,
+                active: true,
+                preview: false,
+                hidden: false,
+                logo: Some(logo_id.into()),
+            }],
+        });
+
+        let mut new_catalog =
+            catalog_response(2, vec![c_infra, c_studio, c_academy, c_channeliq, c_docs]);
+        new_catalog.org_id = new_org.clone();
+        core.org_catalog_sync()
+            .store_cached(new_org.clone(), new_catalog, None, 2_000);
+
+        let rebind_summary = reconcile_cached_local(&core, None).await.unwrap();
+        assert_eq!(rebind_summary.projects_materialized, 0);
+        assert_eq!(rebind_summary.projects_updated, 5);
+
+        let projects = core.workspaces().projects();
+        assert_eq!(projects.len(), 6, "zero duplicate projects materialized");
+        for (pid, expected_cproj) in [
+            (&studio_proj.id, "262ff0f1-302e-435b-8c96-d5ece0603303"),
+            (&infra_proj.id, "a8aecc46-818d-483d-9625-44ee227e8d75"),
+            (&academy_proj.id, "c41d60d7-fd97-4b98-9837-49d70ccba351"),
+            (&channeliq_proj.id, "89601df0-72cb-4098-95e9-f8aa3dfc0f4f"),
+            (&docs_proj.id, "55555555-5555-4555-8555-555555555555"),
+        ] {
+            let p = projects.iter().find(|p| &p.id == pid).unwrap();
+            let link = p.org_project.as_ref().unwrap();
+            assert_eq!(link.org_id, new_org, "project {} rebound org_id", p.name);
+            assert_eq!(link.org_project_id, expected_cproj);
+            assert_eq!(link.org_sync_state, OrgSyncState::Active);
+            assert_eq!(link.org_name.as_deref(), Some("SwishX"));
+            assert_eq!(link.org_logo.as_deref(), Some(logo_id));
+            assert!(p.org_match_hint.is_none());
+        }
+
+        // Unrelated OtherCorp project must remain completely untouched.
+        let other = projects.iter().find(|p| p.id == other_proj.id).unwrap();
+        let other_link = other.org_project.as_ref().unwrap();
+        assert_eq!(other_link.org_id, other_org);
+        assert_eq!(other_link.org_sync_state, OrgSyncState::Active);
+    }
+
+    #[test]
+    fn cross_org_hint_priority_never_overwrites_exact_project_with_nested_repo_overlap() {
+        let managed_root = PathBuf::from("/data/projects");
+        let studio_dir = PathBuf::from("/code/swishx/marketingiq");
+        let infra_dir = PathBuf::from("/code/swishx/terraform");
+        let platform_web_dir = studio_dir.join("platform-web");
+        let old_org = "srv_aae0550a1b664088/b76b693f-80fb-4048-a6cb-335a6d71610f";
+        let new_org = "srv_2a722a2712da58dc/b76b693f-80fb-4048-a6cb-335a6d71610f";
+
+        let c_studio = catalog_project(
+            "262ff0f1-302e-435b-8c96-d5ece0603303",
+            "studio",
+            "Studio",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![(
+                "r-studio",
+                "swishx/marketingiq",
+                "https://github.com/swishx/marketingiq.git",
+            )],
+        );
+        let c_infra = catalog_project(
+            "a8aecc46-818d-483d-9625-44ee227e8d75",
+            "infra",
+            "Infra",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![
+                (
+                    "r-tf",
+                    "swishx/terraform",
+                    "https://github.com/swishx/terraform.git",
+                ),
+                (
+                    "r-pw",
+                    "swishx/platform-web",
+                    "https://github.com/swishx/platform-web.git",
+                ),
+            ],
+        );
+
+        let mut known_identities: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        known_identities.insert(
+            studio_dir.clone(),
+            vec![
+                "github.com/swishx/marketingiq".into(),
+                "github.com/swishx/platform-web".into(),
+            ],
+        );
+        known_identities.insert(
+            infra_dir.clone(),
+            vec!["github.com/swishx/terraform".into()],
+        );
+        known_identities.insert(
+            platform_web_dir.clone(),
+            vec!["github.com/swishx/platform-web".into()],
+        );
+
+        let hints = ReconcileHints {
+            canonical_org_name: Some("SwishX"),
+            ..ReconcileHints::default()
+        };
+
+        for catalog_order in [
+            vec![c_studio.clone(), c_infra.clone()],
+            vec![c_infra.clone(), c_studio.clone()],
+        ] {
+            let mut studio_link = build_org_link(old_org, &c_studio, 500);
+            studio_link.org_name = Some("SwishX".into());
+            let mut infra_link = build_org_link(old_org, &c_infra, 500);
+            infra_link.org_name = Some("SwishX".into());
+
+            // Both old links are still Active so hints (not auto-rebinds) are emitted.
+            let mut projects = vec![
+                ProjectInfo {
+                    id: "local-studio".into(),
+                    name: "Studio".into(),
+                    path: studio_dir.clone(),
+                    identity: Some(org_project_identity(old_org, &c_studio.id)),
+                    org_project: Some(studio_link),
+                    ..ProjectInfo::default()
+                },
+                ProjectInfo {
+                    id: "local-infra".into(),
+                    name: "Infra".into(),
+                    path: infra_dir.clone(),
+                    identity: Some(org_project_identity(old_org, &c_infra.id)),
+                    org_project: Some(infra_link),
+                    ..ProjectInfo::default()
+                },
+            ];
+
+            let mut catalog = catalog_response(2, catalog_order);
+            catalog.org_id = new_org.into();
+            reconcile_org_catalog_with_hints(
+                &mut projects,
+                &known_identities,
+                new_org,
+                Some("space-new"),
+                &catalog,
+                2_000,
+                &hints,
+                |p| p.starts_with(&managed_root),
+                |id| managed_root.join(id),
+            );
+
+            let studio = projects.iter().find(|p| p.id == "local-studio").unwrap();
+            assert_eq!(
+                studio
+                    .org_match_hint
+                    .as_ref()
+                    .map(|h| h.org_project_slug.as_str()),
+                Some("studio"),
+                "Studio hint must stay Studio and never be overwritten by nested Infra repo overlap"
+            );
+            let infra = projects.iter().find(|p| p.id == "local-infra").unwrap();
+            assert_eq!(
+                infra
+                    .org_match_hint
+                    .as_ref()
+                    .map(|h| h.org_project_slug.as_str()),
+                Some("infra")
+            );
+        }
+    }
+
+    #[test]
+    fn catalog_sync_invalidates_etags_on_revocation_and_server_lifecycle() {
+        let sync = CatalogSync::default();
+        let srv_a =
+            sikemux_accounts::ServerId::from_origin("https://sikemux-api.swishxhq.com").unwrap();
+        let srv_b =
+            sikemux_accounts::ServerId::from_origin("https://sikemux.other.example").unwrap();
+        let org_a = format!("{srv_a}/org-swishx");
+        let org_b = format!("{srv_b}/org-other");
+
+        let proj = catalog_project(
+            "op-channeliq",
+            "channeliq",
+            "ChannelIQ",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![],
+        );
+        let mut cat_a = catalog_response(1, vec![proj]);
+        cat_a.org_id = org_a.clone();
+        let mut cat_b = catalog_response(1, vec![]);
+        cat_b.org_id = org_b.clone();
+
+        sync.store_cached(org_a.clone(), cat_a.clone(), Some("\"etag-a\"".into()), 100);
+        sync.store_cached(org_b.clone(), cat_b.clone(), Some("\"etag-b\"".into()), 100);
+
+        // Removing a revoked project must clear its org's ETag so a subsequent 304 cannot replay
+        // a mutilated cache after re-sign-in or restored membership.
+        sync.remove_cached_project(&org_a, "op-channeliq");
+        assert!(sync.etags.locked().get(&org_a).is_none());
+        assert!(sync.cached(&org_a).unwrap().etag.is_none());
+        assert_eq!(
+            sync.etags.locked().get(&org_b).map(String::as_str),
+            Some("\"etag-b\"")
+        );
+
+        // Clearing ETags for a server (e.g. on sign_in_finish) leaves other servers untouched.
+        sync.store_cached(
+            org_a.clone(),
+            cat_a.clone(),
+            Some("\"etag-a2\"".into()),
+            200,
+        );
+        sync.clear_etags_for_server(&srv_a);
+        assert!(sync.etags.locked().get(&org_a).is_none());
+        assert!(sync.cached(&org_a).is_some());
+        assert_eq!(
+            sync.etags.locked().get(&org_b).map(String::as_str),
+            Some("\"etag-b\"")
+        );
+
+        // Removing a whole org or clearing a server drops both catalog and ETag for that server.
+        sync.store_cached(org_a.clone(), cat_a, Some("\"etag-a3\"".into()), 300);
+        sync.clear_server(&srv_a);
+        assert!(sync.cached(&org_a).is_none());
+        assert!(sync.etags.locked().get(&org_a).is_none());
+        assert!(sync.cached(&org_b).is_some());
     }
 }

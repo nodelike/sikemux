@@ -2,6 +2,7 @@
 //! the person's email finds their company's server or goes on to Sikemux Cloud, a server URL is
 //! typed by whoever has one, and a `sikemux://server?url=<origin>` link asks first.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -67,6 +68,7 @@ pub fn provider_icon(label: &str) -> Icon {
 #[derive(Default)]
 pub struct Servers {
     listed: Vec<ServerAccountView>,
+    removing: HashSet<String>,
 }
 
 impl Servers {
@@ -74,6 +76,8 @@ impl Servers {
     pub fn read(&mut self, listed: Vec<ServerAccountView>) -> bool {
         let moved = listed != self.listed;
         self.listed = listed;
+        self.removing
+            .retain(|id| self.listed.iter().any(|server| server.server_id == *id));
         moved
     }
 
@@ -821,6 +825,9 @@ impl Workbench {
 
     /// Takes a server off the list after asking.
     pub fn ask_remove_server(&mut self, server_id: &str, cx: &mut Context<Self>) {
+        if self.servers.removing.contains(server_id) {
+            return;
+        }
         let Some(server) = self.servers.at(server_id).cloned() else {
             return;
         };
@@ -830,19 +837,33 @@ impl Workbench {
             t!("Remove"),
             true,
             move |bench, yes, _, cx| {
-                if !yes {
+                if !yes || !bench.servers.removing.insert(server.server_id.clone()) {
                     return;
                 }
+                let server_id = server.server_id.clone();
                 let removed = Target::here(&bench.asks).servers_remove(ServerIdParams {
-                    server_id: server.server_id.clone(),
+                    server_id: server_id.clone(),
                 });
                 let done = t!("{name} removed", name = server.server_name);
-                bench.report(
-                    removed,
-                    t!("The server could not be removed"),
-                    move |bench, _, cx| bench.notify(toast::success(done), cx),
-                    cx,
-                );
+                cx.spawn(async move |bench, cx| {
+                    let answer = removed.await;
+                    let _ = bench.update(cx, |bench, cx| {
+                        bench.servers.removing.remove(&server_id);
+                        match answer {
+                            Ok(()) => bench.notify(toast::success(done), cx),
+                            Err(error) => bench.notify(
+                                toast::error(t!(
+                                    "{what}: {error}",
+                                    what = t!("The server could not be removed"),
+                                    error = error
+                                ))
+                                .autohide(false),
+                                cx,
+                            ),
+                        }
+                    });
+                })
+                .detach();
             },
             cx,
         );
