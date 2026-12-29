@@ -51,6 +51,9 @@ pub(super) struct Turns {
     pub(super) native_compact: bool,
     #[serde(default)]
     pub(super) compacting: bool,
+    /// True once a real tool call arrives inside `/compact`, so updates stop being hidden.
+    #[serde(default)]
+    pub(super) compact_acted: bool,
     #[serde(default)]
     pub(super) manual_compact_turn: Option<u64>,
     #[serde(default)]
@@ -98,7 +101,7 @@ impl Turns {
     }
 
     pub(super) fn hides_updates(&self) -> bool {
-        self.compacting
+        self.compacting && !self.compact_acted
     }
 
     pub(super) fn start_post_compact_drain(&mut self) {
@@ -149,6 +152,7 @@ pub(super) fn reconcile_adopted_turns(
     };
     let stale_compacting = if turns.compacting && !has_compact_wait {
         turns.compacting = false;
+        turns.compact_acted = false;
         true
     } else {
         false

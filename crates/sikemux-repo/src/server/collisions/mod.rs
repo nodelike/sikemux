@@ -14,7 +14,7 @@ use crate::server::changed::ChangedCore;
 use crate::server::changed::What;
 use crate::server::chat_state::ChatParts;
 use crate::server::repo_state::RepoParts;
-use crate::server::workspace_state::WorkspaceParts;
+use crate::server::workspace_state::{WorkspaceCore, WorkspaceParts};
 use sikemux_fold::UpdateKind;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -1884,12 +1884,12 @@ impl Collisions {
                 .cloned()
                 .collect();
         }
+        let running = core.running_agents();
+        let real_place = canonical_path(place);
         let other_worktree_owner = |agent: &str| {
-            let real_place =
-                sikemux_process::files::real_path(place).unwrap_or_else(|_| place.to_path_buf());
             core.workspaces().view().agents.iter().any(|other| {
                 other.id != agent
-                    && !other.asleep
+                    && (!other.asleep || running.contains(&other.id))
                     && other.worktree.as_ref().is_some_and(|tree| {
                         let tree_path = sikemux_process::files::real_path(&tree.path)
                             .unwrap_or_else(|_| tree.path.clone());
@@ -1897,25 +1897,62 @@ impl Collisions {
                     })
             })
         };
+        let agent_cwd = |agent: &str| {
+            core.chats()
+                .get(agent)
+                .map(|chat| chat.launch.cwd.clone())
+                .or_else(|| core.workspaces().agent(agent).map(|ws| ws.cwd))
+        };
         found.retain(|agent, commands| {
             in_project(core, project, agent)
                 && match core.edits().checkout_of(core, agent) {
                     Some(own) => {
                         place.starts_with(&own)
                             || commands.iter().any(|command| {
-                                reaches(command, place, &own)
+                                reaches(command, place, Some(&own), None)
                                     && (saw.contains(agent) || names_file(command, place))
                             })
                     }
                     None => {
-                        !other_worktree_owner(agent)
-                            || saw.contains(agent)
-                            || commands.iter().any(|command| names_file(command, place))
+                        !other_worktree_owner(agent) || {
+                            let cwd = agent_cwd(agent);
+                            (saw.contains(agent)
+                                && !commands.iter().all(|command| {
+                                    targets_other_checkout(command, place, cwd.as_deref())
+                                }))
+                                || commands.iter().any(|command| {
+                                    !targets_other_checkout(command, place, cwd.as_deref())
+                                        && names_file(command, place)
+                                })
+                        }
                     }
                 }
         });
         found
     }
+}
+
+/// Canonicalizes `path` even when the leaf was just deleted by resolving its nearest existing
+/// ancestor.
+fn canonical_path(path: &Path) -> PathBuf {
+    if let Ok(real) = sikemux_process::files::real_path(path) {
+        return real;
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(mut real) = sikemux_process::files::real_path(parent) {
+            for part in tail.into_iter().rev() {
+                real.push(part);
+            }
+            return real;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
 }
 
 /// The chat agents in `project` with subagents or background tasks going,
@@ -1972,30 +2009,101 @@ fn command_text(update: &Value) -> Option<Arc<str>> {
     Some(Arc::from(text.get(..end).unwrap_or_default()))
 }
 
-/// Whether `command` names the folder that sets `place` apart from the checkout
-/// `own`, from the root or the home folder.
-fn reaches(command: &str, place: &Path, own: &Path) -> bool {
-    let Some(apart) = place
+/// The folder `command` must name to reach `place`: `place`'s git checkout root whenever `own`
+/// is outside it (so sibling worktrees under a shared `*.worktrees/` directory do not collapse
+/// onto that parent), else the highest ancestor of `place` outside `own`.
+fn reach_target(place: &Path, own: Option<&Path>) -> Option<PathBuf> {
+    if let Some(root) = sikemux_process::files::repo_root(place) {
+        let root = sikemux_process::files::real_path(root).unwrap_or_else(|_| root.to_path_buf());
+        if own.is_none_or(|own| !own.starts_with(&root)) {
+            return Some(root);
+        }
+    }
+    let own = own?;
+    place
         .ancestors()
         .take_while(|folder| !own.starts_with(folder))
         .last()
-    else {
-        return false;
+        .map(Path::to_path_buf)
+}
+
+/// Whether `command` names `target` from the root, the home folder, or `cwd`.
+fn command_names_folder(command: &str, target: &Path, cwd: Option<&Path>) -> bool {
+    let command = command.replace('\\', "/");
+    let names = |needle: &str| {
+        !needle.is_empty()
+            && command.match_indices(needle).any(|(at, _)| {
+                let before = command.get(..at).and_then(|head| head.chars().next_back());
+                let after = (command.get(at + needle.len()..)).and_then(|tail| tail.chars().next());
+                let edge = |c: Option<char>| {
+                    c.is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.')))
+                };
+                (needle.starts_with('/') || edge(before)) && edge(after)
+            })
     };
     let home = sikemux_process::paths::home();
-    let below_home = home.and_then(|home| apart.strip_prefix(home).ok());
-    let folder = match below_home {
+    let below_home = home.and_then(|home| target.strip_prefix(home).ok());
+    let rooted = match below_home {
         Some(below) => format!("/{}", below.display()),
-        None => apart.display().to_string(),
+        None => target.display().to_string(),
     }
     .replace('\\', "/");
-    let command = command.replace('\\', "/");
-    command.match_indices(&folder).any(|(at, _)| {
-        command
-            .get(at + folder.len()..)
-            .and_then(|tail| tail.chars().next())
-            .is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.')))
-    })
+    if names(&rooted) {
+        return true;
+    }
+    if let Some(relative) = cwd
+        .and_then(|cwd| {
+            let real_cwd =
+                sikemux_process::files::real_path(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+            target.strip_prefix(&real_cwd).ok()
+        })
+        .filter(|rel| !rel.as_os_str().is_empty())
+    {
+        let relative = relative.display().to_string().replace('\\', "/");
+        if names(&relative) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `command` names the folder that sets `place` apart from `own` (or `place`'s checkout
+/// root when `own` is absent), from the root, the home folder, or `cwd`.
+fn reaches(command: &str, place: &Path, own: Option<&Path>, cwd: Option<&Path>) -> bool {
+    let Some(target) = reach_target(place, own) else {
+        return false;
+    };
+    command_names_folder(command, &target, cwd)
+}
+
+/// Whether `command` explicitly targets a sibling worktree or the main checkout of `place`'s
+/// worktree rather than `place`'s own checkout.
+fn targets_other_checkout(command: &str, place: &Path, cwd: Option<&Path>) -> bool {
+    let Some(target) = reach_target(place, None) else {
+        return false;
+    };
+    if command_names_folder(command, &target, cwd) {
+        return false;
+    }
+    let Some(parent) = target.parent() else {
+        return false;
+    };
+    let Some(parent_name) = parent.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Some(repo_name) = parent_name.strip_suffix(".worktrees") else {
+        return false;
+    };
+    if command_names_folder(command, parent, cwd) {
+        return true;
+    }
+    if !repo_name.is_empty() {
+        let main_sibling = parent.with_file_name(repo_name);
+        if command_names_folder(command, &main_sibling, cwd) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether `command` names the file at `place`, as a script that writes it does.

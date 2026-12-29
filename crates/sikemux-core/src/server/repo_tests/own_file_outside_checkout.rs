@@ -142,3 +142,192 @@ async fn a_command_naming_its_own_file_of_the_same_name_is_not_a_writer_elsewher
         .writers(&core, &[], &project, &place, written);
     assert_eq!(shells, BTreeSet::from(["tsuruno".to_owned()]));
 }
+
+/// @Aizawa in the main checkout ran a shell command in sibling worktree
+/// `marketingiq-web.worktrees/chore-ciq-1625-...` naming `scripts/with-host-lock.mjs`.
+/// Because `reaches()` stopped at the shared `marketingiq-web.worktrees` parent instead of the
+/// target worktree's own checkout root, @Naoto's edits in
+/// `marketingiq-web.worktrees/chore-ciq-1617-.../scripts/with-host-lock.mjs` were misattributed
+/// to @Aizawa and refused by `git_commit`.
+#[tokio::test(flavor = "multi_thread")]
+async fn main_checkout_and_polyrepo_commands_in_sibling_worktree_do_not_bleed_across_worktrees() {
+    let core = Core::new(Default::default(), None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let polyrepo = sikemux_process::files::real_path(dir.path()).unwrap();
+    let main = polyrepo.join("marketingiq-web");
+    std::fs::create_dir_all(main.join("scripts")).unwrap();
+    git_init(&main);
+    let git = |cwd: &Path, args: &[&str]| {
+        Git::quick(cwd).trimmed(args).unwrap();
+    };
+    git(&main, &["config", "user.name", "Test"]);
+    git(&main, &["config", "user.email", "test@example.com"]);
+    std::fs::write(
+        main.join("scripts/with-host-lock.mjs"),
+        "const base = 1;\nconst heavyHeld = Boolean(env.HEAVY);\nchildEnv.MIQ_HOST_LOCK_HELD_HEAVY = '1';\nexport { base, heavyHeld };\n",
+    )
+    .unwrap();
+    git(&main, &["add", "scripts/with-host-lock.mjs"]);
+    git(&main, &["commit", "-q", "-m", "initial"]);
+
+    let worktrees = polyrepo.join("marketingiq-web.worktrees");
+    let wt_naoto = worktrees.join("chore-ciq-1617-local-tooling-and-lock");
+    let wt_aizawa = worktrees.join("chore-ciq-1625-design-system-wave-0b-gates");
+    std::fs::create_dir_all(&worktrees).unwrap();
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "chore/ciq-1617",
+            wt_naoto.to_str().unwrap(),
+        ],
+    );
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "chore/ciq-1625",
+            wt_aizawa.to_str().unwrap(),
+        ],
+    );
+
+    let project = main.to_string_lossy().into_owned();
+    for agent_id in ["naoto", "aizawa", "poly"] {
+        let starting = Starting {
+            agent_id,
+            project: project.clone(),
+            provider: None,
+            resume_id: None,
+        };
+        core.names().give(starting, HashSet::new());
+    }
+
+    use sikemux_remote::server::workspace::AddProjectParamsExt;
+    let ws_project = crate::server::workspace::add_project(
+        &core,
+        crate::server::workspace::AddProjectParams::at(polyrepo.clone()),
+    )
+    .await
+    .unwrap();
+    let draft: serde_json::Map<String, serde_json::Value> = serde_json::from_value(json!({
+        "id": "naoto",
+        "provider": "antigravity",
+        "project": ws_project.id,
+        "cwd": wt_naoto,
+        "title": "naoto",
+        "permissionMode": "bypass",
+    }))
+    .unwrap();
+    core.workspaces().put_agent_draft(draft).unwrap();
+    core.workspaces()
+        .edit_agent("naoto", |agent| {
+            agent.worktree = Some(crate::server::worktree::AgentWorktree {
+                repo: main.clone(),
+                path: wt_naoto.clone(),
+                branch: "chore/ciq-1617".to_owned(),
+                base: Some("main".to_owned()),
+                start_sha: String::new(),
+                name: "ciq_1617".to_owned(),
+                first_port: None,
+            });
+        })
+        .unwrap();
+
+    let _naoto_chat = chat_in(&core, "naoto", &wt_naoto);
+    let _aizawa_chat = chat_in(&core, "aizawa", &main);
+    let _poly_chat = chat_in(&core, "poly", &polyrepo);
+
+    let run = |agent: &str, cwd: &Path, id: &str, command: &str| {
+        let update = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": id,
+            "kind": "execute",
+            "status": "in_progress",
+            "rawInput": { "command": command }
+        });
+        core.collisions().saw(agent, cwd, &update);
+    };
+    run(
+        "aizawa",
+        &main,
+        "aizawa-cmd",
+        &format!(
+            "WT={} && cd \"$WT\" && node scripts/with-host-lock.mjs --check",
+            wt_aizawa.display()
+        ),
+    );
+    run(
+        "poly",
+        &polyrepo,
+        "poly-sibling",
+        "cd marketingiq-web.worktrees/chore-ciq-1625-design-system-wave-0b-gates && node scripts/with-host-lock.mjs --check",
+    );
+
+    let naoto_file = wt_naoto.join("scripts/with-host-lock.mjs");
+    // @Naoto deletes `childEnv.MIQ_HOST_LOCK_HELD_HEAVY = '1';` and simplifies `heavyHeld`.
+    std::fs::write(
+        &naoto_file,
+        "const base = 1;\nconst heavyHeld = false;\nexport { base, heavyHeld };\n",
+    )
+    .unwrap();
+    let written = Written {
+        at: epoch_ms(),
+        exact: false,
+    };
+
+    // Neither @Aizawa (main checkout) nor @Poly (polyrepo root) may be blamed for @Naoto's file.
+    let (shells, terminals) = core
+        .collisions()
+        .writers(&core, &[], &project, &naoto_file, written);
+    assert!(
+        shells.is_empty() && terminals.is_empty(),
+        "sibling worktree commands must not attribute writers to another worktree: shells={shells:?}, terminals={terminals:?}"
+    );
+
+    // Committing @Naoto's edit + deletion in its isolated own worktree succeeds cleanly.
+    let committed = crate::server::edits::commit::commit(
+        &core,
+        &wt_naoto,
+        "naoto",
+        "simplify heavy lock check",
+        &["scripts/with-host-lock.mjs".to_owned()],
+    );
+    assert!(
+        committed.is_ok(),
+        "isolated own-worktree commit should take all of @Naoto's hunks including deletions: {:?}",
+        committed.err().map(String::from)
+    );
+    let diff_after = Git::quick(&wt_naoto)
+        .trimmed(&["status", "--porcelain"])
+        .unwrap();
+    assert!(
+        diff_after.is_empty(),
+        "all modified and deleted hunks must be committed cleanly: {diff_after}"
+    );
+
+    // Conversely, a polyrepo-root command that explicitly names @Naoto's worktree root AND the
+    // file IS attributed as a writer of that file.
+    run(
+        "poly",
+        &polyrepo,
+        "poly-target",
+        "cd marketingiq-web.worktrees/chore-ciq-1617-local-tooling-and-lock && sed -i '' 's/base = 1/base = 2/' scripts/with-host-lock.mjs",
+    );
+    let (shells, _) = core.collisions().writers(
+        &core,
+        &[],
+        &project,
+        &naoto_file,
+        Written {
+            at: epoch_ms(),
+            exact: false,
+        },
+    );
+    assert_eq!(shells, BTreeSet::from(["poly".to_owned()]));
+}

@@ -5,6 +5,7 @@ use agent_client_protocol::schema::v1::{CancelNotification, PromptRequest, AGENT
 use serde::Serialize;
 use serde_json::{json, Value};
 use sikemux_process::sync::Locked;
+use sikemux_view::chat::StopReason;
 
 use crate::acp::air;
 use crate::acp::failure::{sounds_offline, Failure, FailureKind};
@@ -234,19 +235,29 @@ impl Driver {
                 let compact_settled = {
                     let mut turns = self.turns.locked();
                     let was = std::mem::take(&mut turns.compacting);
+                    let acted = std::mem::take(&mut turns.compact_acted);
+                    let ended_unprompted = acted && std::mem::take(&mut turns.unprompted);
                     if was {
-                        turns.start_post_compact_drain();
+                        if !acted {
+                            turns.start_post_compact_drain();
+                        }
                         turns.compact_done.notify_waiters();
-                        Some(turns.prompt_settled.clone().notified_owned())
+                        Some((
+                            turns.prompt_settled.clone().notified_owned(),
+                            ended_unprompted,
+                        ))
                     } else {
                         None
                     }
                 };
-                if let Some(compact_settled) = compact_settled {
+                if let Some((compact_settled, ended_unprompted)) = compact_settled {
                     if let Ok(cancel) = params(CancelNotification::new(session_id.clone())) {
                         let _ = self.rpc.notify(AGENT_METHOD_NAMES.session_cancel, cancel);
                     }
                     self.sink.compaction_over();
+                    if ended_unprompted {
+                        self.sink.work_ended(StopReason::Cancelled);
+                    }
                     let _ = tokio::time::timeout(COMPACT_CANCEL_SETTLE, compact_settled).await;
                 }
             }

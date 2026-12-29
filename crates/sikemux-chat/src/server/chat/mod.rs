@@ -1306,8 +1306,10 @@ impl Chat {
     /// Only while the agent works, its turn or the subagents and background
     /// tasks that outlive it, so history read back again is not counted twice.
     pub fn note_edits(&self, update: &Value) {
-        let working =
-            self.working() || self.feed.running_subagents() > 0 || self.feed.running_tasks() > 0;
+        let working = self.working()
+            || self.meter.compacting()
+            || self.feed.running_subagents() > 0
+            || self.feed.running_tasks() > 0;
         if !working {
             return;
         }

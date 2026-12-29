@@ -180,6 +180,8 @@ struct StubSink {
     updates: Mutex<Vec<Value>>,
     questions: Mutex<Vec<Value>>,
     work_started: Mutex<usize>,
+    work_ended: Mutex<Vec<StopReason>>,
+    compaction_over: Mutex<usize>,
     after_compact: Mutex<Option<String>>,
     gifs: std::sync::atomic::AtomicBool,
     account_moved: std::sync::atomic::AtomicBool,
@@ -196,6 +198,8 @@ impl StubSink {
             updates: Mutex::new(Vec::new()),
             questions: Mutex::new(Vec::new()),
             work_started: Mutex::new(0),
+            work_ended: Mutex::new(Vec::new()),
+            compaction_over: Mutex::new(0),
             after_compact: Mutex::new(None),
             gifs: std::sync::atomic::AtomicBool::new(true),
             account_moved: std::sync::atomic::AtomicBool::new(false),
@@ -239,7 +243,9 @@ impl super::super::session::Told for StubSink {
     fn rotates(&self) -> bool {
         false
     }
-    fn compaction_over(&self) {}
+    fn compaction_over(&self) {
+        *self.compaction_over.locked() += 1;
+    }
     fn keep_list(&self) -> String {
         self.keep.locked().clone()
     }
@@ -276,7 +282,9 @@ impl super::super::session::SinkPort for StubSink {
     fn work_started(&self) {
         *self.work_started.locked() += 1;
     }
-    fn work_ended(&self, _stop_reason: StopReason) {}
+    fn work_ended(&self, stop_reason: StopReason) {
+        self.work_ended.locked().push(stop_reason);
+    }
     fn end_turn(&self, turn: u64, end: TurnEnd) {
         self.ended.locked().push((turn, end));
         self.done.notify_one();
@@ -2427,4 +2435,145 @@ fn antigravity_mid_turn_checkpoint_notifies_compacted_once() {
     // continuity re-injects on the next turn and idle compact_over_cap does not re-compact.
     driver.note_antigravity_mid_turn_compaction(false, false, true);
     assert_eq!(*sink.compacted.locked(), vec![44_801]);
+}
+
+/// When Antigravity resumes running real tools inside an idle `/compact` RPC instead of returning
+/// a canned ack, `reader.rs` must stop hiding updates as soon as the first non-compaction tool
+/// call arrives so edit recording, collision tracking, and chat delivery stay intact.
+#[tokio::test]
+async fn antigravity_compact_delivers_tool_calls_when_agent_acts_during_compact() {
+    let (mut driver, sink, mut rx) = test_driver();
+    {
+        let mut turns = driver.turns.locked();
+        turns.native_compact = true;
+        turns.session_id = "ses-compact-work".to_owned();
+        turns.compacting = true;
+    }
+    driver
+        .rpc
+        .send_for(
+            AGENT_METHOD_NAMES.session_prompt,
+            json!({ "sessionId": "ses-compact-work", "prompt": [{ "type": "text", "text": "/compact" }] }),
+            Purpose::Compact(0),
+        )
+        .expect("compact request sent");
+    let compact_req = rx.recv().await.expect("compact rpc");
+
+    // Pre-tool compaction chatter remains hidden.
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-compact-work",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Context compacted. Ready for the next instruction." }
+            }
+        }
+    }));
+    assert_eq!(*sink.work_started.locked(), 0);
+    assert!(sink.updates.locked().is_empty());
+
+    // Antigravity invokes edit_file inside the still-open /compact RPC turn.
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-compact-work",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-edit-1",
+                "name": "edit_file",
+                "title": "Edit scripts/with-host-lock.mjs",
+                "kind": "edit",
+                "status": "in_progress",
+                "rawInput": { "path": "/repo/scripts/with-host-lock.mjs" }
+            }
+        }
+    }));
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-compact-work",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-edit-1",
+                "kind": "edit",
+                "status": "completed",
+                "content": [{
+                    "type": "diff",
+                    "path": "/repo/scripts/with-host-lock.mjs",
+                    "oldText": "const heavyHeld = Boolean(env.HEAVY);\nchildEnv.HEAVY = '1';\n",
+                    "newText": "const heavyHeld = false;\n"
+                }]
+            }
+        }
+    }));
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-compact-work",
+            "update": {
+                "sessionUpdate": "usage_update",
+                "used": 39_500,
+                "size": 1_000_000
+            }
+        }
+    }));
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "method": CLIENT_METHOD_NAMES.session_update,
+        "params": {
+            "sessionId": "ses-compact-work",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Updated scripts/with-host-lock.mjs." }
+            }
+        }
+    }));
+
+    assert!(driver.turns.locked().compact_acted);
+    assert!(!driver.turns.locked().hides_updates());
+    assert_eq!(*sink.work_started.locked(), 1);
+    assert_eq!(*sink.called.locked(), vec![39_500]);
+    {
+        let updates = sink.updates.locked();
+        assert!(
+            updates.iter().any(|u| {
+                u.get("sessionUpdate").and_then(Value::as_str) == Some("tool_call")
+                    && u.get("toolCallId").and_then(Value::as_str) == Some("call-edit-1")
+            }),
+            "initial edit_file tool_call must reach sink: {updates:?}"
+        );
+        assert!(
+            updates.iter().any(|u| {
+                u.get("sessionUpdate").and_then(Value::as_str) == Some("tool_call_update")
+                    && u.get("toolCallId").and_then(Value::as_str) == Some("call-edit-1")
+                    && u.get("status").and_then(Value::as_str) == Some("completed")
+            }),
+            "completed edit_file tool_call_update must reach sink: {updates:?}"
+        );
+        assert!(
+            updates.iter().any(|u| {
+                u.pointer("/content/text").and_then(Value::as_str)
+                    == Some("Updated scripts/with-host-lock.mjs.")
+            }),
+            "post-tool reply must reach sink: {updates:?}"
+        );
+    }
+
+    // Completing the /compact RPC ends both compaction and the unprompted work cleanly.
+    driver.message(json!({
+        "jsonrpc": "2.0",
+        "id": compact_req["id"],
+        "result": { "stopReason": "end_turn" }
+    }));
+    assert!(!driver.turns.locked().compacting);
+    assert!(!driver.turns.locked().compact_acted);
+    assert!(!driver.turns.locked().unprompted);
+    assert_eq!(*sink.compacted.locked(), vec![39_500]);
+    assert_eq!(*sink.compaction_over.locked(), 1);
+    assert_eq!(*sink.work_ended.locked(), vec![StopReason::EndTurn]);
 }

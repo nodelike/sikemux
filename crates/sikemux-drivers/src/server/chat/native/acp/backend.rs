@@ -788,6 +788,7 @@ impl Backend for Acp {
             }
             turns.clear_post_compact_drain();
             turns.compacting = true;
+            turns.compact_acted = false;
         }
         let focus = antigravity_compact_focus(&self.driver.sink.keep_list());
         let text = format!("/{} {focus}", self.driver.compact);
@@ -803,6 +804,7 @@ impl Backend for Acp {
             .inspect_err(|_| {
                 let mut turns = self.driver.turns.locked();
                 turns.compacting = false;
+                turns.compact_acted = false;
                 turns.compact_done.notify_waiters();
             })
     }

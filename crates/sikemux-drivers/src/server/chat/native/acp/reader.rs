@@ -73,15 +73,19 @@ impl Driver {
                 }
             }
             Purpose::Compact(_) => {
-                let (was_compacting, used) = {
+                let (was_compacting, ended_unprompted, used) = {
                     let mut turns = self.turns.locked();
                     turns.prompt_settled.notify_waiters();
                     let was = std::mem::take(&mut turns.compacting);
+                    let acted = std::mem::take(&mut turns.compact_acted);
+                    let ended_unprompted = acted && std::mem::take(&mut turns.unprompted);
                     if was {
-                        turns.start_post_compact_drain();
+                        if !acted {
+                            turns.start_post_compact_drain();
+                        }
                         turns.compact_done.notify_waiters();
                     }
-                    (was, turns.last_used)
+                    (was, ended_unprompted, turns.last_used)
                 };
                 if was_compacting {
                     if result.is_ok_and(|answer| {
@@ -90,6 +94,9 @@ impl Driver {
                         self.sink.compacted(used);
                     }
                     self.sink.compaction_over();
+                }
+                if ended_unprompted {
+                    self.sink.work_ended(StopReason::EndTurn);
                 }
             }
             _ => {}
@@ -105,7 +112,7 @@ impl Driver {
         let said = {
             let mut turns = self.turns.locked();
             if kind == Some(UpdateKind::UsageUpdate) {
-                if !turns.unprompted {
+                if !turns.unprompted || turns.compacting {
                     return;
                 }
                 turns.said
@@ -287,18 +294,18 @@ impl Reads for Driver {
                             .and_then(Value::as_u64)
                             .filter(|size| *size > 0);
                         if let Some(used) = update.get("used").and_then(Value::as_u64) {
-                            let compacting = {
+                            let (compacting, hides) = {
                                 let mut turns = self.turns.locked();
                                 turns.last_used = used;
                                 if let Some(size) = reported_size {
                                     turns.context_window = size;
                                 }
-                                turns.compacting
+                                (turns.compacting, turns.hides_updates())
                             };
-                            if !self.sink.reloading() && !compacting {
+                            if !self.sink.reloading() && !hides {
                                 self.sink.called(used);
                             }
-                            if compacting {
+                            if compacting && hides {
                                 return self.sink.update(session_id, update);
                             }
                         }
@@ -312,8 +319,23 @@ impl Reads for Driver {
                         let chunk_text = (kind == Some(UpdateKind::AgentMessageChunk))
                             .then(|| update.pointer("/content/text").and_then(Value::as_str))
                             .flatten();
+                        let real_tool = matches!(
+                            kind,
+                            Some(UpdateKind::ToolCall | UpdateKind::ToolCallUpdate)
+                        ) && !sikemux_fold::update::is_compaction(&update);
+                        let mut started_unprompted = false;
                         let delivery = {
                             let mut turns = self.turns.locked();
+                            if turns.compacting && real_tool {
+                                turns.compact_acted = true;
+                                if !self.sink.reloading()
+                                    && turns.unanswered == 0
+                                    && !turns.unprompted
+                                {
+                                    turns.unprompted = true;
+                                    started_unprompted = true;
+                                }
+                            }
                             if turns.hides_updates()
                                 || (kind == Some(UpdateKind::UserMessageChunk)
                                     && !turns.session_id.is_empty())
@@ -365,6 +387,9 @@ impl Reads for Driver {
                                 Delivery::Single(update)
                             }
                         };
+                        if started_unprompted {
+                            self.sink.work_started();
+                        }
                         match delivery {
                             Delivery::Drop => return,
                             Delivery::Many(drained) => {
@@ -400,7 +425,7 @@ impl Reads for Driver {
     }
 
     fn closed(&mut self) {
-        let was_compacting = {
+        let (was_compacting, ended_unprompted) = {
             let mut turns = self.turns.locked();
             turns.gone = true;
             turns.clear_post_compact_drain();
@@ -413,13 +438,18 @@ impl Reads for Driver {
             turns.network_retry_attempt = 0;
             turns.prompt_settled.notify_waiters();
             let was = std::mem::take(&mut turns.compacting);
+            let acted = std::mem::take(&mut turns.compact_acted);
+            let ended_unprompted = acted && std::mem::take(&mut turns.unprompted);
             if was {
                 turns.compact_done.notify_waiters();
             }
-            was
+            (was, ended_unprompted)
         };
         if was_compacting {
             self.sink.compaction_over();
+        }
+        if ended_unprompted {
+            self.sink.work_ended(StopReason::Cancelled);
         }
         self.asked_questions.clear();
         self.rpc.close();
