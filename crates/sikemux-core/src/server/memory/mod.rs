@@ -1814,8 +1814,8 @@ pub(crate) fn card_memory_signals(
     signals
 }
 
-/// Whether an active personal rule or pinned personal fact explicitly names `agent_id`
-/// (e.g. a person's cross-project bug-report rule targeting Sikemux's `@Chief`).
+/// Whether an active, person-authored personal rule or pinned personal fact explicitly names
+/// `agent_id` (e.g. a person's cross-project bug-report rule targeting Sikemux's `@Chief`).
 pub(crate) fn personal_rule_mentions_agent(core: &Core, agent_id: &str) -> bool {
     let needle = agent_id.trim();
     if needle.len() < 6 {
@@ -1835,16 +1835,18 @@ pub(crate) fn personal_rule_mentions_agent(core: &Core, agent_id: &str) -> bool 
     let Some(personal) = state.held.get(PERSONAL) else {
         return false;
     };
-    personal
-        .rules
-        .iter()
-        .any(|rule| rule.superseded_by.is_none() && matches_token(&rule.text))
-        || personal.knowledge.iter().any(|known| {
-            known.superseded_by.is_none()
-                && known.stale.is_none()
-                && known.pinned
-                && matches_token(&known.text)
-        })
+    personal.rules.iter().any(|rule| {
+        rule.superseded_by.is_none()
+            && rule.stale.is_none()
+            && rule.learned.agent.is_none()
+            && matches_token(&rule.text)
+    }) || personal.knowledge.iter().any(|known| {
+        known.superseded_by.is_none()
+            && known.stale.is_none()
+            && known.pinned
+            && known.learned.agent.is_none()
+            && matches_token(&known.text)
+    })
 }
 
 #[cfg(test)]

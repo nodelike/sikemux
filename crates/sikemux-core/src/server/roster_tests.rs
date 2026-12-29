@@ -403,6 +403,163 @@ async fn chief_alias_space_fence_and_rule83_explicit_id_reporting() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn non_org_overlap_send_requires_mutual_overlap_and_empty_project_space_chief_cannot_fail_open(
+) {
+    use crate::server::workspace::{
+        add_project, set_spaces, update_project, SpacesParams, UpdateProjectParams,
+    };
+    use sikemux_view::workspace::SpaceInfo;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    set_spaces(
+        &core,
+        SpacesParams {
+            spaces: vec![
+                SpaceInfo {
+                    id: "space-home".into(),
+                    name: "Home".into(),
+                    icon: "user".into(),
+                    browser_profile: None,
+                    org_id: None,
+                    chief: None,
+                    overlap_spaces: vec!["space-labs".into()],
+                },
+                SpaceInfo {
+                    id: "space-labs".into(),
+                    name: "Labs".into(),
+                    icon: "flask".into(),
+                    browser_profile: None,
+                    org_id: None,
+                    chief: None,
+                    overlap_spaces: Vec::new(),
+                },
+                SpaceInfo {
+                    id: "space-work".into(),
+                    name: "Work".into(),
+                    icon: "briefcase".into(),
+                    browser_profile: None,
+                    org_id: Some("org-work".into()),
+                    chief: Some("agent-space-chief-work".into()),
+                    overlap_spaces: Vec::new(),
+                },
+            ],
+        },
+    )
+    .unwrap();
+
+    let root = tempfile::tempdir().unwrap();
+    let home_dir = root.path().join("home-proj");
+    let labs_dir = root.path().join("labs-proj");
+    std::fs::create_dir_all(&home_dir).unwrap();
+    std::fs::create_dir_all(&labs_dir).unwrap();
+    let home_proj = add_project(&core, AddProjectParams::at(home_dir))
+        .await
+        .unwrap();
+    let labs_proj = add_project(&core, AddProjectParams::at(labs_dir))
+        .await
+        .unwrap();
+    update_project(
+        &core,
+        UpdateProjectParams::space(home_proj.id.clone(), Some("space-home".into())),
+    )
+    .unwrap();
+    update_project(
+        &core,
+        UpdateProjectParams::space(labs_proj.id.clone(), Some("space-labs".into())),
+    )
+    .unwrap();
+
+    let home_path = home_proj.path.to_string_lossy().into_owned();
+    let labs_path = labs_proj.path.to_string_lossy().into_owned();
+
+    // One-way read-only Space overlap allows List/Read from Home -> Labs,
+    // but refuses Send because Labs could not reply symmetrically.
+    assert!(check_space_access(
+        &core,
+        "agent-home",
+        &home_path,
+        &labs_path,
+        "agent-labs",
+        AccessMode::Read,
+    )
+    .is_ok());
+    let one_way_send = check_space_access(
+        &core,
+        "agent-home",
+        &home_path,
+        &labs_path,
+        "agent-labs",
+        AccessMode::Send { explicit_id: true },
+    )
+    .unwrap_err();
+    assert!(
+        one_way_send.contains("mutual Space overlap"),
+        "expected mutual overlap requirement: {one_way_send}"
+    );
+
+    // Org Space Chief with empty caller_project MUST NOT fail open into Home Space.
+    let space_chief_err = check_space_access(
+        &core,
+        "agent-space-chief-work",
+        "",
+        &home_path,
+        "agent-home",
+        AccessMode::Send { explicit_id: true },
+    )
+    .unwrap_err();
+    assert!(
+        space_chief_err.contains("Home/Work boundary guard"),
+        "empty-project Org Space chief must not bypass Home/Work boundary: {space_chief_err}"
+    );
+
+    // Mutual non-org overlap permits symmetric bidirectional Send.
+    set_spaces(
+        &core,
+        SpacesParams {
+            spaces: vec![
+                SpaceInfo {
+                    id: "space-home".into(),
+                    name: "Home".into(),
+                    icon: "user".into(),
+                    browser_profile: None,
+                    org_id: None,
+                    chief: None,
+                    overlap_spaces: vec!["space-labs".into()],
+                },
+                SpaceInfo {
+                    id: "space-labs".into(),
+                    name: "Labs".into(),
+                    icon: "flask".into(),
+                    browser_profile: None,
+                    org_id: None,
+                    chief: None,
+                    overlap_spaces: vec!["space-home".into()],
+                },
+            ],
+        },
+    )
+    .unwrap();
+    assert!(check_space_access(
+        &core,
+        "agent-home",
+        &home_path,
+        &labs_path,
+        "agent-labs",
+        AccessMode::Send { explicit_id: true },
+    )
+    .is_ok());
+    assert!(check_space_access(
+        &core,
+        "agent-labs",
+        &labs_path,
+        &home_path,
+        "agent-home",
+        AccessMode::Send { explicit_id: true },
+    )
+    .is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn move_account_refusal_for_accounts_by_hand_guides_lead_not_to_ask_person() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("shop");

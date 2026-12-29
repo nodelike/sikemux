@@ -23,7 +23,7 @@ use crate::cli::protocol::HarnessRequest;
 use self::log::{MessageEntry, MessageOutcome};
 use super::chat::{self, Delivery};
 use super::connection::blocking;
-use super::roster::{listed, resolve_for, AccessMode, Listed, Reach};
+use super::roster::{listed, resolve_for_with_grant, AccessMode, Listed, Reach, SpaceAccessGrant};
 use super::{Core, CoreResult};
 
 mod delivery;
@@ -408,7 +408,7 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         blocking(move || {
             let project = super::caller::project_of(&core, &request);
             let agents = listed(&core);
-            let target = match resolve_for(
+            let (target, access_grant) = match resolve_for_with_grant(
                 &core,
                 &agents,
                 &to,
@@ -416,7 +416,7 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                 &from,
                 AccessMode::Send { explicit_id: false },
             ) {
-                Ok(target) => target,
+                Ok(found) => found,
                 Err(why) => {
                     if let Some(slug) = super::roster::parse_chief_alias(&to) {
                         if let Ok(target_project) = super::roster::resolve_chief_project(
@@ -474,6 +474,24 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                     })?;
                 letter.kind = MessageKind::Answer;
                 letter.note = Some(lead_answer_note(&letter.from_name, &asked));
+            } else if letter.kind == MessageKind::Message
+                && Sender::of(&letter.from_id).is_none()
+                && access_grant == SpaceAccessGrant::OneWayPersonalRuleReport
+            {
+                let from_proj = Path::new(&project)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or(&project);
+                let sender = called(&letter.from_name, &letter.from_id);
+                let origin = if from_proj.is_empty() {
+                    sender
+                } else {
+                    format!("{sender} ({from_proj})")
+                };
+                letter.note = Some(format!(
+                    "One-way cross-Space report from {origin} authorized by a personal rule, not by the person. Replies back across isolated Spaces are blocked by the Home/Work boundary guard; handle locally or ask the person instead of replying."
+                ));
             } else if letter.kind == MessageKind::Message
                 && Sender::of(&letter.from_id).is_none()
                 && !project.is_empty()
@@ -1176,10 +1194,18 @@ async fn carry(
         coalesced: 0,
         after_turn: false,
     };
+    let from_boundary = Sender::of(&letter.from_id).is_none().then(|| {
+        let sender_project = core
+            .names()
+            .get(&letter.from_id)
+            .map(|named| named.project)
+            .unwrap_or_default();
+        super::roster::agent_boundary_snapshot(core, &letter.from_id, &sender_project)
+    });
     let sent = super::hosts::route::deliver(
         core,
         &target.agent_id,
-        letter.carried(&target.agent_id, question, run_on),
+        letter.carried(&target.agent_id, question, run_on, from_boundary),
     )
     .await;
     let outcome = match &sent {
@@ -1271,14 +1297,36 @@ pub(crate) async fn from_host(
     landed: Option<(String, usize)>,
 ) -> Result<Value, String> {
     let to = carried.to.clone();
-    let mut target = {
+    let (mut target, host_grant) = {
         let core = core.clone();
+        let from_id = carried.from_id.clone();
+        let from_boundary = carried.from_boundary.clone();
+        let check_boundary = carried.kind == MessageKind::Message
+            && from_boundary.is_some()
+            && Sender::of(&from_id).is_none()
+            && carried.answered.is_none()
+            && carried.question.is_none();
         blocking(move || {
-            listed(&core)
+            let target = listed(&core)
                 .into_iter()
                 .find(|agent| agent.agent_id == to && agent.reach != Reach::Remote)
                 .or_else(|| resting_target(&core, &to))
-                .ok_or_else(|| "that agent is not on this host".into())
+                .ok_or_else(|| crate::server::CoreError::from("that agent is not on this host"))?;
+            let grant = if check_boundary && core.hosts().team.get(&from_id).is_none() {
+                super::roster::check_space_access_grant_with_caller_boundary(
+                    &core,
+                    &from_id,
+                    "",
+                    from_boundary.as_ref(),
+                    &target.project,
+                    &target.agent_id,
+                    AccessMode::Send { explicit_id: true },
+                )
+                .map_err(crate::server::CoreError::from)?
+            } else {
+                SpaceAccessGrant::Normal
+            };
+            Ok((target, grant))
         })
         .await
         .map_err(|error| error.to_string())?
@@ -1287,17 +1335,26 @@ pub(crate) async fn from_host(
         .name
         .clone()
         .unwrap_or_else(|| target.agent_id.clone());
+    let from_name = match host {
+        Some(host) => format!("{} on {host}", carried.from_name),
+        None => carried.from_name,
+    };
+    let note = if host_grant == SpaceAccessGrant::OneWayPersonalRuleReport {
+        let sender = called(&from_name, &carried.from_id);
+        Some(format!(
+            "One-way cross-Space report from {sender} authorized by a personal rule, not by the person. Replies back across isolated Spaces are blocked by the Home/Work boundary guard; handle locally or ask the person instead of replying."
+        ))
+    } else {
+        carried.note
+    };
     let mut letter = Letter {
         kind: carried.kind,
         from_id: carried.from_id.clone(),
-        from_name: match host {
-            Some(host) => format!("{} on {host}", carried.from_name),
-            None => carried.from_name,
-        },
+        from_name,
         cli: carried.cli,
         text: carried.text,
         at: epoch_ms(),
-        note: carried.note,
+        note,
         answers: carried.answered,
         puts: None,
         paths: Vec::new(),

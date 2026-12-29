@@ -30,6 +30,16 @@ pub(crate) struct LinkedAgentParams {
     agent: String,
 }
 
+/// Org/Space boundary metadata for a remote agent on a linked host.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PeerBoundary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) org_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) space_id: Option<String>,
+}
+
 /// One of a host's own agents, as it tells another host that asked for it.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,25 +50,44 @@ struct Found {
     project: String,
     title: Option<String>,
     status: AgentStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boundary: Option<PeerBoundary>,
+}
+
+#[derive(Clone)]
+struct PeerEntry {
+    host: String,
+    agent: Listed,
+    boundary: Option<PeerBoundary>,
 }
 
 /// Each agent heard of on a linked host, by its id, with that host's key.
 #[derive(Default)]
-pub(crate) struct Peers(Mutex<HashMap<String, (String, Listed)>>);
+pub(crate) struct Peers(Mutex<HashMap<String, PeerEntry>>);
 
 impl Peers {
     pub(crate) fn host(&self, agent_id: &str) -> Option<String> {
         let peers = self.0.locked();
-        peers.get(agent_id).map(|(host, _)| host.clone())
+        peers.get(agent_id).map(|entry| entry.host.clone())
     }
 
     pub(crate) fn get(&self, agent_id: &str) -> Option<(String, Listed)> {
-        self.0.locked().get(agent_id).cloned()
+        self.0
+            .locked()
+            .get(agent_id)
+            .map(|entry| (entry.host.clone(), entry.agent.clone()))
+    }
+
+    pub(crate) fn boundary(&self, agent_id: &str) -> Option<PeerBoundary> {
+        self.0
+            .locked()
+            .get(agent_id)
+            .and_then(|entry| entry.boundary.clone())
     }
 
     pub(crate) fn all(&self) -> Vec<Listed> {
         let peers = self.0.locked();
-        peers.values().map(|(_, agent)| agent.clone()).collect()
+        peers.values().map(|entry| entry.agent.clone()).collect()
     }
 
     pub(crate) fn forget(&self, agent_id: &str) -> bool {
@@ -66,17 +95,34 @@ impl Peers {
     }
 
     pub(crate) fn forget_host(&self, host: &str) {
-        self.0.locked().retain(|_, (on, _)| on != host);
+        self.0.locked().retain(|_, entry| entry.host != host);
     }
 
-    fn put(&self, host: &str, agent: Listed) {
+    fn put(&self, host: &str, agent: Listed, boundary: Option<PeerBoundary>) {
         let mut peers = self.0.locked();
-        peers.insert(agent.agent_id.clone(), (host.to_owned(), agent));
+        let existing_boundary = peers
+            .get(&agent.agent_id)
+            .and_then(|entry| entry.boundary.clone());
+        peers.insert(
+            agent.agent_id.clone(),
+            PeerEntry {
+                host: host.to_owned(),
+                agent,
+                boundary: boundary.or(existing_boundary),
+            },
+        );
     }
 }
 
 /// Keeps the agent on `host` that sent a letter here, so the agent it wrote to can answer it.
-pub(crate) fn heard_from(core: &Core, host: &str, agent_id: &str, name: &str, cli: &str) {
+pub(crate) fn heard_from(
+    core: &Core,
+    host: &str,
+    agent_id: &str,
+    name: &str,
+    cli: &str,
+    boundary: Option<PeerBoundary>,
+) {
     if core.hosts().team.get(agent_id).is_some() {
         return;
     }
@@ -96,7 +142,7 @@ pub(crate) fn heard_from(core: &Core, host: &str, agent_id: &str, name: &str, cl
         |(_, agent)| agent,
     );
     agent.name = Some(name.to_owned());
-    core.hosts().peers.put(host, agent);
+    core.hosts().peers.put(host, agent, boundary);
 }
 
 /// Asks the linked hosts for the agent `wanted` names, by id, name or `Name on host`, when
@@ -144,6 +190,7 @@ pub(crate) async fn find(core: &Arc<Core>, wanted: &str) {
                     rank: u32::MAX,
                     reach: Reach::Remote,
                 },
+                found.boundary,
             );
         }
     }
@@ -187,16 +234,24 @@ pub(super) fn here(core: &Core, params: LinkedAgentParams) -> Answer {
                 || (agent.name.as_deref())
                     .is_some_and(|name| name.eq_ignore_ascii_case(&params.agent))
         })
-        .map(|agent| Found {
-            project: projects
-                .get(&agent.project)
-                .cloned()
-                .unwrap_or(agent.project),
-            agent_id: agent.agent_id,
-            name: agent.name,
-            cli: agent.cli,
-            title: agent.title,
-            status: agent.status,
+        .map(|agent| {
+            let boundary = Some(roster::agent_boundary_snapshot(
+                core,
+                &agent.agent_id,
+                &agent.project,
+            ));
+            Found {
+                project: projects
+                    .get(&agent.project)
+                    .cloned()
+                    .unwrap_or(agent.project),
+                agent_id: agent.agent_id,
+                name: agent.name,
+                cli: agent.cli,
+                title: agent.title,
+                status: agent.status,
+                boundary,
+            }
         })
         .collect();
     serde_json::to_value(found).map_err(|error| error.to_string())

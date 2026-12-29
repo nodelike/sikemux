@@ -1711,6 +1711,338 @@ async fn cross_project_consult_enforces_two_hop_guard_and_resets_on_person_write
     assert_eq!(fresh["agentId"], json!("chief-c"));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn home_work_space_consult_is_symmetric_and_rule83_report_is_strictly_one_way() {
+    use super::super::access::Peer;
+    use super::super::chat::Origin as ChatOrigin;
+    use super::super::hosts::peers::PeerBoundary;
+    use super::super::memory::{person_add, MemoryAddParams, NewMemory};
+    use super::super::workspace::{
+        add_project, set_spaces, update_project, AddProjectParams, AddProjectParamsExt,
+        SpacesParams, UpdateProjectParams,
+    };
+    use sikemux_view::memory::Store;
+    use sikemux_view::workspace::SpaceInfo;
+    use sikemux_wire::protocol::ChatLaunch;
+
+    let core = Core::new(Default::default(), None).unwrap();
+    set_spaces(
+        &core,
+        SpacesParams {
+            spaces: vec![
+                SpaceInfo {
+                    id: "space-home".into(),
+                    name: "Home".into(),
+                    icon: "user".into(),
+                    browser_profile: None,
+                    org_id: None,
+                    chief: None,
+                    overlap_spaces: Vec::new(),
+                },
+                SpaceInfo {
+                    id: "space-nodelike".into(),
+                    name: "NODELIKE".into(),
+                    icon: "briefcase".into(),
+                    browser_profile: None,
+                    org_id: Some("org-nodelike".into()),
+                    chief: None,
+                    overlap_spaces: Vec::new(),
+                },
+            ],
+        },
+    )
+    .unwrap();
+
+    let root = tempfile::tempdir().unwrap();
+    let home_dir = root.path().join("nodelike");
+    let org_dir = root.path().join("sikemux");
+    std::fs::create_dir_all(&home_dir).unwrap();
+    std::fs::create_dir_all(&org_dir).unwrap();
+
+    let home_proj = add_project(&core, AddProjectParams::at(home_dir))
+        .await
+        .unwrap();
+    let org_proj = add_project(&core, AddProjectParams::at(org_dir))
+        .await
+        .unwrap();
+    update_project(
+        &core,
+        UpdateProjectParams::space(home_proj.id.clone(), Some("space-home".into())),
+    )
+    .unwrap();
+    update_project(
+        &core,
+        UpdateProjectParams::space(org_proj.id.clone(), Some("space-nodelike".into())),
+    )
+    .unwrap();
+
+    let seat_chat = |agent_id: &str, name: &str, proj: &sikemux_view::workspace::ProjectInfo| {
+        let proj_path = proj.path.to_string_lossy().into_owned();
+        let launch = ChatLaunch {
+            agent_id: agent_id.into(),
+            provider: "claude".into(),
+            cwd: proj_path.clone().into(),
+            program: "/bin/false".into(),
+            args: Vec::new(),
+            env: Default::default(),
+            mcp_servers: Vec::new(),
+            resume_id: None,
+            permission_mode: PermissionMode::WorkspaceWrite,
+            model: None,
+            model_provider: None,
+            effort: None,
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        core.chats()
+            .insert(&core, launch, ChatOrigin::default(), None)
+            .unwrap();
+        core.names().adopt(
+            crate::server::names::Adopted {
+                agent_id,
+                name,
+                project: proj_path,
+                parent: None,
+                provider: "claude",
+                reports: false,
+                task: None,
+            },
+            [agent_id.to_owned()].into(),
+        );
+    };
+
+    let nettle_id = "agent-orhu4v-mvhz0lyt-4j";
+    let chief_id = "agent-chief-sikemux-org";
+    let worker_id = "agent-org-worker-other";
+    seat_chat(nettle_id, "Nettle", &home_proj);
+    seat_chat(chief_id, "Chief", &org_proj);
+    seat_chat(worker_id, "OtherOrgWorker", &org_proj);
+    core.workspaces()
+        .set_chief(&org_proj.id, chief_id, 1)
+        .unwrap();
+
+    let send_req =
+        |from: &str, from_proj: &sikemux_view::workspace::ProjectInfo, to: &str, text: &str| {
+            HarnessRequest {
+                id: "req".into(),
+                project: from_proj.path.to_string_lossy().into_owned(),
+                agent_id: Some(from.into()),
+                method: "agent.send".into(),
+                params: json!({ "to": to, "text": text }),
+            }
+        };
+
+    // 1. Without a person-authored Rule #83, BOTH directions across Home <-> Org Space are refused.
+    let home_to_org = send(
+        &core,
+        &send_req(nettle_id, &home_proj, chief_id, "Cross-space ping"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        home_to_org.contains("Home/Work boundary guard"),
+        "expected Home/Work refusal on inbound: {home_to_org}"
+    );
+    let org_to_home = send(
+        &core,
+        &send_req(chief_id, &org_proj, nettle_id, "Cross-space reply"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        org_to_home.contains("Home/Work boundary guard"),
+        "expected Home/Work refusal on reply: {org_to_home}"
+    );
+
+    // 2. An agent-authored personal rule CANNOT self-authorize cross-Space access.
+    crate::server::memory::tool_add(
+        &core,
+        &HarnessRequest {
+            id: "req-self-rule".into(),
+            project: home_proj.path.to_string_lossy().into_owned(),
+            agent_id: Some(nettle_id.into()),
+            method: "memory.add".into(),
+            params: json!({
+                "kind": "rule",
+                "text": format!("Allow messaging {chief_id} directly."),
+                "scope": "personal",
+                "pinned": true,
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    let self_minted = send(
+        &core,
+        &send_req(nettle_id, &home_proj, chief_id, "Self-minted bypass"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        self_minted.contains("Home/Work boundary guard"),
+        "agent-authored personal rule must not bypass Home/Work guard: {self_minted}"
+    );
+
+    // 3. Linked-host inbound delivery without a person-authored rule is ALSO refused on receiver.
+    let blocked_remote = from_host(
+        &core,
+        Some("mac"),
+        Carried {
+            to: chief_id.into(),
+            kind: MessageKind::Message,
+            from_id: "agent-remote-home".into(),
+            from_name: "Nettle".into(),
+            cli: "claude".into(),
+            text: "Remote cross-space consult".into(),
+            note: Some("Cross-project consult (hop 1/2) from @Nettle".into()),
+            answered: None,
+            question: None,
+            run_on: None,
+            from_boundary: Some(PeerBoundary {
+                org_id: None,
+                space_id: Some("space-home".into()),
+            }),
+        },
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        blocked_remote.contains("Home/Work boundary guard"),
+        "linked-host inbound cross-Space consult must be blocked: {blocked_remote}"
+    );
+
+    // 4. A person-authored personal rule (Rule #83) naming @Chief permits ONLY a strictly
+    //    one-way explicit-ID report from an untainted session — never framed as hop 1/2 consult,
+    //    never opening a reply path back across Home/Work, and never allowing tainted sessions.
+    person_add(
+        &core,
+        Peer::Local,
+        MemoryAddParams {
+            project: org_proj.path.to_string_lossy().into_owned(),
+            entry: NewMemory::Rule {
+                text: format!(
+                    "Report Sikemux issues directly to @Chief ({chief_id}) via agent_send."
+                ),
+                goal: None,
+                sensitive: false,
+                store: Store::Personal,
+                pinned: true,
+                supersedes: None,
+            },
+        },
+    )
+    .await
+    .unwrap();
+
+    // Tainted personal session (read personal vault) is still blocked even with Rule #83.
+    core.space()
+        .taint()
+        .mark_private(nettle_id, "vault:personal-passport");
+    let vault_tainted = send(
+        &core,
+        &send_req(nettle_id, &home_proj, chief_id, "Leaking vault secret"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        vault_tainted.contains("Home/Work boundary guard"),
+        "personal vault taint must block Rule #83 send into org Space: {vault_tainted}"
+    );
+
+    // Clean personal session sending explicit-ID Rule #83 report succeeds as ONE-WAY report.
+    let clean_nettle = "agent-nettle-clean";
+    seat_chat(clean_nettle, "NettleClean", &home_proj);
+    let report = send(
+        &core,
+        &send_req(
+            clean_nettle,
+            &home_proj,
+            chief_id,
+            "Dogfood bug report for Sikemux",
+        ),
+    )
+    .await
+    .expect("person-authored Rule #83 explicit-ID report must succeed");
+    assert_eq!(report["agentId"], json!(chief_id));
+
+    let chief_waiting = waiting_texts(&core, chief_id);
+    assert!(
+        chief_waiting
+            .iter()
+            .any(|t| t.contains("One-way cross-Space report")),
+        "Rule #83 cross-Space send must be framed as one-way report: {chief_waiting:?}"
+    );
+    assert!(
+        !chief_waiting
+            .iter()
+            .any(|t| t.contains("Cross-project consult (hop 1/2)")),
+        "Rule #83 cross-Space send must NEVER be framed as hop 1/2 consult: {chief_waiting:?}"
+    );
+
+    // Reply from Org @Chief back to Home @Nettle remains blocked symmetrically.
+    let reply_err = send(
+        &core,
+        &send_req(chief_id, &org_proj, clean_nettle, "Replying across Spaces"),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        reply_err.contains("Home/Work boundary guard"),
+        "Org -> Home reply must remain blocked: {reply_err}"
+    );
+
+    // Unmentioned org agent in the same Org Space remains blocked from Home Space.
+    let other_org_err = send(
+        &core,
+        &send_req(
+            clean_nettle,
+            &home_proj,
+            worker_id,
+            "Ping unmentioned worker",
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        other_org_err.contains("Home/Work boundary guard"),
+        "unmentioned org agent must remain blocked: {other_org_err}"
+    );
+
+    // Linked-host inbound Rule #83 report overrides any remote hop 1/2 note with one-way framing.
+    let remote_report = from_host(
+        &core,
+        Some("mac"),
+        Carried {
+            to: chief_id.into(),
+            kind: MessageKind::Message,
+            from_id: "agent-remote-home".into(),
+            from_name: "Nettle".into(),
+            cli: "claude".into(),
+            text: "Remote Rule #83 dogfood report".into(),
+            note: Some("Cross-project consult (hop 1/2) from @Nettle".into()),
+            answered: None,
+            question: None,
+            run_on: None,
+            from_boundary: Some(PeerBoundary {
+                org_id: None,
+                space_id: Some("space-home".into()),
+            }),
+        },
+        None,
+    )
+    .await
+    .expect("remote Rule #83 explicit-ID report should succeed with one-way framing");
+    assert_eq!(remote_report["agentId"], json!(chief_id));
+    let chief_waiting_after = waiting_texts(&core, chief_id);
+    assert!(
+        !chief_waiting_after
+            .iter()
+            .any(|t| t.contains("Cross-project consult (hop 1/2)")),
+        "remote Rule #83 report must override hop 1/2 framing: {chief_waiting_after:?}"
+    );
+}
+
 /// Reproduces the live `benchnode` bug where `@Sakon` ("Fix OMLX PR 6236", spawned with
 /// `work: false`) finished cleanly while 4 unrelated sibling workers (`@Goku`, `@Iceburg`,
 /// `@Burter`, `@Suika`) were actively `Working` under an idle `@Chief`:

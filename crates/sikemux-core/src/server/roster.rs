@@ -1039,6 +1039,24 @@ pub(crate) enum AccessMode {
     Send { explicit_id: bool },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpaceAccessGrant {
+    Normal,
+    OneWayPersonalRuleReport,
+}
+
+fn team_root(core: &Core, agent_id: &str) -> String {
+    if let Some(parent) = core
+        .hosts()
+        .team
+        .get(agent_id)
+        .and_then(|foreign| foreign.parent)
+    {
+        return core.names().team_of(&parent);
+    }
+    core.names().team_of(agent_id)
+}
+
 pub(crate) fn same_team(core: &Core, caller: &str, target_agent_id: &str) -> bool {
     if caller.is_empty() || target_agent_id.is_empty() {
         return false;
@@ -1046,13 +1064,75 @@ pub(crate) fn same_team(core: &Core, caller: &str, target_agent_id: &str) -> boo
     if caller == target_agent_id {
         return true;
     }
-    core.names().team_of(target_agent_id) == core.names().team_of(caller)
+    team_root(core, target_agent_id) == team_root(core, caller)
         || started_by(core, target_agent_id, caller)
         || started_by(core, caller, target_agent_id)
 }
 
+fn resolve_agent_boundary(
+    core: &Core,
+    agent_id: &str,
+    project_path: &str,
+    boundary_override: Option<&super::hosts::peers::PeerBoundary>,
+) -> (
+    Option<String>,
+    Option<sikemux_view::workspace::SpaceInfo>,
+    Option<String>,
+) {
+    let remote = boundary_override.cloned().or_else(|| {
+        (!agent_id.is_empty())
+            .then(|| core.hosts().peers.boundary(agent_id))
+            .flatten()
+    });
+    let local_org = super::shares::caller_boundary_org(
+        core,
+        (!agent_id.is_empty()).then_some(agent_id),
+        project_path,
+    );
+    let org = local_org
+        .or_else(|| remote.as_ref().and_then(|boundary| boundary.org_id.clone()))
+        .map(|org| super::space::taint::canonical_org_key(&org))
+        .filter(|org| !org.is_empty());
+
+    let local_space = (!project_path.is_empty())
+        .then(|| {
+            core.workspaces()
+                .space_of_path(std::path::Path::new(project_path))
+        })
+        .flatten()
+        .or_else(|| {
+            (!agent_id.is_empty())
+                .then(|| core.workspaces().space_of_chief(agent_id))
+                .flatten()
+        });
+    let space_id = local_space
+        .as_ref()
+        .map(|space| space.id.clone())
+        .or_else(|| {
+            remote
+                .as_ref()
+                .and_then(|boundary| boundary.space_id.clone())
+        });
+    let space = local_space.or_else(|| {
+        space_id
+            .as_deref()
+            .and_then(|id| core.workspaces().space_info(id))
+    });
+    (org, space, space_id)
+}
+
+pub(crate) fn agent_boundary_snapshot(
+    core: &Core,
+    agent_id: &str,
+    project_path: &str,
+) -> super::hosts::peers::PeerBoundary {
+    let (org_id, _, space_id) = resolve_agent_boundary(core, agent_id, project_path, None);
+    super::hosts::peers::PeerBoundary { org_id, space_id }
+}
+
 /// Enforces Space and Work/Personal org boundaries on cross-project agent discovery, reading,
-/// and messaging, while preserving explicit-ID reports authorized in personal rules (e.g. Rule #83).
+/// and messaging, while preserving one-way explicit-ID reports authorized in person-authored
+/// personal rules (e.g. Rule #83).
 pub(crate) fn check_space_access(
     core: &Core,
     caller: &str,
@@ -1061,40 +1141,77 @@ pub(crate) fn check_space_access(
     target_agent_id: &str,
     mode: AccessMode,
 ) -> Result<(), String> {
-    if caller_project.is_empty()
-        || target_project.is_empty()
-        || caller_project == target_project
+    check_space_access_grant(
+        core,
+        caller,
+        caller_project,
+        target_project,
+        target_agent_id,
+        mode,
+    )
+    .map(|_| ())
+}
+
+pub(crate) fn check_space_access_grant(
+    core: &Core,
+    caller: &str,
+    caller_project: &str,
+    target_project: &str,
+    target_agent_id: &str,
+    mode: AccessMode,
+) -> Result<SpaceAccessGrant, String> {
+    check_space_access_grant_with_caller_boundary(
+        core,
+        caller,
+        caller_project,
+        None,
+        target_project,
+        target_agent_id,
+        mode,
+    )
+}
+
+pub(crate) fn check_space_access_grant_with_caller_boundary(
+    core: &Core,
+    caller: &str,
+    caller_project: &str,
+    caller_boundary: Option<&super::hosts::peers::PeerBoundary>,
+    target_project: &str,
+    target_agent_id: &str,
+    mode: AccessMode,
+) -> Result<SpaceAccessGrant, String> {
+    if (!caller_project.is_empty() && caller_project == target_project)
         || same_team(core, caller, target_agent_id)
     {
-        return Ok(());
+        return Ok(SpaceAccessGrant::Normal);
     }
-    if matches!(mode, AccessMode::Send { explicit_id: true })
-        && super::memory::personal_rule_mentions_agent(core, target_agent_id)
+
+    let (caller_org, caller_space, caller_space_id) =
+        resolve_agent_boundary(core, caller, caller_project, caller_boundary);
+    let (target_org, target_space, target_space_id) =
+        resolve_agent_boundary(core, target_agent_id, target_project, None);
+
+    if (caller_project.is_empty() || target_project.is_empty())
+        && caller_org.is_none()
+        && target_org.is_none()
+        && caller_space_id.is_none()
+        && target_space_id.is_none()
     {
-        return Ok(());
+        return Ok(SpaceAccessGrant::Normal);
     }
 
-    let caller_space = core
-        .workspaces()
-        .space_of_path(std::path::Path::new(caller_project));
-    let target_space = core
-        .workspaces()
-        .space_of_path(std::path::Path::new(target_project));
-    let caller_org = super::shares::boundary_org_id(core, caller_project);
-    let target_org = super::shares::boundary_org_id(core, target_project);
-
-    if caller_org != target_org {
-        return Err(
-            "Home/Work boundary guard refused cross-org agent access across isolated Spaces."
-                .into(),
-        );
-    }
-
+    let crosses_boundary = caller_org != target_org || caller_space_id != target_space_id;
     let taint = if caller.is_empty() {
         Default::default()
     } else {
         core.space().taint().state(caller)
     };
+    if crosses_boundary && !taint.read_summary_only_scopes.is_empty() {
+        return Err(
+            "Home/Work boundary guard refused cross-Space agent access from session holding summary-only confidential data."
+                .into(),
+        );
+    }
     match target_org.as_deref() {
         None => {
             if !taint.read_orgs.is_empty() {
@@ -1114,7 +1231,7 @@ pub(crate) fn check_space_access(
             if let Some(other_org) = taint
                 .read_orgs
                 .iter()
-                .find(|org| org.as_str() != target_org)
+                .find(|org| super::space::taint::canonical_org_key(org) != target_org)
             {
                 return Err(format!(
                     "Org boundary guard refused access to org {target_org} from session holding org {other_org} context."
@@ -1123,31 +1240,94 @@ pub(crate) fn check_space_access(
         }
     }
 
-    match (caller_space, target_space) {
-        (Some(caller_space), Some(target_space)) => {
-            if caller_space.id == target_space.id {
-                return Ok(());
+    let boundary_err: Option<String> = if caller_org != target_org {
+        Some(
+            "Home/Work boundary guard refused cross-org agent access across isolated Spaces."
+                .into(),
+        )
+    } else {
+        match (&caller_space, &target_space) {
+            (Some(cs), Some(ts)) => {
+                if cs.id == ts.id {
+                    None
+                } else {
+                    let non_org = cs.org_id.is_none() && ts.org_id.is_none();
+                    let overlap_allowed = match mode {
+                        AccessMode::List | AccessMode::Read => {
+                            non_org && cs.overlap_spaces.contains(&ts.id)
+                        }
+                        AccessMode::Send { .. } => {
+                            non_org
+                                && cs.overlap_spaces.contains(&ts.id)
+                                && ts.overlap_spaces.contains(&cs.id)
+                        }
+                    };
+                    if overlap_allowed {
+                        None
+                    } else if non_org
+                        && matches!(mode, AccessMode::Send { .. })
+                        && cs.overlap_spaces.contains(&ts.id)
+                    {
+                        Some(format!(
+                            "Space boundary guard refused cross-Space send from Space '{}' to Space '{}': read-only Space overlap only permits agent_read; enable mutual Space overlap to consult bidirectionally.",
+                            cs.name, ts.name
+                        ))
+                    } else {
+                        Some(format!(
+                            "Space boundary guard refused access from Space '{}' to Space '{}': enable Space overlap between non-org Spaces to share context.",
+                            cs.name, ts.name
+                        ))
+                    }
+                }
             }
-            let overlap_allowed = caller_space.org_id.is_none()
-                && target_space.org_id.is_none()
-                && caller_space.overlap_spaces.contains(&target_space.id);
-            if overlap_allowed {
-                return Ok(());
-            }
-            Err(format!(
-                "Space boundary guard refused access from Space '{}' to Space '{}': enable Space overlap between non-org Spaces to share context.",
-                caller_space.name, target_space.name
-            ))
+            (Some(cs), None) => match target_space_id.as_deref() {
+                Some(tid) if tid == cs.id => None,
+                Some(tid) => Some(format!(
+                    "Space boundary guard refused access from Space '{}' to remote Space '{}'.",
+                    cs.name, tid
+                )),
+                None => Some(format!(
+                    "Space boundary guard refused access from Space '{}' to an unassigned project outside that Space.",
+                    cs.name
+                )),
+            },
+            (None, Some(ts)) => match caller_space_id.as_deref() {
+                Some(cid) if cid == ts.id => None,
+                Some(cid) => Some(format!(
+                    "Space boundary guard refused access from remote Space '{}' into Space '{}'.",
+                    cid, ts.name
+                )),
+                None => Some(format!(
+                    "Space boundary guard refused access from an unassigned project into Space '{}'.",
+                    ts.name
+                )),
+            },
+            (None, None) => match (&caller_space_id, &target_space_id) {
+                (Some(cid), Some(tid)) if cid != tid => Some(format!(
+                    "Space boundary guard refused access from Space '{cid}' to Space '{tid}'."
+                )),
+                (Some(cid), None) => Some(format!(
+                    "Space boundary guard refused access from Space '{cid}' to an unassigned project outside that Space."
+                )),
+                (None, Some(tid)) => Some(format!(
+                    "Space boundary guard refused access from an unassigned project into Space '{tid}'."
+                )),
+                _ => None,
+            },
         }
-        (Some(caller_space), None) => Err(format!(
-            "Space boundary guard refused access from Space '{}' to an unassigned project outside that Space.",
-            caller_space.name
-        )),
-        (None, Some(target_space)) => Err(format!(
-            "Space boundary guard refused access from an unassigned project into Space '{}'.",
-            target_space.name
-        )),
-        (None, None) => Ok(()),
+    };
+
+    match boundary_err {
+        None => Ok(SpaceAccessGrant::Normal),
+        Some(err) => {
+            if matches!(mode, AccessMode::Send { explicit_id: true })
+                && super::memory::personal_rule_mentions_agent(core, target_agent_id)
+            {
+                Ok(SpaceAccessGrant::OneWayPersonalRuleReport)
+            } else {
+                Err(err)
+            }
+        }
     }
 }
 
@@ -1272,6 +1452,17 @@ pub(crate) fn resolve_for(
     caller: &str,
     mode: AccessMode,
 ) -> Result<Listed, String> {
+    resolve_for_with_grant(core, agents, to, project, caller, mode).map(|(listed, _)| listed)
+}
+
+pub(crate) fn resolve_for_with_grant(
+    core: &Core,
+    agents: &[Listed],
+    to: &str,
+    project: &str,
+    caller: &str,
+    mode: AccessMode,
+) -> Result<(Listed, SpaceAccessGrant), String> {
     let wanted = to.trim().trim_start_matches('@');
     if let Some(slug) = parse_chief_alias(to) {
         let target_project = resolve_chief_project(core, slug, project, caller, mode)?;
@@ -1285,16 +1476,19 @@ pub(crate) fn resolve_for(
             return Err("That agent is you".into());
         }
         if let Some(open) = agents.iter().find(|agent| agent.agent_id == chief_id) {
-            return Ok(open.clone());
+            return Ok((open.clone(), SpaceAccessGrant::Normal));
         }
-        return Ok(synthetic_chief_listed(&target_project, chief_id));
+        return Ok((
+            synthetic_chief_listed(&target_project, chief_id),
+            SpaceAccessGrant::Normal,
+        ));
     }
     if let Some(agent) = agents.iter().find(|agent| agent.agent_id == wanted) {
         let id_mode = match mode {
             AccessMode::Send { .. } => AccessMode::Send { explicit_id: true },
             other => other,
         };
-        check_space_access(
+        let grant = check_space_access_grant(
             core,
             caller,
             project,
@@ -1302,7 +1496,7 @@ pub(crate) fn resolve_for(
             &agent.agent_id,
             id_mode,
         )?;
-        return Ok(agent.clone());
+        return Ok((agent.clone(), grant));
     }
     let (wanted, on) = super::messages::on_host(wanted);
     let named = |agent: &&Listed| {
@@ -1344,7 +1538,7 @@ pub(crate) fn resolve_for(
         .filter(|agent| agent.project == project)
         .collect();
     match (here.as_slice(), reachable.as_slice(), allowed.as_slice()) {
-        ([agent], _, _) | ([], [agent], _) => Ok((*agent).clone()),
+        ([agent], _, _) | ([], [agent], _) => Ok(((*agent).clone(), SpaceAccessGrant::Normal)),
         ([], [], []) => Err(teammates_work(core, project, wanted).unwrap_or_else(|| format!(
             "No open agent is called {wanted}; `agent` (action: \"list\") shows the agents you can message. One you started that closed is read by `agent` (action: \"read\") and reopened by `agent` (action: \"send\"); any other is found by `agent` (action: \"sessions\"), or `who_wrote` for its commit, and reopened by `agent` (action: \"spawn\") with resume set to its sessionId"
         ))),

@@ -73,6 +73,9 @@ pub(crate) struct Carried {
     pub question: Option<Answering>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_on: Option<String>,
+    /// Sender's Org/Space boundary metadata so receiving hosts enforce the same Space fence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_boundary: Option<crate::server::hosts::peers::PeerBoundary>,
 }
 
 /// A lead's answer to the question `id`, and why it decided so.
@@ -172,6 +175,7 @@ impl Letter {
         to: &str,
         question: Option<Answering>,
         run_on: Option<String>,
+        from_boundary: Option<crate::server::hosts::peers::PeerBoundary>,
     ) -> Carried {
         Carried {
             to: to.to_owned(),
@@ -184,6 +188,7 @@ impl Letter {
             answered: self.answers.clone(),
             question,
             run_on,
+            from_boundary,
         }
     }
 }

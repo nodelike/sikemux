@@ -907,6 +907,7 @@ pub(super) async fn deliver_here(
             &carried.from_id,
             &carried.from_name,
             &carried.cli,
+            carried.from_boundary.clone(),
         );
     }
     if carried.kind == MessageKind::Report && !carried.cli.is_empty() {

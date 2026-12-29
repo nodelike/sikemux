@@ -240,7 +240,14 @@ async fn closing_foreign_worker_removes_it_immediately_and_stays_gone_after_sync
     );
     remote.status = AgentStatus::Working;
     core.hosts().team.add(remote);
-    peers::heard_from(&core, "temple", "agent-ashitaka", "Ashitaka", "claude");
+    peers::heard_from(
+        &core,
+        "temple",
+        "agent-ashitaka",
+        "Ashitaka",
+        "claude",
+        None,
+    );
     assert!(roster::listed(&core)
         .iter()
         .any(|agent| agent.agent_id == "agent-ashitaka"));
@@ -383,7 +390,7 @@ async fn empty_resync_prunes_stale_foreign_workers_without_dropping_pending_spaw
         Role::Worker,
         Some("agent-chief"),
     ));
-    peers::heard_from(&caller, "temple", "agent-stale", "Ashitaka", "claude");
+    peers::heard_from(&caller, "temple", "agent-stale", "Ashitaka", "claude", None);
     let mut pending = foreign_entry(
         "agent-pending",
         "temple",
