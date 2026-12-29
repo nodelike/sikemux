@@ -607,7 +607,7 @@ pub(super) async fn answer_start(
     }
     let Some(pattern) = ready_when else {
         let mut fields = json!({});
-        if run.status == RunStatus::Failed {
+        if matches!(run.status, RunStatus::Failed | RunStatus::Completed) {
             if let Some(hint) = loopback_eperm_note_for_run(core, &run).await {
                 set_param(&mut fields, "note", hint.into());
             }
@@ -618,18 +618,18 @@ pub(super) async fn answer_start(
     let latest = harness.read(|state| state.run(project, execution_id))?;
     Ok(if ready || latest.status != RunStatus::Running {
         let mut fields = json!({ "ready": ready });
-        if !ready && latest.status == RunStatus::Failed {
+        if !ready && matches!(latest.status, RunStatus::Failed | RunStatus::Completed) {
             if let Some(hint) = loopback_eperm_note_for_run(core, &latest).await {
                 set_param(&mut fields, "note", hint.into());
             }
         }
         with_fields(core, &latest, fields)
     } else {
-        with_fields(
-            core,
-            &latest,
-            json!({ "ready": false, "note": NOT_READY_NOTE }),
-        )
+        let note = match loopback_eperm_note_for_run(core, &latest).await {
+            Some(hint) => format!("{NOT_READY_NOTE} {hint}"),
+            None => NOT_READY_NOTE.to_owned(),
+        };
+        with_fields(core, &latest, json!({ "ready": false, "note": note }))
     })
 }
 
@@ -757,11 +757,13 @@ pub(super) async fn port_holders(core: &Arc<Core>, run: &FailedRun, tail: &str) 
 
 pub(super) async fn loopback_eperm_note_for_run(core: &Core, run: &Run) -> Option<String> {
     let pty_id = run.pty_id?;
+    core.session(pty_id)?.owner().loopback_containment?;
     let tail = failed_run_tail(core, pty_id).await?;
     loopback_eperm_note_for_output(core, &run.project, run.agent_id.as_deref(), pty_id, &tail).await
 }
 
-/// Returns an actionable containment hint when a sandboxed run's output hits loopback `EPERM`.
+/// Returns an actionable containment hint when a sandboxed run's output hits loopback `EPERM`
+/// or Turbopack's child-worker ephemeral loopback IPC failure.
 pub(super) async fn loopback_eperm_note_for_output(
     core: &Core,
     project: &str,
@@ -770,46 +772,70 @@ pub(super) async fn loopback_eperm_note_for_output(
     output: &str,
 ) -> Option<String> {
     let containment = core.session(pty_id)?.owner().loopback_containment?;
+    let turbopack_blocked = detect_turbopack_worker_ipc_block(output);
+    let mut notes = Vec::new();
     match containment {
         super::super::prepare::LoopbackContainment::DenyAll => {
-            if !has_network_eperm(output) {
-                return None;
+            if has_network_eperm(output) {
+                notes.push(
+                    "Offline sandbox containment (DenyAll) blocked network access (EPERM) per organization policy."
+                        .to_owned(),
+                );
             }
-            Some(
-                "Offline sandbox containment (DenyAll) blocked network access (EPERM) per organization policy."
-                    .to_owned(),
-            )
+            if turbopack_blocked {
+                notes.push(
+                    "Offline sandbox containment (DenyAll) blocked Next.js Turbopack's child Node worker loopback IPC per organization policy. Use `next dev --webpack` / `next build --webpack`, or set `experimental: { turbopackPluginRuntimeStrategy: 'workerThreads' }` in `next.config.*`."
+                        .to_owned(),
+                );
+            }
         }
         super::super::prepare::LoopbackContainment::LoopbackProxyOnlyStrict => {
-            let blocked_port = detect_loopback_connect_eperm(output)?;
-            let target = blocked_port.map_or_else(
-                || "localhost".to_owned(),
-                |port| format!("localhost:{port}"),
-            );
-            Some(format!(
-                "Strict loopback containment blocked outbound TCP to {target} (EPERM) in this read-only or external-chat sandbox session; local services cannot be reached over loopback TCP here."
-            ))
-        }
-        super::super::prepare::LoopbackContainment::LoopbackProxyOnly => {
-            let blocked_port = detect_loopback_connect_eperm(output)?;
-            if let Some(port) = blocked_port {
-                if let Some(label) =
-                    project_task_listening_on_port(core, project, agent_id, port).await
-                {
-                    return Some(format!(
-                        "Loopback containment blocked outbound TCP to localhost:{port} (EPERM) because process \"{label}\" was not listening on port {port} yet when this run started. \"{label}\" is now listening on port {port}: call process_restart (or process_start with the same label) so this process picks it up, or connect via a Unix domain socket inside the workspace or /tmp."
-                    ));
-                }
-                return Some(format!(
-                    "Loopback containment blocked outbound TCP to localhost:{port} (EPERM). Sandboxed processes may listen on localhost, but outbound TCP is restricted to ports already listening under this project's managed process_start runs, a worktree checkout's reserved ports ($SIKEMUX_PORT), or Unix domain sockets inside the workspace or /tmp. To run an app + local DB/API, start the DB/API in its own process_start with readyWhen before starting the app, use a worktree checkout's reserved ports ($SIKEMUX_PORT), or connect via a Unix domain socket; unrelated host localhost services stay blocked."
+            if let Some(blocked_port) = detect_loopback_connect_eperm(output) {
+                let target = blocked_port.map_or_else(
+                    || "localhost".to_owned(),
+                    |port| format!("localhost:{port}"),
+                );
+                notes.push(format!(
+                    "Strict loopback containment blocked outbound TCP to {target} (EPERM) in this read-only or external-chat sandbox session; local services cannot be reached over loopback TCP here."
                 ));
             }
-            Some(
-                "Loopback containment blocked an outbound localhost TCP connection (EPERM). Sandboxed processes may listen on localhost, but outbound TCP is restricted to ports already listening under this project's managed process_start runs, a worktree checkout's reserved ports ($SIKEMUX_PORT), or Unix domain sockets inside the workspace or /tmp. To run an app + local DB/API, start the DB/API in its own process_start with readyWhen before starting the app, use a worktree checkout's reserved ports ($SIKEMUX_PORT), or connect via a Unix domain socket; unrelated host localhost services stay blocked."
-                    .to_owned(),
-            )
+            if turbopack_blocked {
+                notes.push(
+                    "Strict loopback containment blocked Next.js Turbopack's child Node worker from connecting to its parent's ephemeral localhost TCP port. Use `next dev --webpack` / `next build --webpack`, or set `experimental: { turbopackPluginRuntimeStrategy: 'workerThreads' }` in `next.config.*`."
+                        .to_owned(),
+                );
+            }
+        }
+        super::super::prepare::LoopbackContainment::LoopbackProxyOnly => {
+            if let Some(blocked_port) = detect_loopback_connect_eperm(output) {
+                if let Some(port) = blocked_port {
+                    if let Some(label) =
+                        project_task_listening_on_port(core, project, agent_id, port).await
+                    {
+                        notes.push(format!(
+                            "Loopback containment blocked outbound TCP to localhost:{port} (EPERM) because process \"{label}\" was not listening on port {port} yet when this run started. \"{label}\" is now listening on port {port}: call process_restart (or process_start with the same label) so this process picks it up, or connect via a Unix domain socket inside the workspace or /tmp."
+                        ));
+                    } else {
+                        notes.push(format!(
+                            "Loopback containment blocked outbound TCP to localhost:{port} (EPERM). Sandboxed agent runs (including sikemux.json tasks) may listen on localhost, but outbound TCP is restricted to ports already listening under this project's managed process_start runs, a worktree checkout's reserved ports ($SIKEMUX_PORT), or Unix domain sockets inside the workspace or /tmp (sikemux.json `ports` do not open host loopback ports on main). To run an app + local DB/API, start the DB/API in its own process_start with readyWhen before starting the app, use a worktree checkout's reserved ports ($SIKEMUX_PORT), or connect via a Unix domain socket; unrelated host localhost services (such as host/OrbStack databases) stay blocked unless the person starts the task directly."
+                        ));
+                    }
+                } else {
+                    notes.push(
+                        "Loopback containment blocked an outbound localhost TCP connection (EPERM). Sandboxed agent runs (including sikemux.json tasks) may listen on localhost, but outbound TCP is restricted to ports already listening under this project's managed process_start runs, a worktree checkout's reserved ports ($SIKEMUX_PORT), or Unix domain sockets inside the workspace or /tmp (sikemux.json `ports` do not open host loopback ports on main). To run an app + local DB/API, start the DB/API in its own process_start with readyWhen before starting the app, use a worktree checkout's reserved ports ($SIKEMUX_PORT), or connect via a Unix domain socket; unrelated host localhost services (such as host/OrbStack databases) stay blocked unless the person starts the task directly."
+                            .to_owned(),
+                    );
+                }
+            }
+            if turbopack_blocked {
+                notes.push(
+                    "Loopback containment likely blocked Next.js Turbopack's child Node worker from connecting to its parent's ephemeral localhost TCP port (Seatbelt fixes allowed loopback ports at launch, so child-process ephemeral loopback TCP fails before connecting). Use `next dev --webpack` / `next build --webpack`, set `experimental: { turbopackPluginRuntimeStrategy: 'workerThreads' }` in `next.config.*` so PostCSS/loaders run in-process without ephemeral loopback TCP, or ask the person to start the task directly."
+                        .to_owned(),
+                );
+            }
         }
     }
+    (!notes.is_empty()).then(|| notes.join(" "))
 }
 
 async fn project_task_listening_on_port(
@@ -888,25 +914,33 @@ fn has_network_eperm(output: &str) -> bool {
             .unwrap_or_default()
             .join("\n")
             .to_ascii_lowercase();
-        if [
-            "connect",
-            "dial",
-            "socket",
-            "bind",
-            "listen",
-            "127.0.0.1",
-            "::1",
-            "localhost",
-            "tcp",
-            "udp",
-        ]
-        .iter()
-        .any(|cue| window.contains(cue))
+        if has_ipv4_loopback_token(&window)
+            || [
+                "connect",
+                "dial",
+                "socket",
+                "bind",
+                "listen",
+                "::1",
+                "localhost",
+                "tcp",
+                "udp",
+            ]
+            .iter()
+            .any(|cue| window.contains(cue))
         {
             return true;
         }
     }
     false
+}
+
+/// Detects Next.js Turbopack's child Node worker failing before connecting back to its parent's
+/// ephemeral loopback TCP listener (the child exits silently on Seatbelt `EPERM`).
+pub(super) fn detect_turbopack_worker_ipc_block(output: &str) -> bool {
+    output
+        .to_ascii_lowercase()
+        .contains("node process exited before we could connect to it")
 }
 
 /// Detects loopback `connect` `EPERM` errors in process output and extracts the blocked port when present.
@@ -935,7 +969,7 @@ pub(super) fn detect_loopback_connect_eperm(output: &str) -> Option<Option<u16>>
 }
 
 fn match_loopback_window(lower: &str) -> Option<Option<u16>> {
-    let has_ipv4_loopback = has_loopback_ip(lower, "127.0.0.1");
+    let has_ipv4_loopback = has_ipv4_loopback_token(lower);
     let has_ipv6_loopback = has_ipv6_loopback_token(lower);
     let has_localhost = contains_word(lower, "localhost");
     if !has_ipv4_loopback && !has_ipv6_loopback && !has_localhost {
@@ -961,18 +995,58 @@ fn match_loopback_window(lower: &str) -> Option<Option<u16>> {
     Some(extract_loopback_port(lower))
 }
 
-fn has_loopback_ip(lower: &str, ip: &str) -> bool {
-    lower.match_indices(ip).any(|(idx, _)| {
-        let before = lower
+fn ipv4_loopback_spans(lower: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    for (idx, _) in lower.match_indices("127.") {
+        let before_ok = lower
             .get(..idx)
             .and_then(|s| s.chars().next_back())
             .is_none_or(|c| !c.is_ascii_digit() && c != '.');
-        let after = lower
-            .get(idx + ip.len()..)
+        if !before_ok {
+            continue;
+        }
+        let mut pos = idx + 4;
+        let mut valid = true;
+        for octet_idx in 0..3 {
+            let rest = lower.get(pos..).unwrap_or_default();
+            let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits_len == 0 || digits_len > 3 {
+                valid = false;
+                break;
+            }
+            if rest
+                .get(..digits_len)
+                .and_then(|s| s.parse::<u8>().ok())
+                .is_none()
+            {
+                valid = false;
+                break;
+            }
+            pos += digits_len;
+            if octet_idx < 2 {
+                if lower.as_bytes().get(pos) != Some(&b'.') {
+                    valid = false;
+                    break;
+                }
+                pos += 1;
+            }
+        }
+        if !valid {
+            continue;
+        }
+        let after_ok = lower
+            .get(pos..)
             .and_then(|s| s.chars().next())
             .is_none_or(|c| !c.is_ascii_digit() && c != '.');
-        before && after
-    })
+        if after_ok {
+            spans.push((idx, pos));
+        }
+    }
+    spans
+}
+
+fn has_ipv4_loopback_token(lower: &str) -> bool {
+    !ipv4_loopback_spans(lower).is_empty()
 }
 
 fn has_ipv6_loopback_token(lower: &str) -> bool {
@@ -990,7 +1064,14 @@ fn has_ipv6_loopback_token(lower: &str) -> bool {
 }
 
 fn extract_loopback_port(lower: &str) -> Option<u16> {
-    for prefix in ["127.0.0.1:", "[::1]:", "::1:", "localhost:"] {
+    for (_, end) in ipv4_loopback_spans(lower) {
+        if let Some(after_colon) = lower.get(end..).and_then(|s| s.strip_prefix(':')) {
+            if let Some(port) = parse_leading_port(after_colon) {
+                return Some(port);
+            }
+        }
+    }
+    for prefix in ["[::1]:", "::1:", "localhost:"] {
         if let Some(port) = port_after_prefix(lower, prefix) {
             return Some(port);
         }
@@ -1000,28 +1081,37 @@ fn extract_loopback_port(lower: &str) -> Option<u16> {
             return Some(port);
         }
     }
-    // Python socket tuple syntax: `('127.0.0.1', 5461)` or `("localhost", 5461)`.
-    for host in ["127.0.0.1", "::1", "localhost"] {
+    // Python socket tuple syntax: `('127.0.0.1', 5461)`, `('127.0.0.11', 5433)`, or `("localhost", 5461)`.
+    for (_, end) in ipv4_loopback_spans(lower) {
+        if let Some(port) = parse_tuple_port(lower.get(end..).unwrap_or_default()) {
+            return Some(port);
+        }
+    }
+    for host in ["::1", "localhost"] {
         for (idx, _) in lower.match_indices(host) {
-            let after = lower.get(idx + host.len()..).unwrap_or_default();
-            if let Some(rest) = after
-                .trim_start_matches(['\'', '"', ']', ' '])
-                .strip_prefix(',')
+            if let Some(port) = parse_tuple_port(lower.get(idx + host.len()..).unwrap_or_default())
             {
-                let digits: String = rest
-                    .trim_start()
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit())
-                    .collect();
-                if let Ok(port) = digits.parse::<u16>() {
-                    if port > 0 {
-                        return Some(port);
-                    }
-                }
+                return Some(port);
             }
         }
     }
     None
+}
+
+fn parse_leading_port(text: &str) -> Option<u16> {
+    let digits: String = text
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<u16>().ok().filter(|port| *port > 0)
+}
+
+fn parse_tuple_port(after: &str) -> Option<u16> {
+    let rest = after
+        .trim_start_matches(['\'', '"', ']', ' '])
+        .strip_prefix(',')?;
+    parse_leading_port(rest)
 }
 
 fn port_after_prefix(lower: &str, prefix: &str) -> Option<u16> {
@@ -1029,16 +1119,9 @@ fn port_after_prefix(lower: &str, prefix: &str) -> Option<u16> {
         if !prefix_boundary_ok(lower, idx, prefix) {
             continue;
         }
-        let after = lower.get(idx + prefix.len()..).unwrap_or_default();
-        let digits: String = after
-            .trim_start()
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
-        if let Ok(port) = digits.parse::<u16>() {
-            if port > 0 {
-                return Some(port);
-            }
+        if let Some(port) = parse_leading_port(lower.get(idx + prefix.len()..).unwrap_or_default())
+        {
+            return Some(port);
         }
     }
     None
@@ -1048,7 +1131,6 @@ fn prefix_boundary_ok(lower: &str, idx: usize, prefix: &str) -> bool {
     let prev = lower.get(..idx).and_then(|s| s.chars().next_back());
     match prefix {
         "[::1]:" => true,
-        "127.0.0.1:" => prev.is_none_or(|c| !c.is_ascii_digit() && c != '.'),
         "::1:" => prev.is_none_or(|c| !c.is_ascii_hexdigit() && c != ':'),
         _ => prev.is_none_or(|c| !c.is_ascii_alphanumeric()),
     }
@@ -2130,5 +2212,260 @@ time.sleep(30)
         );
 
         let _ = stop_run(&core, &late_db_exec_id).await;
+    }
+
+    #[test]
+    fn detect_loopback_connect_eperm_supports_ipv4_loopback_aliases_and_rejects_invalid_ips() {
+        assert_eq!(
+            detect_loopback_connect_eperm("Error: connect EPERM 127.0.0.11:5433"),
+            Some(Some(5433))
+        );
+        assert_eq!(
+            detect_loopback_connect_eperm(
+                "Traceback:\n  sock.connect(('127.0.0.11', 3000))\nPermissionError: [Errno 1] Operation not permitted"
+            ),
+            Some(Some(3000))
+        );
+        assert_eq!(
+            detect_loopback_connect_eperm(
+                "psql: error: connection to server at \"127.0.0.11\", port 5433 failed: Operation not permitted"
+            ),
+            Some(Some(5433))
+        );
+        assert_eq!(
+            detect_loopback_connect_eperm("dial tcp 127.255.255.254:8080: operation not permitted"),
+            Some(Some(8080))
+        );
+        assert_eq!(
+            detect_loopback_connect_eperm("Error: connect EPERM 127.0.0.999:5433"),
+            None
+        );
+        assert_eq!(
+            detect_loopback_connect_eperm("Error: connect EPERM 127.0.0.1.2:5433"),
+            None
+        );
+        assert_eq!(
+            detect_loopback_connect_eperm("Error: connect EPERM 10.127.0.0.1:5433"),
+            None
+        );
+    }
+
+    #[test]
+    fn detect_turbopack_worker_ipc_block_matches_postcss_child_exit_and_ignores_normal_output() {
+        assert!(detect_turbopack_worker_ipc_block(
+            "Error: PostCssTransformedAsset: node process exited before we could connect to it with exit status: 0"
+        ));
+        assert!(detect_turbopack_worker_ipc_block(
+            "  ▲ Next.js 16.1.0 (Turbopack)\n  - Local: http://localhost:3000\n  - Network: http://127.0.0.11:3000\nCaused by: node process exited before we could connect to it with exit status: 0"
+        ));
+        assert!(!detect_turbopack_worker_ipc_block(
+            "  ▲ Next.js 16.1.0 (Turbopack)\n  ✓ Ready in 840ms"
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn sandboxed_process_start_keeps_ephemeral_child_ipc_and_sikemux_json_ports_contained_and_explains_turbopack(
+    ) {
+        let core = Arc::new(Core::new(Default::default(), None).unwrap());
+        let project_dir = tempfile::tempdir().unwrap();
+        let project = sikemux_process::files::real_path(project_dir.path())
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let tainted_agent = "agent-sandbox-turbopack-regression";
+        core.space()
+            .taint()
+            .mark_private(tainted_agent, "vault:test");
+
+        // 1. Parent binds an ephemeral loopback port (127.0.0.1:0) and spawns a child worker that
+        //    attempts to connect back, mirroring Next.js 16 Turbopack's PostCSS pool. Seatbelt
+        //    must keep blocking the unknown ephemeral port with EPERM, and Sikemux must surface an
+        //    actionable Turbopack note even though the child exits silently with status 0.
+        let turbo_script = project_dir.path().join("turbopack_ipc_probe.py");
+        std::fs::write(
+            &turbo_script,
+            "\
+import errno, socket, subprocess, sys
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.bind(('127.0.0.1', 0))
+srv.listen(1)
+port = srv.getsockname()[1]
+child_code = f'''
+import errno, socket, sys
+c = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+c.settimeout(2)
+try:
+    c.connect(('127.0.0.1', {port}))
+    sys.exit(2)
+except OSError as e:
+    sys.exit(0 if e.errno == errno.EPERM else 3)
+'''
+proc = subprocess.run([sys.executable, '-c', child_code], check=False)
+srv.close()
+assert proc.returncode == 0, f'child ephemeral loopback connect must fail with EPERM (rc={{proc.returncode}})'
+print('Error: PostCssTransformedAsset: node process exited before we could connect to it with exit status: 0', flush=True)
+sys.exit(1)
+",
+        )
+        .unwrap();
+
+        let turbo_start = process_start(
+            &core,
+            &HarnessRequest {
+                id: "turbopack-start".to_owned(),
+                project: project.clone(),
+                agent_id: Some(tainted_agent.to_owned()),
+                method: "process.start".to_owned(),
+                params: json!({
+                    "label": "next-dev-probe",
+                    "command": "/usr/bin/python3 turbopack_ipc_probe.py",
+                    "readyWhen": "NEVER_READY",
+                }),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        let turbo_exec_id = turbo_start["executionId"].as_str().unwrap().to_owned();
+        let start_note = turbo_start["note"].as_str().unwrap_or_default();
+        assert!(
+            start_note.contains("Turbopack")
+                && start_note.contains("--webpack")
+                && start_note.contains("turbopackPluginRuntimeStrategy")
+                && start_note.contains("workerThreads"),
+            "expected Turbopack containment note on process_start, got: {turbo_start}"
+        );
+
+        let turbo_read = super::process_read(
+            &core,
+            &HarnessRequest {
+                id: "turbopack-read".to_owned(),
+                project: project.clone(),
+                agent_id: Some(tainted_agent.to_owned()),
+                method: "process.read".to_owned(),
+                params: json!({ "executionId": turbo_exec_id }),
+            },
+        )
+        .await
+        .unwrap();
+        let read_note = turbo_read["note"].as_str().unwrap_or_default();
+        assert!(
+            read_note.contains("Turbopack") && read_note.contains("workerThreads"),
+            "expected Turbopack containment note on process_read, got: {turbo_read}"
+        );
+
+        // Combined output with both a 127.0.0.11 EPERM and Turbopack failure emits both hints.
+        let turbo_pty_id = core
+            .harness()
+            .run_of(&turbo_exec_id)
+            .and_then(|run| run.pty_id)
+            .expect("turbopack probe pty_id");
+        let combined_hint = loopback_eperm_note_for_output(
+            &core,
+            &project,
+            Some(tainted_agent),
+            turbo_pty_id,
+            "Error: connect EPERM 127.0.0.11:5433\nPostCssTransformedAsset: node process exited before we could connect to it with exit status: 0",
+        )
+        .await
+        .expect("expected combined hint");
+        assert!(
+            combined_hint.contains("localhost:5433")
+                && combined_hint.contains("sikemux.json")
+                && combined_hint.contains("Turbopack")
+                && combined_hint.contains("workerThreads"),
+            "expected both loopback EPERM and Turbopack hints: {combined_hint}"
+        );
+
+        // 2. Unsandboxed run printing the exact same Turbopack panic gets NO containment note.
+        let clean_start = process_start(
+            &core,
+            &HarnessRequest {
+                id: "turbopack-clean".to_owned(),
+                project: project.clone(),
+                agent_id: None,
+                method: "process.start".to_owned(),
+                params: json!({
+                    "label": "unsandboxed-turbopack",
+                    "command": "echo 'PostCssTransformedAsset: node process exited before we could connect to it with exit status: 0'; exit 1",
+                    "readyWhen": "NEVER_READY",
+                }),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            clean_start.get("note").is_none(),
+            "unsandboxed run must not emit Turbopack containment note: {clean_start}"
+        );
+
+        // 3. A `sikemux.json` task started by a sandboxed agent remains contained under Seatbelt
+        //    and MUST NOT gain access to a host loopback port even if `sikemux.json` lists it in
+        //    `ports`.
+        let host_db = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host_db_port = host_db.local_addr().unwrap().port();
+        let db_probe = project_dir.path().join("db_probe.py");
+        std::fs::write(
+            &db_probe,
+            format!(
+                "\
+import errno, socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(2)
+try:
+    s.connect(('127.0.0.1', {host_db_port}))
+    print('UNEXPECTED_CONNECT', flush=True)
+    sys.exit(2)
+except OSError as e:
+    assert e.errno == errno.EPERM, f'expected EPERM, got {{e}}'
+    print('Error: connect EPERM 127.0.0.1:{host_db_port}', flush=True)
+    sys.exit(1)
+"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            project_dir.path().join("sikemux.json"),
+            json!({
+                "version": 1,
+                "ports": { "postgres": host_db_port },
+                "tasks": [
+                    {
+                        "id": "dev",
+                        "label": "Dev",
+                        "command": "/usr/bin/python3 db_probe.py"
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let task_start = process_start(
+            &core,
+            &HarnessRequest {
+                id: "task-start".to_owned(),
+                project: project.clone(),
+                agent_id: Some(tainted_agent.to_owned()),
+                method: "process.start".to_owned(),
+                params: json!({
+                    "processId": "dev",
+                    "readyWhen": "NEVER_READY",
+                }),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        let task_note = task_start["note"].as_str().unwrap_or_default();
+        assert!(
+            task_note.contains(&format!("localhost:{host_db_port}"))
+                && task_note.contains("sikemux.json"),
+            "sikemux.json task must remain contained and explain host port block: {task_start}"
+        );
+        drop(host_db);
     }
 }
