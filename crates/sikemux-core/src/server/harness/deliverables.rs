@@ -1,7 +1,7 @@
 //! Universal deliverable inspection and public E2EE sharing for single workspace files and
 //! multi-item deliverable sets (combining workspace files and kept artifacts under one link).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -18,7 +18,7 @@ use sikemux_view::chat::{
 };
 
 use super::page_index::{self, StoredDeliverableShare};
-use super::pages::{share_page, stop_page_share, stop_page_share_by_id};
+use super::pages::{server_for_page_context, share_page, stop_page_share, stop_page_share_by_id};
 use crate::server::changed::{ChangedCore, Topic, What};
 use crate::server::connection::blocking;
 use crate::server::parts::Parts;
@@ -28,42 +28,149 @@ use crate::server::share::page::{PutError, Sharing};
 use crate::server::workspace_state::WorkspaceParts;
 use crate::server::{Core, CoreError, CoreResult};
 
+fn sources_from_stored(stored: &StoredDeliverableShare) -> Vec<ShareSource> {
+    let mut sources: Vec<ShareSource> = serde_json::from_str::<Vec<Value>>(&stored.items_json)
+        .ok()
+        .map(|items| {
+            items
+                .into_iter()
+                .filter_map(|item| match item.get("kind").and_then(Value::as_str) {
+                    Some("file") => {
+                        item.get("path")
+                            .and_then(Value::as_str)
+                            .map(|path| ShareSource::File {
+                                path: path.to_owned(),
+                                title: None,
+                            })
+                    }
+                    Some("page") => {
+                        item.get("id")
+                            .and_then(Value::as_str)
+                            .map(|id| ShareSource::Page {
+                                id: id.to_owned(),
+                                title: None,
+                            })
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if sources.is_empty() {
+        if let Some(path) = stored.target_key.strip_prefix("file:") {
+            if !path.trim().is_empty() {
+                sources.push(ShareSource::File {
+                    path: path.to_owned(),
+                    title: None,
+                });
+            }
+        } else if let Some(id) = stored.target_key.strip_prefix("page:") {
+            if !id.trim().is_empty() {
+                sources.push(ShareSource::Page {
+                    id: id.to_owned(),
+                    title: None,
+                });
+            }
+        }
+    }
+    sources
+}
+
+fn collect_page_contexts(
+    index: &page_index::PageIndex,
+    sources: &[ShareSource],
+) -> HashMap<String, (String, String)> {
+    let mut contexts = HashMap::new();
+    for source in sources {
+        if let ShareSource::Page { id, .. } = source {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() && !contexts.contains_key(trimmed) {
+                if let Some(shown) = index.shown_by(trimmed) {
+                    contexts.insert(trimmed.to_owned(), shown);
+                }
+            }
+        }
+    }
+    contexts
+}
+
+fn record_deliverable_server(
+    chosen: &mut Option<Arc<ServerContext>>,
+    server: Arc<ServerContext>,
+) -> CoreResult<()> {
+    if let Some(prev) = chosen {
+        if prev.server_id != server.server_id {
+            return Err(CoreError::from(
+                "cannot combine deliverables from organizations on different servers into one share",
+            ));
+        }
+    } else {
+        *chosen = Some(server);
+    }
+    Ok(())
+}
+
 fn server_for_deliverable(
     core: &Core,
     path: Option<&str>,
     items: &[ShareSource],
+    page_contexts: &HashMap<String, (String, String)>,
 ) -> CoreResult<Arc<ServerContext>> {
     let mut chosen: Option<Arc<ServerContext>> = None;
-    let mut consider_path = |raw: &str| -> CoreResult<()> {
+    let consider_path = |chosen: &mut Option<Arc<ServerContext>>, raw: &str| -> CoreResult<()> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Ok(());
         }
         let folder = core.workspaces().project_of(Path::new(trimmed));
-        if crate::server::shares::project_org(core, Path::new(&folder)).is_none() {
+        let candidate = if folder.is_empty() { trimmed } else { &folder };
+        if crate::server::shares::boundary_org_id(core, candidate).is_none()
+            && crate::server::shares::boundary_org_id(core, trimmed).is_none()
+        {
             return Ok(());
         }
-        let server = crate::server::shares::server_for_project(core, Path::new(&folder))?;
-        if let Some(prev) = &chosen {
-            if prev.server_id != server.server_id {
-                return Err(CoreError::from(
-                    "cannot combine deliverables from organizations on different servers into one share",
-                ));
-            }
-        } else {
-            chosen = Some(server);
-        }
-        Ok(())
+        let server = crate::server::shares::server_for_project(core, Path::new(candidate))?;
+        record_deliverable_server(chosen, server)
     };
     if let Some(path) = path {
-        consider_path(path)?;
+        consider_path(&mut chosen, path)?;
     }
     for item in items {
-        if let ShareSource::File { path, .. } = item {
-            consider_path(path)?;
+        match item {
+            ShareSource::File { path, .. } => consider_path(&mut chosen, path)?,
+            ShareSource::Page { id, .. } => {
+                let trimmed = id.trim();
+                if let Some((agent, project)) = page_contexts.get(trimmed) {
+                    if !project.is_empty() {
+                        consider_path(&mut chosen, project)?;
+                    } else if !agent.is_empty() {
+                        let server = server_for_page_context(core, None, Some(agent.as_str()))?;
+                        if server.server_id != core.servers().primary().server_id
+                            || crate::server::shares::caller_boundary_org(
+                                core,
+                                Some(agent.as_str()),
+                                "",
+                            )
+                            .is_some()
+                        {
+                            record_deliverable_server(&mut chosen, server)?;
+                        }
+                    }
+                }
+            }
         }
     }
     Ok(chosen.unwrap_or_else(|| core.servers().primary()))
+}
+
+fn server_for_stored_deliverable(
+    core: &Core,
+    stored: &StoredDeliverableShare,
+    page_contexts: &HashMap<String, (String, String)>,
+) -> Arc<ServerContext> {
+    let sources = sources_from_stored(stored);
+    server_for_deliverable(core, None, &sources, page_contexts)
+        .unwrap_or_else(|_| core.servers().primary())
 }
 
 const MAX_DELIVERABLE_ITEMS: usize = 64;
@@ -194,10 +301,10 @@ fn target_key_for(sources: &[ShareSource]) -> Result<String, String> {
     Ok(format!("bundle:{}", hex::encode(hasher.finalize())))
 }
 
-fn stored_to_view(stored: &StoredDeliverableShare) -> DeliverableShare {
+fn stored_to_view_on(server: &ServerContext, stored: &StoredDeliverableShare) -> DeliverableShare {
     DeliverableShare {
         share_id: stored.share_id.clone(),
-        url: crate::server::share::page::url(&stored.share_id, &stored.key),
+        url: crate::server::share::page::url_on(server, &stored.share_id, &stored.key),
         title: stored.title.clone(),
         kind: stored.kind.clone(),
         item_count: stored.item_count,
@@ -216,12 +323,18 @@ fn pages_dir(core: &Core) -> Result<PathBuf, CoreError> {
     Ok(data_dir.join(crate::pages::FOLDER))
 }
 
+struct InspectedPage {
+    item: DeliverableRef,
+    share_link: Option<page_index::Link>,
+    shown_by: Option<(String, String)>,
+}
+
 fn inspect_page_ref(
     index: &page_index::PageIndex,
     dir: &Path,
     id: &str,
     title_override: Option<&str>,
-) -> Result<DeliverableRef, String> {
+) -> Result<InspectedPage, String> {
     if !crate::pages::is_page_id(id) {
         return Err(format!("{id} is not a valid 32-character page id"));
     }
@@ -237,34 +350,54 @@ fn inspect_page_ref(
         .or_else(|| index.title_of(id))
         .or_else(|| crate::pages::title(dir, id))
         .unwrap_or_else(|| "Artifact".to_owned());
-    let shared = index
-        .share_of(id)
-        .ok()
-        .flatten()
-        .map(|link| DeliverableShare {
-            share_id: link.id.clone(),
-            url: crate::server::share::page::url(&link.id, &link.key),
-            title: title.clone(),
-            kind: "Artifact".to_owned(),
-            item_count: 1,
-            created_at: 0,
-            updated_at: 0,
-            problem: None,
-        });
+    let share_link = index.share_of(id).ok().flatten();
+    let shown_by = index.shown_by(id);
     let size_label = sikemux_pages::format_bytes(size);
-    Ok(DeliverableRef {
-        path: None,
-        page_id: Some(id.to_owned()),
-        name: title,
-        kind: DeliverableKind::Artifact,
-        mime: "text/html; charset=utf-8".to_owned(),
-        extension: Some("html".to_owned()),
-        size,
-        summary: format!("Artifact · {size_label}"),
-        short_summary: size_label,
-        meta: DeliverableMeta::default(),
-        shared,
+    Ok(InspectedPage {
+        item: DeliverableRef {
+            path: None,
+            page_id: Some(id.to_owned()),
+            name: title,
+            kind: DeliverableKind::Artifact,
+            mime: "text/html; charset=utf-8".to_owned(),
+            extension: Some("html".to_owned()),
+            size,
+            summary: format!("Artifact · {size_label}"),
+            short_summary: size_label,
+            meta: DeliverableMeta::default(),
+            shared: None,
+        },
+        share_link,
+        shown_by,
     })
+}
+
+fn page_link_to_deliverable_share(
+    core: &Core,
+    shown_by: Option<&(String, String)>,
+    link: &page_index::Link,
+    title: &str,
+) -> DeliverableShare {
+    let server = server_for_page_context(
+        core,
+        shown_by
+            .map(|(_, project)| project.as_str())
+            .filter(|p| !p.is_empty()),
+        shown_by
+            .map(|(agent, _)| agent.as_str())
+            .filter(|a| !a.is_empty()),
+    )
+    .unwrap_or_else(|_| core.servers().primary());
+    DeliverableShare {
+        share_id: link.id.clone(),
+        url: crate::server::share::page::url_on(&server, &link.id, &link.key),
+        title: title.to_owned(),
+        kind: "Artifact".to_owned(),
+        item_count: 1,
+        created_at: 0,
+        updated_at: 0,
+        problem: None,
+    }
 }
 
 /// Inspects one or more workspace files and/or kept artifacts, attaching live metadata and any
@@ -285,20 +418,19 @@ pub(crate) async fn deliverable_info(
     }
     let dir = pages_dir(core).ok();
     let index = core.harness().page_index.clone();
-    blocking(move || {
-        let mut items = Vec::with_capacity(total);
+    let title = params.title;
+    let (raw_files, raw_pages, bundle_stored, page_contexts) = blocking(move || {
+        let mut raw_files = Vec::with_capacity(params.paths.len());
+        let mut raw_pages = Vec::with_capacity(params.page_ids.len());
         let mut sources = Vec::with_capacity(total);
+        let mut page_contexts = HashMap::new();
 
         for path_str in &params.paths {
             let path = PathBuf::from(path_str);
             let inspected = sikemux_pages::inspect_file(&path).map_err(CoreError::from)?;
             let key = single_file_key(&path);
-            let shared = index
-                .deliverable_share_by_key(&key)
-                .ok()
-                .flatten()
-                .map(|stored| stored_to_view(&stored));
-            items.push(DeliverableRef {
+            let stored_share = index.deliverable_share_by_key(&key).ok().flatten();
+            let item = DeliverableRef {
                 path: Some(canonical_path_string(&path)),
                 page_id: None,
                 name: inspected.name,
@@ -309,8 +441,9 @@ pub(crate) async fn deliverable_info(
                 summary: inspected.summary,
                 short_summary: inspected.short_summary,
                 meta: map_meta(inspected.meta),
-                shared,
-            });
+                shared: None,
+            };
+            raw_files.push((path_str.clone(), item, stored_share));
             sources.push(ShareSource::File {
                 path: path_str.clone(),
                 title: None,
@@ -321,30 +454,76 @@ pub(crate) async fn deliverable_info(
             let dir = dir
                 .as_deref()
                 .ok_or_else(|| CoreError::from("this core keeps no pages"))?;
-            let item = inspect_page_ref(&index, dir, id.trim(), None).map_err(CoreError::from)?;
-            items.push(item);
+            let trimmed = id.trim();
+            let inspected =
+                inspect_page_ref(&index, dir, trimmed, None).map_err(CoreError::from)?;
+            if let Some(shown) = &inspected.shown_by {
+                page_contexts.insert(trimmed.to_owned(), shown.clone());
+            }
+            raw_pages.push(inspected);
             sources.push(ShareSource::Page {
-                id: id.trim().to_owned(),
+                id: trimmed.to_owned(),
                 title: None,
             });
         }
 
-        let shared = if sources.len() > 1 {
+        let bundle_stored = if sources.len() > 1 {
             target_key_for(&sources)
                 .ok()
                 .and_then(|key| index.deliverable_share_by_key(&key).ok().flatten())
-                .map(|stored| stored_to_view(&stored))
         } else {
-            items.first().and_then(|item| item.shared.clone())
+            None
         };
+        if let Some(stored) = &bundle_stored {
+            for (page_id, shown) in collect_page_contexts(&index, &sources_from_stored(stored)) {
+                page_contexts.entry(page_id).or_insert(shown);
+            }
+        }
 
-        Ok(DeliverableSet {
-            title: params.title,
-            items,
-            shared,
-        })
+        Ok((raw_files, raw_pages, bundle_stored, page_contexts))
     })
-    .await
+    .await?;
+
+    let mut items = Vec::with_capacity(total);
+    for (path_str, mut item, stored_share) in raw_files {
+        if let Some(stored) = stored_share {
+            let server = server_for_deliverable(core, Some(&path_str), &[], &page_contexts)
+                .unwrap_or_else(|_| server_for_stored_deliverable(core, &stored, &page_contexts));
+            item.shared = Some(stored_to_view_on(&server, &stored));
+        }
+        items.push(item);
+    }
+    for InspectedPage {
+        mut item,
+        share_link,
+        shown_by,
+    } in raw_pages
+    {
+        if let Some(link) = share_link {
+            item.shared = Some(page_link_to_deliverable_share(
+                core,
+                shown_by.as_ref(),
+                &link,
+                &item.name,
+            ));
+        }
+        items.push(item);
+    }
+
+    let shared = if items.len() > 1 {
+        bundle_stored.map(|stored| {
+            let server = server_for_stored_deliverable(core, &stored, &page_contexts);
+            stored_to_view_on(&server, &stored)
+        })
+    } else {
+        items.first().and_then(|item| item.shared.clone())
+    };
+
+    Ok(DeliverableSet {
+        title,
+        items,
+        shared,
+    })
 }
 
 struct PreparedBundle {
@@ -356,6 +535,7 @@ struct PreparedBundle {
     view_items: Vec<DeliverableRef>,
     assets: Vec<ShareAsset>,
     stored_items_json: String,
+    page_contexts: HashMap<String, (String, String)>,
     /// Temporary sanitized files (e.g. speaker-note-stripped PPTX copies) kept alive until upload completes.
     _temp_files: Vec<tempfile::NamedTempFile>,
 }
@@ -380,6 +560,7 @@ fn prepare_bundle(
     let mut assets = Vec::new();
     let mut temp_files = Vec::new();
     let mut stored_sources = Vec::with_capacity(params.items.len());
+    let mut page_contexts = HashMap::new();
     let mut primary_html = String::new();
 
     for (idx, source) in params.items.iter().enumerate() {
@@ -495,7 +676,14 @@ fn prepare_bundle(
             ShareSource::Page { id, title } => {
                 let dir = pages_folder.ok_or_else(|| "this core keeps no pages".to_owned())?;
                 let id = id.trim();
-                let mut view_ref = inspect_page_ref(index, dir, id, title.as_deref())?;
+                let InspectedPage {
+                    item: mut view_ref,
+                    shown_by,
+                    ..
+                } = inspect_page_ref(index, dir, id, title.as_deref())?;
+                if let Some(shown) = shown_by {
+                    page_contexts.insert(id.to_owned(), shown);
+                }
                 let prepared = sikemux_pages::prepare_for_share(
                     dir,
                     id,
@@ -579,6 +767,7 @@ fn prepare_bundle(
         view_items,
         assets,
         stored_items_json,
+        page_contexts,
         _temp_files: temp_files,
     })
 }
@@ -611,7 +800,11 @@ pub(crate) async fn share_deliverable(
             let index = core.harness().page_index.clone();
             let id_owned = id.clone();
             let title_override = title.clone();
-            let item = blocking(move || {
+            let InspectedPage {
+                mut item,
+                share_link: link,
+                shown_by,
+            } = blocking(move || {
                 inspect_page_ref(&index, &dir, &id_owned, title_override.as_deref())
                     .map_err(CoreError::from)
             })
@@ -634,6 +827,10 @@ pub(crate) async fn share_deliverable(
                 updated_at: now,
                 problem: page_share.problem,
             };
+            item.shared = link
+                .as_ref()
+                .map(|l| page_link_to_deliverable_share(core, shown_by.as_ref(), l, &item.name))
+                .or_else(|| Some(share.clone()));
             return Ok(DeliverableShareResult {
                 share,
                 items: vec![item],
@@ -697,7 +894,11 @@ pub(crate) async fn share_deliverable(
                             let dir = pages_dir(core)?;
                             let index = core.harness().page_index.clone();
                             let title_override = title.clone().or_else(|| params.title.clone());
-                            let item = blocking(move || {
+                            let InspectedPage {
+                                mut item,
+                                share_link: link,
+                                shown_by,
+                            } = blocking(move || {
                                 inspect_page_ref(&index, &dir, &page_id, title_override.as_deref())
                                     .map_err(CoreError::from)
                             })
@@ -720,6 +921,17 @@ pub(crate) async fn share_deliverable(
                                 updated_at: now,
                                 problem: page_share.problem,
                             };
+                            item.shared = link
+                                .as_ref()
+                                .map(|l| {
+                                    page_link_to_deliverable_share(
+                                        core,
+                                        shown_by.as_ref(),
+                                        l,
+                                        &item.name,
+                                    )
+                                })
+                                .or_else(|| Some(share.clone()));
                             return Ok(DeliverableShareResult {
                                 share,
                                 items: vec![item],
@@ -807,7 +1019,7 @@ pub(crate) async fn share_deliverable(
         }
     };
 
-    let server = server_for_deliverable(core, None, &params.items)?;
+    let server = server_for_deliverable(core, None, &params.items, &bundle.page_contexts)?;
     let upload_once = |id: String, key: String| {
         let server = server.clone();
         let title = bundle.title.clone();
@@ -913,8 +1125,7 @@ pub(crate) async fn share_deliverable(
         updated_at: now,
         problem: None,
     };
-    let mut share = stored_to_view(&stored);
-    share.url = crate::server::share::page::url_on(&server, &stored.share_id, &stored.key);
+    let share = stored_to_view_on(&server, &stored);
     let index_save = core.harness().page_index.clone();
     blocking(move || {
         index_save
@@ -983,8 +1194,17 @@ pub(crate) async fn stop_deliverable_share(
         return Err("stopDeliverableShare requires shareId, path, or items".into());
     };
 
-    let share_id = match stored {
-        Some(record) => record.share_id,
+    let (share_id, stored_sources, page_contexts) = match stored {
+        Some(record) => {
+            let sources = sources_from_stored(&record);
+            let index_ctx = core.harness().page_index.clone();
+            let sources_for_ctx = sources.clone();
+            let contexts =
+                blocking(move || Ok(collect_page_contexts(&index_ctx, &sources_for_ctx)))
+                    .await
+                    .unwrap_or_default();
+            (record.share_id, sources, contexts)
+        }
         None => {
             if let Some(id) = params
                 .share_id
@@ -992,14 +1212,25 @@ pub(crate) async fn stop_deliverable_share(
                 .map(str::trim)
                 .filter(|id| !id.is_empty())
             {
-                id.to_owned()
+                let index_ctx = core.harness().page_index.clone();
+                let items_for_ctx = params.items.clone();
+                let contexts =
+                    blocking(move || Ok(collect_page_contexts(&index_ctx, &items_for_ctx)))
+                        .await
+                        .unwrap_or_default();
+                (id.to_owned(), Vec::new(), contexts)
             } else {
                 return Ok(());
             }
         }
     };
 
-    let server = server_for_deliverable(core, None, &params.items)?;
+    let sources = if params.items.is_empty() {
+        &stored_sources
+    } else {
+        &params.items
+    };
+    let server = server_for_deliverable(core, params.path.as_deref(), sources, &page_contexts)?;
     crate::server::share::page::delete_on(&server, &share_id).await?;
     let index_del = core.harness().page_index.clone();
     let id_del = share_id.clone();
@@ -1026,9 +1257,9 @@ pub(crate) async fn deliverable_shares(
         .iter()
         .map(|p| canonical_path_string(Path::new(p)))
         .collect();
-    blocking(move || {
+    let (records, page_contexts) = blocking(move || {
         let all = index.list_deliverable_shares().map_err(CoreError::from)?;
-        let out = all
+        let filtered: Vec<StoredDeliverableShare> = all
             .into_iter()
             .filter(|record| {
                 if filter.is_empty() {
@@ -1043,9 +1274,22 @@ pub(crate) async fn deliverable_shares(
                         .is_some_and(|path| filter.contains(path))
                 })
             })
-            .map(|record| stored_to_view(&record))
             .collect();
-        Ok(out)
+        let mut contexts = HashMap::new();
+        for record in &filtered {
+            for (page_id, shown) in collect_page_contexts(&index, &sources_from_stored(record)) {
+                contexts.entry(page_id).or_insert(shown);
+            }
+        }
+        Ok((filtered, contexts))
     })
-    .await
+    .await?;
+
+    Ok(records
+        .into_iter()
+        .map(|record| {
+            let server = server_for_stored_deliverable(core, &record, &page_contexts);
+            stored_to_view_on(&server, &record)
+        })
+        .collect())
 }

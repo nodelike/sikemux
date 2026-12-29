@@ -1,4 +1,5 @@
 import { useAppAuth, useAuthConfig } from "../auth/context.tsx";
+import { restoreStashedPageKeyHref } from "../auth/oidcPayload.ts";
 import { fromBase64Url, webCipher } from "@shared/share/cipher";
 import { parsePageLink, type ShareLink } from "@shared/share/link";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
@@ -112,7 +113,7 @@ async function fetchPage(
 export default function SharedPage() {
   const { isSignedIn } = useAppAuth();
   const selfHosted = useAuthConfig().provider === "oidc";
-  const link = useMemo(() => parsePageLink(location.href), []);
+  const link = useMemo(() => parsePageLink(restoreStashedPageKeyHref()), []);
   const [loaded, setLoaded] = useState<Loaded>({ kind: "loading" });
   const etagRef = useRef<string | null>(null);
   const scrollRef = useRef<ScrollPos>({ x: 0, y: 0 });

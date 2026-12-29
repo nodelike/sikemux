@@ -2271,6 +2271,30 @@ impl PageIndex {
         .flatten()
     }
 
+    pub(crate) fn shown_by_share(&self, share_id: &str) -> Option<(String, String)> {
+        let sql = format!(
+            "SELECT p.agent, p.project
+             FROM page_shares AS s
+             LEFT JOIN pages AS p ON ({}, p.title) = (s.scope, s.title)
+             WHERE s.id = ?1
+             ORDER BY p.at DESC, p.rowid DESC
+             LIMIT 1",
+            page_scope_sql("p")
+        );
+        self.with(|connection| {
+            connection
+                .query_row(&sql, [share_id], |row| {
+                    let agent: Option<String> = row.get(0)?;
+                    let project: Option<String> = row.get(1)?;
+                    Ok((agent.unwrap_or_default(), project.unwrap_or_default()))
+                })
+                .optional()
+                .map_err(|error| error.to_string())
+        })
+        .ok()
+        .flatten()
+    }
+
     pub(crate) fn shared_latest_pages(&self) -> Result<Vec<(String, Link)>, String> {
         let sql = format!(
             "SELECT (SELECT p.id FROM pages AS p
