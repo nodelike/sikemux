@@ -663,8 +663,19 @@ pub(super) fn folded(
     let asker = (bench.upgrade())
         .map(|strong| asker_mark(strong.read(cx), &call.asker, 12., cx))
         .unwrap_or_else(|| ui::mark(&call.asker.cli, 12., cx));
-    let status = updating::tail(
+    let words = updating::row_words(
         call,
+        div()
+            .line_height(relative(ui::LABEL_LINE))
+            .child(prose::plain_headline(call)),
+        (page::work_tag(call, false, t).map(IntoElement::into_any_element))
+            .into_iter()
+            .chain(elsewhere.map(|named| {
+                let place = named.tag(11.5, cx).flex_none().max_w(px(140.));
+                place.into_any_element()
+            }))
+            .collect(),
+        9.,
         true,
         |_| updating::pill(call, target, 11.5_f32.into(), bench, cx),
         t,
@@ -715,20 +726,7 @@ pub(super) fn folded(
             )
             .into_any_element()
         })
-        .child(
-            div()
-                .flex_1()
-                .when(status.is_some(), |words| {
-                    words.flex_basis(px(updating::WORDS_ROOM))
-                })
-                .min_w_0()
-                .truncate()
-                .line_height(relative(ui::LABEL_LINE))
-                .child(prose::plain_headline(call)),
-        )
-        .children(page::work_tag(call, false, t))
-        .children(elsewhere.map(|named| named.tag(11.5, cx).flex_none().max_w(px(140.))))
-        .children(status)
+        .children(words)
         .child(
             div()
                 .flex_none()

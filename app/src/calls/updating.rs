@@ -10,8 +10,8 @@ const LINE: f32 = 22.;
 const GAP: f32 = 6.;
 /// The least an artifact's pill reads at; with less room it leaves the line.
 const PILL_LEAST: f32 = 72.;
-/// What an ask's words keep in a list row while the [`tail`] beside them gives way.
-pub(super) const WORDS_ROOM: f32 = 160.;
+/// What a list row's words keep, when they are that long, before a [`Notice`] piece gives way.
+const WORDS_LEAST: f32 = 96.;
 const JUST_NOW_MS: u64 = 60_000;
 /// How far a preview or an option dims while a new version of it is on its way.
 pub(super) const STALE: f32 = 0.45;
@@ -69,35 +69,41 @@ pub(super) fn status(
     }
 }
 
-/// What a list row adds before its time while `call` is being updated: `updating`, after the dots
-/// where the row has no bell for them to replace, and the agent at it when that is not the asker.
-/// With less room its parts leave from the last one back, so the row keeps one line.
-pub(super) fn tail(
+/// A list row's `words` and what follows `between` them and its time, `gap` apart. While `call` is
+/// being updated that ends in `updating`, after the dots where the row has no bell for them to
+/// replace, and in the agent at it when that is not the asker.
+pub(super) fn row_words(
     call: &PersonCall,
+    words: gpui_kit::Div,
+    between: Vec<AnyElement>,
+    gap: f32,
     dotted: bool,
     pill: impl FnOnce(&CallAsker) -> Option<AnyElement>,
     t: &Tokens,
-) -> Option<gpui_kit::Div> {
-    let agent = &call.updating.as_ref().filter(|_| call.is_updating())?.agent;
+) -> Vec<AnyElement> {
+    let words = words.truncate();
+    let Some(updating) = call.updating.as_ref().filter(|_| call.is_updating()) else {
+        let words = words.flex_1().min_w_0().into_any_element();
+        return std::iter::once(words).chain(between).collect();
+    };
+    let agent = &updating.agent;
     let other = agent.agent_id != call.asker.agent_id;
-    Some(
-        div()
-            .flex_shrink(100.)
-            .min_w_0()
-            .h(px(LINE))
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_end()
-            .gap_x(px(GAP))
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .text_size(theme::ui_text(12.))
-            .text_color(t.text_secondary)
-            .children(dotted.then(|| part(dots(&call.id, t))))
-            .child(part(t!("updating")))
-            .children(other.then(|| pill(agent)).flatten().map(part)),
-    )
+    let said = part(t!("updating"))
+        .whitespace_nowrap()
+        .text_size(theme::ui_text(12.))
+        .text_color(t.text_secondary);
+    let notice = (dotted.then(|| part(dots(&call.id, t))).into_iter())
+        .chain([said])
+        .chain(other.then(|| pill(agent)).flatten().map(part))
+        .map(IntoElement::into_any_element)
+        .collect();
+    vec![Notice {
+        words: words.into_any_element(),
+        between,
+        gap: px(gap),
+        notice,
+    }
+    .into_any_element()]
 }
 
 /// The dots in the room a row's bell takes, so nothing beside them moves.
@@ -126,6 +132,120 @@ fn part(piece: impl IntoElement) -> gpui_kit::Div {
         .flex_none()
         .items_center()
         .child(piece)
+}
+
+/// A row's `words`, what is `between` them and the row's end, and the pieces of its `notice`, of
+/// which the last leave first once the words would have less than [`WORDS_LEAST`].
+struct Notice {
+    words: AnyElement,
+    between: Vec<AnyElement>,
+    gap: Pixels,
+    notice: Vec<AnyElement>,
+}
+
+impl IntoElement for Notice {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for Notice {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (window.request_layout(rest_of_line(), [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let whole = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
+        let mut room = bounds.size.width;
+        let mut after = Vec::new();
+        for piece in &mut self.between {
+            let piece = piece.layout_as_root(whole, window, cx);
+            room -= self.gap + piece.width;
+            after.push((self.gap, piece));
+        }
+        let least = (self.words.layout_as_root(whole, window, cx).width).min(px(WORDS_LEAST));
+        let mut shown = 0;
+        for piece in &mut self.notice {
+            let gap = if shown == 0 { self.gap } else { px(GAP) };
+            let piece = piece.layout_as_root(whole, window, cx);
+            if shown > 0 && room - gap - piece.width < least {
+                break;
+            }
+            room -= gap + piece.width;
+            after.push((gap, piece));
+            shown += 1;
+        }
+        self.notice.truncate(shown);
+
+        let room = room.max(px(0.));
+        let middle = |height: Pixels| (bounds.size.height - height) / 2.;
+        let words = size(room.into(), AvailableSpace::MaxContent);
+        let words = self.words.layout_as_root(words, window, cx);
+        let at = bounds.origin + point(px(0.), middle(words.height));
+        self.words.prepaint_at(at, window, cx);
+        let mut x = room;
+        let pieces = self.between.iter_mut().chain(&mut self.notice);
+        for (piece, (gap, taken)) in pieces.zip(after) {
+            x += gap;
+            let at = bounds.origin + point(x, middle(taken.height));
+            piece.prepaint_at(at, window, cx);
+            x += taken.width;
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.words.paint(window, cx);
+        for piece in self.between.iter_mut().chain(&mut self.notice) {
+            piece.paint(window, cx);
+        }
+    }
+}
+
+/// The style of an element that takes what its line has left and lays its own pieces out in it.
+fn rest_of_line() -> Style {
+    let mut style = Style {
+        flex_grow: 1.,
+        flex_basis: px(0.).into(),
+        ..Style::default()
+    };
+    style.size.height = px(LINE).into();
+    style
 }
 
 /// The end of an updating line: `words` and the `artifact` they name in the room left, or
@@ -164,13 +284,7 @@ impl Element for Updates {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, ()) {
-        let mut style = Style {
-            flex_grow: 1.,
-            flex_basis: px(0.).into(),
-            ..Style::default()
-        };
-        style.size.height = px(LINE).into();
-        (window.request_layout(style, [], cx), ())
+        (window.request_layout(rest_of_line(), [], cx), ())
     }
 
     fn prepaint(

@@ -183,20 +183,27 @@ pub(crate) fn chat_row(
             .into_any_element(),
     });
     let face = PillFace::on_raised(11.5);
-    let status = updating::tail(
-        call,
-        !alone,
-        |_| updating::pill(call, through.target, face, through.bench, cx),
-        t,
-    );
     let headline = prose::plain_headline(call);
     let (tab_profile, tab_action) =
         match list::tab_row_controls(call, through.target, through.bench, "call-chat", t, cx) {
             Some((profile, action)) => (profile, Some(action)),
             None => (None, None),
         };
+    let work = super::work_tag(call, true, t);
+    let between = (work.into_iter().chain(tab_profile))
+        .map(IntoElement::into_any_element)
+        .collect();
+    let words = updating::row_words(
+        call,
+        div().child(headline.clone()),
+        between,
+        9.,
+        !alone,
+        |_| updating::pill(call, through.target, face, through.bench, cx),
+        t,
+    );
     BaseButton::new(SharedString::from(format!("call-chat-row-{}", call.id)))
-        .accessibility_label(SharedString::from(headline.clone()))
+        .accessibility_label(SharedString::from(headline))
         .group(CHAT_ROW)
         .w_full()
         .h(px(36.))
@@ -225,19 +232,7 @@ pub(crate) fn chat_row(
         })
         .children(bell)
         .children(asker)
-        .child(
-            div()
-                .flex_1()
-                .when(status.is_some(), |words| {
-                    words.flex_basis(px(updating::WORDS_ROOM))
-                })
-                .min_w_0()
-                .truncate()
-                .child(headline),
-        )
-        .children(super::work_tag(call, true, t))
-        .children(tab_profile)
-        .children(status)
+        .children(words)
         .map(|row| match tab_action {
             Some(action) => row.child(div().flex_none().child(action)),
             None => row.child(

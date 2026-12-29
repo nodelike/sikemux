@@ -229,7 +229,6 @@ pub(crate) fn ask_row(
             cx,
         ))
     };
-    let status = updating::tail(call, true, pill, t);
     let age = div()
         .when(!changed, |age| age.absolute().inset_0())
         .flex()
@@ -263,7 +262,28 @@ pub(crate) fn ask_row(
         .child(age)
         .child(snooze);
 
+    let asker = (!call.asker.agent_id.is_empty())
+        .then(|| asker_pill_slot(id_prefix, "asker", call, target, bench, read, cx));
     let work = super::page::work_tag(call, false, t);
+    let words = updating::row_words(
+        call,
+        div()
+            .line_height(relative(ui::LABEL_LINE))
+            .text_size(theme::ui_text(13.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(t.text_primary)
+            .child(title),
+        (work.into_iter().chain(tab_profile))
+            .map(IntoElement::into_any_element)
+            .chain(tab_btn.map(|btn| div().flex_none().child(btn).into_any_element()))
+            .chain(teammate)
+            .chain(asker.map(IntoElement::into_any_element))
+            .collect(),
+        8.,
+        true,
+        pill,
+        t,
+    );
     div()
         .id(SharedString::from(format!("{id_prefix}-row-{}", call.id)))
         .group(row_group)
@@ -276,29 +296,7 @@ pub(crate) fn ask_row(
         .rounded(radius_2())
         .hover(move |style| style.bg(hover))
         .clicks(move |_, _, cx| on_open(&id_open, cx))
-        .child(
-            div()
-                .flex_1()
-                .when(status.is_some(), |name| {
-                    name.flex_basis(px(updating::WORDS_ROOM))
-                })
-                .min_w_0()
-                .truncate()
-                .line_height(relative(ui::LABEL_LINE))
-                .text_size(theme::ui_text(13.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.text_primary)
-                .child(title),
-        )
-        .children(work)
-        .children(tab_profile)
-        .children(tab_btn.map(|btn| div().flex_none().child(btn)))
-        .children(teammate)
-        .children(
-            (!call.asker.agent_id.is_empty())
-                .then(|| asker_pill_slot(id_prefix, "asker", call, target, bench, read, cx)),
-        )
-        .children(status)
+        .children(words)
         .child(tail)
         .into_any_element()
 }
