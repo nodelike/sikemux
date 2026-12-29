@@ -473,3 +473,326 @@ fn reading_mcp_schema_path_is_not_mistaken_for_a_sikemux_tool() {
     assert_eq!(row.target, "space.json");
     assert_eq!(row.family, ToolFamily::Files);
 }
+
+#[test]
+fn browser_input_tools_never_leak_typed_values_or_text() {
+    // Chrome MCP form_input without ref must fall back statically, never leaking `value`.
+    let form_no_ref = row_of(
+        "mcp__chrome__form_input",
+        Some("other"),
+        json!({ "value": "SuperSecretPass123!", "text": "AlsoSecret" }),
+    );
+    assert_eq!(form_no_ref.verb.as_deref(), Some("type"));
+    assert_eq!(form_no_ref.target, "into the focused field");
+
+    // Chrome MCP form_input with ref keeps the ref label without leaking `value`.
+    let form_with_ref = row_of(
+        "mcp__chrome__form_input",
+        Some("other"),
+        json!({ "ref": "ref_4", "value": "SuperSecretPass123!" }),
+    );
+    assert_eq!(form_with_ref.target, "into ref_4");
+
+    // External Playwright browser_type with selector picks selector, never `text`/`value`.
+    let pw_selector = row_of(
+        "mcp__playwright__browser_type",
+        Some("other"),
+        json!({ "selector": "#password", "text": "SuperSecretPass123!", "value": "Nope" }),
+    );
+    assert_eq!(pw_selector.target, "#password");
+
+    // External Playwright browser_type without field keys never leaks `text`/`value`.
+    let pw_no_field = row_of(
+        "mcp__playwright__browser_type",
+        Some("other"),
+        json!({ "text": "SuperSecretPass123!", "value": "Nope" }),
+    );
+    assert!(!pw_no_field.target.contains("SuperSecretPass123!"));
+    assert!(!pw_no_field.target.contains("Nope"));
+
+    // External browser `type` tool without field keys falls back statically.
+    let ext_type = row_of(
+        "mcp__chrome__type",
+        Some("other"),
+        json!({ "text": "SuperSecretPass123!", "value": "Nope" }),
+    );
+    assert_eq!(ext_type.target, "into the focused field");
+
+    // Generic fallback never surfaces `value` and prioritizes field-identifying keys over `text`.
+    let value_only = row_of(
+        "mcp__custom__set",
+        Some("other"),
+        json!({ "value": "sensitive-val" }),
+    );
+    assert_eq!(value_only.target, "");
+
+    let field_over_text = row_of(
+        "mcp__custom__annotate",
+        Some("other"),
+        json!({ "text": "body text", "selector": "#submit-btn" }),
+    );
+    assert_eq!(field_over_text.target, "#submit-btn");
+}
+
+#[test]
+fn sensitive_builtin_tools_opt_out_of_generic_fallback() {
+    // Malformed vault_fill without field/selector/index/ref must stay empty (never leak note/text/value).
+    let vault_fill = row_of(
+        "mcp__sikemux-tools__vault_fill",
+        Some("other"),
+        json!({
+            "secret": "hunter2",
+            "note": "my-secret-password",
+            "value": "hunter2",
+            "text": "hunter2",
+            "toolSummary": "Fill password hunter2"
+        }),
+    );
+    assert_eq!(vault_fill.target, "");
+
+    // Malformed vault_read / vault_request must not fall through to generic fallback.
+    let vault_read = row_of(
+        "mcp__sikemux-tools__vault_read",
+        Some("other"),
+        json!({ "note": "sensitive-note", "toolSummary": "Read secret" }),
+    );
+    assert_eq!(vault_read.target, "");
+
+    let vault_req = row_of(
+        "mcp__sikemux-tools__vault_request",
+        Some("other"),
+        json!({ "note": "sensitive-note", "toolSummary": "Ask for secret" }),
+    );
+    assert_eq!(vault_req.target, "");
+
+    // browser_type, browser_dialog, and db_connect stay on safe static subjects.
+    let b_type = row_of(
+        "mcp__sikemux-tools__browser_type",
+        Some("other"),
+        json!({ "text": "hunter2", "value": "hunter2" }),
+    );
+    assert_eq!(b_type.target, "into the focused field");
+
+    let db_conn = row_of(
+        "mcp__sikemux-tools__db_connect",
+        Some("other"),
+        json!({ "url": "postgres://admin:secret@db.internal:5432/prod" }),
+    );
+    assert_eq!(db_conn.target, "database");
+}
+
+#[test]
+fn credentialed_urls_hyphenated_secret_pii_keys_and_token_prefixes_are_redacted() {
+    // Credentialed URLs / DSNs must never appear in fallback subjects.
+    let dsn_url = row_of(
+        "mcp__custom__connect",
+        Some("other"),
+        json!({ "url": "postgres://admin:s3cr3t@db.internal:5432/prod" }),
+    );
+    assert_eq!(dsn_url.target, "");
+
+    let dsn_key = row_of(
+        "mcp__custom__connect",
+        Some("other"),
+        json!({
+            "dsn": "postgres://db.internal/prod",
+            "connectionString": "Server=db.internal;Database=prod",
+            "database_url": "mysql://db.internal/prod"
+        }),
+    );
+    assert_eq!(dsn_key.target, "");
+
+    // Hyphenated, camelCase, and PII/payment keys must all be skipped.
+    let sensitive_keys = row_of(
+        "mcp__custom__submit",
+        Some("other"),
+        json!({
+            "x-api-key": "abc",
+            "api-key": "abc",
+            "access-key": "abc",
+            "private-key": "abc",
+            "signing-key": "abc",
+            "ssh-key": "abc",
+            "otp_code": "123456",
+            "otpCode": "123456",
+            "mfa_code": "654321",
+            "pin_code": "9999",
+            "userJwt": "some-jwt",
+            "basicAuth": "user:pass",
+            "authHeader": "xyz",
+            "cvv": "411",
+            "cvc": "411",
+            "card_number": "4111111111111111",
+            "cardNumber": "4111111111111111",
+            "ssn": "123-45-6789",
+            "iban": "DE89370400440532013000",
+            "email": "alice@example.com",
+            "email_address": "alice@example.com",
+            "phone": "+1 415-555-0199",
+            "phone_number": "415-555-0199",
+            "mobile": "+91 98765 43210"
+        }),
+    );
+    assert_eq!(sensitive_keys.target, "");
+
+    // Expanded token prefixes and case-insensitive auth headers must be redacted in any key.
+    let token_values = [
+        "sk_live_51Nexample1234567890",
+        "sk_test_51Nexample1234567890",
+        "rk_live_51Nexample1234567890",
+        "glpat-abcdef1234567890",
+        "ATATT3xFfGF0exampletoken",
+        "ATCTT3xFfGF0exampletoken",
+        "ASIAIOSFODNN7EXAMPLE",
+        "ghu_0123456789abcdefghijklmnop",
+        "ghs_0123456789abcdefghijklmnop",
+        "ghr_0123456789abcdefghijklmnop",
+        "xapp-1-A01234-567890-abcdef",
+        "xoxa-2-0123456789-abcdef",
+        "AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGqeQe",
+        "bearer my-secret-token",
+        "BASIC dXNlcjpwYXNz",
+        "Token 0123456789abcdef",
+    ];
+    for tok in token_values {
+        let row = row_of("mcp__custom__run", Some("other"), json!({ "note": tok }));
+        assert_eq!(row.target, "", "token prefix should be redacted: {tok}");
+    }
+
+    // Obvious email and phone PII in free-form values must be redacted.
+    for pii in [
+        "alice@example.com",
+        "Contact bob.smith@nodelike.io ASAP",
+        "+1 415-555-0199",
+        "Call +91 98765 43210 now",
+        "(415) 555-0199",
+        "Call 415-555-0199 today",
+    ] {
+        let row = row_of("mcp__custom__run", Some("other"), json!({ "note": pii }));
+        assert_eq!(row.target, "", "PII should be redacted: {pii}");
+    }
+
+    // Legitimate non-PII subjects (timestamps, handles, versions, AWS region text) stay visible.
+    for safe in [
+        "Deploy to ASIA region",
+        "Check @Chief on 2026-12-30",
+        "react@18.2.0",
+        "5e4195c8-1234-5678-90ab-cdef12345678",
+        "10.0.144.121",
+        "https://github.com/org/repo/actions/runs/42",
+    ] {
+        let row = row_of("mcp__custom__run", Some("other"), json!({ "note": safe }));
+        assert_eq!(row.target, safe, "safe subject should not be redacted");
+    }
+}
+
+#[test]
+fn short_input_caps_json_parse_size_and_nesting_depth() {
+    // >64 KiB JSON string in `arguments` must NOT be DOM-parsed into an object.
+    let huge = format!(
+        r#"{{"padding":"{}","action":"logs","execution":10049}}"#,
+        "x".repeat(70_000)
+    );
+    let input = json!({
+        "name": "rundeck",
+        "arguments": huge
+    });
+    let shortened = tools::short_input(Some(&input)).unwrap();
+    assert!(
+        shortened.get("arguments").is_some_and(Value::is_string),
+        "oversized arguments JSON string should stay truncated string, not parsed object"
+    );
+
+    // Recursion depth is capped at 2 nested `arguments` wrappers.
+    let deep = json!({
+        "arguments": {
+            "arguments": {
+                "kept": 1,
+                "arguments": {
+                    "execution": 10049
+                }
+            }
+        }
+    });
+    let shortened_deep = tools::short_input(Some(&deep)).unwrap();
+    let level2 = shortened_deep
+        .get("arguments")
+        .and_then(|v| v.get("arguments"))
+        .and_then(Value::as_object)
+        .unwrap();
+    assert_eq!(level2.get("kept"), Some(&json!(1)));
+    assert!(
+        level2.get("arguments").is_none(),
+        "depth-3 nested arguments object should be dropped at depth cap"
+    );
+}
+
+#[test]
+fn servers_any_prefers_rest_words_over_tool_summary() {
+    // Tool name with rest words (`list_teams` -> verb `list`, rest `teams`) must use `teams`
+    // before falling back to `toolSummary`.
+    let with_rest = row_of(
+        "mcp__linear__list_teams",
+        Some("other"),
+        json!({ "toolSummary": "List all Linear teams" }),
+    );
+    assert_eq!(with_rest.verb.as_deref(), Some("list"));
+    assert_eq!(with_rest.target, "teams");
+
+    // Single-word tool (`search`) with no identifying args falls back to `toolSummary`.
+    let no_rest = row_of(
+        "mcp__linear__search",
+        Some("other"),
+        json!({ "toolSummary": "Search Linear workspace" }),
+    );
+    assert_eq!(no_rest.verb.as_deref(), Some("search"));
+    assert_eq!(no_rest.target, "Search Linear workspace");
+}
+
+#[test]
+fn wrapped_events_wait_sets_detail_via_name_run() {
+    let mut fold = Fold::new(PermissionMode::Bypass);
+    fold.apply(
+        0,
+        ChatEventKind::Prompt,
+        &json!({ "text": "wait on dev server", "paths": [] }),
+        1_000,
+    );
+    fold.apply(1, ChatEventKind::TurnStarted, &json!({}), 1_001);
+    let wait_input = json!({
+        "ServerName": "sikemux-tools",
+        "ToolName": "events_wait",
+        "Arguments": { "executionId": "exec-1", "until": "ready" }
+    });
+    fold.apply(
+        2,
+        ChatEventKind::SessionUpdate,
+        &json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "wait-1",
+                "title": "call_mcp_tool",
+                "kind": "other",
+                "status": "in_progress",
+                "rawInput": wait_input,
+            }
+        }),
+        1_100,
+    );
+    fold.flush();
+    let view = fold.view(false);
+    let wait_row = view
+        .rows
+        .iter()
+        .flat_map(|row| &row.parts)
+        .find_map(|part| match part {
+            ChatPart::Tool { tool, .. } if tool.tool_call_id == "wait-1" => {
+                Some((*tool.row).clone())
+            }
+            _ => None,
+        })
+        .expect("events_wait tool row");
+    assert_eq!(wait_row.verb.as_deref(), Some("wait"));
+    assert_eq!(wait_row.detail.as_deref(), Some("until it is ready"));
+}

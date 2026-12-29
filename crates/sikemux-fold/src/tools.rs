@@ -713,19 +713,34 @@ fn short(value: &Value) -> Option<Value> {
     }
 }
 
+const MAX_JSON_ARGUMENTS_BYTES: usize = 65_536;
+const MAX_SHORT_INPUT_DEPTH: u8 = 2;
+
 /// The arguments a call was handed, each cut to what a row can name. Some
 /// agents put the server and tool beside them, under `arguments`.
 pub(super) fn short_input(input: Option<&Value>) -> Option<Value> {
+    short_input_at(input, 0)
+}
+
+fn short_input_at(input: Option<&Value>, depth: u8) -> Option<Value> {
     let input = input?.as_object()?;
     let mut kept = Map::new();
     for (key, value) in input.iter().take(MAX_ARGUMENTS) {
         let value = match (key.as_str(), value) {
-            ("arguments" | "Arguments", Value::Object(_)) => short_input(Some(value)),
-            ("arguments" | "Arguments", Value::String(raw)) => serde_json::from_str::<Value>(raw)
-                .ok()
-                .filter(Value::is_object)
-                .and_then(|parsed| short_input(Some(&parsed)))
-                .or_else(|| short(value)),
+            ("arguments" | "Arguments", Value::Object(_)) if depth < MAX_SHORT_INPUT_DEPTH => {
+                short_input_at(Some(value), depth + 1)
+            }
+            ("arguments" | "Arguments", Value::String(raw))
+                if depth < MAX_SHORT_INPUT_DEPTH
+                    && raw.len() <= MAX_JSON_ARGUMENTS_BYTES
+                    && raw.trim_start().starts_with('{') =>
+            {
+                serde_json::from_str::<Value>(raw)
+                    .ok()
+                    .filter(Value::is_object)
+                    .and_then(|parsed| short_input_at(Some(&parsed), depth + 1))
+                    .or_else(|| short(value))
+            }
             _ => short(value),
         };
         if let Some(value) = value {

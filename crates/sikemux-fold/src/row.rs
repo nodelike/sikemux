@@ -507,7 +507,7 @@ pub(super) fn name_run(tool: &mut ToolCall, runs: &HashMap<String, String>) {
             row.activity = Some(activity(verb, &row.target));
         }
     }
-    if sikemux_tool_name(&tool.title) != "events_wait" {
+    if called.as_ref() != "events_wait" {
         return;
     }
     row.detail = match (text("until"), text("file"), text("text")) {
@@ -754,14 +754,18 @@ fn fits(text: &str, most: usize) -> bool {
     text.encode_utf16().count() <= most
 }
 
+const MAX_JSON_ARGUMENTS_BYTES: usize = 65_536;
+
 fn unwrap_arguments_once(obj: &Map<String, Value>) -> Option<Map<String, Value>> {
     let args = obj.get("arguments").or_else(|| obj.get("Arguments"))?;
     if let Some(map) = args.as_object() {
         return Some(map.clone());
     }
     if let Some(raw) = args.as_str() {
-        if let Ok(map) = serde_json::from_str::<Map<String, Value>>(raw) {
-            return Some(map);
+        if raw.len() <= MAX_JSON_ARGUMENTS_BYTES && raw.trim_start().starts_with('{') {
+            if let Ok(map) = serde_json::from_str::<Map<String, Value>>(raw) {
+                return Some(map);
+            }
         }
     }
     None
@@ -795,14 +799,54 @@ pub(super) fn arguments_in(input: Option<&Value>) -> Option<&Map<String, Value>>
 }
 
 /// A short, safe, human-readable subject from an argument map when no template filled.
-/// Picks identifying keys in semantic order, skips secrets and boilerplate, and falls back
-/// to `toolSummary` only if no identifying argument is present.
+/// Picks identifying keys in semantic order and skips secrets, PII, and boilerplate.
 pub(super) fn meaningful_argument(args: &Map<String, Value>) -> Option<String> {
+    meaningful_argument_with(args, false)
+}
+
+/// Same as [`meaningful_argument`], excluding `text` so browser tools never surface typed input.
+pub(super) fn meaningful_argument_no_text(args: &Map<String, Value>) -> Option<String> {
+    meaningful_argument_with(args, true)
+}
+
+/// Safe field-identifying argument for typing/input tools (`field`, `selector`, `element`, etc.).
+pub(super) fn safe_field_argument(args: &Map<String, Value>) -> Option<String> {
+    const FIELD_KEYS: &[&str] = &[
+        "field",
+        "selector",
+        "element",
+        "label",
+        "placeholder",
+        "ref",
+        "name",
+    ];
+    for key in FIELD_KEYS {
+        if let Some((actual_key, value)) = args
+            .get_key_value(*key)
+            .or_else(|| args.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)))
+        {
+            if is_sensitive_key(actual_key) {
+                continue;
+            }
+            if let Some(formatted) = safe_fallback_value(actual_key, value) {
+                return Some(formatted);
+            }
+        }
+    }
+    None
+}
+
+fn meaningful_argument_with(args: &Map<String, Value>, exclude_text: bool) -> Option<String> {
     const PRIORITY_KEYS: &[&str] = &[
         "title",
         "summary",
         "subject",
         "name",
+        "field",
+        "selector",
+        "element",
+        "label",
+        "placeholder",
         "job",
         "jobId",
         "job_id",
@@ -871,6 +915,9 @@ pub(super) fn meaningful_argument(args: &Map<String, Value>) -> Option<String> {
         "tab",
     ];
     for key in PRIORITY_KEYS {
+        if exclude_text && key.eq_ignore_ascii_case("text") {
+            continue;
+        }
         if let Some((actual_key, value)) = args
             .get_key_value(*key)
             .or_else(|| args.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)))
@@ -884,6 +931,9 @@ pub(super) fn meaningful_argument(args: &Map<String, Value>) -> Option<String> {
         }
     }
     for (key, value) in args {
+        if exclude_text && key.eq_ignore_ascii_case("text") {
+            continue;
+        }
         if is_sensitive_key(key) || is_noise_key(key) {
             continue;
         }
@@ -891,7 +941,7 @@ pub(super) fn meaningful_argument(args: &Map<String, Value>) -> Option<String> {
             return Some(formatted);
         }
     }
-    tool_summary_fallback(args)
+    None
 }
 
 pub(super) fn tool_summary_fallback(args: &Map<String, Value>) -> Option<String> {
@@ -901,8 +951,36 @@ pub(super) fn tool_summary_fallback(args: &Map<String, Value>) -> Option<String>
     safe_fallback_value("toolSummary", value)
 }
 
+fn key_words(key: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut prev_lower_or_digit = false;
+    for ch in key.chars() {
+        if matches!(ch, '_' | '-' | '.' | ' ') {
+            if !word.is_empty() {
+                words.push(std::mem::take(&mut word));
+            }
+            prev_lower_or_digit = false;
+            continue;
+        }
+        if ch.is_uppercase() && prev_lower_or_digit && !word.is_empty() {
+            words.push(std::mem::take(&mut word));
+        }
+        prev_lower_or_digit = ch.is_lowercase() || ch.is_ascii_digit();
+        word.extend(ch.to_lowercase());
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words
+}
+
 fn is_sensitive_key(key: &str) -> bool {
-    let lowered = key.to_ascii_lowercase();
+    let normalized: String = key
+        .chars()
+        .filter(|c| !matches!(*c, '_' | '-' | '.' | ' '))
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
     const EXACT: &[&str] = &[
         "auth",
         "authorization",
@@ -916,18 +994,31 @@ fn is_sensitive_key(key: &str) -> bool {
         "credential",
         "credentials",
         "apikey",
-        "api_key",
         "bearer",
         "jwt",
         "totp",
         "otp",
+        "mfa",
         "pin",
         "headers",
         "env",
         "passwordfile",
-        "password_file",
+        "dsn",
+        "value",
+        "values",
+        "cvv",
+        "cvc",
+        "cvv2",
+        "cvc2",
+        "ssn",
+        "iban",
+        "pan",
+        "email",
+        "phone",
+        "mobile",
+        "telephone",
     ];
-    if EXACT.contains(&lowered.as_str()) {
+    if EXACT.contains(&normalized.as_str()) {
         return true;
     }
     const PARTS: &[&str] = &[
@@ -937,22 +1028,58 @@ fn is_sensitive_key(key: &str) -> bool {
         "secret",
         "token",
         "apikey",
-        "api_key",
-        "access_key",
         "accesskey",
-        "private_key",
         "privatekey",
-        "signing_key",
         "signingkey",
-        "ssh_key",
         "sshkey",
         "credential",
         "authorization",
+        "basicauth",
+        "authheader",
         "cookie",
         "bearer",
         "totp",
+        "otpcode",
+        "mfacode",
+        "pincode",
+        "jwt",
+        "connectionstring",
+        "databaseurl",
+        "dburl",
+        "connectionurl",
+        "connstr",
+        "cardnumber",
+        "creditcard",
+        "debitcard",
+        "securitycode",
+        "socialsecurity",
+        "emailaddress",
+        "email",
+        "phonenumber",
+        "mobilenumber",
+        "cellphone",
+        "telephone",
     ];
-    PARTS.iter().any(|part| lowered.contains(part))
+    if PARTS.iter().any(|part| normalized.contains(part)) {
+        return true;
+    }
+    key_words(key).into_iter().any(|word| {
+        matches!(
+            word.as_str(),
+            "auth"
+                | "otp"
+                | "mfa"
+                | "pin"
+                | "jwt"
+                | "cvv"
+                | "cvc"
+                | "ssn"
+                | "iban"
+                | "dsn"
+                | "phone"
+                | "mobile"
+        )
+    })
 }
 
 fn is_noise_key(key: &str) -> bool {
@@ -990,21 +1117,201 @@ fn is_noise_key(key: &str) -> bool {
     )
 }
 
+fn starts_with_ascii_ci(text: &str, prefix: &str) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn has_url_userinfo(text: &str) -> bool {
+    let mut rest = text;
+    while let Some((_, after)) = rest.split_once("://") {
+        let authority = after
+            .split(['/', '?', '#', ' ', '\t', '\r', '\n'])
+            .next()
+            .unwrap_or_default();
+        if authority.contains('@') {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
 fn looks_secret(text: &str) -> bool {
     let trimmed = text.trim();
-    if trimmed.starts_with("-----BEGIN ")
-        || trimmed.starts_with("Bearer ")
-        || trimmed.starts_with("ghp_")
-        || trimmed.starts_with("gho_")
-        || trimmed.starts_with("github_pat_")
-        || trimmed.starts_with("sk-")
-        || trimmed.starts_with("xoxb-")
-        || trimmed.starts_with("xoxp-")
-        || trimmed.starts_with("AKIA")
+    if starts_with_ascii_ci(trimmed, "bearer ")
+        || starts_with_ascii_ci(trimmed, "basic ")
+        || starts_with_ascii_ci(trimmed, "token ")
     {
         return true;
     }
+    const PREFIXES: &[&str] = &[
+        "-----BEGIN ",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "sk-",
+        "sk_live_",
+        "sk_test_",
+        "rk_live_",
+        "rk_test_",
+        "whsec_",
+        "glpat-",
+        "ATATT",
+        "ATCTT",
+        "xoxb-",
+        "xoxp-",
+        "xapp-",
+        "xoxa-",
+        "AIza",
+    ];
+    if PREFIXES.iter().any(|prefix| trimmed.starts_with(prefix)) {
+        return true;
+    }
+    if (trimmed.starts_with("AKIA") || trimmed.starts_with("ASIA"))
+        && trimmed.len() >= 12
+        && trimmed.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return true;
+    }
+    if has_url_userinfo(trimmed) {
+        return true;
+    }
     trimmed.starts_with("eyJ") && trimmed.matches('.').count() == 2 && trimmed.len() > 40
+}
+
+fn has_email_token(text: &str) -> bool {
+    text.split_whitespace().any(|raw| {
+        let token = raw.trim_matches(|c: char| {
+            matches!(
+                c,
+                '<' | '>' | '(' | ')' | '[' | ']' | ',' | ';' | ':' | '"' | '\'' | '.'
+            )
+        });
+        let Some((local, domain)) = token.split_once('@') else {
+            return false;
+        };
+        if local.is_empty() || domain.is_empty() || domain.contains('@') {
+            return false;
+        }
+        let local_ok = local
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-'))
+            && local
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric);
+        if !local_ok {
+            return false;
+        }
+        let Some((_, tld)) = domain.rsplit_once('.') else {
+            return false;
+        };
+        tld.len() >= 2
+            && tld.bytes().all(|b| b.is_ascii_alphabetic())
+            && domain.split('.').all(|label| {
+                !label.is_empty()
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+            })
+    })
+}
+
+fn has_phone_pattern(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let is_sep = |b: u8| matches!(b, b' ' | b'-' | b'.' | b'(' | b')');
+    for (i, &ch) in bytes.iter().enumerate() {
+        let prev = i.checked_sub(1).and_then(|idx| bytes.get(idx)).copied();
+        // International phone: +<digit>... with 10..=15 digits and phone-only separators.
+        if ch == b'+'
+            && prev.is_none_or(|b| !b.is_ascii_alphanumeric())
+            && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)
+        {
+            let mut digits = 0usize;
+            let mut last_digit_end = i + 1;
+            for (offset, &b) in bytes.get(i + 1..).unwrap_or_default().iter().enumerate() {
+                if b.is_ascii_digit() {
+                    digits += 1;
+                    last_digit_end = i + 1 + offset + 1;
+                } else if !is_sep(b) {
+                    break;
+                }
+            }
+            if (10..=15).contains(&digits)
+                && bytes
+                    .get(last_digit_end)
+                    .is_none_or(|b| !b.is_ascii_alphanumeric())
+            {
+                return true;
+            }
+        }
+        // Formatted local phone: (NNN) NNN-NNNN / NNN-NNN-NNNN / 1-NNN-NNN-NNNN / NNN.NNN.NNNN.
+        let at_boundary = prev.is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'-');
+        if at_boundary && (ch.is_ascii_digit() || ch == b'(') {
+            let mut digits = 0usize;
+            let mut last_digit_end = i;
+            let mut has_sep = false;
+            let mut dots = 0usize;
+            let mut groups = [0usize; 5];
+            let mut group_count = 0usize;
+            let mut cur_group = 0usize;
+            let mut too_many_groups = false;
+            for (offset, &b) in bytes.get(i..).unwrap_or_default().iter().enumerate() {
+                if b.is_ascii_digit() {
+                    digits += 1;
+                    cur_group += 1;
+                    last_digit_end = i + offset + 1;
+                } else if is_sep(b) {
+                    if cur_group > 0 {
+                        if let Some(slot) = groups.get_mut(group_count) {
+                            *slot = cur_group;
+                            group_count += 1;
+                        } else {
+                            too_many_groups = true;
+                        }
+                        cur_group = 0;
+                    }
+                    if b == b'.' {
+                        dots += 1;
+                    }
+                    has_sep = true;
+                } else {
+                    break;
+                }
+            }
+            if cur_group > 0 {
+                if let Some(slot) = groups.get_mut(group_count) {
+                    *slot = cur_group;
+                    group_count += 1;
+                } else {
+                    too_many_groups = true;
+                }
+            }
+            let end_boundary = bytes
+                .get(last_digit_end)
+                .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'-');
+            let is_phone_groups = !too_many_groups
+                && matches!(
+                    groups.get(..group_count).unwrap_or_default(),
+                    [3, 3, 4] | [1, 3, 3, 4] | [5, 5] | [3, 4, 4] | [4, 3, 3]
+                );
+            if end_boundary && has_sep && dots < 3 && (10..=11).contains(&digits) && is_phone_groups
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn looks_pii(text: &str) -> bool {
+    has_email_token(text) || has_phone_pattern(text)
 }
 
 fn truncate_subject(text: &str) -> String {
@@ -1027,7 +1334,7 @@ fn safe_fallback_value(key: &str, value: &Value) -> Option<String> {
     match value {
         Value::String(text) => {
             let line = text.lines().find(|line| !line.trim().is_empty())?.trim();
-            if looks_secret(line) {
+            if looks_secret(line) || looks_pii(line) {
                 return None;
             }
             let shown =
@@ -1050,7 +1357,7 @@ fn safe_fallback_value(key: &str, value: &Value) -> Option<String> {
                 .filter_map(|item| match item {
                     Value::String(text) => {
                         let line = text.lines().next()?.trim();
-                        (!line.is_empty() && !looks_secret(line)).then(|| {
+                        (!line.is_empty() && !looks_secret(line) && !looks_pii(line)).then(|| {
                             if key.to_ascii_lowercase().contains("path")
                                 || key.eq_ignore_ascii_case("files")
                             {
@@ -1238,6 +1545,15 @@ fn resolve_arg_text(tool_name: &str, key: &str, args: &Map<String, Value>) -> Op
 }
 
 fn fallback_target(tool_name: &str, args: &Map<String, Value>) -> Option<String> {
+    if tool_name.starts_with("vault_") {
+        return None;
+    }
+    match tool_name {
+        "browser_type" | "sim_type" => return Some("into the focused field".to_owned()),
+        "browser_dialog" => return Some("the dialog".to_owned()),
+        "db_connect" => return Some("database".to_owned()),
+        _ => {}
+    }
     if args.is_empty() {
         return None;
     }
@@ -1280,7 +1596,7 @@ fn fallback_target(tool_name: &str, args: &Map<String, Value>) -> Option<String>
         },
         _ => {}
     }
-    meaningful_argument(args)
+    meaningful_argument(args).or_else(|| tool_summary_fallback(args))
 }
 
 /// The first template whose every argument the call was given, filled in.

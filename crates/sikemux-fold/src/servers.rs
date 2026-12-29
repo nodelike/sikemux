@@ -4,7 +4,10 @@
 use serde_json::{Map, Value};
 use sikemux_view::chat::{ToolAction, ToolRow};
 
-use super::row::{basename, meaningful_argument, said, tool_summary_fallback};
+use super::row::{
+    basename, meaningful_argument, meaningful_argument_no_text, safe_field_argument, said,
+    tool_summary_fallback,
+};
 
 const MAX_VERB_CHARS: usize = 12;
 
@@ -34,12 +37,13 @@ pub(super) fn row(server: &str, name: &str, args: &Map<String, Value>) -> ToolRo
     let name = name.lines().next().unwrap_or_default().trim();
     let shown = shown_server(server);
     let mut row = if is_jira(server, name) {
-        jira(name, args).unwrap_or_else(|| any(name, args, shown.as_deref(), Some("jira")))
+        jira(name, args).unwrap_or_else(|| any(name, args, shown.as_deref(), Some("jira"), false))
     } else if is_browser(server) {
-        browser(name, args).unwrap_or_else(|| any(name, args, shown.as_deref(), None))
+        browser(name, args).unwrap_or_else(|| any(name, args, shown.as_deref(), None, true))
     } else {
         let mark = shown.as_deref().and_then(brand);
-        any(name, args, shown.as_deref(), mark)
+        let browser_like = is_browser_like_server(server);
+        any(name, args, shown.as_deref(), mark, browser_like)
     };
     row.server = Some(server.to_owned());
     row
@@ -48,6 +52,16 @@ pub(super) fn row(server: &str, name: &str, args: &Map<String, Value>) -> ToolRo
 pub(super) fn is_browser(server: &str) -> bool {
     let server = server.to_lowercase();
     server.contains("browser") || server.contains("chrome")
+}
+
+fn is_browser_like_server(server: &str) -> bool {
+    let server = server.to_lowercase();
+    server.contains("browser")
+        || server.contains("chrome")
+        || server.contains("playwright")
+        || server.contains("puppeteer")
+        || server.contains("selenium")
+        || server.contains("webdriver")
 }
 
 pub(super) fn is_jira(server: &str, name: &str) -> bool {
@@ -109,6 +123,7 @@ fn jira(name: &str, args: &Map<String, Value>) -> Option<ToolRow> {
             &["issueIdOrKey", "issueKey", "issue_key", "key", "id"],
         )
         .or_else(|| meaningful_argument(args))
+        .or_else(|| tool_summary_fallback(args))
         .unwrap_or_default()
     };
     let mark = Some("jira");
@@ -120,6 +135,7 @@ fn jira(name: &str, args: &Map<String, Value>) -> Option<ToolRow> {
             mark,
             any_text(args, &["jql", "query", "search"])
                 .or_else(|| meaningful_argument(args))
+                .or_else(|| tool_summary_fallback(args))
                 .unwrap_or_default(),
             None,
         ),
@@ -129,6 +145,7 @@ fn jira(name: &str, args: &Map<String, Value>) -> Option<ToolRow> {
             mark,
             any_text(args, &["summary", "title", "name"])
                 .or_else(|| meaningful_argument(args))
+                .or_else(|| tool_summary_fallback(args))
                 .unwrap_or_default(),
             any_text(args, &["projectKey", "project"]),
         ),
@@ -153,6 +170,7 @@ fn jira(name: &str, args: &Map<String, Value>) -> Option<ToolRow> {
             mark,
             any_text(args, &["query", "search", "text"])
                 .or_else(|| meaningful_argument(args))
+                .or_else(|| tool_summary_fallback(args))
                 .unwrap_or_default(),
             None,
         ),
@@ -198,7 +216,10 @@ fn browser(name: &str, args: &Map<String, Value>) -> Option<ToolRow> {
             A::Edit,
             "type",
             "text",
-            arg("ref").map(|field| format!("into {field}")),
+            Some(safe_field_argument(args).map_or_else(
+                || "into the focused field".into(),
+                |field| format!("into {field}"),
+            )),
         ),
         "tabs_context" => (A::Read, "list", "tabs", Some("tabs".into())),
         "tabs_create" => (A::Fetch, "open", "tabs", Some("a new tab".into())),
@@ -229,7 +250,8 @@ fn browser(name: &str, args: &Map<String, Value>) -> Option<ToolRow> {
         verb,
         Some(icon),
         target
-            .or_else(|| meaningful_argument(args))
+            .or_else(|| meaningful_argument_no_text(args))
+            .or_else(|| tool_summary_fallback(args))
             .unwrap_or_default(),
         None,
     ))
@@ -289,9 +311,39 @@ fn computer(args: &Map<String, Value>) -> Option<ToolRow> {
     ))
 }
 
+fn is_input_tool(words: &[String]) -> bool {
+    let Some(first) = words.first().map(String::as_str) else {
+        return false;
+    };
+    if matches!(first, "type" | "fill" | "input" | "enter" | "paste") {
+        return true;
+    }
+    let has = |w: &str| words.iter().any(|word| word == w);
+    if has("form") && (has("input") || has("fill") || has("type")) {
+        return true;
+    }
+    if (has("browser")
+        || has("page")
+        || has("element")
+        || has("field")
+        || has("puppeteer")
+        || has("playwright"))
+        && (has("type") || has("fill") || has("input"))
+    {
+        return true;
+    }
+    (has("send") && has("keys")) || (has("type") && has("text")) || (has("input") && has("text"))
+}
+
 /// Any other server's tool: the first word of its name as the verb, what it was given or the
 /// rest of its name as the target, and the server at the quiet end.
-fn any(name: &str, args: &Map<String, Value>, server: Option<&str>, mark: Option<&str>) -> ToolRow {
+fn any(
+    name: &str,
+    args: &Map<String, Value>,
+    server: Option<&str>,
+    mark: Option<&str>,
+    browser_like: bool,
+) -> ToolRow {
     let words = words(name);
     let (first, rest) = words
         .split_first()
@@ -306,10 +358,21 @@ fn any(name: &str, args: &Map<String, Value>, server: Option<&str>, mark: Option
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
     let rest_words = rest.join(" ");
-    let target = meaningful_argument(&given)
-        .or_else(|| (!rest_words.is_empty()).then_some(rest_words))
-        .or_else(|| tool_summary_fallback(&given))
-        .unwrap_or_default();
+    let target = if is_input_tool(&words) {
+        safe_field_argument(&given)
+            .or_else(|| (!rest_words.is_empty()).then_some(rest_words))
+            .unwrap_or_else(|| "into the focused field".to_owned())
+    } else {
+        let arg_target = if browser_like {
+            meaningful_argument_no_text(&given)
+        } else {
+            meaningful_argument(&given)
+        };
+        arg_target
+            .or_else(|| (!rest_words.is_empty()).then_some(rest_words))
+            .or_else(|| tool_summary_fallback(&given))
+            .unwrap_or_default()
+    };
     let mut row = said(
         ToolAction::Mcp,
         &verb,
