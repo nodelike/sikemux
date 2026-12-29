@@ -21,8 +21,6 @@ use crate::ui::{self, Button, Clicks, EmptyState, Tag, Variant};
 use crate::workbench::Workbench;
 
 pub(crate) const ROW_HEIGHT: f32 = 32.;
-/// A row whose second line says what its agent is updating.
-const UPDATING_HEIGHT: f32 = 54.;
 const TAIL_WIDTH: f32 = 32.;
 
 pub(crate) type OnOpen = Rc<dyn Fn(&str, &mut App)>;
@@ -221,13 +219,17 @@ pub(crate) fn ask_row(
     let updated = updating::row_tag(call, t);
     let changed = updated.is_some();
     let elapsed = updating::elapsed(call);
-    let status = elapsed.is_some().then(|| {
-        let agent = call.updating.as_ref()?;
-        let agent = agent_pill_in(&agent.agent, target, bench, read, 11.5_f32.into(), cx);
-        updating::status(call, agent, None, 11.5_f32.into(), bench, cx)
-    });
-    let status = status.flatten();
-    let updates = status.is_some();
+    let pill = |agent: &CallAsker| {
+        Some(agent_pill_in(
+            agent,
+            target,
+            bench,
+            read,
+            11.5_f32.into(),
+            cx,
+        ))
+    };
+    let status = updating::tail(call, true, pill, t);
     let age = div()
         .when(!changed, |age| age.absolute().inset_0())
         .flex()
@@ -266,10 +268,7 @@ pub(crate) fn ask_row(
         .id(SharedString::from(format!("{id_prefix}-row-{}", call.id)))
         .group(row_group)
         .w_full()
-        .h(px(match status {
-            Some(_) => UPDATING_HEIGHT,
-            None => ROW_HEIGHT,
-        }))
+        .h(px(ROW_HEIGHT))
         .px(px(10.))
         .flex()
         .items_center()
@@ -280,39 +279,27 @@ pub(crate) fn ask_row(
         .child(
             div()
                 .flex_1()
+                .when(status.is_some(), |name| {
+                    name.flex_basis(px(updating::WORDS_ROOM))
+                })
                 .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(3.))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .line_height(relative(ui::LABEL_LINE))
-                        .text_size(theme::ui_text(13.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.text_primary)
-                        .child(title),
-                )
-                .children(status.map(|line| div().w_full().flex().child(line))),
+                .truncate()
+                .line_height(relative(ui::LABEL_LINE))
+                .text_size(theme::ui_text(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.text_primary)
+                .child(title),
         )
-        .child(
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .children(work)
-                .children(tab_profile)
-                .children(tab_btn.map(|btn| div().flex_none().child(btn)))
-                .children(teammate)
-                .children(
-                    (!updates && !call.asker.agent_id.is_empty()).then(|| {
-                        asker_pill_slot(id_prefix, "asker", call, target, bench, read, cx)
-                    }),
-                )
-                .child(tail),
+        .children(work)
+        .children(tab_profile)
+        .children(tab_btn.map(|btn| div().flex_none().child(btn)))
+        .children(teammate)
+        .children(
+            (!call.asker.agent_id.is_empty())
+                .then(|| asker_pill_slot(id_prefix, "asker", call, target, bench, read, cx)),
         )
+        .children(status)
+        .child(tail)
         .into_any_element()
 }
 

@@ -79,10 +79,12 @@ pub(crate) fn chat_fold(
         .text_color(t.text_primary)
         .hover(move |style| style.bg(hover))
         .on_click(move |_, _, cx| toggle(cx))
-        .child(ui::icon(Icon::Bell, 12.).text_color(match waiting {
-            true => t.warn,
-            false => t.text_tertiary,
-        }))
+        .child(match waiting {
+            true => ui::icon(Icon::Bell, 12.)
+                .text_color(t.warn)
+                .into_any_element(),
+            false => updating::bell_dots("fold", t).into_any_element(),
+        })
         .child(
             div()
                 .flex_none()
@@ -171,31 +173,22 @@ pub(crate) fn chat_row(
             (None, Some(elapsed)) => elapsed.into_any_element(),
             (None, None) => prose::age(call).into_any_element(),
         });
-    let status = call.is_updating().then(|| {
-        updating::pill(
-            call,
-            through.target,
-            PillFace::on_raised(11.5),
-            through.bench,
-            cx,
-        )
-        .and_then(|agent| {
-            updating::status(
-                call,
-                agent,
-                None,
-                PillFace::on_raised(11.5),
-                through.bench,
-                cx,
-            )
-        })
-    });
-    let status = status.flatten();
-    let updates = status.is_some();
     let alone = matches!(frame, RowFrame::Own | RowFrame::Unnamed);
-    let asker = (frame != RowFrame::Unnamed && !updates)
+    let asker = (frame != RowFrame::Unnamed)
         .then(|| list::asker_pill(call, through.target, through.bench, cx));
-    let bell = (alone && !updates).then(|| ui::icon(Icon::Bell, 12.).text_color(t.warn));
+    let bell = alone.then(|| match call.is_updating() {
+        true => updating::bell_dots(&call.id, t).into_any_element(),
+        false => ui::icon(Icon::Bell, 12.)
+            .text_color(t.warn)
+            .into_any_element(),
+    });
+    let face = PillFace::on_raised(11.5);
+    let status = updating::tail(
+        call,
+        !alone,
+        |_| updating::pill(call, through.target, face, through.bench, cx),
+        t,
+    );
     let headline = prose::plain_headline(call);
     let (tab_profile, tab_action) =
         match list::tab_row_controls(call, through.target, through.bench, "call-chat", t, cx) {
@@ -232,9 +225,19 @@ pub(crate) fn chat_row(
         })
         .children(bell)
         .children(asker)
-        .child(status.unwrap_or_else(|| div().flex_1().min_w_0().truncate().child(headline)))
+        .child(
+            div()
+                .flex_1()
+                .when(status.is_some(), |words| {
+                    words.flex_basis(px(updating::WORDS_ROOM))
+                })
+                .min_w_0()
+                .truncate()
+                .child(headline),
+        )
         .children(super::work_tag(call, true, t))
         .children(tab_profile)
+        .children(status)
         .map(|row| match tab_action {
             Some(action) => row.child(div().flex_none().child(action)),
             None => row.child(

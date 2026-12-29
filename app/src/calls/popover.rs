@@ -663,12 +663,12 @@ pub(super) fn folded(
     let asker = (bench.upgrade())
         .map(|strong| asker_mark(strong.read(cx), &call.asker, 12., cx))
         .unwrap_or_else(|| ui::mark(&call.asker.cli, 12., cx));
-    let status = call.is_updating().then(|| {
-        updating::pill(call, target, 11.5_f32.into(), bench, cx)
-            .and_then(|agent| updating::status(call, agent, None, 11.5_f32.into(), bench, cx))
-    });
-    let status = status.flatten();
-    let updates = status.is_some();
+    let status = updating::tail(
+        call,
+        true,
+        |_| updating::pill(call, target, 11.5_f32.into(), bench, cx),
+        t,
+    );
     let updated = updating::row_tag(call, t);
     let (cards, id) = (cards.clone(), call.id.clone());
     let hover = t.surface_hover;
@@ -691,42 +691,44 @@ pub(super) fn folded(
                 cx.notify();
             });
         })
-        .children((!updates).then(|| {
-            if call.asker.agent_id.is_empty() {
-                call.from_person
-                    .as_ref()
-                    .map(|person| {
-                        teammate_chip(
-                            person,
-                            true,
-                            bench.upgrade().as_ref().map(|strong| strong.read(cx)),
-                            cx,
-                        )
-                    })
-                    .unwrap_or_else(|| div().child(call.asker.name.clone()).into_any_element())
-            } else {
-                crate::chat::agent_pill_of(
-                    &call.asker.agent_id,
-                    &call.asker.name,
-                    asker,
-                    11.5,
-                    target.clone(),
-                    bench,
-                    cx,
-                )
-                .into_any_element()
-            }
-        }))
-        .child(status.unwrap_or_else(|| {
+        .child(if call.asker.agent_id.is_empty() {
+            call.from_person
+                .as_ref()
+                .map(|person| {
+                    teammate_chip(
+                        person,
+                        true,
+                        bench.upgrade().as_ref().map(|strong| strong.read(cx)),
+                        cx,
+                    )
+                })
+                .unwrap_or_else(|| div().child(call.asker.name.clone()).into_any_element())
+        } else {
+            crate::chat::agent_pill_of(
+                &call.asker.agent_id,
+                &call.asker.name,
+                asker,
+                11.5,
+                target.clone(),
+                bench,
+                cx,
+            )
+            .into_any_element()
+        })
+        .child(
             div()
                 .flex_1()
+                .when(status.is_some(), |words| {
+                    words.flex_basis(px(updating::WORDS_ROOM))
+                })
                 .min_w_0()
                 .truncate()
                 .line_height(relative(ui::LABEL_LINE))
-                .child(prose::plain_headline(call))
-        }))
+                .child(prose::plain_headline(call)),
+        )
         .children(page::work_tag(call, false, t))
         .children(elsewhere.map(|named| named.tag(11.5, cx).flex_none().max_w(px(140.))))
+        .children(status)
         .child(
             div()
                 .flex_none()
