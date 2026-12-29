@@ -19,6 +19,20 @@
     "film/**",
     "brand/**"
   ],
+  "landQueue": {
+    "maxBatch": 3,
+    "soloPaths": [
+      "crates/sikemux-wire/**",
+      "crates/sikemux-client/**",
+      "crates/sikemux-mobile/**",
+      "**/migrations/**",
+      "**/sandbox/**",
+      "**/auth/**",
+      "**/rbac/**",
+      "**/policies/**",
+      "**/updater/**"
+    ]
+  },
   "computeProfile": {
     "heavyPatterns": [
       "scripts/release.sh",

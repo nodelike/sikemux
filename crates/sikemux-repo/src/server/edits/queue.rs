@@ -38,14 +38,21 @@ use crate::server::worktree::published;
 use crate::server::Core;
 use crate::tasks::config::LandCheck;
 
-/// Files that change how every crate builds.
-const WORKSPACE_FILES: [&str; 5] = [
+/// Files that change how every crate builds or lints.
+const WORKSPACE_FILES: [&str; 7] = [
     "Cargo.toml",
     "Cargo.lock",
     "rust-toolchain.toml",
     "rust-toolchain",
     "rustfmt.toml",
+    "clippy.toml",
+    ".clippy.toml",
 ];
+
+/// Shell snippet that puts `scripts/bin` first on `PATH` when the repository provides it,
+/// so `cargo` uses the repository's toolchain, cache, and memory-paced queue wrapper.
+const SCRIPTS_BIN_PATH_PREFIX: &str =
+    "if [ -d scripts/bin ]; then export PATH=\"$PWD/scripts/bin:$PATH\"; fi && ";
 
 /// The repository and the branch its lands go on.
 type Key = (PathBuf, String);
@@ -90,6 +97,9 @@ struct Waiting {
     /// Where its own commits begin, when its branch starts with commits that are not its own.
     since: Option<String>,
     push: bool,
+    /// Touches a high-risk solo path (built-in or `sikemux.json`), so it never batches
+    /// with unrelated commits.
+    solo: bool,
     queued_at: u64,
     /// A check holding it is running, so a newer land of its agent queues behind it.
     checking: bool,
@@ -220,12 +230,14 @@ fn put_in_line(
     };
     let key = (repo, base.clone());
     let head_sha = head.clone();
+    let solo = land_is_solo(&key.0, &tip, &laid.tip);
     let waiting = Waiting {
         agent: agent_id.to_owned(),
         checkout,
         head,
         since,
         push,
+        solo,
         queued_at: epoch_ms(),
         checking: false,
         ran_out_of_time: false,
@@ -292,9 +304,13 @@ fn put_in_line(
         ),
         None => String::new(),
     };
+    let lane_note = match solo {
+        true => "solo",
+        false => "with the lands beside it",
+    };
     Ok(Queued {
         note: format!(
-            "Queued {short}:{replaces} Sikemux checks it with the lands beside it, running rustfmt and cargo check on the crates they change, and puts it on {base}{pushed} when that passes.{stays} Either way a message tells you how it ended, naming {short}; until then your checkout keeps its commits, and you need not run the final checks yourself."
+            "Queued {short}:{replaces} Sikemux checks it {lane_note}, running rustfmt and cargo clippy on the crates they change, and puts it on {base}{pushed} when that passes.{stays} Either way a message tells you how it ended, naming {short}; until then your checkout keeps its commits, and you need not run the final checks yourself."
         ),
         branch: base,
         commits: laid.listed,
@@ -451,7 +467,15 @@ fn wake(core: &Core, key: Key) {
             .unwrap_or(false);
         loop {
             let turn = merge_queue::checkout_turn(&key.0, to_remote).await;
-            let Some(batch) = next(&core, &key) else {
+            let max_batch = {
+                let (repo, base) = key.clone();
+                blocking(move || {
+                    Ok(land_queue_policy(&repo, &format!("refs/heads/{base}")).max_batch)
+                })
+                .await
+                .unwrap_or(merge_queue::MAX_TOGETHER)
+            };
+            let Some(batch) = next(&core, &key, max_batch) else {
                 running.disarm();
                 return;
             };
@@ -469,10 +493,11 @@ fn wake(core: &Core, key: Key) {
 }
 
 /// The lands the next check takes, or none when the queue stops for now.
-fn next(core: &Arc<Core>, key: &Key) -> Option<Vec<Waiting>> {
+fn next(core: &Arc<Core>, key: &Key, max_batch: usize) -> Option<Vec<Waiting>> {
     let mut lines = core.land_queue().0.locked();
     let line = lines.get_mut(key)?;
-    let count = line.lane.take(line.waiting.len());
+    let solo_flags: Vec<bool> = line.waiting.iter().map(|w| w.solo).collect();
+    let count = line.lane.take(&solo_flags, max_batch);
     if count == 0 {
         lines.remove(key);
         save(core, &lines);
@@ -543,43 +568,61 @@ pub fn resume(core: &Arc<Core>) {
         return;
     };
     let mut keys = BTreeSet::new();
-    {
-        let mut lines = core.land_queue().0.locked();
-        for saved in saved {
-            let (key, checkout, since) = match saved.sent {
-                Some(sent) => (
-                    (canonical_repo_key(&sent.repo), sent.base),
+    let mut resumed: Vec<(Key, Waiting)> = Vec::new();
+    for saved in saved {
+        let (key, checkout, since) = match saved.sent {
+            Some(sent) => (
+                (canonical_repo_key(&sent.repo), sent.base),
+                None,
+                sent.since,
+            ),
+            None => {
+                let Some(worktree) = land::own_checkout(core, &saved.agent) else {
+                    eprintln!(
+                        "sikemux core: a land of {} was dropped, as its agent's checkout is gone",
+                        saved.agent
+                    );
+                    continue;
+                };
+                let Some(base) = worktree.base.clone() else {
+                    continue;
+                };
+                (
+                    (canonical_repo_key(&worktree.repo), base),
+                    Some(worktree.path),
                     None,
-                    sent.since,
-                ),
-                None => {
-                    let Some(worktree) = land::own_checkout(core, &saved.agent) else {
-                        eprintln!(
-                            "sikemux core: a land of {} was dropped, as its agent's checkout is gone",
-                            saved.agent
-                        );
-                        continue;
-                    };
-                    let Some(base) = worktree.base.clone() else {
-                        continue;
-                    };
-                    (
-                        (canonical_repo_key(&worktree.repo), base),
-                        Some(worktree.path),
-                        None,
-                    )
-                }
-            };
-            lines.entry(key.clone()).or_default().waiting.push(Waiting {
+                )
+            }
+        };
+        let solo = match since.as_deref() {
+            Some(from) => land_is_solo(&key.0, from, &saved.head),
+            None => git(
+                &key.0,
+                &["merge-base", &format!("refs/heads/{}", key.1), &saved.head],
+            )
+            .map(line)
+            .map(|from| land_is_solo(&key.0, &from, &saved.head))
+            .unwrap_or(true),
+        };
+        resumed.push((
+            key,
+            Waiting {
                 agent: saved.agent,
                 checkout,
                 since,
                 head: saved.head,
                 push: saved.push,
+                solo,
                 queued_at: epoch_ms(),
                 checking: false,
                 ran_out_of_time: false,
-            });
+            },
+        ));
+    }
+    {
+        let mut lines = core.land_queue().0.locked();
+        for (key, waiting) in resumed {
+            lines.entry(key.clone()).or_default().waiting.push(waiting);
             keys.insert(key);
         }
         save(core, &lines);
@@ -649,6 +692,7 @@ fn keep_log(core: &Core, name: &str, output: &str) -> String {
 }
 
 /// One land made again on top of the branch and the lands before it.
+#[derive(Clone)]
 struct Laid {
     waiting: Waiting,
     /// The commits made for it, oldest first.
@@ -656,6 +700,7 @@ struct Laid {
     tip: String,
 }
 
+#[derive(Clone)]
 struct Stack {
     /// The branch's commit here, which the lands move it from.
     here: String,
@@ -887,6 +932,171 @@ async fn fixed(
     }
 }
 
+/// Proof details of a passing stack check, kept so bisect records one passing receipt on
+/// the final surviving stack rather than spamming intermediate probe receipts.
+struct PassedProof {
+    kind: ProofKind,
+    tier: RiskTier,
+    command: String,
+    took_ms: u64,
+}
+
+/// Outcome of running `rust_check` on one stacked batch.
+enum RustCheckRun {
+    Passed(Option<PassedProof>),
+    Failed {
+        label: String,
+        output: String,
+        took_ms: u64,
+    },
+    OutOfTime {
+        label: String,
+        why: String,
+    },
+    Error(String),
+}
+
+/// Diagnostic preserved across `O(log N)` binary bisection until a culprit is sent back.
+enum BisectFailure {
+    Rust { label: String, output: String },
+    Message(String),
+}
+
+impl BisectFailure {
+    fn into_reason(self, core: &Core, branch: &str, agent: &str) -> String {
+        match self {
+            Self::Rust { label, output } => format!(
+                "{label} failed on top of the latest {branch}:\n\n{}{}",
+                crate::git::tail(&output),
+                keep_log(core, agent, &output)
+            ),
+            Self::Message(why) => why,
+        }
+    }
+}
+
+async fn run_stack_rust_check(
+    core: &Arc<Core>,
+    key: &Key,
+    stacked: &Stack,
+    checkout: &mut QueueCheckout,
+    record_receipts: bool,
+) -> RustCheckRun {
+    let Some(first) = stacked.laid.first() else {
+        return RustCheckRun::Passed(None);
+    };
+    let to = stacked.top().to_owned();
+    let batch_agents: Vec<String> = stacked
+        .laid
+        .iter()
+        .map(|laid| laid.waiting.agent.clone())
+        .collect();
+    let batch_risk = {
+        let (repo, from, to) = (key.0.clone(), stacked.tip.clone(), to.clone());
+        blocking(move || Ok(changed_risk(&repo, &from, &to)))
+            .await
+            .unwrap_or(RiskTier::Standard)
+    };
+    let from = {
+        let (repo, base, tip) = (key.0.clone(), key.1.clone(), stacked.tip.clone());
+        match blocking(move || Ok(checked_below(&repo, &base, &tip))).await {
+            Ok(from) => from,
+            Err(error) => {
+                return RustCheckRun::Error(format!(
+                    "reading which crates it changes failed: {error}"
+                ));
+            }
+        }
+    };
+    let command = match rust_check_at(core, &key.0, &from, &to, checkout).await {
+        Ok(command) => command,
+        Err(error) => {
+            return RustCheckRun::Error(format!("reading which crates it changes failed: {error}"));
+        }
+    };
+    let Some((label, command)) = command else {
+        let proof = (batch_risk == RiskTier::Low).then(|| PassedProof {
+            kind: ProofKind::FastPath,
+            tier: RiskTier::Low,
+            command: "fast-path (docs/assets)".to_owned(),
+            took_ms: 0,
+        });
+        if record_receipts {
+            if let Some(proof) = &proof {
+                record_land_receipt(
+                    core,
+                    &key.0,
+                    proof.kind,
+                    proof.tier,
+                    proof.command.clone(),
+                    0,
+                    &to,
+                    batch_agents,
+                    proof.took_ms,
+                    None,
+                );
+            }
+        }
+        return RustCheckRun::Passed(proof);
+    };
+    let path = match checkout.at(core, &key.0, &to).await {
+        Ok(path) => path,
+        Err(why) => return RustCheckRun::Error(format!("its check did not run: {why}")),
+    };
+    let front = first.waiting.agent.clone();
+    match checks::run_in_queue(path, &command, &front).await {
+        Ok(ran) if ran.passed => {
+            let proof = PassedProof {
+                kind: ProofKind::BuildCheck,
+                tier: batch_risk,
+                command,
+                took_ms: ran.took_ms,
+            };
+            if record_receipts {
+                record_land_receipt(
+                    core,
+                    &key.0,
+                    proof.kind,
+                    proof.tier,
+                    proof.command.clone(),
+                    0,
+                    &to,
+                    batch_agents,
+                    proof.took_ms,
+                    None,
+                );
+            }
+            RustCheckRun::Passed(Some(proof))
+        }
+        Ok(ran) => {
+            if record_receipts {
+                core.activity_log().core_used("check.blocked_pre_land");
+                record_land_receipt(
+                    core,
+                    &key.0,
+                    ProofKind::BuildCheck,
+                    batch_risk,
+                    command,
+                    1,
+                    &to,
+                    batch_agents,
+                    ran.took_ms,
+                    Some(crate::git::tail(&ran.output)),
+                );
+            }
+            RustCheckRun::Failed {
+                label,
+                output: ran.output,
+                took_ms: ran.took_ms,
+            }
+        }
+        Err(checks::NotRun::OutOfTime(why)) => RustCheckRun::OutOfTime { label, why },
+        Err(checks::NotRun::Other(why)) => {
+            RustCheckRun::Error(format!("its check did not run: {why}"))
+        }
+    }
+}
+
 /// Stacks the lands in `batch` and checks them together: the stack to land when it passed.
 /// Landing comes after the queues' checkout is free again, so a push whose pre-push hook
 /// runs for long holds up only the lands onto its own branch.
@@ -921,7 +1131,9 @@ async fn check(core: &Arc<Core>, key: &Key, batch: Vec<Waiting>) -> Option<Stack
     }
     let mut checkout = QueueCheckout::new();
     let stacked = tidy(core, key, stacked, &mut checkout).await;
-    let first = stacked.laid.first()?;
+    if stacked.laid.is_empty() {
+        return None;
+    }
     let ranges: Vec<(String, String)> = (stacked.laid.iter())
         .scan(stacked.tip.clone(), |from, laid| {
             Some((std::mem::replace(from, laid.tip.clone()), laid.tip.clone()))
@@ -933,131 +1145,46 @@ async fn check(core: &Arc<Core>, key: &Key, batch: Vec<Waiting>) -> Option<Stack
         send_back(core, key, &laid.waiting, &why);
         return None;
     }
-    let to = stacked.top().to_owned();
-    let batch_agents: Vec<String> = stacked
-        .laid
-        .iter()
-        .map(|laid| laid.waiting.agent.clone())
-        .collect();
-    let batch_risk = {
-        let (repo, from, to) = (key.0.clone(), stacked.tip.clone(), to.clone());
-        blocking(move || Ok(changed_risk(&repo, &from, &to)))
-            .await
-            .unwrap_or(RiskTier::Standard)
-    };
-    let from = {
-        let (repo, base, tip) = (key.0.clone(), key.1.clone(), stacked.tip.clone());
-        match blocking(move || Ok(checked_below(&repo, &base, &tip))).await {
-            Ok(from) => from,
-            Err(error) => {
+    let (label, output, took_ms) =
+        match run_stack_rust_check(core, key, &stacked, &mut checkout, true).await {
+            RustCheckRun::Passed(_) => {
+                mark_checked(key, stacked.top());
+                return Some(stacked);
+            }
+            RustCheckRun::OutOfTime { label, why }
+                if stacked
+                    .laid
+                    .iter()
+                    .all(|laid| !laid.waiting.ran_out_of_time) =>
+            {
                 for laid in &stacked.laid {
-                    let why = format!("reading which crates it changes failed: {error}");
+                    out_of_time(core, key, &laid.waiting, &label, &why);
+                }
+                return None;
+            }
+            RustCheckRun::OutOfTime { why, .. } => {
+                for laid in &stacked.laid {
+                    send_back(
+                        core,
+                        key,
+                        &laid.waiting,
+                        &format!("its check did not run: {why}"),
+                    );
+                }
+                return None;
+            }
+            RustCheckRun::Error(why) => {
+                for laid in &stacked.laid {
                     send_back(core, key, &laid.waiting, &why);
                 }
                 return None;
             }
-        }
-    };
-    let command = match rust_check_at(core, &key.0, &from, &to, &mut checkout).await {
-        Ok(command) => command,
-        Err(error) => {
-            for laid in &stacked.laid {
-                let why = format!("reading which crates it changes failed: {error}");
-                send_back(core, key, &laid.waiting, &why);
-            }
-            return None;
-        }
-    };
-    let Some((label, command)) = command else {
-        if batch_risk == RiskTier::Low {
-            record_land_receipt(
-                core,
-                &key.0,
-                ProofKind::FastPath,
-                RiskTier::Low,
-                "fast-path (docs/assets)".to_owned(),
-                0,
-                &to,
-                batch_agents,
-                0,
-                None,
-            );
-        }
-        mark_checked(key, stacked.top());
-        return Some(stacked);
-    };
-    let path = match checkout.at(core, &key.0, &to).await {
-        Ok(path) => path,
-        Err(why) => {
-            for laid in &stacked.laid {
-                send_back(
-                    core,
-                    key,
-                    &laid.waiting,
-                    &format!("its check did not run: {why}"),
-                );
-            }
-            return None;
-        }
-    };
-    let front = first.waiting.agent.clone();
-    let ran = checks::run_in_queue(path, &command, &front).await;
-    let ran = match ran {
-        Ok(ran) if ran.passed => {
-            record_land_receipt(
-                core,
-                &key.0,
-                ProofKind::BuildCheck,
-                batch_risk,
-                command.clone(),
-                0,
-                &to,
-                batch_agents,
-                ran.took_ms,
-                None,
-            );
-            mark_checked(key, stacked.top());
-            return Some(stacked);
-        }
-        Ok(ran) => {
-            core.activity_log().core_used("check.blocked_pre_land");
-            record_land_receipt(
-                core,
-                &key.0,
-                ProofKind::BuildCheck,
-                batch_risk,
-                command.clone(),
-                1,
-                &to,
-                batch_agents,
-                ran.took_ms,
-                Some(crate::git::tail(&ran.output)),
-            );
-            ran
-        }
-        Err(checks::NotRun::OutOfTime(why))
-            if stacked
-                .laid
-                .iter()
-                .all(|laid| !laid.waiting.ran_out_of_time) =>
-        {
-            for laid in &stacked.laid {
-                out_of_time(core, key, &laid.waiting, &label, &why);
-            }
-            return None;
-        }
-        Err(checks::NotRun::OutOfTime(why) | checks::NotRun::Other(why)) => {
-            for laid in &stacked.laid {
-                send_back(
-                    core,
-                    key,
-                    &laid.waiting,
-                    &format!("its check did not run: {why}"),
-                );
-            }
-            return None;
-        }
-    };
+            RustCheckRun::Failed {
+                label,
+                output,
+                took_ms,
+            } => (label, output, took_ms),
+        };
     let lands: Vec<&str> = (stacked.laid.iter())
         .map(|laid| laid.waiting.short())
         .collect();
@@ -1066,20 +1193,139 @@ async fn check(core: &Arc<Core>, key: &Key, batch: Vec<Waiting>) -> Option<Stack
         lands.len(),
         key.1,
         lands.join(", "),
-        ran.took_ms / 1000,
-        keep_log(core, &batch_log_name(&key.1), &ran.output),
+        took_ms / 1000,
+        keep_log(core, &batch_log_name(&key.1), &output),
     );
-    let [only] = stacked.laid.as_slice() else {
-        with_line(core, key, |line| line.lane.one_at_a_time = true);
+    if let [only] = stacked.laid.as_slice() {
+        let why =
+            BisectFailure::Rust { label, output }.into_reason(core, &key.1, &only.waiting.agent);
+        send_back(core, key, &only.waiting, &why);
         return None;
-    };
-    let why = format!(
-        "{label} failed on top of the latest {}:\n\n{}{}",
-        key.1,
-        crate::git::tail(&ran.output),
-        keep_log(core, &only.waiting.agent, &ran.output)
-    );
-    send_back(core, key, &only.waiting, &why);
+    }
+
+    // Binary-bisect the failed batch in O(log N) checks per culprit, landing all innocent
+    // commits cleanly while sending back only the failing commit(s).
+    let initial_stacked = Arc::new(stacked);
+    let items: Vec<Waiting> = initial_stacked
+        .laid
+        .iter()
+        .map(|laid| laid.waiting.clone())
+        .collect();
+    let shared_checkout = Arc::new(tokio::sync::Mutex::new(checkout));
+    let bisect = merge_queue::bisect_batch(
+        items,
+        BisectFailure::Rust { label, output },
+        move |candidate| {
+            let core = core.clone();
+            let key = key.clone();
+            let initial_stacked = initial_stacked.clone();
+            let shared_checkout = shared_checkout.clone();
+            let candidate = candidate.to_vec();
+            async move {
+                let mut checkout = shared_checkout.lock().await;
+                let prefix_matches = candidate.len() <= initial_stacked.laid.len()
+                    && candidate
+                        .iter()
+                        .zip(&initial_stacked.laid)
+                        .all(|(w, laid)| laid.waiting.is(w));
+                let sub_stack = if prefix_matches {
+                    Stack {
+                        here: initial_stacked.here.clone(),
+                        tip: initial_stacked.tip.clone(),
+                        laid: initial_stacked
+                            .laid
+                            .get(..candidate.len())
+                            .unwrap_or_default()
+                            .to_vec(),
+                        refused: Vec::new(),
+                        done: Vec::new(),
+                    }
+                } else {
+                    let signing = Signing::of(&core);
+                    let key_for_stack = key.clone();
+                    let cand_for_stack = candidate.clone();
+                    let Ok(re_stacked) = blocking(move || {
+                        stack(&signing, &key_for_stack, &cand_for_stack).map_err(Into::into)
+                    })
+                    .await
+                    else {
+                        return merge_queue::CheckOutcome::Aborted;
+                    };
+                    if re_stacked.laid.len() < candidate.len() {
+                        if let [(_, why)] = re_stacked.refused.as_slice() {
+                            if candidate.len() == 1 {
+                                return merge_queue::CheckOutcome::Failed(BisectFailure::Message(
+                                    why.clone(),
+                                ));
+                            }
+                        }
+                        return merge_queue::CheckOutcome::Aborted;
+                    }
+                    let tidied = tidy(&core, &key, re_stacked, &mut checkout).await;
+                    if tidied.laid.len() < candidate.len() {
+                        return merge_queue::CheckOutcome::Aborted;
+                    }
+                    let sub_ranges: Vec<(String, String)> = (tidied.laid.iter())
+                        .scan(tidied.tip.clone(), |from, laid| {
+                            Some((std::mem::replace(from, laid.tip.clone()), laid.tip.clone()))
+                        })
+                        .collect();
+                    if let Some((_, why)) =
+                        failing_land_check(&core, &key, &tidied, &sub_ranges, &mut checkout).await
+                    {
+                        return merge_queue::CheckOutcome::Failed(BisectFailure::Message(why));
+                    }
+                    tidied
+                };
+                match run_stack_rust_check(&core, &key, &sub_stack, &mut checkout, false).await {
+                    RustCheckRun::Passed(proof) => {
+                        merge_queue::CheckOutcome::Passed((sub_stack, proof))
+                    }
+                    RustCheckRun::Failed { label, output, .. } => {
+                        merge_queue::CheckOutcome::Failed(BisectFailure::Rust { label, output })
+                    }
+                    RustCheckRun::OutOfTime { label, why } => {
+                        for waiting in &candidate {
+                            if !waiting.ran_out_of_time {
+                                out_of_time(&core, &key, waiting, &label, &why);
+                            }
+                        }
+                        merge_queue::CheckOutcome::Aborted
+                    }
+                    RustCheckRun::Error(_) => merge_queue::CheckOutcome::Aborted,
+                }
+            }
+        },
+    )
+    .await;
+
+    for (culprit, failure) in bisect.culprits {
+        let why = failure.into_reason(core, &key.1, &culprit.agent);
+        send_back(core, key, &culprit, &why);
+    }
+    if let Some((passed_stack, proof)) = bisect.passed {
+        if let Some(proof) = proof {
+            let agents: Vec<String> = passed_stack
+                .laid
+                .iter()
+                .map(|laid| laid.waiting.agent.clone())
+                .collect();
+            record_land_receipt(
+                core,
+                &key.0,
+                proof.kind,
+                proof.tier,
+                proof.command,
+                0,
+                passed_stack.top(),
+                agents,
+                proof.took_ms,
+                None,
+            );
+        }
+        mark_checked(key, passed_stack.top());
+        return Some(passed_stack);
+    }
     None
 }
 
@@ -1129,7 +1375,6 @@ async fn put_on(core: &Arc<Core>, key: &Key, stacked: Stack) {
         return;
     }
     with_line(core, key, |line| {
-        line.lane.one_at_a_time = false;
         line.waiting
             .retain(|w| !landed.iter().any(|(laid, _, _)| laid.is(w)));
         for w in &mut line.waiting {
@@ -1656,6 +1901,98 @@ async fn land_checks_at(
     .flatten()
 }
 
+struct LandQueuePolicy {
+    max_batch: usize,
+    solo_paths: Option<crate::tasks::config::PathGlobs>,
+    high_risk_paths: Option<crate::tasks::config::PathGlobs>,
+}
+
+impl Default for LandQueuePolicy {
+    fn default() -> Self {
+        Self {
+            max_batch: merge_queue::MAX_TOGETHER,
+            solo_paths: None,
+            high_risk_paths: None,
+        }
+    }
+}
+
+impl LandQueuePolicy {
+    fn is_solo_path(&self, path: &str) -> bool {
+        let normalized = path.trim().replace('\\', "/");
+        let trimmed = normalized.trim_start_matches("./");
+        if trimmed.is_empty() {
+            return false;
+        }
+        merge_queue::is_default_solo_path(trimmed)
+            || self
+                .solo_paths
+                .as_ref()
+                .is_some_and(|globs| globs.set.is_match(trimmed))
+            || self
+                .high_risk_paths
+                .as_ref()
+                .is_some_and(|globs| globs.set.is_match(trimmed))
+    }
+}
+
+fn land_queue_policy(repo: &Path, rev: &str) -> LandQueuePolicy {
+    let from_git = git(
+        repo,
+        &[
+            "show",
+            &format!("{rev}:{}", crate::tasks::config::CONFIG_FILE),
+        ],
+    )
+    .ok()
+    .and_then(|source| serde_json::from_str(&source).ok())
+    .and_then(|value| crate::tasks::config::validate(&value).ok())
+    .map(|(config, _)| config);
+    let config = from_git.or_else(|| match crate::tasks::config::load(repo) {
+        crate::tasks::config::ConfigLoad::Valid { config, .. } => Some(*config),
+        _ => None,
+    });
+    let mut policy = match config {
+        Some(config) => LandQueuePolicy {
+            max_batch: config
+                .land_queue
+                .as_ref()
+                .and_then(|lq| lq.max_batch)
+                .unwrap_or(merge_queue::MAX_TOGETHER),
+            solo_paths: config.land_queue.and_then(|lq| lq.solo_paths),
+            high_risk_paths: config.high_risk_paths,
+        },
+        None => LandQueuePolicy::default(),
+    };
+    if let Some(checks) = git(
+        repo,
+        &[
+            "show",
+            &format!("{rev}:{}", crate::tasks::config::CHECKS_CONFIG_FILE),
+        ],
+    )
+    .ok()
+    .and_then(|source| serde_json::from_str(&source).ok())
+    .and_then(|value| crate::tasks::config::parse_workspace_checks_value(&value))
+    {
+        if checks.high_risk_paths.is_some() {
+            policy.high_risk_paths = checks.high_risk_paths;
+        }
+    }
+    policy
+}
+
+fn land_is_solo(repo: &Path, from: &str, to: &str) -> bool {
+    let Ok(changed) = git(repo, &["diff", "-z", "--name-only", from, to]) else {
+        return true;
+    };
+    // Read policy from the base revision so a land cannot weaken soloPaths to bypass isolation.
+    let policy = land_queue_policy(repo, from);
+    changed
+        .split('\0')
+        .any(|path| !path.is_empty() && policy.is_solo_path(path))
+}
+
 fn workspace_checks_at(repo: &Path, rev: &str) -> crate::tasks::config::WorkspaceChecks {
     let mut rules = git(
         repo,
@@ -1940,10 +2277,10 @@ async fn rust_check_at(
 }
 
 /// The check for what changed from `from` to `to`, with what to call it:
-/// rustfmt and `cargo check` of the crates it changes or whose files they read,
-/// of every crate when it changes how they all build, none when it changes no
-/// Rust. Clippy, the tests and the crates that use the changed ones are left to
-/// CI, so a land takes minutes and a red main is fixed forward.
+/// rustfmt and `cargo clippy --no-deps` of the crates it changes or whose files
+/// they read, of every crate when it changes how they all build or lint, none
+/// when it changes no Rust. Putting `scripts/bin` first on `PATH` when present
+/// reuses the repository's toolchain, cache, and memory-paced cargo wrapper.
 fn rust_check(
     repo: &Path,
     members: &[Member],
@@ -1976,11 +2313,16 @@ fn rust_check(
     if !every && changed_crates.is_empty() {
         return Ok(None);
     }
-    let check = |scope: &str| format!("cargo check {scope} --all-targets --all-features");
+    let check = |scope: &str| {
+        format!("cargo clippy {scope} --no-deps --all-targets --all-features -- -D warnings")
+    };
     Ok(Some(match every {
         true => (
-            "rustfmt and cargo check on every crate".to_owned(),
-            format!("cargo fmt --all --check && {}", check("--workspace")),
+            "rustfmt and cargo clippy on every crate".to_owned(),
+            format!(
+                "{SCRIPTS_BIN_PATH_PREFIX}cargo fmt --all --check && {}",
+                check("--workspace")
+            ),
         ),
         false => {
             let flags = (changed_crates.iter())
@@ -1993,8 +2335,11 @@ fn rust_check(
                 .collect::<Vec<_>>()
                 .join(", ");
             (
-                format!("rustfmt and cargo check on {listed}"),
-                format!("cargo fmt --check {flags} && {}", check(&flags)),
+                format!("rustfmt and cargo clippy on {listed}"),
+                format!(
+                    "{SCRIPTS_BIN_PATH_PREFIX}cargo fmt --check {flags} && {}",
+                    check(&flags)
+                ),
             )
         }
     }))
@@ -2015,7 +2360,10 @@ struct Member {
 fn members(checkout: &Path) -> Result<Vec<Member>, String> {
     let mut shell = sikemux_process::user_environment::background_shell()?;
     shell
-        .args(["-c", "cargo metadata --no-deps --format-version 1"])
+        .args([
+            "-c",
+            &format!("{SCRIPTS_BIN_PATH_PREFIX}cargo metadata --no-deps --format-version 1"),
+        ])
         .envs(crate::git_guard::shim::environment(None))
         .current_dir(checkout);
     let output = sikemux_process::run(
@@ -2153,6 +2501,7 @@ mod tests {
             head: "0123456789abcdef".into(),
             since: None,
             push: false,
+            solo: false,
             queued_at: 1,
             checking,
             ran_out_of_time: false,
@@ -2410,5 +2759,148 @@ mod tests {
             canonical_repo_key(&repo.join(".")),
             canonical_repo_key(&repo)
         );
+    }
+
+    #[test]
+    fn rust_check_runs_changed_crate_clippy_no_deps_with_scripts_bin() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-b", "main"]).unwrap();
+        git(repo, &["config", "user.email", "test@example.com"]).unwrap();
+        git(repo, &["config", "user.name", "Test"]).unwrap();
+
+        std::fs::create_dir_all(repo.join("crates/alpha/src")).unwrap();
+        std::fs::create_dir_all(repo.join("crates/beta/src")).unwrap();
+        std::fs::write(repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::write(repo.join("clippy.toml"), "disallowed-methods = []\n").unwrap();
+        std::fs::write(repo.join("crates/alpha/src/lib.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::write(repo.join("crates/beta/src/lib.rs"), "pub fn b() {}\n").unwrap();
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        git(repo, &["add", "."]).unwrap();
+        git(repo, &["commit", "-m", "init"]).unwrap();
+        let base = line(git(repo, &["rev-parse", "HEAD"]).unwrap());
+
+        let members = vec![
+            Member {
+                name: "alpha".to_owned(),
+                dir: "crates/alpha".to_owned(),
+            },
+            Member {
+                name: "beta".to_owned(),
+                dir: "crates/beta".to_owned(),
+            },
+        ];
+
+        // Docs-only change skips Rust check completely.
+        std::fs::write(repo.join("README.md"), "updated\n").unwrap();
+        git(repo, &["commit", "-am", "docs"]).unwrap();
+        let docs_rev = line(git(repo, &["rev-parse", "HEAD"]).unwrap());
+        assert!(rust_check(repo, &members, &base, &docs_rev)
+            .unwrap()
+            .is_none());
+
+        // Single changed crate runs changed-crate clippy --no-deps with scripts/bin PATH guard.
+        std::fs::write(
+            repo.join("crates/alpha/src/lib.rs"),
+            "pub fn a() -> usize { 1 }\n",
+        )
+        .unwrap();
+        git(repo, &["commit", "-am", "alpha"]).unwrap();
+        let alpha_rev = line(git(repo, &["rev-parse", "HEAD"]).unwrap());
+        let (label, cmd) = rust_check(repo, &members, &docs_rev, &alpha_rev)
+            .unwrap()
+            .expect("alpha rust check");
+        assert_eq!(label, "rustfmt and cargo clippy on alpha");
+        assert!(cmd.contains("scripts/bin"), "missing scripts/bin: {cmd}");
+        assert!(
+            cmd.contains(
+                "cargo clippy -p alpha --no-deps --all-targets --all-features -- -D warnings"
+            ),
+            "unexpected clippy command: {cmd}"
+        );
+        assert!(!cmd.contains("-p beta"), "must not rebuild beta: {cmd}");
+
+        // Workspace clippy.toml change expands to workspace clippy --no-deps.
+        std::fs::write(repo.join("clippy.toml"), "# updated\n").unwrap();
+        git(repo, &["commit", "-am", "clippy.toml"]).unwrap();
+        let clippy_rev = line(git(repo, &["rev-parse", "HEAD"]).unwrap());
+        let (label, cmd) = rust_check(repo, &members, &alpha_rev, &clippy_rev)
+            .unwrap()
+            .expect("workspace clippy check");
+        assert_eq!(label, "rustfmt and cargo clippy on every crate");
+        assert!(
+            cmd.contains(
+                "cargo clippy --workspace --no-deps --all-targets --all-features -- -D warnings"
+            ),
+            "unexpected workspace clippy command: {cmd}"
+        );
+    }
+
+    #[test]
+    fn land_is_solo_and_policy_respect_sikemux_json_and_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-b", "main"]).unwrap();
+        git(repo, &["config", "user.email", "test@example.com"]).unwrap();
+        git(repo, &["config", "user.name", "Test"]).unwrap();
+
+        std::fs::write(
+            repo.join("sikemux.json"),
+            r#"{
+                "version": 1,
+                "landQueue": {
+                    "maxBatch": 3,
+                    "soloPaths": ["crates/sikemux-wire/**"]
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(repo.join("crates/sikemux-wire/src")).unwrap();
+        std::fs::create_dir_all(repo.join("crates/sikemux-repo/src")).unwrap();
+        std::fs::create_dir_all(repo.join("server/api/migrations")).unwrap();
+        std::fs::write(
+            repo.join("crates/sikemux-wire/src/lib.rs"),
+            "pub fn w() {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("crates/sikemux-repo/src/lib.rs"),
+            "pub fn r() {}\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("server/api/migrations/001.sql"), "SELECT 1;\n").unwrap();
+        git(repo, &["add", "."]).unwrap();
+        git(repo, &["commit", "-m", "init"]).unwrap();
+        let base = line(git(repo, &["rev-parse", "HEAD"]).unwrap());
+
+        let policy = land_queue_policy(repo, &base);
+        assert_eq!(policy.max_batch, 3);
+
+        // Routine repo edit is batchable (not solo).
+        std::fs::write(
+            repo.join("crates/sikemux-repo/src/lib.rs"),
+            "pub fn r() { let _ = 1; }\n",
+        )
+        .unwrap();
+        git(repo, &["commit", "-am", "regular edit"]).unwrap();
+        let regular_rev = line(git(repo, &["rev-parse", "HEAD"]).unwrap());
+        assert!(!land_is_solo(repo, &base, &regular_rev));
+
+        // Configured soloPath (crates/sikemux-wire/**) forces solo lane.
+        std::fs::write(
+            repo.join("crates/sikemux-wire/src/lib.rs"),
+            "pub fn w() { let _ = 1; }\n",
+        )
+        .unwrap();
+        git(repo, &["commit", "-am", "wire edit"]).unwrap();
+        let wire_rev = line(git(repo, &["rev-parse", "HEAD"]).unwrap());
+        assert!(land_is_solo(repo, &regular_rev, &wire_rev));
+
+        // Built-in default solo path (migrations) forces solo lane even without soloPaths match.
+        std::fs::write(repo.join("server/api/migrations/002.sql"), "SELECT 2;\n").unwrap();
+        git(repo, &["add", "."]).unwrap();
+        git(repo, &["commit", "-m", "migration"]).unwrap();
+        let mig_rev = line(git(repo, &["rev-parse", "HEAD"]).unwrap());
+        assert!(land_is_solo(repo, &wire_rev, &mig_rev));
     }
 }
