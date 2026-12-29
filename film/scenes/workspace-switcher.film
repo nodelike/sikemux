@@ -1,4 +1,4 @@
-# The footer's workspace menu on a rail at its usual width: two orgs of one name told apart by their
+# The footer's workspace menu on a 290pt rail: two orgs of one name told apart by their
 # servers, one of them out of reach, people online, and a workspace picked, dark then light.
 stage 1440 900
 window 1440 900
@@ -26,3 +26,36 @@ settle 2
 click "All workspaces"
 settle 2
 snap workspace-switcher-light
+key escape
+# The default rail width, then the narrowest, where names shorten and their tooltip says them in full.
+prefer themeId aura-noir
+prefer sideRailWidth 258
+settle 2
+click "All workspaces"
+settle 2
+snap workspace-switcher-default-width
+key escape
+prefer sideRailWidth 180
+settle 2
+click "All workspaces"
+settle 2
+snap workspace-switcher-narrow
+move 80,470
+settle 2
+snap workspace-switcher-narrow-tooltip
+key escape
+prefer sideRailWidth 258
+# Signed in to one server, the menu manages that account and signs out of it.
+servers workspace-switcher-one-server.json
+settle 3
+click "All workspaces"
+settle 2
+snap workspace-switcher-one-server
+key escape
+settle 1
+# Another menu drawn by the same Kit rows, with a submenu open.
+rclick "Refund flow edge cases"
+settle 2
+move 1290,491
+settle 2
+snap agent-menu-submenu
