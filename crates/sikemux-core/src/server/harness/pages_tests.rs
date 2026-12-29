@@ -2049,6 +2049,9 @@ async fn self_hosted_deliverables_and_pages_use_owning_server_app_origin() {
             told: false,
             strip_speaker_notes: true,
             share_id: None,
+            access_level: None,
+            org_id: None,
+            project_id: None,
         },
     )
     .await
@@ -2219,6 +2222,9 @@ async fn self_hosted_deliverables_and_pages_use_owning_server_app_origin() {
             told: false,
             strip_speaker_notes: true,
             share_id: None,
+            access_level: None,
+            org_id: None,
+            project_id: None,
         },
     )
     .await
@@ -2504,5 +2510,89 @@ async fn share_page_defaults_to_org_on_org_project_and_self_hosted_and_strips_pr
         assert!(!headers.contains_key("x-page-title"));
         assert!(!headers.contains_key("x-page-shared-by"));
         assert!(!headers.contains_key("x-page-kind"));
+    }
+
+    // 4. page_share deliverable mode honors `access`, validates invalid values, and returns `access` + `orgId`.
+    let org_csv = added.path.join("report.csv");
+    std::fs::write(&org_csv, "metric,value\nrev,42\n").unwrap();
+    let org_csv_str = org_csv.to_string_lossy().into_owned();
+
+    let invalid = share_page_tool(
+        &core,
+        &HarnessRequest {
+            id: "share-deliv-invalid".into(),
+            project: added.path.to_string_lossy().into_owned(),
+            agent_id: None,
+            method: "page.share".into(),
+            params: json!({
+                "path": org_csv_str,
+                "access": "everyone",
+            }),
+        },
+    )
+    .await;
+    assert!(invalid
+        .unwrap_err()
+        .contains("invalid access 'everyone': expected 'org' or 'public'"));
+
+    let default_deliv = share_page_tool(
+        &core,
+        &HarnessRequest {
+            id: "share-deliv-default".into(),
+            project: added.path.to_string_lossy().into_owned(),
+            agent_id: None,
+            method: "page.share".into(),
+            params: json!({
+                "path": org_csv_str,
+                "title": "Internal Revenue CSV",
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(default_deliv["access"].as_str(), Some("org"));
+    assert_eq!(default_deliv["orgId"].as_str(), Some("org-acme"));
+    {
+        let headers = &state.locked().last_headers;
+        assert_eq!(
+            headers.get("x-page-access").map(String::as_str),
+            Some("org")
+        );
+        assert_eq!(
+            headers.get("x-page-org-id").map(String::as_str),
+            Some("org-acme")
+        );
+        assert!(!headers.contains_key("x-page-title"));
+    }
+
+    let public_deliv = share_page_tool(
+        &core,
+        &HarnessRequest {
+            id: "share-deliv-public".into(),
+            project: added.path.to_string_lossy().into_owned(),
+            agent_id: None,
+            method: "page.share".into(),
+            params: json!({
+                "path": org_csv_str,
+                "title": "Public Revenue CSV",
+                "access": "public",
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(public_deliv["access"].as_str(), Some("public"));
+    assert_eq!(public_deliv["orgId"].as_str(), Some("org-acme"));
+    {
+        let headers = &state.locked().last_headers;
+        assert_eq!(
+            headers.get("x-page-access").map(String::as_str),
+            Some("public")
+        );
+        assert_eq!(
+            headers.get("x-page-org-id").map(String::as_str),
+            Some("org-acme")
+        );
+        assert!(headers.contains_key("x-page-title"));
     }
 }

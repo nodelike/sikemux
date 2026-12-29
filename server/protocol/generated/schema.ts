@@ -4829,8 +4829,8 @@ export const schema = {
       type: "object",
       properties: {
         accessLevel: { $ref: "#/$defs/PageAccessLevel" },
-        orgId: { type: "string" },
-        projectId: { type: "string" },
+        orgId: { type: "string", minLength: 1 },
+        projectId: { type: "string", minLength: 1 },
       },
       required: ["accessLevel"],
       additionalProperties: false,

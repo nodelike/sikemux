@@ -183,6 +183,9 @@ export interface PageAccessExtension {
       orgId: string | null;
       projectId: string | null;
       isUpdate: boolean;
+      currentAccessLevel: PageAccessLevel | null;
+      currentOrgId: string | null;
+      currentProjectId: string | null;
     },
   ) => Promise<PageAccessPublishDecision>;
   /**

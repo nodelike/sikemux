@@ -355,6 +355,9 @@ pub(crate) struct StoredDeliverableShare {
     pub created_at: u64,
     pub updated_at: u64,
     pub problem: Option<String>,
+    pub access_level: Option<String>,
+    pub org_id: Option<String>,
+    pub project_id: Option<String>,
 }
 
 /// A shared page whose stored copy on the server is behind its latest version.
@@ -2821,7 +2824,8 @@ impl PageIndex {
             connection
                 .query_row(
                     "SELECT target_key, share_id, key, title, kind, item_count, items_json,
-                            told, created_at, updated_at, problem
+                            told, created_at, updated_at, problem,
+                            access_level, org_id, project_id
                      FROM deliverable_shares
                      WHERE target_key = ?1",
                     [target_key],
@@ -2840,7 +2844,8 @@ impl PageIndex {
             connection
                 .query_row(
                     "SELECT target_key, share_id, key, title, kind, item_count, items_json,
-                            told, created_at, updated_at, problem
+                            told, created_at, updated_at, problem,
+                            access_level, org_id, project_id
                      FROM deliverable_shares
                      WHERE share_id = ?1",
                     [share_id],
@@ -2869,8 +2874,9 @@ impl PageIndex {
             tx.execute(
                 "INSERT INTO deliverable_shares
                     (target_key, share_id, key, title, kind, item_count, items_json,
-                     told, created_at, updated_at, problem)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                     told, created_at, updated_at, problem,
+                     access_level, org_id, project_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                  ON CONFLICT(target_key) DO UPDATE SET
                     share_id = excluded.share_id,
                     key = excluded.key,
@@ -2880,7 +2886,10 @@ impl PageIndex {
                     items_json = excluded.items_json,
                     told = excluded.told,
                     updated_at = excluded.updated_at,
-                    problem = excluded.problem",
+                    problem = excluded.problem,
+                    access_level = excluded.access_level,
+                    org_id = excluded.org_id,
+                    project_id = excluded.project_id",
                 params![
                     record.target_key,
                     record.share_id,
@@ -2893,6 +2902,9 @@ impl PageIndex {
                     record.created_at as i64,
                     record.updated_at as i64,
                     record.problem,
+                    record.access_level,
+                    record.org_id,
+                    record.project_id,
                 ],
             )
             .map_err(|error| error.to_string())?;
@@ -2917,7 +2929,8 @@ impl PageIndex {
             let mut stmt = connection
                 .prepare(
                     "SELECT target_key, share_id, key, title, kind, item_count, items_json,
-                            told, created_at, updated_at, problem
+                            told, created_at, updated_at, problem,
+                            access_level, org_id, project_id
                      FROM deliverable_shares
                      ORDER BY updated_at DESC",
                 )
@@ -3102,22 +3115,34 @@ fn open(path: &Path) -> Result<Connection, String> {
 }
 
 fn add_page_share_access(connection: &mut Connection) -> rusqlite::Result<()> {
-    let has = |connection: &Connection| {
+    add_deliverable_shares(connection)?;
+    let has_column = |connection: &Connection, table: &str| {
         connection.query_row(
-            "SELECT COUNT(*) FROM pragma_table_info('page_shares') WHERE name = 'access_level'",
+            &format!(
+                "SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = 'access_level'"
+            ),
             [],
             |row| row.get::<_, i64>(0),
         )
     };
-    if has(connection)? > 0 {
+    let need_page_shares = has_column(connection, "page_shares")? == 0;
+    let need_deliverable_shares = has_column(connection, "deliverable_shares")? == 0;
+    if !need_page_shares && !need_deliverable_shares {
         return Ok(());
     }
     let adding = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if has(&adding)? == 0 {
+    if has_column(&adding, "page_shares")? == 0 {
         adding.execute_batch(
             "ALTER TABLE page_shares ADD COLUMN access_level TEXT;
              ALTER TABLE page_shares ADD COLUMN org_id TEXT;
              ALTER TABLE page_shares ADD COLUMN project_id TEXT;",
+        )?;
+    }
+    if has_column(&adding, "deliverable_shares")? == 0 {
+        adding.execute_batch(
+            "ALTER TABLE deliverable_shares ADD COLUMN access_level TEXT;
+             ALTER TABLE deliverable_shares ADD COLUMN org_id TEXT;
+             ALTER TABLE deliverable_shares ADD COLUMN project_id TEXT;",
         )?;
     }
     adding.commit()
@@ -3244,6 +3269,9 @@ fn deliverable_share_row(row: &rusqlite::Row) -> rusqlite::Result<StoredDelivera
         created_at: row.get::<_, i64>(8)? as u64,
         updated_at: row.get::<_, i64>(9)? as u64,
         problem: row.get(10)?,
+        access_level: row.get(11)?,
+        org_id: row.get(12)?,
+        project_id: row.get(13)?,
     })
 }
 

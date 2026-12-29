@@ -1162,6 +1162,9 @@ impl Workbench {
             share_id: None,
             told: true,
             strip_speaker_notes: true,
+            access_level: None,
+            org_id: None,
+            project_id: None,
         });
         let key = key.clone();
         self.editors.update(cx, |editors, cx| {

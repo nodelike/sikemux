@@ -266,17 +266,20 @@ function parseByteRange(
   return end !== undefined ? { start, end } : { start };
 }
 
+type AssetDownloadScope = "public" | "private";
+
 function signAssetDownloadToken(
   key: Buffer,
   pageId: string,
   storedAs: string,
   assetId: string,
+  scope: AssetDownloadScope,
   expiresAt: number,
 ): string {
   const mac = createHmac("sha256", key)
-    .update(`${pageId}.${storedAs}.${assetId}.${expiresAt}`)
+    .update(`${pageId}.${storedAs}.${assetId}.${scope}.${expiresAt}`)
     .digest("base64url");
-  return `${storedAs}.${expiresAt}.${mac}`;
+  return `${storedAs}.${scope}.${expiresAt}.${mac}`;
 }
 
 function verifyAssetDownloadToken(
@@ -284,11 +287,12 @@ function verifyAssetDownloadToken(
   token: string,
   pageId: string,
   assetId: string,
-): { storedAs: string } | null {
+): { storedAs: string; scope: AssetDownloadScope } | null {
   const parts = token.split(".");
-  if (parts.length !== 3) return null;
-  const [storedAs, rawExp, mac] = parts;
-  if (!storedAs || !rawExp || !mac) return null;
+  if (parts.length !== 4) return null;
+  const [storedAs, scope, rawExp, mac] = parts;
+  if (!storedAs || !scope || !rawExp || !mac) return null;
+  if (scope !== "public" && scope !== "private") return null;
   if (
     !PAGE_ID.test(storedAs) ||
     !/^\d+$/.test(rawExp) ||
@@ -298,7 +302,7 @@ function verifyAssetDownloadToken(
   const expiresAt = Number(rawExp);
   if (!Number.isSafeInteger(expiresAt) || Date.now() >= expiresAt) return null;
   const expected = createHmac("sha256", key)
-    .update(`${pageId}.${storedAs}.${assetId}.${rawExp}`)
+    .update(`${pageId}.${storedAs}.${assetId}.${scope}.${rawExp}`)
     .digest();
   const provided = Buffer.from(mac, "base64url");
   if (
@@ -306,7 +310,7 @@ function verifyAssetDownloadToken(
     !timingSafeEqual(provided, expected)
   )
     return null;
-  return { storedAs };
+  return { storedAs, scope };
 }
 
 /**
@@ -497,15 +501,35 @@ export function pageRoutes({
             );
           const row = await db
             .selectFrom("pages")
-            .select("stored_as")
+            .select(["stored_as", "access_level"])
             .where("id", "=", id)
             .where("ended_at", "is", null)
             .executeTakeFirst();
           if (!row?.stored_as || row.stored_as !== verified.storedAs)
             throw notFound("No page asset is shared under that link.");
+          const isPublic = row.access_level === "public";
+          const privateHeaders: Record<string, string> = !isPublic
+            ? {
+                "referrer-policy": "no-referrer",
+                "x-robots-tag": "noindex, nofollow",
+              }
+            : {};
+          if (!isPublic) {
+            applyPrivatePageHeaders(c);
+            if (verified.scope === "public") {
+              throw new ApiFailure(
+                403,
+                "forbidden",
+                "That asset download URL is invalid or expired.",
+              );
+            }
+          }
           const parsedRange = parseByteRange(c.req.header("range"));
           if (parsedRange === "invalid")
-            return c.body(null, 416, { "cache-control": "private, no-store" });
+            return c.body(null, 416, {
+              "cache-control": "private, no-store",
+              ...privateHeaders,
+            });
           const obj = await stored().readPageAsset(
             row.stored_as,
             asset,
@@ -524,6 +548,7 @@ export function pageRoutes({
                 ? { "content-range": obj.contentRange }
                 : {}),
               "cache-control": "private, no-store",
+              ...privateHeaders,
             });
           }
           const status = obj.status === 206 ? 206 : 200;
@@ -537,6 +562,7 @@ export function pageRoutes({
             "x-content-type-options": "nosniff",
             "content-security-policy": "sandbox; default-src 'none'",
             "cache-control": "private, no-store",
+            ...privateHeaders,
           });
         }
 
@@ -558,13 +584,21 @@ export function pageRoutes({
           : NON_PUBLIC_PRESIGN_SECONDS;
         const expiresAt = Date.now() + ttlSeconds * 1000;
         const url = store.hasDirectBrowserReads
-          ? store.presignPageAssetGet(page.storedAs, asset, ttlSeconds)
+          ? store.presignPageAssetGet(
+              page.storedAs,
+              asset,
+              ttlSeconds,
+              isPublic
+                ? undefined
+                : { responseCacheControl: "private, no-store" },
+            )
           : `${apiOrigin}/v1/pages/${id}/assets/${encodeURIComponent(asset)}?download=${encodeURIComponent(
               signAssetDownloadToken(
                 assetTokenKey,
                 id,
                 page.storedAs,
                 asset,
+                isPublic ? "public" : "private",
                 expiresAt,
               ),
             )}`;
@@ -620,6 +654,7 @@ export function pageRoutes({
         const directUrl = await stored().sealedPageUrl(
           page.storedAs,
           isPublic ? undefined : NON_PUBLIC_PRESIGN_SECONDS,
+          isPublic ? undefined : { responseCacheControl: "private, no-store" },
         );
         if (directUrl) {
           views.record(id);

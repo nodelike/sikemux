@@ -359,7 +359,7 @@ export class StashFiles implements StashTarget {
     }
     await this.r2.put(pageObjectKey(id), Buffer.concat(chunks), {
       contentType: "text/plain; charset=utf-8",
-      cacheControl: "private, max-age=300, immutable",
+      cacheControl: "private, no-store",
     });
     return { size, sha256: hash.digest("hex") };
   }
@@ -416,10 +416,14 @@ export class StashFiles implements StashTarget {
     id: string,
     assetId: string,
     expiresSeconds = PAGE_PRESIGN_SECONDS,
+    options?: { responseCacheControl?: string },
   ): string | null {
     if (!this.r2) return null;
     return this.r2.presignGet(pageAssetObjectKey(id, assetId), {
       expiresSeconds,
+      ...(options?.responseCacheControl
+        ? { responseCacheControl: options.responseCacheControl }
+        : {}),
     });
   }
 
@@ -441,6 +445,7 @@ export class StashFiles implements StashTarget {
   async sealedPageUrl(
     id: string,
     expiresSeconds = PAGE_PRESIGN_SECONDS,
+    options?: { responseCacheControl?: string },
   ): Promise<string | null> {
     assertItemId(id);
     if (!this.r2 || !this.r2.directBrowserReads) return null;
@@ -448,7 +453,12 @@ export class StashFiles implements StashTarget {
       const local = await stat(pathOf(this.dir, id)).catch(() => null);
       if (local?.isFile()) return null;
     }
-    return this.r2.presignGet(pageObjectKey(id), { expiresSeconds });
+    return this.r2.presignGet(pageObjectKey(id), {
+      expiresSeconds,
+      ...(options?.responseCacheControl
+        ? { responseCacheControl: options.responseCacheControl }
+        : {}),
+    });
   }
 
   /** Reads a client-sealed page stream directly from object storage if present, else falls back to `read`. */
