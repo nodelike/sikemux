@@ -349,17 +349,7 @@ pub(crate) async fn answer_approval(
             .approvals
             .get(&params.id)
             .ok_or_else(|| CoreError::from("that vault fill approval is no longer open"))?;
-        if open.view.domain.is_empty() {
-            format!(
-                "Approve blind-filling '{}' from Sikemux Vault.",
-                open.view.entry_title
-            )
-        } else {
-            format!(
-                "Approve blind-filling '{}' on {} from Sikemux Vault.",
-                open.view.entry_title, open.view.domain
-            )
-        }
+        payment_sign_prompt(&open.view.entry_title, &open.view.domain)
     };
     if params.approved {
         core.remote().sign(peer, &sign_prompt).await?;
@@ -395,33 +385,37 @@ pub(crate) async fn answer_approval(
     };
     let delivered_inline = open.waiter.is_some_and(|tx| tx.send(resolution).is_ok());
     if params.approved {
-        let norm_domain = normalize_domain(&open.view.domain);
-        let mut flows = core.agent_vault().flows.locked();
-        flows.payment_leases.retain(|lease| {
-            !(lease.agent_id == open.view.agent_id
-                && lease.entry_id == open.view.entry_id
-                && lease.domain == norm_domain)
-        });
-        flows.payment_leases.push(PaymentLease {
-            agent_id: open.view.agent_id.clone(),
-            entry_id: open.view.entry_id.clone(),
-            domain: norm_domain,
-            expires_at: epoch_ms().saturating_add(PAYMENT_LEASE_TTL_MS),
-            ephemeral_values: params.ephemeral_values,
-        });
+        if let Ok(lease_domain) = resolve_payment_target(&open.view.domain) {
+            if !lease_domain.is_empty() {
+                let mut flows = core.agent_vault().flows.locked();
+                flows.payment_leases.retain(|lease| {
+                    !(lease.agent_id == open.view.agent_id
+                        && lease.entry_id == open.view.entry_id
+                        && lease.domain == lease_domain)
+                });
+                flows.payment_leases.push(PaymentLease {
+                    agent_id: open.view.agent_id.clone(),
+                    entry_id: open.view.entry_id.clone(),
+                    domain: lease_domain,
+                    expires_at: epoch_ms().saturating_add(PAYMENT_LEASE_TTL_MS),
+                    ephemeral_values: params.ephemeral_values,
+                });
+            }
+        }
     }
     core.changed(What::Read(Topic::Vault));
     notify_wait_changed(core);
     if !delivered_inline {
+        let safe_title = sanitize_prompt_title(&open.view.entry_title);
         let note = if params.approved {
             format!(
-                "The person approved blind-filling '{}' on {}. Retry the blind-fill now.",
-                open.view.entry_title, open.view.domain
+                "The person approved blind-filling '{safe_title}' on {}. Retry the blind-fill now.",
+                open.view.domain
             )
         } else {
             format!(
-                "The person declined blind-filling '{}' on {}. Do not fill it.",
-                open.view.entry_title, open.view.domain
+                "The person declined blind-filling '{safe_title}' on {}. Do not fill it.",
+                open.view.domain
             )
         };
         let _ = crate::server::messages::for_person_waiting(core, open.view.agent_id, note).await;
@@ -449,9 +443,166 @@ pub(crate) fn targets_document_file(entry: &StoredEntry, field_key: Option<&str>
     }
 }
 
+fn is_bidi_or_format_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
+pub(crate) fn sanitize_prompt_title(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for c in raw.chars() {
+        if is_bidi_or_format_control(c) {
+            continue;
+        }
+        if c.is_whitespace() {
+            if !prev_space {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        if c.is_control() {
+            continue;
+        }
+        cleaned.push(c);
+        prev_space = false;
+    }
+    while cleaned.ends_with(' ') {
+        cleaned.pop();
+    }
+    if cleaned.is_empty() {
+        "Vault card".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PaymentTargetError {
+    EmptyHost,
+    DisallowedScheme(String),
+    InsecureHttp(String),
+}
+
+/// Validates a target URL or bare host for `VaultCategory::Payments` and returns the canonical
+/// target/lease key (`"github.com"` for `https://` or bare-host callers, `"http://localhost"` for
+/// loopback `http://`). Hostless pages, non-HTTP(S) schemes, and non-loopback `http://` are denied.
+fn resolve_payment_target(raw: &str) -> Result<String, PaymentTargetError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("*.") {
+        return Err(PaymentTargetError::EmptyHost);
+    }
+    if trimmed.contains("://") {
+        let parsed = url::Url::parse(trimmed).map_err(|_| {
+            let scheme = trimmed
+                .split_once("://")
+                .map(|(s, _)| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if matches!(scheme.as_str(), "http" | "https") {
+                PaymentTargetError::EmptyHost
+            } else {
+                PaymentTargetError::DisallowedScheme(scheme)
+            }
+        })?;
+        match parsed.scheme() {
+            "https" => {
+                let norm = normalize_domain(trimmed);
+                if norm.is_empty() {
+                    return Err(PaymentTargetError::EmptyHost);
+                }
+                Ok(norm)
+            }
+            "http" => {
+                let norm = normalize_domain(trimmed);
+                if norm.is_empty() {
+                    return Err(PaymentTargetError::EmptyHost);
+                }
+                if !is_loopback_host(&norm) {
+                    return Err(PaymentTargetError::InsecureHttp(norm));
+                }
+                if norm.contains(':') {
+                    Ok(format!("http://[{norm}]"))
+                } else {
+                    Ok(format!("http://{norm}"))
+                }
+            }
+            other => Err(PaymentTargetError::DisallowedScheme(other.to_owned())),
+        }
+    } else {
+        // Bare host caller (`browser.dialog` auth.host, `desktop_*` bundle IDs). Reject opaque
+        // schemes without `://` (`about:`, `data:`, `javascript:`, `mailto:`, `app:`) and `@`.
+        let head = trimmed.split(['/', '?', '#']).next().unwrap_or(trimmed);
+        let is_ipv6 = head.starts_with('[')
+            || (head.matches(':').count() >= 2 && head.parse::<std::net::Ipv6Addr>().is_ok());
+        if !is_ipv6 {
+            if let Some((before, after)) = head.split_once(':') {
+                if after.is_empty()
+                    || !after.chars().all(|c| c.is_ascii_digit())
+                    || after.parse::<u16>().is_err()
+                {
+                    return Err(PaymentTargetError::DisallowedScheme(
+                        before.to_ascii_lowercase(),
+                    ));
+                }
+            }
+        }
+        if head.contains('@') {
+            return Err(PaymentTargetError::EmptyHost);
+        }
+        let norm = normalize_domain(trimmed);
+        if norm.is_empty() {
+            return Err(PaymentTargetError::EmptyHost);
+        }
+        Ok(norm)
+    }
+}
+
+fn record_denied_audit(
+    core: &Core,
+    entry: &StoredEntry,
+    actor: &str,
+    domain: Option<String>,
+    tool: &str,
+) {
+    {
+        let mut store = core.agent_vault().store.locked();
+        store.record_audit(
+            &entry.id,
+            &entry.title,
+            entry.category,
+            Vec::new(),
+            actor,
+            domain,
+            tool,
+            entry.delivery_mode,
+            VaultAuditStatus::Denied,
+        );
+    }
+    core.changed(What::Read(Topic::Vault));
+}
+
 pub(crate) fn entry_allows_domain(entry: &StoredEntry, norm_domain: &str) -> bool {
-    // Payment cards are merchant-agnostic and always gated by explicit per-site approval.
-    if entry.category == VaultCategory::Payments || entry.domains.is_empty() {
+    // Payment cards are merchant-agnostic across valid sites, but never allowed on hostless targets.
+    if entry.category == VaultCategory::Payments {
+        return !norm_domain.is_empty();
+    }
+    if entry.domains.is_empty() {
         return true;
     }
     if norm_domain.is_empty() {
@@ -461,6 +612,64 @@ pub(crate) fn entry_allows_domain(entry: &StoredEntry, norm_domain: &str) -> boo
         .domains
         .iter()
         .any(|pattern| candidate_domain_matches(pattern, norm_domain))
+}
+
+fn enforce_payment_target(
+    core: &Core,
+    entry: &StoredEntry,
+    actor: &str,
+    raw_domain: &str,
+    tool: &str,
+) -> CoreResult<String> {
+    let safe_title = sanitize_prompt_title(&entry.title);
+    match resolve_payment_target(raw_domain) {
+        Ok(target) if entry_allows_domain(entry, &target) => Ok(target),
+        Ok(_) => {
+            record_denied_audit(core, entry, actor, None, tool);
+            Err(CoreError::from(format!(
+                "vault payment entry '{safe_title}' requires a valid target site and cannot be filled on this page"
+            )))
+        }
+        Err(err) => {
+            let (audit_domain, message) = match err {
+                PaymentTargetError::EmptyHost => (
+                    None,
+                    format!(
+                        "vault payment entry '{safe_title}' requires a valid target site and cannot be filled on this page"
+                    ),
+                ),
+                PaymentTargetError::DisallowedScheme(scheme) => {
+                    let norm = normalize_domain(raw_domain);
+                    let audit = if !scheme.is_empty() && !norm.is_empty() {
+                        Some(format!("{scheme}://{norm}"))
+                    } else if !scheme.is_empty() {
+                        Some(format!("{scheme}:"))
+                    } else {
+                        None
+                    };
+                    let shown = if scheme.is_empty() {
+                        "unknown"
+                    } else {
+                        scheme.as_str()
+                    };
+                    (
+                        audit,
+                        format!(
+                            "vault payment entry '{safe_title}' cannot be filled on non-HTTP(S) URL scheme '{shown}'"
+                        ),
+                    )
+                }
+                PaymentTargetError::InsecureHttp(host) => (
+                    Some(format!("http://{host}")),
+                    format!(
+                        "vault payment entry '{safe_title}' cannot be filled over insecure http:// on {host}"
+                    ),
+                ),
+            };
+            record_denied_audit(core, entry, actor, audit_domain, tool);
+            Err(CoreError::from(message))
+        }
+    }
 }
 
 fn enforce_entry_domains(
@@ -473,26 +682,24 @@ fn enforce_entry_domains(
     if entry_allows_domain(entry, norm_domain) {
         return Ok(());
     }
-    {
-        let mut store = core.agent_vault().store.locked();
-        store.record_audit(
-            &entry.id,
-            &entry.title,
-            entry.category,
-            Vec::new(),
-            actor,
-            (!norm_domain.is_empty()).then(|| norm_domain.to_owned()),
-            tool,
-            entry.delivery_mode,
-            VaultAuditStatus::Denied,
-        );
-    }
-    core.changed(What::Read(Topic::Vault));
+    record_denied_audit(
+        core,
+        entry,
+        actor,
+        (!norm_domain.is_empty()).then(|| norm_domain.to_owned()),
+        tool,
+    );
     let target = if norm_domain.is_empty() {
         "this page".to_owned()
     } else {
         norm_domain.to_owned()
     };
+    if entry.category == VaultCategory::Payments {
+        return Err(CoreError::from(format!(
+            "vault payment entry '{}' requires a valid target site and cannot be filled on {target}",
+            sanitize_prompt_title(&entry.title)
+        )));
+    }
     Err(CoreError::from(format!(
         "vault entry '{}' is restricted to [{}] and cannot be filled on {target}",
         entry.title,
@@ -500,15 +707,23 @@ fn enforce_entry_domains(
     )))
 }
 
+pub(crate) fn payment_sign_prompt(entry_title: &str, domain: &str) -> String {
+    let title = sanitize_prompt_title(entry_title);
+    match resolve_payment_target(domain) {
+        Ok(target) => format!("Approve blind-filling '{title}' on {target} from Sikemux Vault."),
+        Err(_) => format!("Approve blind-filling '{title}' from Sikemux Vault."),
+    }
+}
+
 pub(crate) fn approval_reason(entry: &StoredEntry, domain: &str) -> Option<String> {
     if entry.category != VaultCategory::Payments {
         return None;
     }
-    let norm = normalize_domain(domain);
+    let title = sanitize_prompt_title(&entry.title);
+    let target = resolve_payment_target(domain).ok();
     Some(format!(
-        "Approve payment fill '{}' on {}",
-        entry.title,
-        if norm.is_empty() { "this page" } else { &norm }
+        "Approve payment fill '{title}' on {}",
+        target.as_deref().unwrap_or("this page")
     ))
 }
 
@@ -548,8 +763,13 @@ pub(crate) async fn resolve_for_browser(
         .get(real_agent_id)
         .map(|named| format!("@{}", named.name))
         .unwrap_or_else(|| real_agent_id.to_owned());
-    let norm_domain = normalize_domain(&params.domain);
-    enforce_entry_domains(core, &entry, &actor, &norm_domain, &params.tool)?;
+    let norm_domain = if entry.category == VaultCategory::Payments {
+        enforce_payment_target(core, &entry, &actor, &params.domain, &params.tool)?
+    } else {
+        let norm_domain = normalize_domain(&params.domain);
+        enforce_entry_domains(core, &entry, &actor, &norm_domain, &params.tool)?;
+        norm_domain
+    };
 
     let is_doc_file = targets_document_file(&entry, parsed.field_key.as_deref());
     if params.for_upload || is_doc_file {
@@ -1009,21 +1229,37 @@ async fn gate_fill(
     let Some(reason) = approval_reason(entry, norm_domain) else {
         return Ok(BTreeMap::new());
     };
+    let safe_title = sanitize_prompt_title(&entry.title);
+    let lease_domain = if entry.category == VaultCategory::Payments {
+        resolve_payment_target(norm_domain).map_err(|_| {
+            CoreError::from(format!(
+                "vault payment entry '{safe_title}' requires a valid target site"
+            ))
+        })?
+    } else {
+        norm_domain.to_owned()
+    };
 
     let (tx, mut rx) = oneshot::channel();
     let id = {
         let mut flows = core.agent_vault().flows.locked();
         let now = epoch_ms();
-        flows.payment_leases.retain(|lease| lease.expires_at > now);
-        if let Some(lease) = flows.payment_leases.iter().find(|lease| {
-            lease.agent_id == agent_id && lease.entry_id == entry.id && lease.domain == norm_domain
-        }) {
-            return Ok(lease.ephemeral_values.clone());
+        flows
+            .payment_leases
+            .retain(|lease| lease.expires_at > now && !lease.domain.is_empty());
+        if !lease_domain.is_empty() {
+            if let Some(lease) = flows.payment_leases.iter().find(|lease| {
+                lease.agent_id == agent_id
+                    && lease.entry_id == entry.id
+                    && lease.domain == lease_domain
+            }) {
+                return Ok(lease.ephemeral_values.clone());
+            }
         }
         if let Some((existing_id, open)) = flows.approvals.iter_mut().find(|(_, open)| {
             open.view.agent_id == agent_id
                 && open.view.entry_id == entry.id
-                && open.view.domain == norm_domain
+                && open.view.domain == lease_domain
                 && open.view.field_keys == field_keys
                 && open.waiter.as_ref().is_none_or(|tx| tx.is_closed())
         }) {
@@ -1036,10 +1272,10 @@ async fn gate_fill(
                 agent_id: agent_id.to_owned(),
                 agent_name: actor.to_owned(),
                 entry_id: entry.id.clone(),
-                entry_title: entry.title.clone(),
+                entry_title: safe_title.clone(),
                 category: entry.category,
                 field_keys,
-                domain: norm_domain.to_owned(),
+                domain: lease_domain.clone(),
                 masked_summary: entry.subtitle.clone(),
                 reason: reason.clone(),
                 created_at: now,
@@ -1081,22 +1317,20 @@ async fn gate_fill(
     match resolved {
         Some(Ok(resolution)) if resolution.approved => Ok(resolution.ephemeral_values),
         Some(Ok(_)) => Err(CoreError::from(format!(
-            "The person declined filling '{}' on {}.",
-            entry.title,
-            if norm_domain.is_empty() {
+            "The person declined filling '{safe_title}' on {}.",
+            if lease_domain.is_empty() {
                 "this page"
             } else {
-                norm_domain
+                &lease_domain
             }
         ))),
         Some(Err(_)) => Err(CoreError::from("vault approval was cancelled")),
         None => Err(CoreError::from(format!(
-            "Waits for the person to approve filling '{}' on {} (approvalId: {id}). Stop here and wait for their decision.",
-            entry.title,
-            if norm_domain.is_empty() {
+            "Waits for the person to approve filling '{safe_title}' on {} (approvalId: {id}). Stop here and wait for their decision.",
+            if lease_domain.is_empty() {
                 "this page"
             } else {
-                norm_domain
+                &lease_domain
             }
         ))),
     }

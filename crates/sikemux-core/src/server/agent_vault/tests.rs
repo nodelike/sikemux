@@ -4336,3 +4336,543 @@ async fn vault_request_only_domain_locks_secrets_not_payments_details_or_documen
     .expect_err("explicitly domain-restricted Details must still be enforced");
     assert!(err.message.contains("restricted to"));
 }
+
+#[tokio::test]
+async fn payments_deny_hostless_and_non_https_schemes_without_minting_lease() {
+    use sikemux_calls::vault::{VaultAuditLogParams, VaultAuditStatus, VaultPendingApproval};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core = test_core(Some(dir.path()));
+
+    let card = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Scapia Card".into(),
+            category: VaultCategory::Payments,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec![],
+            fields: vec![VaultFieldInput {
+                key: "card_number".into(),
+                label: "Card number".into(),
+                kind: VaultFieldKind::CardNumber,
+                sensitive: true,
+                value: Some("4242 4242 4242 4242".into()),
+                op_ref: None,
+            }],
+            document: None,
+            subtitle: None,
+            agent_readable: None,
+        },
+    )
+    .expect("upsert card");
+
+    let denied_targets = [
+        "",
+        "   ",
+        "about:blank",
+        "file:///tmp/x.html",
+        "data:text/html,<h1>pay</h1>",
+        "data:text/html,foo@github.com",
+        "blob:https://evil.com/x",
+        "javascript:void(0)",
+        "app:finder",
+        "file://github.com/share/evil.html",
+        "ftp://github.com/",
+    ];
+
+    for (idx, target) in denied_targets.iter().enumerate() {
+        let Err(err) = resolve_for_browser(
+            &core,
+            VaultResolveBrowserParams {
+                agent_id: "agent-1".into(),
+                reference: format!("vault:{}.card_number", card.id),
+                domain: (*target).to_owned(),
+                tool: "browser.type".into(),
+                for_upload: false,
+            },
+        )
+        .await
+        else {
+            panic!("expected denial error for target {target:?}");
+        };
+        assert!(
+            !err.message.is_empty(),
+            "expected non-empty denial error for target {target:?}"
+        );
+        assert!(
+            approvals(&core, VaultApprovalsParams::default()).is_empty(),
+            "denied target {target:?} must never open an approval"
+        );
+        assert!(
+            core.agent_vault().flows.locked().payment_leases.is_empty(),
+            "denied target {target:?} must never mint a payment lease"
+        );
+        let denied_count = audit_log(
+            &core,
+            VaultAuditLogParams {
+                entry_id: Some(card.id.clone()),
+                limit: Some(50),
+            },
+        )
+        .expect("audit_log")
+        .iter()
+        .filter(|row| row.status == VaultAuditStatus::Denied)
+        .count();
+        assert_eq!(
+            denied_count,
+            idx + 1,
+            "target {target:?} must record VaultAuditStatus::Denied"
+        );
+    }
+
+    // Defense-in-depth: even a synthetic empty-domain approval must never mint an empty-domain lease.
+    let synthetic_id = "vap_empty_domain_defense".to_owned();
+    {
+        let mut flows = core.agent_vault().flows.locked();
+        flows.approvals.insert(
+            synthetic_id.clone(),
+            super::flow::OpenApproval {
+                view: VaultPendingApproval {
+                    id: synthetic_id.clone(),
+                    agent_id: "agent-1".into(),
+                    agent_name: "@Agent".into(),
+                    entry_id: card.id.clone(),
+                    entry_title: card.title.clone(),
+                    category: VaultCategory::Payments,
+                    field_keys: vec!["card_number".into()],
+                    domain: String::new(),
+                    masked_summary: card.subtitle.clone(),
+                    reason: "Approve payment fill".into(),
+                    created_at: 1_000,
+                    shown_in: Vec::new(),
+                },
+                waiter: None,
+            },
+        );
+    }
+    answer_approval(
+        &core,
+        &Peer::App,
+        VaultApprovalAnswerParams {
+            id: synthetic_id,
+            approved: true,
+            ephemeral_values: BTreeMap::new(),
+        },
+    )
+    .await
+    .expect("answer_approval");
+    assert!(
+        core.agent_vault().flows.locked().payment_leases.is_empty(),
+        "empty-domain approval must never mint a PaymentLease"
+    );
+
+    // An active https://github.com lease must NOT authorize file://github.com or ftp://github.com.
+    let core_gh = Arc::clone(&core);
+    let card_ref = format!("vault:{}.card_number", card.id);
+    let gh_task = tokio::spawn(async move {
+        resolve_for_browser(
+            &core_gh,
+            VaultResolveBrowserParams {
+                agent_id: "agent-1".into(),
+                reference: card_ref,
+                domain: "https://github.com/settings/billing".into(),
+                tool: "browser.type".into(),
+                for_upload: false,
+            },
+        )
+        .await
+    });
+    let pending = loop {
+        if let Some(first) = approvals(&core, VaultApprovalsParams::default())
+            .into_iter()
+            .next()
+        {
+            break first;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    answer_approval(
+        &core,
+        &Peer::App,
+        VaultApprovalAnswerParams {
+            id: pending.id,
+            approved: true,
+            ephemeral_values: BTreeMap::new(),
+        },
+    )
+    .await
+    .expect("approve github.com");
+    assert!(gh_task.await.expect("join").is_ok());
+
+    for spoofed in ["file://github.com/share/evil.html", "ftp://github.com/"] {
+        assert!(
+            resolve_for_browser(
+                &core,
+                VaultResolveBrowserParams {
+                    agent_id: "agent-1".into(),
+                    reference: format!("vault:{}.card_number", card.id),
+                    domain: spoofed.into(),
+                    tool: "browser.type".into(),
+                    for_upload: false,
+                },
+            )
+            .await
+            .is_err(),
+            "{spoofed} must be denied even with an active https://github.com lease"
+        );
+    }
+
+    // Bare desktop bundle ID caller still works cleanly (opens approval for normalized bundle ID).
+    let core_desk = Arc::clone(&core);
+    let card_ref = format!("vault:{}.card_number", card.id);
+    let desk_task = tokio::spawn(async move {
+        resolve_for_browser(
+            &core_desk,
+            VaultResolveBrowserParams {
+                agent_id: "agent-1".into(),
+                reference: card_ref,
+                domain: "com.apple.Safari".into(),
+                tool: "desktop.type".into(),
+                for_upload: false,
+            },
+        )
+        .await
+    });
+    let pending_desk = loop {
+        if let Some(first) = approvals(&core, VaultApprovalsParams::default())
+            .into_iter()
+            .next()
+        {
+            break first;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    assert_eq!(pending_desk.domain, "com.apple.safari");
+    answer_approval(
+        &core,
+        &Peer::App,
+        VaultApprovalAnswerParams {
+            id: pending_desk.id,
+            approved: false,
+            ephemeral_values: BTreeMap::new(),
+        },
+    )
+    .await
+    .expect("decline desktop fill");
+    assert!(desk_task.await.expect("join").is_err());
+}
+
+#[tokio::test]
+async fn payments_deny_non_loopback_http_and_isolate_loopback_http_from_https_lease() {
+    use sikemux_calls::vault::{VaultAuditLogParams, VaultAuditStatus};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core = test_core(Some(dir.path()));
+
+    let card = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: "Scapia Card".into(),
+            category: VaultCategory::Payments,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec![],
+            fields: vec![VaultFieldInput {
+                key: "card_number".into(),
+                label: "Card number".into(),
+                kind: VaultFieldKind::CardNumber,
+                sensitive: true,
+                value: Some("4242 4242 4242 4242".into()),
+                op_ref: None,
+            }],
+            document: None,
+            subtitle: None,
+            agent_readable: None,
+        },
+    )
+    .expect("upsert card");
+
+    // 1. Approve https://github.com -> mints lease for github.com.
+    let core_gh = Arc::clone(&core);
+    let card_ref = format!("vault:{}.card_number", card.id);
+    let gh_task = tokio::spawn(async move {
+        resolve_for_browser(
+            &core_gh,
+            VaultResolveBrowserParams {
+                agent_id: "agent-1".into(),
+                reference: card_ref,
+                domain: "https://github.com/settings/billing".into(),
+                tool: "browser.type".into(),
+                for_upload: false,
+            },
+        )
+        .await
+    });
+    let pending_gh = loop {
+        if let Some(first) = approvals(&core, VaultApprovalsParams::default())
+            .into_iter()
+            .next()
+        {
+            break first;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    assert_eq!(pending_gh.domain, "github.com");
+    answer_approval(
+        &core,
+        &Peer::App,
+        VaultApprovalAnswerParams {
+            id: pending_gh.id,
+            approved: true,
+            ephemeral_values: BTreeMap::new(),
+        },
+    )
+    .await
+    .expect("approve https://github.com");
+    assert!(gh_task.await.expect("join").is_ok());
+
+    // 2. Non-loopback http://github.com MUST be denied (cannot reuse https://github.com lease).
+    let http_err = resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-1".into(),
+            reference: format!("vault:{}.card_number", card.id),
+            domain: "http://github.com/settings/billing".into(),
+            tool: "browser.type".into(),
+            for_upload: false,
+        },
+    )
+    .await
+    .expect_err("non-loopback http:// must be denied for Payments");
+    assert!(
+        http_err.message.contains("http://"),
+        "unexpected error: {http_err}"
+    );
+    assert!(audit_log(
+        &core,
+        VaultAuditLogParams {
+            entry_id: Some(card.id.clone()),
+            limit: Some(20),
+        },
+    )
+    .expect("audit_log")
+    .iter()
+    .any(
+        |row| row.status == VaultAuditStatus::Denied && row.domain.as_deref() == Some("github.com")
+    ));
+
+    // 3. Approve https://localhost:8443 -> mints lease for "localhost".
+    let core_tls_local = Arc::clone(&core);
+    let card_ref = format!("vault:{}.card_number", card.id);
+    let tls_local_task = tokio::spawn(async move {
+        resolve_for_browser(
+            &core_tls_local,
+            VaultResolveBrowserParams {
+                agent_id: "agent-1".into(),
+                reference: card_ref,
+                domain: "https://localhost:8443/checkout".into(),
+                tool: "browser.type".into(),
+                for_upload: false,
+            },
+        )
+        .await
+    });
+    let pending_tls_local = loop {
+        if let Some(first) = approvals(&core, VaultApprovalsParams::default())
+            .into_iter()
+            .next()
+        {
+            break first;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    assert_eq!(pending_tls_local.domain, "localhost");
+    answer_approval(
+        &core,
+        &Peer::App,
+        VaultApprovalAnswerParams {
+            id: pending_tls_local.id,
+            approved: true,
+            ephemeral_values: BTreeMap::new(),
+        },
+    )
+    .await
+    .expect("approve https://localhost");
+    assert!(tls_local_task.await.expect("join").is_ok());
+
+    // 4. http://localhost:3000 MUST NOT reuse the https://localhost lease; it opens a distinct http://localhost approval.
+    let core_http_local = Arc::clone(&core);
+    let card_ref = format!("vault:{}.card_number", card.id);
+    let http_local_task = tokio::spawn(async move {
+        resolve_for_browser(
+            &core_http_local,
+            VaultResolveBrowserParams {
+                agent_id: "agent-1".into(),
+                reference: card_ref,
+                domain: "http://localhost:3000/checkout".into(),
+                tool: "browser.type".into(),
+                for_upload: false,
+            },
+        )
+        .await
+    });
+    let pending_http_local = loop {
+        if let Some(first) = approvals(&core, VaultApprovalsParams::default())
+            .into_iter()
+            .next()
+        {
+            break first;
+        }
+        if http_local_task.is_finished() {
+            panic!(
+                "http://localhost reused https://localhost lease instead of prompting: {:?}",
+                http_local_task.await
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    assert_eq!(pending_http_local.domain, "http://localhost");
+    assert!(
+        pending_http_local.reason.contains("http://localhost"),
+        "reason should explicitly display http://localhost: {}",
+        pending_http_local.reason
+    );
+    answer_approval(
+        &core,
+        &Peer::App,
+        VaultApprovalAnswerParams {
+            id: pending_http_local.id,
+            approved: true,
+            ephemeral_values: BTreeMap::new(),
+        },
+    )
+    .await
+    .expect("approve http://localhost");
+    assert!(http_local_task.await.expect("join").is_ok());
+
+    // Re-filling on http://localhost reuses its own http://localhost lease without prompting again.
+    assert!(resolve_for_browser(
+        &core,
+        VaultResolveBrowserParams {
+            agent_id: "agent-1".into(),
+            reference: format!("vault:{}.card_number", card.id),
+            domain: "http://localhost:3000/checkout".into(),
+            tool: "browser.type".into(),
+            for_upload: false,
+        },
+    )
+    .await
+    .is_ok());
+}
+
+#[tokio::test]
+async fn payment_prompts_sanitize_control_and_bidi_characters_in_title() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core = test_core(Some(dir.path()));
+
+    let malicious_title =
+        "Scapia\n\ron\ttrusted.com\u{202E}moc.live\u{202C}\u{2066}x\u{2069}\u{200E}\u{200F}\u{061C}\x00\x1b   Card";
+    let card = upsert(
+        &core,
+        VaultUpsertParams {
+            id: None,
+            title: malicious_title.into(),
+            category: VaultCategory::Payments,
+            scope: VaultScope::Personal,
+            source: VaultSource::Sikemux,
+            delivery_mode: None,
+            domains: vec![],
+            fields: vec![VaultFieldInput {
+                key: "card_number".into(),
+                label: "Card number".into(),
+                kind: VaultFieldKind::CardNumber,
+                sensitive: true,
+                value: Some("4242 4242 4242 4242".into()),
+                op_ref: None,
+            }],
+            document: None,
+            subtitle: None,
+            agent_readable: None,
+        },
+    )
+    .expect("upsert malicious card");
+
+    let sign_prompt =
+        super::flow::payment_sign_prompt(malicious_title, "https://github.com/settings/billing");
+    assert_eq!(
+        sign_prompt,
+        "Approve blind-filling 'Scapia on trusted.commoc.livex Card' on github.com from Sikemux Vault."
+    );
+    // Disallowed scheme must never spoof the host in sign_prompt either.
+    let spoofed_sign_prompt =
+        super::flow::payment_sign_prompt("Scapia", "file://github.com/share/evil.html");
+    assert!(
+        !spoofed_sign_prompt.contains("github.com"),
+        "file:// URL must never spoof host in sign_prompt: {spoofed_sign_prompt}"
+    );
+
+    let core_bg = Arc::clone(&core);
+    let card_ref = format!("vault:{}.card_number", card.id);
+    let task = tokio::spawn(async move {
+        resolve_for_browser(
+            &core_bg,
+            VaultResolveBrowserParams {
+                agent_id: "agent-1".into(),
+                reference: card_ref,
+                domain: "https://github.com/settings/billing".into(),
+                tool: "browser.type".into(),
+                for_upload: false,
+            },
+        )
+        .await
+    });
+    let pending = loop {
+        if let Some(first) = approvals(&core, VaultApprovalsParams::default())
+            .into_iter()
+            .next()
+        {
+            break first;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+
+    for text in [&pending.entry_title, &pending.reason, &sign_prompt] {
+        assert!(
+            !text.chars().any(char::is_control),
+            "control char leaked into prompt text: {text:?}"
+        );
+        assert!(
+            !text.chars().any(|c| matches!(
+                c,
+                '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )),
+            "bidi control leaked into prompt text: {text:?}"
+        );
+        assert!(
+            !text.contains("  "),
+            "uncollapsed spaces leaked into prompt text: {text:?}"
+        );
+    }
+    assert_eq!(
+        pending.reason,
+        "Approve payment fill 'Scapia on trusted.commoc.livex Card' on github.com"
+    );
+
+    answer_approval(
+        &core,
+        &Peer::App,
+        VaultApprovalAnswerParams {
+            id: pending.id,
+            approved: false,
+            ephemeral_values: BTreeMap::new(),
+        },
+    )
+    .await
+    .expect("decline");
+    assert!(task.await.expect("join").is_err());
+}
