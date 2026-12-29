@@ -25,6 +25,18 @@ use sikemux_wire::protocol::{
 
 use super::CoreResult;
 
+/// Loopback network containment enforced by the OS sandbox on this session, when any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoopbackContainment {
+    /// Loopback bind/inbound allowed; outbound TCP restricted to proxy + workspace-owned ports.
+    LoopbackProxyOnly,
+    /// Loopback bind/inbound allowed; outbound TCP restricted strictly to proxy (no workspace ports).
+    LoopbackProxyOnlyStrict,
+    /// All network access denied (offline org policy).
+    DenyAll,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Owner {
@@ -49,6 +61,9 @@ pub struct Owner {
     /// A shell started with no command, startup or name of its own.
     #[serde(skip)]
     pub plain: bool,
+    /// Active OS network containment on this session, used to enrich loopback EPERM hints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loopback_containment: Option<LoopbackContainment>,
 }
 
 impl Owner {
@@ -70,6 +85,7 @@ impl Owner {
                 .then(|| context.session_name.clone()),
             rail_number: None,
             plain: false,
+            loopback_containment: None,
         }
     }
 

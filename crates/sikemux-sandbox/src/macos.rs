@@ -311,6 +311,12 @@ pub fn generate_sbpl_profile(policy: &SandboxPolicy) -> Result<String, SandboxEr
             lines.push(format!("(deny file-read* (literal \"{sock}\"))"));
             lines.push(format!("(deny file-write* (literal \"{sock}\"))"));
             lines.push(format!(
+                "(deny network-bind (local unix-socket (path-literal \"{sock}\")))"
+            ));
+            lines.push(format!(
+                "(deny network-inbound (local unix-socket (path-literal \"{sock}\")))"
+            ));
+            lines.push(format!(
                 "(deny network-outbound (remote unix-socket (path-literal \"{sock}\")))"
             ));
         }

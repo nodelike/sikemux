@@ -84,6 +84,7 @@ Use `process_start` strictly for long-running dev servers, watchers, or builds o
 - Waits > 1 min: use `trigger_add(process: executionId)` and end your turn. Short waits (<= 50s): `events_wait` on `executionId`, `file`, or `pid`.
 - Test runs populate `workspace_inspect.testResults` with failing test messages and file:line.
 - On crash notice, read `process_read` before restarting. Use `process_restart` over stop+start; stop unused servers (`ui_open(kind: "terminal", focus: true)` shows one to the person).
+- Sandboxed processes can listen on localhost and connect to Unix domain sockets (workspace/`/tmp`), their checkout's reserved ports (`$SIKEMUX_PORT` / `sikemux.json`), and ports already listening under this project's managed `process_start` runs. To run an app + local DB/API, start the DB/API with `process_start` + `readyWhen` before starting/restarting the app, use checkout ports, or connect over a Unix socket; unrelated host localhost ports stay blocked (`EPERM`).
 - Runs survive window close, quit, and updates (browser/`ui_open` require an open window). Finished runs stay readable ~10 min (128 runs / 256 keys retained).
 
 ## output: Reading output and waiting
