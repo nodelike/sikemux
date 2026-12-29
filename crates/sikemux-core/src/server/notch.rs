@@ -47,7 +47,6 @@ struct PendingSignal {
 }
 
 #[cfg(target_os = "macos")]
-#[derive(Default)]
 pub(crate) struct Notch {
     wake: Notify,
     pending: Mutex<PendingSignal>,
@@ -55,8 +54,24 @@ pub(crate) struct Notch {
 }
 
 #[cfg(not(target_os = "macos"))]
-#[derive(Default)]
 pub(crate) struct Notch;
+
+impl Notch {
+    pub(crate) fn new() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self {
+                wake: Notify::new(),
+                pending: Mutex::new(PendingSignal::default()),
+                watching: AtomicBool::new(false),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self
+        }
+    }
+}
 
 impl Part for Notch {
     #[cfg(target_os = "macos")]
