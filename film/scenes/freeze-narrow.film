@@ -1,0 +1,27 @@
+# The frozen chip in a narrow window.
+stage 1010 700
+window 1010 700
+prefer themeId aura-noir
+prefer paneImage null
+prefer starAsked true
+prefer keptRunningNoticeShown true
+replies freeze.json
+project storefront shop
+chat Mira
+title "Order emails"
+say "Fix the order emails."
+chat Otter
+title "Check the refund totals"
+say "Check the refund totals."
+settle 6
+move 680,300
+snap freeze-narrow-resting-dark
+prefer themeId aura-day
+settle 3
+snap freeze-narrow-resting-light
+key cmd->
+settle 14
+snap freeze-narrow-frozen-light
+prefer themeId aura-noir
+settle 3
+snap freeze-narrow-frozen-dark

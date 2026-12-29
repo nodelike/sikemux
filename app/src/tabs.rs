@@ -219,7 +219,7 @@ pub fn bar(bench: &Workbench, window: &Window, cx: &mut Context<Workbench>) -> i
                         .children(crate::tasks::cards(bench, cx))
                         .children(crate::team_presence::pile(bench, cx))
                         .children(crate::calls::chip(bench, cx))
-                        .child(crate::swarm::chip(bench, cx))
+                        .children(crate::freeze::chip(bench, cx))
                         .child(crate::hosts::bar::devices(bench, cx))
                         .children(crate::process_share::chip(bench, roomy, cx))
                         .children(crate::overload::chip(bench, roomy, cx))

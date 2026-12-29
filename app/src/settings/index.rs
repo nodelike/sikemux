@@ -169,7 +169,7 @@ impl Page {
             ),
             Notifications => (
                 n!("Notifications & limits"),
-                n!("When agents may reach you, and what they may send. The same for every project on this host."),
+                n!("When agents may reach you, and what they may use and send. The same for every project on this host."),
                 Icon::Bell,
             ),
             Connectors => (

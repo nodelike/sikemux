@@ -172,7 +172,7 @@ impl Workbench {
     /// Gives the keyboard to the view in front, its terminal or its chat's draft, when nothing
     /// with keys of its own holds it: nothing, a view no longer drawn, the workbench itself or a
     /// button of its chrome. The workbench keeps it over Settings, a palette or a question, and
-    /// while a view waits to take it; Swarm and Devices take it while they cover the stage.
+    /// while a view waits to take it; Devices and its like take it while they cover the stage.
     pub(crate) fn settle_keys(&self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.wants_keys(window, cx) {
             return;

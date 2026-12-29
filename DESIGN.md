@@ -45,7 +45,7 @@ made for other apps.
 - Turned on, the open space holds the project's open chats, terminals and files in one line. Tabs
   narrow to 140 before the line scrolls, then fade at the edge. `×` ends an agent as End does, and
   `@Chief`'s tab has none. A chat's tab drags as its rail row does, and along the line to reorder.
-  Settings, Swarm and Devices show no tabs.
+  Settings and Devices show no tabs.
 - A tab is live in one window at a time. The others show a quiet card in its place: a window icon,
   "Open in another window", the tab's name, then Bring here and Focus window. A chat or project
   live in another window wears a small grey window icon on its rail row.
@@ -171,21 +171,17 @@ made for other apps.
 - A key at the end of a Desk page's address offers to save the login just used there: lit while
   it waits, quiet once Vault holds one for the site. Its card hangs from the page's top right.
 - A starred artifact has a filled amber star everywhere; one that isn't has the outline.
-- The Swarm opens on its map, a graph that lays itself out: a round node for each agent, its mark
-  inside a ring in the colour of its state, and `@Name` over its chat's title under it. Titles go
-  only when the map is too far out to read, and lines break off round words. It opens already
-  settled, moves only for a change or a drag, and draws nothing at rest. Pointing at a node keeps
-  it and what it is tied to and dims the rest. A click opens the chat, a right click its card.
-  What waits in line and the last Sync result sit in a strip above it.
-- Freeze all, the one control that stops everyone's work, is pressed and held; it
-  fills while it is held.
+- Freezing stops every agent on every host, and ⌘⇧. does it. Only then does the top bar wear a chip,
+  a snowflake and `Frozen · Resume` in the accent: one click resumes. Stopped at the spending limit,
+  the chip and ⌘⇧. open a card that raises the limit and resumes in one step; nothing resumes past
+  it. Unfrozen, nothing shows.
 - Settings pages are one sheet, not stacked cards: each section is a spaced-capital
   label over a hairline, then hairline rows.
 - Each kind of setting has one home. Settings is you and this host, including
-  Notifications & limits (quiet hours, question batches, what agents may send). Project
-  Home is one project: its rules, memory, decisions and project settings; a host-wide
-  setting shows there only as one row with Open in Settings. Devices is the only list of
-  hosts and phones; Account says how many and offers Manage in Devices.
+  Notifications & limits (quiet hours, question batches, what agents may use and send).
+  Project Home is one project: its rules, memory, decisions and project settings; a
+  host-wide setting shows there only as one row with Open in Settings. Devices is the only
+  list of hosts and phones; Account says how many and offers Manage in Devices.
 - Several Sikemux servers draw as one. The rail and pickers never name a server; an org whose
   server can't be reached wears the muted ring and says why on hover, and what is already
   on this host stays usable.
