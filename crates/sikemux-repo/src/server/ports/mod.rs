@@ -268,17 +268,20 @@ pub fn listening_now(_core: &Core) -> Vec<ListeningPort> {
 
 /// TCP ports bound directly by this Sikemux core process (tool endpoint, proxies, remote
 /// listener, etc.) so OS sandbox containment never exposes core-owned sockets.
+/// Returns `None` when OS socket enumeration fails so callers fail closed.
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub fn own_ports() -> HashSet<u16> {
-    system::listeners(&[std::process::id()])
-        .into_iter()
-        .map(|listener| listener.port)
-        .collect()
+pub fn own_ports() -> Option<HashSet<u16>> {
+    Some(
+        system::try_listeners_of(std::process::id())?
+            .into_iter()
+            .map(|listener| listener.port)
+            .collect(),
+    )
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-pub fn own_ports() -> HashSet<u16> {
-    HashSet::new()
+pub fn own_ports() -> Option<HashSet<u16>> {
+    None
 }
 
 /// Looks again and tells clients when what listens changed.
@@ -571,5 +574,14 @@ mod tests {
             |_| None,
         );
         assert!(found.is_empty());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    #[test]
+    fn own_ports_reports_sockets_bound_by_current_process() {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = socket.local_addr().expect("local_addr").port();
+        let ports = own_ports().expect("own_ports should succeed for current process");
+        assert!(ports.contains(&port), "{ports:?} should contain {port}");
     }
 }

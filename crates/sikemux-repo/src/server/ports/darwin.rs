@@ -3,7 +3,7 @@ use std::net::IpAddr;
 
 const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
 
-fn socket_fds(pid: u32) -> Vec<i32> {
+fn socket_fds(pid: u32) -> Option<Vec<i32>> {
     let entry = size_of::<libc::proc_fdinfo>();
     // SAFETY: a null buffer asks only for the size the fd list needs.
     let needed = unsafe {
@@ -15,8 +15,11 @@ fn socket_fds(pid: u32) -> Vec<i32> {
             0,
         )
     };
-    if needed <= 0 {
-        return Vec::new();
+    if needed < 0 {
+        return None;
+    }
+    if needed == 0 {
+        return Some(Vec::new());
     }
     let capacity = needed as usize / entry + 16;
     let mut fds: Vec<libc::proc_fdinfo> = Vec::with_capacity(capacity);
@@ -30,51 +33,60 @@ fn socket_fds(pid: u32) -> Vec<i32> {
             (capacity * entry) as libc::c_int,
         )
     };
-    if written <= 0 {
-        return Vec::new();
+    if written < 0 {
+        return None;
     }
     // SAFETY: the kernel initialised `written` bytes of whole entries.
     unsafe { fds.set_len((written as usize / entry).min(capacity)) };
-    fds.into_iter()
-        .filter(|fd| fd.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32)
-        .map(|fd| fd.proc_fd)
-        .collect()
+    Some(
+        fds.into_iter()
+            .filter(|fd| fd.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32)
+            .map(|fd| fd.proc_fd)
+            .collect(),
+    )
 }
 
-fn listeners_of(pid: u32) -> Vec<(u16, IpAddr)> {
-    socket_fds(pid)
-        .into_iter()
-        .filter_map(|fd| {
-            let mut buffer = [0u64; socket_fdinfo::SIZE / 8];
-            // SAFETY: the buffer is exactly `socket_fdinfo::SIZE` bytes.
-            let written = unsafe {
-                libc::proc_pidfdinfo(
-                    pid as i32,
-                    fd,
-                    PROC_PIDFDSOCKETINFO,
-                    buffer.as_mut_ptr().cast::<c_void>(),
-                    socket_fdinfo::SIZE as libc::c_int,
-                )
-            };
-            if written as usize != socket_fdinfo::SIZE {
-                return None;
-            }
-            // SAFETY: a u64 array reinterpreted as its own bytes.
-            let bytes = unsafe {
-                std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), socket_fdinfo::SIZE)
-            };
-            parse_tcp_listener(bytes)
-        })
-        .collect()
+fn listeners_of(pid: u32) -> Option<Vec<(u16, IpAddr)>> {
+    Some(
+        socket_fds(pid)?
+            .into_iter()
+            .filter_map(|fd| {
+                let mut buffer = [0u64; socket_fdinfo::SIZE / 8];
+                // SAFETY: the buffer is exactly `socket_fdinfo::SIZE` bytes.
+                let written = unsafe {
+                    libc::proc_pidfdinfo(
+                        pid as i32,
+                        fd,
+                        PROC_PIDFDSOCKETINFO,
+                        buffer.as_mut_ptr().cast::<c_void>(),
+                        socket_fdinfo::SIZE as libc::c_int,
+                    )
+                };
+                if written as usize != socket_fdinfo::SIZE {
+                    return None;
+                }
+                // SAFETY: a u64 array reinterpreted as its own bytes.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), socket_fdinfo::SIZE)
+                };
+                parse_tcp_listener(bytes)
+            })
+            .collect(),
+    )
+}
+
+pub fn try_listeners_of(pid: u32) -> Option<Vec<super::Listener>> {
+    Some(
+        listeners_of(pid)?
+            .into_iter()
+            .map(|(port, address)| super::Listener { pid, port, address })
+            .collect(),
+    )
 }
 
 pub fn listeners(pids: &[u32]) -> Vec<super::Listener> {
     pids.iter()
-        .flat_map(|&pid| {
-            listeners_of(pid)
-                .into_iter()
-                .map(move |(port, address)| super::Listener { pid, port, address })
-        })
+        .flat_map(|&pid| try_listeners_of(pid).unwrap_or_default())
         .collect()
 }
 
@@ -178,7 +190,7 @@ mod tests {
     fn the_kernel_reports_a_socket_this_process_listens_on() {
         let socket = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = socket.local_addr().expect("address").port();
-        let found = listeners_of(std::process::id());
+        let found = listeners_of(std::process::id()).expect("socket_fds");
         assert!(found.contains(&(port, LOOP4)), "{found:?} lacks {port}");
     }
 }
