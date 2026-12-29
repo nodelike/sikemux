@@ -1446,14 +1446,14 @@ pub(crate) mod tests {
     use crate::core::{Ask, Link, Update};
     use crate::hosts::Place;
 
-    fn settle(window: &mut VisualTestContext) {
+    pub(crate) fn settle(window: &mut VisualTestContext) {
         for _ in 0..3 {
             window.update(|window, _| window.refresh());
             window.run_until_parked();
         }
     }
 
-    fn link() -> (
+    pub(crate) fn link() -> (
         Link,
         mpsc::UnboundedSender<Update>,
         mpsc::UnboundedReceiver<Ask>,
