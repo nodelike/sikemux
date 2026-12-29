@@ -4,7 +4,8 @@
 use std::cell::Cell;
 use std::path::PathBuf;
 
-use gpui_kit::{App, Context, FocusHandle, Subscription, Window};
+use gpui_kit::component::popover::PopoverState;
+use gpui_kit::{App, Context, FocusHandle, Focusable, Subscription, WeakEntity, Window};
 use sikemux_view::layout::PaneKind;
 
 use crate::tabs;
@@ -45,6 +46,8 @@ pub struct Keyboard {
     pending: Cell<Option<PendingKeys>>,
     /// A view filling its tab has the keys of the one in focus, which it hides.
     lent: Cell<bool>,
+    /// The popover last opened from the window's chrome, which keeps the keys while it is open.
+    popover: Option<(WeakEntity<PopoverState>, Subscription)>,
     /// Give the view in front the keyboard whenever nothing else holds it: once a view in
     /// focus stops being drawn, the window comes forward or the workbench itself is given it.
     _settle: [Subscription; 3],
@@ -59,6 +62,7 @@ impl Keyboard {
         Self {
             pending: Cell::new(None),
             lent: Cell::new(false),
+            popover: None,
             _settle: [
                 cx.on_focus_lost(window, |bench, window, cx| bench.settle_keys(window, cx)),
                 cx.observe_window_activation(window, |bench, window, cx| {
@@ -83,6 +87,30 @@ impl Keyboard {
             focus,
         }
     }
+}
+
+/// Keeps the keys in the popover being drawn until it closes, then gives them to the view in front.
+/// Without it, a pressed row leaving the popover sends Escape to the chat underneath.
+pub(crate) fn keep_in_popover(
+    bench: &WeakEntity<Workbench>,
+    window: &mut Window,
+    cx: &mut Context<PopoverState>,
+) {
+    let popover = cx.entity();
+    let _ = bench.update(cx, |bench, cx| {
+        let kept = bench.keys.popover.as_ref();
+        if kept.is_some_and(|(kept, _)| *kept == popover) {
+            return;
+        }
+        let closed = cx.observe_in(&popover, window, |bench, popover, window, cx| {
+            let on_trigger =
+                (window.context_stack().last()).is_some_and(|context| context.contains("Popover"));
+            if !popover.read(cx).is_open() && on_trigger {
+                bench.keys.focus.focus(window, cx);
+            }
+        });
+        bench.keys.popover = Some((popover.downgrade(), closed));
+    });
 }
 
 /// A view waiting to take the keyboard, and the tab in front when it was asked for.
@@ -134,12 +162,25 @@ impl Workbench {
         self.keys(window, cx) != Keys::Held || (self.keys.lent.get() && self.panes.zoomed.is_none())
     }
 
+    /// The keys' place in the chrome's popover, while one is open.
+    pub(crate) fn popover_focus(&self, cx: &App) -> Option<FocusHandle> {
+        let popover = self.keys.popover.as_ref()?.0.upgrade()?;
+        let popover = popover.read(cx);
+        popover.is_open().then(|| popover.focus_handle(cx))
+    }
+
     /// Gives the keyboard to the view in front, its terminal or its chat's draft, when nothing
     /// with keys of its own holds it: nothing, a view no longer drawn, the workbench itself or a
     /// button of its chrome. The workbench keeps it over Settings, a palette or a question, and
     /// while a view waits to take it; Swarm and Devices take it while they cover the stage.
     pub(crate) fn settle_keys(&self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.wants_keys(window, cx) {
+            return;
+        }
+        if let Some(popover) = self.popover_focus(cx) {
+            if !popover.contains_focused(window, cx) {
+                popover.focus(window, cx);
+            }
             return;
         }
         self.keys.lent.set(false);

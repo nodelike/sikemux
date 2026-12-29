@@ -86,7 +86,7 @@ mod pills;
 mod reading;
 mod rotation;
 mod row_state;
-mod sync;
+pub(crate) mod sync;
 pub(crate) use attach::{
     agent_pill, agent_pill_of, named, named_agents, pill, site_icon, unknown_agent_pill,
     with_agent_chips, Made, Mention, SNIP_NAME,

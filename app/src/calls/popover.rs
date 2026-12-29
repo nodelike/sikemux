@@ -230,6 +230,7 @@ pub(crate) fn chip(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<Any
             let Some(bench) = this.upgrade() else {
                 return div().into_any_element();
             };
+            crate::keyboard::keep_in_popover(&this, window, cx);
             let dismiss = crate::ui::list_picker::dismiss(cx.entity());
             popover(&bench, &cards, dismiss, window, cx)
         });

@@ -546,6 +546,9 @@ pub(crate) fn stands_after(call: &PersonCall, last_row: u64) -> bool {
 }
 
 #[cfg(test)]
+mod popover_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use sikemux_view::calls::CallTab;

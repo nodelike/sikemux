@@ -486,6 +486,7 @@ pub(crate) fn button(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<i
                 let _ = told.update(cx, |bench, cx| opened_or_closed(bench, open, cx));
             })
             .content(move |_, window, cx| {
+                crate::keyboard::keep_in_popover(&this, window, cx);
                 let dismiss = ui::list_picker::dismiss(cx.entity());
                 let Some(bench) = this.upgrade() else {
                     return div().into_any_element();

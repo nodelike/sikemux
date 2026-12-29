@@ -566,7 +566,7 @@ fn rows_by_session(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use gpui_kit::{px, size, AppContext, Entity, VisualTestContext};
     use serde_json::json;
     use sikemux_view::chat::{
@@ -582,7 +582,7 @@ mod tests {
     use crate::hosts::Place;
     use crate::workbench::Workbench;
 
-    fn settle(window: &mut VisualTestContext) {
+    pub(crate) fn settle(window: &mut VisualTestContext) {
         for _ in 0..4 {
             window.update(|window, _| window.refresh());
             window.run_until_parked();
@@ -590,7 +590,7 @@ mod tests {
     }
 
     /// A window on the chat of `worker-1`, with both ends of its line to the core.
-    fn chatting(
+    pub(crate) fn chatting(
         cx: &mut gpui::TestAppContext,
     ) -> (
         Entity<Workbench>,
