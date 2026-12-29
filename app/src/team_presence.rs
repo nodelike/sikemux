@@ -205,8 +205,9 @@ fn popover_of(team: &Entity<Team>, bench: &WeakEntity<Workbench>) -> Popover {
                 }
             }
         })
-        .content(move |_, _, cx| {
+        .content(move |_, window, cx| {
             let (team, bench) = content;
+            crate::keyboard::keep_in_popover(&bench, window, cx);
             let dismiss = ui::list_picker::dismiss(cx.entity());
             list(&team, &bench, dismiss, cx)
         })

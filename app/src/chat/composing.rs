@@ -1693,6 +1693,7 @@ impl Workbench {
 
     fn chat_may_take_focus(&self, agent: &str, cx: &App) -> bool {
         if self.stage_covered(cx)
+            || self.popover_focus(cx).is_some()
             || self.overlays.take_keys()
             || self.front_asks().is_some()
             || self.waits_for_keys()

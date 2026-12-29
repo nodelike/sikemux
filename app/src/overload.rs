@@ -133,6 +133,7 @@ pub(crate) fn chip(
                 .into_any_element()
             })
             .content(move |_, window, cx| {
+                crate::keyboard::keep_in_popover(&this, window, cx);
                 let hovered = window.use_keyed_state("overload-hovered-row", cx, |_, _| None);
                 let Some(bench) = this.upgrade() else {
                     return div().into_any_element();
