@@ -968,8 +968,6 @@ fn meaningful_argument_with(args: &Map<String, Value>, exclude_input_args: bool)
         "why",
         "reason",
         "edit",
-        "tabId",
-        "tab",
     ];
     for key in PRIORITY_KEYS {
         if exclude_input_args && is_input_content_key(key) {
@@ -1175,6 +1173,9 @@ fn is_noise_key(key: &str) -> bool {
             | "blocked"
             | "updating"
             | "withdraw"
+            | "tab"
+            | "tabid"
+            | "tab_id"
     )
 }
 

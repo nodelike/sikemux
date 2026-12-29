@@ -1013,3 +1013,32 @@ fn acronym_pascal_case_keys_prose_auth_headers_and_numeric_ids_behave_accurately
         );
     }
 }
+
+#[test]
+fn bare_tab_routing_args_do_not_leak_as_cryptic_fallback_subjects() {
+    // Matches claude_rows.json transcripts[0] (`mcp__sikemux-tools__browser_screenshot` + `{"tab": 1}`).
+    let shot = row_of(
+        "mcp__sikemux-tools__browser_screenshot",
+        Some("other"),
+        json!({ "tab": 1 }),
+    );
+    assert_eq!(shot.verb.as_deref(), Some("shot"));
+    assert_eq!(shot.target, "");
+    assert_eq!(shot.activity.as_deref(), Some("shot"));
+
+    // Explicit tab-targeting tools still format `tab {tabId}` via template + alias.
+    let close = row_of(
+        "mcp__sikemux-tools__browser_close_tab",
+        Some("other"),
+        json!({ "tab": 1 }),
+    );
+    assert_eq!(close.target, "tab 1");
+
+    // `browser_screenshot` with `tabId` still uses its human-readable fallback.
+    let shot_tab_id = row_of(
+        "mcp__sikemux-tools__browser_screenshot",
+        Some("other"),
+        json!({ "tabId": "tab-1" }),
+    );
+    assert_eq!(shot_tab_id.target, "the page");
+}
