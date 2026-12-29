@@ -166,6 +166,7 @@ impl Chat {
         match news {
             ChatNews::Attached(attachment) | ChatNews::Arrived(attachment) => {
                 self.move_failed = false;
+                self.clear_transient_refusal();
                 if let Some(next) = self.attached(agent, attachment, cx) {
                     ask(self, next);
                 }
@@ -175,6 +176,7 @@ impl Chat {
                 self.stopped(cx);
             }
             ChatNews::Taken(attachment) => {
+                self.clear_transient_refusal();
                 if let Some(composing) = self.composer.as_mut() {
                     if matches!(composing.stage, ComposeStage::Sent(_)) {
                         composing.stage = ComposeStage::Writing;
@@ -238,13 +240,25 @@ impl Chat {
             ChatNews::Found { .. } => {}
             ChatNews::Detail { tool, detail } => self.detail(tool, detail, cx),
             ChatNews::LeftOut { message, parts } => self.left_out(message, parts, cx),
-            ChatNews::Replied { request, error } => self.replied(&request, error),
-            ChatNews::TaskStopped { task, error } => self.task_stopped(&task, error),
+            ChatNews::Replied {
+                request,
+                error,
+                transient,
+            } => self.replied(&request, error, transient),
+            ChatNews::TaskStopped {
+                task,
+                error,
+                transient,
+            } => self.task_stopped(&task, error, transient),
             ChatNews::MoveFailed { error } => self.move_failed(error),
             ChatNews::ModeSettled { .. } => {}
-            ChatNews::Refused { error, text } => {
+            ChatNews::Refused {
+                error,
+                text,
+                transient,
+            } => {
                 if let Some(composing) = self.composer.as_mut() {
-                    composing.refusal = Some(error.into());
+                    composing.set_refusal(error, transient);
                     let held = match std::mem::take(&mut composing.stage) {
                         ComposeStage::Sent(sent) if sent.content.text().trim() == text => {
                             Some(sent)
@@ -785,6 +799,7 @@ pub(crate) mod tests {
                 ChatNews::Refused {
                     error: "The chat is not running".into(),
                     text: "ping worker".into(),
+                    transient: false,
                 },
             ))
             .expect("send refused");
@@ -839,6 +854,125 @@ pub(crate) mod tests {
             saw_prompt_attach,
             "expected ChatAsk::Prompt with attach: true after AttachFailed"
         );
+    }
+
+    #[gpui::test]
+    fn transient_disconnect_refusal_clears_on_reconnect_while_core_refusal_persists(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (bench, updates, _asked, window) = chatting(cx);
+
+        updates
+            .send(Update::Connected("test".into()))
+            .expect("connected");
+        settle(window);
+
+        // 1. A transport disconnect refusal surfaces above the composer and clears once core reconnects.
+        updates
+            .send(Update::Chat(
+                "worker-1".into(),
+                ChatNews::Refused {
+                    error: "the connection to the Sikemux core closed".into(),
+                    text: "retry me".into(),
+                    transient: true,
+                },
+            ))
+            .expect("send transient refusal");
+        settle(window);
+
+        window.update(|_, cx| {
+            let composing = bench.read(cx).composing("worker-1").expect("composer");
+            assert_eq!(
+                composing.refusal.as_deref(),
+                Some("the connection to the Sikemux core closed")
+            );
+            assert!(composing.refusal_transient);
+            assert_eq!(composing.draft.read(cx).value().as_ref(), "retry me");
+        });
+
+        updates
+            .send(Update::Connected("test".into()))
+            .expect("reconnected");
+        settle(window);
+
+        window.update(|_, cx| {
+            let composing = bench.read(cx).composing("worker-1").expect("composer");
+            assert_eq!(composing.refusal.as_deref(), None);
+            assert!(!composing.refusal_transient);
+        });
+
+        // 2. A transient refusal from TaskStopped also clears when ChatNews::Attached arrives.
+        updates
+            .send(Update::Chat(
+                "worker-1".into(),
+                ChatNews::TaskStopped {
+                    task: "task-1".into(),
+                    error: Some("the connection to the Sikemux core closed".into()),
+                    transient: true,
+                },
+            ))
+            .expect("send transient task stop error");
+        settle(window);
+
+        window.update(|_, cx| {
+            let composing = bench.read(cx).composing("worker-1").expect("composer");
+            assert_eq!(
+                composing.refusal.as_deref(),
+                Some("the connection to the Sikemux core closed")
+            );
+        });
+
+        updates
+            .send(Update::Chat(
+                "worker-1".into(),
+                ChatNews::Attached(ChatAttached::from_wire(ChatAttachment::Live {
+                    view: json!({
+                        "head": ChatHead::default(),
+                        "rows": [],
+                        "subagents": {},
+                        "olderBefore": null,
+                    }),
+                    mark: ChatMark {
+                        feed: "f1".into(),
+                        seq: 2,
+                    },
+                })),
+            ))
+            .expect("send attached");
+        settle(window);
+
+        window.update(|_, cx| {
+            let composing = bench.read(cx).composing("worker-1").expect("composer");
+            assert_eq!(composing.refusal.as_deref(), None);
+            assert!(!composing.refusal_transient);
+        });
+
+        // 3. A non-transient refusal from core persists across reconnect so the person still sees why it failed.
+        updates
+            .send(Update::Chat(
+                "worker-1".into(),
+                ChatNews::Refused {
+                    error: "The chat is not running".into(),
+                    text: "ping".into(),
+                    transient: false,
+                },
+            ))
+            .expect("send permanent refusal");
+        settle(window);
+
+        updates
+            .send(Update::Connected("test".into()))
+            .expect("reconnected again");
+        settle(window);
+
+        window.update(|_, cx| {
+            let composing = bench.read(cx).composing("worker-1").expect("composer");
+            assert_eq!(
+                composing.refusal.as_deref(),
+                Some("The chat is not running")
+            );
+            assert!(!composing.refusal_transient);
+        });
     }
 
     /// Row `at` of one long running turn, whose work is thoughts but for a line the agent wrote

@@ -288,11 +288,15 @@ pub(super) async fn run(
                 }
             }
             Request::TerminalText(ask::TerminalText { id, range }) => {
-                let result = match session_or_missing(&core, id) {
-                    Ok(target) => blocking(move || Ok(session::text(&target, range))).await,
-                    Err(error) => Err(error),
-                };
-                client.answer::<ask::TerminalText>(request_id, result);
+                match session_or_missing(&core, id) {
+                    Ok(target) => {
+                        sikemux_base::runtime::spawn_task(async move {
+                            let result = blocking(move || Ok(session::text(&target, range))).await;
+                            client.answer::<ask::TerminalText>(request_id, result);
+                        });
+                    }
+                    Err(error) => client.respond(request_id, Err(error)),
+                }
             }
             Request::TerminalFind(ask::TerminalFind {
                 id,
@@ -598,8 +602,10 @@ pub(super) async fn run(
                 });
             }
             Request::BackdropImage => {
-                let data_url = core.workspaces().backdrop_image();
-                client.answer::<ask::BackdropImage>(request_id, Ok(data_url));
+                sikemux_base::runtime::spawn_task(async move {
+                    let result = blocking(move || Ok(core.workspaces().backdrop_image())).await;
+                    client.answer::<ask::BackdropImage>(request_id, result);
+                });
             }
             Request::PublishOnScreen(ask::PublishOnScreen { agent_ids, focused }) => {
                 core.seen().window_in_front(client.id, focused);
@@ -650,12 +656,11 @@ pub(super) async fn run(
                 client.watches_view.store(true, Ordering::Release);
                 core.view_watched();
                 client.answer::<ask::WatchView>(request_id, Ok(()));
-                let _ = sikemux_process::lanes::run(
+                sikemux_process::lanes::spawn(
                     sikemux_process::lanes::Lane::View,
                     "requests.watch_view",
                     move || core.send_device_view(&client),
-                )
-                .await;
+                );
             }
             Request::Host => {
                 sikemux_base::runtime::spawn_task(async move {

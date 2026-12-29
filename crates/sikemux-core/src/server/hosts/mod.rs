@@ -1584,11 +1584,18 @@ fn not_linked(core: &Core, host: &str) -> CoreError {
 
 impl crate::server::part::Part for Hosts {
     fn start(&self, core: &Arc<Core>) -> Vec<tokio::task::JoinHandle<()>> {
-        use crate::server::part::on_wake;
+        use crate::server::part::{on_wake, on_wake_debounced_on_lane};
         vec![
             on_wake(core, |core| &core.hosts().wake, settle),
             on_wake(core, |core| &core.hosts().relink, account::relink),
-            on_wake(core, |core| &core.hosts().copies.wake, copies::share),
+            on_wake_debounced_on_lane(
+                core,
+                |core| &core.hosts().copies.wake,
+                Duration::from_millis(500),
+                sikemux_process::lanes::Lane::Git,
+                "hosts.copies.share",
+                copies::share,
+            ),
             on_wake(core, |core| &core.hosts().rows, route::tell_rows_soon),
             sikemux_base::runtime::spawn_task(machine::refresh_loop(core.clone())),
             sikemux_base::runtime::spawn_task(mirror::gc_loop(core.clone())),

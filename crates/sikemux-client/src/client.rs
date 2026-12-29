@@ -16,11 +16,11 @@ use crate::local::Split;
 
 use sikemux_wire::protocol::{
     ask, ask::Ask, compress_frame, decode_grid, decode_lines, decode_snapshot, device_view_json,
-    encode_control, encode_input, read_frame, read_frame_with, AllowedDevice, BuildIdentity,
+    encode_control, encode_input, fits, read_frame, read_frame_with, AllowedDevice, BuildIdentity,
     CallId, ChatAttachment, ChatLaunch, ChatStart, ClientMessage, DeviceAccess, ErrorKind, Event,
     FrameCompression, FrameKind, LaunchIdentity, RemoteStatus, Request, RequestId, Response,
-    ServerMessage, SessionId, SpawnTarget, StreamId, WindowAnswer, WindowCall, MAX_FRAME_BYTES,
-    OLDEST_PROTOCOL_VERSION, PROTOCOL, PROTOCOL_VERSION,
+    ServerMessage, SessionId, SpawnTarget, StreamId, WindowAnswer, WindowCall,
+    MAX_ATTACHMENT_BYTES, MAX_FRAME_BYTES, OLDEST_PROTOCOL_VERSION, PROTOCOL, PROTOCOL_VERSION,
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -394,6 +394,11 @@ impl CoreClient {
         frame: Vec<u8>,
         waiter: Waiter,
     ) -> Result<(), ClientError> {
+        if !fits(&frame) {
+            return Err(ClientError::Core(
+                "this request is larger than a connection to the core carries".into(),
+            ));
+        }
         {
             let mut pending = self.pending.lock().map_err(|_| ClientError::Disconnected)?;
             pending
@@ -661,6 +666,12 @@ impl CoreClient {
         bytes: &[u8],
     ) -> Result<PathBuf, ClientError> {
         use base64::Engine;
+        if bytes.len() > MAX_ATTACHMENT_BYTES {
+            return Err(ClientError::Core(format!(
+                "files up to {} MB can be attached",
+                MAX_ATTACHMENT_BYTES / (1024 * 1024)
+            )));
+        }
         self.ask(ask::AttachFile {
             agent_id,
             name,
@@ -904,5 +915,63 @@ fn dispatch(frame: sikemux_wire::protocol::Frame, pending: &Pending, sink: &dyn 
             }
         }
         FrameKind::Input | FrameKind::Frozen => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn connected_dummy_client() -> (CoreClient, mpsc::UnboundedReceiver<Vec<u8>>) {
+        let (outgoing, rx) = mpsc::unbounded_channel();
+        let client = CoreClient {
+            hello: CoreHello {
+                pid: 1,
+                version: PROTOCOL_VERSION,
+                build: BuildIdentity::default(),
+                compression: FrameCompression::None,
+            },
+            outgoing,
+            pending: Arc::new(Mutex::new(Some(HashMap::new()))),
+            next_request: AtomicU64::new(1),
+            reader: tokio::spawn(std::future::pending()),
+        };
+        (client, rx)
+    }
+
+    #[tokio::test]
+    async fn attach_file_rejects_oversized_payload_without_sending_frame() {
+        let (client, mut rx) = connected_dummy_client();
+        let huge = vec![0u8; MAX_ATTACHMENT_BYTES + 1];
+        let error = client
+            .attach_file(
+                "agent-1".into(),
+                "huge.png".into(),
+                "image/png".into(),
+                &huge,
+            )
+            .await
+            .expect_err("oversized attachment must fail locally");
+        assert!(
+            matches!(error, ClientError::Core(_)),
+            "unexpected: {error:?}"
+        );
+        assert!(rx.try_recv().is_err(), "no frame should be sent");
+        assert!(client.is_connected());
+    }
+
+    #[tokio::test]
+    async fn queue_rejects_oversized_frame_without_closing_client() {
+        let (client, mut rx) = connected_dummy_client();
+        let huge_frame = vec![0u8; MAX_FRAME_BYTES + 6];
+        let error = client
+            .queue(1, huge_frame, Waiter::Parsed(Box::new(|_| {})))
+            .expect_err("oversized frame must fail locally");
+        assert!(
+            matches!(error, ClientError::Core(_)),
+            "unexpected: {error:?}"
+        );
+        assert!(rx.try_recv().is_err(), "no frame should be sent");
+        assert!(client.is_connected());
     }
 }

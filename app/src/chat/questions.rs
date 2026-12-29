@@ -28,10 +28,15 @@ impl Answers {
         }
     }
 
-    fn send(self, target: &Target) -> Pin<Box<dyn Future<Output = Result<(), String>>>> {
+    fn send(
+        self,
+        target: &Target,
+    ) -> Pin<Box<dyn Future<Output = Result<(), crate::core::CallError>>>> {
         match self {
-            Answers::One(answer) => Box::pin(target.request_typed::<call::AnswerQuestion>(answer)),
-            Answers::All(all) => Box::pin(target.request_typed::<call::AnswerQuestions>(all)),
+            Answers::One(answer) => {
+                Box::pin(target.try_request_typed::<call::AnswerQuestion>(answer))
+            }
+            Answers::All(all) => Box::pin(target.try_request_typed::<call::AnswerQuestions>(all)),
         }
     }
 }
@@ -628,7 +633,7 @@ pub(crate) fn radio(on: bool, t: &Tokens) -> AnyElement {
 /// The questions the agent put to the person, answered from its chat.
 impl Chat {
     /// The core took the answers to `ids`, or says why not, leaving them picked for another go.
-    pub(super) fn took_answers(&mut self, ids: &[String], error: Option<String>) {
+    pub(super) fn took_answers(&mut self, ids: &[String], error: Option<crate::core::CallError>) {
         for id in ids {
             self.answering.remove(id);
         }
@@ -639,7 +644,8 @@ impl Chat {
             }
             self.cursor = None;
         }
-        self.failed(error);
+        let transient = error.as_ref().is_some_and(|error| error.gone);
+        self.failed(error.map(String::from), transient);
     }
 
     /// Answers on their way to the core keep the questions from being answered again.
@@ -916,7 +922,7 @@ impl Workbench {
         if let Some(chat) = self.chats.open.get_mut(agent) {
             chat.answering.extend(ids.iter().cloned());
             if let Some(composing) = chat.composer.as_mut() {
-                composing.refusal = None;
+                composing.clear_refusal();
             }
         }
         let mut removed_this = Vec::new();

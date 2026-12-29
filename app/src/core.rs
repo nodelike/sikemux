@@ -171,10 +171,19 @@ async fn run(
                 }
                 let client = Arc::new(client);
                 let _ = updates.send(Update::Connected(client.hello().build.version.clone()));
-                if let Err(error) = client.ask(ask::WatchView).await {
-                    if !expected_disconnect(&handing_over, &stopping) {
-                        let _ = updates.send(Update::Lost(error.to_string()));
-                    }
+                {
+                    let client = client.clone();
+                    let handing_over = handing_over.clone();
+                    let stopping = stopping.clone();
+                    let updates = updates.clone();
+                    sikemux_base::runtime::spawn_task(async move {
+                        if let Err(error) = client.ask(ask::WatchView).await {
+                            if !expected_disconnect(&handing_over, &stopping) {
+                                eprintln!("sikemux: WatchView failed: {error}");
+                                let _ = updates.send(Update::Lost(error.to_string()));
+                            }
+                        }
+                    });
                 }
                 let mut remote_on: Option<bool> = None;
                 let (remote_init_tx, remote_init_rx) =
@@ -753,6 +762,10 @@ async fn run(
                     continue;
                 }
                 if !crate::updates::is_restarting() {
+                    eprintln!(
+                        "sikemux: the core closed the connection after {}s",
+                        connected.elapsed().as_secs()
+                    );
                     let _ = updates.send(Update::Lost("the core closed the connection".into()));
                     if connected.elapsed() >= HELD {
                         reconnect.reset();
@@ -1112,8 +1125,16 @@ mod tests {
         let mut attach_failed = Vec::new();
         while let Ok(update) = updates_rx.try_recv() {
             match update {
-                Update::Chat(agent, ChatNews::Refused { error, text }) => {
+                Update::Chat(
+                    agent,
+                    ChatNews::Refused {
+                        error,
+                        text,
+                        transient,
+                    },
+                ) => {
                     assert!(!error.is_empty());
+                    assert!(transient);
                     refused.push((agent, text));
                 }
                 Update::Chat(agent, ChatNews::AttachFailed) => attach_failed.push(agent),

@@ -244,7 +244,6 @@ pub(crate) struct ForHost {
 }
 
 pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, String> {
-    let _one_at_a_time = core.harness().spawning.one_at_a_time();
     if let Some(reason) = crate::server::yolo_policy::refuses_agent(core, &plan.cwd, &plan.provider)
     {
         return Err(reason);
@@ -264,6 +263,17 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
         None if !has_local_project => Some(PermissionMode::WorkspaceWrite),
         None => None,
     };
+    let dynamic_tail = plan.dynamic_tail.or_else(|| {
+        super::context::compute_spawn_context_sync(
+            core,
+            &project,
+            &plan.agent_id,
+            plan.title.as_deref().unwrap_or(""),
+            &plan.prompt,
+        )
+        .dynamic_tail
+    });
+    let one_at_a_time = core.harness().spawning.one_at_a_time();
     let lead = Lead {
         provider: String::new(),
         launch: None,
@@ -296,16 +306,6 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
     );
     launch.permission_mode = clamped_mode;
     let clamp_notice = clamp_notice(clamped_mode, clamp_reason.as_deref());
-    let dynamic_tail = plan.dynamic_tail.or_else(|| {
-        super::context::compute_spawn_context_sync(
-            core,
-            &project,
-            &plan.agent_id,
-            plan.title.as_deref().unwrap_or(""),
-            &plan.prompt,
-        )
-        .dynamic_tail
-    });
     let named = core.names().adopt(
         Adopted {
             agent_id: &plan.agent_id,
@@ -326,6 +326,7 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
             error.to_string()
         },
     )?;
+    drop(one_at_a_time);
     if let Some(title) = plan.title {
         chat.feed.set_title(&title);
         super::super::workspace::retitle(core, &plan.agent_id, Some(title), false);
@@ -418,7 +419,6 @@ pub(super) fn start(
     if repo.is_some() && resume.is_some() {
         return Err("resume reopens a session where it ran; leave repo out".into());
     }
-    let _one_at_a_time = core.harness().spawning.one_at_a_time();
     if let Some((agent_id, name)) =
         resume.and_then(|saved| saved::open_now(core, &saved.cli, &saved.session_id))
     {
@@ -453,6 +453,12 @@ pub(super) fn start(
     } else {
         (Unclaimed(None), target_repo)
     };
+    let one_at_a_time = core.harness().spawning.one_at_a_time();
+    if let Some((agent_id, name)) =
+        resume.and_then(|saved| saved::open_now(core, &saved.cli, &saved.session_id))
+    {
+        return Ok(Opened::AlreadyOpen(agent_id, name));
+    }
     let helper = core.workspaces().helper().filter(|helper| {
         resume.is_none()
             && resolved_role.is_none()
@@ -566,6 +572,7 @@ pub(super) fn start(
             core.names().forget(&agent_id);
             error.to_string()
         })?;
+    drop(one_at_a_time);
     if let Some(tree) = &checkout.0 {
         let owner_project_id = project_info
             .as_ref()

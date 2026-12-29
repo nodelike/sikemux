@@ -70,6 +70,13 @@ impl Wake {
             *due = None;
         }
     }
+    async fn drain_pending(&self) {
+        tokio::select! {
+            biased;
+            () = self.notify.notified() => {}
+            () = std::future::ready(()) => {}
+        }
+    }
 }
 
 /// Runs `work` each time the wake `of` the core is woken, for as long as the
@@ -78,6 +85,27 @@ pub async fn serve(core: Arc<Core>, of: fn(&Core) -> &Wake, work: fn(&Arc<Core>)
     loop {
         of(&core).woken().await;
         work(&core);
+    }
+}
+
+/// Coalesces bursts of wakes for `debounce`, then runs blocking `work` on `lane`
+/// off the Tokio async executor.
+pub async fn serve_debounced_on_lane(
+    core: Arc<Core>,
+    of: fn(&Core) -> &Wake,
+    debounce: Duration,
+    lane: sikemux_process::lanes::Lane,
+    tag: &'static str,
+    work: fn(&Arc<Core>),
+) {
+    loop {
+        of(&core).woken().await;
+        if !debounce.is_zero() {
+            tokio::time::sleep(debounce).await;
+        }
+        of(&core).drain_pending().await;
+        let owner = core.clone();
+        let _ = sikemux_process::lanes::run(lane, tag, move || work(&owner)).await;
     }
 }
 

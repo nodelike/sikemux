@@ -125,6 +125,17 @@ impl Workbench {
         crate::updates::check_stale_window(self, cx);
         self.desk_news.sent = None;
         self.desks_moved(cx);
+        let mut cleared_composers = Vec::new();
+        for (agent, chat) in self.chats.open.iter_mut() {
+            if chat.target.place() == &Place::This && chat.clear_transient_refusal() {
+                cleared_composers.push(agent.clone());
+            }
+        }
+        for (owner, composing) in self.chats.replies.iter_mut() {
+            if composing.clear_transient_refusal() {
+                cleared_composers.push(owner.clone());
+            }
+        }
         for (agent, chat) in self.chats.open.iter().filter(|(_, chat)| !chat.resting) {
             self.ask_chat(ChatAsk::Attach {
                 agent: agent.clone(),
@@ -143,6 +154,9 @@ impl Workbench {
             crate::agents::setup::read(self, cx);
         }
         self.read_voice_config(cx);
+        for owner in cleared_composers {
+            self.redraw_composer(&owner, cx);
+        }
         self.redraw_all(cx);
     }
 
@@ -169,16 +183,25 @@ impl Workbench {
                     feed.reached = true;
                     feed.away_since = None;
                     let place = Place::Account(host.clone());
+                    let mut cleared_composers = Vec::new();
                     for (agent, chat) in self
                         .chats
                         .open
-                        .iter()
-                        .filter(|(_, chat)| !chat.resting && chat.target.place() == &place)
+                        .iter_mut()
+                        .filter(|(_, chat)| chat.target.place() == &place)
                     {
-                        chat.target.ask(crate::core::Ask::Chat(ChatAsk::Attach {
-                            agent: agent.clone(),
-                            since: chat.resume_mark(),
-                        }));
+                        if chat.clear_transient_refusal() {
+                            cleared_composers.push(agent.clone());
+                        }
+                        if !chat.resting {
+                            chat.target.ask(crate::core::Ask::Chat(ChatAsk::Attach {
+                                agent: agent.clone(),
+                                since: chat.resume_mark(),
+                            }));
+                        }
+                    }
+                    for agent in cleared_composers {
+                        self.redraw_composer(&agent, cx);
                     }
                     self.pages_moved(&place, None, cx);
                     self.pages_moved(&Place::This, None, cx);

@@ -755,11 +755,11 @@ impl Chat {
         self.transcript.read(cx).list().remeasure();
     }
 
-    fn replied(&mut self, request: &str, error: Option<String>) {
+    fn replied(&mut self, request: &str, error: Option<String>, transient: bool) {
         if self.replying.as_deref() == Some(request) {
             self.replying = None;
         }
-        self.failed(error);
+        self.failed(error, transient);
     }
 
     pub fn can_rest(&self) -> bool {
@@ -773,16 +773,27 @@ impl Chat {
                 .is_none_or(|composing| !composing.stage.waits())
     }
 
-    fn task_stopped(&mut self, task: &str, error: Option<String>) {
+    fn task_stopped(&mut self, task: &str, error: Option<String>, transient: bool) {
         self.stopping.remove(task);
-        self.failed(error);
+        self.failed(error, transient);
     }
 
-    fn failed(&mut self, error: Option<String>) {
+    fn failed(&mut self, error: Option<String>, transient: bool) {
         if let (Some(error), Some(composing)) = (error, self.composer.as_mut()) {
-            composing.refusal = Some(error.into());
+            composing.set_refusal(error, transient);
         }
         self.head_moved = true;
+    }
+
+    pub(crate) fn clear_transient_refusal(&mut self) -> bool {
+        let cleared = self
+            .composer
+            .as_mut()
+            .is_some_and(Composing::clear_transient_refusal);
+        if cleared {
+            self.head_moved = true;
+        }
+        cleared
     }
 
     fn forget_choices(&mut self) {

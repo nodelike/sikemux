@@ -244,7 +244,8 @@ pub(super) async fn switch_mode(
             ),
         )
         .await
-        .err(),
+        .err()
+        .map(String::from),
         Err(error) => {
             eprintln!("sikemux: the core refused to switch the mode of: {error}");
             Some(error.to_string())
@@ -379,7 +380,12 @@ pub(super) async fn chat(
                     .await;
             if let Err(error) = changed {
                 eprintln!("sikemux: the core did not move chat {agent}: {error}");
-                (agent, ChatNews::MoveFailed { error })
+                (
+                    agent,
+                    ChatNews::MoveFailed {
+                        error: error.message,
+                    },
+                )
             } else {
                 match restarted(client, agent, true).await {
                     Ok(news) => news,
@@ -483,13 +489,17 @@ pub(super) async fn chat(
                     (agent, ChatNews::Taken(None))
                 }
             },
-            Err(error) => (
-                agent,
-                ChatNews::Refused {
-                    error: error.to_string(),
-                    text,
-                },
-            ),
+            Err(error) => {
+                let error = CallError::from(error);
+                (
+                    agent,
+                    ChatNews::Refused {
+                        error: error.message,
+                        text,
+                        transient: error.gone,
+                    },
+                )
+            }
         },
         ChatAsk::Steer {
             agent,
@@ -519,7 +529,14 @@ pub(super) async fn chat(
                         (agent, ChatNews::Taken(None))
                     }
                 },
-                Err(error) => (agent, ChatNews::Refused { error, text }),
+                Err(error) => (
+                    agent,
+                    ChatNews::Refused {
+                        error: error.message,
+                        text,
+                        transient: error.gone,
+                    },
+                ),
             }
         }
         ChatAsk::Keep {
@@ -553,13 +570,17 @@ pub(super) async fn chat(
             .await
         {
             Ok(()) => return,
-            Err(error) => (
-                agent,
-                ChatNews::Refused {
-                    error: error.to_string(),
-                    text,
-                },
-            ),
+            Err(error) => {
+                let error = CallError::from(error);
+                (
+                    agent,
+                    ChatNews::Refused {
+                        error: error.message,
+                        text,
+                        transient: error.gone,
+                    },
+                )
+            }
         },
         ChatAsk::Cancel { agent } => {
             return report("stop", client.ask(ask::AcpCancel { agent_id: agent }).await)
@@ -579,9 +600,16 @@ pub(super) async fn chat(
             let error = replied
                 .err()
                 .map(CallError::from)
-                .filter(|error| error.kind != Some(ErrorKind::NotPending))
-                .map(String::from);
-            (agent, ChatNews::Replied { request, error })
+                .filter(|error| error.kind != Some(ErrorKind::NotPending));
+            let transient = error.as_ref().is_some_and(|error| error.gone);
+            (
+                agent,
+                ChatNews::Replied {
+                    request,
+                    error: error.map(String::from),
+                    transient,
+                },
+            )
         }
         ChatAsk::Config {
             agent,
@@ -607,8 +635,16 @@ pub(super) async fn chat(
                     task_id: task.clone(),
                 })
                 .await;
-            let error = stopped.err().map(|error| error.to_string());
-            (agent, ChatNews::TaskStopped { task, error })
+            let error = stopped.err().map(CallError::from);
+            let transient = error.as_ref().is_some_and(|error| error.gone);
+            (
+                agent,
+                ChatNews::TaskStopped {
+                    task,
+                    error: error.map(String::from),
+                    transient,
+                },
+            )
         }
         ChatAsk::Detail { agent, tool } => {
             let asked = ToolDetailParams {
@@ -661,11 +697,25 @@ pub(super) fn refuse_chat_ask(
 ) {
     match ask {
         ChatAsk::Prompt { agent, text, .. } | ChatAsk::Edit { agent, text, .. } => {
-            let _ = updates.send(Update::Chat(agent, ChatNews::Refused { error, text }));
+            let _ = updates.send(Update::Chat(
+                agent,
+                ChatNews::Refused {
+                    error,
+                    text,
+                    transient: true,
+                },
+            ));
         }
         ChatAsk::Steer { agent, message, .. } => {
             let text = message.map(|message| message.text).unwrap_or_default();
-            let _ = updates.send(Update::Chat(agent, ChatNews::Refused { error, text }));
+            let _ = updates.send(Update::Chat(
+                agent,
+                ChatNews::Refused {
+                    error,
+                    text,
+                    transient: true,
+                },
+            ));
         }
         ChatAsk::Attach { agent, .. } => {
             let _ = updates.send(Update::Chat(agent, ChatNews::AttachFailed));
@@ -700,18 +750,23 @@ fn page_of(page: Value) -> Option<ChatPage> {
         .ok()
 }
 
-async fn called<C: Call>(client: &CoreClient, params: C::Params) -> Result<C::Answer, String>
+async fn called<C: Call>(client: &CoreClient, params: C::Params) -> Result<C::Answer, CallError>
 where
     C::Params: Serialize,
     C::Answer: DeserializeOwned,
 {
-    let params = serde_json::to_value(params).map_err(|error| error.to_string())?;
+    let params =
+        serde_json::to_value(params).map_err(|error| CallError::from(error.to_string()))?;
     let answer = client
         .call(C::METHOD, params)
         .await
-        .map_err(|error| error.to_string())?;
-    serde_json::from_value(answer)
-        .map_err(|error| format!("the core's answer to {} did not read: {error}", C::METHOD))
+        .map_err(CallError::from)?;
+    serde_json::from_value(answer).map_err(|error| {
+        CallError::from(format!(
+            "the core's answer to {} did not read: {error}",
+            C::METHOD
+        ))
+    })
 }
 
 async fn restarted(
@@ -730,7 +785,7 @@ async fn restarted(
     .await;
     if let Err(error) = started {
         eprintln!("sikemux: the core did not start chat {agent} again: {error}");
-        return Err((agent, error));
+        return Err((agent, error.message));
     }
     match attach(client, &agent, None).await {
         Ok(attachment) => Ok((agent, ChatNews::Attached(attachment))),

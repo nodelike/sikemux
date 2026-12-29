@@ -647,7 +647,7 @@ impl DeviceViewCore for Core {
             out
         };
         for (client, frame) in to_send {
-            client.send(frame);
+            client.send_device_view(frame);
         }
         (moving, next_remote_due)
     }
@@ -682,7 +682,7 @@ impl DeviceViewCore for Core {
             last.remote_sent_at.insert(client.id, Instant::now());
             last.remote_last_frame.insert(client.id, frame.clone());
         }
-        client.send(frame);
+        client.send_device_view(frame);
     }
 }
 

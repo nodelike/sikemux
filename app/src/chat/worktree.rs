@@ -96,7 +96,7 @@ impl Workbench {
             step: t!("Creating worktree").into(),
             sends: false,
         };
-        composing.refusal = None;
+        composing.clear_refusal();
         let made = (self.chat_target(agent)).request_typed::<call::CreateAgentWorktree>(
             AgentWorktreeParams {
                 agent_id: agent.to_owned(),
@@ -144,7 +144,7 @@ impl Workbench {
         match refused {
             Some(refused) => {
                 composing.stage = ComposeStage::Writing;
-                composing.refusal = Some(refused.into());
+                composing.set_refusal(refused, false);
             }
             None => {
                 composing.stage = ComposeStage::Worktree {

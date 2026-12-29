@@ -123,6 +123,8 @@ pub struct Composing {
     pub tracked_context: HashMap<String, ChatContext>,
     /// Why the core turned down the last message, until the next is sent.
     pub refusal: Option<SharedString>,
+    /// Whether `refusal` came from a transport disconnect and should clear on reconnect.
+    pub refusal_transient: bool,
     /// Where a stash operation on this composer stands: idle, saving in flight, or just stashed
     /// with its snapshot so Undo can put it back immediately.
     pub stash: StashState,
@@ -223,6 +225,25 @@ impl Composing {
     /// Whether nothing is written and no file is going.
     pub fn is_empty(&self, cx: &App) -> bool {
         self.draft.read(cx).value().is_empty() && self.attachments.is_empty()
+    }
+
+    pub fn set_refusal(&mut self, error: impl Into<SharedString>, transient: bool) {
+        self.refusal = Some(error.into());
+        self.refusal_transient = transient;
+    }
+
+    pub fn clear_refusal(&mut self) {
+        self.refusal = None;
+        self.refusal_transient = false;
+    }
+
+    pub fn clear_transient_refusal(&mut self) -> bool {
+        if self.refusal_transient && self.refusal.is_some() {
+            self.refusal = None;
+            self.refusal_transient = false;
+            return true;
+        }
+        false
     }
 }
 
@@ -1317,7 +1338,7 @@ impl Chat {
         open: &[&Question],
     ) -> Option<Answering> {
         if let Some(composing) = self.composer.as_mut() {
-            composing.refusal = None;
+            composing.clear_refusal();
             composing.attachments.clear();
             composing.context.clear();
             composing.tracked_context.clear();
@@ -1517,6 +1538,7 @@ impl Workbench {
             tracked: None,
             tracked_context: HashMap::new(),
             refusal: None,
+            refusal_transient: false,
             stash: StashState::Idle,
             stage: ComposeStage::Writing,
             synced: Default::default(),
@@ -1852,7 +1874,7 @@ impl Workbench {
                 .get_mut(agent)
                 .and_then(|chat| chat.composer.as_mut())
             {
-                composing.refusal = Some(refused.into());
+                composing.set_refusal(refused, false);
             }
             self.redraw_composer(agent, cx);
             self.parts.redraw(&self.parts.stage, cx);

@@ -134,14 +134,17 @@ pub enum ChatNews {
     Refused {
         error: String,
         text: String,
+        transient: bool,
     },
     Replied {
         request: String,
         error: Option<String>,
+        transient: bool,
     },
     TaskStopped {
         task: String,
         error: Option<String>,
+        transient: bool,
     },
     MoveFailed {
         error: String,

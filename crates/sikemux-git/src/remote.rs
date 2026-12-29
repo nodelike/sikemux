@@ -1,4 +1,6 @@
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use super::{default_remote, git_ok, open_repo, run_blocking};
@@ -237,13 +239,37 @@ pub fn fast_repo_default_branch(repo_path: &Path) -> Option<String> {
 /// The earliest root commit of the repository at `path`, shared across clones regardless of
 /// remote URL spelling.
 pub fn root_commit(path: &str) -> Option<String> {
-    git_ok(path, &["rev-list", "--max-parents=0", "HEAD"])
+    let repo = git2::Repository::discover(path).ok()?;
+    let head_commit = repo.head().ok()?.peel_to_commit().ok()?;
+    if head_commit.parent_count() == 0 {
+        return Some(head_commit.id().to_string());
+    }
+    let common_dir = repo.commondir().to_path_buf();
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, git2::Oid>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(known) = cache.lock() {
+        if let Some(&oid) = known.get(&common_dir) {
+            if repo.find_commit(oid).is_ok() {
+                return Some(oid.to_string());
+            }
+        }
+    }
+    let root = git_ok(path, &["rev-list", "--max-parents=0", "HEAD"])
         .ok()?
         .lines()
         .map(str::trim)
         .filter(|root| !root.is_empty())
         .min()
-        .map(str::to_owned)
+        .map(str::to_owned)?;
+    if let Ok(oid) = git2::Oid::from_str(&root) {
+        if let Ok(mut known) = cache.lock() {
+            if known.len() >= 1024 {
+                known.clear();
+            }
+            known.insert(common_dir, oid);
+        }
+    }
+    Some(root)
 }
 
 pub const MAX_CHILD_REPOS: usize = 20;
@@ -462,5 +488,75 @@ mod tests {
             super::normalized_remote("git@ssh.bitbucket.org:team/repo.git"),
             super::normalized_remote("git@bitbucket.org:team/repo.git"),
         );
+    }
+
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let out = sikemux_process::user_environment::command("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn root_commit_handles_non_git_single_multi_and_replaced_repos() {
+        let root = std::env::temp_dir().join(format!(
+            "sikemux-root-commit-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path_str = root.to_string_lossy().into_owned();
+
+        assert_eq!(super::root_commit(&path_str), None);
+
+        git(&root, &["init", "-q"]);
+        assert_eq!(super::root_commit(&path_str), None);
+
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        git(&root, &["add", "a.txt"]);
+        git(&root, &["commit", "-q", "-m", "first"]);
+        let first = super::root_commit(&path_str).expect("single commit root");
+
+        std::fs::write(root.join("b.txt"), "two\n").unwrap();
+        git(&root, &["add", "b.txt"]);
+        git(&root, &["commit", "-q", "-m", "second"]);
+        assert_eq!(
+            super::root_commit(&path_str).as_deref(),
+            Some(first.as_str())
+        );
+        // Second call hits the validated cache.
+        assert_eq!(
+            super::root_commit(&path_str).as_deref(),
+            Some(first.as_str())
+        );
+
+        // Replacing the directory with a brand-new repo invalidates the cached OID.
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        std::fs::write(root.join("c.txt"), "brand new\n").unwrap();
+        git(&root, &["add", "c.txt"]);
+        git(&root, &["commit", "-q", "-m", "fresh root"]);
+        std::fs::write(root.join("d.txt"), "second\n").unwrap();
+        git(&root, &["add", "d.txt"]);
+        git(&root, &["commit", "-q", "-m", "fresh second"]);
+        let fresh = super::root_commit(&path_str).expect("fresh repo root");
+        assert_ne!(fresh, first);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

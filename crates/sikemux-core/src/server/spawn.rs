@@ -719,11 +719,21 @@ async fn spawn_inner(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
         Some(saved) => format!("{shown} is reopening \"{}\" in its own tab", saved.title),
         None => format!("{shown} is starting in its own tab"),
     };
-    let unproved = started.checkout.is_some() && {
-        let project = core.workspaces().project_of(Path::new(&request.project));
-        !super::setup_check::proved(core, &project)
+    let (unproved, has_git) = {
+        let owner = core.clone();
+        let project_path = request.project.clone();
+        let has_checkout = started.checkout.is_some();
+        blocking(move || {
+            let unproved = has_checkout && {
+                let project = owner.workspaces().project_of(Path::new(&project_path));
+                !super::setup_check::proved(&owner, &project)
+            };
+            let has_git = super::launching::project_has_git(&owner, Path::new(&project_path));
+            Ok((unproved, has_git))
+        })
+        .await
+        .unwrap_or((false, false))
     };
-    let has_git = super::launching::project_has_git(core, Path::new(&request.project));
     let reports_note = if !reports {
         ""
     } else if has_git {

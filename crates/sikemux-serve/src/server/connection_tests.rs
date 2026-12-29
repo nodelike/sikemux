@@ -80,6 +80,8 @@ fn test_client() -> (
         peer: super::Peer::Local,
         pid: None,
         frames,
+        latest_view: std::sync::Mutex::new(None),
+        view_ready: tokio::sync::Notify::new(),
         queued: std::sync::atomic::AtomicUsize::new(0),
         closed: std::sync::atomic::AtomicBool::new(false),
         kick: tokio::sync::Notify::new(),
@@ -244,4 +246,79 @@ async fn sustained_non_empty_flood_past_max_backlog_never_disconnects_client() {
         peak_backlog.load(std::sync::atomic::Ordering::Relaxed) < 1024 * 1024,
         "backlog stayed bounded well below MAX_CLIENT_BACKLOG"
     );
+}
+
+#[tokio::test]
+async fn device_view_frames_coalesce_without_growing_backlog_or_closing_client() {
+    let (client, queue) = test_client();
+
+    // Push > 64 MiB of repeated DeviceView snapshots while the writer is paused.
+    let stale: std::sync::Arc<[u8]> = vec![b'a'; 1024 * 1024].into();
+    for _ in 0..80 {
+        assert!(client.send_device_view(stale.clone()));
+    }
+    let latest: std::sync::Arc<[u8]> = b"latest-view-frame".to_vec().into();
+    assert!(client.send_device_view(latest.clone()));
+
+    assert!(!client.is_closed());
+    assert_eq!(client.backlog(), 0);
+
+    // An oversized DeviceView frame is dropped cleanly without closing the client.
+    let oversized: std::sync::Arc<[u8]> =
+        vec![b'x'; sikemux_wire::protocol::MAX_FRAME_BYTES + 6].into();
+    assert!(!client.send_device_view(oversized));
+    assert!(!client.is_closed());
+
+    let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let written_sink = written.clone();
+    struct CaptureWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl tokio::io::AsyncWrite for CaptureWriter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    let mut writer: super::FrameWriter =
+        tokio::io::BufWriter::with_capacity(64 * 1024, Box::new(CaptureWriter(written_sink)));
+    let writer_client = client.clone();
+    let writer_task = tokio::spawn(async move {
+        let _ = super::write_frames(
+            &mut writer,
+            queue,
+            &writer_client,
+            super::PROTOCOL_VERSION,
+            super::FrameCompression::None,
+        )
+        .await;
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while written.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("latest device view flushed");
+    writer_task.abort();
+    let _ = writer_task.await;
+
+    assert_eq!(*written.lock().unwrap(), latest.as_ref());
+    assert!(!client.is_closed());
 }

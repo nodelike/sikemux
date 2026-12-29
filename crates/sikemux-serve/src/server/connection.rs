@@ -38,6 +38,10 @@ pub struct ClientConn {
     /// The process on the other end, for a client on this host.
     pub pid: Option<u32>,
     frames: mpsc::UnboundedSender<Arc<[u8]>>,
+    /// Coalesced latest `DeviceView` snapshot so periodic view pushes cannot pile up into the
+    /// backlog limit if writes stall briefly.
+    latest_view: Mutex<Option<Arc<[u8]>>>,
+    view_ready: Notify,
     queued: AtomicUsize,
     closed: AtomicBool,
     kick: Notify,
@@ -61,6 +65,8 @@ impl ClientConn {
             peer,
             pid,
             frames,
+            latest_view: Mutex::new(None),
+            view_ready: Notify::new(),
             queued: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             kick: Notify::new(),
@@ -94,6 +100,8 @@ impl ClientConn {
             peer,
             pid: None,
             frames,
+            latest_view: Mutex::new(None),
+            view_ready: Notify::new(),
             queued: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
             kick: Notify::new(),
@@ -139,7 +147,13 @@ impl ClientConn {
         }
         let queued = self.queued.fetch_add(frame.len(), Ordering::AcqRel) + frame.len();
         if queued > MAX_CLIENT_BACKLOG {
-            self.close();
+            if !self.closed.swap(true, Ordering::AcqRel) {
+                eprintln!(
+                    "sikemux core: closing client {} ({:?}, pid={:?}) after backlog reached {} bytes",
+                    self.id, self.peer, self.pid, queued
+                );
+            }
+            self.kick.notify_one();
             return false;
         }
         if self.frames.send(frame).is_err() {
@@ -147,6 +161,26 @@ impl ClientConn {
             return false;
         }
         true
+    }
+
+    pub fn send_device_view(&self, frame: Arc<[u8]>) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        if !fits(&frame) {
+            eprintln!(
+                "sikemux core: a device view of {} bytes is too large to send",
+                frame.len()
+            );
+            return false;
+        }
+        *self.latest_view.locked() = Some(frame);
+        self.view_ready.notify_one();
+        true
+    }
+
+    fn take_device_view(&self) -> Option<Arc<[u8]>> {
+        self.latest_view.locked().take()
     }
 
     pub fn close(&self) {
@@ -221,7 +255,9 @@ impl ClientConn {
 
     pub async fn wait_flushed(&self, limit: Duration) {
         let deadline = Instant::now() + limit;
-        while self.queued.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+        while (self.queued.load(Ordering::Acquire) > 0 || self.latest_view.locked().is_some())
+            && Instant::now() < deadline
+        {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
@@ -367,17 +403,25 @@ async fn serve_client_with_auth(
     if !client.peer.is_local() {
         let send = core.above().send_device_view;
         let (core, client) = (core.clone(), client.clone());
-        let _ = sikemux_process::lanes::run(
+        sikemux_process::lanes::spawn(
             sikemux_process::lanes::Lane::View,
             "connection.device_view",
             move || send(&core, &client),
-        )
-        .await;
+        );
     }
     let (work, work_queue) = mpsc::unbounded_channel();
     tokio::select! {
         _ = read_requests(&core, &client, &mut reader, work, compression) => {}
-        _ = write_frames(&mut writer, queue, &client, version, compression) => {}
+        result = write_frames(&mut writer, queue, &client, version, compression) => {
+            if let Err(error) = result {
+                if !client.is_closed() {
+                    eprintln!(
+                        "sikemux core: closing client {} ({:?}, pid={:?}) after write error: {error}",
+                        client.id, client.peer, client.pid
+                    );
+                }
+            }
+        }
         _ = (core.above().run_requests)(&core, &client, work_queue) => {}
         _ = client.kick.notified() => {}
     }
@@ -392,18 +436,39 @@ async fn write_frames(
     compression: FrameCompression,
 ) -> std::io::Result<()> {
     let compat = older_phones::compat(version);
-    while let Some(frame) = queue.recv().await {
+    loop {
+        let first = tokio::select! {
+            frame = queue.recv() => match frame {
+                Some(frame) => Some((frame, true)),
+                None => break,
+            },
+            _ = client.view_ready.notified() => {
+                client.take_device_view().map(|frame| (frame, false))
+            }
+        };
+        let Some((frame, counted)) = first else {
+            continue;
+        };
         let mut written = frame.len();
+        let mut counted_written = if counted { frame.len() } else { 0 };
         let mut frames = 1usize;
         let fitted = older_phones::fit(compat, &frame);
         writer
             .write_all(&compress_frame(compression, &fitted))
             .await?;
         while written < WRITE_BATCH_BYTES && frames < WRITE_BATCH_FRAMES {
-            let Ok(frame) = queue.try_recv() else {
+            let next = if let Ok(frame) = queue.try_recv() {
+                Some((frame, true))
+            } else {
+                client.take_device_view().map(|frame| (frame, false))
+            };
+            let Some((frame, is_counted)) = next else {
                 break;
             };
             written += frame.len();
+            if is_counted {
+                counted_written += frame.len();
+            }
             frames += 1;
             let fitted = older_phones::fit(compat, &frame);
             writer
@@ -411,7 +476,9 @@ async fn write_frames(
                 .await?;
         }
         writer.flush().await?;
-        client.queued.fetch_sub(written, Ordering::AcqRel);
+        if counted_written > 0 {
+            client.queued.fetch_sub(counted_written, Ordering::AcqRel);
+        }
     }
     Ok(())
 }
@@ -423,7 +490,20 @@ async fn read_requests(
     work: mpsc::UnboundedSender<(RequestId, Request)>,
     compression: FrameCompression,
 ) {
-    while let Ok(Some(frame)) = read_frame_with(reader, compression).await {
+    loop {
+        let frame = match read_frame_with(reader, compression).await {
+            Ok(Some(frame)) => frame,
+            Ok(None) => return,
+            Err(error) => {
+                if !client.is_closed() {
+                    eprintln!(
+                        "sikemux core: closing client {} ({:?}, pid={:?}) after read error: {error}",
+                        client.id, client.peer, client.pid
+                    );
+                }
+                return;
+            }
+        };
         match frame.kind {
             FrameKind::Control => match serde_json::from_slice::<ClientMessage>(&frame.payload) {
                 Ok(ClientMessage::Ack { stream, frame }) => {

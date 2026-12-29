@@ -74,7 +74,7 @@ impl From<ClientError> for CallError {
                 detail,
                 gone: false,
             },
-            ClientError::Disconnected => Self {
+            ClientError::Disconnected | ClientError::TimedOut | ClientError::Offline => Self {
                 kind: None,
                 message: error.to_string(),
                 detail: None,
