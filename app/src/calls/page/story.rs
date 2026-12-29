@@ -81,9 +81,7 @@ pub(super) fn story_card(
         false => prose.question("call-page", &call.id, px(10.), window, cx),
     }
     .mt(px(10.));
-    let waiting = through.cards.read(cx).waits_for_update(call);
-    let hero = hero_preview(call, active_opt.as_ref(), through, &t, cx)
-        .map(|hero| hero.when(waiting, |hero| hero.opacity(updating::STALE)));
+    let hero = hero_preview(call, active_opt.as_ref(), through, &t, cx);
     let link = (call.link.as_ref())
         .filter(|link| {
             !call.tab.as_ref().is_some_and(|tab| {
@@ -322,6 +320,7 @@ fn hero_preview(
             .size_full()
             .rounded(px(4.))
             .border_0()
+            .when(waiting, |picture| picture.opacity(updating::STALE))
         });
         let dots = pictured_opts.iter().enumerate().map(|(ix, (_, opt))| {
             let on = ix == active_ix;

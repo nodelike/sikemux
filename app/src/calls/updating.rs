@@ -1,3 +1,7 @@
+use gpui_kit::{
+    point, size, AvailableSpace, Bounds, Element, ElementId, GlobalElementId, InspectorElementId,
+    LayoutId, Pixels, Style,
+};
 use sikemux_view::calls::{CallUpdateState, CallUpdating};
 
 use super::*;
@@ -16,6 +20,7 @@ pub(super) fn status(
     call: &PersonCall,
     agent: AnyElement,
     dismiss: Option<&ui::list_picker::Dismiss>,
+    face: PillFace,
     bench: &WeakEntity<Workbench>,
     cx: &App,
 ) -> Option<gpui_kit::Div> {
@@ -62,17 +67,18 @@ pub(super) fn status(
                         1.,
                     ));
             let line = line.child(dots).child(agent);
-            Some(match artifact(call, updating, dismiss, bench, cx) {
-                Some(artifact) => line.child(words(t!("is updating"))).child(
-                    div()
+            Some(match artifact(call, updating, dismiss, face, bench, cx) {
+                Some(artifact) => line.child(Updates {
+                    words: words(t!("is updating")).into_any_element(),
+                    artifact: div()
+                        .w_full()
                         .h(px(LINE))
                         .flex()
-                        .flex_grow(1.)
-                        .flex_basis(px(PILL_LEAST))
-                        .min_w_0()
                         .items_center()
-                        .child(artifact),
-                ),
+                        .child(artifact)
+                        .into_any_element(),
+                    alone: words(t!("is updating…")).into_any_element(),
+                }),
                 None => line.child(words(t!("is updating this ask"))),
             })
         }
@@ -85,10 +91,101 @@ pub(super) fn status(
     }
 }
 
+/// The end of an updating line: `words` and the `artifact` they name in the room left, or
+/// `alone` once the artifact's pill has less than [`PILL_LEAST`].
+struct Updates {
+    words: AnyElement,
+    artifact: AnyElement,
+    alone: AnyElement,
+}
+
+impl IntoElement for Updates {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for Updates {
+    type RequestLayoutState = ();
+    /// Whether the artifact fits.
+    type PrepaintState = bool;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let mut style = Style {
+            flex_grow: 1.,
+            flex_basis: px(0.).into(),
+            ..Style::default()
+        };
+        style.size.height = px(LINE).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let whole = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
+        let before = self.words.layout_as_root(whole, window, cx).width + px(GAP);
+        let room = bounds.size.width - before;
+        let fits = room >= px(PILL_LEAST);
+        if fits {
+            self.words.prepaint_at(bounds.origin, window, cx);
+            let space = size(room.into(), px(LINE).into());
+            self.artifact.layout_as_root(space, window, cx);
+            let at = bounds.origin + point(before, px(0.));
+            self.artifact.prepaint_at(at, window, cx);
+        } else {
+            self.alone.layout_as_root(whole, window, cx);
+            self.alone.prepaint_at(bounds.origin, window, cx);
+        }
+        fits
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        fits: &mut bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if *fits {
+            self.words.paint(window, cx);
+            self.artifact.paint(window, cx);
+        } else {
+            self.alone.paint(window, cx);
+        }
+    }
+}
+
 fn artifact(
     call: &PersonCall,
     updating: &CallUpdating,
     dismiss: Option<&ui::list_picker::Dismiss>,
+    face: PillFace,
     bench: &WeakEntity<Workbench>,
     cx: &App,
 ) -> Option<AnyElement> {
@@ -106,13 +203,14 @@ fn artifact(
             });
         }
     };
-    Some(crate::chat::artifact_pill(&page, title.into(), 11.5, open, cx).into_any_element())
+    Some(crate::chat::artifact_pill(&page, title.into(), face, open, cx).into_any_element())
 }
 
 /// The pill of the agent at the update of `call`.
 pub(super) fn pill(
     call: &PersonCall,
     target: &Target,
+    face: PillFace,
     bench: &WeakEntity<Workbench>,
     cx: &App,
 ) -> Option<AnyElement> {
@@ -123,6 +221,7 @@ pub(super) fn pill(
         target,
         bench,
         strong.read(cx),
+        face,
         cx,
     ))
 }

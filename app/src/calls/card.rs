@@ -575,13 +575,8 @@ pub(super) fn card(
         Some(_) => &[],
         None => call.options.as_slice(),
     };
-    let rows = (options.iter()).map(|option| {
-        let row = option_row(call, option, &chosen, sending || waiting, cards, &t);
-        match waiting {
-            true => div().opacity(updating::STALE).child(row).into_any_element(),
-            false => row,
-        }
-    });
+    let rows = (options.iter())
+        .map(|option| option_row(call, option, &chosen, (sending, waiting), cards, &t));
     let hint = match call.is_work_request() || org_request.is_some() {
         true => t!("Add a note (optional)…"),
         false => note_hint(call, &chosen),
@@ -794,9 +789,9 @@ pub(super) fn card(
             }),
     };
     let snooze = snooze_control(call, bench, "call-card", 26., cx);
-    let agent = updating::pill(call, target, bench, cx);
+    let agent = updating::pill(call, target, 11.5_f32.into(), bench, cx);
     let status = agent
-        .and_then(|agent| updating::status(call, agent, Some(&dismiss), bench, cx))
+        .and_then(|agent| updating::status(call, agent, Some(&dismiss), 11.5_f32.into(), bench, cx))
         .map(|line| div().mt(px(14.)).flex().child(line));
     let foot = div()
         .mt(match status {
@@ -929,7 +924,7 @@ pub(super) fn option_row(
     call: &PersonCall,
     option: &sikemux_view::calls::CallOption,
     chosen: &[String],
-    sending: bool,
+    (sending, waiting): (bool, bool),
     cards: &Entity<Cards>,
     t: &Tokens,
 ) -> AnyElement {
@@ -967,8 +962,11 @@ pub(super) fn option_row(
         .items_center()
         .gap(px(10.))
         .text_size(theme::ui_text(13.))
-        .text_color(t.text_primary)
-        .disabled(sending)
+        .text_color(match waiting {
+            true => t.text_tertiary,
+            false => t.text_primary,
+        })
+        .disabled(sending || waiting)
         .hover(move |style| style.bg(hover))
         .on_click(move |click, window, cx| {
             cx.stop_propagation();

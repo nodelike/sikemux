@@ -12,6 +12,7 @@ use super::{
     asker_mark, profile_badge, prose, snooze_menu_items, snoozed_disclosure, tab_takeover_state,
     teammate_chip, updating, TabTakeoverState,
 };
+use crate::chat::PillFace;
 use crate::core::Target;
 use crate::hosts::Place;
 use crate::icons::Icon;
@@ -222,8 +223,8 @@ pub(crate) fn ask_row(
     let elapsed = updating::elapsed(call);
     let status = elapsed.is_some().then(|| {
         let agent = call.updating.as_ref()?;
-        let agent = agent_pill_in(&agent.agent, target, bench, read, cx);
-        updating::status(call, agent, None, bench, cx)
+        let agent = agent_pill_in(&agent.agent, target, bench, read, 11.5_f32.into(), cx);
+        updating::status(call, agent, None, 11.5_f32.into(), bench, cx)
     });
     let status = status.flatten();
     let updates = status.is_some();
@@ -440,7 +441,14 @@ fn asker_pill_slot(
             cx.stop_propagation();
         })
         .clicks_keep_cursor(|_, _, cx| cx.stop_propagation())
-        .child(asker_pill_in(call, target, bench, read, cx))
+        .child(asker_pill_in(
+            call,
+            target,
+            bench,
+            read,
+            11.5_f32.into(),
+            cx,
+        ))
 }
 
 fn snooze_icon_control(call: &PersonCall, id_prefix: &str, on_snooze: OnSnooze) -> AnyElement {
@@ -468,6 +476,7 @@ fn snooze_icon_control(call: &PersonCall, id_prefix: &str, on_snooze: OnSnooze) 
         .into_any_element()
 }
 
+/// The pill of who raised `call`, for a strip on a raised surface.
 pub(super) fn asker_pill(
     call: &PersonCall,
     target: &Target,
@@ -484,13 +493,14 @@ pub(super) fn asker_pill(
             );
         }
     }
+    let face = PillFace::on_raised(11.5);
     match bench.upgrade() {
-        Some(strong) => asker_pill_in(call, target, bench, strong.read(cx), cx),
+        Some(strong) => asker_pill_in(call, target, bench, strong.read(cx), face, cx),
         None => crate::chat::unknown_agent_pill(
             &call.asker.agent_id,
             &call.asker.name,
             ui::mark(&call.asker.cli, 12., cx),
-            11.5,
+            face,
             target.clone(),
             bench,
             cx,
@@ -505,6 +515,7 @@ fn asker_pill_in(
     target: &Target,
     bench: &WeakEntity<Workbench>,
     read: &Workbench,
+    face: PillFace,
     cx: &App,
 ) -> AnyElement {
     if call.asker.agent_id.is_empty() {
@@ -512,7 +523,7 @@ fn asker_pill_in(
             return teammate_chip(person, true, Some(read), cx);
         }
     }
-    agent_pill_in(&call.asker, target, bench, read, cx)
+    agent_pill_in(&call.asker, target, bench, read, face, cx)
 }
 
 pub(super) fn agent_pill_in(
@@ -520,16 +531,17 @@ pub(super) fn agent_pill_in(
     target: &Target,
     bench: &WeakEntity<Workbench>,
     read: &Workbench,
+    face: PillFace,
     cx: &App,
 ) -> AnyElement {
     if let Some(known) = read.agent_by_id(&agent.agent_id) {
-        return crate::chat::agent_pill(&known, 11.5, bench, cx).into_any_element();
+        return crate::chat::agent_pill(&known, face, bench, cx).into_any_element();
     }
     crate::chat::unknown_agent_pill(
         &agent.agent_id,
         &agent.name,
         asker_mark(read, agent, 12., cx),
-        11.5,
+        face,
         target.clone(),
         bench,
         cx,

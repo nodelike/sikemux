@@ -36,7 +36,6 @@ pub(crate) fn chat_fold(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .line_height(relative(ui::LABEL_LINE))
                 .text_color(t.text_secondary)
                 .child(t!(
                     "Newest: {question}",
@@ -76,6 +75,7 @@ pub(crate) fn chat_fold(
         .items_center()
         .gap(px(9.))
         .text_size(theme::ui_text(13.))
+        .line_height(relative(ui::LABEL_LINE))
         .text_color(t.text_primary)
         .hover(move |style| style.bg(hover))
         .on_click(move |_, _, cx| toggle(cx))
@@ -172,8 +172,23 @@ pub(crate) fn chat_row(
             (None, None) => prose::age(call).into_any_element(),
         });
     let status = call.is_updating().then(|| {
-        updating::pill(call, through.target, through.bench, cx)
-            .and_then(|agent| updating::status(call, agent, None, through.bench, cx))
+        updating::pill(
+            call,
+            through.target,
+            PillFace::on_raised(11.5),
+            through.bench,
+            cx,
+        )
+        .and_then(|agent| {
+            updating::status(
+                call,
+                agent,
+                None,
+                PillFace::on_raised(11.5),
+                through.bench,
+                cx,
+            )
+        })
     });
     let status = status.flatten();
     let updates = status.is_some();
@@ -207,6 +222,7 @@ pub(crate) fn chat_row(
                 .bg(t.surface_raised)
         })
         .text_size(theme::ui_text(13.))
+        .line_height(relative(ui::LABEL_LINE))
         .text_color(t.text_primary)
         .hover(move |style| style.bg(hover))
         .on_click(move |_, _, cx| {
@@ -216,14 +232,7 @@ pub(crate) fn chat_row(
         })
         .children(bell)
         .children(asker)
-        .child(status.unwrap_or_else(|| {
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .line_height(relative(ui::LABEL_LINE))
-                .child(headline)
-        }))
+        .child(status.unwrap_or_else(|| div().flex_1().min_w_0().truncate().child(headline)))
         .children(super::work_tag(call, true, t))
         .children(tab_profile)
         .map(|row| match tab_action {

@@ -2,7 +2,7 @@ use sikemux_view::calls::CallOption;
 
 use super::super::*;
 use super::Page;
-use crate::theme::{TEXT_SM, TEXT_XS};
+use crate::theme::{TEXT_2XS, TEXT_SM, TEXT_XS};
 use crate::ui::selectable;
 
 /// The height of an option's first line, which its mark and tag centre on.
@@ -27,20 +27,15 @@ pub(super) fn tiles(
     let waiting = through.cards.read(cx).waits_for_update(call);
     let tiles = call.options.iter().enumerate().map(|(ix, option)| {
         let on = chosen.contains(&option.id);
-        tile(call, (ix, option), on, sending || waiting, through, t)
+        tile(call, (ix, option), (on, waiting), sending, through, t)
     });
-    div()
-        .when(waiting, |tiles| tiles.opacity(updating::STALE))
-        .flex()
-        .flex_col()
-        .gap(px(6.))
-        .children(tiles)
+    div().flex().flex_col().gap(px(6.)).children(tiles)
 }
 
 fn tile(
     call: &PersonCall,
     (ix, option): (usize, &CallOption),
-    on: bool,
+    (on, waiting): (bool, bool),
     sending: bool,
     through: Through,
     t: &Tokens,
@@ -68,7 +63,10 @@ fn tile(
                 .text_size(theme::ui_text(TEXT_SM))
                 .line_height(theme::ui_text(LINE))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(t.text_primary)
+                .text_color(match waiting {
+                    true => t.text_tertiary,
+                    false => t.text_primary,
+                })
                 .child(format_option_label(ix, &option.label)),
         )
         .child(
@@ -78,7 +76,7 @@ fn tile(
                 .items_center()
                 .gap(px(8.))
                 .h(theme::ui_text(LINE))
-                .children(picked.then(|| pick_tag(t))),
+                .children(picked.then(|| pick_tag(waiting, t))),
         );
     let reason = option.detail.as_ref().map(|detail| {
         div()
@@ -101,7 +99,7 @@ fn tile(
         .flex_col()
         .rounded(radius_2())
         .border(theme::border())
-        .disabled(sending)
+        .disabled(sending || waiting)
         .bg(t.surface_composer)
         .border_color(t.line)
         .hover(move |style| style.bg(hover))
@@ -116,10 +114,24 @@ fn tile(
         .into_any_element()
 }
 
-fn pick_tag(t: &Tokens) -> ui::Tag {
+fn pick_tag(waiting: bool, t: &Tokens) -> AnyElement {
+    if waiting {
+        return div()
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .px(px(7.))
+            .text_size(theme::ui_text(TEXT_2XS))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(t.text_tertiary)
+            .child(ui::chief_mark(11.))
+            .child(t!("Pick"))
+            .into_any_element();
+    }
     ui::Tag::new(t!("Pick"))
         .mark(ui::chief_mark(11.))
         .ink(t.accent)
+        .into_any_element()
 }
 
 /// The room the updating line keeps; on a narrower desk the buttons go under it.
@@ -232,8 +244,8 @@ pub(super) fn deck_actions(
         None
     };
 
-    let status = updating::pill(call, through.target, bench, cx)
-        .and_then(|agent| updating::status(call, agent, None, bench, cx));
+    let status = updating::pill(call, through.target, 11.5_f32.into(), bench, cx)
+        .and_then(|agent| updating::status(call, agent, None, 11.5_f32.into(), bench, cx));
     Some(
         div()
             .flex_none()

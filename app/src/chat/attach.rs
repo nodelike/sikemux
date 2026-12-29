@@ -956,25 +956,63 @@ pub(crate) fn pill(
     chip_face(key, title, false, mark, cx)
 }
 
+/// How big a chip's text is, and whether it lies on a raised surface and so takes a step over it.
+#[derive(Clone, Copy)]
+pub(crate) struct PillFace {
+    size: f32,
+    on_raised: bool,
+}
+
+impl From<f32> for PillFace {
+    fn from(size: f32) -> Self {
+        PillFace {
+            size,
+            on_raised: false,
+        }
+    }
+}
+
+impl PillFace {
+    pub(crate) fn on_raised(size: f32) -> Self {
+        PillFace {
+            size,
+            on_raised: true,
+        }
+    }
+
+    /// The chip's ground, and its ground under the pointer.
+    fn grounds(self, cx: &App) -> (Hsla, Hsla) {
+        let raised = Tokens::get(cx).surface_raised;
+        let rest = match self.on_raised {
+            true => lifted(raised, cx),
+            false => raised,
+        };
+        (rest, lifted(rest, cx))
+    }
+}
+
 /// An agent's chip as the transcript draws it in prose, set in a line of `size` text, which
 /// opens the agent's chat.
 pub(crate) fn agent_pill(
     agent: &AgentRow,
-    size: f32,
+    face: impl Into<PillFace>,
     bench: &WeakEntity<Workbench>,
     cx: &App,
 ) -> gpui_kit::Stateful<Div> {
-    agent_pill_wearing(agent.mark(size + 1., cx), agent, size, bench, cx)
+    let face = face.into();
+    agent_pill_wearing(agent.mark(face.size + 1., cx), agent, face, bench, cx)
 }
 
 /// [`agent_pill`] with `mark` in place of the agent's own.
 pub(crate) fn agent_pill_wearing(
     mark: gpui_kit::AnyElement,
     agent: &AgentRow,
-    size: f32,
+    face: impl Into<PillFace>,
     bench: &WeakEntity<Workbench>,
     cx: &App,
 ) -> gpui_kit::Stateful<Div> {
+    let look = face.into();
+    let (rest, hover) = look.grounds(cx);
     let label = match (agent.chief, agent.name.as_ref()) {
         (false, Some(name)) => format!("@{name}"),
         _ => agent.title.clone(),
@@ -982,14 +1020,9 @@ pub(crate) fn agent_pill_wearing(
     let (key, title) = chip_words(&format!("{AGENT}{}", agent.id), &label.into());
     let face = chip_face(key, title, false, mark, cx)
         .flex_none()
-        .text_size(theme::ui_text(size));
-    opens_agent(
-        face,
-        &agent.id,
-        None,
-        lifted(Tokens::get(cx).surface_raised, cx),
-        bench,
-    )
+        .bg(rest)
+        .text_size(theme::ui_text(look.size));
+    opens_agent(face, &agent.id, None, hover, bench)
 }
 
 /// The chip of the agent `id` named `name`: [`agent_pill`] while the window knows the agent,
@@ -998,16 +1031,16 @@ pub(crate) fn agent_pill_of(
     id: &str,
     name: &str,
     mark: gpui_kit::AnyElement,
-    size: f32,
+    face: impl Into<PillFace>,
     from: crate::core::Target,
     bench: &WeakEntity<Workbench>,
     cx: &App,
 ) -> gpui_kit::AnyElement {
     let known = (bench.upgrade()).and_then(|strong| strong.read(cx).agent_by_id(id));
     if let Some(agent) = known {
-        return agent_pill(&agent, size, bench, cx).into_any_element();
+        return agent_pill(&agent, face, bench, cx).into_any_element();
     }
-    unknown_agent_pill(id, name, mark, size, from, bench, cx)
+    unknown_agent_pill(id, name, mark, face, from, bench, cx)
 }
 
 /// The chip of an agent this window doesn't know, wearing `mark`, which opens its chat through `from`.
@@ -1015,27 +1048,23 @@ pub(crate) fn unknown_agent_pill(
     id: &str,
     name: &str,
     mark: gpui_kit::AnyElement,
-    size: f32,
+    face: impl Into<PillFace>,
     from: crate::core::Target,
     bench: &WeakEntity<Workbench>,
     cx: &App,
 ) -> gpui_kit::AnyElement {
+    let look = face.into();
+    let (rest, hover) = look.grounds(cx);
     let face = chip_face(format!("@{name}").into(), None, false, mark, cx)
         .flex_none()
-        .text_size(theme::ui_text(size));
+        .bg(rest)
+        .text_size(theme::ui_text(look.size));
     // A teammate's agent lives on their host, and a team thread's session only on the desk, so
     // there is no chat here to open.
     if id.is_empty() || id.starts_with("a2a-") {
         return face.into_any_element();
     }
-    opens_agent(
-        face,
-        id,
-        Some(from),
-        lifted(Tokens::get(cx).surface_raised, cx),
-        bench,
-    )
-    .into_any_element()
+    opens_agent(face, id, Some(from), hover, bench).into_any_element()
 }
 
 /// The chip of the artifact `id`: its name shortens to the room it has, whole on hover, and a
@@ -1043,17 +1072,19 @@ pub(crate) fn unknown_agent_pill(
 pub(crate) fn artifact_pill(
     id: &str,
     title: SharedString,
-    size: f32,
+    face: impl Into<PillFace>,
     open: impl Fn(&mut Window, &mut App) + 'static,
     cx: &App,
 ) -> gpui_kit::Stateful<Div> {
     let t = Tokens::get(cx);
-    let mark = ui::icon(Icon::Presentation, size + 1.)
+    let look = face.into();
+    let (rest, hover) = look.grounds(cx);
+    let mark = ui::icon(Icon::Presentation, look.size + 1.)
         .text_color(t.text_tertiary)
         .into_any_element();
-    let hover = lifted(t.surface_raised, cx);
     chip_face(title.clone(), None, false, mark, cx)
-        .text_size(theme::ui_text(size))
+        .bg(rest)
+        .text_size(theme::ui_text(look.size))
         .id(SharedString::from(format!("artifact-pill:{id}")))
         .hover(move |chip| chip.bg(hover))
         .tooltip(ui::tooltip(title))
