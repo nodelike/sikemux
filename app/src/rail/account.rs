@@ -7,7 +7,7 @@ use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, Anchor, AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+    IntoElement, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 use sikemux_view::device::{AccountInfo, AccountOrg, ServerAccountView};
 
@@ -117,6 +117,7 @@ pub(super) fn account(bench: &Workbench, cx: &mut Context<Workbench>) -> impl In
     let bench_entity = cx.weak_entity();
     let picked = shown.clone();
     let menu_width = px(bench.rail_width(Rail::Side)) - SPACE_2H * 2. - px(2.);
+    let counts_fit = menu_width >= COUNTS_MIN_MENU_WIDTH;
     let menu = ui::menu_button(
         "account-menu",
         Anchor::BottomLeft,
@@ -127,7 +128,7 @@ pub(super) fn account(bench: &Workbench, cx: &mut Context<Workbench>) -> impl In
             for (at, workspace) in workspaces.iter().cloned().enumerate() {
                 let (bench, id) = (bench_entity.clone(), workspace.id.clone());
                 let chosen = workspace.id == picked;
-                popup = popup.item(workspace_item(workspace, at, chosen).on_click(
+                popup = popup.item(workspace_item(workspace, at, chosen, counts_fit).on_click(
                     move |_, _, cx| {
                         let _ = bench.update(cx, |bench, cx| bench.show_space(id.clone(), cx));
                     },
@@ -253,9 +254,18 @@ fn workspaces(
     std::iter::once(all).chain(spaces).collect()
 }
 
+/// Below this the switcher leaves out how many people are online, so names stay readable.
+const COUNTS_MIN_MENU_WIDTH: Pixels = px(220.);
+
 /// A workspace in the switcher: its mark, its name, its shortcut, and a tick on the one shown.
-fn workspace_item(workspace: Workspace, at: usize, chosen: bool) -> PopupMenuItem {
+fn workspace_item(
+    workspace: Workspace,
+    at: usize,
+    chosen: bool,
+    counts_fit: bool,
+) -> PopupMenuItem {
     PopupMenuItem::element(move |_, cx| {
+        let show_count = counts_fit && workspace.offline.is_none() && workspace.online > 0;
         let t = Tokens::get(cx);
         let keys = (at < 9)
             .then(|| keymap::hint_named(&format!("space.goto{}", at + 1), cx))
@@ -293,7 +303,7 @@ fn workspace_item(workspace: Workspace, at: usize, chosen: bool) -> PopupMenuIte
             .children((workspace.offline.as_ref()).map(|server| {
                 crate::servers::offline_ring(&format!("switch-{}", workspace.name), server, cx)
             }))
-            .when(workspace.offline.is_none() && workspace.online > 0, |row| {
+            .when(show_count, |row| {
                 row.child(
                     quiet_words(t!("{count} online", count = workspace.online), t)
                         .font_features(crate::theme::tabular()),
