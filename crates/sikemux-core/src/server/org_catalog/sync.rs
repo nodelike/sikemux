@@ -1106,8 +1106,31 @@ fn find_cross_org_candidates(
         .collect()
 }
 
+fn cross_org_same_org_name(old_link: &OrgProjectLink, hints: &ReconcileHints<'_>) -> bool {
+    hints
+        .canonical_org_name
+        .and_then(|new_name| {
+            resolve_old_org_name(old_link, hints.org_names)
+                .map(|old_name| org_names_match(old_name, new_name))
+        })
+        .unwrap_or(false)
+}
+
+fn cross_org_link_matches_slug_or_name(
+    project: &ProjectInfo,
+    old_link: &OrgProjectLink,
+    cproj: &OrgCatalogProject,
+) -> bool {
+    let want_slug = slug_key(&cproj.slug);
+    let want_name = slug_key(&cproj.name);
+    let old_slug = slug_key(&old_link.slug);
+    let p_name = slug_key(&project.name);
+    (!want_slug.is_empty() && (old_slug == want_slug || p_name == want_slug))
+        || (!want_name.is_empty() && (old_slug == want_name || p_name == want_name))
+}
+
 #[allow(clippy::too_many_arguments)]
-fn is_unambiguous_cross_org_rebind(
+fn select_unambiguous_cross_org_rebind(
     cross_candidates: &[(usize, Option<String>)],
     projects: &[ProjectInfo],
     known_identities: &HashMap<PathBuf, Vec<String>>,
@@ -1118,18 +1141,41 @@ fn is_unambiguous_cross_org_rebind(
     stub_ctx: &StubCheckContext<'_>,
     absorbed_stub_ids: &HashSet<String>,
     is_managed: &impl Fn(&Path) -> bool,
-) -> bool {
+) -> Option<usize> {
+    // When a local folder holds checkouts of other catalog projects' repos, repo overlap alone
+    // looks ambiguous; disambiguate when the same-named org has a unique active slug/name match
+    // agreeing with repo overlap and an inactive old link.
+    let slug_matches: Vec<usize> = cross_candidates
+        .iter()
+        .filter_map(|(idx, matched_repo)| {
+            matched_repo.as_ref()?;
+            let candidate = projects.get(*idx)?;
+            let old_link = candidate.org_project.as_ref()?;
+            cross_org_link_matches_slug_or_name(candidate, old_link, cproj).then_some(*idx)
+        })
+        .collect();
+    if let [idx] = slug_matches.as_slice() {
+        let candidate = projects.get(*idx)?;
+        let old_link = candidate.org_project.as_ref()?;
+        if !old_link.is_active()
+            && cross_org_same_org_name(old_link, hints)
+            && !catalog.projects.iter().any(|other| {
+                other.id != cproj.id
+                    && other.status == OrgProjectStatus::Active
+                    && cross_org_link_matches_slug_or_name(candidate, old_link, other)
+            })
+        {
+            return Some(*idx);
+        }
+    }
+
     let [(idx, _)] = cross_candidates else {
-        return false;
+        return None;
     };
-    let Some(candidate) = projects.get(*idx) else {
-        return false;
-    };
-    let Some(old_link) = candidate.org_project.as_ref() else {
-        return false;
-    };
+    let candidate = projects.get(*idx)?;
+    let old_link = candidate.org_project.as_ref()?;
     if old_link.is_active() {
-        return false;
+        return None;
     }
 
     let local_ids = project_identities_in_memory(candidate, known_identities, is_managed);
@@ -1144,13 +1190,7 @@ fn is_unambiguous_cross_org_rebind(
     } else {
         String::new()
     };
-    let same_org_name = hints
-        .canonical_org_name
-        .and_then(|new_name| {
-            resolve_old_org_name(old_link, hints.org_names)
-                .map(|old_name| org_names_match(old_name, new_name))
-        })
-        .unwrap_or(false);
+    let same_org_name = cross_org_same_org_name(old_link, hints);
 
     let other_claims_candidate = catalog.projects.iter().any(|other| {
         if other.id == cproj.id || other.status != OrgProjectStatus::Active {
@@ -1168,9 +1208,7 @@ fn is_unambiguous_cross_org_rebind(
                     stub_ctx,
                 )
         });
-        if already_linked_non_stub
-            || kept_separate_from_org_project(candidate, canonical_org, &other.id)
-        {
+        if already_linked_non_stub {
             return false;
         }
         let repo_overlap = other
@@ -1191,7 +1229,7 @@ fn is_unambiguous_cross_org_rebind(
         }
         false
     });
-    !other_claims_candidate
+    (!other_claims_candidate).then_some(*idx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1381,7 +1419,7 @@ pub(crate) fn reconcile_org_catalog_with_hints(
                     true,
                     &is_managed,
                 );
-                if let Some(&(target_idx, _)) = is_unambiguous_cross_org_rebind(
+                if let Some(target_idx) = select_unambiguous_cross_org_rebind(
                     &cross_candidates,
                     projects,
                     known_identities,
@@ -1392,12 +1430,10 @@ pub(crate) fn reconcile_org_catalog_with_hints(
                     stub_ctx,
                     &absorbed_stub_ids,
                     &is_managed,
-                )
-                .then(|| cross_candidates.first())
-                .flatten()
-                {
+                ) {
                     absorbed_stub_ids.insert(existing_id.clone());
                     outcome.absorbed_stubs.push((existing_id, existing_path));
+                    hinted_indices.remove(&target_idx);
                     if let Some(real_project) = projects.get_mut(target_idx) {
                         rebind_project_across_org(
                             real_project,
@@ -1729,7 +1765,7 @@ pub(crate) fn reconcile_org_catalog_with_hints(
         );
 
         if !cross_candidates.is_empty() {
-            if let Some(&(idx, _)) = is_unambiguous_cross_org_rebind(
+            if let Some(idx) = select_unambiguous_cross_org_rebind(
                 &cross_candidates,
                 projects,
                 known_identities,
@@ -1740,10 +1776,8 @@ pub(crate) fn reconcile_org_catalog_with_hints(
                 stub_ctx,
                 &absorbed_stub_ids,
                 &is_managed,
-            )
-            .then(|| cross_candidates.first())
-            .flatten()
-            {
+            ) {
+                hinted_indices.remove(&idx);
                 if let Some(existing) = projects.get_mut(idx) {
                     rebind_project_across_org(
                         existing,
@@ -7115,5 +7149,356 @@ mod tests {
             old_sources.is_empty(),
             "old identity must not retain orphaned sources"
         );
+    }
+
+    #[test]
+    fn cross_org_auto_rebinds_nested_folder_projects_by_unique_slug() {
+        let managed_root = PathBuf::from("/data/projects");
+        let ops_dir = PathBuf::from("/code/kestrel/ops");
+        let wb_api_dir = ops_dir.join("workbench-api");
+        let wb_ui_dir = ops_dir.join("workbench-ui");
+        let old_org = "org_cloud_kestrel";
+        let new_org = "srv_ee99887766554433/org_ee_kestrel";
+
+        let old_ops = catalog_project(
+            "op-old-ops",
+            "ops",
+            "Ops",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![(
+                "r-old-ops",
+                "kestrel-labs/ops-core",
+                "https://github.com/kestrel-labs/ops-core.git",
+            )],
+        );
+        let old_wb = catalog_project(
+            "op-old-workbench",
+            "workbench",
+            "Workbench",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![
+                (
+                    "r-old-wb-api",
+                    "kestrel-labs/workbench-api",
+                    "https://github.com/kestrel-labs/workbench-api.git",
+                ),
+                (
+                    "r-old-wb-ui",
+                    "kestrel-labs/workbench-ui",
+                    "https://github.com/kestrel-labs/workbench-ui.git",
+                ),
+            ],
+        );
+
+        let new_ops = catalog_project(
+            "op-new-ops",
+            "ops",
+            "Ops",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![(
+                "r-new-ops",
+                "kestrel-labs/ops-core",
+                "git@github.com:kestrel-labs/ops-core.git",
+            )],
+        );
+        let new_wb = catalog_project(
+            "op-new-workbench",
+            "workbench",
+            "Workbench",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![
+                (
+                    "r-new-wb-api",
+                    "kestrel-labs/workbench-api",
+                    "git@github.com:kestrel-labs/workbench-api.git",
+                ),
+                (
+                    "r-new-wb-ui",
+                    "kestrel-labs/workbench-ui",
+                    "git@github.com:kestrel-labs/workbench-ui.git",
+                ),
+            ],
+        );
+
+        let make_projects = |ops_state: OrgSyncState, wb_state: OrgSyncState| -> Vec<ProjectInfo> {
+            let mut ops_link = build_org_link(old_org, &old_ops, 500);
+            ops_link.org_name = Some("Kestrel Labs".into());
+            ops_link.org_sync_state = ops_state;
+            let mut wb_link = build_org_link(old_org, &old_wb, 500);
+            wb_link.org_name = Some("Kestrel Labs".into());
+            wb_link.org_sync_state = wb_state;
+            vec![
+                ProjectInfo {
+                    id: "local-ops".into(),
+                    name: "Ops".into(),
+                    path: ops_dir.clone(),
+                    space: Some("space-old".into()),
+                    identity: Some(org_project_identity(old_org, "op-old-ops")),
+                    org_project: Some(ops_link),
+                    repos: vec![AttachedRepo {
+                        id: "org-repo-r-old-ops".into(),
+                        name: "ops-core".into(),
+                        path: Some(ops_dir.clone()),
+                        primary: true,
+                        identity: Some("github.com/kestrel-labs/ops-core".into()),
+                        git: None,
+                        code_host: None,
+                        org_repo_id: Some("r-old-ops".into()),
+                        remote_url: Some("https://github.com/kestrel-labs/ops-core.git".into()),
+                        repo_slug: Some("kestrel-labs/ops-core".into()),
+                        provider: Some(GitProvider::Github),
+                        default_branch: Some("main".into()),
+                        suggested_local_path: None,
+                        existing_project: None,
+                    }],
+                    ..ProjectInfo::default()
+                },
+                ProjectInfo {
+                    id: "local-workbench".into(),
+                    name: "Workbench".into(),
+                    path: wb_api_dir.clone(),
+                    space: Some("space-old".into()),
+                    identity: Some(org_project_identity(old_org, "op-old-workbench")),
+                    org_project: Some(wb_link),
+                    repos: vec![
+                        AttachedRepo {
+                            id: "org-repo-r-old-wb-api".into(),
+                            name: "workbench-api".into(),
+                            path: Some(wb_api_dir.clone()),
+                            primary: true,
+                            identity: Some("github.com/kestrel-labs/workbench-api".into()),
+                            git: None,
+                            code_host: None,
+                            org_repo_id: Some("r-old-wb-api".into()),
+                            remote_url: Some(
+                                "https://github.com/kestrel-labs/workbench-api.git".into(),
+                            ),
+                            repo_slug: Some("kestrel-labs/workbench-api".into()),
+                            provider: Some(GitProvider::Github),
+                            default_branch: Some("main".into()),
+                            suggested_local_path: None,
+                            existing_project: None,
+                        },
+                        AttachedRepo {
+                            id: "org-repo-r-old-wb-ui".into(),
+                            name: "workbench-ui".into(),
+                            path: Some(wb_ui_dir.clone()),
+                            primary: false,
+                            identity: Some("github.com/kestrel-labs/workbench-ui".into()),
+                            git: None,
+                            code_host: None,
+                            org_repo_id: Some("r-old-wb-ui".into()),
+                            remote_url: Some(
+                                "https://github.com/kestrel-labs/workbench-ui.git".into(),
+                            ),
+                            repo_slug: Some("kestrel-labs/workbench-ui".into()),
+                            provider: Some(GitProvider::Github),
+                            default_branch: Some("main".into()),
+                            suggested_local_path: None,
+                            existing_project: None,
+                        },
+                    ],
+                    ..ProjectInfo::default()
+                },
+            ]
+        };
+
+        // Ops's folder contains nested checkouts of Workbench's repos, matching
+        // `collect_in_memory_identities`'s `ProjectIdentities::Children` entries.
+        let mut known_identities: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        known_identities.insert(
+            ops_dir.clone(),
+            vec![
+                "github.com/kestrel-labs/ops-core".into(),
+                "github.com/kestrel-labs/workbench-api".into(),
+                "github.com/kestrel-labs/workbench-ui".into(),
+            ],
+        );
+        known_identities.insert(
+            wb_api_dir.clone(),
+            vec!["github.com/kestrel-labs/workbench-api".into()],
+        );
+        known_identities.insert(
+            wb_ui_dir.clone(),
+            vec!["github.com/kestrel-labs/workbench-ui".into()],
+        );
+
+        let hints = ReconcileHints {
+            canonical_org_name: Some("Kestrel Labs"),
+            ..ReconcileHints::default()
+        };
+
+        // Both catalog orders must auto-rebind both revoked projects without hints or duplicates.
+        for catalog_projects in [
+            vec![new_ops.clone(), new_wb.clone()],
+            vec![new_wb.clone(), new_ops.clone()],
+        ] {
+            let mut projects = make_projects(OrgSyncState::Revoked, OrgSyncState::Revoked);
+            let mut catalog = catalog_response(2, catalog_projects);
+            catalog.org_id = new_org.into();
+            let out = reconcile_org_catalog_with_hints(
+                &mut projects,
+                &known_identities,
+                new_org,
+                Some("space-new"),
+                &catalog,
+                2_000,
+                &hints,
+                |p| p.starts_with(&managed_root),
+                |id| managed_root.join(id),
+            );
+            assert_eq!(out.projects_materialized, 0);
+            assert_eq!(out.projects_updated, 2);
+            assert_eq!(projects.len(), 2);
+
+            let ops = projects.iter().find(|p| p.id == "local-ops").unwrap();
+            assert_eq!(
+                ops.org_project.as_ref().map(|l| (
+                    l.org_id.as_str(),
+                    l.org_project_id.as_str(),
+                    l.org_sync_state
+                )),
+                Some((new_org, "op-new-ops", OrgSyncState::Active))
+            );
+            assert!(ops.org_match_hint.is_none());
+
+            let wb = projects.iter().find(|p| p.id == "local-workbench").unwrap();
+            assert_eq!(
+                wb.org_project.as_ref().map(|l| (
+                    l.org_id.as_str(),
+                    l.org_project_id.as_str(),
+                    l.org_sync_state
+                )),
+                Some((new_org, "op-new-workbench", OrgSyncState::Active))
+            );
+            assert!(wb.org_match_hint.is_none());
+        }
+
+        // Conservative checks: an Active old link is never auto-rebound, and kept_separate /
+        // kept_away are never overridden.
+        let mut active_wb_projects = make_projects(OrgSyncState::Revoked, OrgSyncState::Active);
+        let mut catalog = catalog_response(2, vec![new_wb.clone(), new_ops.clone()]);
+        catalog.org_id = new_org.into();
+        reconcile_org_catalog_with_hints(
+            &mut active_wb_projects,
+            &known_identities,
+            new_org,
+            Some("space-new"),
+            &catalog,
+            2_000,
+            &hints,
+            |p| p.starts_with(&managed_root),
+            |id| managed_root.join(id),
+        );
+        let ops = active_wb_projects
+            .iter()
+            .find(|p| p.id == "local-ops")
+            .unwrap();
+        assert_eq!(
+            ops.org_project.as_ref().map(|l| l.org_id.as_str()),
+            Some(new_org)
+        );
+        assert!(ops.org_match_hint.is_none());
+        let wb = active_wb_projects
+            .iter()
+            .find(|p| p.id == "local-workbench")
+            .unwrap();
+        assert_eq!(
+            wb.org_project
+                .as_ref()
+                .map(|l| (l.org_id.as_str(), l.org_sync_state)),
+            Some((old_org, OrgSyncState::Active))
+        );
+        assert_eq!(
+            wb.org_match_hint
+                .as_ref()
+                .map(|h| (h.org_id.as_str(), h.org_project_id.as_str())),
+            Some((new_org, "op-new-workbench"))
+        );
+
+        let mut kept_projects = make_projects(OrgSyncState::Revoked, OrgSyncState::Revoked);
+        kept_projects[0]
+            .kept_separate
+            .push(org_project_identity(new_org, "op-new-ops"));
+        kept_projects[1].kept_separate.push(org_kept_away(new_org));
+        reconcile_org_catalog_with_hints(
+            &mut kept_projects,
+            &known_identities,
+            new_org,
+            Some("space-new"),
+            &catalog,
+            2_000,
+            &hints,
+            |p| p.starts_with(&managed_root),
+            |id| managed_root.join(id),
+        );
+        let kept_ops = kept_projects.iter().find(|p| p.id == "local-ops").unwrap();
+        assert_eq!(
+            kept_ops
+                .org_project
+                .as_ref()
+                .map(|l| (l.org_id.as_str(), l.org_sync_state)),
+            Some((old_org, OrgSyncState::Revoked))
+        );
+        let kept_wb = kept_projects
+            .iter()
+            .find(|p| p.id == "local-workbench")
+            .unwrap();
+        assert_eq!(
+            kept_wb
+                .org_project
+                .as_ref()
+                .map(|l| (l.org_id.as_str(), l.org_sync_state)),
+            Some((old_org, OrgSyncState::Revoked))
+        );
+
+        // Truly ambiguous: two active catalog projects matching the same slug/name stay as hints.
+        let dup_ops = catalog_project(
+            "op-new-ops-dup",
+            "ops-alt",
+            "Ops",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![(
+                "r-new-ops-dup",
+                "kestrel-labs/ops-core",
+                "git@github.com:kestrel-labs/ops-core.git",
+            )],
+        );
+        let mut ambiguous_projects = make_projects(OrgSyncState::Revoked, OrgSyncState::Revoked);
+        let mut ambiguous_catalog = catalog_response(2, vec![new_ops, dup_ops, new_wb]);
+        ambiguous_catalog.org_id = new_org.into();
+        reconcile_org_catalog_with_hints(
+            &mut ambiguous_projects,
+            &known_identities,
+            new_org,
+            Some("space-new"),
+            &ambiguous_catalog,
+            2_000,
+            &hints,
+            |p| p.starts_with(&managed_root),
+            |id| managed_root.join(id),
+        );
+        let ambig_ops = ambiguous_projects
+            .iter()
+            .find(|p| p.id == "local-ops")
+            .unwrap();
+        assert_eq!(
+            ambig_ops
+                .org_project
+                .as_ref()
+                .map(|l| (l.org_id.as_str(), l.org_sync_state)),
+            Some((old_org, OrgSyncState::Revoked))
+        );
+        assert!(ambig_ops.org_match_hint.is_some());
     }
 }
