@@ -521,7 +521,7 @@ fn v7_to_v8_migration_backfills_starred_versions_and_creates_anchor_tables() {
         let user_version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(user_version, DERIVED_FROM_VERSION);
+        assert_eq!(user_version, PAGE_SHARE_ACCESS_VERSION);
         let tables: Vec<String> = conn
             .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
             .unwrap()
@@ -955,7 +955,7 @@ fn v8_to_v9_migration_adds_derived_from_json_and_preserves_provenance_across_rev
         let user_version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(user_version, DERIVED_FROM_VERSION);
+        assert_eq!(user_version, PAGE_SHARE_ACCESS_VERSION);
     }
 
     // Store provenance references (with deduplication) and verify roundtrip.

@@ -24,7 +24,7 @@ use crate::server::connection::blocking;
 use crate::server::parts::Parts;
 use crate::server::registry::ServerContext;
 use crate::server::remote_state::RemoteParts;
-use crate::server::share::page::{PutError, Sharing};
+use crate::server::share::page::{PageShareAccess, PutError, Sharing};
 use crate::server::workspace_state::WorkspaceParts;
 use crate::server::{Core, CoreError, CoreResult};
 
@@ -161,6 +161,96 @@ fn server_for_deliverable(
         }
     }
     Ok(chosen.unwrap_or_else(|| core.servers().primary()))
+}
+
+fn deliverable_share_access(
+    core: &Core,
+    server: &ServerContext,
+    items: &[ShareSource],
+    page_contexts: &HashMap<String, (String, String)>,
+) -> CoreResult<PageShareAccess> {
+    let mut boundary_org: Option<String> = None;
+    let mut project_id: Option<String> = None;
+
+    let record_org =
+        |boundary_org: &mut Option<String>, raw_or_canonical: String| -> CoreResult<()> {
+            let raw = if raw_or_canonical.contains('/') {
+                server.raw_org_id(&raw_or_canonical)
+            } else {
+                let trimmed = raw_or_canonical.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            };
+            let Some(raw) = raw else {
+                return Ok(());
+            };
+            if let Some(prev) = boundary_org.as_deref() {
+                if prev != raw {
+                    return Err(CoreError::from(
+                        "cannot combine deliverables from different organizations into one share",
+                    ));
+                }
+            } else {
+                *boundary_org = Some(raw);
+            }
+            Ok(())
+        };
+
+    let mut inspect_path = |raw: &str, agent: Option<&str>| -> CoreResult<()> {
+        let trimmed = raw.trim();
+        let candidate = if trimmed.is_empty() {
+            String::new()
+        } else {
+            let folder = core.workspaces().project_of(Path::new(trimmed));
+            if folder.is_empty() {
+                trimmed.to_owned()
+            } else {
+                folder
+            }
+        };
+        if let Some(org) =
+            crate::server::shares::caller_boundary_org(core, agent, candidate.as_str())
+        {
+            record_org(&mut boundary_org, org)?;
+        }
+        if project_id.is_none() && !candidate.is_empty() {
+            if let Some(link) = crate::server::shares::project_org_link(core, &candidate) {
+                project_id = Some(link.org_project_id);
+            }
+        }
+        Ok(())
+    };
+
+    for item in items {
+        match item {
+            ShareSource::File { path, .. } => inspect_path(path, None)?,
+            ShareSource::Page { id, .. } => {
+                if let Some((agent, project)) = page_contexts.get(id.trim()) {
+                    inspect_path(project, (!agent.is_empty()).then_some(agent.as_str()))?;
+                }
+            }
+        }
+    }
+    drop(inspect_path);
+
+    if boundary_org.is_none() && !server.is_cloud() {
+        if let Some(orgs) = server.account.orgs() {
+            if orgs.len() == 1 {
+                record_org(&mut boundary_org, orgs[0].id.clone())?;
+            }
+        }
+    }
+
+    let access_level = if boundary_org.is_some() || !server.is_cloud() {
+        "org".to_owned()
+    } else {
+        "public".to_owned()
+    };
+
+    Ok(PageShareAccess {
+        access_level: Some(access_level),
+        org_id: boundary_org,
+        project_id,
+    })
 }
 
 fn server_for_stored_deliverable(
@@ -1026,14 +1116,16 @@ pub(crate) async fn share_deliverable(
     };
 
     let server = server_for_deliverable(core, None, &params.items, &bundle.page_contexts)?;
+    let access = deliverable_share_access(core, &server, &params.items, &bundle.page_contexts)?;
     let upload_once = |id: String, key: String| {
         let server = server.clone();
+        let access = access.clone();
         let title = bundle.title.clone();
         let kind = bundle.kind.clone();
         let html = bundle.primary_html.clone();
         let manifest_items = bundle.manifest_items.clone();
         let assets = bundle.assets.clone();
-        let told = params.told;
+        let told = params.told && access.is_public();
         async move {
             let at = (id.as_str(), key.as_str());
             let sharing = Sharing {
@@ -1041,7 +1133,7 @@ pub(crate) async fn share_deliverable(
                 kind: Some(kind.clone()),
             };
             if assets.is_empty() {
-                return crate::server::share::page::put_universal_inline_on(
+                return crate::server::share::page::put_universal_inline_on_with_access(
                     &server,
                     at,
                     &title,
@@ -1050,10 +1142,11 @@ pub(crate) async fn share_deliverable(
                     &manifest_items,
                     &assets,
                     sharing,
+                    &access,
                 )
                 .await;
             }
-            match crate::server::share::page::put_universal_chunked_on(
+            match crate::server::share::page::put_universal_chunked_on_with_access(
                 &server,
                 at,
                 &title,
@@ -1065,11 +1158,12 @@ pub(crate) async fn share_deliverable(
                     told,
                     kind: Some(kind.clone()),
                 },
+                &access,
             )
             .await
             {
                 Err(PutError::DirectUnavailable) => {
-                    crate::server::share::page::put_universal_inline_on(
+                    crate::server::share::page::put_universal_inline_on_with_access(
                         &server,
                         at,
                         &title,
@@ -1078,6 +1172,7 @@ pub(crate) async fn share_deliverable(
                         &manifest_items,
                         &assets,
                         sharing,
+                        &access,
                     )
                     .await
                 }
