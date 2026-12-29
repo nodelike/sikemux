@@ -8,6 +8,7 @@
 use crate::server::remote_state::RemoteParts;
 use crate::server::repo_state::RepoParts;
 use crate::server::workspace_state::{WorkspaceCore, WorkspaceParts};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -53,6 +54,9 @@ pub struct Pushed {
     /// The newest commit it sent, when it sent any.
     #[serde(skip)]
     pub tip: Option<String>,
+    /// Maps each pre-rebase commit SHA that was pushed or replayed to its final SHA.
+    #[serde(skip)]
+    pub rebased: HashMap<String, String>,
 }
 
 impl Pushed {
@@ -250,6 +254,10 @@ pub fn force_push(
         sent_back: Vec::new(),
         blocked: Vec::new(),
         tip: Some(head),
+        rebased: commits
+            .iter()
+            .map(|(id, _)| ((*id).to_owned(), (*id).to_owned()))
+            .collect(),
     })
 }
 
@@ -377,6 +385,24 @@ fn push_as(
 ) -> Result<Pushed, String> {
     Ok(push_holding(
         dir, remote, whose, false, false, signing, None,
+    )?)
+}
+
+#[cfg(test)]
+pub(super) fn land_and_push_for_test(
+    dir: &Path,
+    remote: &str,
+    landing: &Landing,
+    signing: &Signing,
+) -> Result<Pushed, String> {
+    Ok(push_holding(
+        dir,
+        remote,
+        |_| Ok((true, "someone".to_owned())),
+        true,
+        false,
+        signing,
+        Some(landing),
     )?)
 }
 
@@ -553,6 +579,7 @@ fn push_once(
             blocked: Vec::new(),
             output: None,
             tip: None,
+            rebased: HashMap::new(),
         });
     }
     let shown = |commits: &[&Unpushed]| -> Vec<String> {
@@ -572,7 +599,8 @@ fn push_once(
     if as_is {
         land::steps(top, branch, &at, &head)?;
         let output = send(top, remote, &format!("{head}:refs/heads/{branch}"), &[])?;
-        let rebased = at == head || rebase_branch(signing, top, branch, &at, &head, true, LANDED)?;
+        let rebased_branch =
+            at == head || rebase_branch(signing, top, branch, &at, &head, true, LANDED)?;
         return Ok(Pushed {
             checkout: top.to_owned(),
             remote: remote.to_owned(),
@@ -581,9 +609,13 @@ fn push_once(
             kept: Vec::new(),
             sent_back: Vec::new(),
             blocked: Vec::new(),
-            note: (!rebased).then(|| not_landed_here(remote, branch)),
+            note: (!rebased_branch).then(|| not_landed_here(remote, branch)),
             output,
             tip: Some(head),
+            rebased: ours
+                .iter()
+                .map(|commit| (commit.id.clone(), commit.id.clone()))
+                .collect(),
         });
     }
     let cannot_go_alone = |commit: usize| {
@@ -608,16 +640,22 @@ fn push_once(
     };
     let base = base.ok_or_else(|| cannot_go_alone(last_mine))?;
     let mut tip = base.clone();
-    let mut going: Vec<&Unpushed> = Vec::new();
+    let mut going: Vec<(&Unpushed, Option<String>)> = Vec::new();
+    let mut rebased: HashMap<String, String> = HashMap::new();
     let mut blocked: Vec<Blocked> = Vec::new();
     for (at, commit) in unpushed.iter().enumerate() {
         if !commit.mine {
             continue;
         }
+        let before = tip.clone();
         match replay(signing, top, &tip, &[commit], clash) {
             Ok(next) => {
+                let made = (next != before).then(|| next.clone());
+                if let Some(sha) = &made {
+                    rebased.insert(commit.id.clone(), sha.clone());
+                }
                 tip = next;
-                going.push(commit);
+                going.push((commit, made));
             }
             Err(_) if moved && drop_clashing => blocked.push(Blocked {
                 id: commit.id.clone(),
@@ -636,14 +674,24 @@ fn push_once(
         }
     }
     let left: Vec<&Unpushed> = (unpushed.iter())
-        .filter(|commit| !going.iter().any(|gone| gone.id == commit.id))
+        .filter(|commit| !going.iter().any(|(gone, _)| gone.id == commit.id))
         .filter(|commit| !blocked.iter().any(|off| off.id == commit.id))
+        .collect();
+    let pushed_list: Vec<String> = going
+        .iter()
+        .map(|(commit, made)| {
+            let id = made.as_deref().unwrap_or(&commit.id);
+            match commit.by.as_str() {
+                NO_AGENT => format!("{} {}", short(id), commit.subject),
+                by => format!("{} {} (by {by})", short(id), commit.subject),
+            }
+        })
         .collect();
     let pushed = Pushed {
         checkout: top.to_owned(),
         remote: remote.to_owned(),
         branch: branch.to_owned(),
-        pushed: shown(&going),
+        pushed: pushed_list,
         kept: kept(&unpushed),
         note: None,
         sent_back: (blocked.iter())
@@ -659,26 +707,36 @@ fn push_once(
         blocked,
         output: None,
         tip: None,
+        rebased: HashMap::new(),
     };
     let landing = at != head;
     if going.is_empty() && pushed.blocked.is_empty() {
-        let rebased = !landing || rebase_branch(signing, top, branch, &at, &head, true, LANDED)?;
+        let rebased_branch =
+            !landing || rebase_branch(signing, top, branch, &at, &head, true, LANDED)?;
         return Ok(Pushed {
-            note: match rebased {
+            note: match rebased_branch {
                 true => pushed.note.clone(),
                 false => Some(not_landed_here(remote, branch)),
             },
+            rebased,
             ..pushed
         });
     }
-    let rebuilt =
-        replay(signing, top, &tip, &left, clash).map_err(|_| cannot_go_alone(last_mine))?;
+    let mut rebuilt = tip.clone();
+    for commit in &left {
+        let before = rebuilt.clone();
+        rebuilt = replay(signing, top, &rebuilt, &[commit], clash)
+            .map_err(|_| cannot_go_alone(last_mine))?;
+        if rebuilt != before {
+            rebased.insert(commit.id.clone(), rebuilt.clone());
+        }
+    }
     if !moved && tree(top, &rebuilt)? != tree(top, &head)? {
         return Err(cannot_go_alone(last_mine));
     }
     land::steps(top, branch, &at, &rebuilt)?;
     let output = send(top, remote, &format!("{tip}:refs/heads/{branch}"), &[])?;
-    let rebased = rebase_branch(
+    let rebased_branch = rebase_branch(
         signing,
         top,
         branch,
@@ -690,7 +748,7 @@ fn push_once(
             false => "push: other agents' unpushed commits go after the pushed ones",
         },
     )?;
-    let moving = (!rebased).then(|| match landing {
+    let moving = (!rebased_branch).then(|| match landing {
         true => not_landed_here(remote, branch),
         false => format!(
             "{branch} moved while pushing, so it still holds your pushed commits as they were; run git pull --rebase in this checkout to drop them"
@@ -703,6 +761,7 @@ fn push_once(
             (Some(moving), Some(waits)) => Some(format!("{waits} {moving}")),
             (moving, waits) => moving.or(waits),
         },
+        rebased,
         ..pushed
     })
 }

@@ -240,6 +240,7 @@ fn a_landed_commit_that_clashes_with_the_remote_comes_off_and_the_rest_push() {
     git_in(&other, &["push", "-q", "origin", "main"]);
     commit(&work, "x.txt", "changed\n", "clashes");
     commit(&work, "y.txt", "y\n", "fine");
+    let pre_fine = line(git_in(&work, &["rev-parse", "HEAD"]));
     let signing = Signing {
         key: None,
         hosts: Vec::new(),
@@ -252,6 +253,15 @@ fn a_landed_commit_that_clashes_with_the_remote_comes_off_and_the_rest_push() {
     assert_eq!(pushed.blocked.len(), 1);
     assert_eq!(pushed.blocked[0].subject, "clashes");
     assert_eq!(pushed.blocked[0].files, ["x.txt"]);
+    let post_fine = line(git_in(&remote, &["rev-parse", "main"]));
+    assert_ne!(post_fine, pre_fine);
+    assert_eq!(pushed.rebased.get(&pre_fine), Some(&post_fine));
+    assert_eq!(pushed.tip.as_deref(), Some(post_fine.as_str()));
+    assert!(
+        pushed.pushed[0].starts_with(short(&post_fine)),
+        "pushed list must name post-rebase SHA: {:?}",
+        pushed.pushed
+    );
 }
 
 /// On 2026-11-20 `git_commit` refused a release merge commit on `release/0.6` with

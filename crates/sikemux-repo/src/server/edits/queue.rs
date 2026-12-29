@@ -17,7 +17,7 @@ use crate::server::notify::Signal;
 use crate::server::remote_state::RemoteParts;
 use crate::server::repo_state::RepoParts;
 use crate::server::workspace_state::WorkspaceParts;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -131,6 +131,9 @@ fn shorts(commits: &[String]) -> String {
 
 /// The subjects of `commits`, quoted, which tell a lead what landed without commit ids.
 fn titles(repo: &Path, commits: &[String]) -> String {
+    if commits.is_empty() {
+        return "its commits".to_owned();
+    }
     let mut args = vec!["log", "--no-walk=unsorted", "--format=%s"];
     args.extend(commits.iter().map(String::as_str));
     let subjects = git(repo, &args).unwrap_or_default();
@@ -141,6 +144,20 @@ fn titles(repo: &Path, commits: &[String]) -> String {
         true => "its commits".to_owned(),
         false => quoted.join(", "),
     }
+}
+
+fn commit_subjects(repo: &Path, commits: &[String]) -> Vec<(String, String)> {
+    if commits.is_empty() {
+        return Vec::new();
+    }
+    let mut args = vec!["log", "--no-walk=unsorted", "--format=%H %s"];
+    args.extend(commits.iter().map(String::as_str));
+    git(repo, &args)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .map(|(sha, subject)| (sha.to_owned(), subject.to_owned()))
+        .collect()
 }
 
 #[derive(Serialize)]
@@ -1472,13 +1489,11 @@ async fn put_on(core: &Arc<Core>, key: &Key, stacked: Stack) {
         });
         if !waiting.push && !commits_on_remote(&key.0, &key.1, commits) {
             let local = local_only(&key.0, &key.1, commits);
-            let on = format!(
-                "{} is on {} as {}{local}",
-                waiting.short(),
-                key.1,
-                shorts(commits)
+            tell(
+                core,
+                &waiting.agent,
+                landed_local_notice(waiting.short(), &key.1, commits, &local, &stays),
             );
-            tell(core, &waiting.agent, format!("Your land of {on}.{stays}"));
             let landed = format!("Landed {} on {}{local}.", titles(&key.0, commits), key.1);
             tell_lead(core, &waiting.agent, landed, true);
         } else if sent_back(&waiting.agent) {
@@ -1496,14 +1511,11 @@ async fn put_on(core: &Arc<Core>, key: &Key, stacked: Stack) {
             let said = (pushed.iter().filter_map(|pushed| pushed.note.as_deref()))
                 .map(|note| format!(" {note}"))
                 .collect::<String>();
-            let on = format!(
-                "{} is on {} and origin/{} as {}.{said}",
-                waiting.short(),
-                key.1,
-                key.1,
-                shorts(commits)
+            tell(
+                core,
+                &waiting.agent,
+                landed_pushed_notice(waiting.short(), &key.1, commits, &said, &stays),
             );
-            tell(core, &waiting.agent, format!("Your land of {on}{stays}"));
             if let Some(branch) = waiting.checkout.as_deref().and_then(published::branch_of) {
                 published::clear_landed(core, &key.0, &branch);
             }
@@ -1516,6 +1528,32 @@ async fn put_on(core: &Arc<Core>, key: &Key, stacked: Stack) {
             tell_lead(core, &waiting.agent, landed, true);
         }
     }
+}
+
+fn landed_local_notice(
+    queued_short: &str,
+    branch: &str,
+    commits: &[String],
+    local: &str,
+    stays: &str,
+) -> String {
+    format!(
+        "Your land of {queued_short} is on {branch} as {}{local}.{stays}",
+        shorts(commits)
+    )
+}
+
+fn landed_pushed_notice(
+    queued_short: &str,
+    branch: &str,
+    commits: &[String],
+    said: &str,
+    stays: &str,
+) -> String {
+    format!(
+        "Your land of {queued_short} is on {branch} and origin/{branch} as {}.{said}{stays}",
+        shorts(commits)
+    )
 }
 
 type Landed = Vec<(Waiting, Vec<String>, Option<String>)>;
@@ -1631,6 +1669,56 @@ fn clashing(repo: &Path, base: &str, stacked: &Stack, paths: &[PathBuf]) -> Vec<
     found
 }
 
+/// Resolves the exact post-rebase commit SHAs that landed for `laid` on `base` (and
+/// `origin/{base}` when pushed), preserving oldest-first order for multi-commit ranges.
+fn resolved_landed_commits(
+    laid: &Laid,
+    pushed: Option<&super::push::Pushed>,
+    blocked: bool,
+) -> Vec<String> {
+    if blocked {
+        return laid.commits.clone();
+    }
+    let Some(pushed) = pushed else {
+        return laid.commits.clone();
+    };
+    if pushed.rebased.is_empty() {
+        return laid.commits.clone();
+    }
+    let mapped: Vec<String> = laid
+        .commits
+        .iter()
+        .filter_map(|sha| pushed.rebased.get(sha).cloned())
+        .collect();
+    if mapped.is_empty() {
+        laid.commits.clone()
+    } else {
+        mapped
+    }
+}
+
+fn final_landed_tip(
+    repo: &Path,
+    base: &str,
+    stacked: &Stack,
+    pushed: Option<&super::push::Pushed>,
+) -> String {
+    match pushed {
+        Some(pushed) if pushed.note.is_none() => {
+            git(repo, &["rev-parse", &format!("refs/heads/{base}")])
+                .map(line)
+                .ok()
+                .or_else(|| pushed.tip.clone())
+                .unwrap_or_else(|| stacked.top().to_owned())
+        }
+        Some(pushed) => pushed
+            .tip
+            .clone()
+            .unwrap_or_else(|| stacked.top().to_owned()),
+        None => stacked.top().to_owned(),
+    }
+}
+
 /// Brings each landed agent's checkout up to the final landed tip (falling back
 /// to its own landed tip on clash) and says they landed.
 fn landed(
@@ -1643,15 +1731,7 @@ fn landed(
     let fallback_project = core.workspaces().project_of(repo);
     let mut touched_projects: BTreeSet<String> = BTreeSet::new();
     let signing = Signing::of(core);
-    let final_tip = match pushed {
-        Some(pushed) if pushed.blocked.is_empty() && pushed.note.is_none() => {
-            git(repo, &["rev-parse", &format!("refs/heads/{base}")])
-                .map(line)
-                .unwrap_or_else(|_| stacked.top().to_owned())
-        }
-        _ => stacked.top().to_owned(),
-    };
-    let mut onto = stacked.tip.clone();
+    let final_tip = final_landed_tip(repo, base, stacked, pushed);
     let mut landed = Vec::with_capacity(stacked.laid.len());
     let mut rebased = HashMap::new();
     for laid in &stacked.laid {
@@ -1662,6 +1742,11 @@ fn landed(
                 .iter()
                 .any(|blocked| blocked.owners.iter().any(|owner| owner == &waiting.agent))
         });
+        let landed_commits = resolved_landed_commits(laid, pushed, blocked);
+        let own_tip = landed_commits
+            .last()
+            .map(String::as_str)
+            .unwrap_or(laid.tip.as_str());
         let preferred = if blocked {
             laid.tip.as_str()
         } else {
@@ -1669,8 +1754,8 @@ fn landed(
         };
         let stays = waiting.checkout.as_deref().and_then(|checkout| {
             let mut followed = land::follow(&signing, checkout, &waiting.head, preferred);
-            if followed.stays.is_some() && preferred != laid.tip {
-                followed = land::follow(&signing, checkout, &waiting.head, &laid.tip);
+            if followed.stays.is_some() && preferred != own_tip {
+                followed = land::follow(&signing, checkout, &waiting.head, own_tip);
             }
             for (old, new) in followed.rebased {
                 rebased.insert((waiting.agent.clone(), old), new);
@@ -1679,20 +1764,12 @@ fn landed(
         });
         core.build_outputs().landed(&waiting.agent);
         (core.repo_above().turn_state_committed)(core, &waiting.agent);
-        let made = format!("{onto}..{}", laid.tip);
-        let commits: Vec<(String, String)> =
-            git(repo, &["log", "--reverse", "--format=%H %s", &made])
-                .unwrap_or_default()
-                .lines()
-                .filter_map(|line| line.split_once(' '))
-                .map(|(sha, subject)| (sha.to_owned(), subject.to_owned()))
-                .collect();
+        let commits = commit_subjects(repo, &landed_commits);
         let agent_project =
             agent_project_key(core, &waiting.agent).unwrap_or_else(|| fallback_project.clone());
         touched_projects.insert(agent_project.clone());
         (core.repo_above().board_committed)(core, &agent_project, &waiting.agent, &commits, true);
-        onto = laid.tip.clone();
-        landed.push((waiting.clone(), laid.commits.clone(), stays));
+        landed.push((waiting.clone(), landed_commits, stays));
     }
     if let Ok(raw_diff) = git(
         repo,
@@ -2207,6 +2284,244 @@ fn land_checks_due(repo: &Path, from: &str, to: &str) -> Vec<(LandCheck, Vec<Str
         .collect()
 }
 
+const LAND_CHECK_EXCERPT_MAX_CHARS: usize = 3000;
+const LAND_CHECK_TAIL_CHARS: usize = 1500;
+const LAND_CHECK_FAILURE_MAX_CHARS: usize = 1500;
+const LAND_CHECK_FAILURE_MAX_LINES: usize = 24;
+const LAND_CHECK_FAILURE_LINE_CHARS: usize = 240;
+
+fn tail_chars(text: &str, max_chars: usize) -> String {
+    let text = text.trim();
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_owned();
+    }
+    let kept: String = text.chars().skip(count - max_chars).collect();
+    format!("…{kept}")
+}
+
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let kept: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{kept}…")
+}
+
+fn strip_ansi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            match chars.next() {
+                Some('[') => {
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    let mut prev_esc = false;
+                    for next in chars.by_ref() {
+                        if next == '\u{7}' || (prev_esc && next == '\\') {
+                            break;
+                        }
+                        prev_esc = next == '\u{1b}';
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn contains_zero_count(lower: &str, needle: &str) -> bool {
+    lower.match_indices(needle).any(|(abs, _)| {
+        let preceded_by_digit = lower
+            .get(..abs)
+            .and_then(|before| before.chars().next_back())
+            .is_some_and(|c| c.is_ascii_digit());
+        let followed_by_alnum = lower
+            .get(abs + needle.len()..)
+            .and_then(|after| after.chars().next())
+            .is_some_and(|c| c.is_ascii_alphanumeric());
+        !preceded_by_digit && !followed_by_alnum
+    })
+}
+
+fn contains_ascii_word(text: &str, word: &str) -> bool {
+    text.match_indices(word).any(|(abs, _)| {
+        let before_alnum = text
+            .get(..abs)
+            .and_then(|before| before.chars().next_back())
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let after_alnum = text
+            .get(abs + word.len()..)
+            .and_then(|after| after.chars().next())
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        !before_alnum && !after_alnum
+    })
+}
+
+fn is_eslint_error_line(trimmed: &str) -> bool {
+    let mut parts = trimmed.split_whitespace();
+    let Some(loc) = parts.next() else {
+        return false;
+    };
+    let Some((line, col)) = loc.split_once(':') else {
+        return false;
+    };
+    !line.is_empty()
+        && !col.is_empty()
+        && line.bytes().all(|b| b.is_ascii_digit())
+        && col.bytes().all(|b| b.is_ascii_digit())
+        && parts.next() == Some("error")
+}
+
+fn is_land_check_failure_line(plain_line: &str) -> bool {
+    let trimmed = plain_line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "ok"
+        || lower.starts_with("ok ")
+        || lower.starts_with("ok\t")
+        || lower.ends_with("... ok")
+        || trimmed.starts_with("PASS ")
+        || trimmed.starts_with("PASS\t")
+        || trimmed.starts_with('✓')
+        || trimmed.starts_with('✔')
+    {
+        return false;
+    }
+    if [
+        "compiling ",
+        "checking ",
+        "downloading ",
+        "downloaded ",
+        "finished ",
+        "running ",
+        "warning:",
+        "warning[",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+    {
+        return false;
+    }
+    if lower == "not ok" || lower.starts_with("not ok ") || lower.starts_with("not ok\t") {
+        return true;
+    }
+    if lower.strip_prefix("# fail ").is_some_and(|rest| {
+        rest.trim_start()
+            .starts_with(|c: char| ('1'..='9').contains(&c))
+    }) {
+        return true;
+    }
+    if trimmed.starts_with('✖') || trimmed.starts_with('✗') || trimmed.starts_with("× ") {
+        return !(contains_zero_count(&lower, "0 failed")
+            && contains_zero_count(&lower, "0 errors"));
+    }
+    if lower.contains("error:")
+        || lower.contains("error[e")
+        || lower.contains("error ts")
+        || lower.contains("err_assertion")
+        || lower.contains("assertionerror")
+        || lower.contains("assertion failed")
+        || lower.contains("assertion `")
+        || lower.contains("panicked at")
+        || lower.starts_with("failuretype:")
+        || is_eslint_error_line(trimmed)
+    {
+        return true;
+    }
+    let zero_failed = contains_zero_count(&lower, "0 failed")
+        || contains_zero_count(&lower, "0 fail")
+        || contains_zero_count(&lower, "failed: 0")
+        || contains_zero_count(&lower, "fail: 0");
+    if !zero_failed
+        && (lower.contains("test result: failed")
+            || contains_ascii_word(trimmed, "FAIL")
+            || contains_ascii_word(trimmed, "FAILED"))
+    {
+        return true;
+    }
+    false
+}
+
+/// Keeps land check failure output bounded while surfacing earlier failure-relevant lines that
+/// passing output would otherwise push out of the tail.
+fn format_land_check_failure(output: &str) -> String {
+    let trimmed = output.trim();
+    if trimmed.chars().count() <= LAND_CHECK_EXCERPT_MAX_CHARS {
+        return trimmed.to_owned();
+    }
+    let tail = tail_chars(trimmed, LAND_CHECK_TAIL_CHARS);
+    // Line 0 of a truncated tail (`…<partial>`) may be cut mid-line, so compare only against
+    // complete lines in `tail`.
+    let tail_lines: HashSet<String> = tail
+        .lines()
+        .skip(usize::from(tail.starts_with('…')))
+        .map(|line| strip_ansi(line).trim().to_owned())
+        .filter(|line| !line.is_empty())
+        .collect();
+
+    let plain_lines: Vec<String> = trimmed.lines().map(strip_ansi).collect();
+    let mut extracted: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut used_chars = 0usize;
+    let mut omitted = 0usize;
+
+    for (idx, line) in plain_lines.iter().enumerate() {
+        if !is_land_check_failure_line(line) {
+            continue;
+        }
+        let clean = line.trim();
+        let location = plain_lines
+            .get(idx + 1)
+            .map(|next| next.trim())
+            .filter(|next| next.starts_with("-->"));
+        let in_tail = match location {
+            Some(loc) => tail_lines.contains(clean) && tail_lines.contains(loc),
+            None => tail_lines.contains(clean),
+        };
+        if in_tail {
+            continue;
+        }
+        let entry = match location {
+            Some(loc) => format!("{clean}  {loc}"),
+            None => clean.to_owned(),
+        };
+        let clipped = clip_chars(&entry, LAND_CHECK_FAILURE_LINE_CHARS);
+        if tail_lines.contains(&clipped) || !seen.insert(clipped.clone()) {
+            continue;
+        }
+        let needed = clipped.chars().count() + usize::from(!extracted.is_empty());
+        if extracted.len() < LAND_CHECK_FAILURE_MAX_LINES
+            && used_chars + needed <= LAND_CHECK_FAILURE_MAX_CHARS
+        {
+            used_chars += needed;
+            extracted.push(clipped);
+        } else {
+            omitted += 1;
+        }
+    }
+
+    if extracted.is_empty() {
+        return crate::git::tail(output);
+    }
+    if omitted > 0 {
+        let noun = if omitted == 1 { "line" } else { "lines" };
+        extracted.push(format!("… ({omitted} more failure {noun} omitted)"));
+    }
+    format!("Failure lines:\n{}\n\nTail:\n{tail}", extracted.join("\n"))
+}
+
 /// Why `check` fails in `checkout` on `files`, or none when it passes.
 fn run_land_check(checkout: &Path, check: &LandCheck, files: &[String]) -> Option<String> {
     let output = shell(
@@ -2221,7 +2536,7 @@ fn run_land_check(checkout: &Path, check: &LandCheck, files: &[String]) -> Optio
     Some(format!(
         "{} fails on it:\n\n{}\nFix that and land again.",
         check.label,
-        crate::git::tail(&output)
+        format_land_check_failure(&output)
     ))
 }
 
@@ -3110,5 +3425,413 @@ mod tests {
         assert!(transient_no_progress
             .iter()
             .all(|(_, action)| matches!(action, RemainingAction::SendBack(_))));
+    }
+
+    #[test]
+    fn land_check_failure_surfaces_early_failures_when_passing_lines_flood_tail() {
+        // TAP output: early failure flooded by hundreds of passing tests (including passing test
+        // names containing "error" and "failed").
+        let mut tap = String::from("TAP version 13\n");
+        tap.push_str("ok 1 - parses valid frame\n");
+        tap.push_str("not ok 2 - rejects malformed handshake\n");
+        tap.push_str("  ---\n");
+        tap.push_str("  failureType: 'testCodeFailure'\n");
+        tap.push_str("  error: 'AssertionError [ERR_ASSERTION]: expected 200 to equal 400'\n");
+        tap.push_str("  code: 'ERR_ASSERTION'\n");
+        tap.push_str("  ...\n");
+        for i in 3..=220 {
+            tap.push_str(&format!(
+                "ok {i} - handles error recovery and failed retry path #{i}\n"
+            ));
+        }
+        tap.push_str("# tests 220\n# pass 219\n# fail 1\n");
+
+        assert!(tap.chars().count() > LAND_CHECK_EXCERPT_MAX_CHARS);
+        let formatted = format_land_check_failure(&tap);
+        assert!(
+            formatted.contains("Failure lines:\n"),
+            "expected extracted failure lines section: {formatted}"
+        );
+        assert!(
+            formatted.contains("not ok 2 - rejects malformed handshake"),
+            "missing early TAP failure: {formatted}"
+        );
+        assert!(
+            formatted.contains("AssertionError [ERR_ASSERTION]: expected 200 to equal 400"),
+            "missing assertion error: {formatted}"
+        );
+        assert!(
+            formatted.contains("\n\nTail:\n"),
+            "expected tail section alongside failure lines: {formatted}"
+        );
+        assert!(
+            formatted.contains("# fail 1"),
+            "tail summary should remain visible: {formatted}"
+        );
+        assert_eq!(
+            formatted.matches("# fail 1").count(),
+            1,
+            "tail failure line must be deduped against extracted lines: {formatted}"
+        );
+        assert!(
+            !formatted
+                .split("\n\nTail:\n")
+                .next()
+                .unwrap_or_default()
+                .contains("handles error recovery"),
+            "passing TAP lines mentioning error/failed must not be extracted: {formatted}"
+        );
+        assert!(
+            formatted.chars().count() <= 3_400,
+            "formatted output must remain bounded, got {} chars",
+            formatted.chars().count()
+        );
+
+        // Rust/JS compiler & test failures with ANSI codes and duplicate lines flooded by tail.
+        let mut mixed = String::new();
+        mixed.push_str("\u{1b}[31mFAIL\u{1b}[0m src/protocol.test.ts\n");
+        mixed.push_str("test queue::bad_case ... FAILED\n");
+        mixed.push_str("test queue::bad_case ... FAILED\n");
+        mixed.push_str("error[E0308]: mismatched types\n");
+        mixed.push_str(" --> crates/sikemux-repo/src/lib.rs:42:9\n");
+        mixed.push_str("assertion `left == right` failed\n");
+        mixed.push_str("error: aborting due to 1 previous error\n");
+        for i in 0..180 {
+            mixed.push_str(&format!(
+                "test suite::test_error_handling_case_{i:03} ... ok\n"
+            ));
+        }
+        mixed.push_str("test result: FAILED. 180 passed; 1 failed; 0 ignored\n");
+
+        let formatted_mixed = format_land_check_failure(&mixed);
+        let extracted_only = formatted_mixed.split("\n\nTail:\n").next().unwrap_or("");
+        assert!(
+            extracted_only.contains("FAIL src/protocol.test.ts"),
+            "missing ANSI-stripped FAIL line: {formatted_mixed}"
+        );
+        assert_eq!(
+            extracted_only
+                .matches("test queue::bad_case ... FAILED")
+                .count(),
+            1,
+            "duplicate failure lines must be deduped: {formatted_mixed}"
+        );
+        assert!(
+            extracted_only.contains(
+                "error[E0308]: mismatched types  --> crates/sikemux-repo/src/lib.rs:42:9"
+            ),
+            "missing rustc error with source location: {formatted_mixed}"
+        );
+        assert!(
+            extracted_only.contains("assertion `left == right` failed"),
+            "missing assertion line: {formatted_mixed}"
+        );
+        assert!(
+            !extracted_only.contains("test result: FAILED"),
+            "tail-visible failure summary must not be duplicated above: {formatted_mixed}"
+        );
+        assert!(
+            formatted_mixed.contains("test result: FAILED. 180 passed; 1 failed; 0 ignored"),
+            "tail-visible failure summary must remain in tail: {formatted_mixed}"
+        );
+        assert!(
+            !extracted_only.contains("... ok"),
+            "passing rust tests must not be extracted: {formatted_mixed}"
+        );
+
+        // Unbounded flood of failure lines stays strictly capped with omission count.
+        let mut flood = String::new();
+        for i in 1..=200 {
+            flood.push_str(&format!(
+                "not ok {i} - failing case number {i} with extra diagnostic detail\n"
+            ));
+        }
+        let formatted_flood = format_land_check_failure(&flood);
+        assert!(
+            formatted_flood.contains("more failure lines omitted"),
+            "expected omission notice under failure flood: {formatted_flood}"
+        );
+        assert!(
+            formatted_flood.chars().count() <= 3_400,
+            "flooded output must remain bounded, got {} chars",
+            formatted_flood.chars().count()
+        );
+
+        // Short output returns verbatim without a redundant Failure lines header.
+        let short = "not ok 1 - tiny failure\n# fail 1\n";
+        assert_eq!(format_land_check_failure(short), short.trim());
+    }
+
+    #[test]
+    fn run_land_check_includes_early_failure_lines_alongside_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = serde_json::json!({
+            "version": 1,
+            "landChecks": [{
+                "label": "protocol TAP tests",
+                "command": "printf 'not ok 1 - early failure\\n'; i=2; while [ \"$i\" -le 180 ]; do printf 'ok %d - passing test case with verbose output padding line %d\\n' \"$i\" \"$i\"; i=$((i + 1)); done; printf '# fail 1\\n'; exit 1",
+                "when": ["**/*"]
+            }]
+        });
+        let (parsed, _) = crate::tasks::config::validate(&config).unwrap();
+        let check = &parsed.land_checks[0];
+        let failure = run_land_check(dir.path(), check, &[]).expect("check should fail");
+        assert!(
+            failure.contains("protocol TAP tests fails on it:"),
+            "unexpected header: {failure}"
+        );
+        assert!(
+            failure.contains("not ok 1 - early failure"),
+            "early TAP failure must be surfaced: {failure}"
+        );
+        assert!(
+            failure.contains("# fail 1"),
+            "tail summary must be retained: {failure}"
+        );
+        assert!(
+            failure.chars().count() <= 3_600,
+            "run_land_check message must stay bounded, got {} chars",
+            failure.chars().count()
+        );
+    }
+
+    #[test]
+    fn post_rebase_shas_reported_for_fast_forward_and_rebased_multi_commit_lands() {
+        let root = tempfile::tempdir().unwrap();
+        let root = sikemux_process::files::real_path(root.path()).unwrap();
+        let origin = root.join("origin.git");
+        let repo = root.join("repo");
+        let peer = root.join("peer");
+        let signing = Signing {
+            key: None,
+            hosts: Vec::new(),
+        };
+
+        let commit_file = |dir: &Path, file: &str, body: &str, msg: &str| -> String {
+            std::fs::write(dir.join(file), body).unwrap();
+            git(dir, &["add", file]).unwrap();
+            git(dir, &["commit", "-qm", msg]).unwrap();
+            line(git(dir, &["rev-parse", "HEAD"]).unwrap())
+        };
+
+        git(&root, &["init", "-q", "--bare", "-b", "main", "origin.git"]).unwrap();
+        git(&root, &["clone", "-q", origin.to_str().unwrap(), "repo"]).unwrap();
+        git(&repo, &["config", "user.email", "test@example.com"]).unwrap();
+        git(&repo, &["config", "user.name", "Test"]).unwrap();
+        git(&repo, &["checkout", "-q", "-b", "main"]).unwrap();
+        let m0 = commit_file(&repo, "base.txt", "base\n", "base");
+        git(&repo, &["push", "-q", "-u", "origin", "main"]).unwrap();
+
+        // 1. Fast-forward multi-commit land onto main & origin/main.
+        let wt_ff = root.join("wt-ff");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/ff",
+                wt_ff.to_str().unwrap(),
+                "main",
+            ],
+        )
+        .unwrap();
+        commit_file(&wt_ff, "ff1.txt", "1\n", "ff commit 1");
+        let ff_head = commit_file(&wt_ff, "ff2.txt", "2\n", "ff commit 2");
+        let ff_waiting = Waiting {
+            agent: "agent-ff".to_owned(),
+            checkout: Some(wt_ff.clone()),
+            head: ff_head.clone(),
+            since: None,
+            push: true,
+            solo: false,
+            queued_at: 1,
+            checking: true,
+            ran_out_of_time: false,
+        };
+        let key: Key = (repo.clone(), "main".to_owned());
+        let ff_stack = stack(&signing, &key, std::slice::from_ref(&ff_waiting)).unwrap();
+        assert_eq!(ff_stack.laid.len(), 1);
+        assert_eq!(ff_stack.laid[0].commits.len(), 2);
+        let ff_landing = super::super::push::Landing {
+            branch: "main",
+            from: &ff_stack.here,
+            to: ff_stack.top(),
+        };
+        let ff_pushed =
+            super::super::push::land_and_push_for_test(&repo, "origin", &ff_landing, &signing)
+                .unwrap();
+        let ff_actual: Vec<String> = git(
+            &repo,
+            &["rev-list", "--reverse", &format!("{m0}..refs/heads/main")],
+        )
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+        let ff_origin: Vec<String> = git(
+            &origin,
+            &["rev-list", "--reverse", &format!("{m0}..refs/heads/main")],
+        )
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+        let ff_resolved = resolved_landed_commits(&ff_stack.laid[0], Some(&ff_pushed), false);
+        assert_eq!(ff_resolved, ff_actual);
+        assert_eq!(ff_resolved, ff_origin);
+        assert_eq!(
+            final_landed_tip(&repo, "main", &ff_stack, Some(&ff_pushed)),
+            *ff_actual.last().unwrap()
+        );
+        let ff_notice = landed_pushed_notice(ff_waiting.short(), "main", &ff_resolved, "", "");
+        assert!(
+            ff_notice.contains(&shorts(&ff_actual)),
+            "fast-forward notice should list exact landed SHAs: {ff_notice}"
+        );
+
+        // 2. Rebased batched multi-commit lands when origin/main advances before push.
+        let m1 = line(git(&repo, &["rev-parse", "refs/heads/main"]).unwrap());
+        let wt_a = root.join("wt-a");
+        let wt_b = root.join("wt-b");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/a",
+                wt_a.to_str().unwrap(),
+                "main",
+            ],
+        )
+        .unwrap();
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/b",
+                wt_b.to_str().unwrap(),
+                "main",
+            ],
+        )
+        .unwrap();
+        commit_file(&wt_a, "a1.txt", "a1\n", "agent A commit 1");
+        let a_head = commit_file(&wt_a, "a2.txt", "a2\n", "agent A commit 2");
+        commit_file(&wt_b, "b1.txt", "b1\n", "agent B commit 1");
+        let b_head = commit_file(&wt_b, "b2.txt", "b2\n", "agent B commit 2");
+
+        let wait_a = Waiting {
+            agent: "agent-a".to_owned(),
+            checkout: Some(wt_a.clone()),
+            head: a_head,
+            since: None,
+            push: true,
+            solo: false,
+            queued_at: 2,
+            checking: true,
+            ran_out_of_time: false,
+        };
+        let wait_b = Waiting {
+            agent: "agent-b".to_owned(),
+            checkout: Some(wt_b.clone()),
+            head: b_head,
+            since: None,
+            push: true,
+            solo: false,
+            queued_at: 3,
+            checking: true,
+            ran_out_of_time: false,
+        };
+
+        // Stack lays A and B onto local main (m1), producing pre-rebase SHAs.
+        let batch_stack = stack(&signing, &key, &[wait_a.clone(), wait_b.clone()]).unwrap();
+        assert_eq!(batch_stack.laid.len(), 2);
+        let pre_a = batch_stack.laid[0].commits.clone();
+        let pre_b = batch_stack.laid[1].commits.clone();
+        assert_eq!(pre_a.len(), 2);
+        assert_eq!(pre_b.len(), 2);
+
+        // Meanwhile, another clone pushes a non-conflicting commit to origin/main.
+        git(&root, &["clone", "-q", origin.to_str().unwrap(), "peer"]).unwrap();
+        git(&peer, &["config", "user.email", "peer@example.com"]).unwrap();
+        git(&peer, &["config", "user.name", "Peer"]).unwrap();
+        let m2 = commit_file(&peer, "remote.txt", "remote\n", "remote advance");
+        git(&peer, &["push", "-q", "origin", "main"]).unwrap();
+        assert_ne!(m2, m1);
+
+        // Push rebases the stacked batch onto m2, creating brand new SHAs on main & origin/main.
+        let batch_landing = super::super::push::Landing {
+            branch: "main",
+            from: &batch_stack.here,
+            to: batch_stack.top(),
+        };
+        let pushed =
+            super::super::push::land_and_push_for_test(&repo, "origin", &batch_landing, &signing)
+                .unwrap();
+
+        let landed_on_main: Vec<String> = git(
+            &repo,
+            &["rev-list", "--reverse", &format!("{m2}..refs/heads/main")],
+        )
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+        let landed_on_origin: Vec<String> = git(
+            &origin,
+            &["rev-list", "--reverse", &format!("{m2}..refs/heads/main")],
+        )
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(landed_on_main.len(), 4);
+        assert_eq!(landed_on_main, landed_on_origin);
+
+        let resolved_a = resolved_landed_commits(&batch_stack.laid[0], Some(&pushed), false);
+        let resolved_b = resolved_landed_commits(&batch_stack.laid[1], Some(&pushed), false);
+
+        // Post-rebase SHAs differ from pre-rebase SHAs and match main + origin/main verbatim.
+        assert_ne!(resolved_a, pre_a);
+        assert_ne!(resolved_b, pre_b);
+        assert_eq!(resolved_a, landed_on_main[0..2]);
+        assert_eq!(resolved_b, landed_on_main[2..4]);
+        assert_eq!(
+            final_landed_tip(&repo, "main", &batch_stack, Some(&pushed)),
+            landed_on_main[3]
+        );
+        assert_eq!(
+            commit_subjects(&repo, &resolved_a),
+            vec![
+                (landed_on_main[0].clone(), "agent A commit 1".to_owned()),
+                (landed_on_main[1].clone(), "agent A commit 2".to_owned()),
+            ]
+        );
+        assert_eq!(
+            commit_subjects(&repo, &resolved_b),
+            vec![
+                (landed_on_main[2].clone(), "agent B commit 1".to_owned()),
+                (landed_on_main[3].clone(), "agent B commit 2".to_owned()),
+            ]
+        );
+
+        let notice_a = landed_pushed_notice(wait_a.short(), "main", &resolved_a, "", "");
+        let notice_b = landed_pushed_notice(wait_b.short(), "main", &resolved_b, "", "");
+        assert!(
+            notice_a.contains(&shorts(&landed_on_main[0..2]))
+                && !notice_a.contains(&shorts(&pre_a)),
+            "agent A notice must report post-rebase SHAs, not pre-rebase: {notice_a}"
+        );
+        assert!(
+            notice_b.contains(&shorts(&landed_on_main[2..4]))
+                && !notice_b.contains(&shorts(&pre_b)),
+            "agent B notice must report post-rebase SHAs, not pre-rebase: {notice_b}"
+        );
     }
 }
