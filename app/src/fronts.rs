@@ -692,7 +692,6 @@ impl Workbench {
         self.note_visit();
         self.note_front_copy();
         self.watch_hosts_page();
-        self.watch_swarm();
         self.watch_ports();
         self.publish_on_screen(cx);
     }

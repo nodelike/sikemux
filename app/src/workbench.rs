@@ -89,9 +89,12 @@ pub struct Workbench {
     /// What the per-project and worktree watches were last made for.
     pub(crate) watched: feed::Watched,
     pub hosts_page: crate::hosts::page::Page,
-    pub swarm: crate::swarm::Page,
+    /// Whether a freeze or a resume is on its way to the core.
+    pub(crate) braking: bool,
+    /// Whether the card that raises a reached spending limit is open.
+    pub(crate) limit_card: bool,
     pub thoughts: crate::thoughts::Page,
-    /// Swarm or Devices while one covers the stage in place of the tab in front.
+    /// Devices, the Library or Thoughts while one covers the stage in place of the tab in front.
     pub(crate) screen: Option<crate::stage_screen::Shown>,
     pub battery: Option<Battery>,
     pub agent_setup: crate::agents::setup::Setup,
@@ -502,7 +505,8 @@ impl Workbench {
             keys: Keyboard::new(window, cx),
             watched: feed::Watched::default(),
             hosts_page: crate::hosts::page::Page::new(window, cx),
-            swarm: crate::swarm::Page::new(cx),
+            braking: false,
+            limit_card: false,
             thoughts: crate::thoughts::Page::new(cx),
             screen: None,
             battery,

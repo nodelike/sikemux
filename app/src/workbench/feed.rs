@@ -532,7 +532,7 @@ impl Workbench {
             dirty |= PartSet::BAR | PartSet::AGENTS | PartSet::STAGE;
             agents_dirty = true;
         }
-        if prev.load != next.load && here {
+        if here && (prev.load != next.load || crate::freeze::chip_moved(prev, next)) {
             dirty |= PartSet::BAR;
         }
         if prev.alerts != next.alerts {
@@ -667,6 +667,7 @@ impl Workbench {
                 let voice_call = view.voice_call.clone();
                 crate::ui::moving_face::set_on(view.face_style.motion, cx);
                 self.feeds.this.view = Some(Arc::clone(&view));
+                self.limit_card &= self.stopped_at_limit().is_some();
                 self.sync_voice_call_from_view(voice_call.as_ref(), cx);
                 if faces_moved {
                     Target::here(&self.asks).watch_plain(Read::TeamThreads);

@@ -48,6 +48,7 @@ pub struct State {
     pub connectors: Option<connectors::Fields>,
     pub general: Option<general::Fields>,
     pub keybindings: Option<keybindings::Fields>,
+    pub limits: Option<limits::Fields>,
     pub servers: servers::Fields,
     pub settled: Option<settled::Fields>,
     pub team: Option<team::Fields>,
@@ -147,7 +148,13 @@ pub fn prepare(bench: &Workbench, page: Page, window: &Window, cx: &mut Context<
     let wanted: Vec<Make> = match page {
         Page::Vault => [agent_vault].into(),
         Page::General => [missing(pages.general.is_some(), general::make)].into(),
-        Page::Notifications => [agents].into(),
+        Page::Notifications => {
+            let limits: Option<Make> = match &pages.limits {
+                Some(fields) if !limits::stale(fields, bench) => None,
+                _ => Some(limits::make),
+            };
+            [limits, agents].into()
+        }
         Page::Voice => {
             let voice: Option<Make> = match &pages.voice {
                 None => Some(voice::make),
@@ -228,7 +235,7 @@ pub fn render(
         (Page::Team, None) => team::render(bench, pages, &lit, this, cx),
         (Page::Vault, None) => vault::render(bench, pages, &lit, this, cx),
         (Page::General, None) => general::render(bench, pages, &lit, this, cx),
-        (Page::Notifications, None) => limits::render(bench, &lit, this, cx),
+        (Page::Notifications, None) => limits::render(bench, pages, &lit, this, cx),
         (Page::Voice, None) => voice::render(bench, pages, &lit, this, cx),
         (Page::Browser, None) => browser_profiles::render(bench, pages, &lit, this, cx),
         (Page::Workspaces, None) => workspaces::render(bench, pages, &lit, this, cx),

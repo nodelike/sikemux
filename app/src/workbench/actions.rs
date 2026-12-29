@@ -115,8 +115,6 @@ commands! {
     FocusFiles = "window.files" opens |bench, _, cx| bench.focus_files(cx);
     FocusAgents = "window.agents" opens Workbench::focus_agents;
     FocusHosts = "window.hosts" opens |bench, _, cx| bench.open_hosts(None, cx);
-    /// Every agent on every host, as a wall or a map.
-    FocusSwarm = "window.swarm" opens |bench, _, cx| bench.open_swarm(cx);
     /// Where a thought is dropped and the core sends it to the right chief.
     FocusThoughts = "window.thoughts" opens |bench, _, cx| bench.open_thoughts(cx);
     /// Stops every agent on every host, or lets them work again.
@@ -319,7 +317,6 @@ pub(crate) fn install(asks: Asks, cx: &mut App) {
     crate::hosts::page::install(cx);
     crate::pages::library::install(cx);
     crate::work::install(cx);
-    crate::swarm::install(cx);
     crate::thoughts::install(cx);
     crate::pickers::project_switcher::install(cx);
     crate::pickers::host_picker::install(cx);

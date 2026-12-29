@@ -35,6 +35,14 @@ pub fn money(usd: f64) -> String {
     }
 }
 
+/// An amount a person chose, such as a limit: $50, or $12.50 when it has cents.
+pub(crate) fn dollars(usd: f64) -> String {
+    match usd.fract() == 0. {
+        true => format!("${}", whole(usd)),
+        false => money(usd),
+    }
+}
+
 /// A size in bytes as people read one: 512 B, 1.4 KB, 3.0 MB.
 pub(crate) fn bytes(size: u64) -> String {
     const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
