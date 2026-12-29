@@ -12,7 +12,7 @@ pub struct AttachRepoSpec {
     pub primary: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewProjectParams {
     pub name: String,

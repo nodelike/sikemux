@@ -1793,7 +1793,7 @@ pub fn ask_code_on(
     window: &mut Window,
     cx: &mut Context<Workbench>,
 ) {
-    let field = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Code from the page")));
+    let field = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Paste code")));
     field.update(cx, |field, cx| field.focus(window, cx));
     if let Some(SignIn::Waiting { code, .. }) = bench.accounts.signing_map_mut(place).get_mut(id) {
         *code = Some(field);

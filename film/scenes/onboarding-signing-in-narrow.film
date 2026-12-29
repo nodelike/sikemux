@@ -1,0 +1,19 @@
+# A sign-in that asks for a code in the smallest window, its buttons beside the field.
+stage 860 540
+window 860 540
+signed-out
+prefer themeId aura-noir
+prefer onboardingComplete false
+settle 8
+key right
+key right
+key enter
+settle 4
+click "Sign in"
+settle 4
+snap onboarding-signing-in-narrow
+prefer themeId aura-day
+settle 1
+snap onboarding-signing-in-narrow-light
+prefer themeId aura-noir
+settle 1

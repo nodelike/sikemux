@@ -231,7 +231,7 @@ made for other apps.
 - The first run asks one thing: sign in to your team, or start on your own, as two equal tiles. A
   team's projects follow its sign-in, so nobody who joins one is asked for a folder.
 - An agent installs and signs in inside its own tile, one at a time, and the first run goes on once
-  one is ready. Folders agents already worked in are offered next; with none, a project needs only a
+  one is ready, even while another still installs. Folders agents already worked in are offered next; with none, a project needs only a
   name, and code stays behind Attach a folder or code.
 - What the org allows is one 40px line atop the project: read only, put away, no longer shared, or
   kept on the org's own host. It is said once, in secondary ink, and nothing is taken off this

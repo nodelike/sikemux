@@ -90,7 +90,7 @@ pub(super) fn tile_state(bench: &Workbench, agent: &Found, t: &Tokens) -> TileSt
         }
         Some(Going::OnPage) => {
             return running(
-                t!("Finish signing in in your browser"),
+                t!("Continue in your browser"),
                 t!("Sign in on the page that opened in your browser.").to_owned(),
             );
         }
@@ -279,6 +279,8 @@ fn agent_tile(
         label_height: edge + labels,
         pill_width: if spans {
             0.
+        } else if state.running && running::asks_code(bench) {
+            size.0 - left - slot_width
         } else if state.running {
             room.fit(36., 10.) + room.fit(200., 170.)
         } else {
@@ -326,7 +328,7 @@ fn agent_tile(
             .max_w(px(size.0 - left - slot_width - room.fit(36., 10.) - 12.))
             .min_h(px(room.fit(34., 26.)))
             .flex()
-            .flex_wrap()
+            .when(!running::asks_code(bench), Styled::flex_wrap)
             .items_center()
             .justify_end()
             .gap_x(px(room.fit(14., 10.)))
