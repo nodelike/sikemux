@@ -3741,7 +3741,7 @@ dependencies = [
 [[package]]
 name = "gpui-base"
 version = "0.8.1"
-source = "git+https://github.com/sikemux/gpui-kit?rev=03b284413b01316eeceaf855d98df61a6ad6db42#03b284413b01316eeceaf855d98df61a6ad6db42"
+source = "git+https://github.com/sikemux/gpui-kit?rev=41f7ffe6bbd061c3d733dc0a872626ae5b10101a#41f7ffe6bbd061c3d733dc0a872626ae5b10101a"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -3789,7 +3789,7 @@ dependencies = [
 [[package]]
 name = "gpui-component"
 version = "0.8.1"
-source = "git+https://github.com/sikemux/gpui-kit?rev=03b284413b01316eeceaf855d98df61a6ad6db42#03b284413b01316eeceaf855d98df61a6ad6db42"
+source = "git+https://github.com/sikemux/gpui-kit?rev=41f7ffe6bbd061c3d733dc0a872626ae5b10101a#41f7ffe6bbd061c3d733dc0a872626ae5b10101a"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3836,7 +3836,7 @@ dependencies = [
 [[package]]
 name = "gpui-component-macros"
 version = "0.8.1"
-source = "git+https://github.com/sikemux/gpui-kit?rev=03b284413b01316eeceaf855d98df61a6ad6db42#03b284413b01316eeceaf855d98df61a6ad6db42"
+source = "git+https://github.com/sikemux/gpui-kit?rev=41f7ffe6bbd061c3d733dc0a872626ae5b10101a#41f7ffe6bbd061c3d733dc0a872626ae5b10101a"
 dependencies = [
  "proc-macro-crate 3.5.0",
  "proc-macro2",
@@ -3928,7 +3928,7 @@ dependencies = [
 [[package]]
 name = "gpui-kit"
 version = "0.8.1"
-source = "git+https://github.com/sikemux/gpui-kit?rev=03b284413b01316eeceaf855d98df61a6ad6db42#03b284413b01316eeceaf855d98df61a6ad6db42"
+source = "git+https://github.com/sikemux/gpui-kit?rev=41f7ffe6bbd061c3d733dc0a872626ae5b10101a#41f7ffe6bbd061c3d733dc0a872626ae5b10101a"
 dependencies = [
  "gpui-base",
  "gpui-component",
@@ -3941,7 +3941,7 @@ dependencies = [
 [[package]]
 name = "gpui-kit-assets"
 version = "0.8.1"
-source = "git+https://github.com/sikemux/gpui-kit?rev=03b284413b01316eeceaf855d98df61a6ad6db42#03b284413b01316eeceaf855d98df61a6ad6db42"
+source = "git+https://github.com/sikemux/gpui-kit?rev=41f7ffe6bbd061c3d733dc0a872626ae5b10101a#41f7ffe6bbd061c3d733dc0a872626ae5b10101a"
 dependencies = [
  "anyhow",
  "gpui-pre",

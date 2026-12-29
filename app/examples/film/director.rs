@@ -102,6 +102,7 @@ pub(super) struct Director {
     /// whatever the core says.
     pub(super) calls: Vec<sikemux_view::calls::PersonCall>,
     pub(super) servers: Vec<sikemux_view::device::ServerAccountView>,
+    pub(super) team_server: String,
     /// The pictures of the scene's orgs, by the name each org's logo goes by.
     pub(super) logos: Vec<(String, Vec<u8>)>,
     /// The projects a scene shares with one of its orgs, each by its id and the org's.
@@ -1347,7 +1348,8 @@ impl Director {
                 self.published.push(link);
             }
             "servers" => {
-                self.servers = serde_json::from_slice(&read_beside(&self.scenes, step, 0)?)?;
+                let listed = String::from_utf8(read_beside(&self.scenes, step, 0)?)?;
+                self.servers = serde_json::from_str(&listed.replace("$team", &self.team_server))?;
                 let (scenes, shared) = &self.scenes;
                 self.logos = (self.servers.iter())
                     .flat_map(|server| &server.orgs)

@@ -73,7 +73,8 @@
 //!   open FILE|terminal|git      opens FILE of the last project, a new terminal or Git in a tab
 //!   core METHOD "JSON"          calls the core's METHOD with JSON, $project standing for the
 //!                               last project's folder, $chat for the last chat and $checkout
-//!                               for the checkout an earlier call answered
+//!                               for the checkout an earlier call answered, and $team for the
+//!                               recorded team's server, as in $team/org_acme
 //!   patch FILE                  applies FILE, a diff beside the scene, to the last project unstaged
 //!   prefer KEY [VALUE]          sets a preference, VALUE as JSON or else as text, or puts
 //!                               back the world's; $projects stands for the projects' folder
@@ -123,7 +124,8 @@
 //!                               project of its project's name, raised its raisedAt ms ago
 //!   shared PROJECT ORG          shows a project as shared with an org of the scene's servers
 //!   servers FILE                shows the servers FILE lists, as the core lists them, in place of
-//!                               the core's own; an org's logo is a PNG beside the scene
+//!                               the core's own; an org's logo is a PNG beside the scene, and
+//!                               $team/ before an org's id makes it the recorded team's
 //!   server-card CARD FILE       opens the add-server card on what FILE says a server answered:
 //!                               found, trust or waiting; no browser opens
 //!   limits FILE                 shows the accounts FILE lists, with their plan limits and resets,
@@ -446,6 +448,7 @@ fn main() -> anyhow::Result<()> {
         stand_in,
         calls: Vec::new(),
         servers: Vec::new(),
+        team_server: world.team_server()?,
         logos: Vec::new(),
         shares: Vec::new(),
         published: Vec::new(),

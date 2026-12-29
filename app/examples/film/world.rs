@@ -1037,6 +1037,7 @@ impl World {
                 };
                 let params = params
                     .replace("$project", &path.to_string_lossy())
+                    .replace("$team", &self.team_server()?)
                     .replace("$chat", self.chat.as_deref().unwrap_or_default())
                     .replace("$checkout", self.checkout.as_deref().unwrap_or_default());
                 let answer = self.call(step.text(0)?, serde_json::from_str(&params)?)?;
@@ -1161,6 +1162,17 @@ fn seat_team(folder: &Path, work: &Path, home: &Path, socket: &Path) -> anyhow::
         )),
     )?;
     Ok(())
+}
+
+impl World {
+    /// The id the core gives the server of the scene's recorded team, which its orgs' ids begin
+    /// with; none without a recorded team.
+    pub(super) fn team_server(&self) -> anyhow::Result<String> {
+        let Some(api) = &self.recorded_api else {
+            return Ok(String::new());
+        };
+        Ok(sikemux_client::accounts::config::ServerId::from_origin(&api.url)?.to_string())
+    }
 }
 
 /// Gives the server at `url` the recorded host key: a core keeps one key per server, and drops
