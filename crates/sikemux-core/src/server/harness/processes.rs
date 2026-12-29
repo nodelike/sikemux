@@ -1398,10 +1398,10 @@ print('CARGO_SANDBOX_PASS', flush=True)
         .unwrap();
         std::fs::set_permissions(&fake_cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let wrapper = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../scripts/bin/cargo")
-            .canonicalize()
-            .expect("scripts/bin/cargo");
+        let wrapper = sikemux_process::files::real_path(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/bin/cargo"),
+        )
+        .expect("scripts/bin/cargo");
         let command = format!(
             "CARGO_HOME='{}' '{}' test && sleep 5",
             fake_cargo_home.display(),

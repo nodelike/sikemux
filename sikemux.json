@@ -25,6 +25,7 @@
       "crates/sikemux-wire/**",
       "crates/sikemux-client/**",
       "crates/sikemux-mobile/**",
+      "crates/sikemux-sandbox/**",
       "**/migrations/**",
       "**/sandbox/**",
       "**/auth/**",

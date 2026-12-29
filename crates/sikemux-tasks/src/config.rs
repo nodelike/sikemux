@@ -2220,7 +2220,7 @@ mod reading_back {
         assert!(solo_globs.set.is_match("server/api/migrations/001.sql"));
         assert!(solo_globs
             .set
-            .is_match("crates/sikemux-core/src/server/sandbox/seatbelt.rs"));
+            .is_match("crates/sikemux-sandbox/src/macos.rs"));
     }
 
     #[test]

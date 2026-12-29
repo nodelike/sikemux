@@ -76,18 +76,23 @@ jobs:
         run: |
           base=""
           if [ "$EVENT" = "pull_request" ]; then
-            if [ -n "${PR_BASE:-}" ]; then
-              if ! git rev-parse --verify "${PR_BASE}^{commit}" >/dev/null 2>&1; then
-                git fetch -q --no-tags --filter=blob:none origin "$PR_BASE" 2>/dev/null || {
-                  echo "Skipping migration immutability check: PR base commit $PR_BASE unavailable."
-                  exit 0
-                }
-              fi
-              base="$(git merge-base "$PR_BASE" HEAD 2>/dev/null || true)"
+            if [ -z "${PR_BASE:-}" ]; then
+              echo "Migration immutability check failed: PR base commit is missing." >&2
+              exit 1
             fi
+            if ! git rev-parse --verify "${PR_BASE}^{commit}" >/dev/null 2>&1; then
+              if ! git fetch -q --no-tags --filter=blob:none origin "$PR_BASE"; then
+                echo "Migration immutability check failed: unable to fetch PR base commit $PR_BASE." >&2
+                exit 1
+              fi
+            fi
+            base="$(git merge-base "$PR_BASE" HEAD)" || {
+              echo "Migration immutability check failed: merge-base with PR base $PR_BASE unavailable." >&2
+              exit 1
+            }
             if [ -z "$base" ]; then
-              echo "Skipping migration immutability check: merge-base with PR base unavailable."
-              exit 0
+              echo "Migration immutability check failed: merge-base with PR base $PR_BASE unavailable." >&2
+              exit 1
             fi
           elif [ -n "${PUSH_BEFORE:-}" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
             if ! git rev-parse --verify "${PUSH_BEFORE}^{commit}" >/dev/null 2>&1; then
@@ -96,11 +101,7 @@ jobs:
                 exit 0
               }
             fi
-            base="$(git merge-base "$PUSH_BEFORE" HEAD 2>/dev/null || true)"
-            if [ -z "$base" ]; then
-              echo "Skipping migration immutability check: merge-base with $PUSH_BEFORE unavailable."
-              exit 0
-            fi
+            base="$PUSH_BEFORE"
           else
             if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
               base="HEAD~1"

@@ -146,43 +146,47 @@ pub fn is_default_solo_path(path: &str) -> bool {
 }
 
 /// Outcome of checking a candidate sub-batch during `O(log N)` binary bisection.
-pub enum CheckOutcome<S, E> {
+pub enum CheckOutcome<S, E, A = ()> {
     /// The candidate sub-batch passed and produced the checked stack `S`.
     Passed(S),
     /// The candidate sub-batch failed with diagnostic `E`.
     Failed(E),
-    /// The check could not complete (e.g. timeout or transient infra error); stop bisecting.
-    Aborted,
+    /// The check could not complete (e.g. timeout or transient infra error); stop bisecting
+    /// and report the abort cause `A`.
+    Aborted(A),
 }
 
 /// Result of `O(log N)` binary bisection on a failed batch.
-pub struct BisectResult<T, S, E> {
+pub struct BisectResult<T, S, E, A = ()> {
     /// Checked passing stack of innocent items, if any passed.
     pub passed: Option<S>,
     /// Culprit items isolated by bisection, each paired with the failure it caused.
     pub culprits: Vec<(T, E)>,
     /// Unclassified items left in line if bisection aborted early.
     pub remaining: Vec<T>,
+    /// Cause of early abort, when bisection stopped before classifying every item.
+    pub aborted: Option<A>,
 }
 
 /// Isolates culprit items from a failed batch in `O(log N)` checks per culprit by
 /// binary-searching for the first failing prefix, evicting that culprit, and re-checking
 /// the remaining innocent tail together so clean items still land without linear fallback.
-pub async fn bisect_batch<T, S, E, F, Fut>(
+pub async fn bisect_batch<T, S, E, A, F, Fut>(
     items: Vec<T>,
     initial_failure: E,
     mut check: F,
-) -> BisectResult<T, S, E>
+) -> BisectResult<T, S, E, A>
 where
     T: Clone,
     F: FnMut(&[T]) -> Fut,
-    Fut: std::future::Future<Output = CheckOutcome<S, E>>,
+    Fut: std::future::Future<Output = CheckOutcome<S, E, A>>,
 {
     let mut good: Vec<T> = Vec::new();
     let mut good_stack: Option<S> = None;
     let mut remaining: Vec<T> = items;
     let mut culprits: Vec<(T, E)> = Vec::new();
     let mut known_bad: Option<E> = Some(initial_failure);
+    let mut aborted: Option<A> = None;
 
     while !remaining.is_empty() {
         let mut hi_err = match known_bad.take() {
@@ -197,14 +201,16 @@ where
                         break;
                     }
                     CheckOutcome::Failed(err) => err,
-                    CheckOutcome::Aborted => break,
+                    CheckOutcome::Aborted(reason) => {
+                        aborted = Some(reason);
+                        break;
+                    }
                 }
             }
         };
 
         let mut lo: usize = 0;
         let mut hi: usize = remaining.len();
-        let mut aborted = false;
         while hi.saturating_sub(lo) > 1 {
             let mid = lo + (hi - lo) / 2;
             let prefix = remaining.get(..mid).unwrap_or(&remaining);
@@ -218,13 +224,13 @@ where
                     hi = mid;
                     hi_err = err;
                 }
-                CheckOutcome::Aborted => {
-                    aborted = true;
+                CheckOutcome::Aborted(reason) => {
+                    aborted = Some(reason);
                     break;
                 }
             }
         }
-        if aborted {
+        if aborted.is_some() {
             let rest = remaining.split_off(lo);
             good.extend(remaining);
             remaining = rest;
@@ -244,6 +250,7 @@ where
         passed: good_stack,
         culprits,
         remaining,
+        aborted,
     }
 }
 
@@ -400,7 +407,7 @@ mod tests {
                 async move {
                     calls.fetch_add(1, Ordering::SeqCst);
                     if candidate.contains(&culprit_idx) {
-                        CheckOutcome::Failed(format!("broken-by-{culprit_idx}"))
+                        CheckOutcome::<_, _, ()>::Failed(format!("broken-by-{culprit_idx}"))
                     } else {
                         CheckOutcome::Passed(candidate)
                     }
@@ -434,7 +441,7 @@ mod tests {
             let cand = cand.to_vec();
             async move {
                 if let Some(&first_bad) = cand.iter().find(|id| bad.contains(id)) {
-                    CheckOutcome::Failed(format!("err-{first_bad}"))
+                    CheckOutcome::<_, _, ()>::Failed(format!("err-{first_bad}"))
                 } else {
                     CheckOutcome::Passed(cand)
                 }
@@ -451,7 +458,7 @@ mod tests {
         // Case 2: Every item in the batch fails.
         let all_bad = bisect_batch(vec![0usize, 1, 2], "init".to_owned(), |cand| {
             let first = cand.first().copied().unwrap_or(99);
-            async move { CheckOutcome::<Vec<usize>, _>::Failed(format!("solo-{first}")) }
+            async move { CheckOutcome::<Vec<usize>, _, ()>::Failed(format!("solo-{first}")) }
         })
         .await;
         assert_eq!(all_bad.passed, None);
@@ -471,7 +478,7 @@ mod tests {
             let cand = cand.to_vec();
             async move {
                 if cand.contains(&0) && cand.contains(&1) {
-                    CheckOutcome::Failed("conflict-0-1".to_owned())
+                    CheckOutcome::<_, _, ()>::Failed("conflict-0-1".to_owned())
                 } else {
                     CheckOutcome::Passed(cand)
                 }
@@ -492,7 +499,7 @@ mod tests {
                 if cand == [0, 1] {
                     CheckOutcome::Passed(cand)
                 } else {
-                    CheckOutcome::Aborted
+                    CheckOutcome::Aborted("timed out")
                 }
             }
         })
@@ -500,5 +507,6 @@ mod tests {
         assert_eq!(result.passed, Some(vec![0, 1]));
         assert!(result.culprits.is_empty());
         assert_eq!(result.remaining, vec![2, 3]);
+        assert_eq!(result.aborted, Some("timed out"));
     }
 }

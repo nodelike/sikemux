@@ -39,20 +39,25 @@ use crate::server::Core;
 use crate::tasks::config::LandCheck;
 
 /// Files that change how every crate builds or lints.
-const WORKSPACE_FILES: [&str; 7] = [
+const WORKSPACE_FILES: [&str; 8] = [
     "Cargo.toml",
     "Cargo.lock",
     "rust-toolchain.toml",
     "rust-toolchain",
     "rustfmt.toml",
+    ".rustfmt.toml",
     "clippy.toml",
     ".clippy.toml",
 ];
 
 /// Shell snippet that puts `scripts/bin` first on `PATH` when the repository provides it,
 /// so `cargo` uses the repository's toolchain, cache, and memory-paced queue wrapper.
+/// Disabled on Windows where `scripts/bin/cargo` uses POSIX-only `fcntl`.
+#[cfg(not(windows))]
 const SCRIPTS_BIN_PATH_PREFIX: &str =
     "if [ -d scripts/bin ]; then export PATH=\"$PWD/scripts/bin:$PATH\"; fi && ";
+#[cfg(windows)]
+const SCRIPTS_BIN_PATH_PREFIX: &str = "";
 
 /// The repository and the branch its lands go on.
 type Key = (PathBuf, String);
@@ -230,7 +235,7 @@ fn put_in_line(
     };
     let key = (repo, base.clone());
     let head_sha = head.clone();
-    let solo = land_is_solo(&key.0, &tip, &laid.tip);
+    let solo = land_is_solo(&key.0, &here, &tip, &laid.tip);
     let waiting = Waiting {
         agent: agent_id.to_owned(),
         checkout,
@@ -594,15 +599,13 @@ pub fn resume(core: &Arc<Core>) {
                 )
             }
         };
+        let policy_rev = format!("refs/heads/{}", key.1);
         let solo = match since.as_deref() {
-            Some(from) => land_is_solo(&key.0, from, &saved.head),
-            None => git(
-                &key.0,
-                &["merge-base", &format!("refs/heads/{}", key.1), &saved.head],
-            )
-            .map(line)
-            .map(|from| land_is_solo(&key.0, &from, &saved.head))
-            .unwrap_or(true),
+            Some(from) => land_is_solo(&key.0, &policy_rev, from, &saved.head),
+            None => git(&key.0, &["merge-base", &policy_rev, &saved.head])
+                .map(line)
+                .map(|from| land_is_solo(&key.0, &policy_rev, &from, &saved.head))
+                .unwrap_or(true),
         };
         resumed.push((
             key,
@@ -975,6 +978,53 @@ impl BisectFailure {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BisectAbort {
+    OutOfTime { label: String, why: String },
+    Error(String),
+    Transient,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RemainingAction {
+    MarkOutOfTime { label: String, why: String },
+    SendBack(String),
+    KeepInLine,
+}
+
+/// Decides what to do with unclassified `remaining` items when bisection aborts early.
+/// Never touches the already-verified `good` prefix, and sends back items that already
+/// timed out once or hit a persistent check error so `wake()` cannot livelock on them.
+fn plan_bisect_remaining(
+    remaining: &[Waiting],
+    aborted: Option<&BisectAbort>,
+    made_progress: bool,
+) -> Vec<(Waiting, RemainingAction)> {
+    remaining
+        .iter()
+        .map(|waiting| {
+            let action = match aborted {
+                Some(BisectAbort::OutOfTime { label, why }) => {
+                    if waiting.ran_out_of_time {
+                        RemainingAction::SendBack(format!("its check did not run: {why}"))
+                    } else {
+                        RemainingAction::MarkOutOfTime {
+                            label: label.clone(),
+                            why: why.clone(),
+                        }
+                    }
+                }
+                Some(BisectAbort::Error(why)) => RemainingAction::SendBack(why.clone()),
+                Some(BisectAbort::Transient) if !made_progress => RemainingAction::SendBack(
+                    "bisecting its failed batch did not finish cleanly".to_owned(),
+                ),
+                _ => RemainingAction::KeepInLine,
+            };
+            (waiting.clone(), action)
+        })
+        .collect()
+}
+
 async fn run_stack_rust_check(
     core: &Arc<Core>,
     key: &Key,
@@ -1244,12 +1294,17 @@ async fn check(core: &Arc<Core>, key: &Key, batch: Vec<Waiting>) -> Option<Stack
                     let signing = Signing::of(&core);
                     let key_for_stack = key.clone();
                     let cand_for_stack = candidate.clone();
-                    let Ok(re_stacked) = blocking(move || {
+                    let re_stacked = match blocking(move || {
                         stack(&signing, &key_for_stack, &cand_for_stack).map_err(Into::into)
                     })
                     .await
-                    else {
-                        return merge_queue::CheckOutcome::Aborted;
+                    {
+                        Ok(re_stacked) => re_stacked,
+                        Err(error) => {
+                            return merge_queue::CheckOutcome::Aborted(BisectAbort::Error(
+                                format!("stacking it failed: {error}"),
+                            ));
+                        }
                     };
                     if re_stacked.laid.len() < candidate.len() {
                         if let [(_, why)] = re_stacked.refused.as_slice() {
@@ -1259,11 +1314,11 @@ async fn check(core: &Arc<Core>, key: &Key, batch: Vec<Waiting>) -> Option<Stack
                                 ));
                             }
                         }
-                        return merge_queue::CheckOutcome::Aborted;
+                        return merge_queue::CheckOutcome::Aborted(BisectAbort::Transient);
                     }
                     let tidied = tidy(&core, &key, re_stacked, &mut checkout).await;
                     if tidied.laid.len() < candidate.len() {
-                        return merge_queue::CheckOutcome::Aborted;
+                        return merge_queue::CheckOutcome::Aborted(BisectAbort::Transient);
                     }
                     let sub_ranges: Vec<(String, String)> = (tidied.laid.iter())
                         .scan(tidied.tip.clone(), |from, laid| {
@@ -1285,23 +1340,34 @@ async fn check(core: &Arc<Core>, key: &Key, batch: Vec<Waiting>) -> Option<Stack
                         merge_queue::CheckOutcome::Failed(BisectFailure::Rust { label, output })
                     }
                     RustCheckRun::OutOfTime { label, why } => {
-                        for waiting in &candidate {
-                            if !waiting.ran_out_of_time {
-                                out_of_time(&core, &key, waiting, &label, &why);
-                            }
-                        }
-                        merge_queue::CheckOutcome::Aborted
+                        merge_queue::CheckOutcome::Aborted(BisectAbort::OutOfTime { label, why })
                     }
-                    RustCheckRun::Error(_) => merge_queue::CheckOutcome::Aborted,
+                    RustCheckRun::Error(why) => {
+                        merge_queue::CheckOutcome::Aborted(BisectAbort::Error(why))
+                    }
                 }
             }
         },
     )
     .await;
 
+    let made_progress = bisect.passed.is_some() || !bisect.culprits.is_empty();
     for (culprit, failure) in bisect.culprits {
         let why = failure.into_reason(core, &key.1, &culprit.agent);
         send_back(core, key, &culprit, &why);
+    }
+    for (waiting, action) in
+        plan_bisect_remaining(&bisect.remaining, bisect.aborted.as_ref(), made_progress)
+    {
+        match action {
+            RemainingAction::MarkOutOfTime { label, why } => {
+                out_of_time(core, key, &waiting, &label, &why);
+            }
+            RemainingAction::SendBack(why) => {
+                send_back(core, key, &waiting, &why);
+            }
+            RemainingAction::KeepInLine => {}
+        }
     }
     if let Some((passed_stack, proof)) = bisect.passed {
         if let Some(proof) = proof {
@@ -1937,7 +2003,8 @@ impl LandQueuePolicy {
 }
 
 fn land_queue_policy(repo: &Path, rev: &str) -> LandQueuePolicy {
-    let from_git = git(
+    // Trust only the committed policy at `rev`; never fall back to a potentially dirty worktree.
+    let config = git(
         repo,
         &[
             "show",
@@ -1948,10 +2015,6 @@ fn land_queue_policy(repo: &Path, rev: &str) -> LandQueuePolicy {
     .and_then(|source| serde_json::from_str(&source).ok())
     .and_then(|value| crate::tasks::config::validate(&value).ok())
     .map(|(config, _)| config);
-    let config = from_git.or_else(|| match crate::tasks::config::load(repo) {
-        crate::tasks::config::ConfigLoad::Valid { config, .. } => Some(*config),
-        _ => None,
-    });
     let mut policy = match config {
         Some(config) => LandQueuePolicy {
             max_batch: config
@@ -1982,12 +2045,12 @@ fn land_queue_policy(repo: &Path, rev: &str) -> LandQueuePolicy {
     policy
 }
 
-fn land_is_solo(repo: &Path, from: &str, to: &str) -> bool {
+fn land_is_solo(repo: &Path, policy_rev: &str, from: &str, to: &str) -> bool {
     let Ok(changed) = git(repo, &["diff", "-z", "--name-only", from, to]) else {
         return true;
     };
-    // Read policy from the base revision so a land cannot weaken soloPaths to bypass isolation.
-    let policy = land_queue_policy(repo, from);
+    // Read policy from the trusted base branch revision so a land or stale base cannot weaken soloPaths.
+    let policy = land_queue_policy(repo, policy_rev);
     changed
         .split('\0')
         .any(|path| !path.is_empty() && policy.is_solo_path(path))
@@ -2811,7 +2874,13 @@ mod tests {
             .unwrap()
             .expect("alpha rust check");
         assert_eq!(label, "rustfmt and cargo clippy on alpha");
+        #[cfg(not(windows))]
         assert!(cmd.contains("scripts/bin"), "missing scripts/bin: {cmd}");
+        #[cfg(windows)]
+        assert!(
+            !cmd.contains("scripts/bin"),
+            "windows must not invoke POSIX scripts/bin: {cmd}"
+        );
         assert!(
             cmd.contains(
                 "cargo clippy -p alpha --no-deps --all-targets --all-features -- -D warnings"
@@ -2820,7 +2889,7 @@ mod tests {
         );
         assert!(!cmd.contains("-p beta"), "must not rebuild beta: {cmd}");
 
-        // Workspace clippy.toml change expands to workspace clippy --no-deps.
+        // Workspace clippy.toml and .rustfmt.toml changes expand to workspace clippy --no-deps.
         std::fs::write(repo.join("clippy.toml"), "# updated\n").unwrap();
         git(repo, &["commit", "-am", "clippy.toml"]).unwrap();
         let clippy_rev = line(git(repo, &["rev-parse", "HEAD"]).unwrap());
@@ -2834,6 +2903,15 @@ mod tests {
             ),
             "unexpected workspace clippy command: {cmd}"
         );
+
+        std::fs::write(repo.join(".rustfmt.toml"), "edition = \"2021\"\n").unwrap();
+        git(repo, &["add", ".rustfmt.toml"]).unwrap();
+        git(repo, &["commit", "-m", "dot rustfmt"]).unwrap();
+        let rustfmt_rev = line(git(repo, &["rev-parse", "HEAD"]).unwrap());
+        let (label, _) = rust_check(repo, &members, &clippy_rev, &rustfmt_rev)
+            .unwrap()
+            .expect("workspace rustfmt check");
+        assert_eq!(label, "rustfmt and cargo clippy on every crate");
     }
 
     #[test]
@@ -2844,17 +2922,6 @@ mod tests {
         git(repo, &["config", "user.email", "test@example.com"]).unwrap();
         git(repo, &["config", "user.name", "Test"]).unwrap();
 
-        std::fs::write(
-            repo.join("sikemux.json"),
-            r#"{
-                "version": 1,
-                "landQueue": {
-                    "maxBatch": 3,
-                    "soloPaths": ["crates/sikemux-wire/**"]
-                }
-            }"#,
-        )
-        .unwrap();
         std::fs::create_dir_all(repo.join("crates/sikemux-wire/src")).unwrap();
         std::fs::create_dir_all(repo.join("crates/sikemux-repo/src")).unwrap();
         std::fs::create_dir_all(repo.join("server/api/migrations")).unwrap();
@@ -2870,7 +2937,39 @@ mod tests {
         .unwrap();
         std::fs::write(repo.join("server/api/migrations/001.sql"), "SELECT 1;\n").unwrap();
         git(repo, &["add", "."]).unwrap();
-        git(repo, &["commit", "-m", "init"]).unwrap();
+        git(repo, &["commit", "-m", "before config"]).unwrap();
+        let before_config = line(git(repo, &["rev-parse", "HEAD"]).unwrap());
+
+        // Dirty on-disk sikemux.json must never affect git-committed policy reads.
+        std::fs::write(
+            repo.join("sikemux.json"),
+            r#"{
+                "version": 1,
+                "landQueue": {
+                    "maxBatch": 9,
+                    "soloPaths": ["crates/sikemux-repo/**"]
+                }
+            }"#,
+        )
+        .unwrap();
+        let fallback_policy = land_queue_policy(repo, &before_config);
+        assert_eq!(fallback_policy.max_batch, merge_queue::MAX_TOGETHER);
+        assert!(!fallback_policy.is_solo_path("crates/sikemux-repo/src/lib.rs"));
+
+        // Commit trusted policy on main.
+        std::fs::write(
+            repo.join("sikemux.json"),
+            r#"{
+                "version": 1,
+                "landQueue": {
+                    "maxBatch": 3,
+                    "soloPaths": ["crates/sikemux-wire/**"]
+                }
+            }"#,
+        )
+        .unwrap();
+        git(repo, &["add", "sikemux.json"]).unwrap();
+        git(repo, &["commit", "-m", "add policy"]).unwrap();
         let base = line(git(repo, &["rev-parse", "HEAD"]).unwrap());
 
         let policy = land_queue_policy(repo, &base);
@@ -2884,9 +2983,10 @@ mod tests {
         .unwrap();
         git(repo, &["commit", "-am", "regular edit"]).unwrap();
         let regular_rev = line(git(repo, &["rev-parse", "HEAD"]).unwrap());
-        assert!(!land_is_solo(repo, &base, &regular_rev));
+        assert!(!land_is_solo(repo, &base, &base, &regular_rev));
 
-        // Configured soloPath (crates/sikemux-wire/**) forces solo lane.
+        // Configured soloPath (crates/sikemux-wire/**) forces solo lane even when diffing from
+        // an older revision before sikemux.json existed (trusted policy comes from policy_rev).
         std::fs::write(
             repo.join("crates/sikemux-wire/src/lib.rs"),
             "pub fn w() { let _ = 1; }\n",
@@ -2894,13 +2994,121 @@ mod tests {
         .unwrap();
         git(repo, &["commit", "-am", "wire edit"]).unwrap();
         let wire_rev = line(git(repo, &["rev-parse", "HEAD"]).unwrap());
-        assert!(land_is_solo(repo, &regular_rev, &wire_rev));
+        assert!(land_is_solo(repo, &base, &regular_rev, &wire_rev));
+        assert!(land_is_solo(repo, &base, &before_config, &wire_rev));
+        assert!(!land_is_solo(repo, &before_config, &regular_rev, &wire_rev));
 
         // Built-in default solo path (migrations) forces solo lane even without soloPaths match.
         std::fs::write(repo.join("server/api/migrations/002.sql"), "SELECT 2;\n").unwrap();
         git(repo, &["add", "."]).unwrap();
         git(repo, &["commit", "-m", "migration"]).unwrap();
         let mig_rev = line(git(repo, &["rev-parse", "HEAD"]).unwrap());
-        assert!(land_is_solo(repo, &wire_rev, &mig_rev));
+        assert!(land_is_solo(repo, &base, &wire_rev, &mig_rev));
+    }
+
+    #[tokio::test]
+    async fn bisect_abort_actions_preserve_good_prefix_and_prevent_livelock() {
+        let mk_waiting = |agent: &str, head: &str, ran_out_of_time: bool| Waiting {
+            agent: agent.to_owned(),
+            checkout: None,
+            head: head.to_owned(),
+            since: None,
+            push: false,
+            solo: false,
+            queued_at: 1,
+            checking: true,
+            ran_out_of_time,
+        };
+
+        // Scenario 1: [a, b] pass while probing [a, b, c] hits OutOfTime.
+        // Verified prefix [a, b] is excluded from remaining; c gets one retry, d (already
+        // timed out once) is sent back immediately instead of livelocking.
+        let items = vec![
+            mk_waiting("a", "11111111", false),
+            mk_waiting("b", "22222222", false),
+            mk_waiting("c", "33333333", false),
+            mk_waiting("d", "44444444", true),
+        ];
+        let result = merge_queue::bisect_batch(items, "initial-fail", |cand| {
+            let heads: Vec<String> = cand.iter().map(|w| w.head.clone()).collect();
+            async move {
+                if heads == ["11111111", "22222222"] {
+                    merge_queue::CheckOutcome::Passed(heads)
+                } else {
+                    merge_queue::CheckOutcome::Aborted(BisectAbort::OutOfTime {
+                        label: "cargo clippy".to_owned(),
+                        why: "exceeded 20 min".to_owned(),
+                    })
+                }
+            }
+        })
+        .await;
+        assert_eq!(
+            result.passed,
+            Some(vec!["11111111".to_owned(), "22222222".to_owned()])
+        );
+        let actions = plan_bisect_remaining(&result.remaining, result.aborted.as_ref(), true);
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0].0.agent, "c");
+        assert_eq!(
+            actions[0].1,
+            RemainingAction::MarkOutOfTime {
+                label: "cargo clippy".to_owned(),
+                why: "exceeded 20 min".to_owned(),
+            }
+        );
+        assert_eq!(actions[1].0.agent, "d");
+        assert_eq!(
+            actions[1].1,
+            RemainingAction::SendBack("its check did not run: exceeded 20 min".to_owned())
+        );
+
+        // Scenario 2: Zero-progress abort (passed = None, culprits = []) on persistent Error
+        // sends every remaining item back instead of requeuing forever.
+        let err_items = vec![
+            mk_waiting("e", "55555555", false),
+            mk_waiting("f", "66666666", false),
+        ];
+        let err_res = merge_queue::bisect_batch(err_items, "initial-fail", |_cand| async {
+            merge_queue::CheckOutcome::<Vec<String>, &str, BisectAbort>::Aborted(
+                BisectAbort::Error("its check did not run: cargo missing".to_owned()),
+            )
+        })
+        .await;
+        assert!(err_res.passed.is_none());
+        assert!(err_res.culprits.is_empty());
+        let err_actions =
+            plan_bisect_remaining(&err_res.remaining, err_res.aborted.as_ref(), false);
+        assert_eq!(err_actions.len(), 2);
+        assert!(err_actions.iter().all(|(_, action)| {
+            *action == RemainingAction::SendBack("its check did not run: cargo missing".to_owned())
+        }));
+
+        // Scenario 3: Zero-progress OutOfTime when every item already timed out once sends all
+        // back (breaks livelock); Transient after progress keeps remaining in line, while
+        // zero-progress Transient sends back.
+        let timed_out = vec![
+            mk_waiting("g", "77777777", true),
+            mk_waiting("h", "88888888", true),
+        ];
+        let retry_abort = BisectAbort::OutOfTime {
+            label: "cargo clippy".to_owned(),
+            why: "busy host".to_owned(),
+        };
+        let retry_actions = plan_bisect_remaining(&timed_out, Some(&retry_abort), false);
+        assert!(retry_actions.iter().all(|(_, action)| {
+            *action == RemainingAction::SendBack("its check did not run: busy host".to_owned())
+        }));
+
+        let transient_with_progress =
+            plan_bisect_remaining(&timed_out, Some(&BisectAbort::Transient), true);
+        assert!(transient_with_progress
+            .iter()
+            .all(|(_, action)| *action == RemainingAction::KeepInLine));
+        let transient_no_progress =
+            plan_bisect_remaining(&timed_out, Some(&BisectAbort::Transient), false);
+        assert!(transient_no_progress
+            .iter()
+            .all(|(_, action)| matches!(action, RemainingAction::SendBack(_))));
     }
 }
