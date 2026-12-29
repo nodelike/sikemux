@@ -488,7 +488,11 @@ impl RenderOnce for Group {
                 )
             })
             .child(div().flex_1().h(px(1.)).bg(t.border))
-            .children(self.actions)
+            // Drawn over its line, so a heading with actions is as tall as one without.
+            .children(
+                self.actions
+                    .map(|actions| div().flex_none().h_0().flex().items_center().child(actions)),
+            )
             .when_some(self.fold, |heading, (folded, toggle)| {
                 heading
                     .role(Role::Button)

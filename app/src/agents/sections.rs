@@ -16,7 +16,7 @@ use gpui_kit::{
 
 use super::{faded, EDGE_FADE};
 use crate::motion::{self, Sprung};
-use crate::theme::SPACE_2H;
+use crate::theme::{SPACE_2, SPACE_2H};
 use crate::ui::Group;
 
 /// How long after a fold an opened section may still be scrolled into view.
@@ -78,7 +78,7 @@ struct Height {
 }
 
 /// The rail's list: `lead` and the open sections down `scroll`, `tail` just before section
-/// `tail_before` (or last), with the folded sections docked under it.
+/// `tail_before` (or last), with the folded sections docked under it, and `limits` last.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn list(
     sections: Rc<Sections>,
@@ -89,6 +89,7 @@ pub(super) fn list(
     tail: Option<AnyElement>,
     tail_before: &'static str,
     chips: Vec<AnyElement>,
+    limits: Option<AnyElement>,
 ) -> AnyElement {
     motion::with_window(move |window, cx| {
         sections.jumps.set(sections.asked.get());
@@ -167,7 +168,7 @@ pub(super) fn list(
                     .size_full(),
             )
             .child(faded(scroll.child(column), cx).children(chips))
-            .when(!foot.is_empty(), |list| {
+            .when(!foot.is_empty() || limits.is_some(), |list| {
                 list.child(
                     div()
                         .id("tab-rail-foot")
@@ -177,8 +178,9 @@ pub(super) fn list(
                         .flex()
                         .flex_col()
                         .px(SPACE_2H)
-                        .pb(px(EDGE_FADE))
-                        .children(foot),
+                        .pb(SPACE_2)
+                        .children(foot)
+                        .children(limits),
                 )
             })
             .into_any_element()
