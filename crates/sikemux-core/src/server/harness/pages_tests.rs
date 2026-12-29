@@ -3,6 +3,7 @@ use crate::server::remote;
 use crate::server::remote_state::RemoteParts;
 use crate::server::ServerCore;
 use iroh::SecretKey;
+use sikemux_remote::server::workspace::AddProjectParamsExt;
 use std::collections::HashMap;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -1935,5 +1936,316 @@ async fn markdown_page_show_emits_non_blocking_readability_warnings_and_stays_si
     assert!(
         clean_res.get("warnings").is_none(),
         "clean v2 markdown should omit warnings: {clean_res:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn self_hosted_deliverables_and_pages_use_owning_server_app_origin() {
+    use crate::server::harness::deliverables::{
+        deliverable_info, deliverable_shares, share_deliverable, stop_deliverable_share,
+    };
+    use crate::server::registry::ServerEntry;
+    use crate::server::workspace;
+    use sikemux_calls::harness::{
+        DeliverableInfoParams, DeliverableSharesParams, PagesParams, ShareDeliverableParams,
+        ShareSource, StopDeliverableShareParams,
+    };
+    use sikemux_calls::workspace::{AddProjectParams, SpacesParams, UpdateProjectParams};
+    use sikemux_view::workspace::SpaceInfo;
+
+    const EE_APP_ORIGIN: &str = "https://app.sikemux.swishx.com";
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let ee_proj = dir.path().join("swishx-repo");
+    let personal_proj = dir.path().join("personal-repo");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&ee_proj).unwrap();
+    std::fs::create_dir_all(&personal_proj).unwrap();
+
+    let cloud_state = Arc::new(Mutex::new(ServerState::default()));
+    let cloud_api = stand_in_server(cloud_state.clone()).await;
+    let ee_state = Arc::new(Mutex::new(ServerState::default()));
+    let ee_api = stand_in_server(ee_state.clone()).await;
+
+    let core = signed_in_core(&data, &cloud_api);
+    let cloud_origin = core.servers().primary().app_origin();
+
+    let mut ee_entry = ServerEntry::from_origin(&ee_api, None, None, false).unwrap();
+    ee_entry.app_origin = EE_APP_ORIGIN.to_owned();
+    let ee_server = core.servers().add_or_update(ee_entry, false).unwrap();
+    ee_server
+        .remote
+        .stand_in(SecretKey::generate(), Some("usr_swishx"), Vec::new());
+    let ee_org = ee_server.canonical_org_id("org_swishx");
+
+    workspace::set_spaces(
+        &core,
+        SpacesParams {
+            spaces: vec![SpaceInfo {
+                id: "sp-swishx".into(),
+                name: "SwishX".into(),
+                icon: "building".into(),
+                browser_profile: None,
+                org_id: Some(ee_org),
+                chief: None,
+                overlap_spaces: Vec::new(),
+            }],
+        },
+    )
+    .unwrap();
+
+    let ee_info = workspace::add_project(&core, AddProjectParams::at(ee_proj.clone()))
+        .await
+        .unwrap();
+    workspace::update_project(
+        &core,
+        UpdateProjectParams::space(ee_info.id, Some("sp-swishx".into())),
+    )
+    .unwrap();
+    let _personal_info = workspace::add_project(&core, AddProjectParams::at(personal_proj.clone()))
+        .await
+        .unwrap();
+
+    // 1. Self-hosted EE deliverable file: share, info, list, and stop must all use EE origin.
+    let ee_file = ee_proj.join("architecture.csv");
+    std::fs::write(&ee_file, "service,owner\napi,swishx\n").unwrap();
+    let ee_file_str = ee_file.to_string_lossy().into_owned();
+
+    let ee_shared = share_deliverable(
+        &core,
+        ShareDeliverableParams {
+            items: vec![ShareSource::File {
+                path: ee_file_str.clone(),
+                title: None,
+            }],
+            title: Some("SwishX Architecture".into()),
+            told: false,
+            strip_speaker_notes: true,
+            share_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        ee_shared
+            .share
+            .url
+            .starts_with(&format!("{EE_APP_ORIGIN}/p/")),
+        "expected self-hosted EE origin on share_deliverable, got {}",
+        ee_shared.share.url
+    );
+    assert_eq!(ee_state.locked().puts, 1);
+    assert_eq!(cloud_state.locked().puts, 0);
+
+    let ee_inspected = deliverable_info(
+        &core,
+        DeliverableInfoParams {
+            paths: vec![ee_file_str.clone()],
+            page_ids: Vec::new(),
+            title: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        ee_inspected.shared.as_ref().map(|s| s.url.as_str()),
+        Some(ee_shared.share.url.as_str()),
+        "deliverable_info must preserve self-hosted EE origin"
+    );
+    assert_eq!(
+        ee_inspected.items[0]
+            .shared
+            .as_ref()
+            .map(|s| s.url.as_str()),
+        Some(ee_shared.share.url.as_str())
+    );
+
+    let listed_ee = deliverable_shares(
+        &core,
+        DeliverableSharesParams {
+            paths: vec![ee_file_str.clone()],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed_ee.len(), 1);
+    assert_eq!(
+        listed_ee[0].url, ee_shared.share.url,
+        "deliverable_shares must preserve self-hosted EE origin"
+    );
+
+    // 2. Self-hosted EE kept artifact + bundle: inspect_page_ref, list_pages, and library use EE origin.
+    let ee_html = ee_proj.join("spec.html");
+    std::fs::write(&ee_html, "<!doctype html><body><h1>SwishX Spec</h1></body>").unwrap();
+    let shown = show_page(
+        &core,
+        show_request(
+            &ee_proj.to_string_lossy(),
+            "agent-closed",
+            &ee_html,
+            "SwishX Spec",
+        ),
+    )
+    .await
+    .unwrap();
+    let ee_page_id = shown["page"]["id"].as_str().unwrap().to_owned();
+    let ee_page_share = share_page(
+        &core,
+        SharePageParams {
+            id: ee_page_id.clone(),
+            lifetime_ms: 0,
+            anyone: true,
+            told: false,
+            theme: String::new(),
+            share_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        ee_page_share
+            .url
+            .starts_with(&format!("{EE_APP_ORIGIN}/p/")),
+        "expected self-hosted EE origin on share_page, got {}",
+        ee_page_share.url
+    );
+
+    let page_info = deliverable_info(
+        &core,
+        DeliverableInfoParams {
+            paths: Vec::new(),
+            page_ids: vec![ee_page_id.clone()],
+            title: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        page_info.shared.as_ref().map(|s| s.url.as_str()),
+        Some(ee_page_share.url.as_str()),
+        "deliverable_info(page_ids) must use self-hosted EE origin"
+    );
+
+    let listed_page = list_pages(
+        &core,
+        &HarnessRequest {
+            id: "list-ee".into(),
+            project: ee_proj.to_string_lossy().into_owned(),
+            agent_id: None,
+            method: "page.list".into(),
+            params: json!({ "id": ee_page_id }),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        listed_page["page"]["shared"]["url"].as_str(),
+        Some(ee_page_share.url.as_str())
+    );
+
+    let lib = library(
+        &core,
+        PagesParams {
+            project: ee_proj.to_string_lossy().into_owned(),
+            words: String::new(),
+            agent: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        lib[0].shared.as_ref().map(|s| s.url.as_str()),
+        Some(ee_page_share.url.as_str())
+    );
+
+    // 3. Personal project deliverable falls back to Cloud / primary origin.
+    let personal_file = personal_proj.join("notes.csv");
+    std::fs::write(&personal_file, "item,done\nship,yes\n").unwrap();
+    let personal_file_str = personal_file.to_string_lossy().into_owned();
+    let personal_shared = share_deliverable(
+        &core,
+        ShareDeliverableParams {
+            items: vec![ShareSource::File {
+                path: personal_file_str.clone(),
+                title: None,
+            }],
+            title: None,
+            told: false,
+            strip_speaker_notes: true,
+            share_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        personal_shared
+            .share
+            .url
+            .starts_with(&format!("{cloud_origin}/p/")),
+        "personal deliverable should use primary/Cloud origin {cloud_origin}, got {}",
+        personal_shared.share.url
+    );
+    assert_eq!(cloud_state.locked().puts, 1);
+
+    let all_shares = deliverable_shares(&core, DeliverableSharesParams { paths: Vec::new() })
+        .await
+        .unwrap();
+    let ee_listed = all_shares
+        .iter()
+        .find(|s| s.share_id == ee_shared.share.share_id)
+        .expect("EE share listed");
+    let personal_listed = all_shares
+        .iter()
+        .find(|s| s.share_id == personal_shared.share.share_id)
+        .expect("personal share listed");
+    assert_eq!(ee_listed.url, ee_shared.share.url);
+    assert_eq!(personal_listed.url, personal_shared.share.url);
+
+    // 4. Stopping the EE share by share_id routes DELETE to the EE server, not Cloud.
+    stop_deliverable_share(
+        &core,
+        StopDeliverableShareParams {
+            share_id: Some(ee_shared.share.share_id.clone()),
+            path: None,
+            items: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        ee_state
+            .locked()
+            .ended
+            .get(&ee_shared.share.share_id)
+            .copied(),
+        Some(true),
+        "stop_deliverable_share must delete on the owning EE server"
+    );
+    assert!(cloud_state.locked().ended.is_empty());
+
+    // 5. When a self-hosted EE server IS the primary server, even unlinked deliverables use its origin.
+    let mut ee_primary = ServerEntry::from_origin(&ee_api, None, None, true).unwrap();
+    ee_primary.app_origin = EE_APP_ORIGIN.to_owned();
+    core.servers().add_or_update(ee_primary, true).unwrap();
+
+    let personal_info_under_ee_primary = deliverable_info(
+        &core,
+        DeliverableInfoParams {
+            paths: vec![personal_file_str],
+            page_ids: Vec::new(),
+            title: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        personal_info_under_ee_primary
+            .shared
+            .as_ref()
+            .unwrap()
+            .url
+            .starts_with(&format!("{EE_APP_ORIGIN}/p/")),
+        "primary self-hosted server must use its configured app_origin instead of app.sikemux.com"
     );
 }

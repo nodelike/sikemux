@@ -44,9 +44,11 @@ import {
   type OidcProviderKind,
 } from "./context.tsx";
 import {
+  buildOidcAuthorizeUrlWithBase,
   parseSafeReturnTo,
   parseTokenPayload,
   resolveCallbackReturnTo,
+  restorePageKeyInTarget,
 } from "./oidcPayload.ts";
 
 type OidcConfig = Extract<AuthConfig, { provider: "oidc" }>;
@@ -78,11 +80,11 @@ export function buildOidcAuthorizeUrl(
   oidc: OidcAuthConfig,
   { returnTo, prompt }: { returnTo?: string; prompt?: "login" } = {},
 ): string {
-  const url = new URL(oidc.authorizeUrl, location.href);
-  url.searchParams.set("flow", "web");
-  if (returnTo) url.searchParams.set("returnTo", sanitizeReturnPath(returnTo));
-  if (prompt) url.searchParams.set("prompt", prompt);
-  return url.toString();
+  return buildOidcAuthorizeUrlWithBase(oidc.authorizeUrl, location.href, {
+    returnTo,
+    prompt,
+    sanitize: sanitizeReturnPath,
+  });
 }
 
 /** Captures and scrubs the one-time OIDC callback code from the URL fragment/query immediately. */
@@ -110,7 +112,7 @@ function captureCallbackParams(): {
 }
 
 function navigateAfterCallback(target: string) {
-  const safe = sanitizeReturnPath(target);
+  const safe = restorePageKeyInTarget(sanitizeReturnPath(target));
   if (isSharePath(safe) || isPagePath(safe)) {
     location.replace(safe);
     return;
@@ -376,8 +378,7 @@ export function OidcAuthProvider({
                     rememberReturn();
                     location.assign(
                       buildOidcAuthorizeUrl(authConfig.oidc, {
-                        returnTo:
-                          location.pathname + location.search + location.hash,
+                        returnTo: location.pathname + location.search,
                         prompt: "login",
                       }),
                     );
@@ -440,7 +441,7 @@ export function OidcSignIn({
     rememberReturn();
     location.assign(
       buildOidcAuthorizeUrl(oidc, {
-        returnTo: location.pathname + location.search + location.hash,
+        returnTo: location.pathname + location.search,
       }),
     );
   };

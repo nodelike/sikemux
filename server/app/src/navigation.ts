@@ -1,5 +1,6 @@
 import { useEffect, useState, type MouseEvent } from "react";
 
+import { stashPageKey } from "./auth/oidcPayload.ts";
 import { config } from "./config.ts";
 import { extraPages, isExtraReturnPath } from "./extensions.tsx";
 
@@ -138,8 +139,12 @@ export function appReturn(search = location.search): string | null {
   }
 }
 
-/** Lets a sign-in that leaves the page for an IdP come back to where it started, a shared chat's key included. */
+/** Lets a sign-in that leaves the page for an IdP come back to where it started, keeping `#key` tab-local. */
 export function rememberReturn() {
+  if (stashPageKey(location.pathname, location.hash)) {
+    sessionStorage.setItem(RETURN_KEY, location.pathname + location.search);
+    return;
+  }
   sessionStorage.setItem(
     RETURN_KEY,
     location.pathname + location.search + location.hash,
@@ -152,7 +157,12 @@ export function sanitizeReturnPath(raw: string | null | undefined): string {
   if (isSharePath(raw) || isPagePath(raw)) return raw;
   const [path = "/", query = ""] = raw.split("?", 2);
   if (path === "/" && appReturn(`?${query}`)) return raw;
-  if (path === CONSENT || path === HOST || raw.startsWith(`${JOIN}#`))
+  if (
+    path === CONSENT ||
+    path === HOST ||
+    path === JOIN ||
+    raw.startsWith(`${JOIN}#`)
+  )
     return raw;
   return PAGES.has(path) || orgRoute(path) || isExtraReturnPath(path)
     ? path

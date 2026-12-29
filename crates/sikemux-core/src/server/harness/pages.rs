@@ -1234,8 +1234,14 @@ pub(crate) async fn show_page(
         .await
         .ok()
         .map(|(shared, provenance, staleness)| {
+            let server = server_for_page_context(
+                core,
+                (!project.is_empty()).then_some(project.as_str()),
+                asker.as_deref(),
+            )
+            .unwrap_or_else(|_| core.servers().primary());
             let share = shared.map(|(link, problem)| PageShare {
-                url: crate::server::share::page::url(&link.id, &link.key),
+                url: crate::server::share::page::url_on(&server, &link.id, &link.key),
                 expires_at: 0,
                 anyone: true,
                 problem,
@@ -1297,78 +1303,91 @@ pub(crate) async fn list_pages(
         let id_read = id.clone();
         let index_read = index.clone();
         let owner_read = core.clone();
-        let (mut meta, needs_remote_share, lookup_agent, lookup_title) = blocking(move || {
-            let Some(page_path) = crate::pages::page_file(&dir, &id_read) else {
-                return Ok(Err(format!(
-                    "{id_read} is no page Sikemux keeps; page_list finds the kept ones"
-                )));
-            };
-            adopt_deliverable_share_for_page(&index_read, &dir, &id_read, 0);
-            let html = crate::pages::read_file_html(&page_path)
-                .map_err(|error| format!("could not read page {id_read}: {error}"))?;
-            let (excerpt, truncated) = crate::pages::text_excerpt(&html, MAX_EXCERPT_CHARS);
-            let source_path = std::fs::read_to_string(crate::pages::source_file(&dir, &id_read))
-                .ok()
-                .map(|path| path.trim().to_owned())
-                .filter(|path| !path.is_empty());
-            let (mut meta, needs_remote_share, lookup_agent, lookup_title) =
-                match index_read.get(&id_read, &open_calls).ok().flatten() {
-                    Some(mut page) => {
-                        let needs_remote = page.shared.is_none();
-                        let agent = Some(page.agent_id.clone());
-                        let title = Some(page.title.clone());
-                        page.agent = crate::server::names::at_name(&page.agent);
-                        let superseded =
-                            page.version > 0 && page.versions > 0 && page.version < page.versions;
-                        let mut value = serde_json::to_value(&page).unwrap_or_else(|_| json!({}));
-                        if let Some(object) = value.as_object_mut() {
-                            object.insert("superseded".into(), json!(superseded));
-                        }
-                        (value, needs_remote, agent, title)
-                    }
-                    None => {
-                        let title = crate::pages::title(&dir, &id_read)
-                            .unwrap_or_else(|| "Page".to_owned());
-                        let value = json!({
-                            "id": id_read,
-                            "title": title,
-                            "version": 1,
-                            "versions": 1,
-                            "latestId": id_read,
-                            "superseded": false,
-                        });
-                        (value, true, None, Some(title))
-                    }
+        let (mut meta, needs_remote_share, lookup_agent, lookup_project, lookup_title) =
+            blocking(move || {
+                let Some(page_path) = crate::pages::page_file(&dir, &id_read) else {
+                    return Ok(Err(format!(
+                        "{id_read} is no page Sikemux keeps; page_list finds the kept ones"
+                    )));
                 };
-            let provenance = index_read.provenance(&id_read).unwrap_or_default();
-            let legacy_derived = if provenance.is_empty() {
-                index_read.derived_from(&id_read).unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            let staleness = staleness_for_provenance(&owner_read, &provenance);
-            if let Some(object) = meta.as_object_mut() {
-                object.insert("path".into(), json!(page_path.to_string_lossy()));
-                if let Some(source) = source_path {
-                    object.insert("sourcePath".into(), json!(source));
-                }
-                if !provenance.is_empty() {
-                    object.insert("derivedFrom".into(), json!(provenance));
-                    object.insert("isStale".into(), json!(staleness.is_stale));
-                    if !staleness.stale_cards.is_empty() {
-                        object.insert("staleCards".into(), json!(staleness.stale_cards));
+                adopt_deliverable_share_for_page(&index_read, &dir, &id_read, 0);
+                let html = crate::pages::read_file_html(&page_path)
+                    .map_err(|error| format!("could not read page {id_read}: {error}"))?;
+                let (excerpt, truncated) = crate::pages::text_excerpt(&html, MAX_EXCERPT_CHARS);
+                let source_path =
+                    std::fs::read_to_string(crate::pages::source_file(&dir, &id_read))
+                        .ok()
+                        .map(|path| path.trim().to_owned())
+                        .filter(|path| !path.is_empty());
+                let (mut meta, needs_remote_share, lookup_agent, lookup_project, lookup_title) =
+                    match index_read.get(&id_read, &open_calls).ok().flatten() {
+                        Some(mut page) => {
+                            rebind_listed_page_share_url(&owner_read, &mut page);
+                            let needs_remote = page.shared.is_none();
+                            let agent = Some(page.agent_id.clone());
+                            let project =
+                                (!page.project.is_empty()).then_some(page.project.clone());
+                            let title = Some(page.title.clone());
+                            page.agent = crate::server::names::at_name(&page.agent);
+                            let superseded = page.version > 0
+                                && page.versions > 0
+                                && page.version < page.versions;
+                            let mut value =
+                                serde_json::to_value(&page).unwrap_or_else(|_| json!({}));
+                            if let Some(object) = value.as_object_mut() {
+                                object.insert("superseded".into(), json!(superseded));
+                            }
+                            (value, needs_remote, agent, project, title)
+                        }
+                        None => {
+                            let title = crate::pages::title(&dir, &id_read)
+                                .unwrap_or_else(|| "Page".to_owned());
+                            let value = json!({
+                                "id": id_read,
+                                "title": title,
+                                "version": 1,
+                                "versions": 1,
+                                "latestId": id_read,
+                                "superseded": false,
+                            });
+                            (value, true, None, None, Some(title))
+                        }
+                    };
+                let provenance = index_read.provenance(&id_read).unwrap_or_default();
+                let legacy_derived = if provenance.is_empty() {
+                    index_read.derived_from(&id_read).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let staleness = staleness_for_provenance(&owner_read, &provenance);
+                if let Some(object) = meta.as_object_mut() {
+                    object.insert("path".into(), json!(page_path.to_string_lossy()));
+                    if let Some(source) = source_path {
+                        object.insert("sourcePath".into(), json!(source));
                     }
-                } else if !legacy_derived.is_empty() {
-                    object.insert("derivedFrom".into(), json!(legacy_derived));
-                    object.insert("isStale".into(), json!(false));
+                    if !provenance.is_empty() {
+                        object.insert("derivedFrom".into(), json!(provenance));
+                        object.insert("isStale".into(), json!(staleness.is_stale));
+                        if !staleness.stale_cards.is_empty() {
+                            object.insert("staleCards".into(), json!(staleness.stale_cards));
+                        }
+                    } else if !legacy_derived.is_empty() {
+                        object.insert("derivedFrom".into(), json!(legacy_derived));
+                        object.insert("isStale".into(), json!(false));
+                    }
+                    object.insert("excerpt".into(), json!(excerpt));
+                    object.insert("truncated".into(), json!(truncated));
                 }
-                object.insert("excerpt".into(), json!(excerpt));
-                object.insert("truncated".into(), json!(truncated));
-            }
-            Ok(Ok((meta, needs_remote_share, lookup_agent, lookup_title)))
-        })
-        .await
-        .map_err(|error| error.to_string())??;
+                Ok(Ok((
+                    meta,
+                    needs_remote_share,
+                    lookup_agent,
+                    lookup_project,
+                    lookup_title,
+                )))
+            })
+            .await
+            .map_err(|error| error.to_string())??;
         if needs_remote_share && !core.remote().links().is_empty() {
             if let Some(link) = crate::server::hosts::pages::find_share_elsewhere(
                 core,
@@ -1394,8 +1413,14 @@ pub(crate) async fn list_pages(
                         .map_err(CoreError::from)
                 })
                 .await;
+                let server = server_for_page_context(
+                    core,
+                    lookup_project.as_deref(),
+                    lookup_agent.as_deref(),
+                )
+                .unwrap_or_else(|_| core.servers().primary());
                 let shared = PageShare {
-                    url: crate::server::share::page::url(&link.id, &link.key),
+                    url: crate::server::share::page::url_on(&server, &link.id, &link.key),
                     expires_at: 0,
                     anyone: true,
                     problem: None,
@@ -1456,6 +1481,7 @@ pub(crate) async fn list_pages(
     let pages: Vec<ListedPage> = pages
         .into_iter()
         .map(|mut page| {
+            rebind_listed_page_share_url(core, &mut page);
             page.agent = crate::server::names::at_name(&page.agent);
             page
         })
@@ -2260,6 +2286,7 @@ async fn enrich_listed_pages(core: &Core, mut pages: Vec<ListedPage>) -> Vec<Lis
     };
 
     for page in &mut pages {
+        rebind_listed_page_share_url(core, page);
         if let Some(refs) = provenance_by_page.get(&page.id) {
             let staleness = compute_artifact_staleness_from_versions(refs, &live_card_versions);
             page.is_stale = staleness.is_stale;
@@ -2320,6 +2347,50 @@ fn server_for_agent(
         return Ok(core.servers().primary());
     };
     crate::server::shares::server_for_project(core, Path::new(&agent.project))
+}
+
+/// Resolves the connected server owning a page from its recorded `project` folder or `agent_id`,
+/// falling back to the primary server when neither belongs to an organization boundary.
+pub(crate) fn server_for_page_context(
+    core: &Core,
+    project: Option<&str>,
+    agent_id: Option<&str>,
+) -> CoreResult<Arc<crate::server::registry::ServerContext>> {
+    if let Some(project) = project.map(str::trim).filter(|p| !p.is_empty()) {
+        let path = Path::new(project);
+        let resolved = core.workspaces().project_of(path);
+        let candidate = if resolved.is_empty() {
+            project
+        } else {
+            &resolved
+        };
+        if crate::server::shares::boundary_org_id(core, candidate).is_some()
+            || crate::server::shares::boundary_org_id(core, project).is_some()
+        {
+            return crate::server::shares::server_for_project(core, Path::new(candidate));
+        }
+    }
+    server_for_agent(core, agent_id)
+}
+
+/// Rewrites a listed page's `shared.url` to its owning server's `app_origin()`.
+pub(crate) fn rebind_listed_page_share_url(core: &Core, page: &mut ListedPage) {
+    let Some(shared) = page.shared.as_mut() else {
+        return;
+    };
+    let Some(rest) = shared.url.rsplit("/p/").next() else {
+        return;
+    };
+    let Some((id, key)) = rest.split_once('#') else {
+        return;
+    };
+    let server = server_for_page_context(
+        core,
+        (!page.project.is_empty()).then_some(page.project.as_str()),
+        (!page.agent_id.is_empty()).then_some(page.agent_id.as_str()),
+    )
+    .unwrap_or_else(|_| core.servers().primary());
+    shared.url = crate::server::share::page::url_on(&server, id, key);
 }
 
 /// Shares a page through a public link of its own, which keeps it until sharing stops.
@@ -2435,10 +2506,18 @@ pub(crate) async fn share_page(core: &Core, params: SharePageParams) -> CoreResu
     };
     let gate = core.harness().page_shares.cancel_and_gate(&link.id);
     let _busy = gate.busy.lock().await;
-    let server = server_for_agent(
-        core,
-        initial.group.as_ref().map(|(agent, _)| agent.as_str()),
-    )?;
+    let page_project = initial
+        .shown_by
+        .as_ref()
+        .map(|(_, project)| project.as_str())
+        .filter(|p| !p.is_empty());
+    let page_agent = initial
+        .shown_by
+        .as_ref()
+        .map(|(agent, _)| agent.as_str())
+        .filter(|a| !a.is_empty())
+        .or_else(|| initial.group.as_ref().map(|(agent, _)| agent.as_str()));
+    let server = server_for_page_context(core, page_project, page_agent)?;
     let (latest_id, title, prepared, seen_behind) =
         prepare_latest(index.clone(), dir.clone(), params.id.clone()).await?;
     if let Err(error) = upload_prepared(&server, &dir, &latest_id, &link, &title, &prepared).await {
@@ -2500,16 +2579,26 @@ pub(crate) async fn stop_page_share(core: &Core, params: PageParams) -> CoreResu
     let _ = pages_dir(core)?;
     let index = core.harness().page_index.clone();
     let (from, id) = (index.clone(), params.id.clone());
-    let (link, group) = blocking(move || {
+    let (link, group, shown_by) = blocking(move || {
         let link = from.share_of(&id).map_err(CoreError::from)?;
         let group = from.group_of(&id);
-        Ok((link, group))
+        let shown_by = from.shown_by(&id);
+        Ok((link, group, shown_by))
     })
     .await?;
     if let Some(link) = link {
         let gate = core.harness().page_shares.cancel_and_gate(&link.id);
         let _busy = gate.busy.lock().await;
-        let server = server_for_agent(core, group.as_ref().map(|(agent, _)| agent.as_str()))?;
+        let page_project = shown_by
+            .as_ref()
+            .map(|(_, project)| project.as_str())
+            .filter(|p| !p.is_empty());
+        let page_agent = shown_by
+            .as_ref()
+            .map(|(agent, _)| agent.as_str())
+            .filter(|a| !a.is_empty())
+            .or_else(|| group.as_ref().map(|(agent, _)| agent.as_str()));
+        let server = server_for_page_context(core, page_project, page_agent)?;
         crate::server::share::page::delete_on(&server, &link.id).await?;
         let id = params.id.clone();
         blocking(move || index.unshared(&id).map(drop).map_err(CoreError::from)).await?;
@@ -2534,10 +2623,11 @@ pub(crate) async fn stop_page_share_by_id(core: &Core, share_id: &str) -> CoreRe
     let _ = pages_dir(core)?;
     let index = core.harness().page_index.clone();
     let sid = share_id.to_owned();
-    let (found, group) = blocking(move || {
+    let (found, group, shown_by) = blocking(move || {
         let link = index.share_by_id(&sid).map_err(CoreError::from)?;
         let group = index.group_of_share(&sid);
-        Ok((link, group))
+        let shown_by = index.shown_by_share(&sid);
+        Ok((link, group, shown_by))
     })
     .await?;
     let Some(link) = found else {
@@ -2545,7 +2635,16 @@ pub(crate) async fn stop_page_share_by_id(core: &Core, share_id: &str) -> CoreRe
     };
     let gate = core.harness().page_shares.cancel_and_gate(&link.id);
     let _busy = gate.busy.lock().await;
-    let server = server_for_agent(core, group.as_ref().map(|(agent, _)| agent.as_str()))?;
+    let page_project = shown_by
+        .as_ref()
+        .map(|(_, project)| project.as_str())
+        .filter(|p| !p.is_empty());
+    let page_agent = shown_by
+        .as_ref()
+        .map(|(agent, _)| agent.as_str())
+        .filter(|a| !a.is_empty())
+        .or_else(|| group.as_ref().map(|(agent, _)| agent.as_str()));
+    let server = server_for_page_context(core, page_project, page_agent)?;
     crate::server::share::page::delete_on(&server, &link.id).await?;
     let index_drop = core.harness().page_index.clone();
     let link_id = link.id.clone();
@@ -2617,6 +2716,7 @@ fn adopt_deliverable_share_for_page(
 struct ToShare {
     link: Option<page_index::Link>,
     group: Option<(String, String)>,
+    shown_by: Option<(String, String)>,
 }
 
 async fn read_shared(
@@ -2633,6 +2733,7 @@ async fn read_shared(
             return Err("that artifact could not be found".into());
         }
         let group = index.group_of(&id);
+        let shown_by = index.shown_by(&id);
         let link = if let Some(req_id) = requested_share_id.as_deref() {
             match index.share_by_id(req_id)? {
                 Some(link) => Some(link),
@@ -2651,7 +2752,11 @@ async fn read_shared(
                 None => find_deliverable_share_for_page(&index, &dir, &id),
             }
         };
-        Ok(ToShare { link, group })
+        Ok(ToShare {
+            link,
+            group,
+            shown_by,
+        })
     })
     .await
 }
@@ -2910,7 +3015,8 @@ async fn sync_pending(core: &Arc<Core>, data_dir: &Path, failures: u32) -> SyncO
                 {
                     Err(PutError::Refused(reason))
                 } else {
-                    match server_for_agent(core, group.as_ref().map(|(agent, _)| agent.as_str())) {
+                    let project_opt = (!page_project.is_empty()).then_some(page_project);
+                    match server_for_page_context(core, project_opt, page_agent) {
                         Ok(server) => {
                             tokio::select! {
                                 biased;
@@ -3045,13 +3151,16 @@ pub(crate) async fn read_page(core: &Core, params: PageParams) -> CoreResult<Pag
     let index = core.harness().page_index.clone();
     let open_calls = core.harness().questions.open_ids();
     let id = params.id.clone();
-    let (shown, page, marked_read) = blocking(move || {
+    let (shown, mut page, marked_read) = blocking(move || {
         let shown = index.shown_by(&id);
         let marked_read = index.mark_received_read(&id).unwrap_or(false);
         let page = index.get(&id, &open_calls).ok().flatten();
         Ok((shown, page, marked_read))
     })
     .await?;
+    if let Some(page) = page.as_mut() {
+        rebind_listed_page_share_url(core, page);
+    }
     if marked_read {
         core.changed(What::Read(Topic::Pages));
     }
