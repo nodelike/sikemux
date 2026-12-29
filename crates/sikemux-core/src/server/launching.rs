@@ -1758,9 +1758,28 @@ fn workspace_loopback_ports(
     cwd: &Path,
     agent_id: &str,
 ) -> Vec<u16> {
+    workspace_loopback_ports_with_own_ports(
+        core,
+        project_dir,
+        cwd,
+        agent_id,
+        super::ports::own_ports(),
+    )
+}
+
+fn workspace_loopback_ports_with_own_ports(
+    core: &Core,
+    project_dir: &Path,
+    cwd: &Path,
+    agent_id: &str,
+    own_ports: Option<std::collections::HashSet<u16>>,
+) -> Vec<u16> {
+    // Fail closed if core socket enumeration failed so core-owned ports can never leak.
+    let Some(core_ports) = own_ports else {
+        return Vec::new();
+    };
     let target_project = sikemux_process::files::real_path(project_dir)
         .unwrap_or_else(|_| project_dir.to_path_buf());
-    let core_ports = super::ports::own_ports();
     let listeners = super::ports::listening_now(core);
     let mut allowed = Vec::new();
     let mut owned_task_ports = std::collections::HashSet::new();
@@ -2059,5 +2078,51 @@ mod shots_home_tests {
                 "symlinked shots-sandbox parent must be rejected"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod workspace_loopback_tests {
+    use super::*;
+
+    #[test]
+    fn workspace_loopback_ports_fails_closed_when_own_ports_unavailable_and_excludes_core_ports() {
+        let core = Core::new(Default::default(), None).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let project = sikemux_process::files::real_path(dir.path()).unwrap();
+        let held = core
+            .ports()
+            .blocks
+            .reserve(
+                &project,
+                &project,
+                "feature/fail-closed",
+                super::super::ports::in_use,
+                |_| false,
+            )
+            .unwrap();
+
+        assert!(
+            workspace_loopback_ports_with_own_ports(&core, &project, &project, "agent-1", None)
+                .is_empty(),
+            "missing own_ports must fail closed and admit zero loopback ports"
+        );
+
+        let core_port = held.first_port;
+        let allowed = workspace_loopback_ports_with_own_ports(
+            &core,
+            &project,
+            &project,
+            "agent-1",
+            Some(std::collections::HashSet::from([core_port])),
+        );
+        assert!(
+            !allowed.contains(&core_port),
+            "core-owned port {core_port} must be excluded: {allowed:?}"
+        );
+        assert!(
+            allowed.contains(&(held.first_port + 1)),
+            "unheld checkout port should remain admitted: {allowed:?}"
+        );
     }
 }

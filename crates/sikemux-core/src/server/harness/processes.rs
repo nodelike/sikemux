@@ -801,11 +801,11 @@ pub(super) async fn loopback_eperm_note_for_output(
                     ));
                 }
                 return Some(format!(
-                    "Loopback containment blocked outbound TCP to localhost:{port} (EPERM). Sandboxed processes may listen on localhost, but outbound TCP is restricted to ports already listening under this project's managed process_start runs, this checkout's reserved ports ($SIKEMUX_PORT / sikemux.json), or Unix domain sockets inside the workspace or /tmp. To run an app + local DB/API, start the DB/API in its own process_start with readyWhen before starting the app, use your checkout's reserved ports, or connect via a Unix domain socket; unrelated host localhost services stay blocked."
+                    "Loopback containment blocked outbound TCP to localhost:{port} (EPERM). Sandboxed processes may listen on localhost, but outbound TCP is restricted to ports already listening under this project's managed process_start runs, a worktree checkout's reserved ports ($SIKEMUX_PORT), or Unix domain sockets inside the workspace or /tmp. To run an app + local DB/API, start the DB/API in its own process_start with readyWhen before starting the app, use a worktree checkout's reserved ports ($SIKEMUX_PORT), or connect via a Unix domain socket; unrelated host localhost services stay blocked."
                 ));
             }
             Some(
-                "Loopback containment blocked an outbound localhost TCP connection (EPERM). Sandboxed processes may listen on localhost, but outbound TCP is restricted to ports already listening under this project's managed process_start runs, this checkout's reserved ports ($SIKEMUX_PORT / sikemux.json), or Unix domain sockets inside the workspace or /tmp. To run an app + local DB/API, start the DB/API in its own process_start with readyWhen before starting the app, use your checkout's reserved ports, or connect via a Unix domain socket; unrelated host localhost services stay blocked."
+                "Loopback containment blocked an outbound localhost TCP connection (EPERM). Sandboxed processes may listen on localhost, but outbound TCP is restricted to ports already listening under this project's managed process_start runs, a worktree checkout's reserved ports ($SIKEMUX_PORT), or Unix domain sockets inside the workspace or /tmp. To run an app + local DB/API, start the DB/API in its own process_start with readyWhen before starting the app, use a worktree checkout's reserved ports ($SIKEMUX_PORT), or connect via a Unix domain socket; unrelated host localhost services stay blocked."
                     .to_owned(),
             )
         }
@@ -828,6 +828,13 @@ async fn project_task_listening_on_port(
         sikemux_process::files::real_path(project).unwrap_or_else(|_| PathBuf::from(project));
     listeners.into_iter().find_map(|listener| {
         if listener.port != port {
+            return None;
+        }
+        let reachable_on_loopback = listener
+            .address
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified());
+        if !reachable_on_loopback {
             return None;
         }
         let super::super::ports::PortOwner::Task {
@@ -934,26 +941,21 @@ fn match_loopback_window(lower: &str) -> Option<Option<u16>> {
     if !has_ipv4_loopback && !has_ipv6_loopback && !has_localhost {
         return None;
     }
-    let has_network_cue = [
-        "connect",
-        "dial",
-        "tcp",
-        "socket",
-        "port",
-        "localhost:",
-        "http://localhost",
-        "https://localhost",
-        "ws://localhost",
-        "wss://localhost",
-        "postgres://",
-        "postgresql://",
-        "redis://",
-        "mysql://",
-        "mongodb://",
-    ]
-    .iter()
-    .any(|cue| lower.contains(cue));
-    if !has_ipv4_loopback && !has_ipv6_loopback && !has_network_cue {
+    let has_connect_cue = contains_word(lower, "dial")
+        || contains_word(lower, "tcp")
+        || [
+            "connect",
+            "socket",
+            "urlopen",
+            "postgres://",
+            "postgresql://",
+            "redis://",
+            "mysql://",
+            "mongodb://",
+        ]
+        .iter()
+        .any(|cue| lower.contains(cue));
+    if !has_connect_cue {
         return None;
     }
     Some(extract_loopback_port(lower))
@@ -1024,6 +1026,9 @@ fn extract_loopback_port(lower: &str) -> Option<u16> {
 
 fn port_after_prefix(lower: &str, prefix: &str) -> Option<u16> {
     for (idx, _) in lower.match_indices(prefix) {
+        if !prefix_boundary_ok(lower, idx, prefix) {
+            continue;
+        }
         let after = lower.get(idx + prefix.len()..).unwrap_or_default();
         let digits: String = after
             .trim_start()
@@ -1037,6 +1042,16 @@ fn port_after_prefix(lower: &str, prefix: &str) -> Option<u16> {
         }
     }
     None
+}
+
+fn prefix_boundary_ok(lower: &str, idx: usize, prefix: &str) -> bool {
+    let prev = lower.get(..idx).and_then(|s| s.chars().next_back());
+    match prefix {
+        "[::1]:" => true,
+        "127.0.0.1:" => prev.is_none_or(|c| !c.is_ascii_digit() && c != '.'),
+        "::1:" => prev.is_none_or(|c| !c.is_ascii_hexdigit() && c != ':'),
+        _ => prev.is_none_or(|c| !c.is_ascii_alphanumeric()),
+    }
 }
 
 #[cfg(test)]
@@ -1472,9 +1487,35 @@ print('CARGO_SANDBOX_PASS', flush=True)
             ),
             Some(None)
         );
-        // Negative cases: filesystem EPERM, external IP EPERM, non-EPERM connection errors.
+        // Word boundary before `port `: words like `report 42` / `export=8080` must not parse as ports.
+        assert_eq!(
+            detect_loopback_connect_eperm(
+                "connect to 127.0.0.1 failed (report 42, export=8080, transport: 99): Operation not permitted"
+            ),
+            Some(None)
+        );
+        // Negative cases: filesystem EPERM (even near a server listen banner), external IP EPERM,
+        // non-EPERM connection errors.
         assert_eq!(
             detect_loopback_connect_eperm("open '/Users/me/.ssh/id_rsa': Operation not permitted"),
+            None
+        );
+        assert_eq!(
+            detect_loopback_connect_eperm(
+                "Listening on 127.0.0.1:3000\nopen '/Users/me/.ssh/id_rsa': Operation not permitted"
+            ),
+            None
+        );
+        assert_eq!(
+            detect_loopback_connect_eperm(
+                "Server listening at http://localhost:3000\nchmod '/etc/hosts': Operation not permitted"
+            ),
+            None
+        );
+        assert_eq!(
+            detect_loopback_connect_eperm(
+                "Listening on [::1]:8080\nPermissionError: [Errno 1] Operation not permitted: '/etc/shadow'"
+            ),
             None
         );
         assert_eq!(
