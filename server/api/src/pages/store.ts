@@ -11,7 +11,7 @@ import { sql, type Kysely, type Transaction } from "kysely";
 import { holdStanding } from "../auth.ts";
 import type { Tables } from "../db.ts";
 import { signInOf } from "../devices/register.ts";
-import type { ServerExtension } from "../extension.ts";
+import type { PagePublishPhase, ServerExtension } from "../extension.ts";
 import {
   ApiFailure,
   badRequest,
@@ -151,6 +151,7 @@ async function resolvePublishAccess(
     currentAccessLevel: PageAccessLevel | null;
     currentOrgId: string | null;
     currentProjectId: string | null;
+    phase: PagePublishPhase;
   },
   extension?: ServerExtension,
 ): Promise<ResolvedPageAccess> {
@@ -175,6 +176,7 @@ async function resolvePublishAccess(
       currentAccessLevel: params.currentAccessLevel,
       currentOrgId,
       currentProjectId: normalizeScopeId(params.currentProjectId),
+      phase: params.phase,
     });
     if (!decision.allowed) {
       throw new ApiFailure(
@@ -347,6 +349,7 @@ export async function putPage(
           currentAccessLevel: before?.access_level ?? null,
           currentOrgId: before?.org_id ?? null,
           currentProjectId: before?.project_id ?? null,
+          phase: "put",
         },
         extension,
       );
@@ -553,6 +556,7 @@ export async function startPageUpload(
         currentAccessLevel: before?.access_level ?? null,
         currentOrgId: before?.org_id ?? null,
         currentProjectId: before?.project_id ?? null,
+        phase: "upload_start",
       },
       extension,
     );
@@ -770,6 +774,7 @@ export async function commitPageUpload(
         currentAccessLevel: before?.access_level ?? null,
         currentOrgId: before?.org_id ?? null,
         currentProjectId: before?.project_id ?? null,
+        phase: "upload_commit",
       },
       extension,
     );
@@ -947,12 +952,6 @@ export async function updatePageAccess(
       update.orgId !== undefined
         ? normalizeScopeId(update.orgId)
         : before.org_id;
-    if (before.org_id && requestedOrgId !== before.org_id) {
-      throw forbidden(
-        "Cannot remove or change the organization of an existing organization page.",
-      );
-    }
-    const nextOrgId = before.org_id ?? requestedOrgId;
     const nextProjectId =
       update.projectId !== undefined
         ? normalizeScopeId(update.projectId)
@@ -968,7 +967,7 @@ export async function updatePageAccess(
         currentOrgId: before.org_id,
         currentProjectId: before.project_id,
         nextAccessLevel: update.accessLevel,
-        nextOrgId,
+        nextOrgId: requestedOrgId,
         nextProjectId,
       });
       if (!decision.allowed) {
@@ -979,11 +978,17 @@ export async function updatePageAccess(
             "You are not permitted to change access for this page.",
         );
       }
+      // Enforce org immutability after actor authorization so outsiders never see an org oracle.
+      if (before.org_id && requestedOrgId !== before.org_id) {
+        throw forbidden(
+          "Cannot remove or change the organization of an existing organization page.",
+        );
+      }
       const accessLevel = decision.accessLevel ?? update.accessLevel;
       const orgId =
         decision.orgId !== undefined
           ? normalizeScopeId(decision.orgId)
-          : nextOrgId;
+          : requestedOrgId;
       const projectId =
         decision.projectId !== undefined
           ? normalizeScopeId(decision.projectId)
@@ -1021,6 +1026,12 @@ export async function updatePageAccess(
       } else if (!isCreator) {
         throw notFound("The account shares no page with that id.");
       }
+      if (before.org_id && requestedOrgId !== before.org_id) {
+        throw forbidden(
+          "Cannot remove or change the organization of an existing organization page.",
+        );
+      }
+      const nextOrgId = before.org_id ?? requestedOrgId;
       resolved = await resolvePublishAccess(
         trx,
         {
@@ -1034,6 +1045,7 @@ export async function updatePageAccess(
           currentAccessLevel: before.access_level,
           currentOrgId: before.org_id,
           currentProjectId: before.project_id,
+          phase: "put",
         },
         extension,
       );

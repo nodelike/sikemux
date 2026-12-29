@@ -39,6 +39,8 @@ export {
   type PageAccessLevel,
   type PageAccessPublishDecision,
   type PageAccessViewDecision,
+  type PagePublishAuthzInput,
+  type PagePublishPhase,
   type ServerExtension,
 } from "./extension.ts";
 export { createLogger, type Logger } from "./log.ts";
