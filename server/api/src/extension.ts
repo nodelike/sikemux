@@ -144,6 +144,27 @@ export interface CloudStateScopeExtension {
 
 export type { PageAccessLevel };
 
+export type PagePublishPhase = "put" | "upload_start" | "upload_commit";
+
+export interface PagePublishAuthzInput {
+  pageId: string;
+  userId: string;
+  accessLevel: PageAccessLevel;
+  /** Explicit access level sent by the client, or null when omitted. */
+  requestedAccessLevel: PageAccessLevel | null;
+  orgId: string | null;
+  projectId: string | null;
+  isUpdate: boolean;
+  currentAccessLevel: PageAccessLevel | null;
+  currentOrgId: string | null;
+  currentProjectId: string | null;
+  /**
+   * Distinguishes pre-flight upload session setup (`"upload_start"`, which does not mutate
+   * `pages`) from actual `pages` mutations (`"put"` and `"upload_commit"`).
+   */
+  phase?: PagePublishPhase;
+}
+
 export interface PageAccessPublishDecision {
   allowed: boolean;
   /** Resolved access level after applying org policy / single-tenant OIDC defaults. */
@@ -152,7 +173,7 @@ export interface PageAccessPublishDecision {
   orgId?: string | null;
   /** Resolved project ID (optional). */
   projectId?: string | null;
-  status?: 400 | 401 | 403;
+  status?: 400 | 401 | 403 | 404;
   code?: ErrorCode;
   message?: string;
 }
@@ -174,19 +195,7 @@ export interface PageAccessExtension {
    */
   authorizePublish?: (
     db: Kysely<Tables> | Transaction<Tables>,
-    params: {
-      pageId: string;
-      userId: string;
-      accessLevel: PageAccessLevel;
-      /** Explicit access level sent by the client, or null when omitted. */
-      requestedAccessLevel: PageAccessLevel | null;
-      orgId: string | null;
-      projectId: string | null;
-      isUpdate: boolean;
-      currentAccessLevel: PageAccessLevel | null;
-      currentOrgId: string | null;
-      currentProjectId: string | null;
-    },
+    params: PagePublishAuthzInput,
   ) => Promise<PageAccessPublishDecision>;
   /**
    * Authorizes viewing a non-public shared page after `X-Page-Proof` has been verified.

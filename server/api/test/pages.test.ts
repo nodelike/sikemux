@@ -14,7 +14,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import { markDeleted } from "../src/account/deletion.ts";
 import type { Database } from "../src/db.ts";
-import type { ServerExtension } from "../src/extension.ts";
+import type { PagePublishPhase, ServerExtension } from "../src/extension.ts";
 import { removeDevice } from "../src/devices/removal.ts";
 import { bodySha256 } from "../src/devices/signature.ts";
 import {
@@ -23,6 +23,7 @@ import {
   MAX_PAGE_BYTES,
   MAX_TOTAL_PAGE_BYTES,
   purgePages,
+  updatePageAccess,
 } from "../src/pages/store.ts";
 import { StashFiles } from "../src/stash/files.ts";
 import { purgeStash } from "../src/stash/purge.ts";
@@ -2154,5 +2155,414 @@ describe("org-only shared pages, proof-first gate, 3-layer OG stripping & PageAc
     expect(invalidRangeRes.headers.get("x-robots-tag")).toBe(
       "noindex, nofollow",
     );
+  });
+
+  it("runs actor authorization before org_id immutability checks on PATCH /v1/pages/:id/access (no existence or org_id oracle)", async () => {
+    const ORG_1 = randomUUID();
+    const ORG_2 = randomUUID();
+    await seedOrg(database.db, ORG_1, "Target Org", [
+      { userId: ARJUN, role: "user" },
+      { userId: ADMIN, role: "admin" },
+    ]);
+    await seedOrg(database.db, ORG_2, "Other Org", [
+      { userId: OUTSIDER, role: "owner" },
+      { userId: ARJUN, role: "user" },
+      { userId: ADMIN, role: "admin" },
+    ]);
+
+    const page = link();
+    expect(
+      (
+        await asHost(`/v1/pages/${page.id}`, "PUT", {
+          body: "c2VhbGVk",
+          headers: {
+            "content-type": "application/octet-stream",
+            "x-page-viewer-check": page.check,
+            "x-page-access": "org",
+            "x-page-org-id": ORG_1,
+          },
+        })
+      ).status,
+    ).toBe(200);
+
+    const arjunToken = await sessionToken(ARJUN);
+    const adminToken = await sessionToken(ADMIN);
+    const outsiderToken = await sessionToken(OUTSIDER);
+
+    const missingRes = await app.request(`/v1/pages/${link().id}/access`, {
+      method: "PATCH",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${outsiderToken}`,
+      },
+      body: JSON.stringify({ accessLevel: "org", orgId: ORG_2 }),
+    });
+    expect(missingRes.status).toBe(404);
+    const missingErr = (await missingRes.json()) as {
+      error: { code: string; message: string };
+    };
+
+    // 1. Without a pageAccess extension: outsider always receives identical 404 regardless of orgId.
+    for (const payload of [
+      { accessLevel: "org", orgId: ORG_2 },
+      { accessLevel: "org", orgId: ORG_1 },
+      { accessLevel: "public", orgId: " " },
+      { accessLevel: "public" },
+    ]) {
+      const res = await app.request(`/v1/pages/${page.id}/access`, {
+        method: "PATCH",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${outsiderToken}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      expect(res.status).toBe(404);
+      const body = (await res.json()) as {
+        error: { code: string; message: string };
+      };
+      expect([body.error.code, body.error.message]).toEqual([
+        missingErr.error.code,
+        missingErr.error.message,
+      ]);
+    }
+
+    // Store-level direct call with orgId: null also returns 404 for outsider.
+    await expect(
+      updatePageAccess(database.db, OUTSIDER, page.id, {
+        accessLevel: "public",
+        orgId: null as unknown as string,
+      }),
+    ).rejects.toMatchObject({ status: 404, code: "not_found" });
+
+    // Authorized creator and org admin attempting to rebind or strip orgId still get 403.
+    for (const token of [arjunToken, adminToken]) {
+      for (const payload of [
+        { accessLevel: "org", orgId: ORG_2 },
+        { accessLevel: "public", orgId: " " },
+      ]) {
+        const res = await app.request(`/v1/pages/${page.id}/access`, {
+          method: "PATCH",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify(payload),
+        });
+        expect(res.status).toBe(403);
+      }
+    }
+    for (const actorId of [ARJUN, ADMIN]) {
+      await expect(
+        updatePageAccess(database.db, actorId, page.id, {
+          accessLevel: "public",
+          orgId: null as unknown as string,
+        }),
+      ).rejects.toMatchObject({ status: 403, code: "forbidden" });
+    }
+
+    // 2. With a pageAccess.authorizeChangeAccess extension: hook runs before org immutability check.
+    const seenChangeCalls: Array<{
+      actorUserId: string;
+      currentOrgId: string | null;
+      nextOrgId: string | null;
+    }> = [];
+    const ext: ServerExtension = {
+      pageAccess: {
+        async authorizeChangeAccess(db, input) {
+          seenChangeCalls.push({
+            actorUserId: input.actorUserId,
+            currentOrgId: input.currentOrgId,
+            nextOrgId: input.nextOrgId,
+          });
+          const isOwner = input.actorUserId === input.ownerUserId;
+          const member = input.currentOrgId
+            ? await db
+                .selectFrom("org_users")
+                .select("role")
+                .where("org_id", "=", input.currentOrgId)
+                .where("user_id", "=", input.actorUserId)
+                .executeTakeFirst()
+            : undefined;
+          const isAdmin = member?.role === "owner" || member?.role === "admin";
+          if (!isOwner && !isAdmin) {
+            return {
+              allowed: false,
+              status: 404,
+              code: "not_found",
+              message: "The account shares no page with that id.",
+            };
+          }
+          // Intentionally allow so we also assert MIT enforces post-authz org immutability (403).
+          return {
+            allowed: true,
+            accessLevel: input.nextAccessLevel,
+            orgId: input.nextOrgId ?? input.currentOrgId,
+            projectId: input.nextProjectId,
+          };
+        },
+      },
+    };
+    const extApp = testApp(database, undefined, { stash, extension: ext });
+
+    for (const [payload, expectedNextOrgId] of [
+      [{ accessLevel: "org", orgId: ORG_2 }, ORG_2],
+      [{ accessLevel: "public", orgId: " " }, null],
+    ] as const) {
+      const res = await extApp.request(`/v1/pages/${page.id}/access`, {
+        method: "PATCH",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${outsiderToken}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      expect(res.status).toBe(404);
+      expect(seenChangeCalls[seenChangeCalls.length - 1]).toEqual({
+        actorUserId: OUTSIDER,
+        currentOrgId: ORG_1,
+        nextOrgId: expectedNextOrgId,
+      });
+    }
+
+    await expect(
+      updatePageAccess(
+        database.db,
+        OUTSIDER,
+        page.id,
+        {
+          accessLevel: "public",
+          orgId: null as unknown as string,
+        },
+        ext,
+      ),
+    ).rejects.toMatchObject({ status: 404, code: "not_found" });
+    expect(seenChangeCalls[seenChangeCalls.length - 1]).toEqual({
+      actorUserId: OUTSIDER,
+      currentOrgId: ORG_1,
+      nextOrgId: null,
+    });
+
+    // Authorized creator and admin still receive 403 when attempting to rebind or strip orgId.
+    for (const token of [arjunToken, adminToken]) {
+      for (const payload of [
+        { accessLevel: "org", orgId: ORG_2 },
+        { accessLevel: "public", orgId: " " },
+      ]) {
+        const res = await extApp.request(`/v1/pages/${page.id}/access`, {
+          method: "PATCH",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify(payload),
+        });
+        expect(res.status).toBe(403);
+      }
+    }
+    for (const actorId of [ARJUN, ADMIN]) {
+      await expect(
+        updatePageAccess(
+          database.db,
+          actorId,
+          page.id,
+          {
+            accessLevel: "public",
+            orgId: null as unknown as string,
+          },
+          ext,
+        ),
+      ).rejects.toMatchObject({ status: 403, code: "forbidden" });
+    }
+  });
+
+  it("passes phase ('put', 'upload_start', 'upload_commit') to PageAccessExtension.authorizePublish", async () => {
+    const ORG_ID = randomUUID();
+    await seedOrg(database.db, ORG_ID, "Phase Org", [
+      { userId: ARJUN, role: "user" },
+    ]);
+
+    const { client: r2, fakeFetch } = createFakeR2();
+    const r2Stash = new StashFiles({ r2, key: randomBytes(32) });
+    const seen: Array<{
+      pageId: string;
+      phase: PagePublishPhase | undefined;
+      isUpdate: boolean;
+      currentAccessLevel: string | null;
+      accessLevel: string;
+    }> = [];
+
+    const phaseApp = testApp(database, undefined, {
+      stash: r2Stash,
+      extension: {
+        pageAccess: {
+          async authorizePublish(_db, input) {
+            seen.push({
+              pageId: input.pageId,
+              phase: input.phase,
+              isUpdate: input.isUpdate,
+              currentAccessLevel: input.currentAccessLevel,
+              accessLevel: input.accessLevel,
+            });
+            return {
+              allowed: true,
+              accessLevel: input.accessLevel,
+              orgId: input.orgId,
+              projectId: input.projectId,
+            };
+          },
+        },
+      },
+    });
+    const phaseHost = await registered(phaseApp, ARJUN, "host");
+    const hostReq = (
+      path: string,
+      method: string,
+      body?: string,
+      extraHeaders: Record<string, string> = {},
+    ) => {
+      const bodyStr = body ?? "";
+      const sha = bodySha256(new TextEncoder().encode(bodyStr));
+      return phaseApp.request(path, {
+        method,
+        ...(body !== undefined ? { body } : {}),
+        headers: {
+          ...extraHeaders,
+          authorization: hostAuthorization(phaseHost, method, path, bodyStr),
+          ...(method === "PUT" ? { "x-body-sha256": sha } : {}),
+        },
+      });
+    };
+
+    // 1. putPage (create + update) -> phase: "put"
+    const putTarget = link();
+    expect(
+      (
+        await hostReq(`/v1/pages/${putTarget.id}`, "PUT", "c2VhbGVkLXYx", {
+          "content-type": "application/octet-stream",
+          "x-page-viewer-check": putTarget.check,
+          "x-page-access": "org",
+          "x-page-org-id": ORG_ID,
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await hostReq(`/v1/pages/${putTarget.id}`, "PUT", "c2VhbGVkLXYy", {
+          "content-type": "application/octet-stream",
+          "x-page-viewer-check": putTarget.check,
+          "x-page-access": "public",
+          "x-page-org-id": ORG_ID,
+        })
+      ).status,
+    ).toBe(200);
+
+    // 2. Chunked upload create + update -> phase: "upload_start" then "upload_commit"
+    const uploadTarget = link();
+    const manifestBytes = new TextEncoder().encode("c2VhbGVkLW1hbmlmZXN0");
+    const assetBytes = new Uint8Array(64).fill(5);
+
+    const runChunkedUpload = async (accessLevel: "org" | "public") => {
+      const startRes = await hostReq(
+        `/v1/pages/${uploadTarget.id}/uploads`,
+        "POST",
+        JSON.stringify({
+          viewerCheck: uploadTarget.check,
+          manifestSize: manifestBytes.byteLength,
+          assets: [{ id: "a0", size: assetBytes.byteLength }],
+          accessLevel,
+          orgId: ORG_ID,
+        }),
+        { "content-type": "application/json" },
+      );
+      expect(startRes.status).toBe(200);
+      const session = (await startRes.json()) as {
+        revision: string;
+        manifest: { url: string; contentType: string };
+        assets: Array<{ id: string; url: string; contentType: string }>;
+      };
+      const slot = session.assets[0];
+      if (!slot) throw new Error("expected asset upload slot");
+      expect(
+        (
+          await fakeFetch(session.manifest.url, {
+            method: "PUT",
+            headers: {
+              "content-type": session.manifest.contentType,
+              "content-length": String(manifestBytes.byteLength),
+            },
+            body: manifestBytes,
+          })
+        ).status,
+      ).toBe(200);
+      expect(
+        (
+          await fakeFetch(slot.url, {
+            method: "PUT",
+            headers: {
+              "content-type": slot.contentType,
+              "content-length": String(assetBytes.byteLength),
+            },
+            body: assetBytes,
+          })
+        ).status,
+      ).toBe(200);
+      expect(
+        (
+          await hostReq(
+            `/v1/pages/${uploadTarget.id}/uploads/${session.revision}/commit`,
+            "POST",
+          )
+        ).status,
+      ).toBe(200);
+    };
+
+    await runChunkedUpload("public");
+    await runChunkedUpload("org");
+
+    expect(seen).toEqual([
+      {
+        pageId: putTarget.id,
+        phase: "put",
+        isUpdate: false,
+        currentAccessLevel: null,
+        accessLevel: "org",
+      },
+      {
+        pageId: putTarget.id,
+        phase: "put",
+        isUpdate: true,
+        currentAccessLevel: "org",
+        accessLevel: "public",
+      },
+      {
+        pageId: uploadTarget.id,
+        phase: "upload_start",
+        isUpdate: false,
+        currentAccessLevel: null,
+        accessLevel: "public",
+      },
+      {
+        pageId: uploadTarget.id,
+        phase: "upload_commit",
+        isUpdate: false,
+        currentAccessLevel: null,
+        accessLevel: "public",
+      },
+      {
+        pageId: uploadTarget.id,
+        phase: "upload_start",
+        isUpdate: true,
+        currentAccessLevel: "public",
+        accessLevel: "org",
+      },
+      {
+        pageId: uploadTarget.id,
+        phase: "upload_commit",
+        isUpdate: true,
+        currentAccessLevel: "public",
+        accessLevel: "org",
+      },
+    ]);
   });
 });
