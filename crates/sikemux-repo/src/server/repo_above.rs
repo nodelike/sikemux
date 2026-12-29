@@ -179,6 +179,8 @@ pub struct RepoAbove {
     pub peer_cancel_forwarded_ask: fn(&Arc<Core>, String, String, String),
     /// Refreshes linked board card projections when an ask is snoozed, unsnoozed, or resurfaces.
     pub board_ask_snooze_changed: fn(&Core, &str, Option<u64>, &str),
+    /// Notifies phones and boards when stale `Updating` asks recover on core restart.
+    pub person_calls_updating_recovered: fn(&Core, bool),
     /// Records a check or guard override in the Work Graph (work_id, harness, check_kind).
     pub check_override: fn(&Core, Option<u64>, Option<&str>, Option<&str>),
     /// Records a settled ask (answered or withdrawn) with dwell time and scrutiny metadata.

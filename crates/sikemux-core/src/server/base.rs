@@ -758,6 +758,7 @@ pub(super) fn repo_above() -> RepoAbove {
         board_ask_snooze_changed: |core, project, task_id, ask_id| {
             board::on_ask_snooze_changed(core, project, task_id, ask_id);
         },
+        person_calls_updating_recovered: questions::notify_updating_recovered,
         check_override: |core, work_id, harness, check_kind| {
             core.work_graph()
                 .record_check_override(core, work_id, harness, check_kind);

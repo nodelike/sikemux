@@ -3878,7 +3878,10 @@ async fn ask_updating_persists_across_restart_and_recovers_stopped_agent() {
             .map(|u| u.state),
         Some(CallUpdateState::Updating)
     );
-    assert!(reloaded.recover_updating_after_restart(|id| id == "worker-alive"));
+    assert_eq!(
+        reloaded.recover_updating_after_restart(|id| id == "worker-alive"),
+        (true, true)
+    );
     let after = reloaded.shown();
     let recovered_stopped = after.iter().find(|c| c.id == stopped_ask).unwrap();
     assert_eq!(
@@ -3893,4 +3896,290 @@ async fn ask_updating_persists_across_restart_and_recovers_stopped_agent() {
         Some(CallUpdateState::Updating)
     );
     assert!(!kept_running.waits_on_person());
+}
+
+#[tokio::test]
+async fn ask_updating_inbox_wait_triggers_send_and_show_page_overwrite() {
+    use crate::cli::protocol::HarnessRequest;
+    use crate::server::chat::Origin as ChatOrigin;
+    use crate::server::chat_state::ChatParts;
+    use crate::server::device_view::DeviceViewCore;
+    use crate::server::parts::Parts;
+    use crate::server::workspace::{AddProjectParams, AddProjectParamsExt};
+    use crate::server::workspace_state::WorkspaceParts;
+    use crate::server::{Core, ServerCore};
+    use sikemux_view::calls::CallUpdateState;
+
+    let data = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(data.path())).unwrap();
+    let project_rec =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(dir.path().to_owned()))
+            .await
+            .expect("project");
+    let project = project_rec.path.to_string_lossy().into_owned();
+    for (id, name, parent) in [
+        ("chief", "Chief", None),
+        ("worker-e2e", "Mina", Some("chief")),
+    ] {
+        let launch = sikemux_wire::protocol::ChatLaunch {
+            agent_id: id.into(),
+            provider: "claude".into(),
+            cwd: dir.path().to_path_buf(),
+            program: "/bin/false".into(),
+            args: Vec::new(),
+            env: Default::default(),
+            mcp_servers: Vec::new(),
+            resume_id: None,
+            permission_mode: sikemux_wire::protocol::PermissionMode::WorkspaceWrite,
+            model: None,
+            model_provider: None,
+            effort: None,
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        core.chats()
+            .insert(&core, launch, ChatOrigin::default(), None)
+            .expect("insert chat");
+        core.names().adopt(
+            crate::server::names::Adopted {
+                agent_id: id,
+                name,
+                project: project.clone(),
+                parent,
+                provider: "claude",
+                reports: parent.is_some(),
+                task: None,
+            },
+            [id.to_owned()].into(),
+        );
+    }
+
+    // Publish initial v1 artifact through real show_page.
+    let src_v1 = dir.path().join("spec-v1.md");
+    let src_v2 = dir.path().join("spec-v2.md");
+    std::fs::write(&src_v1, "# Spec v1\n\nInitial version.\n").unwrap();
+    std::fs::write(&src_v2, "# Spec v2\n\nRevised version.\n").unwrap();
+    let shown_v1 = crate::server::harness::pages::show_page(
+        &core,
+        HarnessRequest {
+            id: "show-v1".into(),
+            project: project.clone(),
+            agent_id: Some("chief".into()),
+            method: "page.show".into(),
+            params: serde_json::json!({
+                "path": src_v1.to_string_lossy(),
+                "title": "Design Spec",
+            }),
+        },
+    )
+    .await
+    .expect("show v1");
+    let page_id = shown_v1["page"]["id"].as_str().unwrap().to_owned();
+
+    // Open an ask linked to that artifact.
+    let ask_id = "question-e2e-updating";
+    core.harness().questions.hold(serde_json::json!({
+        "id": ask_id,
+        "agentId": "chief",
+        "name": "Chief",
+        "cli": "claude",
+        "project": project,
+        "text": "Approve the design spec?",
+        "asked": "Approve the design spec?",
+        "header": "Design Spec",
+        "choices": [{ "label": "Approve" }, { "label": "Revise" }],
+        "page": { "id": page_id, "title": "Design Spec" },
+        "blocked": true,
+        "at": 1_000,
+        "stage": { "stage": "person" }
+    }));
+    super::escalation::tell_calls(&core);
+
+    let has_inbox_question = |view: &sikemux_view::device::DeviceView| {
+        view.inbox
+            .items
+            .iter()
+            .any(|item| item.question_id.as_deref() == Some(ask_id))
+    };
+
+    // Open ask appears in DeviceView.inbox and counts toward inbox.needed.
+    let view_open = DeviceViewCore::build_device_view(&*core).0;
+    assert_eq!(view_open.inbox.needed, 1);
+    assert!(has_inbox_question(&view_open));
+
+    // Pure reply keeps the ask in DeviceView.inbox (does not silence bell).
+    super::note_replied(&core, ask_id, "chief");
+    let view_replied = DeviceViewCore::build_device_view(&*core).0;
+    assert_eq!(view_replied.inbox.needed, 1);
+    assert!(has_inbox_question(&view_replied));
+
+    // End-to-end agent_send(..., ask) transitions to Updating and clears DeviceView.inbox.
+    crate::server::messages::send(
+        &core,
+        &HarnessRequest {
+            id: "send-upd".into(),
+            project: project.clone(),
+            agent_id: Some("chief".into()),
+            method: "agent.send".into(),
+            params: serde_json::json!({
+                "to": "worker-e2e",
+                "text": "Update the design spec per feedback",
+                "ask": ask_id,
+            }),
+        },
+    )
+    .await
+    .expect("agent_send with ask");
+    let call_updating = crate::server::person_calls::open_call(&core, ask_id).unwrap();
+    assert_eq!(
+        call_updating.updating.as_ref().map(|u| u.state),
+        Some(CallUpdateState::Updating)
+    );
+    assert_eq!(
+        call_updating
+            .updating
+            .as_ref()
+            .map(|u| u.agent.agent_id.as_str()),
+        Some("worker-e2e")
+    );
+    let view_updating = DeviceViewCore::build_device_view(&*core).0;
+    assert_eq!(view_updating.inbox.needed, 0);
+    assert!(!has_inbox_question(&view_updating));
+
+    // Multi-target send with ask is rejected.
+    let _ = crate::server::messages::send(
+        &core,
+        &HarnessRequest {
+            id: "send-noop-check".into(),
+            project: project.clone(),
+            agent_id: Some("chief".into()),
+            method: "agent.send".into(),
+            params: serde_json::json!({
+                "to": "team",
+                "text": "should fail with ask",
+                "ask": ask_id,
+            }),
+        },
+    )
+    .await
+    .expect_err("team send with ask must fail");
+    let wait_worker = "worker-wait-trigger";
+    super::mark_updating(
+        &core,
+        ask_id,
+        sikemux_view::calls::CallAsker {
+            agent_id: wait_worker.into(),
+            name: "Waiter".into(),
+            cli: "claude".into(),
+            chief: false,
+        },
+    )
+    .unwrap();
+    crate::server::triggers::add(
+        &core,
+        &HarnessRequest {
+            id: "trig-wait".into(),
+            project: project.clone(),
+            agent_id: Some(wait_worker.into()),
+            method: "trigger.add".into(),
+            params: serde_json::json!({
+                "in": 60,
+                "prompt": "Check build status",
+                "title": "Build wait",
+            }),
+        },
+    )
+    .await
+    .expect("wait trigger");
+    super::updating_turn_ended(&core, wait_worker, false);
+    assert_eq!(
+        crate::server::person_calls::open_call(&core, ask_id)
+            .unwrap()
+            .updating
+            .as_ref()
+            .map(|u| u.state),
+        Some(CallUpdateState::Updating)
+    );
+
+    // Forced end (cancelled turn / Activity::Problem) transitions to StoppedWithoutUpdate
+    // and restores DeviceView.inbox.needed.
+    super::updating_turn_ended(&core, wait_worker, true);
+    let stopped = crate::server::person_calls::open_call(&core, ask_id).unwrap();
+    assert_eq!(
+        stopped.updating.as_ref().map(|u| u.state),
+        Some(CallUpdateState::StoppedWithoutUpdate)
+    );
+    let view_stopped = DeviceViewCore::build_device_view(&*core).0;
+    assert_eq!(view_stopped.inbox.needed, 1);
+    assert!(has_inbox_question(&view_stopped));
+
+    // Re-mark Updating and overwrite the artifact in place via real show_page -> Updated.
+    super::mark_updating(
+        &core,
+        ask_id,
+        sikemux_view::calls::CallAsker {
+            agent_id: "worker-e2e".into(),
+            name: "Mina".into(),
+            cli: "claude".into(),
+            chief: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(DeviceViewCore::build_device_view(&*core).0.inbox.needed, 0);
+
+    let shown_v2 = crate::server::harness::pages::show_page(
+        &core,
+        HarnessRequest {
+            id: "show-v2".into(),
+            project: project.clone(),
+            agent_id: Some("worker-e2e".into()),
+            method: "page.show".into(),
+            params: serde_json::json!({
+                "id": page_id,
+                "path": src_v2.to_string_lossy(),
+                "title": "Design Spec v2",
+            }),
+        },
+    )
+    .await
+    .expect("show v2 overwrite");
+    assert_eq!(shown_v2["page"]["id"].as_str(), Some(page_id.as_str()));
+
+    let updated = crate::server::person_calls::open_call(&core, ask_id).unwrap();
+    assert_eq!(
+        updated.updating.as_ref().map(|u| u.state),
+        Some(CallUpdateState::Updated)
+    );
+    assert!(updated.updated_at.is_some());
+    assert_eq!(updated.page.as_ref().and_then(|p| p.version), Some(2));
+    let view_updated = DeviceViewCore::build_device_view(&*core).0;
+    assert_eq!(view_updated.inbox.needed, 1);
+    assert!(has_inbox_question(&view_updated));
+}
+
+#[test]
+fn ask_updating_legacy_edited_entry_without_at_does_not_fabricate_updated() {
+    let data = tempfile::tempdir().unwrap();
+    let dir = data.path().join("person-calls");
+    std::fs::create_dir_all(&dir).unwrap();
+    let log_path = dir.join("legacy.jsonl");
+    let legacy_lines = concat!(
+        r#"{"event":"raised","call":{"id":"q-legacy","state":"open","project":"/p","asker":{"agentId":"chief","name":"Chief","cli":"claude"},"question":"Old?","options":[],"canHandBack":false,"raisedAt":1000},"source":{"from":"question","id":"q-legacy"}}"#,
+        "\n",
+        r#"{"event":"edited","id":"q-legacy","call":{"id":"q-legacy","state":"open","project":"/p","asker":{"agentId":"chief","name":"Chief","cli":"claude"},"question":"Edited before PR?","options":[],"canHandBack":false,"raisedAt":1000}}"#,
+        "\n"
+    );
+    std::fs::write(&log_path, legacy_lines).unwrap();
+
+    let calls = sikemux_repo::server::person_calls::PersonCalls::new(
+        Some(data.path()),
+        std::sync::Arc::new(sikemux_repo::server::activity_log::ActivityLog::new(None)),
+        |id| id == "q-legacy",
+    );
+    let shown = calls.shown();
+    let legacy = shown.iter().find(|c| c.id == "q-legacy").unwrap();
+    assert_eq!(legacy.question, "Edited before PR?");
+    assert_eq!(legacy.updating, None);
+    assert_eq!(legacy.updated_at, None);
 }

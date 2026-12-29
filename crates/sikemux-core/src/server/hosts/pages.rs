@@ -282,23 +282,54 @@ pub(super) async fn keep_here(
     let core_store = core.clone();
     let expected = params.id.clone();
     blocking(move || {
-        let existed = crate::pages::page_file(&dir, &expected).is_some();
+        let before_bytes =
+            crate::pages::page_file(&dir, &expected).and_then(|path| std::fs::read(path).ok());
+        let before_info = core_store.harness().page_index.version_info(&expected);
         let meta = unpack_page_from_path(&dir, body.path(), Some(&expected))
             .map_err(crate::server::CoreError::from)?;
         store_unpacked(&core_store, &meta, true);
-        if existed && meta.archived_for.is_none() {
-            let version = core_store
-                .harness()
-                .page_index
-                .version_info(&meta.id)
-                .map(|info| info.versions);
-            crate::server::questions::note_page_updated(
-                &core_store,
-                &meta.id,
-                &meta.title,
-                version,
-                (!meta.agent.is_empty()).then_some(meta.agent.as_str()),
-            );
+        if meta.archived_for.is_none() {
+            let after_bytes =
+                crate::pages::page_file(&dir, &meta.id).and_then(|path| std::fs::read(path).ok());
+            let after_info = core_store.harness().page_index.version_info(&meta.id);
+            let content_changed = match (&before_bytes, &after_bytes) {
+                (Some(before), Some(after)) => before != after,
+                _ => false,
+            };
+            let title_changed = before_info
+                .as_ref()
+                .is_some_and(|info| info.title != meta.title);
+            let version_changed = match (&before_info, &after_info) {
+                (Some(before), Some(after)) => after.versions > before.versions,
+                _ => false,
+            };
+            let first_sync_of_updated_ask_page = before_bytes.is_none()
+                && before_info.is_none()
+                && crate::server::person_calls::shown(&core_store)
+                    .into_iter()
+                    .any(|call| {
+                        call.state == sikemux_view::calls::CallState::Open
+                            && call.pages().any(|page| page.id == meta.id)
+                            && (after_info.as_ref().is_some_and(|info| info.versions > 1)
+                                || call.updating.as_ref().is_some_and(|u| {
+                                    matches!(
+                                        u.state,
+                                        sikemux_view::calls::CallUpdateState::Replied
+                                            | sikemux_view::calls::CallUpdateState::Updating
+                                    )
+                                }))
+                    });
+            if content_changed || title_changed || version_changed || first_sync_of_updated_ask_page
+            {
+                let version = after_info.map(|info| info.versions);
+                crate::server::questions::note_page_updated(
+                    &core_store,
+                    &meta.id,
+                    &meta.title,
+                    version,
+                    (!meta.agent.is_empty()).then_some(meta.agent.as_str()),
+                );
+            }
         }
         Ok(())
     })

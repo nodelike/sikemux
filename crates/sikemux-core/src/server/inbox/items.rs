@@ -420,11 +420,7 @@ fn needs(core: &Core, agents: &[Agent], sessions: &[SessionInfo]) -> Vec<InboxIt
         .questions
         .for_person_on(core)
         .into_iter()
-        .filter(|question| {
-            core.person_calls()
-                .question_snoozed_until(&question.id)
-                .is_none()
-        })
+        .filter(|question| core.person_calls().question_waits_on_person(&question.id))
         .collect();
     for question in &questions {
         let case = Case::Question;

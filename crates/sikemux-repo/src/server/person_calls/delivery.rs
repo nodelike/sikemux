@@ -417,7 +417,8 @@ pub(super) async fn after_restart(core: &Arc<Core>, left: AfterStart) {
     }
     if !left.updating.is_empty() {
         let listed = (core.repo_above().roster_listed)(core);
-        core.person_calls()
+        let (any_changed, stopped_from_updating) = core
+            .person_calls()
             .recover_updating_after_restart(|agent_id| {
                 let local_running = listed.iter().any(|agent| {
                     agent.agent_id == agent_id
@@ -435,6 +436,9 @@ pub(super) async fn after_restart(core: &Arc<Core>, left: AfterStart) {
                         Some(AgentStatus::Working | AgentStatus::Starting)
                     )
             });
+        if any_changed {
+            (core.repo_above().person_calls_updating_recovered)(core, stopped_from_updating);
+        }
     }
     core.person_calls().changed(core);
 }

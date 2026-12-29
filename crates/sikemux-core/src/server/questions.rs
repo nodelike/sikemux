@@ -2075,17 +2075,51 @@ pub(crate) fn note_page_updated(
     }
 }
 
+/// Notifies phones and boards when persisted `Updating` asks recover on core restart.
+pub(crate) fn notify_updating_recovered(core: &Core, stopped_from_updating: bool) {
+    if stopped_from_updating {
+        escalation::tell_phones(core);
+    }
+    core.harness().questions.boards_changed();
+}
+
 /// Called when an agent finishes a turn, fails, goes asleep, or closes.
 /// Clears `Replied` silently; transitions `Updating` to `StoppedWithoutUpdate` (without waking
-/// snoozed asks) and re-alerts the bell unless queued messages remain for this agent.
-pub(crate) fn updating_turn_ended(core: &Core, agent_id: &str, gone_or_asleep: bool) {
-    if !gone_or_asleep {
+/// snoozed asks) and re-alerts the bell unless queued messages, active waits, or busy workers
+/// remain for this agent on a normal turn completion.
+pub(crate) fn updating_turn_ended(core: &Core, agent_id: &str, force: bool) {
+    if !force {
+        let now = core.agent_now(agent_id);
         let has_queued = core
             .chats()
             .get(agent_id)
             .is_some_and(|chat| chat.feed.has_queued())
             || core.harness().mailbox.has_waiting(agent_id);
-        if has_queued {
+        let waits_on_other_ask = core.agent_vault().has_open_for(agent_id)
+            || core.bug_reports().has_open_for(agent_id)
+            || super::sign_in_asks::waiting(core, agent_id).is_some()
+            || core
+                .harness()
+                .questions
+                .state
+                .locked()
+                .open
+                .iter()
+                .any(|q| {
+                    q.agent_id == agent_id
+                        && q.blocked
+                        && !core.person_calls().question_is_updating_by(&q.id, agent_id)
+                });
+        let still_working = has_queued
+            || now.in_background()
+            || waits_on_other_ask
+            || now.workers_busy(agent_id)
+            || super::turn_state::set_a_wake(core, agent_id)
+            || core
+                .triggers()
+                .wait_of(agent_id, sikemux_process::clock::epoch_ms(), |_| None)
+                .is_some();
+        if still_working {
             return;
         }
     }

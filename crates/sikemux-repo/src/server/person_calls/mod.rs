@@ -449,7 +449,7 @@ fn apply_with(book: &mut Book, entry: Entry, prune: bool) {
                 call.work_id = edited.work_id;
             }
             call.snoozed_until = None;
-            if call.state == CallState::Open {
+            if call.state == CallState::Open && (at.is_some() || call.updating.is_some()) {
                 let updated_at = at.unwrap_or_else(epoch_ms);
                 let agent = call
                     .updating
@@ -1009,6 +1009,25 @@ impl PersonCalls {
         }
     }
 
+    /// Whether the open call for `question_id` currently has a `Replied` or `Updating` marker
+    /// owned by `agent_id`.
+    pub fn question_is_updating_by(&self, id: &str, agent_id: &str) -> bool {
+        let source = Source::Question(id.to_owned());
+        self.book
+            .locked()
+            .iter()
+            .find(|kept| kept.call.state == CallState::Open && raised_by(kept, &source))
+            .is_some_and(|kept| {
+                kept.call.updating.as_ref().is_some_and(|updating| {
+                    updating.agent.agent_id == agent_id
+                        && matches!(
+                            updating.state,
+                            CallUpdateState::Replied | CallUpdateState::Updating
+                        )
+                })
+            })
+    }
+
     /// Records that the person replied to open ask `call_id` in chat.
     /// Never holds the ask; if already `Updating`, preserves `Updating`.
     pub fn note_replied(
@@ -1197,7 +1216,11 @@ impl PersonCalls {
 
     /// On core restart, transitions persisted `Updating` calls whose agent is no longer running
     /// to `StoppedWithoutUpdate` (preserving snooze), and clears stale `Replied` markers.
-    pub fn recover_updating_after_restart(&self, is_running: impl Fn(&str) -> bool) -> bool {
+    /// Returns `(any_changed, any_stopped_from_updating)`.
+    pub fn recover_updating_after_restart(
+        &self,
+        is_running: impl Fn(&str) -> bool,
+    ) -> (bool, bool) {
         let at = epoch_ms();
         let mut book = self.book.locked();
         let stale: Vec<(String, CallUpdating)> = book
@@ -1216,17 +1239,21 @@ impl PersonCalls {
             })
             .collect();
         if stale.is_empty() {
-            return false;
+            return (false, false);
         }
+        let mut stopped_from_updating = false;
         for (id, updating) in stale {
             let next = match updating.state {
-                CallUpdateState::Updating => Some(CallUpdating {
-                    state: CallUpdateState::StoppedWithoutUpdate,
-                    agent: updating.agent,
-                    at,
-                    page_id: updating.page_id,
-                    page_title: updating.page_title,
-                }),
+                CallUpdateState::Updating => {
+                    stopped_from_updating = true;
+                    Some(CallUpdating {
+                        state: CallUpdateState::StoppedWithoutUpdate,
+                        agent: updating.agent,
+                        at,
+                        page_id: updating.page_id,
+                        page_title: updating.page_title,
+                    })
+                }
                 CallUpdateState::Replied => None,
                 _ => continue,
             };
@@ -1240,7 +1267,7 @@ impl PersonCalls {
             };
             self.write(&mut book, entry);
         }
-        true
+        (true, stopped_from_updating)
     }
 
     pub fn known_ids(&self) -> HashSet<String> {
