@@ -3,6 +3,10 @@
 //! supervises it while enabled, and stops it when the person turns it off. It
 //! keeps running after the window closes, as the core does.
 
+#[cfg(any(target_os = "macos", test))]
+use std::ffi::OsStr;
+#[cfg(any(target_os = "macos", test))]
+use std::path::Path;
 #[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "macos")]
@@ -19,6 +23,8 @@ use tokio::task::JoinHandle;
 
 use super::part::Part;
 use super::Core;
+#[cfg(any(target_os = "macos", test))]
+use crate::server::local_peer::NOTCH_EXECUTABLE;
 #[cfg(target_os = "macos")]
 use crate::server::parts::Parts;
 
@@ -240,11 +246,7 @@ impl Supervisor {
     }
 
     fn should_recheck_on_poke(&self) -> bool {
-        self.desired
-            && matches!(
-                self.status,
-                Status::Yielded { .. } | Status::DeferredExit { .. }
-            )
+        self.desired && matches!(self.status, Status::Yielded { .. })
     }
 
     fn needs_recovery(&self, watch_attached: bool) -> bool {
@@ -321,7 +323,7 @@ impl Supervisor {
                     Action::None
                 }
             }
-            Status::Yielded { .. } | Status::DeferredExit { .. } => {
+            Status::Yielded { .. } => {
                 if was_disabled {
                     self.consecutive_failures = 0;
                     self.status = Status::Starting;
@@ -330,6 +332,19 @@ impl Supervisor {
                     }
                 } else {
                     Action::CheckLock
+                }
+            }
+            Status::DeferredExit { .. } => {
+                if was_disabled {
+                    self.consecutive_failures = 0;
+                    self.status = Status::Starting;
+                    Action::Start {
+                        replace_existing: true,
+                    }
+                } else if reason == FollowReason::WindowRegistered {
+                    Action::CheckLock
+                } else {
+                    Action::None
                 }
             }
             Status::Running { pid, .. } => {
@@ -477,6 +492,27 @@ impl Supervisor {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn matches_notch_executable(path: &Path, override_exec: Option<&OsStr>) -> bool {
+    if path.ends_with(NOTCH_EXECUTABLE) {
+        return true;
+    }
+    let Some(raw_override) = override_exec.filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    let override_path = Path::new(raw_override);
+    if override_path.is_absolute() {
+        return path == override_path
+            || sikemux_process::files::real_path(override_path)
+                .ok()
+                .is_some_and(|canonical| path == canonical);
+    }
+    if override_path.components().count() > 1 {
+        return path.ends_with(override_path);
+    }
+    path.file_name() == Some(raw_override)
+}
+
 #[cfg(target_os = "macos")]
 mod mac {
     use std::fmt;
@@ -494,8 +530,8 @@ mod mac {
     use tokio::io::Interest;
 
     use super::{
-        Action, BackoffReady, ExitOutcome, FollowReason, PendingSignal, Supervisor, ThawAction,
-        MAX_CONSECUTIVE_RESTARTS, POKE_MIN_INTERVAL,
+        matches_notch_executable, Action, BackoffReady, ExitOutcome, FollowReason, PendingSignal,
+        Supervisor, ThawAction, MAX_CONSECUTIVE_RESTARTS, POKE_MIN_INTERVAL,
     };
     use crate::server::local_peer::{BUNDLED_NOTCH, NOTCH_EXECUTABLE};
     use crate::server::parts::Parts;
@@ -756,7 +792,7 @@ mod mac {
     /// Confirms `pid` still runs the notch helper before signalling it, avoiding
     /// PID-reuse races after `detached::spawn`'s reaper thread collects an exit.
     pub(super) fn is_notch_process(pid: u32) -> bool {
-        use std::ffi::{c_void, OsStr, OsString};
+        use std::ffi::{c_void, OsStr};
         use std::os::unix::ffi::OsStrExt;
 
         let Ok(raw_pid) = libc::c_int::try_from(pid) else {
@@ -780,15 +816,9 @@ mod mac {
         let Some(bytes) = buffer.get(..length) else {
             return false;
         };
-        let Some(name) = Path::new(OsStr::from_bytes(bytes)).file_name() else {
-            return false;
-        };
-        if name == OsStr::new(NOTCH_EXECUTABLE) {
-            return true;
-        }
-        std::env::var_os("SIKEMUX_NOTCH_EXECUTABLE")
-            .and_then(|value| PathBuf::from(value).file_name().map(OsString::from))
-            .is_some_and(|override_name| name == override_name.as_os_str())
+        let path = Path::new(OsStr::from_bytes(bytes));
+        let override_exec = std::env::var_os("SIKEMUX_NOTCH_EXECUTABLE");
+        matches_notch_executable(path, override_exec.as_deref())
     }
 
     fn terminate_if_notch(pid: u32) {
@@ -1200,11 +1230,13 @@ mod mac {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
+    use std::path::Path;
     use std::time::{Duration, Instant};
 
     use super::{
-        Action, BackoffReady, ExitOutcome, FollowReason, Status, Supervisor, ThawAction,
-        BACKOFF_STEPS, MAX_CONSECUTIVE_RESTARTS, STABLE_UPTIME,
+        matches_notch_executable, Action, BackoffReady, ExitOutcome, FollowReason, Status,
+        Supervisor, ThawAction, BACKOFF_STEPS, MAX_CONSECUTIVE_RESTARTS, STABLE_UPTIME,
     };
 
     #[test]
@@ -1496,7 +1528,7 @@ mod tests {
         now += Duration::from_secs(5);
         sup.on_exit_while_frozen(4002, now);
         assert!(sup.needs_recovery(false));
-        assert!(sup.should_recheck_on_poke());
+        assert!(!sup.should_recheck_on_poke());
         assert_eq!(
             sup.on_thaw(true, false),
             ThawAction::ResolveExit { exited_pid: 4002 }
@@ -1619,6 +1651,107 @@ mod tests {
             .await
             .expect("preserved wakeup should drain on thaw");
         let _ = task.await;
+    }
+
+    #[test]
+    fn buffered_poke_and_preference_change_do_not_bypass_deferred_exit_on_thaw() {
+        let mut sup = Supervisor::new();
+        let mut now = Instant::now();
+
+        assert_eq!(
+            sup.on_follow(true, FollowReason::WindowRegistered),
+            Action::Start {
+                replace_existing: true
+            }
+        );
+        sup.on_started(5101, now);
+        now += Duration::from_secs(2);
+        assert_eq!(
+            sup.on_helper_exited(5101, None, now),
+            ExitOutcome::RestartAfter {
+                prev_pid: Some(5101),
+                delay: Duration::from_secs(2),
+                attempt: 1,
+            }
+        );
+        now += Duration::from_secs(2);
+        assert!(matches!(
+            sup.on_backoff_elapsed(None),
+            BackoffReady::Start { attempt: 1, .. }
+        ));
+        sup.on_started(5102, now);
+
+        // Helper exits just as freeze starts.
+        now += Duration::from_secs(3);
+        sup.on_exit_while_frozen(5102, now);
+
+        // Buffered poke and enabled=true preference tweak on thaw must NOT bypass DeferredExit.
+        assert!(!sup.should_recheck_on_poke());
+        assert_eq!(
+            sup.on_follow(true, FollowReason::PreferenceChanged),
+            Action::None
+        );
+        assert!(sup.needs_recovery(false));
+        assert_eq!(
+            sup.on_thaw(true, false),
+            ThawAction::ResolveExit { exited_pid: 5102 }
+        );
+        // Accounting stays intact: escalates to attempt 2 (5s) instead of resetting/bypassing.
+        assert_eq!(
+            sup.on_helper_exited(5102, None, now + Duration::from_secs(1)),
+            ExitOutcome::RestartAfter {
+                prev_pid: Some(5102),
+                delay: Duration::from_secs(5),
+                attempt: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn matches_notch_executable_checks_bundle_dev_override_and_rejects_spoofed() {
+        let bundled = Path::new(
+            "/Applications/Sikemux.app/Contents/Helpers/Sikemux Notch.app/Contents/MacOS/sikemux-notch",
+        );
+        let dev = Path::new(
+            "/Users/dev/sikemux/target/debug/Sikemux Notch Dev.app/Contents/MacOS/sikemux-notch",
+        );
+        let spoofed_bare = Path::new("/tmp/sikemux-notch");
+        let unrelated = Path::new("/usr/bin/sleep");
+
+        assert!(matches_notch_executable(bundled, None));
+        assert!(matches_notch_executable(dev, None));
+        assert!(!matches_notch_executable(spoofed_bare, None));
+        assert!(!matches_notch_executable(unrelated, None));
+
+        // Absolute override matches that exact path only.
+        assert!(matches_notch_executable(
+            spoofed_bare,
+            Some(OsStr::new("/tmp/sikemux-notch"))
+        ));
+        assert!(!matches_notch_executable(
+            Path::new("/usr/local/bin/sikemux-notch"),
+            Some(OsStr::new("/tmp/sikemux-notch"))
+        ));
+
+        // Multi-segment relative override matches by path suffix.
+        assert!(matches_notch_executable(
+            Path::new("/opt/test/Helpers/custom-notch"),
+            Some(OsStr::new("Helpers/custom-notch"))
+        ));
+        assert!(!matches_notch_executable(
+            Path::new("/tmp/custom-notch"),
+            Some(OsStr::new("Helpers/custom-notch"))
+        ));
+
+        // Bare filename override matches by file name.
+        assert!(matches_notch_executable(
+            Path::new("/tmp/custom-notch"),
+            Some(OsStr::new("custom-notch"))
+        ));
+        assert!(!matches_notch_executable(
+            unrelated,
+            Some(OsStr::new("custom-notch"))
+        ));
     }
 
     #[cfg(target_os = "macos")]
