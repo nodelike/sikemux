@@ -249,3 +249,51 @@ describe("sikemux.caddy app.sikemux.com access log redaction", () => {
     expect(redact("/settings")).toBe("/settings");
   });
 });
+
+describe("sikemux.caddy app.sikemux.com Content-Security-Policy", () => {
+  function parseAppCspDirectives(
+    matcher: "@app" | "@page",
+  ): Map<string, string[]> {
+    const appStart = CADDYFILE.indexOf("app.sikemux.com {");
+    const updatesStart = CADDYFILE.indexOf("updates.sikemux.com {");
+    const block = CADDYFILE.slice(appStart, updatesStart);
+    const pattern = new RegExp(
+      `^\\theader\\s+${matcher}\\s+Content-Security-Policy\\s+"([^"]+)"$`,
+      "m",
+    );
+    const match = pattern.exec(block);
+    if (!match?.[1]) {
+      throw new Error(`Missing ${matcher} Content-Security-Policy header`);
+    }
+    const directives = new Map<string, string[]>();
+    for (const part of match[1].split(";")) {
+      const tokens = part.trim().split(/\s+/).filter(Boolean);
+      const [name, ...sources] = tokens;
+      if (name) directives.set(name, sources);
+    }
+    return directives;
+  }
+
+  it("allows HTTPS GitHub App manifest form submissions on @app without weakening other directives", () => {
+    const appCsp = parseAppCspDirectives("@app");
+    expect(appCsp.get("form-action")).toEqual([
+      "'self'",
+      "https:",
+      "http://127.0.0.1:*",
+    ]);
+    expect(appCsp.get("script-src")).not.toContain("'unsafe-inline'");
+    expect(appCsp.get("script-src")).not.toContain("https:");
+    expect(appCsp.get("connect-src")).not.toContain("https:");
+    expect(appCsp.get("object-src")).toEqual(["'none'"]);
+    expect(appCsp.get("frame-ancestors")).toEqual(["'none'"]);
+    expect(appCsp.get("base-uri")).toEqual(["'self'"]);
+  });
+
+  it("keeps /p/* shared artifact pages locked to self and Clerk form-action", () => {
+    const pageCsp = parseAppCspDirectives("@page");
+    expect(pageCsp.get("form-action")).toEqual([
+      "'self'",
+      "https://clerk.sikemux.com",
+    ]);
+  });
+});
