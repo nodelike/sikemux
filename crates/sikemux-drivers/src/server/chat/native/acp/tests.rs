@@ -2577,3 +2577,180 @@ async fn antigravity_compact_delivers_tool_calls_when_agent_acts_during_compact(
     assert_eq!(*sink.compaction_over.locked(), 1);
     assert_eq!(*sink.work_ended.locked(), vec![StopReason::EndTurn]);
 }
+
+#[tokio::test]
+async fn antigravity_compact_cancel_race_and_cancelled_or_error_stop_reason() {
+    // 1. Cancel race: trailing tool_call_update after cancel must not re-trigger work_started().
+    {
+        let (mut driver, sink, mut rx) = test_driver();
+        {
+            let mut turns = driver.turns.locked();
+            turns.native_compact = true;
+            turns.session_id = "ses-compact-cancel-race".to_owned();
+            turns.compacting = true;
+        }
+        driver
+            .rpc
+            .send_for(
+                AGENT_METHOD_NAMES.session_prompt,
+                json!({ "sessionId": "ses-compact-cancel-race", "prompt": [{ "type": "text", "text": "/compact" }] }),
+                Purpose::Compact(0),
+            )
+            .expect("compact request sent");
+        let compact_req = rx.recv().await.expect("compact rpc");
+
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-compact-cancel-race",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call-race-1",
+                    "name": "edit_file",
+                    "kind": "edit",
+                    "status": "in_progress"
+                }
+            }
+        }));
+        assert_eq!(*sink.work_started.locked(), 1);
+        assert!(driver.turns.locked().unprompted);
+
+        // Mirror Acp::cancel(): clears unprompted and emits Cancelled before compact settles.
+        if std::mem::take(&mut driver.turns.locked().unprompted) {
+            driver.sink.work_ended(StopReason::Cancelled);
+        }
+
+        // Trailing tool_call_update arrives before Purpose::Compact settles.
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-compact-cancel-race",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-race-1",
+                    "kind": "edit",
+                    "status": "completed"
+                }
+            }
+        }));
+        assert_eq!(
+            *sink.work_started.locked(),
+            1,
+            "trailing tool_call_update after cancel must not start a second unprompted turn"
+        );
+        assert!(!driver.turns.locked().unprompted);
+        assert!(
+            sink.updates.locked().iter().any(|u| {
+                u.get("sessionUpdate").and_then(Value::as_str) == Some("tool_call_update")
+                    && u.get("toolCallId").and_then(Value::as_str) == Some("call-race-1")
+            }),
+            "trailing tool_call_update must still reach sink"
+        );
+
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "id": compact_req["id"],
+            "result": { "stopReason": "cancelled" }
+        }));
+        assert_eq!(*sink.work_ended.locked(), vec![StopReason::Cancelled]);
+        assert!(sink.compacted.locked().is_empty());
+        assert_eq!(*sink.compaction_over.locked(), 1);
+    }
+
+    // 2. Purpose::Compact settling with stopReason=cancelled or RPC error emits Cancelled.
+    for response in [
+        json!({ "result": { "stopReason": "cancelled" } }),
+        json!({ "error": { "code": -32000, "message": "compact failed" } }),
+    ] {
+        let (mut driver, sink, mut rx) = test_driver();
+        {
+            let mut turns = driver.turns.locked();
+            turns.native_compact = true;
+            turns.session_id = "ses-compact-fail".to_owned();
+            turns.compacting = true;
+        }
+        driver
+            .rpc
+            .send_for(
+                AGENT_METHOD_NAMES.session_prompt,
+                json!({ "sessionId": "ses-compact-fail", "prompt": [{ "type": "text", "text": "/compact" }] }),
+                Purpose::Compact(0),
+            )
+            .expect("compact request sent");
+        let compact_req = rx.recv().await.expect("compact rpc");
+
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "method": CLIENT_METHOD_NAMES.session_update,
+            "params": {
+                "sessionId": "ses-compact-fail",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call-fail-1",
+                    "name": "edit_file",
+                    "kind": "edit",
+                    "status": "in_progress"
+                }
+            }
+        }));
+        assert_eq!(*sink.work_started.locked(), 1);
+
+        let mut msg = response;
+        msg["jsonrpc"] = json!("2.0");
+        msg["id"] = compact_req["id"].clone();
+        driver.message(msg);
+
+        assert!(!driver.turns.locked().compacting);
+        assert!(!driver.turns.locked().compact_acted);
+        assert!(!driver.turns.locked().unprompted);
+        assert!(sink.compacted.locked().is_empty());
+        assert_eq!(*sink.compaction_over.locked(), 1);
+        assert_eq!(*sink.work_ended.locked(), vec![StopReason::Cancelled]);
+    }
+}
+
+#[test]
+fn adopted_stale_compacting_with_acted_unprompted_clears_and_signals_work_ended() {
+    let mut wedged_unprompted = Turns {
+        prompted: 1,
+        unanswered: 0,
+        compacting: true,
+        compact_acted: true,
+        unprompted: true,
+        session_id: "ses-compact-unprompted".to_owned(),
+        ..Turns::default()
+    };
+    let adopted = reconcile_adopted_turns(&mut wedged_unprompted, &[], true);
+    assert!(adopted.stale_compacting);
+    assert!(adopted.stale_unprompted);
+    assert!(
+        adopted.orphaned_turn.is_none(),
+        "stale unprompted compact work must not falsely fail an already-finished prompt"
+    );
+    assert!(!wedged_unprompted.compacting);
+    assert!(!wedged_unprompted.compact_acted);
+    assert!(!wedged_unprompted.unprompted);
+
+    let mut live_compact_unprompted = Turns {
+        prompted: 1,
+        unanswered: 0,
+        compacting: true,
+        compact_acted: true,
+        unprompted: true,
+        session_id: "ses-compact-live".to_owned(),
+        ..Turns::default()
+    };
+    let adopted = reconcile_adopted_turns(
+        &mut live_compact_unprompted,
+        &[(9, Purpose::Compact(0))],
+        true,
+    );
+    assert!(!adopted.stale_compacting);
+    assert!(!adopted.stale_unprompted);
+    assert!(adopted.orphaned_turn.is_none());
+    assert!(live_compact_unprompted.compacting);
+    assert!(live_compact_unprompted.compact_acted);
+    assert!(live_compact_unprompted.unprompted);
+}

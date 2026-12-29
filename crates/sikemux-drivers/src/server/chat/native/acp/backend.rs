@@ -1014,6 +1014,9 @@ impl Backend for Acp {
         if adopted.stale_compacting {
             driver.sink.compaction_over();
         }
+        if adopted.stale_unprompted {
+            driver.sink.work_ended(StopReason::Cancelled);
+        }
         if let Some((turn, end)) = adopted.orphaned_turn {
             let ending = driver.clone();
             tokio::spawn(async move {

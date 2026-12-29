@@ -134,6 +134,7 @@ impl Turns {
 
 pub(super) struct AdoptedCompaction {
     pub(super) stale_compacting: bool,
+    pub(super) stale_unprompted: bool,
     pub(super) orphaned_turn: Option<(u64, TurnEnd)>,
 }
 
@@ -150,38 +151,44 @@ pub(super) fn reconcile_adopted_turns(
             .iter()
             .any(|(_, purpose)| matches!(purpose, Purpose::Prompt(id) if *id == turn))
     };
-    let stale_compacting = if turns.compacting && !has_compact_wait {
+    let (stale_compacting, stale_unprompted) = if turns.compacting && !has_compact_wait {
         turns.compacting = false;
-        turns.compact_acted = false;
-        true
+        let acted = std::mem::take(&mut turns.compact_acted);
+        let stale_unprompted = acted && std::mem::take(&mut turns.unprompted);
+        (true, stale_unprompted)
     } else {
-        false
+        (false, false)
     };
-    let orphaned_turn =
-        if running && !turns.unprompted && turns.prompted > 0 && !has_prompt_wait(turns.prompted) {
-            let turn = turns.prompted;
-            turns.unanswered = 0;
-            turns.steered_during_compact.clear();
-            if turns.gone {
-                None
-            } else if turns.cancelled == turn {
-                Some((
-                    turn,
-                    TurnEnd::Completed(json!({ "stopReason": "cancelled" })),
-                ))
-            } else {
-                Some((
-                    turn,
-                    TurnEnd::Refused(
-                        "The agent's in-flight request was lost across a core restart".to_owned(),
-                    ),
-                ))
-            }
-        } else {
+    let orphaned_turn = if running
+        && !stale_unprompted
+        && !turns.unprompted
+        && turns.prompted > 0
+        && !has_prompt_wait(turns.prompted)
+    {
+        let turn = turns.prompted;
+        turns.unanswered = 0;
+        turns.steered_during_compact.clear();
+        if turns.gone {
             None
-        };
+        } else if turns.cancelled == turn {
+            Some((
+                turn,
+                TurnEnd::Completed(json!({ "stopReason": "cancelled" })),
+            ))
+        } else {
+            Some((
+                turn,
+                TurnEnd::Refused(
+                    "The agent's in-flight request was lost across a core restart".to_owned(),
+                ),
+            ))
+        }
+    } else {
+        None
+    };
     AdoptedCompaction {
         stale_compacting,
+        stale_unprompted,
         orphaned_turn,
     }
 }

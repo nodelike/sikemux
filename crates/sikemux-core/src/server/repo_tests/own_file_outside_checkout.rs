@@ -331,3 +331,183 @@ async fn main_checkout_and_polyrepo_commands_in_sibling_worktree_do_not_bleed_ac
     );
     assert_eq!(shells, BTreeSet::from(["poly".to_owned()]));
 }
+
+/// A polyrepo-root agent (`checkout_of == None`) with a sibling-worktree command naming the same
+/// file in the same grace window must have that sibling command stripped so `writers_with_named`
+/// cannot misclassify it as `naming` and drop the worktree's real writer. Meanwhile an execute
+/// call with `command == None` by a polyrepo agent that `saw` the file must not be dropped by
+/// vacuous truth.
+#[tokio::test(flavor = "multi_thread")]
+async fn polyrepo_other_checkout_commands_are_stripped_and_commandless_seen_exec_kept() {
+    let core = Core::new(Default::default(), None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let polyrepo = sikemux_process::files::real_path(dir.path()).unwrap();
+    let main = polyrepo.join("marketingiq-web");
+    std::fs::create_dir_all(main.join("scripts")).unwrap();
+    git_init(&main);
+    let git = |cwd: &Path, args: &[&str]| {
+        Git::quick(cwd).trimmed(args).unwrap();
+    };
+    git(&main, &["config", "user.name", "Test"]);
+    git(&main, &["config", "user.email", "test@example.com"]);
+    std::fs::write(main.join("scripts/with-host-lock.mjs"), "const a = 1;\n").unwrap();
+    git(&main, &["add", "scripts/with-host-lock.mjs"]);
+    git(&main, &["commit", "-q", "-m", "initial"]);
+
+    let worktrees = polyrepo.join("marketingiq-web.worktrees");
+    let wt_naoto = worktrees.join("chore-ciq-1617");
+    let wt_aizawa = worktrees.join("chore-ciq-1625");
+    std::fs::create_dir_all(&worktrees).unwrap();
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "chore/ciq-1617",
+            wt_naoto.to_str().unwrap(),
+        ],
+    );
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "chore/ciq-1625",
+            wt_aizawa.to_str().unwrap(),
+        ],
+    );
+
+    let project = main.to_string_lossy().into_owned();
+    for agent_id in ["naoto", "poly", "poly-cmdless"] {
+        let starting = Starting {
+            agent_id,
+            project: project.clone(),
+            provider: None,
+            resume_id: None,
+        };
+        core.names().give(starting, HashSet::new());
+    }
+
+    use sikemux_remote::server::workspace::AddProjectParamsExt;
+    let ws_project = crate::server::workspace::add_project(
+        &core,
+        crate::server::workspace::AddProjectParams::at(polyrepo.clone()),
+    )
+    .await
+    .unwrap();
+    let draft: serde_json::Map<String, serde_json::Value> = serde_json::from_value(json!({
+        "id": "naoto",
+        "provider": "antigravity",
+        "project": ws_project.id,
+        "cwd": wt_naoto,
+        "title": "naoto",
+        "permissionMode": "bypass",
+    }))
+    .unwrap();
+    core.workspaces().put_agent_draft(draft).unwrap();
+    core.workspaces()
+        .edit_agent("naoto", |agent| {
+            agent.worktree = Some(crate::server::worktree::AgentWorktree {
+                repo: main.clone(),
+                path: wt_naoto.clone(),
+                branch: "chore/ciq-1617".to_owned(),
+                base: Some("main".to_owned()),
+                start_sha: String::new(),
+                name: "ciq_1617".to_owned(),
+                first_port: None,
+            });
+        })
+        .unwrap();
+
+    let _naoto_chat = chat_in(&core, "naoto", &wt_naoto);
+    let _poly_chat = chat_in(&core, "poly", &polyrepo);
+    let _poly_cmdless_chat = chat_in(&core, "poly-cmdless", &polyrepo);
+
+    let naoto_file = wt_naoto.join("scripts/with-host-lock.mjs");
+
+    // `poly` read `naoto_file`, ran a sibling-worktree command naming `with-host-lock.mjs`,
+    // AND ran an unrelated local command (`npm test`). `naoto` ran `npm test` in its worktree.
+    let read = json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "poly-read",
+        "kind": "read",
+        "status": "completed",
+        "locations": [{ "path": naoto_file }]
+    });
+    core.collisions().saw("poly", &polyrepo, &read);
+    core.collisions().saw(
+        "poly",
+        &polyrepo,
+        &json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "poly-sibling",
+            "kind": "execute",
+            "status": "in_progress",
+            "rawInput": {
+                "command": "cd marketingiq-web.worktrees/chore-ciq-1625 && node scripts/with-host-lock.mjs"
+            }
+        }),
+    );
+    core.collisions().saw(
+        "poly",
+        &polyrepo,
+        &json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "poly-local",
+            "kind": "execute",
+            "status": "in_progress",
+            "rawInput": { "command": "npm test" }
+        }),
+    );
+    core.collisions().saw(
+        "naoto",
+        &wt_naoto,
+        &json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "naoto-local",
+            "kind": "execute",
+            "status": "in_progress",
+            "rawInput": { "command": "npm test" }
+        }),
+    );
+
+    // `poly-cmdless` read `naoto_file` and ran an execute call with no command text.
+    core.collisions().saw("poly-cmdless", &polyrepo, &read);
+    core.collisions().saw(
+        "poly-cmdless",
+        &polyrepo,
+        &json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "cmdless-exec",
+            "kind": "execute",
+            "status": "in_progress"
+        }),
+    );
+
+    let written = Written {
+        at: epoch_ms(),
+        exact: false,
+    };
+    assert!(
+        !core
+            .collisions()
+            .command_named(&core, &[], &project, "poly", &naoto_file, written),
+        "stripped sibling-worktree command must not classify poly as naming naoto_file"
+    );
+    let (shells, _) = core
+        .collisions()
+        .writers(&core, &[], &project, &naoto_file, written);
+    assert_eq!(
+        shells,
+        BTreeSet::from([
+            "naoto".to_owned(),
+            "poly".to_owned(),
+            "poly-cmdless".to_owned(),
+        ]),
+        "naoto must remain attributed alongside poly and commandless seen exec"
+    );
+}

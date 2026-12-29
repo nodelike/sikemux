@@ -87,16 +87,22 @@ impl Driver {
                     }
                     (was, ended_unprompted, turns.last_used)
                 };
+                let completed = result.is_ok_and(|answer| {
+                    answer.get("stopReason").and_then(Value::as_str) != Some("cancelled")
+                });
                 if was_compacting {
-                    if result.is_ok_and(|answer| {
-                        answer.get("stopReason").and_then(Value::as_str) != Some("cancelled")
-                    }) {
+                    if completed {
                         self.sink.compacted(used);
                     }
                     self.sink.compaction_over();
                 }
                 if ended_unprompted {
-                    self.sink.work_ended(StopReason::EndTurn);
+                    let reason = if completed {
+                        StopReason::EndTurn
+                    } else {
+                        StopReason::Cancelled
+                    };
+                    self.sink.work_ended(reason);
                 }
             }
             _ => {}
@@ -327,8 +333,10 @@ impl Reads for Driver {
                         let delivery = {
                             let mut turns = self.turns.locked();
                             if turns.compacting && real_tool {
+                                let first_act = !turns.compact_acted;
                                 turns.compact_acted = true;
-                                if !self.sink.reloading()
+                                if first_act
+                                    && !self.sink.reloading()
                                     && turns.unanswered == 0
                                     && !turns.unprompted
                                 {
