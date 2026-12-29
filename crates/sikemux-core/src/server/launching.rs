@@ -988,11 +988,13 @@ pub(crate) async fn wake(core: &Arc<Core>, agent_id: String) -> CoreResult<()> {
             super::swarm_safety::admit_spawn(
                 core,
                 super::swarm_safety::SpawnTicketRequest {
+                    agent_id: Some(agent_id.clone()),
                     lead_id: None,
                     lead_name: None,
                     project,
                     title,
                     cli,
+                    read_only: false,
                 },
             )
             .await

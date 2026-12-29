@@ -41,6 +41,10 @@ pub(crate) fn is_read_only_worker(params: &Value, own_checkout: bool) -> bool {
     matches!(
         role.trim().to_ascii_lowercase().as_str(),
         "research"
+            | "leaf"
+            | "sweep"
+            | "shard"
+            | "research-leaf"
             | "verify"
             | "independent-grade"
             | "audit"

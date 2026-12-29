@@ -403,6 +403,7 @@ async fn desk_terminal_opens_for_remote_worker_tree_and_persists_across_reload()
             zero_commit_git: false,
             base_manifest: None,
             remote_only: false,
+            read_only: false,
             repo_alias: None,
         });
 

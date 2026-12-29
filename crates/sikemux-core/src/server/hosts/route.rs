@@ -290,6 +290,9 @@ fn tell(
 
 /// Removes a linked-host worker's checkout directory (including build output like `target/`).
 pub(super) fn remove_worker_tree(tree: &Tree) {
+    if tree.read_only {
+        return;
+    }
     if tree.workspace_sync {
         super::workspace_sync::remove_workspace_tree(tree);
     } else {
@@ -674,6 +677,7 @@ pub(super) fn team_here(core: &Core, host: &str, params: TeamParams) -> CoreResu
                 core.hosts().peers.forget(&foreign.agent_id);
                 core.hosts().team.close(&foreign.agent_id);
                 super::super::now::asks::closing(core, &foreign.agent_id);
+                super::super::messages::group::close_member_and_notify(core, &foreign.agent_id);
                 if foreign.role == Role::Lead
                     && core.harness().mailbox.remote_lead_gone(&foreign.agent_id)
                 {
@@ -724,6 +728,7 @@ pub(super) fn out_of_reach(core: &Core, host: &str) {
     for foreign in core.hosts().team.on(host) {
         match foreign.role {
             Role::Worker => {
+                super::super::messages::group::close_member_and_notify(core, &foreign.agent_id);
                 if let Some(lead) = foreign.parent.clone() {
                     notice(core, lead, format!("{} has been out of reach for a few minutes, so {} cannot hear you now. What you send it waits and goes once {name} is back, and so does its report to you. Its work goes on there while {name} keeps running; carry on with your own.", name, crate::server::names::at_name(&foreign.name)));
                 }
@@ -775,6 +780,7 @@ pub(super) fn host_gone(core: &Core, host: &str, why: &str) {
         super::super::now::asks::closing(core, &foreign.agent_id);
         match foreign.role {
             Role::Worker => {
+                super::super::messages::group::close_member_and_notify(core, &foreign.agent_id);
                 if let Some(lead) = foreign.parent.clone() {
                     notice(core, lead, format!("{} ran on {name}, which is no longer linked with this host ({why}), so Sikemux can no longer reach it. Its work there goes on without you, and what it has not reported or committed back since its last report stays there.", crate::server::names::at_name(&foreign.name)));
                 }
@@ -1036,6 +1042,7 @@ fn close_local_foreign(core: &Core, agent_ids: &[String]) {
             core.harness()
                 .note_agent(&worker.project, Happened::Gone.kind(), agent_id);
             super::super::now::asks::closing(core, agent_id);
+            super::super::messages::group::close_member_and_notify(core, agent_id);
             changed = true;
         }
     }

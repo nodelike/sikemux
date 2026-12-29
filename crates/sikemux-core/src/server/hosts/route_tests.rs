@@ -526,6 +526,7 @@ async fn closing_remote_worker_deletes_its_worktree_including_target() {
             base_manifest: None,
             remote_only: false,
             repo_alias: None,
+            read_only: false,
         });
     remote.names().adopt(
         Adopted {

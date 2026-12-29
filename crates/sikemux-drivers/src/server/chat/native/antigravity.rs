@@ -907,7 +907,7 @@ pub(super) const DROPPED_ANSWER: &str =
     "Google's server dropped Antigravity's answer at the last moment, so nothing in it ran";
 
 /// What Antigravity is told when its answer was dropped that way, so it gives it once more.
-pub(super) const ANSWER_AGAIN: &str = "Google's server dropped your last answer at the end of its reply, so none of its tool calls ran. Give that answer again. If you tried to make many parallel tool calls at once, split them into smaller batches (2-3 at a time).";
+pub(super) const ANSWER_AGAIN: &str = "Google's server dropped your last answer at the end of its reply, so none of its tool calls ran. Give that answer again.";
 
 /// What Antigravity is told when Google stopped a request with a verification check, so it
 /// tries the interrupted step once more.

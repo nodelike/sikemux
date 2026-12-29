@@ -26,6 +26,7 @@ use crate::server::chat_state::ChatParts;
 use crate::server::names::{Starting, Worker};
 use crate::server::parts::Parts;
 use crate::server::questions;
+use crate::server::serving::ServeCore;
 use crate::server::spawn::{
     check_spawn_depth, is_read_only_worker, report_to_lead, Ending, DEFAULT_MAX_SPAWN_DEPTH,
     READ_ONLY_MAX_SPAWN_DEPTH,
@@ -1017,5 +1018,118 @@ async fn antigravity_real_auth_401_and_sign_in_required_turns_classify_as_auth_f
     assert!(
         flushed.contains(&format!("| @{n4} | still_running |")),
         "{flushed}"
+    );
+}
+
+#[tokio::test]
+async fn remote_grouped_workers_aggregate_through_from_host_into_one_digest() {
+    let mut h = setup_core_and_chief().await;
+    let group_spec = spec("remote-sweep", GroupPolicy::BestEffort, 60_000);
+
+    // Seat two remote workers (tracked in hosts().team, not local workspaces/chats).
+    for (id, name) in [("remote-w1", "Nova"), ("remote-w2", "Vega")] {
+        h.core
+            .hosts()
+            .team
+            .add(crate::server::hosts::team::Foreign {
+                agent_id: id.to_owned(),
+                host: "peer-1".to_owned(),
+                role: crate::server::hosts::team::Role::Worker,
+                project: h.folder.clone(),
+                name: name.to_owned(),
+                cli: "claude".to_owned(),
+                parent: Some("chief".to_owned()),
+                status: sikemux_wire::protocol::AgentStatus::Working,
+                said: None,
+                active_at: None,
+                last_heard: None,
+                repo: None,
+                landed: None,
+                landed_head: None,
+                branch: None,
+                remote_only: false,
+                pending: None,
+                permission_mode: None,
+            });
+        group::register_member(&h.core, "chief", id, name, &group_spec);
+    }
+
+    // Sweeping barriers must NOT prematurely mark live remote workers as Closed.
+    let (flushed_early, _) = group::sweep_barriers(&h.core, |core, id| {
+        core.workspaces().closed(id)
+            && core.chats().get(id).is_none()
+            && core.agent_session(id).is_none()
+            && core.hosts().team.get(id).is_none()
+            && !crate::server::swarm_safety::is_queued_agent(core, id)
+    });
+    assert!(
+        flushed_early.is_empty(),
+        "live remote workers must stay active during sweep"
+    );
+
+    // Remote worker 1 finishes via from_host: held in barrier (no early wake).
+    let res1 = crate::server::messages::from_host(
+        &h.core,
+        Some("peer-1"),
+        crate::server::messages::Carried {
+            kind: MessageKind::Report,
+            from_id: "remote-w1".to_owned(),
+            from_name: "Nova".to_owned(),
+            to: "chief".to_owned(),
+            cli: "claude".to_owned(),
+            text: "Finished its turn and wrote:\n\nChecked core module: 0 issues.".to_owned(),
+            note: None,
+            answered: None,
+            question: None,
+            run_on: None,
+        },
+        None,
+    )
+    .await
+    .expect("from_host report 1");
+    assert_eq!(res1["delivery"], "grouped");
+    assert!(
+        recv_letter(&mut h.chief, Duration::from_millis(80))
+            .await
+            .is_none(),
+        "chief must not wake before sibling finishes"
+    );
+
+    // Remote worker 2 finishes via from_host: barrier settles and wakes chief once.
+    let res2 = crate::server::messages::from_host(
+        &h.core,
+        Some("peer-1"),
+        crate::server::messages::Carried {
+            kind: MessageKind::Report,
+            from_id: "remote-w2".to_owned(),
+            from_name: "Vega".to_owned(),
+            to: "chief".to_owned(),
+            cli: "claude".to_owned(),
+            text: "Finished its turn and wrote:\n\nChecked host module: all clean.".to_owned(),
+            note: None,
+            answered: None,
+            question: None,
+            run_on: None,
+        },
+        None,
+    )
+    .await
+    .expect("from_host report 2");
+    assert_eq!(res2["delivery"], "grouped");
+
+    let digest = recv_letter(&mut h.chief, Duration::from_secs(3))
+        .await
+        .expect("chief must receive consolidated digest once both remote workers finish");
+    assert!(
+        digest.contains("Group \"remote-sweep\" settled (2/2 done):"),
+        "{digest}"
+    );
+    assert!(
+        digest.contains("Checked core module: 0 issues."),
+        "{digest}"
+    );
+    assert!(
+        digest.contains("Checked host module: all clean."),
+        "{digest}"
     );
 }

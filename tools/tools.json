@@ -1113,16 +1113,44 @@
         "work": {"description": "true: start work asked this turn", "type": "boolean"},
         "cli": {"description": "claude, codex; omit for helper", "type": "string", "minLength": 1, "maxLength": 64},
         "role": {
-          "description": "Capability tier (deep, visual, verify, fast) or org focus",
+          "description": "Capability tier (deep, visual, verify, fast, leaf) or org focus",
           "type": "string",
           "minLength": 1,
           "maxLength": 64
         },
         "title": {"description": "Short title", "type": "string", "minLength": 1, "maxLength": 80},
-        "prompt": {"type": "string", "minLength": 1, "maxLength": 65536},
+        "prompt": {"description": "Task prompt (or shared context with tasks)", "type": "string", "minLength": 1, "maxLength": 65536},
+        "tasks": {
+          "description": "Batch spawn 1-32 workers; auto-groups 2+ into one barrier",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "properties": {
+              "title": {"type": "string", "minLength": 1, "maxLength": 80},
+              "prompt": {"type": "string", "minLength": 1, "maxLength": 65536},
+              "role": {"type": "string", "minLength": 1, "maxLength": 64},
+              "cli": {"type": "string", "minLength": 1, "maxLength": 64},
+              "model": {"type": "string", "minLength": 1, "maxLength": 200},
+              "effort": {"type": "string", "minLength": 1, "maxLength": 32},
+              "provider": {"type": "string", "minLength": 1, "maxLength": 64},
+              "host": {"type": "string", "minLength": 1, "maxLength": 200},
+              "checkout": {"type": "string", "enum": ["own", "shared"]},
+              "branch": {"type": "string", "minLength": 1, "maxLength": 200},
+              "repo": {"type": "string", "minLength": 1, "maxLength": 4096},
+              "project": {"type": "string", "minLength": 1, "maxLength": 4096},
+              "readOnly": {"type": "boolean"},
+              "report": {"type": "boolean"},
+              "task": {"type": "integer", "minimum": 1}
+            },
+            "required": ["title", "prompt"]
+          }
+        },
         "model": {"type": "string", "minLength": 1, "maxLength": 200},
         "effort": {"type": "string", "minLength": 1, "maxLength": 32},
         "provider": {"description": "Model provider", "type": "string", "minLength": 1, "maxLength": 64},
+        "readOnly": {"description": "true: read-only shared worker", "type": "boolean"},
         "report": {"description": "false: silent", "type": "boolean"},
         "mode": {"type": "string", "enum": ["chat", "terminal"]},
         "checkout": {"description": "own: isolated worktree", "type": "string", "enum": ["own", "shared"]},
@@ -1150,7 +1178,7 @@
           "maximum": 3600000
         }
       },
-      "required": ["title", "prompt"]
+      "required": []
     },
     {
       "name": "who_wrote",

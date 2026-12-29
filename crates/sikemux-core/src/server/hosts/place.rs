@@ -137,6 +137,8 @@ pub(crate) struct PlaceRequest<'a> {
     pub execution_policy: Option<ProjectExecutionPolicy>,
     /// Optional owning org ID for Org Shed matching.
     pub org_id: Option<&'a str>,
+    /// True for read-only shared-checkout workers (exempt from build-disk pressure gates).
+    pub read_only: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -148,6 +150,8 @@ pub(crate) struct Requirements {
     /// True when the prompt inferred browser/vault work and no mesh Browser Home is online,
     /// so either a desktop Browser Home or a standalone `browser-headless` host satisfies it.
     pub needs_any_browser: bool,
+    /// True for read-only shared workers that do not allocate worktrees or build artifacts.
+    pub read_only: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -700,10 +704,10 @@ fn host_constraint_reason(status: &HostStatus, req: &Requirements) -> Option<Str
     if status.pressure.memory == PressureLevel::Severe {
         return Some("memory pressure severe".into());
     }
-    if status.pressure.disk == PressureLevel::Severe {
+    if !req.read_only && status.pressure.disk == PressureLevel::Severe {
         return Some("disk pressure severe".into());
     }
-    if status.disk_free > 0 && status.disk_free < MIN_DISK_FREE {
+    if !req.read_only && status.disk_free > 0 && status.disk_free < MIN_DISK_FREE {
         let free_gb = status.disk_free / GIB;
         return Some(format!("only {free_gb} GB disk free (<10 GB)"));
     }
@@ -742,6 +746,7 @@ struct ScoreContext {
     local_pressure: PressureLevel,
     local_builds: u32,
     heavy_build: bool,
+    read_only: bool,
     inferred_os: Option<&'static str>,
     prefers_browser_home: bool,
     local_missing_repo: bool,
@@ -768,9 +773,19 @@ fn score_candidate(candidate: &Candidate, ctx: &ScoreContext) -> (f64, Vec<Strin
         reasons.push("org shed preferred".to_owned());
     }
 
+    let relevant_pressure = if ctx.read_only {
+        candidate
+            .status
+            .pressure
+            .memory
+            .max(candidate.status.pressure.cpu)
+            .max(candidate.status.pressure.io)
+    } else {
+        candidate.status.pressure.max_level()
+    };
     let idle = active == 0
         && candidate.status.builds_in_use == 0
-        && candidate.status.pressure.max_level() == PressureLevel::None;
+        && relevant_pressure == PressureLevel::None;
     if idle {
         score += 24.0;
         reasons.push("idle".to_owned());
@@ -819,13 +834,19 @@ fn score_candidate(candidate: &Candidate, ctx: &ScoreContext) -> (f64, Vec<Strin
         reasons.push(format!("fallback {}", candidate.picked.candidate.cli));
     }
 
-    let hot_axes = candidate.status.pressure.hot_axes().len() as f64;
+    let hot_axes = candidate
+        .status
+        .pressure
+        .hot_axes()
+        .into_iter()
+        .filter(|(axis, _)| !(ctx.read_only && *axis == "disk"))
+        .count() as f64;
     score -= hot_axes * 25.0;
     score -= f64::from(candidate.status.builds_in_use) * 8.0;
 
     let is_remote = candidate.is_remote();
     let shedding = is_remote
-        && candidate.status.pressure.max_level() == PressureLevel::None
+        && relevant_pressure == PressureLevel::None
         && ctx.local_pressure >= PressureLevel::Elevated;
     if shedding {
         score += 25.0;
@@ -1081,9 +1102,19 @@ fn select_host(
         let local_idx = candidates.iter().position(|cand| !cand.is_remote());
         if let Some(idx) = local_idx {
             if let Some(local) = candidates.get(idx) {
+                let local_relevant_pressure = if params.req.read_only {
+                    local
+                        .status
+                        .pressure
+                        .memory
+                        .max(local.status.pressure.cpu)
+                        .max(local.status.pressure.io)
+                } else {
+                    local.status.pressure.max_level()
+                };
                 let local_idle = local.effective_active() == 0
                     && local.status.builds_in_use == 0
-                    && local.status.pressure.max_level() == PressureLevel::None;
+                    && local_relevant_pressure == PressureLevel::None;
                 let best_remote_chain = candidates
                     .iter()
                     .filter(|cand| cand.is_remote())
@@ -1113,6 +1144,7 @@ fn select_host(
         local_pressure: params.local_pressure,
         local_builds: params.local_builds,
         heavy_build: params.heavy_build,
+        read_only: params.req.read_only,
         inferred_os: soft_os,
         prefers_browser_home: params
             .inferred_caps
@@ -1320,6 +1352,7 @@ pub(crate) fn resolve(core: &Arc<Core>, request: PlaceRequest<'_>) -> Result<Tar
         Selector::Auto => Requirements::default(),
         Selector::Match(req) => req,
     };
+    req.read_only = request.read_only;
     let has_mesh_browser_home = super::browser_mesh::active(core).is_some();
     let inferred_caps = infer_interactive_caps(request.prompt, request.title);
     for cap in &inferred_caps {
@@ -1364,7 +1397,15 @@ pub(crate) fn resolve(core: &Arc<Core>, request: PlaceRequest<'_>) -> Result<Tar
     // Lock around candidate reading + reservation so parallel bursts in one turn never dogpile.
     let _burst = core.hosts().placement_lock.locked();
     let local_status = status_here(core);
-    let local_pressure = local_status.pressure.max_level();
+    let local_pressure = if request.read_only {
+        local_status
+            .pressure
+            .memory
+            .max(local_status.pressure.cpu)
+            .max(local_status.pressure.io)
+    } else {
+        local_status.pressure.max_level()
+    };
     let local_builds = local_status.builds_in_use;
     let local_os = local_status.os.clone();
     let local_workers = active_workers_here(core, request.caller_id);

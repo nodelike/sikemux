@@ -258,6 +258,7 @@ pub(super) async fn reopen_here(
                 base_manifest: None,
                 remote_only: false,
                 repo_alias: None,
+                read_only: false,
             });
         }
     }

@@ -126,6 +126,10 @@ pub(crate) struct Tree {
     /// Attached repository alias on the lead's project for remote completion summaries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_alias: Option<String>,
+    /// True when the remote worker runs read-only against a shared/local checkout with no
+    /// worktree cut, git bundle transfer, or commit return.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]

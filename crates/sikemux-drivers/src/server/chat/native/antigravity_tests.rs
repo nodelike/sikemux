@@ -186,8 +186,8 @@ fn gateway_call_unwraps_json_string_arguments_and_answer_again_nudges_smaller_ba
     assert_eq!(update["rawInput"], json!({ "action": "list" }));
 
     assert!(
-        ANSWER_AGAIN.contains("smaller batches"),
-        "ANSWER_AGAIN must nudge splitting large parallel calls: {ANSWER_AGAIN}"
+        !ANSWER_AGAIN.contains("smaller batches") && !ANSWER_AGAIN.contains("2-3"),
+        "ANSWER_AGAIN must not throttle parallel tool calls to 2-3: {ANSWER_AGAIN}"
     );
 }
 

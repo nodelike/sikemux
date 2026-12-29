@@ -92,6 +92,8 @@ impl Part for SwarmSafety {}
 #[derive(Default)]
 struct State {
     admitted_opening: u32,
+    read_only_opening: u32,
+    read_only_agents: HashSet<String>,
     queued: VecDeque<QueuedSpawnEntry>,
     #[cfg(test)]
     spawn_wait_override: Option<Duration>,
@@ -162,14 +164,46 @@ impl SummarySig {
 struct QueuedSpawnEntry {
     id: String,
     core: Arc<Core>,
+    agent_id: Option<String>,
     lead_id: Option<String>,
     lead_name: Option<String>,
     project: String,
     title: String,
     cli: Option<String>,
+    read_only: bool,
     enqueued_at: u64,
     reason: String,
     release: oneshot::Sender<QueueOutcome>,
+}
+
+pub(crate) struct QueuedSpawnTicket {
+    pub(crate) id: String,
+    pub(crate) position: usize,
+    pub(crate) reason: String,
+    rx: oneshot::Receiver<QueueOutcome>,
+    guard: QueueTicketGuard,
+}
+
+impl QueuedSpawnTicket {
+    /// Waits in the spawn queue with no hard 30s timeout until a slot opens or the ticket is
+    /// cancelled/frozen.
+    pub(crate) async fn wait(mut self) -> Result<SpawnPermitGuard, String> {
+        let outcome = self.rx.await;
+        self.guard.disarm();
+        match outcome {
+            Ok(QueueOutcome::Admitted(permit)) => {
+                publish(&self.guard.core, true);
+                Ok(permit)
+            }
+            Ok(QueueOutcome::Cancelled(reason)) => Err(reason),
+            Err(_) => Err("Queued spawn was cancelled".to_owned()),
+        }
+    }
+}
+
+pub(crate) enum AdmitOrQueue {
+    Admitted(SpawnPermitGuard),
+    Queued(QueuedSpawnTicket),
 }
 
 enum QueueOutcome {
@@ -185,22 +219,28 @@ struct SpendEvent {
 }
 
 pub(crate) struct SpawnTicketRequest {
+    pub(crate) agent_id: Option<String>,
     pub(crate) lead_id: Option<String>,
     pub(crate) lead_name: Option<String>,
     pub(crate) project: String,
     pub(crate) title: String,
     pub(crate) cli: Option<String>,
+    pub(crate) read_only: bool,
 }
 
 /// Held while an admitted spawn sets up its worktree and starts its chat, so concurrent
 /// spawns cannot bypass the worker cap during startup.
 pub(crate) struct SpawnPermitGuard {
     core: Arc<Core>,
+    read_only: bool,
 }
 
 impl SpawnPermitGuard {
-    fn new(core: &Arc<Core>) -> Self {
-        Self { core: core.clone() }
+    fn new(core: &Arc<Core>, read_only: bool) -> Self {
+        Self {
+            core: core.clone(),
+            read_only,
+        }
     }
 }
 
@@ -209,6 +249,9 @@ impl Drop for SpawnPermitGuard {
         {
             let mut state = self.core.swarm_safety().state.locked();
             state.admitted_opening = state.admitted_opening.saturating_sub(1);
+            if self.read_only {
+                state.read_only_opening = state.read_only_opening.saturating_sub(1);
+            }
         }
         recheck(&self.core);
     }
@@ -327,16 +370,35 @@ fn pressure_level(pressure: Option<Pressure>) -> MemoryPressureLevel {
 
 struct GovernorEval {
     active_workers: u32,
+    active_build_workers: u32,
+    active_read_only_workers: u32,
     active_agents: u32,
     configured_cap: u32,
     auto_cap: u32,
     effective_cap: u32,
+    read_only_cap: u32,
     throttled: bool,
     throttle_reason: Option<String>,
     memory_pressure: MemoryPressureLevel,
     memory_used_bytes: u64,
     memory_total_bytes: u64,
     memory_free_bytes: u64,
+}
+
+impl GovernorEval {
+    fn lane_has_room(&self, read_only: bool, active_build: u32, active_read_only: u32) -> bool {
+        if self.effective_cap == 0 {
+            return false;
+        }
+        if self.configured_cap > 0 {
+            return active_build.saturating_add(active_read_only) < self.effective_cap;
+        }
+        if read_only {
+            self.read_only_cap > 0 && active_read_only < self.read_only_cap
+        } else {
+            active_build < self.effective_cap
+        }
+    }
 }
 
 fn memory_snapshot(core: &Core) -> (u64, u64, u64) {
@@ -365,8 +427,9 @@ pub(crate) fn is_chat_actively_working(core: &Core, chat: &chat::Chat) -> bool {
     }
 }
 
-fn active_chat_counts(core: &Core) -> (u32, u32) {
-    let mut active_workers = 0u32;
+fn active_chat_counts(core: &Core, read_only_agents: &HashSet<String>) -> (u32, u32, u32) {
+    let mut active_build_workers = 0u32;
+    let mut active_read_only_workers = 0u32;
     let mut active_agents = 0u32;
     for chat in core.chats().all() {
         if !is_chat_actively_working(core, &chat) {
@@ -374,10 +437,18 @@ fn active_chat_counts(core: &Core) -> (u32, u32) {
         }
         active_agents += 1;
         if !super::chief::is_chief(core, chat.agent_id()) {
-            active_workers += 1;
+            if read_only_agents.contains(chat.agent_id()) {
+                active_read_only_workers += 1;
+            } else {
+                active_build_workers += 1;
+            }
         }
     }
-    (active_workers, active_agents)
+    (
+        active_build_workers,
+        active_read_only_workers,
+        active_agents,
+    )
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -440,13 +511,26 @@ fn evaluate(core: &Core, state: &State) -> GovernorEval {
         MemoryPressureLevel::Normal if short_of_memory => MemoryPressureLevel::Warn,
         other => other,
     };
-    let (running_workers, active_agents) = active_chat_counts(core);
+    let (running_build_workers, running_read_only_workers, active_agents) =
+        active_chat_counts(core, &state.read_only_agents);
+    let running_workers = running_build_workers.saturating_add(running_read_only_workers);
+    let build_opening = state
+        .admitted_opening
+        .saturating_sub(state.read_only_opening);
+    let active_build_workers = running_build_workers.saturating_add(build_opening);
+    let active_read_only_workers =
+        running_read_only_workers.saturating_add(state.read_only_opening);
     let active_workers = running_workers.saturating_add(state.admitted_opening);
 
+    let lane_active = if configured_cap > 0 {
+        active_workers
+    } else {
+        active_build_workers
+    };
     let (effective_cap, mut throttle_reason) = effective_cap_for(
         CapInputs {
             frozen: state.frozen,
-            active_workers,
+            active_workers: lane_active,
             running_workers,
             base_cap,
             memory_pressure,
@@ -455,10 +539,20 @@ fn evaluate(core: &Core, state: &State) -> GovernorEval {
         },
         || frozen_short_reason(state),
     );
+    let headroom = min_free_headroom_bytes(memory_total_bytes);
+    let low_headroom = memory_total_bytes > 0 && memory_free_bytes < headroom;
+    let read_only_cap =
+        if state.frozen || memory_pressure == MemoryPressureLevel::Critical || low_headroom {
+            0
+        } else if configured_cap > 0 {
+            effective_cap
+        } else {
+            auto_cap
+        };
 
     let throttled = state.frozen
         || effective_cap == 0
-        || active_workers >= effective_cap
+        || lane_active >= effective_cap
         || !state.queued.is_empty();
     if throttled && throttle_reason.is_none() && !state.queued.is_empty() {
         throttle_reason = Some(format!(
@@ -469,10 +563,13 @@ fn evaluate(core: &Core, state: &State) -> GovernorEval {
 
     GovernorEval {
         active_workers,
+        active_build_workers,
+        active_read_only_workers,
         active_agents,
         configured_cap,
         auto_cap,
         effective_cap,
+        read_only_cap,
         throttled,
         throttle_reason,
         memory_pressure,
@@ -655,6 +752,36 @@ pub(crate) fn set_a2a_block_for_test(core: &Core, frozen: bool, hard_limit_tripp
     state.hard_limit_tripped = hard_limit_tripped;
 }
 
+pub(crate) fn mark_read_only(core: &Core, agent_id: &str) {
+    if agent_id.is_empty() {
+        return;
+    }
+    let mut state = core.swarm_safety().state.locked();
+    state.read_only_agents.insert(agent_id.to_owned());
+    // Periodically prune closed agents so the set never grows unbounded over long sessions.
+    if state.read_only_agents.len() > 128 {
+        state
+            .read_only_agents
+            .retain(|id| core.chats().get(id).is_some() || !core.workspaces().closed(id));
+    }
+}
+
+pub(crate) fn is_queued_agent(core: &Core, agent_id: &str) -> bool {
+    core.swarm_safety()
+        .state
+        .locked()
+        .queued
+        .iter()
+        .any(|entry| entry.agent_id.as_deref() == Some(agent_id) && !entry.release.is_closed())
+}
+
+pub(crate) fn bind_queued_agent(core: &Core, ticket_id: &str, agent_id: &str) {
+    let mut state = core.swarm_safety().state.locked();
+    if let Some(entry) = state.queued.iter_mut().find(|entry| entry.id == ticket_id) {
+        entry.agent_id = Some(agent_id.to_owned());
+    }
+}
+
 pub(crate) fn check_not_frozen(core: &Core) -> Result<(), String> {
     let state = core.swarm_safety().state.locked();
     if state.frozen {
@@ -664,9 +791,94 @@ pub(crate) fn check_not_frozen(core: &Core) -> Result<(), String> {
     }
 }
 
+/// Immediately admits `request` when its lane (`read_only` research vs build/write) has capacity,
+/// or places it into the FIFO waiting queue and returns a non-blocking ticket so callers never
+/// hit a 30s timeout cliff while waiting for a slot to open.
+pub(crate) fn admit_or_queue(
+    core: &Arc<Core>,
+    request: SpawnTicketRequest,
+) -> Result<AdmitOrQueue, String> {
+    let queued = {
+        let mut state = core.swarm_safety().state.locked();
+        if state.frozen {
+            return Err(frozen_error_message(&state));
+        }
+        let eval = evaluate(core, &state);
+        if eval.lane_has_room(
+            request.read_only,
+            eval.active_build_workers,
+            eval.active_read_only_workers,
+        ) {
+            let trim_idle = eval.memory_pressure == MemoryPressureLevel::Warn;
+            state.admitted_opening = state.admitted_opening.saturating_add(1);
+            if request.read_only {
+                state.read_only_opening = state.read_only_opening.saturating_add(1);
+            }
+            drop(state);
+            if trim_idle {
+                super::lifecycle::sleep_oldest_idle(core, 1);
+            }
+            publish(core, false);
+            return Ok(AdmitOrQueue::Admitted(SpawnPermitGuard::new(
+                core,
+                request.read_only,
+            )));
+        }
+        if state.queued.len() >= MAX_QUEUED_SPAWNS {
+            return Err(format!(
+                "Spawn governor queue is full ({MAX_QUEUED_SPAWNS} pending). Wait for active workers to finish or raise the worker cap."
+            ));
+        }
+        let seq = core
+            .swarm_safety()
+            .next_ticket
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        let id = format!("spawn-{seq}");
+        let reason = eval.throttle_reason.unwrap_or_else(|| {
+            if request.read_only && eval.configured_cap == 0 {
+                format!(
+                    "Waiting for read-only worker capacity ({}/{})",
+                    eval.active_read_only_workers, eval.read_only_cap
+                )
+            } else {
+                format!(
+                    "Waiting for worker capacity ({}/{})",
+                    eval.active_workers, eval.effective_cap
+                )
+            }
+        });
+        let (tx, rx) = oneshot::channel();
+        state.queued.push_back(QueuedSpawnEntry {
+            id: id.clone(),
+            core: core.clone(),
+            agent_id: request.agent_id,
+            lead_id: request.lead_id,
+            lead_name: request.lead_name,
+            project: request.project,
+            title: request.title,
+            cli: request.cli,
+            read_only: request.read_only,
+            enqueued_at: epoch_ms(),
+            reason: reason.clone(),
+            release: tx,
+        });
+        let position = state.queued.len();
+        QueuedSpawnTicket {
+            id: id.clone(),
+            position,
+            reason,
+            rx,
+            guard: QueueTicketGuard::new(core, id),
+        }
+    };
+    publish(core, true);
+    Ok(AdmitOrQueue::Queued(queued))
+}
+
 /// Checks swarm freeze latch, host RAM pressure, and active worker cap before spawning a worker.
-/// Excess spawns wait in a bounded FIFO queue until capacity frees, the user forces/cancels,
-/// or the queue wait expires well before the MCP/CLI reply timeout.
+/// Synchronous callers (terminal spawns, wakes, incoming remote starts) wait up to
+/// `SPAWN_QUEUE_WAIT`; `agent_spawn` chat spawns use `admit_or_queue` to avoid the 30s cliff.
 pub(crate) async fn admit_spawn(
     core: &Arc<Core>,
     request: SpawnTicketRequest,
@@ -688,73 +900,27 @@ async fn admit_spawn_within(
     request: SpawnTicketRequest,
     wait: Duration,
 ) -> Result<SpawnPermitGuard, String> {
-    let (id, reason, rx) = {
-        let mut state = core.swarm_safety().state.locked();
-        if state.frozen {
-            return Err(frozen_error_message(&state));
-        }
-        let eval = evaluate(core, &state);
-        if eval.effective_cap > 0 && eval.active_workers < eval.effective_cap {
-            let trim_idle = eval.memory_pressure == MemoryPressureLevel::Warn;
-            state.admitted_opening = state.admitted_opening.saturating_add(1);
-            drop(state);
-            if trim_idle {
-                super::lifecycle::sleep_oldest_idle(core, 1);
-            }
-            publish(core, false);
-            return Ok(SpawnPermitGuard::new(core));
-        }
-        if state.queued.len() >= MAX_QUEUED_SPAWNS {
-            return Err(format!(
-                "Spawn governor queue is full ({MAX_QUEUED_SPAWNS} pending). Wait for active workers to finish or raise the worker cap."
-            ));
-        }
-        let seq = core
-            .swarm_safety()
-            .next_ticket
-            .fetch_add(1, Ordering::Relaxed)
-            + 1;
-        let id = format!("spawn-{seq}");
-        let reason = eval.throttle_reason.unwrap_or_else(|| {
-            format!(
-                "Waiting for worker capacity ({}/{})",
-                eval.active_workers, eval.effective_cap
-            )
-        });
-        let (tx, rx) = oneshot::channel();
-        state.queued.push_back(QueuedSpawnEntry {
-            id: id.clone(),
-            core: core.clone(),
-            lead_id: request.lead_id,
-            lead_name: request.lead_name,
-            project: request.project,
-            title: request.title,
-            cli: request.cli,
-            enqueued_at: epoch_ms(),
-            reason: reason.clone(),
-            release: tx,
-        });
-        (id, reason, rx)
+    let mut ticket = match admit_or_queue(core, request)? {
+        AdmitOrQueue::Admitted(permit) => return Ok(permit),
+        AdmitOrQueue::Queued(ticket) => ticket,
     };
-    publish(core, true);
-
-    let mut guard = QueueTicketGuard::new(core, id);
-    match tokio::time::timeout(wait, rx).await {
+    let reason = ticket.reason.clone();
+    match tokio::time::timeout(wait, &mut ticket.rx).await {
         Ok(Ok(QueueOutcome::Admitted(permit))) => {
-            guard.disarm();
+            ticket.guard.disarm();
             publish(core, true);
             Ok(permit)
         }
         Ok(Ok(QueueOutcome::Cancelled(reason))) => {
-            guard.disarm();
+            ticket.guard.disarm();
             Err(reason)
         }
         Ok(Err(_)) => {
-            guard.disarm();
+            ticket.guard.disarm();
             Err("Queued spawn was cancelled".to_owned())
         }
         Err(_) => {
-            drop(guard);
+            drop(ticket);
             let secs = wait.as_secs().max(1);
             Err(format!(
                 "Spawn throttled for {secs}s and cancelled (no agent was started): {reason}. Wait for an active worker to finish, offload to another host, or raise the worker cap."
@@ -777,21 +943,33 @@ pub(crate) fn recheck(core: &Core) {
         }
         if !state.frozen && (!state.queued.is_empty() || retry_throttled_wakes) {
             let eval = evaluate(core, &state);
-            let mut active = eval.active_workers;
-            while active < eval.effective_cap {
-                let Some(entry) = state.queued.pop_front() else {
-                    break;
-                };
+            let mut active_build = eval.active_build_workers;
+            let mut active_ro = eval.active_read_only_workers;
+            let mut remaining = VecDeque::with_capacity(state.queued.len());
+            while let Some(entry) = state.queued.pop_front() {
                 if entry.release.is_closed() {
                     dropped_closed = true;
                     continue;
                 }
-                state.admitted_opening = state.admitted_opening.saturating_add(1);
-                active = active.saturating_add(1);
-                let permit = SpawnPermitGuard::new(&entry.core);
-                released.push((entry.release, permit));
+                if eval.lane_has_room(entry.read_only, active_build, active_ro) {
+                    state.admitted_opening = state.admitted_opening.saturating_add(1);
+                    if entry.read_only {
+                        state.read_only_opening = state.read_only_opening.saturating_add(1);
+                        active_ro = active_ro.saturating_add(1);
+                    } else {
+                        active_build = active_build.saturating_add(1);
+                    }
+                    let permit = SpawnPermitGuard::new(&entry.core, entry.read_only);
+                    released.push((entry.release, permit));
+                } else {
+                    remaining.push_back(entry);
+                }
             }
-            retry_throttled_wakes && eval.effective_cap > 0 && active < eval.effective_cap
+            state.queued = remaining;
+            retry_throttled_wakes
+                && eval.effective_cap > 0
+                && (eval.lane_has_room(false, active_build, active_ro)
+                    || eval.lane_has_room(true, active_build, active_ro))
         } else {
             false
         }
@@ -830,7 +1008,10 @@ pub(crate) fn force_queued_spawn(
             return Err("That queued spawn is no longer waiting".to_owned());
         }
         state.admitted_opening = state.admitted_opening.saturating_add(1);
-        let permit = SpawnPermitGuard::new(&entry.core);
+        if entry.read_only {
+            state.read_only_opening = state.read_only_opening.saturating_add(1);
+        }
+        let permit = SpawnPermitGuard::new(&entry.core, entry.read_only);
         (entry.release, permit)
     };
     if tx.send(QueueOutcome::Admitted(permit)).is_err() {
@@ -2541,11 +2722,13 @@ mod tests {
 
     fn ticket(title: &str) -> SpawnTicketRequest {
         SpawnTicketRequest {
+            agent_id: None,
             lead_id: Some("lead-1".to_owned()),
             lead_name: Some("@Chief".to_owned()),
             project: "/tmp/project".to_owned(),
             title: title.to_owned(),
             cli: Some("antigravity".to_owned()),
+            read_only: false,
         }
     }
 
@@ -2679,7 +2862,7 @@ mod tests {
         let working = insert_ready_chat(&core, "worker-active", &proj_b);
         working.start_prompted();
 
-        assert_eq!(active_chat_counts(&core), (1, 2));
+        assert_eq!(active_chat_counts(&core, &HashSet::new()), (1, 0, 2));
         assert_eq!(hosts::machine::active_workers_here(&core, None), 1);
         assert_eq!(hosts::machine::active_agents_here(&core), 2);
 
@@ -2904,5 +3087,90 @@ mod tests {
             .expect("next spawn should not be blocked by a leaked permit");
         drop(next);
         assert_eq!(core.swarm_safety().state.locked().admitted_opening, 0);
+    }
+
+    #[tokio::test]
+    async fn admit_or_queue_returns_immediately_and_starts_when_slot_opens() {
+        let core = Arc::new(Core::new(Default::default(), None).expect("core"));
+        set_config(
+            &core,
+            SwarmSafetyConfigParams {
+                max_workers: Some(1),
+                spend_warn_usd: None,
+                spend_limit_usd: None,
+            },
+        )
+        .expect("cap 1");
+
+        let first = match admit_or_queue(&core, ticket("first")).expect("first admit") {
+            AdmitOrQueue::Admitted(permit) => permit,
+            AdmitOrQueue::Queued(_) => panic!("first spawn should admit immediately"),
+        };
+
+        let mut req = ticket("second");
+        req.agent_id = Some("agent-queued-2".to_owned());
+        let queued = match admit_or_queue(&core, req).expect("second queues immediately") {
+            AdmitOrQueue::Queued(ticket) => ticket,
+            AdmitOrQueue::Admitted(_) => panic!("second spawn should queue when cap is full"),
+        };
+        assert_eq!(queued.position, 1);
+        assert!(is_queued_agent(&core, "agent-queued-2"));
+
+        let waiter = tokio::spawn(async move { queued.wait().await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !waiter.is_finished(),
+            "queued ticket must keep waiting without 30s cliff"
+        );
+
+        drop(first);
+        let second = waiter
+            .await
+            .expect("join")
+            .expect("queued ticket should admit as soon as a slot opens");
+        assert!(!is_queued_agent(&core, "agent-queued-2"));
+        drop(second);
+        assert_eq!(core.swarm_safety().state.locked().admitted_opening, 0);
+    }
+
+    #[tokio::test]
+    async fn read_only_lane_runs_alongside_builds_while_critical_ram_still_blocks_both() {
+        let core = Arc::new(Core::new(Default::default(), None).expect("core"));
+        let root = tempfile::tempdir().expect("tempdir");
+
+        // Auto RAM mode (configured_cap == 0): fill the build lane up to auto_cap.
+        let auto_cap = {
+            let state = core.swarm_safety().state.locked();
+            evaluate(&core, &state).auto_cap
+        };
+        assert!(auto_cap >= 1);
+        for idx in 0..auto_cap {
+            let chat = insert_ready_chat(&core, &format!("build-{idx}"), root.path());
+            chat.start_prompted();
+        }
+
+        // Another build worker queues because the build lane is full.
+        let build_outcome = admit_or_queue(&core, ticket("extra-build")).expect("build queue");
+        assert!(matches!(build_outcome, AdmitOrQueue::Queued(_)));
+        drop(build_outcome);
+
+        // A read-only research worker admits immediately in its separate lane.
+        let mut ro_req = ticket("ro-sweep");
+        ro_req.read_only = true;
+        let ro_permit = match admit_or_queue(&core, ro_req).expect("read-only admit") {
+            AdmitOrQueue::Admitted(permit) => permit,
+            AdmitOrQueue::Queued(_) => {
+                panic!("read-only research worker must not be starved by build lane cap")
+            }
+        };
+        drop(ro_permit);
+
+        // Critical memory pressure still blocks read-only workers too.
+        core.host_watch()
+            .set_memory_pressure_for_test(Some(Pressure::Critical));
+        let mut crit_ro = ticket("ro-crit");
+        crit_ro.read_only = true;
+        let crit_outcome = admit_or_queue(&core, crit_ro).expect("critical queues");
+        assert!(matches!(crit_outcome, AdmitOrQueue::Queued(_)));
     }
 }

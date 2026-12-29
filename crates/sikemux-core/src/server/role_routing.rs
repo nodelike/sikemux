@@ -48,20 +48,22 @@ pub(crate) fn canonical_role(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
 }
 
-/// Maps capability tags, org-agnostic tiers, and legacy software aliases onto one of the four
+/// Maps capability tags, org-agnostic tiers, and legacy software aliases onto one of the five
 /// built-in routing tiers. Custom/freeform org roles return `None` and fall back to `"deep"`.
 pub(crate) fn capability_tier(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "deep" | "systems-deep" | "analysis" | "strategy" | "planning" | "finance" | "legal"
-        | "ops" | "operations" | "sales" | "marketing" | "product" | "research" | "scout"
-        | "explore" | "writing" | "write" | "docs" | "copy" | "writeup" | "write-up"
-        | "engineering" | "code" | "eng" | "build" | "backend" | "frontend" => Some("deep"),
+        | "ops" | "operations" | "sales" | "marketing" | "product" | "research" | "writing"
+        | "write" | "docs" | "copy" | "writeup" | "write-up" | "engineering" | "code" | "eng"
+        | "build" | "backend" | "frontend" => Some("deep"),
         "visual" | "visual-craft" | "creative" | "brand" | "slides" | "deck" | "design" | "ui"
         | "ux" | "mockup" => Some("visual"),
         "verify" | "independent-grade" | "audit" | "compliance" | "fact-check" | "factcheck"
         | "check" | "review" | "reviewer" | "qa" | "grade" | "grader" => Some("verify"),
         "fast" | "fast-execution" | "summarize" | "classify" | "intake" | "support" | "triage"
         | "light" | "quick" => Some("fast"),
+        "leaf" | "sweep" | "shard" | "research-leaf" | "scout" | "explore" | "read-only"
+        | "readonly" | "read_only" => Some("leaf"),
         _ => None,
     }
 }
@@ -82,6 +84,13 @@ pub(crate) fn is_light_role(role: Option<&str>) -> bool {
             | "triage"
             | "light"
             | "quick"
+            | "leaf"
+            | "sweep"
+            | "shard"
+            | "research-leaf"
+            | "read-only"
+            | "readonly"
+            | "read_only"
             | "research"
             | "analysis"
             | "strategy"
@@ -136,7 +145,156 @@ fn candidate(cli: &str, model: Option<&str>, effort: Option<&str>) -> RoleCandid
     }
 }
 
-fn default_routes(lead_cli: Option<&str>) -> Vec<RoleRoute> {
+fn provider_candidate(
+    core: &Core,
+    cwd: &Path,
+    launchers: &[Launcher],
+    provider: &super::model_providers::OnHand,
+    preferred_model: Option<String>,
+) -> Option<RoleCandidate> {
+    let cli = provider
+        .agents
+        .iter()
+        .find(|agent| {
+            super::yolo_policy::allows_cli_provider(core, cwd, agent)
+                && launchers
+                    .iter()
+                    .any(|launcher| launcher.agent.provider == agent.as_str())
+        })
+        .or_else(|| {
+            provider
+                .agents
+                .iter()
+                .find(|agent| super::yolo_policy::allows_cli_provider(core, cwd, agent))
+        })?
+        .clone();
+    let model = preferred_model.or_else(|| provider.models.first().cloned());
+    Some(RoleCandidate {
+        cli,
+        model,
+        effort: None,
+        provider: Some(provider.id.clone()),
+    })
+}
+
+fn cheap_api_rank(provider: &super::model_providers::OnHand) -> Option<usize> {
+    const CHEAP_API_ORDER: &[&str] = &[
+        "gemini",
+        "deepseek",
+        "groq",
+        "cerebras",
+        "minimax",
+        "minimax-cn",
+        "alibaba-token-plan",
+        "alibaba-token-plan-cn",
+        "openrouter",
+        "mistral",
+        "xiaomi-token-plan",
+        "xiaomi-token-plan-eu",
+        "xiaomi-token-plan-cn",
+        "xiaomi",
+        "zai",
+        "zai-cn",
+    ];
+    let id = provider.id.to_ascii_lowercase();
+    if let Some(pos) = CHEAP_API_ORDER.iter().position(|known| *known == id) {
+        return Some(pos);
+    }
+    let looks_cheap_model = provider.models.iter().any(|model| {
+        let lower = model.to_ascii_lowercase();
+        lower.contains("flash")
+            || lower.contains("haiku")
+            || lower.contains("mini")
+            || lower.contains("lite")
+            || lower.contains("nano")
+    });
+    looks_cheap_model.then_some(CHEAP_API_ORDER.len())
+}
+
+fn preferred_cheap_model(provider: &super::model_providers::OnHand) -> Option<String> {
+    provider
+        .models
+        .iter()
+        .find(|model| {
+            let lower = model.to_ascii_lowercase();
+            lower.contains("flash")
+                || lower.contains("haiku")
+                || lower.contains("mini")
+                || lower.contains("lite")
+        })
+        .cloned()
+        .or_else(|| provider.models.first().cloned())
+}
+
+fn leaf_chain(core: &Core, cwd: &Path) -> Vec<RoleCandidate> {
+    let launchers = core.workspaces().chat_launchers();
+    let on_hand = super::model_providers::on_hand(core, cwd);
+    leaf_chain_from(core, cwd, &launchers, &on_hand)
+}
+
+fn leaf_chain_from(
+    core: &Core,
+    cwd: &Path,
+    launchers: &[Launcher],
+    on_hand: &[super::model_providers::OnHand],
+) -> Vec<RoleCandidate> {
+    let mut chain = Vec::new();
+
+    // 1. Local runners first (oMLX ahead of other local runners) for zero-cost read-only sweeps.
+    let mut locals: Vec<_> = on_hand
+        .iter()
+        .filter(|provider| provider.kind == crate::launch::providers::Kind::Local)
+        .collect();
+    locals.sort_by_key(|provider| {
+        let lower = provider.id.to_ascii_lowercase();
+        if lower == "omlx" || lower.contains("omlx") {
+            0_u8
+        } else {
+            1_u8
+        }
+    });
+    for provider in locals {
+        if let Some(item) = provider_candidate(core, cwd, launchers, provider, None) {
+            chain.push(item);
+        }
+    }
+
+    // 2. Fast subscription models (Flash if advertised by Antigravity, then Claude Haiku).
+    if let Some(picker) = super::chat::models_of(core, "antigravity") {
+        if let Some(flash) = picker.choices.iter().find(|choice| {
+            let value = choice.value.to_ascii_lowercase();
+            let label = choice.label.to_ascii_lowercase();
+            (value.contains("flash") || label.contains("flash"))
+                && !value.contains("pro")
+                && !value.contains("ultra")
+        }) {
+            chain.push(candidate("antigravity", Some(&flash.value), Some("low")));
+        }
+    }
+    chain.push(candidate("claude", Some("haiku"), Some("low")));
+
+    // 3. Connected cheap API providers (Gemini, DeepSeek, Groq, MiniMax, etc.).
+    let mut cheap_apis: Vec<_> = on_hand
+        .iter()
+        .filter(|provider| provider.kind != crate::launch::providers::Kind::Local)
+        .filter_map(|provider| Some((cheap_api_rank(provider)?, provider)))
+        .collect();
+    cheap_apis.sort_by_key(|(rank, _)| *rank);
+    for (_, provider) in cheap_apis {
+        let model = preferred_cheap_model(provider);
+        if let Some(item) = provider_candidate(core, cwd, launchers, provider, model) {
+            chain.push(item);
+        }
+    }
+
+    // 4. Safe low-effort fallbacks so `role: "leaf"` always resolves on any signed-in host.
+    chain.push(candidate("claude", Some("sonnet"), Some("low")));
+    chain.push(candidate("antigravity", Some("gemini-4-neon"), Some("low")));
+    chain.push(candidate("codex", None, Some("low")));
+    chain
+}
+
+fn default_routes(core: &Core, cwd: &Path, lead_cli: Option<&str>) -> Vec<RoleRoute> {
     let neon = || candidate("antigravity", Some("gemini-4-neon"), Some("high"));
     let neon_med = || candidate("antigravity", Some("gemini-4-neon"), Some("medium"));
     let opus = || candidate("claude", Some("default"), Some("medium"));
@@ -172,11 +330,16 @@ fn default_routes(lead_cli: Option<&str>) -> Vec<RoleRoute> {
             chain: vec![neon_med(), sonnet(), codex()],
             custom: false,
         },
+        RoleRoute {
+            role: "leaf".to_owned(),
+            chain: leaf_chain(core, cwd),
+            custom: false,
+        },
     ]
 }
 
-pub(crate) fn routes_for(core: &Core, project: &str, lead_cli: Option<&str>) -> Vec<RoleRoute> {
-    let mut routes = default_routes(lead_cli);
+fn routes_for_in(core: &Core, project: &str, cwd: &Path, lead_cli: Option<&str>) -> Vec<RoleRoute> {
+    let mut routes = default_routes(core, cwd, lead_cli);
     let overrides = super::board::settings_of(core, project).role_routes;
     for mut custom in overrides {
         let role = canonical_role(&custom.role);
@@ -192,6 +355,12 @@ pub(crate) fn routes_for(core: &Core, project: &str, lead_cli: Option<&str>) -> 
         }
     }
     routes
+}
+
+pub(crate) fn routes_for(core: &Core, project: &str, lead_cli: Option<&str>) -> Vec<RoleRoute> {
+    let project_path = core.workspaces().project_path(project).ok();
+    let cwd = project_path.as_deref().unwrap_or_else(|| Path::new(""));
+    routes_for_in(core, project, cwd, lead_cli)
 }
 
 pub(crate) fn format_candidate(candidate: &RoleCandidate) -> String {
@@ -354,7 +523,7 @@ fn candidate_unusable_reason(
 }
 
 pub(crate) fn resolve(core: &Core, req: RoleRequest<'_>) -> Result<ResolvedRole, String> {
-    let routes = routes_for(core, req.project, req.lead_cli);
+    let routes = routes_for_in(core, req.project, req.cwd, req.lead_cli);
     let (role, route) = find_route(&routes, req.role)?;
 
     if let Some(cli) = req.explicit_cli {
@@ -463,7 +632,7 @@ pub(crate) fn candidates_for_placement(
     core: &Core,
     req: RoleRequest<'_>,
 ) -> Result<PlacementPlan, String> {
-    let routes = routes_for(core, req.project, req.lead_cli);
+    let routes = routes_for_in(core, req.project, req.cwd, req.lead_cli);
     let (role, route) = find_route(&routes, req.role)?;
 
     if let Some(cli) = req.explicit_cli {
@@ -770,7 +939,7 @@ fn candidate_advertisable(
 
 fn advertised_routes(core: &Core, project: &str, cwd: &Path) -> Vec<RoleRoute> {
     let launchers = core.workspaces().chat_launchers();
-    routes_for(core, project, None)
+    routes_for_in(core, project, cwd, None)
         .into_iter()
         .filter_map(|mut route| {
             route
@@ -788,7 +957,7 @@ pub(crate) fn summary_text(core: &Core, project: &str, cwd: &Path) -> Option<Str
     }
     let mut lines = Vec::with_capacity(routes.len() + 1);
     lines.push(
-        "Pass a capability tier (deep, visual, verify, fast) or org focus to agent_spawn (explicit cli/model/effort always override):".to_owned(),
+        "Pass a capability tier (deep, visual, verify, fast, leaf) or org focus to agent_spawn (explicit cli/model/effort always override):".to_owned(),
     );
     for route in routes {
         let chain = route
@@ -977,4 +1146,79 @@ pub(crate) async fn resolve_board_worker(
         .await
         .ok()
         .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::launch::providers::Kind;
+    use crate::server::model_providers::OnHand;
+    use crate::server::ServerCore;
+
+    #[test]
+    fn leaf_tier_aliases_and_light_role_classification() {
+        for role in [
+            "leaf",
+            "sweep",
+            "shard",
+            "research-leaf",
+            "scout",
+            "explore",
+            "read-only",
+            "readonly",
+        ] {
+            assert_eq!(capability_tier(role), Some("leaf"), "role={role}");
+            assert!(is_light_role(Some(role)), "is_light_role({role})");
+        }
+        // Solo deep research stays on frontier deep tier.
+        assert_eq!(capability_tier("research"), Some("deep"));
+    }
+
+    #[test]
+    fn leaf_chain_prefers_local_omlx_then_flash_haiku_then_cheap_api() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core = Core::new(Default::default(), Some(dir.path())).expect("core");
+        let on_hand = vec![
+            OnHand {
+                id: "ollama".to_owned(),
+                kind: Kind::Local,
+                agents: vec!["claude".to_owned()],
+                models: vec!["qwen3:14b".to_owned()],
+            },
+            OnHand {
+                id: "omlx".to_owned(),
+                kind: Kind::Local,
+                agents: vec!["claude".to_owned()],
+                models: vec!["qwen3-coder-30b".to_owned()],
+            },
+            OnHand {
+                id: "deepseek".to_owned(),
+                kind: Kind::Api,
+                agents: vec!["claude".to_owned()],
+                models: vec!["deepseek-chat".to_owned()],
+            },
+        ];
+
+        let chain = leaf_chain_from(&core, dir.path(), &[], &on_hand);
+        let omlx_pos = chain
+            .iter()
+            .position(|c| c.provider.as_deref() == Some("omlx"))
+            .expect("omlx candidate must be present");
+        let ollama_pos = chain
+            .iter()
+            .position(|c| c.provider.as_deref() == Some("ollama"))
+            .expect("other local runner candidate must be present");
+        let haiku_pos = chain
+            .iter()
+            .position(|c| c.cli == "claude" && c.model.as_deref() == Some("haiku"))
+            .expect("claude haiku candidate must be present");
+        let api_pos = chain
+            .iter()
+            .position(|c| c.provider.as_deref() == Some("deepseek"))
+            .expect("cheap API candidate must be present");
+        assert!(
+            omlx_pos < ollama_pos && ollama_pos < haiku_pos && haiku_pos < api_pos,
+            "leaf chain must order local oMLX -> other local -> Flash/Haiku -> cheap API: {chain:?}"
+        );
+    }
 }

@@ -176,7 +176,12 @@ pub(crate) fn held_work(core: &Core, agent_id: &str) -> Option<&'static str> {
         .then_some("has unlanded commits")
 }
 
+const MAX_BATCH_TASKS: usize = 32;
+
 pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
+    if request.params.get("tasks").is_some() {
+        return spawn_batch(core, request).await;
+    }
     let updating_ask = match text_param(&request.params, "ask", 128)? {
         Some(ask) => Some(super::questions::check_open_ask_for_update(core, ask)?),
         None => None,
@@ -207,6 +212,328 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
     Ok(answer)
 }
 
+fn auto_group_id(title: Option<&str>) -> String {
+    let prefix = title
+        .map(|raw| {
+            let mut slug = String::new();
+            let mut last_dash = false;
+            for ch in raw.chars() {
+                if ch.is_ascii_alphanumeric() {
+                    slug.push(ch.to_ascii_lowercase());
+                    last_dash = false;
+                } else if !last_dash && !slug.is_empty() {
+                    slug.push('-');
+                    last_dash = true;
+                }
+                if slug.len() >= 24 {
+                    break;
+                }
+            }
+            slug.trim_end_matches('-').to_owned()
+        })
+        .filter(|slug| !slug.is_empty())
+        .unwrap_or_else(|| "batch".to_owned());
+    let suffix: String = uuid::Uuid::new_v4()
+        .simple()
+        .to_string()
+        .chars()
+        .take(8)
+        .collect();
+    format!("{prefix}-{suffix}")
+}
+
+struct PreparedBatch {
+    children: Vec<HarnessRequest>,
+    group: Option<messages::group::GroupSpec>,
+    auto_grouped: bool,
+    any_reports: bool,
+}
+
+fn prepare_batch_requests(request: &HarnessRequest) -> Result<PreparedBatch, String> {
+    let params = &request.params;
+    if text_param(params, "resume", MAX_SESSION_ID_CHARS)?.is_some() {
+        return Err("tasks cannot be combined with resume".into());
+    }
+    if text_param(params, "mode", 32)? == Some("terminal") {
+        return Err("tasks runs chat workers; leave mode out".into());
+    }
+    if text_param(params, "ask", 128)?.is_some() {
+        return Err("tasks cannot be combined with ask".into());
+    }
+    let items = params
+        .get("tasks")
+        .and_then(Value::as_array)
+        .ok_or("tasks must be a non-empty array of worker specs")?;
+    if items.is_empty() || items.len() > MAX_BATCH_TASKS {
+        return Err(format!(
+            "tasks must contain between 1 and {MAX_BATCH_TASKS} worker specs (got {})",
+            items.len()
+        ));
+    }
+    let shared_prompt = match params.get("prompt") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) if text.trim().is_empty() => None,
+        Some(Value::String(text)) if text.len() <= MAX_PROMPT_BYTES => Some(text.as_str()),
+        Some(Value::String(text)) => {
+            return Err(format!(
+                "shared prompt is {} bytes; it holds at most {MAX_PROMPT_BYTES}",
+                text.len()
+            ));
+        }
+        Some(_) => return Err("prompt must be text".into()),
+    };
+    let batch_title = text_param(params, "title", MAX_TITLE_CHARS * 4)?;
+    let explicit_group = messages::group::parse_group_spec(params)?;
+
+    let shared_defaults = [
+        "role",
+        "cli",
+        "model",
+        "effort",
+        "provider",
+        "host",
+        "checkout",
+        "repo",
+        "project",
+        "readOnly",
+        "report",
+        "task",
+        "work",
+        "uncommitted",
+    ];
+    let item_override_keys = [
+        "role",
+        "cli",
+        "model",
+        "effort",
+        "provider",
+        "host",
+        "checkout",
+        "branch",
+        "repo",
+        "project",
+        "readOnly",
+        "report",
+        "task",
+        "work",
+        "uncommitted",
+    ];
+
+    let mut parsed_items: Vec<(serde_json::Map<String, Value>, bool)> =
+        Vec::with_capacity(items.len());
+    let mut reporting_count = 0usize;
+    for (idx, item) in items.iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            return Err(format!(
+                "tasks[{idx}] must be an object with title and prompt"
+            ));
+        };
+        let title = obj
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| format!("tasks[{idx}].title must be nonempty text"))?;
+        if title.len() > MAX_TITLE_CHARS * 4 {
+            return Err(format!(
+                "tasks[{idx}].title is too long (at most {} chars)",
+                MAX_TITLE_CHARS
+            ));
+        }
+        let item_prompt = obj
+            .get("prompt")
+            .and_then(Value::as_str)
+            .filter(|p| !p.trim().is_empty())
+            .ok_or_else(|| format!("tasks[{idx}].prompt must be nonempty text"))?;
+        let combined_prompt = match shared_prompt {
+            Some(shared) => format!("{shared}\n\n{item_prompt}"),
+            None => item_prompt.to_owned(),
+        };
+        if combined_prompt.len() > MAX_PROMPT_BYTES {
+            return Err(format!(
+                "tasks[{idx}] combined prompt is {} bytes; it holds at most {MAX_PROMPT_BYTES}",
+                combined_prompt.len()
+            ));
+        }
+        let mut merged = serde_json::Map::new();
+        if let Some(root) = params.as_object() {
+            for key in shared_defaults {
+                if let Some(value) = root.get(key) {
+                    if !value.is_null() {
+                        merged.insert(key.to_owned(), value.clone());
+                    }
+                }
+            }
+        }
+        for key in item_override_keys {
+            if let Some(value) = obj.get(key) {
+                if !value.is_null() {
+                    merged.insert(key.to_owned(), value.clone());
+                }
+            }
+        }
+        merged.insert("title".to_owned(), Value::String(title.to_owned()));
+        merged.insert("prompt".to_owned(), Value::String(combined_prompt));
+        let item_reports = match merged.get("report") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => return Err(format!("tasks[{idx}].report must be a boolean")),
+        };
+        if item_reports {
+            reporting_count += 1;
+        }
+        parsed_items.push((merged, item_reports));
+    }
+
+    let (group_spec, auto_grouped) = if let Some(spec) = explicit_group {
+        (Some(spec), false)
+    } else if items.len() >= 2 && reporting_count >= 1 {
+        let mut probe = serde_json::Map::new();
+        let generated_id = auto_group_id(batch_title);
+        probe.insert("group".to_owned(), Value::String(generated_id));
+        if let Some(policy) = params.get("groupPolicy") {
+            if !policy.is_null() {
+                probe.insert("groupPolicy".to_owned(), policy.clone());
+            }
+        }
+        if let Some(timeout) = params.get("groupTimeoutMs") {
+            if !timeout.is_null() {
+                probe.insert("groupTimeoutMs".to_owned(), timeout.clone());
+            }
+        }
+        (
+            messages::group::parse_group_spec(&Value::Object(probe))?,
+            true,
+        )
+    } else {
+        (None, false)
+    };
+
+    let children = parsed_items
+        .into_iter()
+        .map(|(mut merged, item_reports)| {
+            if item_reports {
+                if let Some(spec) = &group_spec {
+                    merged.insert("group".to_owned(), Value::String(spec.id.clone()));
+                    merged.insert(
+                        "groupPolicy".to_owned(),
+                        Value::String(spec.policy.as_str().to_owned()),
+                    );
+                    merged.insert("groupTimeoutMs".to_owned(), Value::from(spec.timeout_ms));
+                }
+            }
+            let mut child = request.clone();
+            child.params = Value::Object(merged);
+            child
+        })
+        .collect();
+
+    Ok(PreparedBatch {
+        children,
+        group: group_spec,
+        auto_grouped,
+        any_reports: reporting_count > 0,
+    })
+}
+
+async fn spawn_batch(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
+    let prepared = prepare_batch_requests(request)?;
+    super::swarm_safety::check_not_frozen(core)?;
+
+    let futs = prepared
+        .children
+        .into_iter()
+        .enumerate()
+        .map(|(idx, child)| {
+            let core = core.clone();
+            async move {
+                let title = child
+                    .params
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let result = spawn_inner(&core, &child).await;
+                (idx, title, result)
+            }
+        });
+    let outcomes = futures_util::future::join_all(futs).await;
+
+    let mut spawned = Vec::new();
+    let mut failed = Vec::new();
+    for (idx, title, result) in outcomes {
+        match result {
+            Ok(val) => spawned.push(val),
+            Err(error) => failed.push(json!({
+                "index": idx,
+                "title": title,
+                "error": error,
+            })),
+        }
+    }
+    if spawned.is_empty() {
+        let reasons = failed
+            .iter()
+            .map(|f| {
+                format!(
+                    "{}: {}",
+                    f.get("title").and_then(Value::as_str).unwrap_or("task"),
+                    f.get("error").and_then(Value::as_str).unwrap_or("failed")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(format!("Batch spawn failed for all tasks: {reasons}"));
+    }
+
+    let queued_count = spawned
+        .iter()
+        .filter(|entry| entry.get("queued").and_then(Value::as_bool) == Some(true))
+        .count();
+    let mut note = format!("Started {} worker(s)", spawned.len());
+    if queued_count > 0 {
+        note.push_str(&format!(
+            " ({queued_count} queued to start automatically as slots open)"
+        ));
+    }
+    if let Some(spec) = &prepared.group {
+        note.push_str(&format!(
+            " under completion barrier group \"{}\" ({}). You will wake once with a single consolidated summary.",
+            spec.id,
+            spec.policy.as_str()
+        ));
+    }
+    if !failed.is_empty() {
+        note.push_str(&format!(" {} task(s) failed to launch.", failed.len()));
+    }
+
+    let mut out = json!({
+        "count": spawned.len(),
+        "autoGrouped": prepared.auto_grouped,
+        "spawned": spawned,
+        "note": note,
+    });
+    if let Some(fields) = out.as_object_mut() {
+        if let Some(spec) = &prepared.group {
+            fields.insert("group".into(), spec.id.clone().into());
+            fields.insert("groupPolicy".into(), spec.policy.as_str().into());
+            fields.insert("groupTimeoutMs".into(), spec.timeout_ms.into());
+        }
+        if !failed.is_empty() {
+            fields.insert("failed".into(), Value::Array(failed));
+        }
+        if prepared.any_reports {
+            let next = if prepared.group.is_some() {
+                "Their consolidated group summary wakes you once all siblings settle, so end your turn once your own work is done rather than waiting, polling, or calling agent_wait."
+            } else {
+                "Their answers wake you, so end your turn once your own work is done rather than waiting, polling or calling agent_wait."
+            };
+            fields.insert("next".into(), next.into());
+        }
+    }
+    Ok(out)
+}
+
 async fn spawn_inner(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
     let prompt = match request.params.get("prompt") {
         Some(Value::String(prompt)) if !prompt.trim().is_empty() && prompt.len() <= MAX_PROMPT_BYTES => {
@@ -221,12 +548,13 @@ async fn spawn_inner(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
         _ => return Err("prompt must be the new agent's task, as nonempty text".into()),
     };
     super::swarm_safety::check_not_frozen(core)?;
-    let _parsed_group = messages::group::parse_group_spec(&request.params)?;
+    let parsed_group = messages::group::parse_group_spec(&request.params)?;
     let resume_early = text_param(&request.params, "resume", MAX_SESSION_ID_CHARS)?;
+    let own = own_checkout(&request.params)?;
+    let read_only = is_read_only_worker(&request.params, own);
     if resume_early.is_none() {
         if let Some(lead_id) = request.agent_id.as_deref() {
-            let own = own_checkout(&request.params)?;
-            check_spawn_depth(core, lead_id, is_read_only_worker(&request.params, own))?;
+            check_spawn_depth(core, lead_id, read_only)?;
         }
     }
     let explicit_task = request.params.get("task").and_then(|value| {
@@ -437,6 +765,7 @@ async fn spawn_inner(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
                             target_repo_has_remote_url: lookup.target_repo_has_remote_url,
                             execution_policy: lookup.execution_policy,
                             org_id: lookup.org_id.as_deref(),
+                            read_only,
                         },
                     ))
                 })
@@ -520,11 +849,13 @@ async fn spawn_inner(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
             let _governor_permit = super::swarm_safety::admit_spawn(
                 core,
                 super::swarm_safety::SpawnTicketRequest {
+                    agent_id: None,
                     lead_id: request.agent_id.clone(),
                     lead_name,
                     project: super::caller::project_of(core, request),
                     title,
                     cli,
+                    read_only: false,
                 },
             )
             .await?;
@@ -575,24 +906,210 @@ async fn spawn_inner(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
         text_param(&request.params, "effort", 32)?.map(|effort| effort.trim().to_owned());
     let explicit_provider =
         text_param(&request.params, "provider", 64)?.map(|id| id.trim().to_owned());
-    let _governor_permit = {
+    let admission = {
         let lead_name = request
             .agent_id
             .as_deref()
             .map(|id| super::names::at_name(&core.names().name_or_id(id)));
         let title = task_title(&request.params)?;
-        super::swarm_safety::admit_spawn(
+        super::swarm_safety::admit_or_queue(
             core,
             super::swarm_safety::SpawnTicketRequest {
+                agent_id: None,
                 lead_id: request.agent_id.clone(),
                 lead_name,
                 project: super::caller::project_of(core, request),
                 title,
                 cli: explicit_cli.clone(),
+                read_only,
             },
-        )
-        .await?
+        )?
     };
+    let _governor_permit = match admission {
+        super::swarm_safety::AdmitOrQueue::Admitted(permit) => permit,
+        super::swarm_safety::AdmitOrQueue::Queued(ticket) => {
+            if saved.is_none() {
+                if let Some(lead_id) = request.agent_id.clone() {
+                    let reports = reports_back(&request.params)?;
+                    let title = task_title(&request.params)?;
+                    let provider_hint = explicit_cli
+                        .clone()
+                        .or_else(|| {
+                            core.chats()
+                                .get(&lead_id)
+                                .map(|chat| chat.provider().to_owned())
+                        })
+                        .unwrap_or_default();
+                    let hired = hire_here(core, &lead_id, &provider_hint, reports, &title)?;
+                    super::swarm_safety::bind_queued_agent(core, &ticket.id, &hired.agent_id);
+                    if reports {
+                        if let Some(spec) = &parsed_group {
+                            messages::group::register_member(
+                                core,
+                                &lead_id,
+                                &hired.agent_id,
+                                &hired.name,
+                                spec,
+                            );
+                        }
+                    }
+                    let shown = super::names::at_name(&hired.name);
+                    let queue_id = ticket.id.clone();
+                    let queue_position = ticket.position;
+                    let queue_reason = ticket.reason.clone();
+                    let agent_id_out = hired.agent_id.clone();
+                    let mut answer = json!({
+                        "name": shown,
+                        "agentId": agent_id_out,
+                        "queued": true,
+                        "queueId": queue_id,
+                        "queuePosition": queue_position,
+                        "reportsBack": reports,
+                        "note": format!(
+                            "{shown} is queued (position {queue_position}: {queue_reason}) and will start automatically as soon as a worker slot opens."
+                        ),
+                    });
+                    if let Some(fields) = answer.as_object_mut() {
+                        if let Some(role) = &role_param {
+                            fields.insert("role".into(), role.clone().into());
+                        }
+                        if let Some(spec) = &parsed_group {
+                            if reports {
+                                fields.insert("group".into(), spec.id.clone().into());
+                                fields.insert("groupPolicy".into(), spec.policy.as_str().into());
+                                fields.insert("groupTimeoutMs".into(), spec.timeout_ms.into());
+                            }
+                        }
+                        if let Some((Some(reason), _)) = &placed_local {
+                            fields.insert("host".into(), "this".into());
+                            fields.insert("placedBecause".into(), reason.clone().into());
+                        }
+                    }
+                    let core_bg = core.clone();
+                    let request_bg = request.clone();
+                    let prompt_bg = prompt.clone();
+                    let role_bg = role_param.clone();
+                    let cli_bg = explicit_cli.clone();
+                    let model_bg = explicit_model.clone();
+                    let effort_bg = explicit_effort.clone();
+                    let provider_bg = explicit_provider.clone();
+                    let lead_bg = lead_id.clone();
+                    let hired_bg = hired.clone();
+                    let grouped = parsed_group.is_some() && reports;
+                    tokio::spawn(async move {
+                        let permit = match ticket.wait().await {
+                            Ok(permit) => permit,
+                            Err(reason) => {
+                                elsewhere::never_started(&core_bg, &hired_bg);
+                                if grouped {
+                                    let _ = messages::group::fail_member(
+                                        &core_bg,
+                                        &hired_bg.agent_id,
+                                        reason.clone(),
+                                        Some(reason),
+                                    )
+                                    .await;
+                                }
+                                return;
+                            }
+                        };
+                        let outcome = start_local_after_permit(
+                            &core_bg,
+                            &request_bg,
+                            prompt_bg,
+                            None,
+                            role_bg,
+                            cli_bg,
+                            model_bg,
+                            effort_bg,
+                            provider_bg,
+                            read_only,
+                            Some(hired_bg.clone()),
+                            None,
+                        )
+                        .await;
+                        drop(permit);
+                        if let Err(err) = outcome {
+                            elsewhere::never_started(&core_bg, &hired_bg);
+                            if grouped {
+                                let _ = messages::group::fail_member(
+                                    &core_bg,
+                                    &hired_bg.agent_id,
+                                    err.clone(),
+                                    Some(err),
+                                )
+                                .await;
+                            } else {
+                                let _ = messages::from_hosts(
+                                    &core_bg,
+                                    lead_bg,
+                                    format!(
+                                        "Queued worker {} failed to start: {err}",
+                                        super::names::at_name(&hired_bg.name)
+                                    ),
+                                )
+                                .await;
+                            }
+                        }
+                    });
+                    return Ok(woken_by_answers(answer, reports));
+                }
+            }
+            ticket.wait().await?
+        }
+    };
+    let placed_reason = placed_local.as_ref().and_then(|(reason, _)| reason.clone());
+    match start_local_after_permit(
+        core,
+        request,
+        prompt,
+        saved,
+        role_param,
+        explicit_cli,
+        explicit_model,
+        explicit_effort,
+        explicit_provider,
+        read_only,
+        None,
+        placed_reason,
+    )
+    .await?
+    {
+        LocalStartOutcome::Ready(answer) => Ok(answer),
+        LocalStartOutcome::AlreadyOpen {
+            saved,
+            agent_id,
+            name,
+            prompt,
+        } => send_to_open(core, request, &saved, &agent_id, name.as_deref(), prompt).await,
+    }
+}
+
+enum LocalStartOutcome {
+    Ready(Value),
+    AlreadyOpen {
+        saved: Saved,
+        agent_id: String,
+        name: Option<String>,
+        prompt: String,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_local_after_permit(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+    prompt: String,
+    saved: Option<Saved>,
+    role_param: Option<String>,
+    explicit_cli: Option<String>,
+    explicit_model: Option<String>,
+    explicit_effort: Option<String>,
+    explicit_provider: Option<String>,
+    read_only: bool,
+    pre_hired: Option<Hired>,
+    placed_reason: Option<String>,
+) -> Result<LocalStartOutcome, String> {
     if saved.is_none() {
         let book = core.workspaces().accounts().unwrap_or_default();
         if let (Some(role), None) = (&role_param, &explicit_cli) {
@@ -646,8 +1163,22 @@ async fn spawn_inner(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
         }
         _ => None,
     };
-    let (hired, freshen_provider) = match (&saved, &request.agent_id) {
-        (None, Some(lead)) => {
+    let (hired, freshen_provider) = match (&saved, &request.agent_id, pre_hired) {
+        (None, Some(lead), Some(existing)) => {
+            let provider = explicit_cli
+                .clone()
+                .or_else(|| resolved_role.as_ref().map(|role| role.cli.clone()))
+                .or_else(|| {
+                    core.chats()
+                        .get(lead)
+                        .map(|chat| chat.provider().to_owned())
+                })
+                .unwrap_or_default();
+            let needs_freshen =
+                (resolved_role.is_none() || explicit_cli.is_some()).then_some(provider);
+            (Some(existing), needs_freshen)
+        }
+        (None, Some(lead), None) => {
             let provider = explicit_cli
                 .clone()
                 .or_else(|| resolved_role.as_ref().map(|role| role.cli.clone()))
@@ -721,13 +1252,22 @@ async fn spawn_inner(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
         clippy::unreachable,
         reason = "start answers AlreadyOpen only for a session it was asked to resume"
     )]
-    let started = match (opened, &saved) {
-        (Opened::New(started), _) => *started,
+    let started = match (opened, saved) {
+        (Opened::New(started), saved) => (*started, saved),
         (Opened::AlreadyOpen(agent_id, name), Some(saved)) => {
-            return send_to_open(core, request, saved, &agent_id, name.as_deref(), prompt).await
+            return Ok(LocalStartOutcome::AlreadyOpen {
+                saved,
+                agent_id,
+                name,
+                prompt,
+            });
         }
         (Opened::AlreadyOpen(..), None) => unreachable!("only a resumed session is already open"),
     };
+    let (started, saved) = started;
+    if read_only {
+        super::swarm_safety::mark_read_only(core, &started.agent_id);
+    }
     let reports = started.reports;
     let shown = super::names::at_name(&started.name);
     let starting = match &saved {
@@ -787,7 +1327,11 @@ async fn spawn_inner(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
     .await;
     let mut answer = match (&saved, &request.agent_id) {
         (None, Some(lead)) => {
-            let answer = with_overlap(core, lead, &started.agent_id, &prompt, answer).await;
+            let answer = if read_only {
+                answer
+            } else {
+                with_overlap(core, lead, &started.agent_id, &prompt, answer).await
+            };
             with_team(core, lead, &started.agent_id, answer)
         }
         _ => answer,
@@ -807,14 +1351,14 @@ async fn spawn_inner(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
             fields.insert("groupPolicy".into(), spec.policy.as_str().into());
             fields.insert("groupTimeoutMs".into(), spec.timeout_ms.into());
         }
-        if let Some((Some(reason), _)) = &placed_local {
+        if let Some(reason) = placed_reason {
             fields.insert("host".into(), "this".into());
-            fields.insert("placedBecause".into(), reason.clone().into());
+            fields.insert("placedBecause".into(), reason.into());
         }
     }
     let core = core.clone();
     tokio::spawn(async move { hand_task(&core, started, prompt, dynamic_tail).await });
-    Ok(woken_by_answers(answer, reports))
+    Ok(LocalStartOutcome::Ready(woken_by_answers(answer, reports)))
 }
 
 /// Reserves the worker's name before slow setup so it appears on the lead's row immediately.
@@ -2168,5 +2712,70 @@ mod tests {
                 .worker_permission_mode(&safe_lead, "antigravity"),
             PermissionMode::WorkspaceWrite
         );
+    }
+
+    #[test]
+    fn batch_spawn_prepares_shared_context_and_auto_groups_two_or_more_workers() {
+        let req = HarnessRequest {
+            method: "agent.spawn".to_owned(),
+            params: json!({
+                "title": "Codebase sweep",
+                "prompt": "Shared context: check error paths.",
+                "role": "leaf",
+                "tasks": [
+                    { "title": "Core audit", "prompt": "Inspect crates/sikemux-core" },
+                    { "title": "Host audit", "prompt": "Inspect crates/sikemux-host", "role": "verify" }
+                ]
+            }),
+            project: "/tmp/proj".to_owned(),
+            agent_id: Some("chief-1".to_owned()),
+            id: "req-1".to_owned(),
+        };
+        let prepared = prepare_batch_requests(&req).expect("valid batch");
+        assert!(prepared.auto_grouped);
+        assert!(prepared.any_reports);
+        let group = prepared.group.expect("auto group must attach for 2+ tasks");
+        assert!(group.id.starts_with("codebase-sweep-"), "{}", group.id);
+        assert_eq!(prepared.children.len(), 2);
+
+        let first = &prepared.children[0].params;
+        assert_eq!(first["role"], "leaf");
+        assert_eq!(first["group"], group.id);
+        assert_eq!(
+            first["prompt"],
+            "Shared context: check error paths.\n\nInspect crates/sikemux-core"
+        );
+
+        let second = &prepared.children[1].params;
+        assert_eq!(second["role"], "verify");
+        assert_eq!(second["group"], group.id);
+
+        // Single-task batch does not auto-create an unnecessary barrier.
+        let single_req = HarnessRequest {
+            params: json!({
+                "tasks": [{ "title": "Solo", "prompt": "Check one file" }]
+            }),
+            ..req.clone()
+        };
+        let single = prepare_batch_requests(&single_req).expect("single batch");
+        assert!(!single.auto_grouped);
+        assert!(single.group.is_none());
+
+        // Atomic validation rejects invalid task before any worker starts.
+        let bad_req = HarnessRequest {
+            params: json!({
+                "tasks": [
+                    { "title": "Good", "prompt": "ok" },
+                    { "title": "Missing prompt", "prompt": "   " }
+                ]
+            }),
+            ..req
+        };
+        assert!(prepare_batch_requests(&bad_req).is_err());
+
+        // Read-only classification includes `leaf` and explicit `readOnly: true`, but never `checkout: "own"`.
+        assert!(is_read_only_worker(&json!({ "role": "leaf" }), false));
+        assert!(is_read_only_worker(&json!({ "readOnly": true }), false));
+        assert!(!is_read_only_worker(&json!({ "role": "leaf" }), true));
     }
 }

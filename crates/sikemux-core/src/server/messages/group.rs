@@ -535,6 +535,79 @@ pub(crate) fn close_member_and_notify(core: &Core, worker_id: &str) {
     }
 }
 
+/// Removes a member that never actually started (e.g. synchronous spawn handoff error) so it
+/// does not leave a phantom active slot in the barrier. Disarms empty barriers and flushes if
+/// every remaining sibling has already settled.
+pub(crate) fn unregister_member_and_notify(core: &Core, worker_id: &str) {
+    let mut ready = None;
+    core.harness().mailbox.change(|state| {
+        let Some(barrier) = state
+            .group_barriers
+            .values_mut()
+            .find(|b| !b.disarmed && b.members.iter().any(|m| m.agent_id == worker_id))
+        else {
+            return;
+        };
+        barrier.members.retain(|m| m.agent_id != worker_id);
+        if barrier.members.is_empty() {
+            barrier.disarmed = true;
+        } else if barrier.all_settled() {
+            barrier.disarmed = true;
+            ready = Some(barrier.clone());
+        }
+    });
+    let Some(barrier) = ready else {
+        return;
+    };
+    if let (Some(arc), Ok(handle)) = (core.arc(), tokio::runtime::Handle::try_current()) {
+        let worker = worker_id.to_owned();
+        handle.spawn(async move {
+            deliver_group_digest(&arc, &barrier, DigestKind::Settled, Some(&worker)).await;
+        });
+    } else {
+        core.harness().mailbox.change(|state| {
+            let key = GroupBarrier::key(&barrier.lead_id, &barrier.group_id);
+            if let Some(existing) = state.group_barriers.get_mut(&key) {
+                existing.disarmed = false;
+            }
+        });
+    }
+}
+
+/// Classifies failure reports forwarded from a remote peer worker via `from_host`.
+pub(crate) fn remote_report_failure_reason(text: &str) -> Option<String> {
+    let first_line = text.lines().next().unwrap_or("").trim();
+    if let Some(rest) = first_line.strip_prefix("Its turn failed:") {
+        let trimmed = rest.trim();
+        return Some(if trimmed.is_empty() {
+            "turn failed".to_owned()
+        } else {
+            trimmed.to_owned()
+        });
+    }
+    if first_line.starts_with("Its turn failed")
+        || first_line.starts_with("Its turn was cut off")
+        || first_line.starts_with("Stopped running")
+    {
+        return Some(first_line.to_owned());
+    }
+    None
+}
+
+/// Strips the boilerplate report header added by a remote worker so group digests show the answer.
+pub(crate) fn clean_remote_report_summary(text: &str) -> String {
+    let trimmed = text.trim();
+    let stripped = trimmed
+        .strip_prefix("Finished its turn and wrote:\n\n")
+        .or_else(|| trimmed.strip_prefix("Finished its turn and wrote:\n"))
+        .unwrap_or(trimmed);
+    if stripped.is_empty() {
+        "finished with no output".to_owned()
+    } else {
+        stripped.to_owned()
+    }
+}
+
 /// Sweeps armed group barriers during `settle()`: marks any gone/closed active members `Closed`,
 /// flushes settled or timed-out barriers, and returns the soonest remaining deadline.
 pub(super) fn sweep_barriers(

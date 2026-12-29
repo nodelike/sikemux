@@ -261,7 +261,13 @@ fn hosts_untold(core: &Core, chief: &str) -> Option<ChatContext> {
             parts.push(format!("clis:{clis}"));
         }
         if let Some(hint) = status.pressure_hint() {
-            parts.push(format!("pressure:{hint}"));
+            let qualified =
+                if status.pressure.disk > super::super::hosts::machine::PressureLevel::None {
+                    format!("{hint} [disk applies to builds/own checkouts; shared read-only ok]")
+                } else {
+                    hint
+                };
+            parts.push(format!("pressure:{qualified}"));
         }
         if status.protocol_gen != PROTOCOL_GEN {
             parts.push(format!("update-peer:gen{}", status.protocol_gen));

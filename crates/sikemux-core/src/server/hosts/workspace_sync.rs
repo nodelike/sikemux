@@ -667,6 +667,7 @@ pub(crate) fn checkout_workspace(
             base_manifest: Some(worker_manifest),
             remote_only: false,
             repo_alias: None,
+            read_only: false,
         }),
         cwd,
     ))
@@ -1366,6 +1367,7 @@ mod tests {
             base_manifest: Some(base_manifest_path),
             remote_only: false,
             repo_alias: None,
+            read_only: false,
         };
         let delta_archive = scratch.path().join("delta.wszst");
         let built = build_delta(&tree, &delta_archive)

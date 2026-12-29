@@ -2152,3 +2152,31 @@ fn mixed_multi_repo_uncloned_target_routes_to_warm_peer_or_shed_autoclone() {
     assert_eq!(to_shed.key, "shed-cold");
     assert!(to_shed.placed_because.contains("org shed auto-clone"));
 }
+
+#[test]
+fn read_only_worker_is_exempt_from_disk_pressure_rejection() {
+    let mut low_disk = host_status("darwin", 12, 32, 0, &[("claude", 100)], &[]);
+    low_disk.disk_free = 2 * GIB;
+    low_disk.pressure.disk = PressureLevel::Severe;
+
+    let build_req = Requirements::default();
+    assert!(
+        host_constraint_reason(&low_disk, &build_req)
+            .is_some_and(|why| why.contains("disk pressure severe")),
+        "write/build workers must still respect severe disk pressure"
+    );
+
+    let ro_req = Requirements {
+        read_only: true,
+        ..Requirements::default()
+    };
+    assert_eq!(
+        host_constraint_reason(&low_disk, &ro_req),
+        None,
+        "read-only shared workers must be exempt from disk pressure gates"
+    );
+
+    // Severe memory pressure still blocks read-only workers too.
+    low_disk.pressure.memory = PressureLevel::Severe;
+    assert!(host_constraint_reason(&low_disk, &ro_req).is_some());
+}

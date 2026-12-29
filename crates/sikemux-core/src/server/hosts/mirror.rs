@@ -737,6 +737,7 @@ mod tests {
             base_manifest: None,
             remote_only: false,
             repo_alias: None,
+            read_only: false,
         });
 
         prune_mirrors_on_startup(&core);

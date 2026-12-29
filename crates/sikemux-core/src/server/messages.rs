@@ -1387,10 +1387,32 @@ pub(crate) async fn from_host(
         group: None,
         coalesce: None,
     };
+    let landed_ref = landed.as_ref().map(|(branch, count)| {
+        format!(
+            "{branch} ({count} commit{})",
+            if *count == 1 { "" } else { "s" }
+        )
+    });
     if let Some((branch, count)) = landed {
         letter.text.push_str(&format!(
             "\n\nIts commits came back to the branch {branch} in your checkout: {count} on top of the commit you started it from, the first holding your uncommitted changes as they were then. Merge what you want of them."
         ));
+    }
+    if letter.kind == MessageKind::Report
+        && carried.question.is_none()
+        && group::is_in_active_group(core, &letter.from_id)
+        && !super::questions::asks_in(&letter.text)
+    {
+        if let Some(reason) = group::remote_report_failure_reason(&letter.text) {
+            if group::fail_member(core, &letter.from_id, reason, Some(letter.text.clone())).await {
+                return Ok(json!({ "delivery": "grouped" }));
+            }
+        } else {
+            let summary = group::clean_remote_report_summary(&letter.text);
+            if group::complete_member(core, &letter.from_id, summary, landed_ref).await {
+                return Ok(json!({ "delivery": "grouped" }));
+            }
+        }
     }
     if let Some(Answering { id, .. }) = &carried.question {
         let asked = core
