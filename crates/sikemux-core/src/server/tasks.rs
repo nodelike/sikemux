@@ -51,7 +51,7 @@ mod writing;
 
 pub(crate) use test_results::module_tests;
 use test_results::*;
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) use trust::validate_loopback_ports_with_own_ports;
 use trust::*;
 pub(crate) use trust::{
