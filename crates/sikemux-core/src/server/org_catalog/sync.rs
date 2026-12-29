@@ -477,15 +477,10 @@ pub(crate) fn pending_server_moves_for_org(
         .collect()
 }
 
-/// View-only pending server-move hint for a single `OrgProjectLink`, set only while `Revoked`.
-pub(crate) fn pending_server_move_for_link(
-    core: &Core,
-    link: &OrgProjectLink,
+/// Collapses a slice of pending dedicated-server moves into a single view summary.
+pub(crate) fn summarize_pending_server_moves(
+    moves: &[PendingOrgServerMove],
 ) -> Option<PendingOrgServerMove> {
-    if link.org_sync_state != OrgSyncState::Revoked {
-        return None;
-    }
-    let moves = pending_server_moves_for_org(core, &link.org_id);
     if moves.is_empty() {
         return None;
     }
@@ -499,6 +494,58 @@ pub(crate) fn pending_server_move_for_link(
         server_name,
         pending_approval,
     })
+}
+
+/// View-only pending server-move hint for a single `OrgProjectLink`, set only while `Revoked`.
+pub(crate) fn pending_server_move_for_link(
+    core: &Core,
+    link: &OrgProjectLink,
+) -> Option<PendingOrgServerMove> {
+    if link.org_sync_state != OrgSyncState::Revoked {
+        return None;
+    }
+    let moves = pending_server_moves_for_org(core, &link.org_id);
+    summarize_pending_server_moves(&moves)
+}
+
+/// Returns a Space's display name only when it is a dedicated org Space (`space-org-*`) and not
+/// the generic default `"Work"` Space that `org_spaces::link` binds for single-org users.
+fn usable_org_space_name(space: &sikemux_view::workspace::SpaceInfo) -> Option<&str> {
+    if !space.id.starts_with("space-org-") {
+        return None;
+    }
+    let name = space.name.trim();
+    if name.is_empty() || name.eq_ignore_ascii_case("Work") {
+        return None;
+    }
+    Some(name)
+}
+
+/// Decides whether `sync_all` should refresh org membership on `server` before taking `run_lock`.
+/// Skips unsigned or disconnected (`Removed` / `AuthExpired`) servers, and on background wakes
+/// (`use_etag == true`) skips personal empty-org Sikemux Cloud accounts whose policy is already
+/// reachable so unrelated background wakes do not repeatedly poll Cloud.
+fn should_refresh_server_orgs_on_sync(
+    server: &crate::server::registry::ServerContext,
+    use_etag: bool,
+) -> bool {
+    if server.remote.owner().is_none() {
+        return false;
+    }
+    let (reach, _) = server.effective_reach();
+    if matches!(reach, ServerReach::Removed | ServerReach::AuthExpired) {
+        return false;
+    }
+    if !server.account.orgs_policy_reachable() {
+        return true;
+    }
+    if use_etag && server.is_cloud() {
+        return false;
+    }
+    server
+        .account
+        .shown()
+        .is_none_or(|account| account.orgs.is_empty())
 }
 
 /// True while at least one workspace project is `Revoked` and waiting on delayed org membership on
@@ -3120,12 +3167,13 @@ fn reconcile_single_org_in_workspace(
         .map(|org| (org.id, org.name))
         .collect();
     for space in core.workspaces().spaces() {
-        let Some(org_id) = space.org_id else {
+        let Some(org_id) = space.org_id.as_deref() else {
             continue;
         };
-        let name = space.name.trim();
-        if !name.is_empty() {
-            org_names.entry(org_id).or_insert_with(|| name.to_owned());
+        if let Some(name) = usable_org_space_name(&space) {
+            org_names
+                .entry(org_id.to_owned())
+                .or_insert_with(|| name.to_owned());
         }
     }
     let stub_inputs = StubCheckInputs::collect(core);
@@ -3588,27 +3636,33 @@ pub(crate) async fn sync_all(
     only_org: Option<&str>,
     use_etag: bool,
 ) -> CoreResult<OrgCatalogSyncResult> {
-    let _guard = core.org_catalog_sync().run_lock.lock().await;
-    let mut summary = OrgCatalogSyncResult::default();
+    let mut pre_refresh_unread = 0usize;
     if only_org.is_none() {
-        // Refresh signed-in servers whose org list is empty or previously unreachable so members
-        // added after signing into a new self-hosted server pick up their orgs automatically.
-        for server in core.servers().list() {
-            if server.remote.owner().is_none() {
-                continue;
-            }
-            let empty_orgs = server
-                .account
-                .shown()
-                .is_none_or(|account| account.orgs.is_empty());
-            if empty_orgs || !server.account.orgs_policy_reachable() {
-                super::super::account::refresh_orgs_on(core, &server).await;
-                if !server.account.orgs_policy_reachable() {
-                    summary.unread += 1;
-                }
-            }
+        // Refresh eligible signed-in servers concurrently BEFORE taking `run_lock` so slow or
+        // offline servers never stall interactive catalog RPCs (`clone_repo`, `scan_and_link`,
+        // `connect_project`, `keep_local_inner`, `reconcile_cached_local`).
+        let targets: Vec<_> = core
+            .servers()
+            .list()
+            .into_iter()
+            .filter(|server| should_refresh_server_orgs_on_sync(server, use_etag))
+            .collect();
+        if !targets.is_empty() {
+            let unread_flags =
+                futures_util::future::join_all(targets.into_iter().map(|server| async move {
+                    super::super::account::refresh_orgs_on(core, &server).await;
+                    usize::from(!server.account.orgs_policy_reachable())
+                }))
+                .await;
+            pre_refresh_unread = unread_flags.into_iter().sum();
         }
     }
+
+    let _guard = core.org_catalog_sync().run_lock.lock().await;
+    let mut summary = OrgCatalogSyncResult {
+        unread: pre_refresh_unread,
+        ..OrgCatalogSyncResult::default()
+    };
 
     let shown_orgs = core.servers().shown_orgs();
     let target_orgs: Vec<String> = match only_org.map(str::trim).filter(|s| !s.is_empty()) {
@@ -3644,8 +3698,10 @@ pub(crate) async fn sync_all(
             super::requests::settle_removed_org_project_request_asks(core, &active_set);
             let workspaces = core.workspaces();
             let org_revoked = workspaces.mutate_projects(|projects, spaces, _| {
-                // Preserve org display names from org-linked Spaces before whole-org revocation
-                // so 0-repo projects can still match and auto-rebind after delayed membership.
+                // Preserve org display names before whole-org revocation so 0-repo projects can
+                // still match and auto-rebind after delayed membership. Prefer the authoritative
+                // org name; only fall back to a dedicated non-"Work" org Space when the org is no
+                // longer in `active_set`.
                 for project in projects.iter_mut() {
                     let Some(link) = project.org_project.as_mut() else {
                         continue;
@@ -3653,16 +3709,28 @@ pub(crate) async fn sync_all(
                     if link.org_name.is_some() {
                         continue;
                     }
-                    if let Some(space) = spaces.iter().find(|space| {
+                    if let Some(name) = shares::org_name(core, &link.org_id) {
+                        let trimmed = name.trim();
+                        if !trimmed.is_empty() {
+                            link.org_name = Some(trimmed.to_owned());
+                            continue;
+                        }
+                    }
+                    if active_set
+                        .iter()
+                        .any(|active| org_ids_match(active, &link.org_id))
+                    {
+                        continue;
+                    }
+                    if let Some(name) = spaces.iter().find_map(|space| {
                         space
                             .org_id
                             .as_deref()
                             .is_some_and(|oid| org_ids_match(oid, &link.org_id))
+                            .then(|| usable_org_space_name(space))
+                            .flatten()
                     }) {
-                        let name = space.name.trim();
-                        if !name.is_empty() {
-                            link.org_name = Some(name.to_owned());
-                        }
+                        link.org_name = Some(name.to_owned());
                     }
                 }
                 Ok(revoke_removed_orgs_detailed(
@@ -7708,11 +7776,12 @@ mod tests {
             }],
         });
 
+        let swishx_space_id = format!("space-org-{cloud_org}");
         set_spaces(
             &core,
             SpacesParams {
                 spaces: vec![SpaceInfo {
-                    id: "space-swishx".into(),
+                    id: swishx_space_id.clone(),
                     name: "SwishX".into(),
                     icon: "building".into(),
                     browser_profile: None,
@@ -7758,7 +7827,7 @@ mod tests {
             .mutate_projects(|projects, _, _| {
                 if let Some(p) = projects.iter_mut().find(|p| p.id == columbus.id) {
                     p.name = "Columbus".into();
-                    p.space = Some("space-swishx".into());
+                    p.space = Some(swishx_space_id.clone());
                     p.identity = Some(org_project_identity(cloud_org, "op-cloud-columbus"));
                     let mut link = build_org_link(cloud_org, &cloud_columbus, 1_000);
                     link.org_name = Some("SwishX".into());
@@ -7782,7 +7851,7 @@ mod tests {
                 }
                 if let Some(p) = projects.iter_mut().find(|p| p.id == ops.id) {
                     p.name = "Ops Playbook".into();
-                    p.space = Some("space-swishx".into());
+                    p.space = Some(swishx_space_id.clone());
                     p.identity = Some(org_project_identity(cloud_org, "op-cloud-ops"));
                     // Leave `org_name: None` intentionally to verify whole-org revocation
                     // preserves the Space display name for delayed 0-repo cross-org rebinding.
@@ -8027,7 +8096,7 @@ mod tests {
             assert_eq!(link.org_name.as_deref(), Some("SwishX"));
             assert!(link.pending_server_move.is_none());
             assert!(p.permission_policy.is_none());
-            assert_eq!(p.space.as_deref(), Some("space-swishx"));
+            assert_eq!(p.space.as_deref(), Some(swishx_space_id.as_str()));
 
             assert!(
                 yolo_policy::org_project_clamp_reason(&core, Some(proj_id), proj_path).is_none()
@@ -8057,7 +8126,7 @@ mod tests {
             .filter(|s| s.org_id.as_deref() == Some(ee_org.as_str()))
             .collect();
         assert_eq!(org_spaces.len(), 1);
-        assert_eq!(org_spaces[0].id, "space-swishx");
+        assert_eq!(org_spaces[0].id, swishx_space_id);
     }
 
     #[tokio::test]
@@ -8371,6 +8440,744 @@ mod tests {
         assert!(
             msg.contains("approve your host") && msg.contains("SwishX"),
             "unexpected approval reason: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn work_and_custom_spaces_are_never_backfilled_as_org_name_or_false_rebound() {
+        use crate::server::registry::ServerEntry;
+        use crate::server::workspace::{
+            add_project, set_spaces, AddProjectParams, AddProjectParamsExt,
+        };
+        use crate::server::yolo_policy;
+        use sikemux_view::device::{AccountInfo, AccountOrg};
+        use sikemux_view::workspace::SpaceInfo;
+        use sikemux_wire::protocol::PermissionMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let work_proj_dir = dir.path().join("work-ops");
+        let custom_proj_dir = dir.path().join("custom-ops");
+        let active_proj_dir = dir.path().join("active-ops");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&work_proj_dir).unwrap();
+        std::fs::create_dir_all(&custom_proj_dir).unwrap();
+        std::fs::create_dir_all(&active_proj_dir).unwrap();
+
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+        let removed_work_org = "org-cloud-work-only";
+        let removed_custom_org = "org-cloud-custom-space";
+        let active_org = "org-cloud-still-active";
+        let cloud = core.servers().primary();
+        // Only `active_org` remains active on Cloud; the other two orgs were removed.
+        cloud.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: vec![AccountOrg {
+                id: active_org.into(),
+                name: "Authoritative Corp".into(),
+                role: OrgRole::Member,
+                active: true,
+                preview: false,
+                hidden: false,
+                logo: None,
+            }],
+        });
+
+        set_spaces(
+            &core,
+            SpacesParams {
+                spaces: vec![
+                    SpaceInfo {
+                        id: "work".into(),
+                        name: "Work".into(),
+                        icon: "briefcase".into(),
+                        browser_profile: None,
+                        org_id: Some(removed_work_org.into()),
+                        chief: None,
+                        overlap_spaces: Vec::new(),
+                    },
+                    SpaceInfo {
+                        id: "custom-space".into(),
+                        name: "SwishX".into(),
+                        icon: "folder".into(),
+                        browser_profile: None,
+                        org_id: Some(removed_custom_org.into()),
+                        chief: None,
+                        overlap_spaces: Vec::new(),
+                    },
+                    SpaceInfo {
+                        id: format!("space-org-{active_org}"),
+                        name: "Work".into(),
+                        icon: "building".into(),
+                        browser_profile: None,
+                        org_id: Some(active_org.into()),
+                        chief: None,
+                        overlap_spaces: Vec::new(),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        let work_proj = add_project(&core, AddProjectParams::at(work_proj_dir.clone()))
+            .await
+            .unwrap();
+        let custom_proj = add_project(&core, AddProjectParams::at(custom_proj_dir.clone()))
+            .await
+            .unwrap();
+        let active_proj = add_project(&core, AddProjectParams::at(active_proj_dir.clone()))
+            .await
+            .unwrap();
+
+        let c_work = catalog_project(
+            "op-work-0",
+            "ops-runbook",
+            "Ops Runbook",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![],
+        );
+        let c_custom = catalog_project(
+            "op-custom-0",
+            "custom-runbook",
+            "Custom Runbook",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![],
+        );
+        let c_active = catalog_project(
+            "op-active-0",
+            "active-runbook",
+            "Active Runbook",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![],
+        );
+
+        core.workspaces()
+            .mutate_projects(|projects, _, _| {
+                if let Some(p) = projects.iter_mut().find(|p| p.id == work_proj.id) {
+                    p.name = "Ops Runbook".into();
+                    p.space = Some("work".into());
+                    p.org_project = Some(build_org_link(removed_work_org, &c_work, 1_000));
+                }
+                if let Some(p) = projects.iter_mut().find(|p| p.id == custom_proj.id) {
+                    p.name = "Custom Runbook".into();
+                    p.space = Some("custom-space".into());
+                    p.org_project = Some(build_org_link(removed_custom_org, &c_custom, 1_000));
+                }
+                if let Some(p) = projects.iter_mut().find(|p| p.id == active_proj.id) {
+                    p.name = "Active Runbook".into();
+                    p.space = Some(format!("space-org-{active_org}"));
+                    p.org_project = Some(build_org_link(active_org, &c_active, 1_000));
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        // Trigger whole-org revocation pass via sync_all (no network since `active_org` has no
+        // signed-in owner on Cloud; only the revocation pass runs before catalog fetch fails).
+        let _ = sync_all(&core, None, false).await;
+
+        let work_after_revoke = core
+            .workspaces()
+            .project_by_path_or_id(&work_proj.id)
+            .unwrap();
+        let custom_after_revoke = core
+            .workspaces()
+            .project_by_path_or_id(&custom_proj.id)
+            .unwrap();
+        let active_after_revoke = core
+            .workspaces()
+            .project_by_path_or_id(&active_proj.id)
+            .unwrap();
+
+        // Default "Work" Space and non-`space-org-*` custom Space MUST NOT be backfilled.
+        assert_eq!(
+            work_after_revoke
+                .org_project
+                .as_ref()
+                .unwrap()
+                .org_sync_state,
+            OrgSyncState::Revoked
+        );
+        assert_eq!(
+            work_after_revoke.org_project.as_ref().unwrap().org_name,
+            None
+        );
+        assert_eq!(
+            custom_after_revoke
+                .org_project
+                .as_ref()
+                .unwrap()
+                .org_sync_state,
+            OrgSyncState::Revoked
+        );
+        assert_eq!(
+            custom_after_revoke.org_project.as_ref().unwrap().org_name,
+            None
+        );
+        // Authoritative `shares::org_name` wins over a Space named "Work".
+        assert_eq!(
+            active_after_revoke
+                .org_project
+                .as_ref()
+                .unwrap()
+                .org_name
+                .as_deref(),
+            Some("Authoritative Corp")
+        );
+
+        // Now join unrelated dedicated-server orgs literally named "Work" and "SwishX" with
+        // matching 0-repo slugs -> neither revoked project may falsely cross-org rebind!
+        let mut ee_entry =
+            ServerEntry::from_origin("https://sikemux.unrelated.example", None, None, false)
+                .unwrap();
+        ee_entry.server_name = "Unrelated".into();
+        let ee = core.servers().add_or_update(ee_entry, false).unwrap();
+        let ee_work_org = ee.canonical_org_id("org-ee-work");
+        let ee_swishx_org = ee.canonical_org_id("org-ee-swishx");
+        ee.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: vec![
+                AccountOrg {
+                    id: "org-ee-work".into(),
+                    name: "Work".into(),
+                    role: OrgRole::Member,
+                    active: true,
+                    preview: false,
+                    hidden: false,
+                    logo: None,
+                },
+                AccountOrg {
+                    id: "org-ee-swishx".into(),
+                    name: "SwishX".into(),
+                    role: OrgRole::Member,
+                    active: true,
+                    preview: false,
+                    hidden: false,
+                    logo: None,
+                },
+            ],
+        });
+
+        let mut work_cat = catalog_response(
+            1,
+            vec![catalog_project(
+                "op-ee-work-0",
+                "ops-runbook",
+                "Ops Runbook",
+                OrgProjectStatus::Active,
+                ProjectRole::Contributor,
+                ProjectAccessSource::Direct,
+                vec![],
+            )],
+        );
+        work_cat.org_id = ee_work_org.clone();
+        core.org_catalog_sync()
+            .store_cached(ee_work_org.clone(), work_cat, None, 2_000);
+
+        let mut swishx_cat = catalog_response(
+            1,
+            vec![catalog_project(
+                "op-ee-custom-0",
+                "custom-runbook",
+                "Custom Runbook",
+                OrgProjectStatus::Active,
+                ProjectRole::Contributor,
+                ProjectAccessSource::Direct,
+                vec![],
+            )],
+        );
+        swishx_cat.org_id = ee_swishx_org.clone();
+        core.org_catalog_sync()
+            .store_cached(ee_swishx_org.clone(), swishx_cat, None, 2_000);
+
+        reconcile_cached_local(&core, None).await.unwrap();
+
+        for (proj_id, proj_path, expected_old_org) in [
+            (&work_proj.id, &work_proj.path, removed_work_org),
+            (&custom_proj.id, &custom_proj.path, removed_custom_org),
+        ] {
+            let p = core.workspaces().project_by_path_or_id(proj_id).unwrap();
+            let link = p.org_project.as_ref().unwrap();
+            assert_eq!(link.org_id, expected_old_org);
+            assert_eq!(link.org_sync_state, OrgSyncState::Revoked);
+            let (mode, _) = yolo_policy::enforce_launch_for_project(
+                &core,
+                Some(proj_id),
+                proj_path,
+                PermissionMode::Bypass,
+                "claude",
+            );
+            assert_eq!(mode, PermissionMode::WorkspaceWrite);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_all_refreshes_orgs_outside_run_lock_and_filters_cloud_and_disconnected_servers() {
+        use crate::server::registry::ServerEntry;
+        use sikemux_view::device::{AccountInfo, AccountOrg};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+
+        // 1. Unit matrix for `should_refresh_server_orgs_on_sync`.
+        let cloud = core.servers().primary();
+        assert!(!should_refresh_server_orgs_on_sync(&cloud, true));
+        assert!(!should_refresh_server_orgs_on_sync(&cloud, false));
+
+        cloud.remote.stand_in(
+            iroh::SecretKey::from_bytes(&[1u8; 32]),
+            Some("user-1"),
+            Vec::new(),
+        );
+        cloud.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: Vec::new(),
+        });
+        cloud.account.set_orgs_policy_reachable(true);
+        // Background wakes skip reachable empty-org Cloud; explicit foreground wakes refresh it.
+        assert!(!should_refresh_server_orgs_on_sync(&cloud, true));
+        assert!(should_refresh_server_orgs_on_sync(&cloud, false));
+        // Unreachable Cloud is refreshed even on background wakes.
+        cloud.account.set_orgs_policy_reachable(false);
+        assert!(should_refresh_server_orgs_on_sync(&cloud, true));
+        cloud.account.set_orgs_policy_reachable(true);
+
+        // Mock HTTP server for the empty-org dedicated server (parks request on a barrier so we
+        // can prove `run_lock` is NOT held while `refresh_orgs_on` is awaiting HTTP).
+        let ee_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ee_addr = ee_listener.local_addr().unwrap();
+        let ee_origin = format!("http://{ee_addr}");
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let ee_hits = Arc::new(AtomicUsize::new(0));
+        let ee_hits_srv = Arc::clone(&ee_hits);
+        let ee_server_task = tokio::spawn(async move {
+            let (mut sock, _) = ee_listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            ee_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = entered_tx.send(());
+            let _ = release_rx.await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+        });
+
+        // Second mock server shared by Cloud and disconnected dedicated servers: MUST receive 0 hits.
+        let skipped_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let skipped_addr = skipped_listener.local_addr().unwrap();
+        let skipped_origin = format!("http://{skipped_addr}");
+        let skipped_hits = Arc::new(AtomicUsize::new(0));
+        let skipped_hits_srv = Arc::clone(&skipped_hits);
+        let skipped_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = skipped_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                skipped_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"orgs\":[]}")
+                    .await;
+            }
+        });
+
+        cloud.remote.set_accounts_api(&skipped_origin);
+
+        let mut ee_entry = ServerEntry::from_origin(&ee_origin, None, None, false).unwrap();
+        ee_entry.server_name = "SwishX".into();
+        let ee = core.servers().add_or_update(ee_entry, false).unwrap();
+        ee.remote.stand_in(
+            iroh::SecretKey::from_bytes(&[2u8; 32]),
+            Some("user-1"),
+            Vec::new(),
+        );
+        ee.remote.set_accounts_api(&ee_origin);
+        ee.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: Vec::new(),
+        });
+        assert!(should_refresh_server_orgs_on_sync(&ee, true));
+        assert!(should_refresh_server_orgs_on_sync(&ee, false));
+
+        // Dedicated server that already has orgs -> skipped.
+        let mut populated_entry =
+            ServerEntry::from_origin("https://populated.example", None, None, false).unwrap();
+        populated_entry.server_name = "Populated".into();
+        let populated = core
+            .servers()
+            .add_or_update(populated_entry, false)
+            .unwrap();
+        populated.remote.stand_in(
+            iroh::SecretKey::from_bytes(&[3u8; 32]),
+            Some("user-1"),
+            Vec::new(),
+        );
+        populated.remote.set_accounts_api(&skipped_origin);
+        populated.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: vec![AccountOrg {
+                id: "org-pop".into(),
+                name: "Populated".into(),
+                role: OrgRole::Member,
+                active: true,
+                preview: false,
+                hidden: false,
+                logo: None,
+            }],
+        });
+        assert!(!should_refresh_server_orgs_on_sync(&populated, true));
+        assert!(!should_refresh_server_orgs_on_sync(&populated, false));
+        // Clear populated's orgs before sync_all and mark it Removed to verify Removed exclusion.
+        populated.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: Vec::new(),
+        });
+        populated.set_reach(ServerReach::Removed, Some("removed".into()));
+        assert!(!should_refresh_server_orgs_on_sync(&populated, true));
+        assert!(!should_refresh_server_orgs_on_sync(&populated, false));
+
+        // Dedicated server with AuthExpired -> skipped.
+        let mut expired_entry =
+            ServerEntry::from_origin("https://expired.example", None, None, false).unwrap();
+        expired_entry.server_name = "Expired".into();
+        let expired = core.servers().add_or_update(expired_entry, false).unwrap();
+        expired.remote.stand_in(
+            iroh::SecretKey::from_bytes(&[4u8; 32]),
+            Some("user-1"),
+            Vec::new(),
+        );
+        expired.remote.set_accounts_api(&skipped_origin);
+        expired.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: Vec::new(),
+        });
+        expired.set_reach(ServerReach::AuthExpired, Some("expired".into()));
+        assert!(!should_refresh_server_orgs_on_sync(&expired, true));
+        assert!(!should_refresh_server_orgs_on_sync(&expired, false));
+
+        // 2. Run `sync_all(&core, None, true)` and verify `run_lock` stays FREE while HTTP is open.
+        let core_bg = Arc::clone(&core);
+        let sync_task = tokio::spawn(async move { sync_all(&core_bg, None, true).await });
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .expect("ee server should receive /v1/account/orgs refresh")
+            .unwrap();
+        assert!(
+            core.org_catalog_sync().run_lock.try_lock().is_ok(),
+            "refresh_orgs_on must run BEFORE taking CatalogSync::run_lock"
+        );
+
+        let _ = release_tx.send(());
+        let summary = sync_task.await.unwrap().unwrap();
+        ee_server_task.await.unwrap();
+        skipped_task.abort();
+
+        assert_eq!(ee_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            skipped_hits.load(Ordering::SeqCst),
+            0,
+            "reachable Cloud, Removed, and AuthExpired servers must not be polled on background wake"
+        );
+        assert_eq!(summary.unread, 1);
+        assert!(!ee.account.orgs_policy_reachable());
+    }
+
+    #[tokio::test]
+    async fn viewer_downgrade_on_delayed_rebind_and_disconnected_servers_excluded() {
+        use crate::server::device_view::DeviceViewCore;
+        use crate::server::registry::ServerEntry;
+        use crate::server::workspace::{
+            add_project, new_agent, AddProjectParams, AddProjectParamsExt,
+        };
+        use crate::server::yolo_policy;
+        use sikemux_drivers::policy::ActionScope;
+        use sikemux_view::device::{AccountInfo, AccountOrg};
+        use sikemux_wire::protocol::PermissionMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let proj_dir = dir.path().join("columbus");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&proj_dir).unwrap();
+
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+        let cloud_org = "org-cloud-swishx";
+
+        let proj = add_project(&core, AddProjectParams::at(proj_dir.clone()))
+            .await
+            .unwrap();
+        let cloud_cproj = catalog_project(
+            "op-cloud-columbus",
+            "columbus",
+            "Columbus",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![(
+                "r-cloud-1",
+                "swishx/columbus",
+                "https://github.com/swishx/columbus.git",
+            )],
+        );
+        core.workspaces()
+            .mutate_projects(|projects, _, _| {
+                if let Some(p) = projects.iter_mut().find(|p| p.id == proj.id) {
+                    p.name = "Columbus".into();
+                    let mut link = build_org_link(cloud_org, &cloud_cproj, 1_000);
+                    link.org_name = Some("SwishX".into());
+                    link.org_sync_state = OrgSyncState::Revoked;
+                    link.can_write = false;
+                    link.git_permission = GitPermission::Read;
+                    p.org_project = Some(link);
+                    p.repos = vec![AttachedRepo {
+                        id: "org-repo-r-cloud-1".into(),
+                        name: "columbus".into(),
+                        path: Some(proj.path.clone()),
+                        primary: true,
+                        identity: Some("github.com/swishx/columbus".into()),
+                        git: None,
+                        code_host: None,
+                        org_repo_id: Some("r-cloud-1".into()),
+                        remote_url: Some("https://github.com/swishx/columbus.git".into()),
+                        repo_slug: Some("swishx/columbus".into()),
+                        provider: Some(GitProvider::Github),
+                        default_branch: Some("main".into()),
+                        suggested_local_path: None,
+                        existing_project: None,
+                    }];
+                }
+                Ok(())
+            })
+            .unwrap();
+        core.workspaces()
+            .put_agent(new_agent(
+                "ag-columbus".into(),
+                "claude".into(),
+                proj.id.clone(),
+                proj.path.clone(),
+                PermissionMode::WorkspaceWrite,
+            ))
+            .unwrap();
+
+        // Part 1: Dedicated empty-org servers in `Removed` or `AuthExpired` MUST be excluded from
+        // `pending_server_moves_for_org`, `has_pending_server_move`, view hints, and clamp copy.
+        let mut removed_entry =
+            ServerEntry::from_origin("https://removed.swishx.example", None, None, false).unwrap();
+        removed_entry.server_name = "Removed SwishX".into();
+        let removed_srv = core.servers().add_or_update(removed_entry, false).unwrap();
+        removed_srv.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: Vec::new(),
+        });
+        removed_srv.set_reach(ServerReach::Removed, Some("host removed".into()));
+
+        let mut expired_entry =
+            ServerEntry::from_origin("https://expired.swishx.example", None, None, false).unwrap();
+        expired_entry.server_name = "Expired SwishX".into();
+        let expired_srv = core.servers().add_or_update(expired_entry, false).unwrap();
+        expired_srv.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: Vec::new(),
+        });
+        expired_srv.set_reach(ServerReach::AuthExpired, Some("session expired".into()));
+
+        assert!(pending_server_moves_for_org(&core, cloud_org).is_empty());
+        assert!(!has_pending_server_move(&core));
+        let vp_disconnected = core
+            .workspace_view()
+            .projects
+            .into_iter()
+            .find(|p| p.id == proj.id)
+            .unwrap();
+        assert!(vp_disconnected
+            .org_project
+            .as_ref()
+            .unwrap()
+            .pending_server_move
+            .is_none());
+        let disconnected_reason = vp_disconnected
+            .permission_policy
+            .as_ref()
+            .and_then(|lock| lock.reason.as_deref())
+            .expect("revoked lock reason");
+        assert!(disconnected_reason.contains("revoked"));
+        assert!(!disconnected_reason.contains("reconnect automatically"));
+
+        // Part 2: Member is later added to the new server, but downgraded to Viewer on the project.
+        // Rebind clears `pending_server_move` and transitions to Active, while keeping fail-closed
+        // Safe clamping with the read-only Viewer reason.
+        let mut ee_entry =
+            ServerEntry::from_origin("https://sikemux.swishx.example", None, None, false).unwrap();
+        ee_entry.server_name = "SwishX".into();
+        let ee = core.servers().add_or_update(ee_entry, false).unwrap();
+        let ee_org = ee.canonical_org_id("org-ee-swishx");
+        ee.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: vec![AccountOrg {
+                id: "org-ee-swishx".into(),
+                name: "SwishX".into(),
+                role: OrgRole::Member,
+                active: true,
+                preview: false,
+                hidden: false,
+                logo: None,
+            }],
+        });
+
+        let mut ee_viewer_proj = catalog_project(
+            "op-ee-columbus",
+            "columbus",
+            "Columbus",
+            OrgProjectStatus::Active,
+            ProjectRole::Viewer,
+            ProjectAccessSource::Direct,
+            vec![(
+                "r-ee-1",
+                "swishx/columbus",
+                "https://github.com/swishx/columbus.git",
+            )],
+        );
+        ee_viewer_proj.can_write = false;
+        ee_viewer_proj.git_permission = GitPermission::Read;
+        let mut ee_catalog = catalog_response(1, vec![ee_viewer_proj]);
+        ee_catalog.org_id = ee_org.clone();
+        core.org_catalog_sync()
+            .store_cached(ee_org.clone(), ee_catalog, None, 2_000);
+
+        reconcile_cached_local(&core, None).await.unwrap();
+
+        let vp_viewer = core
+            .workspace_view()
+            .projects
+            .into_iter()
+            .find(|p| p.id == proj.id)
+            .unwrap();
+        let link = vp_viewer.org_project.as_ref().unwrap();
+        assert_eq!(link.org_id, ee_org);
+        assert_eq!(link.org_sync_state, OrgSyncState::Active);
+        assert_eq!(link.role, ProjectRole::Viewer);
+        assert!(!link.can_write);
+        assert!(link.pending_server_move.is_none());
+
+        let viewer_lock = vp_viewer
+            .permission_policy
+            .as_ref()
+            .expect("Viewer project must remain clamped in workspace view");
+        assert_eq!(viewer_lock.max_mode, PermissionMode::WorkspaceWrite);
+        let lock_reason = viewer_lock.reason.as_deref().unwrap();
+        assert!(
+            lock_reason.contains("Viewer") && !lock_reason.contains("reconnect automatically"),
+            "unexpected Viewer lock reason: {lock_reason}"
+        );
+
+        for requested in [PermissionMode::Bypass, PermissionMode::Auto] {
+            let (mode, reason) = yolo_policy::enforce_launch_for_project(
+                &core,
+                Some(&proj.id),
+                &proj.path,
+                requested,
+                "claude",
+            );
+            assert_eq!(mode, PermissionMode::WorkspaceWrite);
+            assert!(reason.unwrap().contains("Viewer"));
+            assert!(
+                !yolo_policy::enforce_mode_switch(&core, "ag-columbus", requested).is_allowed()
+            );
+        }
+        assert!(
+            !yolo_policy::check_agent_bypass(&core, "ag-columbus", ActionScope::Internal)
+                .is_allowed()
         );
     }
 }

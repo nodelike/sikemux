@@ -363,30 +363,28 @@ fn format_pending_server_list(
     }
 }
 
-fn org_project_clamp_reason_for_project(core: &Core, project: &ProjectInfo) -> Option<String> {
-    let link = project.org_project.as_ref()?;
+fn org_project_clamp_reason_for_link(
+    project_name: &str,
+    link: &sikemux_view::org_catalog::OrgProjectLink,
+    pending_servers: &[sikemux_view::org_catalog::PendingOrgServerMove],
+) -> Option<String> {
     if !link.is_active() {
         if link.org_sync_state == OrgSyncState::Revoked {
-            let pending_servers =
-                super::org_catalog::sync::pending_server_moves_for_org(core, &link.org_id);
             if !pending_servers.is_empty() {
-                let servers = format_pending_server_list(&pending_servers);
+                let servers = format_pending_server_list(pending_servers);
                 let needs_approval = pending_servers.iter().all(|s| s.pending_approval);
                 return Some(if needs_approval {
                     format!(
-                        "Organization project \"{}\" is held to Safe because access on its previous server is revoked and your host is awaiting approval and organization membership on {servers}. Ask an admin to approve your host and add you on {servers} — your projects will reconnect automatically.",
-                        project.name
+                        "Organization project \"{project_name}\" is held to Safe because access on its previous server is revoked and your host is awaiting approval and organization membership on {servers}. Ask an admin to approve your host and add you on {servers} — your projects will reconnect automatically."
                     )
                 } else {
                     format!(
-                        "Organization project \"{}\" is held to Safe because access on its previous server is revoked and you are not in an organization on {servers} yet. Ask an admin to add you on {servers} — your projects will reconnect automatically.",
-                        project.name
+                        "Organization project \"{project_name}\" is held to Safe because access on its previous server is revoked and you are not in an organization on {servers} yet. Ask an admin to add you on {servers} — your projects will reconnect automatically."
                     )
                 });
             }
             return Some(format!(
-                "Organization project \"{}\" access is revoked; agents are held to Safe. Ask an org admin to restore access or use \"Keep as my own\" to work locally.",
-                project.name
+                "Organization project \"{project_name}\" access is revoked; agents are held to Safe. Ask an org admin to restore access or use \"Keep as my own\" to work locally."
             ));
         }
         let state = match link.org_sync_state {
@@ -395,17 +393,25 @@ fn org_project_clamp_reason_for_project(core: &Core, project: &ProjectInfo) -> O
             OrgSyncState::Active => "inactive",
         };
         return Some(format!(
-            "Organization project \"{}\" access is {state}; autonomous permission modes are disabled.",
-            project.name
+            "Organization project \"{project_name}\" access is {state}; autonomous permission modes are disabled."
         ));
     }
     if link.is_viewer() {
         return Some(format!(
-            "Your role on organization project \"{}\" is read-only (Viewer); autonomous permission modes are disabled.",
-            project.name
+            "Your role on organization project \"{project_name}\" is read-only (Viewer); autonomous permission modes are disabled."
         ));
     }
     None
+}
+
+fn org_project_clamp_reason_for_project(core: &Core, project: &ProjectInfo) -> Option<String> {
+    let link = project.org_project.as_ref()?;
+    let pending_servers = if link.org_sync_state == OrgSyncState::Revoked {
+        super::org_catalog::sync::pending_server_moves_for_org(core, &link.org_id)
+    } else {
+        Vec::new()
+    };
+    org_project_clamp_reason_for_link(&project.name, link, &pending_servers)
 }
 
 /// Returns the reason an org-linked project must clamp autonomous modes to `WorkspaceWrite`
@@ -576,9 +582,29 @@ pub(crate) fn apply_permission_policy_locks(
         .collect();
     let mut active_orgs: HashMap<String, bool> = HashMap::new();
     let mut org_policies: HashMap<String, Option<OrgAutonomyPolicy>> = HashMap::new();
+    let mut pending_moves_by_org: HashMap<
+        String,
+        Vec<sikemux_view::org_catalog::PendingOrgServerMove>,
+    > = HashMap::new();
 
     for project in projects {
-        let org_clamp = org_project_clamp_reason_for_project(core, project);
+        let org_clamp = if let Some(link) = project.org_project.as_mut() {
+            if link.org_sync_state == OrgSyncState::Revoked {
+                let moves = pending_moves_by_org
+                    .entry(link.org_id.clone())
+                    .or_insert_with(|| {
+                        super::org_catalog::sync::pending_server_moves_for_org(core, &link.org_id)
+                    });
+                link.pending_server_move =
+                    super::org_catalog::sync::summarize_pending_server_moves(moves);
+                org_project_clamp_reason_for_link(&project.name, link, moves)
+            } else {
+                link.pending_server_move = None;
+                org_project_clamp_reason_for_link(&project.name, link, &[])
+            }
+        } else {
+            None
+        };
         let mut is_active_org = |org_id: &str| -> bool {
             if let Some(&active) = active_orgs.get(org_id) {
                 return active;
