@@ -637,13 +637,13 @@ impl Android {
         mut on_frame: impl FnMut(Vec<u8>) -> bool,
     ) -> SimResult<()> {
         let serial = self.serial(udid).await?;
-        let display = self.display(&serial).await?;
+        let mut display = self.display(&serial).await?;
         if is_phone(udid) {
             return self.record(udid, &serial, display, on_frame).await;
         }
         let mut panel = self.panels.locked().get(&serial).copied();
         if panel.is_none() {
-            self.refresh_display(&serial).await?;
+            display = self.refresh_display(&serial).await?;
             panel = self.panels.locked().get(&serial).copied();
         }
         let longest = display.width.max(display.height);
@@ -662,15 +662,7 @@ impl Android {
         grpc::stream_screenshot(port, &token, side, side, |image| {
             let size =
                 (self.displays.locked().get(&serial)).map(|shown| (shown.width, shown.height));
-            let image = match panel.zip(size) {
-                Some((panel, size)) => image.without_bars(panel, size),
-                None => image,
-            };
-            let mut frame = Vec::with_capacity(8 + image.pixels.len());
-            frame.extend_from_slice(&image.width.to_le_bytes());
-            frame.extend_from_slice(&image.height.to_le_bytes());
-            frame.extend_from_slice(&image.pixels);
-            on_frame(frame)
+            on_frame(image.to_frame(panel.zip(size)))
         })
         .await
     }

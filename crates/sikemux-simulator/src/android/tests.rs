@@ -1763,4 +1763,97 @@ fn a_resized_emulator_is_shown_without_its_black_bars() {
     assert_eq!(shown(unchanged, desktop, desktop), (192, 108));
     let other_panel = streamed((100, 100), (0, 0));
     assert_eq!(shown(other_panel, desktop, tall), (100, 100));
+
+    // One-pass frame encoding matches `without_bars` without an intermediate pixel buffer.
+    let frame = streamed((192, 108), (72, 0)).to_frame(Some((desktop, tall)));
+    let cropped = streamed((192, 108), (72, 0)).without_bars(desktop, tall);
+    assert_eq!(&frame[..4], &cropped.width.to_le_bytes());
+    assert_eq!(&frame[4..8], &cropped.height.to_le_bytes());
+    assert_eq!(&frame[8..], cropped.pixels.as_ref());
+}
+
+#[test]
+fn grpc_crop_and_decode_guard_zero_and_malformed_frames() {
+    let encode_varint = |out: &mut Vec<u8>, mut v: u64| {
+        while v >= 0x80 {
+            out.push((v as u8) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    };
+    let make_msg = |width: u64, height: u64, pixels: &[u8]| -> bytes::Bytes {
+        let mut fmt = Vec::new();
+        encode_varint(&mut fmt, 3 << 3);
+        encode_varint(&mut fmt, width);
+        encode_varint(&mut fmt, 4 << 3);
+        encode_varint(&mut fmt, height);
+        let mut msg = Vec::new();
+        encode_varint(&mut msg, (1 << 3) | 2);
+        encode_varint(&mut msg, fmt.len() as u64);
+        msg.extend_from_slice(&fmt);
+        encode_varint(&mut msg, (4 << 3) | 2);
+        encode_varint(&mut msg, pixels.len() as u64);
+        msg.extend_from_slice(pixels);
+        msg.into()
+    };
+
+    // Zero-height, zero-width, and overflowing dimensions are rejected cleanly on decode.
+    assert!(grpc::image(make_msg(100, 0, &[])).is_none());
+    assert!(grpc::image(make_msg(0, 100, &[])).is_none());
+    assert!(grpc::image(make_msg(u64::from(u32::MAX), 2, &[])).is_none());
+    assert!(grpc::image(make_msg(2, 2, &[0; 11])).is_none());
+    assert!(grpc::image(make_msg(2, 2, &[0; 12])).is_some());
+
+    // Zero-dimension, truncated, and non-positive-size frames never panic in `without_bars`.
+    let desktop = (1920., 1080.);
+    let tall = (1080., 2430.);
+    for bad in [
+        grpc::Image {
+            width: 2,
+            height: 0,
+            pixels: bytes::Bytes::new(),
+        },
+        grpc::Image {
+            width: 0,
+            height: 0,
+            pixels: bytes::Bytes::new(),
+        },
+        grpc::Image {
+            width: 192,
+            height: 108,
+            pixels: bytes::Bytes::from_static(&[0; 12]),
+        },
+    ] {
+        let (w, h, len) = (bad.width, bad.height, bad.pixels.len());
+        let out = bad.without_bars(desktop, tall);
+        assert_eq!((out.width, out.height, out.pixels.len()), (w, h, len));
+    }
+
+    let valid = grpc::Image {
+        width: 192,
+        height: 108,
+        pixels: vec![0u8; 192 * 108 * 3].into(),
+    };
+    let out = valid.without_bars(desktop, (0., 2430.));
+    assert_eq!((out.width, out.height), (192, 108));
+}
+
+#[test]
+fn forget_clears_cached_panel_across_restarts() {
+    let android = Android::isolated();
+    android
+        .panels
+        .locked()
+        .insert("emulator-5554".into(), (1920., 1080.));
+    android.displays.locked().insert(
+        "emulator-5554".into(),
+        Display {
+            width: 1080.,
+            height: 2430.,
+            scale: 2.,
+        },
+    );
+    android.forget("emulator-5554");
+    assert!(!android.panels.locked().contains_key("emulator-5554"));
+    assert!(!android.displays.locked().contains_key("emulator-5554"));
 }

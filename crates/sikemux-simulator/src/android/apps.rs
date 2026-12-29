@@ -443,6 +443,7 @@ impl Android {
             session.drain();
         }
         self.displays.locked().remove(serial);
+        self.panels.locked().remove(serial);
         self.rotations.locked().remove(serial);
         self.system_server_pids.locked().remove(serial);
         self.runtime_warnings.locked().remove(serial);
