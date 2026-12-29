@@ -23,7 +23,7 @@ use super::account;
 use super::changed::{ChangedCore, Topic, What};
 use super::hooks;
 use super::parts::Parts;
-use super::registry::{ServerContext, ServerEntry};
+use super::registry::{RemovedServer, ServerContext, ServerEntry};
 use super::remote;
 use super::remote_state::RemoteParts;
 use super::share;
@@ -161,6 +161,7 @@ pub(crate) async fn add(
 
     let make_primary = params.make_primary.unwrap_or(false);
     let entry = ServerEntry::from_origin(&normalized, ca_path, auth_config.as_ref(), make_primary)?;
+    let _lifecycle = core.servers().lifecycle_lock(&server_id).lock_owned().await;
     let server = core.servers().add_or_update(entry, make_primary)?;
     ensure_runtime_started(core, &server).await;
     core.changed(What::Read(Topic::Account));
@@ -174,8 +175,9 @@ pub(crate) async fn sign_in(
     params: ServersSignInParams,
     peer: Peer,
 ) -> CoreResult<ServerSignInPage> {
-    let server = if let Some(server_id) = non_empty_trimmed(params.server_id.as_deref()) {
-        resolve_server(core, &server_id)?
+    let target_id = if let Some(server_id) = non_empty_trimmed(params.server_id.as_deref()) {
+        ServerId::parse_id(&server_id)
+            .ok_or_else(|| CoreError::from("That server identifier is not valid."))?
     } else if let Some(url) = non_empty_trimmed(params.url.as_deref()) {
         let view = add(
             core,
@@ -186,10 +188,17 @@ pub(crate) async fn sign_in(
             },
         )
         .await?;
-        resolve_server(core, &view.server_id)?
+        ServerId::parse_id(&view.server_id)
+            .ok_or_else(|| CoreError::from("That server identifier is not valid."))?
     } else {
-        core.servers().primary()
+        core.servers().primary().server_id.clone()
     };
+
+    let _lifecycle = core.servers().lifecycle_lock(&target_id).lock_owned().await;
+    let server = core
+        .servers()
+        .get(&target_id)
+        .ok_or_else(|| CoreError::from("That server is no longer configured."))?;
 
     ensure_runtime_started(core, &server).await;
     let page = account::sign_in_on(core, &server, peer).await?;
@@ -239,7 +248,13 @@ pub(crate) async fn sign_out(
     params: ServerIdParams,
     peer: &Peer,
 ) -> CoreResult<()> {
-    let server = resolve_server(core, &params.server_id)?;
+    let server_id = ServerId::parse_id(&params.server_id)
+        .ok_or_else(|| CoreError::from("That server identifier is not valid."))?;
+    let _lifecycle = core.servers().lifecycle_lock(&server_id).lock_owned().await;
+    let server = core
+        .servers()
+        .get(&server_id)
+        .ok_or_else(|| CoreError::from("That server is no longer configured."))?;
     hooks::disconnect_server(core, &server.server_id);
     share::stop_all_on(core, &server);
     account::sign_out_on(core, &server, peer).await?;
@@ -250,13 +265,34 @@ pub(crate) async fn sign_out(
     Ok(())
 }
 
+async fn finish_detached_remove(core: &Arc<Core>, server: &Arc<ServerContext>) {
+    let server_id = &server.server_id;
+    if core.servers().get(server_id).is_some() {
+        remote::stop_detached_server(core, server).await;
+        return;
+    }
+
+    remote::teardown_server(core, server).await;
+    if core.servers().get(server_id).is_some() {
+        return;
+    }
+
+    core.vault().orgs().clear_server(server_id);
+    core.org_catalog_sync().clear_server(server_id);
+    super::memory::mirror::wipe_server(core, server_id.as_str());
+
+    if let Some(root_dir) = &server.root_dir {
+        let _ = tokio::fs::remove_dir_all(root_dir).await;
+    }
+}
+
 /// `servers.remove`: cleanly tears down `server_id`'s entire isolated plane (`iroh::Endpoint`,
 /// `/v1/live`, `/v1/share`, `/v1/hooks/live`, Ed25519 host key, direct peer cache, Org Vault
 /// cache, and `<data_dir>/servers/<server_id>/` files) without touching any other server.
 ///
-/// Detaches the server from `ServerRegistry` first and succeeds idempotently if `server_id` was
-/// already removed by an earlier or racing call, so slow teardown against a retired server never
-/// leaves a stale clickable row or surfaces a duplicate-remove error.
+/// Serializes per-`server_id` lifecycle against `add`/`sign_in`/`sign_out` and succeeds
+/// idempotently if `server_id` was already removed, while guarding post-await shared storage wipes
+/// so a re-added server or sole-Cloud fallback can never be wiped by an earlier removal.
 pub(crate) async fn remove(
     core: &Arc<Core>,
     params: ServerIdParams,
@@ -264,33 +300,52 @@ pub(crate) async fn remove(
 ) -> CoreResult<()> {
     let server_id = ServerId::parse_id(&params.server_id)
         .ok_or_else(|| CoreError::from("That server identifier is not valid."))?;
-    let Some(server) = core.servers().remove(&server_id)? else {
-        return Ok(());
-    };
+    let _lifecycle = core.servers().lifecycle_lock(&server_id).lock_owned().await;
 
-    core.org_catalog_sync().clear_server(&server_id);
-    core.changed(What::Read(Topic::Account));
-    super::org_catalog::sync::wake(core);
+    match core.servers().detach_for_remove(&server_id)? {
+        RemovedServer::NotFound => Ok(()),
+        RemovedServer::SoleRemaining(server) => {
+            // Cloud is the sole server: tear down and wipe the old plane before swapping in the
+            // clean fallback Cloud slot so the fallback never shares cleanup with the removed one.
+            core.org_catalog_sync().clear_server(&server_id);
+            account::cancel_sign_in_on(&server);
+            hooks::disconnect_server(core, &server_id);
+            share::stop_all_on(core, &server);
 
-    account::cancel_sign_in_on(&server);
-    hooks::disconnect_server(core, &server_id);
-    share::stop_all_on(core, &server);
+            let _ = account::sign_out_on(core, &server, peer).await;
+            remote::teardown_server(core, &server).await;
+            core.vault().orgs().clear_server(&server_id);
+            core.org_catalog_sync().clear_server(&server_id);
+            super::memory::mirror::wipe_server(core, server_id.as_str());
 
-    // Best-effort server-side deregistration so removing an offline/decommissioned server still succeeds.
-    let _ = account::sign_out_on(core, &server, peer).await;
+            if let Some(root_dir) = &server.root_dir {
+                let _ = tokio::fs::remove_dir_all(root_dir).await;
+            }
 
-    remote::teardown_server(core, &server).await;
-    core.vault().orgs().clear_server(&server_id);
-    core.org_catalog_sync().clear_server(&server_id);
-    super::memory::mirror::wipe_server(core, server_id.as_str());
+            let _ = core.servers().remove(&server_id)?;
+            core.changed(What::Read(Topic::Account));
+            super::org_catalog::sync::wake(core);
+            Ok(())
+        }
+        RemovedServer::Detached(server) => {
+            core.org_catalog_sync().clear_server(&server_id);
+            core.changed(What::Read(Topic::Account));
+            super::org_catalog::sync::wake(core);
 
-    if let Some(root_dir) = &server.root_dir {
-        let _ = tokio::fs::remove_dir_all(root_dir).await;
+            account::cancel_sign_in_on(&server);
+            hooks::disconnect_server(core, &server_id);
+            share::stop_all_on(core, &server);
+
+            // Best-effort server-side deregistration so removing an offline/decommissioned server still succeeds.
+            let _ = account::sign_out_on(core, &server, peer).await;
+
+            finish_detached_remove(core, &server).await;
+
+            core.changed(What::Read(Topic::Account));
+            super::org_catalog::sync::wake(core);
+            Ok(())
+        }
     }
-
-    core.changed(What::Read(Topic::Account));
-    super::org_catalog::sync::wake(core);
-    Ok(())
 }
 
 #[cfg(test)]
@@ -674,6 +729,157 @@ mod tests {
         assert!(
             !invalid_err.contains("srv_not_valid_token") && !invalid_err.contains("srv_"),
             "invalid-server error leaked internal ID: {invalid_err}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remove_guards_readded_server_and_serializes_lifecycle() {
+        use sikemux_calls::org_catalog::{
+            BitbucketLocalMode, OrgCatalogResponse, ProjectCreationPolicy,
+        };
+        use sikemux_view::device::OrgRole;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+        let origin = "https://sikemux-api.readd.example";
+        let ee_entry = ServerEntry::from_origin(origin, None, None, false).unwrap();
+        let old_server = core
+            .servers()
+            .add_or_update(ee_entry.clone(), false)
+            .unwrap();
+        let ee_id = old_server.server_id.clone();
+        let ee_org = old_server.canonical_org_id("org-readd");
+
+        // Simulate a server detached by `remove()` and re-added with the exact same origin
+        // before post-await cleanup resumes: `finish_detached_remove` must leave the live
+        // re-added server's root_dir and cached catalog completely intact.
+        let detached = match core.servers().detach_for_remove(&ee_id).unwrap() {
+            RemovedServer::Detached(ctx) => ctx,
+            _ => panic!("expected detached EE server"),
+        };
+        let readded = core.servers().add_or_update(ee_entry, false).unwrap();
+        let live_marker = readded.root_dir.as_ref().unwrap().join("live.txt");
+        std::fs::create_dir_all(live_marker.parent().unwrap()).unwrap();
+        std::fs::write(&live_marker, b"keep-me").unwrap();
+        core.org_catalog_sync().store_cached(
+            ee_org.clone(),
+            OrgCatalogResponse {
+                org_id: ee_org.clone(),
+                org_role: OrgRole::Member,
+                can_create_projects: true,
+                project_creation: ProjectCreationPolicy::EveryMember,
+                bitbucket_local_mode: BitbucketLocalMode::Proxy,
+                org_vcs_boundaries: Vec::new(),
+                revocation_epoch: 1,
+                projects: Vec::new(),
+            },
+            Some("\"etag-live\"".into()),
+            1_000,
+        );
+
+        finish_detached_remove(&core, &detached).await;
+        assert!(
+            live_marker.exists(),
+            "stale detached remove must not wipe root_dir of a re-added server"
+        );
+        assert!(
+            core.org_catalog_sync().cached(&ee_org).is_some(),
+            "stale detached remove must not wipe catalog cache of a re-added server"
+        );
+
+        // Per-server lifecycle lock must serialize `remove()` behind any active lifecycle owner.
+        let hold = core.servers().lifecycle_lock(&ee_id).lock_owned().await;
+        let core_clone = core.clone();
+        let id_str = ee_id.as_str().to_owned();
+        let remove_task = tokio::spawn(async move {
+            remove(
+                &core_clone,
+                ServerIdParams { server_id: id_str },
+                &Peer::Local,
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            core.servers().get(&ee_id).is_some(),
+            "remove must wait for per-server lifecycle lock before detaching"
+        );
+        drop(hold);
+        remove_task
+            .await
+            .unwrap()
+            .expect("serialized remove must succeed");
+        assert!(core.servers().get(&ee_id).is_none());
+        assert!(
+            !live_marker.exists(),
+            "completed remove must delete root_dir when server is still detached"
+        );
+        assert!(core.org_catalog_sync().cached(&ee_org).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remove_sole_cloud_wipes_old_plane_before_inserting_fallback() {
+        use sikemux_calls::org_catalog::{
+            BitbucketLocalMode, OrgCatalogResponse, ProjectCreationPolicy,
+        };
+        use sikemux_view::device::OrgRole;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+        assert_eq!(core.servers().list().len(), 1);
+        let old_cloud = core.servers().primary();
+        assert!(old_cloud.is_cloud());
+
+        let old_marker = old_cloud.root_dir.as_ref().unwrap().join("stale.txt");
+        std::fs::create_dir_all(old_marker.parent().unwrap()).unwrap();
+        std::fs::write(&old_marker, b"stale").unwrap();
+        core.org_catalog_sync().store_cached(
+            "org-cloud".into(),
+            OrgCatalogResponse {
+                org_id: "org-cloud".into(),
+                org_role: OrgRole::Member,
+                can_create_projects: true,
+                project_creation: ProjectCreationPolicy::EveryMember,
+                bitbucket_local_mode: BitbucketLocalMode::Proxy,
+                org_vcs_boundaries: Vec::new(),
+                revocation_epoch: 1,
+                projects: Vec::new(),
+            },
+            Some("\"etag-cloud\"".into()),
+            1_000,
+        );
+
+        remove(
+            &core,
+            ServerIdParams {
+                server_id: ServerId::cloud().as_str().to_owned(),
+            },
+            &Peer::Local,
+        )
+        .await
+        .expect("removing sole cloud server must succeed");
+
+        assert!(
+            !old_marker.exists(),
+            "sole cloud removal must wipe old plane files before fallback is active"
+        );
+        assert!(
+            core.org_catalog_sync().cached("org-cloud").is_none(),
+            "sole cloud removal must clear old cloud catalog cache"
+        );
+        let fallback = core
+            .servers()
+            .get(&ServerId::cloud())
+            .expect("sole cloud removal keeps a fresh signed-out fallback cloud slot");
+        assert!(
+            !Arc::ptr_eq(&old_cloud, &fallback),
+            "fallback cloud must be a fresh ServerContext distinct from the removed one"
         );
     }
 }

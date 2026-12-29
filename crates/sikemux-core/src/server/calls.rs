@@ -458,12 +458,15 @@ calls! { core, client, method, params;
     "accountSignInFinish" = AccountSignInFinish: Owner, until(signed) => {
         let info = super::account::sign_in_finished(&core).await?;
         let primary_id = core.servers().primary().server_id.clone();
+        core.org_catalog_sync().clear_etags_for_server(&primary_id);
         super::triggers::push_reminders::sync_all_active_for_server_async(&core, Some(&primary_id));
         info
     },
     "accountSignOut" = AccountSignOut: Owner => {
-        super::account::sign_out(&core, &client.peer).await?;
         let primary_id = core.servers().primary().server_id.clone();
+        let _lifecycle = core.servers().lifecycle_lock(&primary_id).lock_owned().await;
+        super::account::sign_out(&core, &client.peer).await?;
+        core.org_catalog_sync().clear_server(&primary_id);
         super::memory::mirror::wipe_server(&core, primary_id.as_str());
     },
     "accountBringSeat" = AccountBringSeat: Owner => super::account::start_seat_fold(&core).await?,

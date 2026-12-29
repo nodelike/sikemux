@@ -616,6 +616,21 @@ pub async fn teardown_server(core: &Core, server: &Arc<ServerContext>) {
     }
 }
 
+/// Stops a detached `ServerContext`'s in-memory tasks and endpoint without wiping shared
+/// keychain, direct-cache, or disk state (used when the same `server_id` was re-added concurrently).
+pub async fn stop_detached_server(core: &Core, server: &Arc<ServerContext>) {
+    stop_live_on(server);
+    stop_network_on(server);
+    stop_on(core, server).await;
+    let mut inner = server.remote.inner.locked();
+    inner.secret = None;
+    inner.retired = None;
+    inner.stored.owner = None;
+    inner.stored.enabled = false;
+    inner.keeper = None;
+    inner.path = None;
+}
+
 pub async fn set_enabled(core: &Arc<Core>, enabled: bool) -> CoreResult<RemoteStatus> {
     if enabled && core.remote().inner.locked().stored.owner.is_none() {
         return Err(SIGNED_OUT.into());

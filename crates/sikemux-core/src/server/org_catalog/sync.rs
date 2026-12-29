@@ -389,10 +389,15 @@ impl CatalogSync {
         etag: Option<String>,
         synced_at: u64,
     ) {
-        if let Some(tag) = etag.as_ref() {
-            self.etags
-                .locked()
-                .insert(canonical_org.clone(), tag.clone());
+        match etag.as_ref() {
+            Some(tag) => {
+                self.etags
+                    .locked()
+                    .insert(canonical_org.clone(), tag.clone());
+            }
+            None => {
+                self.etags.locked().remove(&canonical_org);
+            }
         }
         self.catalogs.locked().insert(
             canonical_org,
@@ -1435,34 +1440,65 @@ fn select_unambiguous_cross_org_rebind(
         return (!old_link.is_active()).then_some(*idx);
     }
 
+    let cproj_has_repos = cproj
+        .repos
+        .iter()
+        .filter_map(catalog_repo_identity)
+        .next()
+        .is_some();
+
     // When a local folder holds checkouts of other catalog projects' repos (or an uncloned/
     // 0-repo sibling shares the same org), repo overlap alone looks ambiguous; disambiguate when
-    // the same-named org has a unique slug/name match with an inactive old link.
-    let slug_matches: Vec<usize> = cross_candidates
+    // the same-named org has a unique slug/name match with an inactive old link, while refusing to
+    // steal from an active sibling claiming this local project by exact ID or repo identity (or
+    // when local and catalog repo sets are both non-empty and disjoint).
+    let slug_matches: Vec<(usize, &Option<String>)> = cross_candidates
         .iter()
-        .filter_map(|(idx, _)| {
+        .filter_map(|(idx, matched_repo)| {
             let candidate = projects.get(*idx)?;
             let old_link = candidate.org_project.as_ref()?;
             (cross_org_same_org_name(old_link, hints)
                 && cross_org_link_matches_slug_or_name(candidate, old_link, cproj))
-            .then_some(*idx)
+            .then_some((*idx, matched_repo))
         })
         .collect();
-    if let [idx] = slug_matches.as_slice() {
+    if let [(idx, matched_repo)] = slug_matches.as_slice() {
         let candidate = projects.get(*idx)?;
         let old_link = candidate.org_project.as_ref()?;
-        if !old_link.is_active()
-            && !catalog.projects.iter().any(|other| {
+        if !old_link.is_active() {
+            let other_claims_by_id_or_slug = catalog.projects.iter().any(|other| {
                 other.id != cproj.id
                     && other.status == OrgProjectStatus::Active
-                    && cross_org_link_matches_slug_or_name(candidate, old_link, other)
-            })
-        {
-            return Some(*idx);
+                    && (cross_org_same_raw_org_and_project(old_link, canonical_org, other, hints)
+                        || cross_org_link_matches_slug_or_name(candidate, old_link, other))
+            });
+            let repo_conflict = if matched_repo.is_none() {
+                let local_ids =
+                    project_identities_in_memory(candidate, known_identities, is_managed);
+                if local_ids.is_empty() {
+                    false
+                } else {
+                    cproj_has_repos
+                        || catalog.projects.iter().any(|other| {
+                            other.id != cproj.id
+                                && other.status == OrgProjectStatus::Active
+                                && other
+                                    .repos
+                                    .iter()
+                                    .filter_map(catalog_repo_identity)
+                                    .any(|id| local_ids.contains(&id))
+                        })
+                }
+            } else {
+                false
+            };
+            if !other_claims_by_id_or_slug && !repo_conflict {
+                return Some(*idx);
+            }
         }
     }
 
-    let [(idx, _)] = cross_candidates else {
+    let [(idx, matched_repo)] = cross_candidates else {
         return None;
     };
     let candidate = projects.get(*idx)?;
@@ -1472,6 +1508,9 @@ fn select_unambiguous_cross_org_rebind(
     }
 
     let local_ids = project_identities_in_memory(candidate, known_identities, is_managed);
+    if matched_repo.is_none() && !local_ids.is_empty() && cproj_has_repos {
+        return None;
+    }
     let old_slug = slug_key(&old_link.slug);
     let p_name = slug_key(&candidate.name);
     let p_folder = if !is_managed(&candidate.path) {
@@ -1489,6 +1528,17 @@ fn select_unambiguous_cross_org_rebind(
         if other.id == cproj.id || other.status != OrgProjectStatus::Active {
             return false;
         }
+        if cross_org_same_raw_org_and_project(old_link, canonical_org, other, hints) {
+            return true;
+        }
+        let repo_overlap = other
+            .repos
+            .iter()
+            .filter_map(catalog_repo_identity)
+            .any(|id| local_ids.contains(&id));
+        if matched_repo.is_none() && repo_overlap {
+            return true;
+        }
         let already_linked_non_stub = projects.iter().any(|p| {
             !absorbed_stub_ids.contains(&p.id)
                 && p.org_project.as_ref().is_some_and(|l| {
@@ -1504,11 +1554,6 @@ fn select_unambiguous_cross_org_rebind(
         if already_linked_non_stub {
             return false;
         }
-        let repo_overlap = other
-            .repos
-            .iter()
-            .filter_map(catalog_repo_identity)
-            .any(|id| local_ids.contains(&id));
         if repo_overlap {
             return true;
         }
@@ -3951,55 +3996,59 @@ pub(crate) async fn sync_all(
         } else {
             None
         };
-        let catalog =
-            match super::fetch_catalog_if_modified(core, org_id, cached_etag.as_deref()).await {
-                Ok(super::CatalogFetch::NotModified) => {
-                    core.org_catalog_sync()
-                        .touch_synced_at(&canonical_org, now_ms);
-                    match core.org_catalog_sync().cached_catalog(&canonical_org) {
-                        Some(cached) => cached,
-                        None => {
-                            summary.synced_orgs += 1;
-                            continue;
-                        }
+        let fetch_result =
+            super::fetch_catalog_if_modified(core, org_id, cached_etag.as_deref()).await;
+        if core.servers().for_org_str(&canonical_org).is_none() {
+            continue;
+        }
+        let catalog = match fetch_result {
+            Ok(super::CatalogFetch::NotModified) => {
+                core.org_catalog_sync()
+                    .touch_synced_at(&canonical_org, now_ms);
+                match core.org_catalog_sync().cached_catalog(&canonical_org) {
+                    Some(cached) => cached,
+                    None => {
+                        summary.synced_orgs += 1;
+                        continue;
                     }
                 }
-                Ok(super::CatalogFetch::Modified { catalog, etag }) => {
-                    let known = core.org_catalog_sync().creates_in();
-                    any_changed |= known.get(&canonical_org) != Some(&catalog.can_create_projects);
-                    core.org_catalog_sync().store_cached(
-                        canonical_org.clone(),
-                        catalog.clone(),
-                        etag,
-                        now_ms,
-                    );
-                    catalog
+            }
+            Ok(super::CatalogFetch::Modified { catalog, etag }) => {
+                let known = core.org_catalog_sync().creates_in();
+                any_changed |= known.get(&canonical_org) != Some(&catalog.can_create_projects);
+                core.org_catalog_sync().store_cached(
+                    canonical_org.clone(),
+                    catalog.clone(),
+                    etag,
+                    now_ms,
+                );
+                catalog
+            }
+            Ok(super::CatalogFetch::Missing(error)) => {
+                if only_org.is_some() {
+                    return Err(error);
                 }
-                Ok(super::CatalogFetch::Missing(error)) => {
-                    if only_org.is_some() {
-                        return Err(error);
-                    }
-                    continue;
+                continue;
+            }
+            Ok(super::CatalogFetch::Forbidden(error)) => {
+                if only_org.is_some() {
+                    return Err(error);
                 }
-                Ok(super::CatalogFetch::Forbidden(error)) => {
-                    if only_org.is_some() {
-                        return Err(error);
-                    }
-                    eprintln!("sikemux core: {canonical_org} did not show its projects: {error}");
-                    summary.forbidden.push(
-                        shares::known_org(core, &canonical_org)
-                            .map_or_else(|| canonical_org.clone(), |org| org.name),
-                    );
-                    continue;
+                eprintln!("sikemux core: {canonical_org} did not show its projects: {error}");
+                summary.forbidden.push(
+                    shares::known_org(core, &canonical_org)
+                        .map_or_else(|| canonical_org.clone(), |org| org.name),
+                );
+                continue;
+            }
+            Err(error) => {
+                if only_org.is_some() {
+                    return Err(error);
                 }
-                Err(error) => {
-                    if only_org.is_some() {
-                        return Err(error);
-                    }
-                    summary.unread += 1;
-                    continue;
-                }
-            };
+                summary.unread += 1;
+                continue;
+            }
+        };
 
         synced_catalogs.push((canonical_org.clone(), catalog.clone()));
         super::super::triggers::cloud::enforce_org_catalog_revocation_epochs(
@@ -9884,11 +9933,237 @@ mod tests {
             Some("\"etag-b\"")
         );
 
+        // Storing a catalog with `etag = None` must remove any stale ETag so a subsequent fetch
+        // never sends an outdated conditional request.
+        sync.store_cached(
+            org_a.clone(),
+            cat_a.clone(),
+            Some("\"etag-a3\"".into()),
+            300,
+        );
+        sync.store_cached(org_a.clone(), cat_a.clone(), None, 350);
+        assert!(sync.etags.locked().get(&org_a).is_none());
+        assert!(sync.cached(&org_a).unwrap().etag.is_none());
+
         // Removing a whole org or clearing a server drops both catalog and ETag for that server.
-        sync.store_cached(org_a.clone(), cat_a, Some("\"etag-a3\"".into()), 300);
+        sync.store_cached(org_a.clone(), cat_a, Some("\"etag-a4\"".into()), 400);
         sync.clear_server(&srv_a);
         assert!(sync.cached(&org_a).is_none());
         assert!(sync.etags.locked().get(&org_a).is_none());
         assert!(sync.cached(&org_b).is_some());
+    }
+
+    #[test]
+    fn slug_rebind_refuses_to_steal_renamed_project_claimed_by_exact_id() {
+        let managed_root = PathBuf::from("/data/projects");
+        let studio_dir = PathBuf::from("/code/swishx/studio");
+        let old_org = "srv_aae0550a1b664088/b76b693f-80fb-4048-a6cb-335a6d71610f";
+        let new_org = "srv_2a722a2712da58dc/b76b693f-80fb-4048-a6cb-335a6d71610f";
+
+        // Original project `op-studio-orig` was renamed to `brand-studio`, while a brand-new
+        // project `op-studio-new` reused the old `studio` slug and appears FIRST in the catalog.
+        let c_old_studio_prev = catalog_project(
+            "op-studio-orig",
+            "studio",
+            "Studio",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![],
+        );
+        let c_new_reused_slug = catalog_project(
+            "op-studio-new",
+            "studio",
+            "Studio",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![],
+        );
+        let c_renamed_orig = catalog_project(
+            "op-studio-orig",
+            "brand-studio",
+            "Brand Studio",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![],
+        );
+
+        let mut old_link = build_org_link(old_org, &c_old_studio_prev, 500);
+        old_link.org_name = Some("SwishX".into());
+        old_link.org_sync_state = OrgSyncState::Revoked;
+
+        let mut projects = vec![ProjectInfo {
+            id: "local-studio".into(),
+            name: "Studio".into(),
+            path: studio_dir,
+            identity: Some(org_project_identity(old_org, &c_old_studio_prev.id)),
+            org_project: Some(old_link),
+            ..ProjectInfo::default()
+        }];
+
+        let mut catalog = catalog_response(2, vec![c_new_reused_slug, c_renamed_orig]);
+        catalog.org_id = new_org.into();
+        let hints = ReconcileHints {
+            canonical_org_name: Some("SwishX"),
+            ..ReconcileHints::default()
+        };
+
+        reconcile_org_catalog_with_hints(
+            &mut projects,
+            &HashMap::new(),
+            new_org,
+            Some("space-new"),
+            &catalog,
+            2_000,
+            &hints,
+            |p| p.starts_with(&managed_root),
+            |id| managed_root.join(id),
+        );
+
+        let local = projects.iter().find(|p| p.id == "local-studio").unwrap();
+        let link = local.org_project.as_ref().unwrap();
+        assert_eq!(link.org_id, new_org);
+        assert_eq!(
+            link.org_project_id, "op-studio-orig",
+            "newly created project reusing old slug must not steal renamed project claimed by exact ID"
+        );
+        assert_eq!(link.slug, "brand-studio");
+    }
+
+    #[test]
+    fn slug_rebind_refuses_to_steal_when_repos_belong_to_sibling_or_are_disjoint() {
+        let managed_root = PathBuf::from("/data/projects");
+        let alpha_dir = PathBuf::from("/code/swishx/alpha");
+        let beta_dir = PathBuf::from("/code/swishx/beta");
+        let old_org = "srv_aae0550a1b664088/org-old";
+        let new_org = "srv_2a722a2712da58dc/org-new";
+
+        let old_alpha = catalog_project(
+            "op-old-alpha",
+            "alpha",
+            "Alpha",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![],
+        );
+        let old_beta = catalog_project(
+            "op-old-beta",
+            "beta",
+            "Beta",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![],
+        );
+
+        // Case 1: `op-new-alpha` (0 repos) matches `local-alpha` by slug alone (`matched_repo = None`),
+        // while active sibling `op-new-platform` claims `local-alpha` by repo identity.
+        let c_new_alpha = catalog_project(
+            "op-new-alpha",
+            "alpha",
+            "Alpha",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![],
+        );
+        let c_new_platform = catalog_project(
+            "op-new-platform",
+            "platform",
+            "Platform",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![(
+                "r-platform",
+                "swishx/platform-api",
+                "https://github.com/swishx/platform-api.git",
+            )],
+        );
+
+        // Case 2: `op-new-beta` matches `local-beta` by slug, but both have non-empty, completely
+        // disjoint repos (`matched_repo = None`).
+        let c_new_beta = catalog_project(
+            "op-new-beta",
+            "beta",
+            "Beta",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![(
+                "r-new-beta",
+                "swishx/rewritten-beta",
+                "https://github.com/swishx/rewritten-beta.git",
+            )],
+        );
+
+        let mut alpha_link = build_org_link(old_org, &old_alpha, 500);
+        alpha_link.org_name = Some("SwishX".into());
+        alpha_link.org_sync_state = OrgSyncState::Revoked;
+
+        let mut beta_link = build_org_link(old_org, &old_beta, 500);
+        beta_link.org_name = Some("SwishX".into());
+        beta_link.org_sync_state = OrgSyncState::Revoked;
+
+        let mut projects = vec![
+            ProjectInfo {
+                id: "local-alpha".into(),
+                name: "Alpha".into(),
+                path: alpha_dir.clone(),
+                identity: Some(org_project_identity(old_org, &old_alpha.id)),
+                org_project: Some(alpha_link),
+                ..ProjectInfo::default()
+            },
+            ProjectInfo {
+                id: "local-beta".into(),
+                name: "Beta".into(),
+                path: beta_dir.clone(),
+                identity: Some(org_project_identity(old_org, &old_beta.id)),
+                org_project: Some(beta_link),
+                ..ProjectInfo::default()
+            },
+        ];
+
+        let mut known_identities: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        known_identities.insert(alpha_dir, vec!["github.com/swishx/platform-api".into()]);
+        known_identities.insert(beta_dir, vec!["github.com/swishx/legacy-beta".into()]);
+
+        let mut catalog = catalog_response(2, vec![c_new_alpha, c_new_platform, c_new_beta]);
+        catalog.org_id = new_org.into();
+        let hints = ReconcileHints {
+            canonical_org_name: Some("SwishX"),
+            ..ReconcileHints::default()
+        };
+
+        reconcile_org_catalog_with_hints(
+            &mut projects,
+            &known_identities,
+            new_org,
+            Some("space-new"),
+            &catalog,
+            2_000,
+            &hints,
+            |p| p.starts_with(&managed_root),
+            |id| managed_root.join(id),
+        );
+
+        let alpha = projects.iter().find(|p| p.id == "local-alpha").unwrap();
+        let alpha_link_after = alpha.org_project.as_ref().unwrap();
+        assert_eq!(
+            alpha_link_after.org_id, old_org,
+            "0-repo slug match must not steal local project claimed by another project's repo"
+        );
+        assert_eq!(alpha_link_after.org_sync_state, OrgSyncState::Revoked);
+
+        let beta = projects.iter().find(|p| p.id == "local-beta").unwrap();
+        let beta_link_after = beta.org_project.as_ref().unwrap();
+        assert_eq!(
+            beta_link_after.org_id, old_org,
+            "slug match with disjoint non-empty repos must not auto-rebind"
+        );
+        assert_eq!(beta_link_after.org_sync_state, OrgSyncState::Revoked);
     }
 }

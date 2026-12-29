@@ -32,6 +32,17 @@ pub struct ServerRegistry {
     servers: Mutex<BTreeMap<ServerId, Arc<ServerContext>>>,
     primary_id: Mutex<ServerId>,
     runtime: Mutex<Option<RuntimeConfig>>,
+    lifecycle_locks: Mutex<BTreeMap<ServerId, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+/// Outcome of atomically preparing a server entry for `servers.remove`.
+pub enum RemovedServer {
+    /// Server was not present in the registry.
+    NotFound,
+    /// Server was detached and persisted; `ServerRegistry::get(id)` is now `None`.
+    Detached(Arc<ServerContext>),
+    /// Cloud is the sole remaining server; caller must tear it down before swapping in fallback.
+    SoleRemaining(Arc<ServerContext>),
 }
 
 impl ServerRegistry {
@@ -69,7 +80,17 @@ impl ServerRegistry {
             servers: Mutex::new(map),
             primary_id: Mutex::new(primary_id),
             runtime: Mutex::new(None),
+            lifecycle_locks: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Returns the per-server async lifecycle mutex used to serialize `add`/`remove`/`sign_in`/`sign_out`.
+    pub fn lifecycle_lock(&self, id: &ServerId) -> Arc<tokio::sync::Mutex<()>> {
+        self.lifecycle_locks
+            .locked()
+            .entry(id.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     pub fn data_dir(&self) -> Option<&Path> {
@@ -233,6 +254,47 @@ impl ServerRegistry {
         };
         self.persist()?;
         Ok(ctx)
+    }
+
+    /// Atomically detaches `id` for `servers.remove`, unless `id` is the sole remaining Cloud
+    /// server (where `remove()` would immediately re-insert a fallback `cloud` slot sharing the
+    /// same `ServerId` and `root_dir`).
+    pub fn detach_for_remove(&self, id: &ServerId) -> CoreResult<RemovedServer> {
+        let outcome = {
+            let mut map = self.servers.locked();
+            if map.len() == 1 && id.is_cloud() {
+                let Some(ctx) = map.get(id).cloned() else {
+                    return Ok(RemovedServer::NotFound);
+                };
+                return Ok(RemovedServer::SoleRemaining(ctx));
+            }
+            let Some(ctx) = map.remove(id) else {
+                return Ok(RemovedServer::NotFound);
+            };
+            if map.is_empty() {
+                let fallback = ServerEntry::cloud_default(
+                    crate::accounts::default_api_base().to_owned(),
+                    crate::accounts::default_app_base().to_owned(),
+                );
+                let created = Arc::new(ServerContext::new(fallback, self.data_dir.as_deref())?);
+                let fallback_id = created.server_id.clone();
+                map.insert(fallback_id.clone(), created);
+                *self.primary_id.locked() = fallback_id;
+            } else if *self.primary_id.locked() == *id {
+                let next_primary = if map.contains_key(&ServerId::cloud()) {
+                    ServerId::cloud()
+                } else {
+                    map.keys().next().cloned().unwrap_or_else(ServerId::cloud)
+                };
+                *self.primary_id.locked() = next_primary.clone();
+                for (sid, item) in map.iter() {
+                    item.set_primary(*sid == next_primary);
+                }
+            }
+            RemovedServer::Detached(ctx)
+        };
+        self.persist()?;
+        Ok(outcome)
     }
 
     /// Removes `id` from the registry and persists `registry.json`.
