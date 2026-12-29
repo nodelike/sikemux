@@ -550,8 +550,6 @@ pub(crate) fn section(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<
         div()
             .id("rail-limits")
             .flex_none()
-            .px(SPACE_2H)
-            .pb(SPACE_2)
             .child(heading)
             .child(body)
             .into_any_element(),
