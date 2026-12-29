@@ -35,6 +35,34 @@ pub(super) fn running(status: Option<&str>) -> bool {
     !matches!(status, Some("completed" | "failed" | "cancelled"))
 }
 
+/// The server and tool named by a raw `call_mcp_tool` / wrapped MCP payload.
+pub(super) fn proxied_mcp_target(raw_input: Option<&Value>) -> Option<(&str, &str)> {
+    let input = raw_input?.as_object()?;
+    let server = text(input.get("ServerName"))
+        .or_else(|| text(input.get("server")))
+        .map(str::trim)
+        .filter(|server| !server.is_empty())?;
+    let tool = text(input.get("ToolName"))
+        .or_else(|| text(input.get("tool")))
+        .map(str::trim)
+        .filter(|tool| !tool.is_empty())?;
+    Some((server, tool))
+}
+
+fn gateway_inner_name(raw_input: Option<&Value>) -> Option<&str> {
+    let input = raw_input?.as_object()?;
+    text(input.get("name"))
+        .or_else(|| {
+            input
+                .get("Arguments")
+                .or_else(|| input.get("arguments"))
+                .and_then(Value::as_object)
+                .and_then(|nested| text(nested.get("name")))
+        })
+        .map(str::trim)
+        .filter(|inner| !inner.is_empty() && *inner != "call")
+}
+
 /// The tool of ours a call ran: a gateway `call` by the tool it names, a family's by the action
 /// it names, as `browser` with `action: "click"` runs browser_click, else the one it names.
 pub(super) fn sikemux_tool_of<'a>(
@@ -42,15 +70,16 @@ pub(super) fn sikemux_tool_of<'a>(
     raw_input: Option<&'a Value>,
     args: &Map<String, Value>,
 ) -> Cow<'a, str> {
-    let base = sikemux_tool_name(title);
-    let ours = base != title.trim();
+    let mut base = sikemux_tool_name(title);
+    let mut ours = base != title.trim();
+    if !ours {
+        if let Some(("sikemux-tools", tool)) = proxied_mcp_target(raw_input) {
+            base = tool;
+            ours = true;
+        }
+    }
     let name = if ours && base == "call" {
-        raw_input
-            .and_then(Value::as_object)
-            .and_then(|input| text(input.get("name")))
-            .map(str::trim)
-            .filter(|inner| !inner.is_empty() && *inner != "call")
-            .unwrap_or(base)
+        gateway_inner_name(raw_input).unwrap_or(base)
     } else {
         base
     };
@@ -63,6 +92,10 @@ pub(super) fn sikemux_tool_of<'a>(
 /// Our own tools, under whatever server name a host put in front of them.
 pub(super) fn sikemux_tool_name(title: &str) -> &str {
     let named = title.find("sikemux-tools").and_then(|at| {
+        let before = title.get(..at)?;
+        if before.ends_with('/') || before.ends_with('\\') {
+            return None;
+        }
         let rest = title.get(at + "sikemux-tools".len()..)?;
         let rest = match rest.strip_prefix("__") {
             Some(rest) => rest,
@@ -687,7 +720,12 @@ pub(super) fn short_input(input: Option<&Value>) -> Option<Value> {
     let mut kept = Map::new();
     for (key, value) in input.iter().take(MAX_ARGUMENTS) {
         let value = match (key.as_str(), value) {
-            ("arguments", Value::Object(_)) => short_input(Some(value)),
+            ("arguments" | "Arguments", Value::Object(_)) => short_input(Some(value)),
+            ("arguments" | "Arguments", Value::String(raw)) => serde_json::from_str::<Value>(raw)
+                .ok()
+                .filter(Value::is_object)
+                .and_then(|parsed| short_input(Some(&parsed)))
+                .or_else(|| short(value)),
             _ => short(value),
         };
         if let Some(value) = value {

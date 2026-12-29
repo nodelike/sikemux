@@ -7,7 +7,7 @@ use sikemux_view::chat::{ToolAction, ToolCall, ToolFamily, ToolIntent};
 
 use super::row::{agent_arg_value, tool_name};
 use super::servers;
-use super::tools::{sikemux_tool_name, sikemux_tool_of};
+use super::tools::{proxied_mcp_target, sikemux_tool_name, sikemux_tool_of};
 
 /// Calls the reader never needs to see as calls: they show as themselves, or only load
 /// what the agent goes on to use.
@@ -52,6 +52,8 @@ pub(super) fn kind(
             .any(|(spec_name, spec)| spec.plugin.is_none() && *spec_name == candidate)
     };
     let ours = (sikemux_tool_name(&tool.title) != tool.title.trim()
+        || proxied_mcp_target(tool.raw_input.as_ref())
+            .is_some_and(|(srv, _)| srv == "sikemux-tools")
         || (server.is_none() && is_ours_spec(called.as_ref())))
     .then_some(called.as_ref());
     let name = ours

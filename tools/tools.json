@@ -391,6 +391,7 @@
           "for {url}",
           "for {urlGone} to go",
           "for {stable} to settle",
+          "for {script}",
           "{ms}"
         ]
       },
@@ -866,7 +867,7 @@
         "verb": "read",
         "kind": "read",
         "icon": "puzzle",
-        "target": ["{mod}/{collection}/{id}", "{mod}/{collection}", "{mod}"]
+        "target": ["{mod}/{collection}/{id}", "{mod}/{collection}", "{mod}", "{collection}/{id}", "{collection}"]
       },
       "method": "mod.read",
       "description": "Read mod collections or documents.",
@@ -922,7 +923,7 @@
     },
     {
       "name": "page_show",
-      "row": {"verb": "show", "kind": "read", "icon": "presentation", "target": ["{title}", "{path}"]},
+      "row": {"verb": "show", "kind": "read", "icon": "presentation", "target": ["{title}", "{path}", "{paths}", "page {id}"]},
       "method": "page.show",
       "description": "Show a .md/HTML artifact or deliverable file(s).",
       "properties": {
@@ -1326,7 +1327,7 @@
     },
     {
       "name": "sign_in",
-      "row": {"verb": "sign in", "kind": "think", "icon": "user", "target": ["{connectors}", "{harnesses}"]},
+      "row": {"verb": "sign in", "kind": "think", "icon": "user", "target": ["{connectors}", "{harnesses}", "{why}"]},
       "method": "plugins.signin",
       "description": "Sign-in card: atlassian, aws, bitbucket, cloudflare, db, forgejo, github, gitlab, googleplay, linear, posthog, rundeck, signoz, slack, vercel, or harnesses.",
       "properties": {
@@ -1352,7 +1353,7 @@
     },
     {
       "name": "ask",
-      "row": {"verb": "ask", "kind": "think", "icon": "bell", "target": ["{question}"]},
+      "row": {"verb": "ask", "kind": "think", "icon": "bell", "target": ["{question}", "{title}", "{edit}"]},
       "method": "agent.ask",
       "description": "Ask lead/person/teammate.",
       "properties": {
@@ -1480,7 +1481,7 @@
     },
     {
       "name": "decide",
-      "row": {"verb": "decide", "kind": "edit", "icon": "board", "target": ["decision #{decision}", "{text}"]},
+      "row": {"verb": "decide", "kind": "edit", "icon": "board", "target": ["decision #{decision}", "{text}", "{why}"]},
       "method": "decision.keep",
       "description": "Keep project decisions.",
       "properties": {
@@ -1654,7 +1655,15 @@
         "verb": "trigger",
         "kind": "edit",
         "icon": "bolt",
-        "target": ["{title}"],
+        "target": [
+          "{title}",
+          "after CI on {ci}",
+          "after Rundeck run {rundeck}",
+          "for {process}",
+          "for {agent}",
+          "daily at {daily}",
+          "{prompt}"
+        ],
         "detail": [
           "after CI on {ci}",
           "after Rundeck run {rundeck}",
@@ -1715,7 +1724,7 @@
     {
       "name": "git_commit",
       "alwaysLoad": true,
-      "row": {"verb": "commit", "kind": "edit", "icon": "commit", "target": ["{message}"]},
+      "row": {"verb": "commit", "kind": "edit", "icon": "commit", "target": ["{message}", "{paths}"]},
       "method": "git.commit",
       "description": "Commit only the lines you wrote.",
       "properties": {

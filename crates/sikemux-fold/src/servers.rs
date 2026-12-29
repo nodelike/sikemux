@@ -4,7 +4,7 @@
 use serde_json::{Map, Value};
 use sikemux_view::chat::{ToolAction, ToolRow};
 
-use super::row::{basename, first_short_argument, said};
+use super::row::{basename, meaningful_argument, said, tool_summary_fallback};
 
 const MAX_VERB_CHARS: usize = 12;
 
@@ -88,8 +88,29 @@ fn text(args: &Map<String, Value>, key: &str) -> Option<String> {
     (!line.is_empty()).then_some(line)
 }
 
+fn any_text(args: &Map<String, Value>, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(found) = text(args, key) {
+            return Some(found);
+        }
+        if let Some(actual) = args.keys().find(|k| k.eq_ignore_ascii_case(key)) {
+            if let Some(found) = text(args, actual) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 fn jira(name: &str, args: &Map<String, Value>) -> Option<ToolRow> {
-    let key = || text(args, "issueIdOrKey").unwrap_or_default();
+    let key = || {
+        any_text(
+            args,
+            &["issueIdOrKey", "issueKey", "issue_key", "key", "id"],
+        )
+        .or_else(|| meaningful_argument(args))
+        .unwrap_or_default()
+    };
     let mark = Some("jira");
     let row = match name {
         "getJiraIssue" => said(ToolAction::Read, "read", mark, key(), None),
@@ -97,15 +118,19 @@ fn jira(name: &str, args: &Map<String, Value>) -> Option<ToolRow> {
             ToolAction::Search,
             "search",
             mark,
-            text(args, "jql").unwrap_or_default(),
+            any_text(args, &["jql", "query", "search"])
+                .or_else(|| meaningful_argument(args))
+                .unwrap_or_default(),
             None,
         ),
         "createJiraIssue" => said(
             ToolAction::Edit,
             "create",
             mark,
-            text(args, "summary").unwrap_or_default(),
-            text(args, "projectKey"),
+            any_text(args, &["summary", "title", "name"])
+                .or_else(|| meaningful_argument(args))
+                .unwrap_or_default(),
+            any_text(args, &["projectKey", "project"]),
         ),
         "editJiraIssue" => said(ToolAction::Edit, "edit", mark, key(), None),
         "transitionJiraIssue" => said(
@@ -113,7 +138,7 @@ fn jira(name: &str, args: &Map<String, Value>) -> Option<ToolRow> {
             "move",
             mark,
             key(),
-            text(args, "transitionName").map(|status| format!("to {status}")),
+            any_text(args, &["transitionName", "status"]).map(|status| format!("to {status}")),
         ),
         "addCommentToJiraIssue" | "addOrEditJiraIssueComment" => {
             said(ToolAction::Edit, "comment", mark, key(), None)
@@ -126,7 +151,9 @@ fn jira(name: &str, args: &Map<String, Value>) -> Option<ToolRow> {
             ToolAction::Search,
             "find",
             mark,
-            text(args, "query").unwrap_or_default(),
+            any_text(args, &["query", "search", "text"])
+                .or_else(|| meaningful_argument(args))
+                .unwrap_or_default(),
             None,
         ),
         _ => return None,
@@ -138,19 +165,34 @@ fn jira(name: &str, args: &Map<String, Value>) -> Option<ToolRow> {
 fn browser(name: &str, args: &Map<String, Value>) -> Option<ToolRow> {
     use ToolAction as A;
     let arg = |key: &str| text(args, key);
-    let quoted = |key: &str| arg(key).map(|text| format!("“{text}”"));
-    let tab = || arg("tabId").map(|tab| format!("tab {tab}"));
+    let quoted = |keys: &[&str]| any_text(args, keys).map(|text| format!("“{text}”"));
+    let tab = || any_text(args, &["tabId", "tab", "tab_id"]).map(|tab| format!("tab {tab}"));
     let name = name.strip_suffix("_mcp").unwrap_or(name);
     let (action, verb, icon, target) = match name {
-        "navigate" | "preview_start" => (A::Fetch, "open", "globe", arg("url").map(page)),
-        "javascript_tool" => (A::Execute, "eval", "code", arg("text")),
+        "navigate" | "preview_start" => (
+            A::Fetch,
+            "open",
+            "globe",
+            any_text(args, &["url", "href", "link"]).map(page),
+        ),
+        "javascript_tool" => (
+            A::Execute,
+            "eval",
+            "code",
+            any_text(args, &["text", "script", "code"]),
+        ),
         "computer" => return computer(args),
         "browser_batch" => {
             let steps = args.get("actions").and_then(Value::as_array).map(Vec::len);
             let target = steps.map(|steps| format!("{steps}-step sequence"));
             (A::Edit, "act", "steps", target)
         }
-        "find" => (A::Search, "find", "search", quoted("query")),
+        "find" => (
+            A::Search,
+            "find",
+            "search",
+            quoted(&["query", "text", "selector"]),
+        ),
         "read_page" | "get_page_text" => (A::Read, "read", "eye", Some("the page".into())),
         "form_input" => (
             A::Edit,
@@ -175,7 +217,7 @@ fn browser(name: &str, args: &Map<String, Value>) -> Option<ToolRow> {
             A::Read,
             "network",
             "network",
-            quoted("urlPattern").or(Some("recent requests".into())),
+            quoted(&["urlPattern", "filter"]).or(Some("recent requests".into())),
         ),
         "preview_logs" => (A::Read, "read", "log-lines", Some("preview logs".into())),
         "preview_stop" => (A::Execute, "stop", "stop", Some("the preview".into())),
@@ -186,7 +228,9 @@ fn browser(name: &str, args: &Map<String, Value>) -> Option<ToolRow> {
         action,
         verb,
         Some(icon),
-        target.unwrap_or_default(),
+        target
+            .or_else(|| meaningful_argument(args))
+            .unwrap_or_default(),
         None,
     ))
 }
@@ -261,7 +305,11 @@ fn any(name: &str, args: &Map<String, Value>, server: Option<&str>, mark: Option
         .filter(|(key, _)| key.as_str() != "cloudId")
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
-    let target = first_short_argument(&given).unwrap_or_else(|| rest.join(" "));
+    let rest_words = rest.join(" ");
+    let target = meaningful_argument(&given)
+        .or_else(|| (!rest_words.is_empty()).then_some(rest_words))
+        .or_else(|| tool_summary_fallback(&given))
+        .unwrap_or_default();
     let mut row = said(
         ToolAction::Mcp,
         &verb,

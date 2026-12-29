@@ -13,7 +13,11 @@ use super::kinds;
 use super::own;
 use super::servers;
 use super::tool_rows::SPECS;
-use super::tools::{sikemux_tool_name, sikemux_tool_of};
+use super::tools::{proxied_mcp_target, sikemux_tool_name, sikemux_tool_of};
+
+#[cfg(test)]
+#[path = "row_tests.rs"]
+mod row_tests;
 
 /// How a row of one of our tools reads, declared beside the tool's schema in
 /// tools/tools.json or its plugin's manifest. The first template whose every
@@ -34,14 +38,12 @@ const MAX_VERB_CHARS: usize = 12;
 
 pub(super) fn row(tool: &ToolCall, full_input: Option<&Value>) -> ToolRow {
     let args = arguments(tool.raw_input.as_ref());
-    let mut row = match spec(&sikemux_tool_of(
-        &tool.title,
-        tool.raw_input.as_ref(),
-        &args,
-    ))
-    .or_else(|| browser_spec(&tool.title))
+    let called = sikemux_tool_of(&tool.title, tool.raw_input.as_ref(), &args);
+    let mut row = match spec(called.as_ref())
+        .map(|spec| (called.as_ref(), spec))
+        .or_else(|| browser_spec(&tool.title))
     {
-        Some(spec) => ours(spec, &args),
+        Some((name, spec)) => ours(name, spec, &args),
         None => {
             let mut row = theirs(tool, &args);
             own::reword(tool, &args, &mut row, full_input);
@@ -216,6 +218,19 @@ pub(super) fn agent_arg_value(args: &Map<String, Value>) -> Option<&Value> {
         .map(|(_, value)| value)
 }
 
+fn agent_arg_value_for<'a>(tool_name: &str, args: &'a Map<String, Value>) -> Option<&'a Value> {
+    agent_arg_value(args).or_else(|| {
+        let extra: &[&str] = match tool_name {
+            "agent_read" => &["name", "id"],
+            "agent_send" | "agent_close" | "agent_stop" | "agent_wait" | "agent_account" => {
+                &["id", "ids"]
+            }
+            _ => &[],
+        };
+        lookup_alias(args, extra)
+    })
+}
+
 fn agent_arg_names(args: &Map<String, Value>) -> Vec<&str> {
     let Some(value) = agent_arg_value(args) else {
         return Vec::new();
@@ -373,16 +388,26 @@ fn spec(title: &str) -> Option<&'static Spec> {
 }
 
 /// Our browser's tools reached through a browser server of its own, such as `sikemux-browser`.
-fn browser_spec(title: &str) -> Option<&'static Spec> {
+fn browser_spec(title: &str) -> Option<(&str, &'static Spec)> {
     match label(title) {
-        (Some(server), name) if servers::is_browser(server) => spec(name),
+        (Some(server), name) if servers::is_browser(server) => {
+            spec(name).map(|spec| (sikemux_tool_name(name), spec))
+        }
         _ => None,
     }
 }
 
-fn ours(spec: &Spec, args: &Map<String, Value>) -> ToolRow {
-    let filled = fill(spec.target, args).unwrap_or_default();
-    let file = is_path(&filled).then(|| filled.clone());
+fn ours(tool_name: &str, spec: &Spec, args: &Map<String, Value>) -> ToolRow {
+    let (filled, may_be_file) = match fill_with_template(tool_name, spec.target, args) {
+        Some((filled, template)) => (
+            filled,
+            template.contains("{path}")
+                || template.contains("{outputPath}")
+                || template.contains("{file}"),
+        ),
+        None => (fallback_target(tool_name, args).unwrap_or_default(), false),
+    };
+    let file = (may_be_file && is_path(&filled)).then(|| filled.clone());
     let (target, lines) = match &file {
         Some(file) => {
             let named = basename(without_line(file)).to_owned();
@@ -398,12 +423,7 @@ fn ours(spec: &Spec, args: &Map<String, Value>) -> ToolRow {
         }
         None => (filled, None),
     };
-    let detail = fill(spec.detail, args)
-        .or_else(|| {
-            (spec.verb == "message" && spec.detail == ["{text}"])
-                .then(|| fill(&["{message}", "{content}", "{body}", "{value}"], args))
-                .flatten()
-        })
+    let detail = fill(tool_name, spec.detail, args)
         .or(lines)
         .filter(|detail| !detail.is_empty() && *detail != target);
     ToolRow {
@@ -450,11 +470,21 @@ pub(super) fn activity(verb: &str, target: &str) -> String {
 /// A process run or a background command's output file by what started it rather than
 /// its id or path, and a wait on one by what it waits to see.
 pub(super) fn name_run(tool: &mut ToolCall, runs: &HashMap<String, String>) {
+    if tool.row.plugin.is_some() {
+        return;
+    }
     let args = arguments(tool.raw_input.as_ref());
+    let called = sikemux_tool_of(&tool.title, tool.raw_input.as_ref(), &args);
     let text = |key: &str| args.get(key).and_then(Value::as_str);
     let row = &mut tool.row;
     let task = || text("task_id").or_else(|| text("shell_id"));
-    let named = match (text("executionId"), text("file")) {
+    let exec_id = matches!(
+        called.as_ref(),
+        "process_read" | "process_stop" | "events_wait"
+    )
+    .then(|| resolve_arg_text(called.as_ref(), "executionId", &args))
+    .flatten();
+    let named = match (exec_id.as_deref(), text("file")) {
         (Some(id), _) => Some((id, runs.get(id).map_or("a process", String::as_str))),
         (None, Some(file)) => Some((
             file,
@@ -493,6 +523,9 @@ pub(super) fn name_run(tool: &mut ToolCall, runs: &HashMap<String, String>) {
 
 fn theirs(tool: &ToolCall, args: &Map<String, Value>) -> ToolRow {
     if let (Some(server), name) = label(&tool.title) {
+        return servers::row(server, name, args);
+    }
+    if let Some((server, name)) = proxied_mcp_target(tool.raw_input.as_ref()) {
         return servers::row(server, name, args);
     }
     let name = tool.title.as_str();
@@ -721,55 +754,556 @@ fn fits(text: &str, most: usize) -> bool {
     text.encode_utf16().count() <= most
 }
 
+fn unwrap_arguments_once(obj: &Map<String, Value>) -> Option<Map<String, Value>> {
+    let args = obj.get("arguments").or_else(|| obj.get("Arguments"))?;
+    if let Some(map) = args.as_object() {
+        return Some(map.clone());
+    }
+    if let Some(raw) = args.as_str() {
+        if let Ok(map) = serde_json::from_str::<Map<String, Value>>(raw) {
+            return Some(map);
+        }
+    }
+    None
+}
+
 pub(super) fn arguments(input: Option<&Value>) -> Map<String, Value> {
     let Some(obj) = input.and_then(Value::as_object) else {
         return Map::new();
     };
-    if let Some(args) = obj.get("arguments") {
-        if let Some(map) = args.as_object() {
-            return map.clone();
-        }
-        if let Some(raw) = args.as_str() {
-            if let Ok(map) = serde_json::from_str::<Map<String, Value>>(raw) {
-                return map;
-            }
-        }
-    }
-    obj.clone()
+    let Some(first) = unwrap_arguments_once(obj) else {
+        return obj.clone();
+    };
+    unwrap_arguments_once(&first).unwrap_or(first)
 }
 
 /// Some agents hand over the server and tool beside the arguments rather than the arguments alone.
 pub(super) fn arguments_in(input: Option<&Value>) -> Option<&Map<String, Value>> {
     let input = input?.as_object()?;
-    Some((input.get("arguments").and_then(Value::as_object)).unwrap_or(input))
+    let inner = input
+        .get("arguments")
+        .or_else(|| input.get("Arguments"))
+        .and_then(Value::as_object)
+        .unwrap_or(input);
+    Some(
+        inner
+            .get("arguments")
+            .or_else(|| inner.get("Arguments"))
+            .and_then(Value::as_object)
+            .unwrap_or(inner),
+    )
 }
 
-pub(super) fn first_short_argument(args: &Map<String, Value>) -> Option<String> {
-    let first = args
-        .values()
-        .filter_map(Value::as_str)
-        .find(|text| !text.trim().is_empty() && !text.contains('\n'))?;
-    fits(first, MAX_DETAIL_CHARS).then(|| first.trim().to_owned())
+/// A short, safe, human-readable subject from an argument map when no template filled.
+/// Picks identifying keys in semantic order, skips secrets and boilerplate, and falls back
+/// to `toolSummary` only if no identifying argument is present.
+pub(super) fn meaningful_argument(args: &Map<String, Value>) -> Option<String> {
+    const PRIORITY_KEYS: &[&str] = &[
+        "title",
+        "summary",
+        "subject",
+        "name",
+        "job",
+        "jobId",
+        "job_id",
+        "execution",
+        "executionId",
+        "execution_id",
+        "issueIdOrKey",
+        "issueKey",
+        "issue_key",
+        "issue",
+        "pr",
+        "pull",
+        "prId",
+        "pr_id",
+        "pull_request_id",
+        "number",
+        "run",
+        "runId",
+        "run_id",
+        "stepId",
+        "step_id",
+        "service",
+        "project",
+        "repo",
+        "repository",
+        "repo_slug",
+        "cluster",
+        "database",
+        "db",
+        "table",
+        "sql",
+        "query",
+        "jql",
+        "expression",
+        "filter",
+        "search",
+        "url",
+        "href",
+        "link",
+        "path",
+        "file",
+        "file_path",
+        "paths",
+        "id",
+        "ids",
+        "ref",
+        "channel",
+        "traceId",
+        "trace_id",
+        "group",
+        "zone",
+        "target",
+        "command",
+        "script",
+        "code",
+        "question",
+        "what",
+        "text",
+        "message",
+        "prompt",
+        "description",
+        "why",
+        "reason",
+        "edit",
+        "tabId",
+        "tab",
+    ];
+    for key in PRIORITY_KEYS {
+        if let Some((actual_key, value)) = args
+            .get_key_value(*key)
+            .or_else(|| args.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)))
+        {
+            if is_sensitive_key(actual_key) {
+                continue;
+            }
+            if let Some(formatted) = safe_fallback_value(actual_key, value) {
+                return Some(formatted);
+            }
+        }
+    }
+    for (key, value) in args {
+        if is_sensitive_key(key) || is_noise_key(key) {
+            continue;
+        }
+        if let Some(formatted) = safe_fallback_value(key, value) {
+            return Some(formatted);
+        }
+    }
+    tool_summary_fallback(args)
+}
+
+pub(super) fn tool_summary_fallback(args: &Map<String, Value>) -> Option<String> {
+    let value = args
+        .get("toolSummary")
+        .or_else(|| args.get("tool_summary"))?;
+    safe_fallback_value("toolSummary", value)
+}
+
+fn is_sensitive_key(key: &str) -> bool {
+    let lowered = key.to_ascii_lowercase();
+    const EXACT: &[&str] = &[
+        "auth",
+        "authorization",
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "token",
+        "cookie",
+        "cookies",
+        "credential",
+        "credentials",
+        "apikey",
+        "api_key",
+        "bearer",
+        "jwt",
+        "totp",
+        "otp",
+        "pin",
+        "headers",
+        "env",
+        "passwordfile",
+        "password_file",
+    ];
+    if EXACT.contains(&lowered.as_str()) {
+        return true;
+    }
+    const PARTS: &[&str] = &[
+        "password",
+        "passwd",
+        "passphrase",
+        "secret",
+        "token",
+        "apikey",
+        "api_key",
+        "access_key",
+        "accesskey",
+        "private_key",
+        "privatekey",
+        "signing_key",
+        "signingkey",
+        "ssh_key",
+        "sshkey",
+        "credential",
+        "authorization",
+        "cookie",
+        "bearer",
+        "totp",
+    ];
+    PARTS.iter().any(|part| lowered.contains(part))
+}
+
+fn is_noise_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "action"
+            | "toolsummary"
+            | "tool_summary"
+            | "wait"
+            | "tail"
+            | "last"
+            | "limit"
+            | "max"
+            | "offset"
+            | "format"
+            | "plain"
+            | "raw"
+            | "verbose"
+            | "quiet"
+            | "background"
+            | "timeout"
+            | "timeoutms"
+            | "timeout_ms"
+            | "report"
+            | "cloudid"
+            | "allprojects"
+            | "fullpage"
+            | "annotate"
+            | "newtab"
+            | "hard"
+            | "force"
+            | "blocked"
+            | "updating"
+            | "withdraw"
+    )
+}
+
+fn looks_secret(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.starts_with("-----BEGIN ")
+        || trimmed.starts_with("Bearer ")
+        || trimmed.starts_with("ghp_")
+        || trimmed.starts_with("gho_")
+        || trimmed.starts_with("github_pat_")
+        || trimmed.starts_with("sk-")
+        || trimmed.starts_with("xoxb-")
+        || trimmed.starts_with("xoxp-")
+        || trimmed.starts_with("AKIA")
+    {
+        return true;
+    }
+    trimmed.starts_with("eyJ") && trimmed.matches('.').count() == 2 && trimmed.len() > 40
+}
+
+fn truncate_subject(text: &str) -> String {
+    let trimmed = text.trim();
+    if fits(trimmed, MAX_DETAIL_CHARS) {
+        return trimmed.to_owned();
+    }
+    let mut units = 0;
+    for (at, ch) in trimmed.char_indices() {
+        units += ch.len_utf16();
+        if units >= MAX_DETAIL_CHARS {
+            let prefix = trimmed.get(..at).unwrap_or(trimmed).trim_end();
+            return format!("{prefix}…");
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn safe_fallback_value(key: &str, value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => {
+            let line = text.lines().find(|line| !line.trim().is_empty())?.trim();
+            if looks_secret(line) {
+                return None;
+            }
+            let shown =
+                if key.to_ascii_lowercase().contains("path") || key.eq_ignore_ascii_case("file") {
+                    basename(line)
+                } else {
+                    line
+                };
+            (!shown.is_empty()).then(|| truncate_subject(shown))
+        }
+        Value::Number(number) => Some(if key == "ms" || key.ends_with("Ms") {
+            number.as_f64().map_or_else(|| number.to_string(), duration)
+        } else {
+            number.to_string()
+        }),
+        Value::Array(items) if !items.is_empty() => {
+            let texts: Vec<String> = items
+                .iter()
+                .take(3)
+                .filter_map(|item| match item {
+                    Value::String(text) => {
+                        let line = text.lines().next()?.trim();
+                        (!line.is_empty() && !looks_secret(line)).then(|| {
+                            if key.to_ascii_lowercase().contains("path")
+                                || key.eq_ignore_ascii_case("files")
+                            {
+                                basename(line).to_owned()
+                            } else {
+                                line.to_owned()
+                            }
+                        })
+                    }
+                    Value::Number(number) => Some(number.to_string()),
+                    _ => None,
+                })
+                .collect();
+            if texts.is_empty() {
+                return None;
+            }
+            let mut joined = texts.join(", ");
+            if items.len() > 3 {
+                joined.push_str(", …");
+            }
+            Some(truncate_subject(&joined))
+        }
+        _ => None,
+    }
+}
+
+fn lookup_alias<'a>(args: &'a Map<String, Value>, aliases: &[&str]) -> Option<&'a Value> {
+    for alias in aliases {
+        if let Some(value) = args.get(*alias).or_else(|| {
+            args.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(alias))
+                .map(|(_, v)| v)
+        }) {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn is_codehost_tool(tool_name: &str) -> bool {
+    tool_name.starts_with("bitbucket_")
+        || tool_name.starts_with("gitlab_")
+        || tool_name.starts_with("forgejo_")
+        || tool_name.starts_with("github_")
+}
+
+fn aliases_for(tool_name: &str, key: &str) -> &'static [&'static str] {
+    match key {
+        "executionId" => &["execution", "execution_id", "executionid", "id"],
+        "processId" => &[
+            "process",
+            "process_id",
+            "processid",
+            "name",
+            "task",
+            "taskid",
+            "task_id",
+            "id",
+        ],
+        "job" => &["jobid", "job_id", "id"],
+        "number" => &[
+            "pr",
+            "pull",
+            "prid",
+            "pr_id",
+            "pull_request_id",
+            "pullrequestid",
+            "issue",
+            "issue_number",
+            "mr",
+            "iid",
+            "id",
+        ],
+        "runId" => &[
+            "run",
+            "run_id",
+            "runid",
+            "pipeline",
+            "pipeline_id",
+            "pipelineid",
+            "id",
+        ],
+        "jobId" => &["stepid", "step_id", "step", "job_id", "jobid", "id"],
+        "head" => &["source", "source_branch", "branch"],
+        "base" => &["destination", "destination_branch", "target_branch"],
+        "database" => &["db", "db_name", "dbname"],
+        "sql" => &["query"],
+        "table" => &["table_name", "tablename"],
+        "group" => &["loggroup", "log_group", "loggroupname", "log_group_name"],
+        "cluster" => &["clustername", "cluster_name"],
+        "service" => &["servicename", "service_name"],
+        "traceId" => &["trace_id", "traceid", "trace"],
+        "loadBalancer" => &["load_balancer", "loadbalancer", "lb"],
+        "targetGroup" => &["target_group", "targetgroup", "tg"],
+        "zone" => &[
+            "hostedzoneid",
+            "hosted_zone_id",
+            "zoneid",
+            "zone_id",
+            "domain",
+        ],
+        "channel" => &["channel_id", "channelid"],
+        "package" => &["packagename", "package_name", "appid", "applicationid"],
+        "bundleId" => &["bundle_id", "bundleid", "app", "appid", "app_id"],
+        "script" => &["expression", "code", "js", "javascript", "function"],
+        "selector" => &["query", "css"],
+        "expression" => &["query", "filter", "where"],
+        "url" => &["href", "link"],
+        "paths" => &["files", "file", "path"],
+        "path" => &["file", "file_path", "filepath"],
+        "file" => &["path", "file_path", "filepath"],
+        "index" => &["element", "ref", "number"],
+        "tabId" => &["tab", "tab_id", "tabid"],
+        "trigger" => &["id", "triggerid", "trigger_id"],
+        "task" => &["id", "taskid", "task_id"],
+        "decision" => &["id", "decision_id", "decisionid"],
+        "target" if tool_name == "who_wrote" => &[
+            "run", "commit", "test", "path", "url", "file", "runid", "run_id", "what", "query",
+        ],
+        "words" => &["query", "what", "question"],
+        "query" => &["q", "search", "words"],
+        "process" => &["processid", "process_id", "executionid", "execution_id"],
+        "result" => &["note"],
+        "device" => &["udid"],
+        "label" => &["name"],
+        "title"
+            if matches!(
+                tool_name,
+                "trigger_add" | "ask" | "page_show" | "page_share"
+            ) =>
+        {
+            &["label"]
+        }
+        "text"
+            if matches!(
+                tool_name,
+                "agent_send" | "decide" | "memory_add" | "memory_update" | "signoz_logs"
+            ) =>
+        {
+            &["message", "content", "body", "value", "what"]
+        }
+        _ => &[],
+    }
+}
+
+fn resolve_arg_text(tool_name: &str, key: &str, args: &Map<String, Value>) -> Option<String> {
+    if let Some(value) = args.get(key) {
+        if let Some(text) = value_text(key, value) {
+            return Some(text);
+        }
+    }
+    if key == "name" && is_codehost_tool(tool_name) {
+        if let Some(slug) = lookup_alias(
+            args,
+            &["repo", "repository", "repo_slug", "reposlug", "slug"],
+        )
+        .and_then(Value::as_str)
+        {
+            let trimmed = slug.trim().trim_matches('/');
+            let repo = trimmed
+                .rsplit_once('/')
+                .map_or(trimmed, |(_, repo)| repo)
+                .trim();
+            if !repo.is_empty() {
+                return Some(repo.to_owned());
+            }
+        }
+    }
+    if matches!(key, "agent" | "agents") || (key == "to" && tool_name.starts_with("agent_")) {
+        if let Some(value) = agent_arg_value_for(tool_name, args) {
+            if let Some(text) = value_text(key, value) {
+                return Some(text);
+            }
+        }
+    }
+    let aliases = aliases_for(tool_name, key);
+    if !aliases.is_empty() {
+        if let Some(value) = lookup_alias(args, aliases) {
+            if let Some(text) = value_text(key, value) {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
+fn fallback_target(tool_name: &str, args: &Map<String, Value>) -> Option<String> {
+    if args.is_empty() {
+        return None;
+    }
+    match tool_name {
+        "git_commit" => {
+            let flags: Vec<&str> = ["sync", "land", "push"]
+                .into_iter()
+                .filter(|flag| args.get(*flag).and_then(Value::as_bool) == Some(true))
+                .collect();
+            if !flags.is_empty() {
+                return Some(flags.join(" & "));
+            }
+        }
+        "browser_wait" => {
+            if args.get("networkIdle").and_then(Value::as_bool) == Some(true) {
+                return Some("for network idle".to_owned());
+            }
+            if args.contains_key("timeoutMs") || args.contains_key("tabId") {
+                return Some("for page".to_owned());
+            }
+        }
+        "browser_screenshot" => {
+            if args.get("fullPage").and_then(Value::as_bool) == Some(true) {
+                return Some("full page".to_owned());
+            }
+            if args.contains_key("tabId") || args.contains_key("annotate") {
+                return Some("the page".to_owned());
+            }
+        }
+        "ask" if args.get("withdraw").and_then(Value::as_bool) == Some(true) => {
+            return Some("withdraw".to_owned());
+        }
+        "decide" => match args.get("retire") {
+            Some(Value::Number(id)) => return Some(format!("retire #{id}")),
+            Some(Value::String(id)) if !id.trim().is_empty() => {
+                return Some(format!("retire #{}", id.trim()));
+            }
+            Some(Value::Bool(true)) => return Some("retire".to_owned()),
+            _ => {}
+        },
+        _ => {}
+    }
+    meaningful_argument(args)
 }
 
 /// The first template whose every argument the call was given, filled in.
-fn fill(templates: &[&str], args: &Map<String, Value>) -> Option<String> {
+fn fill(tool_name: &str, templates: &[&str], args: &Map<String, Value>) -> Option<String> {
+    fill_with_template(tool_name, templates, args).map(|(filled, _)| filled)
+}
+
+fn fill_with_template<'a>(
+    tool_name: &str,
+    templates: &[&'a str],
+    args: &Map<String, Value>,
+) -> Option<(String, &'a str)> {
     templates.iter().find_map(|template| {
         let mut filled = String::new();
         let mut rest = *template;
         while let Some((before, after_open)) = rest.split_once('{') {
             let (key, after) = after_open.split_once('}')?;
             filled.push_str(before);
-            let value = args.get(key).or_else(|| {
-                matches!(key, "agent" | "agents" | "to")
-                    .then(|| agent_arg_value(args))
-                    .flatten()
-            })?;
-            filled.push_str(&value_text(key, value)?);
+            filled.push_str(&resolve_arg_text(tool_name, key, args)?);
             rest = after;
         }
         filled.push_str(rest);
-        Some(filled)
+        Some((filled, *template))
     })
 }
 
