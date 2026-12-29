@@ -451,26 +451,34 @@ pub(super) fn happened_here(core: &Core, host: &str, params: HappenedParams) -> 
     if let Some(happened) = happened {
         core.harness()
             .note_agent(&foreign.project, happened.kind(), &foreign.agent_id);
-        if foreign.role == Role::Lead {
-            match happened {
-                Happened::Working => {
+        match happened {
+            Happened::Working => {
+                if foreign.role == Role::Lead {
                     core.harness()
                         .mailbox
                         .remote_lead_working(&foreign.agent_id);
                 }
-                Happened::Done | Happened::Stopped | Happened::Failed => {
-                    core.note_linked_turn_ended(&foreign.agent_id);
-                }
-                Happened::Gone => {
-                    if core.harness().mailbox.remote_lead_gone(&foreign.agent_id) {
-                        super::super::finished::moved(core);
-                    }
-                }
-                Happened::NeedsYou => {}
             }
+            Happened::Done | Happened::Stopped | Happened::Failed => {
+                core.note_linked_turn_ended(
+                    &foreign.agent_id,
+                    matches!(happened, Happened::Stopped | Happened::Failed),
+                    foreign.role == Role::Lead,
+                );
+            }
+            Happened::Gone => {
+                super::super::questions::updating_turn_ended(core, &foreign.agent_id, true);
+                if foreign.role == Role::Lead
+                    && core.harness().mailbox.remote_lead_gone(&foreign.agent_id)
+                {
+                    super::super::finished::moved(core);
+                }
+            }
+            Happened::NeedsYou => {}
         }
         let leads = foreign.role == Role::Lead && leads_here(core, &foreign.agent_id, None);
         if closed && !leads {
+            super::super::questions::updating_turn_ended(core, &foreign.agent_id, true);
             core.hosts().peers.forget(&foreign.agent_id);
             core.hosts().team.close(&foreign.agent_id);
             super::super::now::asks::closing(core, &foreign.agent_id);

@@ -522,12 +522,24 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             ));
         }
         Found::Closed(name, ran) if calls_off(&message_text(core, &request.params)?) => {
+            if updating_ask.is_some() {
+                return Err(format!(
+                    "{} had closed and this message calls it off, so it will not update the ask",
+                    at_name(&name)
+                ));
+            }
             return Ok(called_off(
                 &name,
                 &format!("{}, cli {}", ran.session_id, ran.provider),
             ));
         }
         Found::ClosedElsewhere(name) if calls_off(&message_text(core, &request.params)?) => {
+            if updating_ask.is_some() {
+                return Err(format!(
+                    "{} had closed and this message calls it off, so it will not update the ask",
+                    at_name(&name)
+                ));
+            }
             return Ok(called_off(&name, &name));
         }
         Found::Closed(name, ran) => {
@@ -562,7 +574,7 @@ pub(crate) async fn send(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         }
     };
     let from = letter.from_id.clone();
-    if answers.is_none() && run_on.is_none() {
+    if answers.is_none() && run_on.is_none() && updating_ask.is_none() {
         if let Some(auto) =
             super::teammate_asks::intercept_worker_status_ping(core, &from, &target, &letter.text)
         {
@@ -820,6 +832,16 @@ pub(crate) async fn try_send_peer_a2a(
     }
     if switching {
         return Some(Err("runOn cannot be used with peer A2A targets".into()));
+    }
+    if request
+        .params
+        .get("ask")
+        .and_then(Value::as_str)
+        .is_some_and(|ask| !ask.trim().is_empty())
+    {
+        return Some(Err(
+            "ask is only supported for local or linked-host agents, not peer A2A messages".into(),
+        ));
     }
     let org_policy = super::yolo_policy::resolve_for_org(core, &resolved.scope_id);
     if org_policy
