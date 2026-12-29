@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 
-use crate::http::{client, data_url, fetch_image};
+use crate::http::{client, data_url, fetch_bounded, fetch_image};
 use sikemux_view::updates::{Contributor, ReleaseCredits};
 
 const REPO_API: &str = "https://api.github.com/repos/nodelike/sikemux";
@@ -26,7 +26,9 @@ const COMMITS_PER_PAGE: usize = 100;
 /// The modal draws avatars at 30 points, so 64 pixels stays sharp on a retina screen.
 const AVATAR_PIXELS: u32 = 64;
 const MAX_AVATAR_BYTES: usize = 64 * 1024;
+const MAX_INLINE_AVATARS: usize = 24;
 const MAX_AVATARS: usize = 64;
+const MAX_CHANGES_BYTES: usize = 2 * 1024 * 1024;
 const MAX_MANIFEST_HOPS: usize = 16;
 const MANIFEST_START: &str = "<!-- sikemux-release-manifest";
 const MANIFEST_END: &str = "-->";
@@ -163,11 +165,44 @@ struct ReleaseManifest {
     credits: Option<ReleaseCredits>,
 }
 
+fn parse_release_tag(tag: &str) -> Option<Version> {
+    Version::parse(tag.strip_prefix('v')?).ok()
+}
+
 fn is_valid_avatar_data(url: &str, data: &str) -> bool {
-    url.starts_with(AVATAR_ORIGIN)
-        && ["png", "jpeg", "gif", "webp"]
-            .iter()
-            .any(|kind| data.starts_with(&format!("data:image/{kind};base64,")))
+    if !url.starts_with(AVATAR_ORIGIN) || data.len() > MAX_AVATAR_BYTES {
+        return false;
+    }
+    ["png", "jpeg", "gif", "webp"]
+        .iter()
+        .find_map(|kind| data.strip_prefix(&format!("data:image/{kind};base64,")))
+        .is_some_and(|payload| !payload.is_empty())
+}
+
+fn bounded_inline_avatars<'a>(
+    raw: &HashMap<String, String>,
+    priority_urls: impl Iterator<Item = &'a str>,
+) -> HashMap<String, String> {
+    let mut kept = HashMap::new();
+    for url in priority_urls {
+        if kept.len() >= MAX_INLINE_AVATARS {
+            return kept;
+        }
+        if let Some(data) = raw.get(url) {
+            if is_valid_avatar_data(url, data) {
+                kept.insert(url.to_owned(), data.clone());
+            }
+        }
+    }
+    for (url, data) in raw {
+        if kept.len() >= MAX_INLINE_AVATARS {
+            break;
+        }
+        if !kept.contains_key(url) && is_valid_avatar_data(url, data) {
+            kept.insert(url.clone(), data.clone());
+        }
+    }
+    kept
 }
 
 /// The manifest is not signed, so only links back to this repository and inline images are kept.
@@ -179,9 +214,13 @@ pub fn bundled_credits(manifest: &serde_json::Value) -> Option<ReleaseCredits> {
     credits
         .contributors
         .retain(|person| person.avatar.starts_with(AVATAR_ORIGIN));
-    credits
-        .avatars
-        .retain(|url, data| is_valid_avatar_data(url, data));
+    credits.avatars = bounded_inline_avatars(
+        &credits.avatars,
+        credits
+            .contributors
+            .iter()
+            .map(|person| person.avatar.as_str()),
+    );
     Some(credits)
 }
 
@@ -294,7 +333,7 @@ pub fn max_version(a: &str, b: &str) -> String {
         (Ok(va), Ok(vb)) => if va >= vb { a } else { b }.to_owned(),
         (Ok(_), Err(_)) => a.to_owned(),
         (Err(_), Ok(_)) => b.to_owned(),
-        (Err(_), Err(_)) => if !a.is_empty() { a } else { b }.to_owned(),
+        (Err(_), Err(_)) => a.max(b).to_owned(),
     }
 }
 
@@ -308,14 +347,20 @@ fn baked_history() -> Option<&'static BundledHistory> {
 fn parse_bundled_history(changes: &str) -> Option<BundledHistory> {
     let (markdown, after_start) = changes.split_once(MANIFEST_START)?;
     let (_, after_line) = after_start.split_once('\n')?;
-    let (json_block, _) = after_line.split_once(MANIFEST_END)?;
+    let (json_block, _) = after_line.rsplit_once(MANIFEST_END)?;
     let manifest: HistoryManifest = serde_json::from_str(json_block.trim()).ok()?;
     if manifest.v != 1
         || manifest.releases.is_empty()
+        || parse_release_tag(&manifest.target).is_none()
         || manifest.releases.last()?.tag != manifest.target
     {
         return None;
     }
+    let base_version = if manifest.base.is_empty() {
+        None
+    } else {
+        Some(parse_release_tag(&manifest.base)?)
+    };
 
     let mut bullets_by_tag: HashMap<&str, Vec<String>> = HashMap::new();
     if let Some((_, shipped)) = shipped_since_stable(markdown) {
@@ -329,14 +374,19 @@ fn parse_bundled_history(changes: &str) -> Option<BundledHistory> {
 
     let mut segments = Vec::with_capacity(manifest.releases.len());
     for release in manifest.releases {
-        let version = Version::parse(release.tag.trim_start_matches('v')).ok()?;
+        let version = parse_release_tag(&release.tag)?;
+        let aliases = release
+            .aliases
+            .into_iter()
+            .filter(|alias| parse_release_tag(alias).is_some())
+            .collect();
         let changes = bullets_by_tag
             .remove(release.tag.as_str())
             .unwrap_or_default();
         segments.push(HistorySegment {
             tag: release.tag,
             version,
-            aliases: release.aliases,
+            aliases,
             date: release.date,
             stable: release.stable,
             commits: release.commits,
@@ -345,16 +395,19 @@ fn parse_bundled_history(changes: &str) -> Option<BundledHistory> {
         });
     }
 
-    let avatars = manifest
-        .avatars
+    let avatars = bounded_inline_avatars(
+        &manifest.avatars,
+        manifest.people.iter().map(|person| person.avatar.as_str()),
+    );
+    let base_aliases = manifest
+        .base_aliases
         .into_iter()
-        .filter(|(url, data)| is_valid_avatar_data(url, data))
+        .filter(|alias| parse_release_tag(alias).is_some())
         .collect();
-    let base_version = Version::parse(manifest.base.trim_start_matches('v')).ok();
     Some(BundledHistory {
         base: manifest.base,
         base_version,
-        base_aliases: manifest.base_aliases,
+        base_aliases,
         target: manifest.target,
         credits_complete: manifest.credits_complete,
         people: manifest.people,
@@ -464,7 +517,9 @@ fn resolve_from_history(
         format_range_notes(&effective_from, slice)
     };
 
-    let total_commits: u32 = slice.iter().map(|seg| seg.commits).sum();
+    let total_commits: u32 = slice
+        .iter()
+        .fold(0u32, |acc, seg| acc.saturating_add(seg.commits));
     let mut counts: HashMap<usize, u32> = HashMap::new();
     for seg in slice {
         for &(person_idx, count) in &seg.contributors {
@@ -734,7 +789,9 @@ fn baked_notes(
         (Some(since), Some((base, shipped))) => {
             let from = format!("v{since}");
             let later = shipped_after(&from, base, &shipped)?;
-            let commits = later.iter().map(|it| it.commits).sum();
+            let commits = later
+                .iter()
+                .fold(0u32, |acc, it| acc.saturating_add(it.commits));
             (new_since(since, later), Some((from, commits)))
         }
         (Some(_), None) => return None,
@@ -770,7 +827,9 @@ fn range_commits(changes: &str, tag: &str, since: &str) -> Option<(String, u32)>
     }
     let from = format!("v{since}");
     let later = shipped_after(&from, base, &shipped)?;
-    let commits = later.iter().map(|it| it.commits).sum();
+    let commits = later
+        .iter()
+        .fold(0u32, |acc, it| acc.saturating_add(it.commits));
     Some((format!("{REPO_WEB}/compare/{from}...{tag}"), commits))
 }
 
@@ -822,7 +881,7 @@ async fn release_notes_from(
     {
         remember_avatars(&credits.avatars);
     }
-    if let Some(mut resolved) = changes
+    let bundled_resolved = changes
         .as_deref()
         .and_then(parse_bundled_history)
         .and_then(|history| {
@@ -830,9 +889,8 @@ async fn release_notes_from(
                 .as_ref()
                 .and_then(|manifest| manifest.notes.as_deref());
             resolve_from_history(&history, own, &version, since.as_deref())
-        })
-        .filter(|notes| notes.complete)
-    {
+        });
+    if let Some(mut resolved) = bundled_resolved.as_ref().filter(|n| n.complete).cloned() {
         if resolved.date.is_none() {
             resolved.date = manifest.as_ref().and_then(|m| m.date.clone());
         }
@@ -841,13 +899,27 @@ async fn release_notes_from(
         }
         return Ok(resolved);
     }
-    let listed = since
-        .as_deref()
-        .zip(changes.as_deref())
-        .and_then(|(since, changes)| listed_since(changes, &tag, since));
-    let effective_since: Option<String> = match (&since, &listed) {
-        (Some(_), Some((clamped, _))) => Some((*clamped).to_owned()),
-        (other, _) => other.clone(),
+    let partial_history = bundled_resolved;
+    let listed = if partial_history.is_none() {
+        since
+            .as_deref()
+            .zip(changes.as_deref())
+            .and_then(|(since, changes)| listed_since(changes, &tag, since))
+    } else {
+        None
+    };
+    let effective_since: Option<String> = if let Some(partial) = partial_history.as_ref() {
+        partial
+            .compare
+            .as_deref()
+            .and_then(compare_bounds)
+            .map(|(from, _)| from.trim_start_matches('v').to_owned())
+            .or_else(|| since.clone())
+    } else {
+        match (&since, &listed) {
+            (Some(_), Some((clamped, _))) => Some((*clamped).to_owned()),
+            (other, _) => other.clone(),
+        }
     };
     let listed_body = listed.map(|(_, body)| body);
     let (own_notes, date, credits) = match manifest {
@@ -878,23 +950,41 @@ async fn release_notes_from(
                 };
                 credits_between(api, &previous, &tag).await
             });
-            let release =
-                release.map_err(|error| format!("GitHub has no release {tag}: {error}"))?;
-            (
-                release.body.filter(|body| !body.trim().is_empty()),
-                release.published_at,
-                credits,
-            )
+            match release {
+                Ok(release) => (
+                    release.body.filter(|body| !body.trim().is_empty()),
+                    release.published_at,
+                    credits,
+                ),
+                Err(_) if partial_history.is_some() => (None, None, credits),
+                Err(error) => return Err(format!("GitHub has no release {tag}: {error}")),
+            }
         }
     };
-    let notes = listed_body.unwrap_or(own_notes);
+    let (partial_notes, partial_date, partial_range) = match partial_history {
+        Some(partial) => (
+            Some(partial.notes),
+            partial.date,
+            partial.compare.zip(partial.commits),
+        ),
+        None => (None, None, None),
+    };
+    let notes = match partial_notes {
+        Some(Some(body)) => Some(body),
+        Some(None) if since.is_some() => None,
+        Some(None) => own_notes,
+        None => listed_body.unwrap_or(own_notes),
+    };
+    let date = date.or(partial_date);
     let fallback_range = credits
         .is_none()
         .then(|| {
-            effective_since
-                .as_deref()
-                .zip(changes.as_deref())
-                .and_then(|(since, changes)| range_commits(changes, &tag, since))
+            partial_range.or_else(|| {
+                effective_since
+                    .as_deref()
+                    .zip(changes.as_deref())
+                    .and_then(|(since, changes)| range_commits(changes, &tag, since))
+            })
         })
         .flatten();
     let (commits, compare, contributors, avatars, complete) = match credits {
@@ -996,8 +1086,15 @@ async fn changes_of(web: &str, tag: &str) -> Result<String, String> {
         return Ok(BAKED_CHANGES.to_owned());
     }
     let url = format!("{web}/releases/download/{tag}/RELEASE_CHANGES.md");
-    let response = get(&url).await?;
-    response.text().await.map_err(|error| error.to_string())
+    let request = client()
+        .map_err(|error| error.to_string())?
+        .get(&url)
+        .timeout(FETCH_TIMEOUT)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json");
+    let bytes = fetch_bounded(request, MAX_CHANGES_BYTES)
+        .await
+        .ok_or_else(|| format!("release changes {tag} could not be fetched or exceeded limit"))?;
+    String::from_utf8(bytes).map_err(|error| error.to_string())
 }
 
 async fn previous_tag(api: &str, version: &Version) -> Option<String> {

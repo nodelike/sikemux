@@ -18,7 +18,10 @@ if [[ -z "$version" ]]; then
   stable="$(git tag -l 'v[0-9]*' --sort=-v:refname | grep -v -- - | head -1)"
   version="$core-nightly.$(git rev-list --count "$(git merge-base HEAD "$stable")..HEAD")"
 fi
-last="$(git tag -l 'v*-nightly.*' --merged HEAD --sort=-v:refname | head -1)"
+last="$(
+  git tag -l 'v*-nightly.*' --merged HEAD --no-contains HEAD --sort=-v:refname \
+    | awk -v self="v$version" '!found && $0 != self { print; found = 1 }'
+)"
 
 scripts/set-version.sh "$version"
 

@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-bash -n scripts/build-mac.sh scripts/release.sh scripts/sign-helper.sh scripts/sign-mac.sh scripts/mac-entitlements.sh scripts/verify-release.sh scripts/publish-release.sh scripts/publish-windows.sh scripts/ship-release.sh scripts/ship-gate.sh scripts/sign-host.sh scripts/icons.sh scripts/check-release.sh scripts/check-rust.sh scripts/sentry-release.sh scripts/keep-linux-symbols.sh scripts/is-runner-shortage.sh scripts/inspect-ci-run.sh scripts/dispatch-mac-release.sh scripts/probe-mac-runner.sh scripts/prune-rust-caches.sh
+bash -n scripts/build-mac.sh scripts/release.sh scripts/stamp-nightly.sh scripts/sign-helper.sh scripts/sign-mac.sh scripts/mac-entitlements.sh scripts/verify-release.sh scripts/publish-release.sh scripts/publish-windows.sh scripts/ship-release.sh scripts/ship-gate.sh scripts/sign-host.sh scripts/icons.sh scripts/check-release.sh scripts/check-rust.sh scripts/sentry-release.sh scripts/keep-linux-symbols.sh scripts/is-runner-shortage.sh scripts/inspect-ci-run.sh scripts/dispatch-mac-release.sh scripts/probe-mac-runner.sh scripts/prune-rust-caches.sh
 bash -n packaging/arch/PKGBUILD packaging/arch/prepare.sh packaging/arch/build-release.sh packaging/homebrew/push-cask.sh
 node --check scripts/verify-updater-signature.mjs
 node --check scripts/app-metadata.mjs
@@ -426,6 +426,52 @@ if (!manifest.releases.some((r) => r.tag === "v0.2.0" && r.stable === true)) {
   throw new Error("manifest did not preserve intermediate stable release v0.2.0");
 }
 NODE
+
+# Verify CLI entrypoints still execute when invoked through symlinks.
+ln -s "$OLDPWD/scripts/release-notes.mjs" "$TMP/release-notes-link.mjs"
+ln -s "$OLDPWD/scripts/release-history.mjs" "$TMP/release-history-link.mjs"
+if [[ -z "$(cd "$HISTORY_REPO" && node "$TMP/release-notes-link.mjs" app v0.2.0 HEAD --nightly)" ]]; then
+  echo "symlinked release-notes.mjs exited without producing notes" >&2
+  exit 1
+fi
+if [[ -z "$(cd "$HISTORY_REPO" && node "$TMP/release-history-link.mjs" 0.3.0-nightly.1 HEAD --nightly --offline)" ]]; then
+  echo "symlinked release-history.mjs exited without producing history" >&2
+  exit 1
+fi
+
+# Verify stamp-nightly.sh never writes a self-diff when v$VERSION already exists on HEAD
+# (the Windows nightly case dispatched after publish-release.sh tags HEAD) and handles
+# having no prior nightly tag cleanly under set -euo pipefail.
+STAMP_REPO="$TMP/stamp-repo"
+mkdir -p "$STAMP_REPO/scripts" "$STAMP_REPO/app/src"
+cp scripts/stamp-nightly.sh scripts/release-notes.mjs scripts/release-history.mjs "$STAMP_REPO/scripts/"
+printf '#!/usr/bin/env bash\nexit 0\n' >"$STAMP_REPO/scripts/set-version.sh"
+chmod +x "$STAMP_REPO/scripts/stamp-nightly.sh" "$STAMP_REPO/scripts/set-version.sh"
+git -C "$STAMP_REPO" init --quiet
+git -C "$STAMP_REPO" -c user.name="Alice" -c user.email="alice@example.com" commit --quiet --allow-empty -m "init"
+git -C "$STAMP_REPO" tag v0.6.10
+printf 'first\n' >"$STAMP_REPO/app/src/a.rs"
+git -C "$STAMP_REPO" add app/src/a.rs
+git -C "$STAMP_REPO" -c user.name="Alice" -c user.email="alice@example.com" commit --quiet -m "chat: first nightly change"
+git -C "$STAMP_REPO" tag v0.6.11-nightly.1
+SIKEMUX_RELEASE_HISTORY_OFFLINE=1 "$STAMP_REPO/scripts/stamp-nightly.sh" 0.6.11-nightly.1 >/dev/null
+if grep -Fq "v0.6.11-nightly.1...v0.6.11-nightly.1" "$STAMP_REPO/RELEASE_NOTES.md"; then
+  echo "stamp-nightly.sh wrote a self-diff when no prior nightly existed" >&2
+  exit 1
+fi
+printf 'second\n' >"$STAMP_REPO/app/src/a.rs"
+git -C "$STAMP_REPO" add app/src/a.rs
+git -C "$STAMP_REPO" -c user.name="Alice" -c user.email="alice@example.com" commit --quiet -m "chat: second nightly change"
+git -C "$STAMP_REPO" tag v0.6.11-nightly.2
+SIKEMUX_RELEASE_HISTORY_OFFLINE=1 "$STAMP_REPO/scripts/stamp-nightly.sh" 0.6.11-nightly.2 >/dev/null
+if ! grep -Fq "## New since 0.6.11-nightly.1" "$STAMP_REPO/RELEASE_NOTES.md" \
+  || ! grep -Fq "Chat: second nightly change" "$STAMP_REPO/RELEASE_NOTES.md" \
+  || ! grep -Fq "v0.6.11-nightly.1...v0.6.11-nightly.2" "$STAMP_REPO/RELEASE_NOTES.md" \
+  || grep -Fq "v0.6.11-nightly.2...v0.6.11-nightly.2" "$STAMP_REPO/RELEASE_NOTES.md"; then
+  echo "stamp-nightly.sh wrote a self-diff or wrong range when v\$VERSION already existed on HEAD" >&2
+  cat "$STAMP_REPO/RELEASE_NOTES.md" >&2
+  exit 1
+fi
 
 # Exercise the verifier against a fresh ephemeral key and prove that changing
 # the signed bytes, or signing with another key, is rejected. The fixture signs

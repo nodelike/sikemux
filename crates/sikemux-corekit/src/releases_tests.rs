@@ -818,3 +818,210 @@ fn ignores_poisoned_legacy_v1_disk_cache() {
     std::fs::write(dir.path().join("release-notes.json"), poisoned.to_string()).unwrap();
     assert!(cached_notes(dir.path(), "0.6.5-nightly.128...0.6.11-nightly.7").is_none());
 }
+
+#[tokio::test]
+async fn incomplete_bundled_credits_preserves_resolved_range_aliases_and_grouped_notes() {
+    let incomplete_changes =
+        fixture_bundled_history().replace("\"creditsComplete\":true", "\"creditsComplete\":false");
+    let compare_alias = json!({
+        "total_commits": 7,
+        "commits": [
+            {
+                "author": {
+                    "login": "nodelike",
+                    "avatar_url": "https://avatars.githubusercontent.com/u/1?v=4",
+                    "type": "User"
+                },
+                "commit": { "author": { "name": "nodelike" } }
+            }
+        ]
+    });
+    let web_routes = HashMap::from([(
+        "/releases/download/v0.6.11-nightly.7/RELEASE_CHANGES.md".to_owned(),
+        (200, "text/plain".to_owned(), incomplete_changes),
+    )]);
+    let api_routes = HashMap::from([
+        (
+            "/compare/v0.6.10-nightly.126...v0.6.11-nightly.7?per_page=100&page=1".to_owned(),
+            (
+                200,
+                "application/json".to_owned(),
+                compare_alias.to_string(),
+            ),
+        ),
+        (
+            "/compare/v0.6.5-nightly.128...v0.6.11-nightly.7?per_page=100&page=1".to_owned(),
+            (403, "application/json".to_owned(), "{}".to_owned()),
+        ),
+    ]);
+    let (web, _, web_task) = serve_routes(web_routes).await;
+    let (api, _, api_task) = serve_routes(api_routes).await;
+
+    // Alias match (v0.6.10-nightly.126 -> v0.6.10): must NOT fall back to legacy listed_since
+    // and clamp to v0.6.3; must ask GitHub for v0.6.10-nightly.126...v0.6.11-nightly.7.
+    let alias = release_notes_from(
+        "0.6.11-nightly.7".into(),
+        Some("0.6.10-nightly.126".into()),
+        None,
+        &web,
+        &api,
+    )
+    .await
+    .expect("alias fallback preserves effective_from");
+    assert!(alias.complete);
+    assert_eq!(alias.commits, Some(7));
+    assert_eq!(
+        alias.compare.as_deref(),
+        Some("https://github.com/nodelike/sikemux/compare/v0.6.10-nightly.126...v0.6.11-nightly.7")
+    );
+    assert_eq!(alias.date.as_deref(), Some("2026-12-28T16:00:00Z"));
+    assert_eq!(
+        alias.notes.as_deref(),
+        Some("## New since 0.6.10-nightly.126\n\n- Terminal button beside the Desk toggle\n")
+    );
+
+    // Multi-release jump when GitHub API returns 403: must keep grouped multi-release notes,
+    // date, compare link, and commit total from resolve_from_history.
+    let multi = release_notes_from(
+        "0.6.11-nightly.7".into(),
+        Some("0.6.5-nightly.128".into()),
+        None,
+        &web,
+        &api,
+    )
+    .await
+    .expect("partial bundled history degrades cleanly without API");
+    assert!(!multi.complete);
+    assert_eq!(multi.commits, Some(1189));
+    assert_eq!(multi.date.as_deref(), Some("2026-12-28T16:00:00Z"));
+    assert_eq!(
+        multi.compare.as_deref(),
+        Some("https://github.com/nodelike/sikemux/compare/v0.6.5-nightly.128...v0.6.11-nightly.7")
+    );
+    let body = multi.notes.as_deref().expect("grouped notes preserved");
+    assert!(body.contains("## v0.6.11-nightly.7"));
+    assert!(body.contains("## v0.6.10"));
+    assert!(body.contains("## v0.6.5 (since 0.6.5-nightly.128)"));
+
+    web_task.abort();
+    api_task.abort();
+}
+
+#[test]
+fn parse_bundled_history_enforces_bounds_validation_saturating_sum_and_comment_escaping() {
+    let av = |id: usize| format!("https://avatars.githubusercontent.com/u/{id}?v=4");
+
+    // Invalid manifest.base must be rejected before it can reach a compare URL.
+    let bad_base = json!({
+        "v": 1,
+        "base": "v0.6.3/../../evil",
+        "target": "v0.6.4",
+        "creditsComplete": true,
+        "releases": [{ "tag": "v0.6.4", "stable": true, "commits": 1 }]
+    });
+    let bad_doc = format!(
+        "# Changes since v0.6.3\n\n## v0.6.4 · 1 commits\n\n- x\n\n<!-- sikemux-release-manifest\n{bad_base}\n-->\n"
+    );
+    assert!(parse_bundled_history(&bad_doc).is_none());
+
+    // Oversized inline avatar (> MAX_AVATAR_BYTES), > MAX_INLINE_AVATARS entries, saturating
+    // commit sum, empty base, and contributor name containing `-->` (both escaped & raw).
+    let mut people = Vec::new();
+    let mut avatars = serde_json::Map::new();
+    let mut contribs = Vec::new();
+    for i in 0..30 {
+        let url = av(i + 1);
+        people.push(json!({
+            "login": format!("user{i}"),
+            "name": if i == 0 { "Alice --> Bob".to_owned() } else { format!("User {i}") },
+            "avatar": url,
+        }));
+        let payload = if i == 1 {
+            format!("data:image/png;base64,{}", "A".repeat(MAX_AVATAR_BYTES + 1))
+        } else {
+            "data:image/png;base64,AAAA".to_owned()
+        };
+        avatars.insert(url, json!(payload));
+        contribs.push(json!([i, 1]));
+    }
+    let manifest = json!({
+        "v": 1,
+        "base": "",
+        "target": "v0.6.4",
+        "creditsComplete": true,
+        "people": people,
+        "avatars": avatars,
+        "releases": [
+            { "tag": "v0.6.3", "stable": true, "commits": u32::MAX, "contributors": contribs },
+            { "tag": "v0.6.4", "stable": true, "commits": 10, "contributors": [[0, 10]] }
+        ]
+    });
+    let escaped_json = manifest.to_string().replace("-->", "--\\u003e");
+    let escaped_doc = format!(
+        "# Changes since start\n\n## v0.6.3 · 1 commits\n\n- a\n\n## v0.6.4 · 10 commits\n\n- b\n\n<!-- sikemux-release-manifest\n{escaped_json}\n-->\n"
+    );
+    let parsed = parse_bundled_history(&escaped_doc).expect("valid escaped manifest");
+    assert_eq!(parsed.people[0].name, "Alice --> Bob");
+    assert_eq!(parsed.avatars.len(), MAX_INLINE_AVATARS);
+    assert!(!parsed.avatars.contains_key(&av(2)));
+
+    // Raw unescaped `-->` inside JSON still parses via rsplit_once.
+    let raw_doc = format!(
+        "# Changes since start\n\n## v0.6.3 · 1 commits\n\n- a\n\n## v0.6.4 · 10 commits\n\n- b\n\n<!-- sikemux-release-manifest\n{manifest}\n-->\n"
+    );
+    let parsed_raw = parse_bundled_history(&raw_doc).expect("valid raw --> via rsplit_once");
+    assert_eq!(parsed_raw.people[0].name, "Alice --> Bob");
+
+    // Saturating total_commits (u32::MAX + 10 == u32::MAX) with empty base yields compare = None.
+    let resolved = resolve_from_history(&parsed, None, "0.6.4", Some("0.5.0")).unwrap();
+    assert_eq!(resolved.commits, Some(u32::MAX));
+    assert_eq!(resolved.compare, None);
+
+    // bundled_credits enforces the same per-avatar byte cap and count cap.
+    let credits_manifest = json!({
+        "credits": {
+            "commits": 30,
+            "compare": "https://github.com/nodelike/sikemux/compare/v0.6.3...v0.6.4",
+            "contributors": (0..30).map(|i| json!({
+                "login": format!("user{i}"),
+                "name": format!("User {i}"),
+                "commits": 1,
+                "avatar": av(i + 1)
+            })).collect::<Vec<_>>(),
+            "avatars": avatars
+        }
+    });
+    let credits = bundled_credits(&credits_manifest).expect("bounded credits");
+    assert_eq!(credits.avatars.len(), MAX_INLINE_AVATARS);
+    assert!(!credits.avatars.contains_key(&av(2)));
+}
+
+#[tokio::test]
+async fn changes_of_rejects_oversized_remote_response() {
+    let huge = "x".repeat(MAX_CHANGES_BYTES + 1);
+    let web_routes = HashMap::from([(
+        "/releases/download/v9.9.9/RELEASE_CHANGES.md".to_owned(),
+        (200, "text/plain".to_owned(), huge),
+    )]);
+    let (web, _, web_task) = serve_routes(web_routes).await;
+    let err = changes_of(&web, "v9.9.9").await.unwrap_err();
+    assert!(err.contains("limit") || err.contains("fetched"));
+    web_task.abort();
+}
+
+#[test]
+fn max_version_is_commutative_across_semver_and_invalid_inputs() {
+    let cases = [
+        ("0.6.5-nightly.128", "0.6.11-nightly.7", "0.6.11-nightly.7"),
+        ("0.6.10", "0.6.10-nightly.126", "0.6.10"),
+        ("0.6.10", "not-semver", "0.6.10"),
+        ("0.6.10", "", "0.6.10"),
+        ("alpha", "beta", "beta"),
+        ("alpha", "", "alpha"),
+        ("", "", ""),
+    ];
+    for (a, b, expected) in cases {
+        assert_eq!(max_version(a, b), expected, "max_version({a:?}, {b:?})");
+        assert_eq!(max_version(b, a), expected, "max_version({b:?}, {a:?})");
+    }
+}

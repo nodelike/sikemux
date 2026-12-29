@@ -89,6 +89,8 @@ jobs:
 
   build:
     name: ${{ matrix.part.name }} for Windows ${{ matrix.target.arch }}
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     strategy:
       fail-fast: false
       matrix:
@@ -329,7 +331,8 @@ jobs:
         id: version
         shell: bash
         env:
-          VERSION: ${{ inputs.version }}
+          VERSION: ${{ inputs.version || needs.build.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           if [ -z "$VERSION" ]; then
             VERSION="$(scripts/stamp-nightly.sh)"

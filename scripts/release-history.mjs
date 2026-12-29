@@ -6,6 +6,7 @@
 //
 // Usage: node scripts/release-history.mjs <version> [commit] [--nightly|--stable] [--offline] [--max-stables N]
 import { execFileSync } from "node:child_process";
+import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { extractNotes } from "./release-notes.mjs";
@@ -564,17 +565,27 @@ export async function buildReleaseHistory({
       lines.push(`- ${bullet}`);
     }
   }
-  lines.push("", MANIFEST_START, JSON.stringify(manifest), MANIFEST_END, "");
+  const manifestJson = JSON.stringify(manifest).replaceAll("-->", "--\\u003e");
+  lines.push("", MANIFEST_START, manifestJson, MANIFEST_END, "");
   return { markdown: lines.join("\n"), manifest };
 }
 
+function canonicalPath(path) {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
 const isCli =
-  process.argv[1] &&
-  resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  Boolean(process.argv[1]) &&
+  canonicalPath(process.argv[1]) ===
+    canonicalPath(fileURLToPath(import.meta.url));
 
 if (isCli) {
   const args = process.argv.slice(2);
-  let offline = false;
+  let offline = process.env.SIKEMUX_RELEASE_HISTORY_OFFLINE === "1";
   let nightlyOverride = null;
   let maxStables = DEFAULT_MAX_STABLES;
   const positional = [];

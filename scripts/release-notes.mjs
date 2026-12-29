@@ -4,6 +4,7 @@
 // when nobody would notice any of them. What only people on nightly can see yet, in a commit's
 // `Nightly:` lines or about Team, is listed with --nightly alone.
 import { execFileSync } from "node:child_process";
+import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -150,9 +151,18 @@ export function extractNotes(all, { audience = "app", nightly = false } = {}) {
   return [...new Set(listed)];
 }
 
+function canonicalPath(path) {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
 const isCli =
-  process.argv[1] &&
-  resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  Boolean(process.argv[1]) &&
+  canonicalPath(process.argv[1]) ===
+    canonicalPath(fileURLToPath(import.meta.url));
 
 if (isCli) {
   const args = process.argv.slice(2);
