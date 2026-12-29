@@ -2063,6 +2063,22 @@ async fn self_hosted_deliverables_and_pages_use_owning_server_app_origin() {
     );
     assert_eq!(ee_state.locked().puts, 1);
     assert_eq!(cloud_state.locked().puts, 0);
+    assert_eq!(
+        ee_state
+            .locked()
+            .last_headers
+            .get("x-page-access")
+            .map(String::as_str),
+        Some("org")
+    );
+    assert_eq!(
+        ee_state
+            .locked()
+            .last_headers
+            .get("x-page-org-id")
+            .map(String::as_str),
+        Some("org_swishx")
+    );
 
     let ee_inspected = deliverable_info(
         &core,
@@ -2377,7 +2393,7 @@ async fn share_page_defaults_to_org_on_org_project_and_self_hosted_and_strips_pr
     let org_shown = show_page(
         &core,
         show_request(
-            &added.path,
+            &added.path.to_string_lossy(),
             "agent-org",
             &org_src,
             "Confidential Q4 Roadmap",
