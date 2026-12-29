@@ -206,6 +206,29 @@
   ]
  },
  {
+  "when": "put the slow hours in the ask",
+  "steps": [
+   {
+    "tool": "mcp__sikemux-tools__ask",
+    "call": "agent.ask",
+    "input": {
+     "edit": "Price import",
+     "updating": true
+    },
+    "ms": 300
+   },
+   {
+    "tool": "Bash",
+    "input": {
+     "command": "node scripts/slow-hours.mjs",
+     "description": "Count the slow hours"
+    },
+    "ms": 600000,
+    "result": ""
+   }
+  ]
+ },
+ {
   "when": "count the slow hours first",
   "steps": [
    {

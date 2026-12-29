@@ -21,7 +21,7 @@ use sikemux_view::calls::{
     AnswerCallParams, CallOption, CallPage, CallResult, CallState, PersonCall,
 };
 
-use crate::chat::Press;
+use crate::chat::{PillFace, Press};
 use crate::core::Target;
 use crate::hosts::Place;
 use crate::icons::Icon;

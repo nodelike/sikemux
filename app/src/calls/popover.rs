@@ -663,8 +663,8 @@ pub(super) fn folded(
         .map(|strong| asker_mark(strong.read(cx), &call.asker, 12., cx))
         .unwrap_or_else(|| ui::mark(&call.asker.cli, 12., cx));
     let status = call.is_updating().then(|| {
-        updating::pill(call, target, bench, cx)
-            .and_then(|agent| updating::status(call, agent, None, bench, cx))
+        updating::pill(call, target, 11.5_f32.into(), bench, cx)
+            .and_then(|agent| updating::status(call, agent, None, 11.5_f32.into(), bench, cx))
     });
     let status = status.flatten();
     let updates = status.is_some();
