@@ -428,8 +428,8 @@ if (!manifest.releases.some((r) => r.tag === "v0.2.0" && r.stable === true)) {
 NODE
 
 # Verify CLI entrypoints still execute when invoked through symlinks.
-ln -s "$OLDPWD/scripts/release-notes.mjs" "$TMP/release-notes-link.mjs"
-ln -s "$OLDPWD/scripts/release-history.mjs" "$TMP/release-history-link.mjs"
+ln -s "$PWD/scripts/release-notes.mjs" "$TMP/release-notes-link.mjs"
+ln -s "$PWD/scripts/release-history.mjs" "$TMP/release-history-link.mjs"
 if [[ -z "$(cd "$HISTORY_REPO" && node "$TMP/release-notes-link.mjs" app v0.2.0 HEAD --nightly)" ]]; then
   echo "symlinked release-notes.mjs exited without producing notes" >&2
   exit 1
