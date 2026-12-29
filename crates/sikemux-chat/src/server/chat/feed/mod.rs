@@ -49,7 +49,9 @@ pub const MAX_REPLAY_EVENTS: usize = 20_000;
 const MAX_PAGE_TURNS: usize = 100;
 /// The most share viewers' messages that wait for the person at once.
 const MAX_GUESTS: usize = 10;
-const PAGE_BYTES: u64 = 1024 * 1024;
+/// Raw JSONL event bytes per history page/reload (tool outputs inflate raw events ~5-10x over
+/// folded `ROW_BYTES`, so 4 MB raw avoids slicing routine tool-heavy turns mid-turn).
+const PAGE_BYTES: u64 = 4 * 1024 * 1024;
 /// Where a chat taken up on a session it never ran numbers its first event, leaving the
 /// numbers below it for what it reads further back.
 const EARLIER_ROOM: u64 = 1 << 40;

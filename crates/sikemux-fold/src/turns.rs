@@ -352,10 +352,12 @@ fn closes_with_writing(parts: &[(usize, usize, &ChatPart)]) -> bool {
     )
 }
 
-/// Whether the run `start..=end` is over: its turn ended with it or was stopped in it, or a
-/// later row took over from it, as a steer or a message that lands mid-turn does.
-fn run_over(rows: &[Row], start: usize, end: usize) -> bool {
-    end + 1 < rows.len()
+/// Whether the run `start..=end` is over: its turn ended with it or was stopped in it, a
+/// later row took over from it (as a steer or a message that lands mid-turn does), or this
+/// page was cut mid-turn before newer rows.
+fn run_over(rows: &[Row], start: usize, end: usize, cut_end: bool) -> bool {
+    cut_end
+        || end + 1 < rows.len()
         || rows
             .iter()
             .take(end + 1)
@@ -460,10 +462,10 @@ fn work_fold_live_segment(
 /// A finished turn folds behind the writing it closed with, or the messages it sent when it
 /// closed with none, and a stopped one behind a line that says so. One that failed before
 /// closing with any stays open for as long as nothing follows it.
-fn work_fold(rows: &[Row], start: usize, end: usize) -> Option<TurnFold> {
+fn work_fold(rows: &[Row], start: usize, end: usize, cut_end: bool) -> Option<TurnFold> {
     let parts = turn_parts(rows, start, end);
     let wrote = closes_with_writing(&parts);
-    if !wrote && !run_over(rows, start, end) {
+    if !wrote && !run_over(rows, start, end, cut_end) {
         return None;
     }
     let is_reply: fn(&ChatPart) -> bool = if wrote { is_reply } else { is_reply_or_sent };
@@ -741,10 +743,11 @@ fn inspect_wake(
     prompt_start: usize,
     asst_start: usize,
     full_asst_end: usize,
+    cut_end: bool,
 ) -> Option<CandidateWake> {
     let full_parts = turn_parts(rows, asst_start, full_asst_end);
     let wrote = closes_with_writing(&full_parts);
-    if !wrote && !run_over(rows, asst_start, full_asst_end) {
+    if !wrote && !run_over(rows, asst_start, full_asst_end, cut_end) {
         return None;
     }
     let is_reply_fn: fn(&ChatPart) -> bool = if wrote { is_reply } else { is_reply_or_sent };
@@ -949,6 +952,7 @@ fn settle_settled_run(
     rows: &mut [Row],
     start: usize,
     end: usize,
+    cut_end: bool,
     running_v: Option<u64>,
     now: Option<u64>,
     touched: &mut Vec<usize>,
@@ -957,7 +961,7 @@ fn settle_settled_run(
     let meta = answer_meta(rows, start, end);
     let parts = turn_parts(rows, start, end);
     let wrote = closes_with_writing(&parts);
-    if !wrote && !run_over(rows, start, end) {
+    if !wrote && !run_over(rows, start, end, cut_end) {
         settle_single_run(rows, start, end, read_from, None, Some(meta), touched);
         return;
     }
@@ -973,7 +977,7 @@ fn settle_settled_run(
     };
     let Some((&(_, first_end), rest)) = tail_segments.split_first().filter(|(_, r)| !r.is_empty())
     else {
-        let turn = work_fold(rows, start, end);
+        let turn = work_fold(rows, start, end, cut_end);
         settle_single_run(
             rows,
             start,
@@ -1010,6 +1014,7 @@ fn clear_folds(rows: &mut [Row], start: usize, end: usize, v: u64, touched: &mut
 fn flush_stretch(
     rows: &mut [Row],
     open: &mut Vec<CandidateWake>,
+    cut_end: bool,
     running_v: Option<u64>,
     now: Option<u64>,
     touched: &mut Vec<usize>,
@@ -1026,6 +1031,7 @@ fn flush_stretch(
                 rows,
                 wake.asst_start,
                 wake.full_asst_end,
+                cut_end,
                 running_v,
                 now,
                 touched,
@@ -1190,7 +1196,7 @@ fn can_join_stretch_back(rows: &[Row], run_start: usize, run_end: usize) -> bool
     }
     let parts = turn_parts(rows, run_start, run_end);
     let wrote = closes_with_writing(&parts);
-    if wrote || !run_over(rows, run_start, run_end) {
+    if wrote || !run_over(rows, run_start, run_end, false) {
         return false;
     }
     let from = reply_from(&parts, is_reply_or_sent);
@@ -1265,6 +1271,7 @@ fn settle_slice(
     rows: &mut [Row],
     start: usize,
     running: bool,
+    cut_end: bool,
     running_v: Option<u64>,
     now: Option<u64>,
 ) -> Vec<usize> {
@@ -1286,29 +1293,39 @@ fn settle_slice(
                 let asst_end = run_end(rows, prompt_end);
                 let live = running && asst_end + 1 == rows.len();
                 if !live {
-                    if let Some(wake) = inspect_wake(rows, prompt_start, prompt_end, asst_end) {
+                    if let Some(wake) =
+                        inspect_wake(rows, prompt_start, prompt_end, asst_end, cut_end)
+                    {
                         if open.len() >= MAX_STRETCH_WAKES {
-                            flush_stretch(rows, &mut open, running_v, now, &mut touched);
+                            flush_stretch(rows, &mut open, cut_end, running_v, now, &mut touched);
                         }
                         let closes = wake.has_shown;
                         open.push(wake);
                         if closes {
-                            flush_stretch(rows, &mut open, running_v, now, &mut touched);
+                            flush_stretch(rows, &mut open, cut_end, running_v, now, &mut touched);
                         }
                         at = asst_end + 1;
                         continue;
                     }
                 }
-                flush_stretch(rows, &mut open, running_v, now, &mut touched);
+                flush_stretch(rows, &mut open, cut_end, running_v, now, &mut touched);
                 clear_folds(rows, prompt_start, prompt_end, clear_v, &mut touched);
                 if live {
                     settle_live_run(rows, prompt_end, asst_end, running_v, now, &mut touched);
                 } else {
-                    settle_settled_run(rows, prompt_end, asst_end, running_v, now, &mut touched);
+                    settle_settled_run(
+                        rows,
+                        prompt_end,
+                        asst_end,
+                        cut_end,
+                        running_v,
+                        now,
+                        &mut touched,
+                    );
                 }
                 at = asst_end + 1;
             } else {
-                flush_stretch(rows, &mut open, running_v, now, &mut touched);
+                flush_stretch(rows, &mut open, cut_end, running_v, now, &mut touched);
                 clear_folds(rows, prompt_start, prompt_end, clear_v, &mut touched);
             }
             continue;
@@ -1317,7 +1334,7 @@ fn settle_slice(
             .get(at)
             .is_some_and(|row| row.msg.role != ChatRole::Assistant)
         {
-            flush_stretch(rows, &mut open, running_v, now, &mut touched);
+            flush_stretch(rows, &mut open, cut_end, running_v, now, &mut touched);
             if let Some(row) = rows.get_mut(at) {
                 if set_fold(row, None) {
                     row.v = row.v.max(clear_v);
@@ -1334,28 +1351,28 @@ fn settle_slice(
             .and_then(|prev| rows.get(prev))
             .is_some_and(|row| row.msg.role == ChatRole::User && !is_wake_prompt(row));
         if !live && !prompted_by_non_wake {
-            if let Some(wake) = inspect_wake(rows, at, at, asst_end) {
+            if let Some(wake) = inspect_wake(rows, at, at, asst_end, cut_end) {
                 if open.len() >= MAX_STRETCH_WAKES {
-                    flush_stretch(rows, &mut open, running_v, now, &mut touched);
+                    flush_stretch(rows, &mut open, cut_end, running_v, now, &mut touched);
                 }
                 let closes = wake.has_shown;
                 open.push(wake);
                 if closes {
-                    flush_stretch(rows, &mut open, running_v, now, &mut touched);
+                    flush_stretch(rows, &mut open, cut_end, running_v, now, &mut touched);
                 }
                 at = asst_end + 1;
                 continue;
             }
         }
-        flush_stretch(rows, &mut open, running_v, now, &mut touched);
+        flush_stretch(rows, &mut open, cut_end, running_v, now, &mut touched);
         if live {
             settle_live_run(rows, at, asst_end, running_v, now, &mut touched);
         } else {
-            settle_settled_run(rows, at, asst_end, running_v, now, &mut touched);
+            settle_settled_run(rows, at, asst_end, cut_end, running_v, now, &mut touched);
         }
         at = asst_end + 1;
     }
-    flush_stretch(rows, &mut open, running_v, now, &mut touched);
+    flush_stretch(rows, &mut open, cut_end, running_v, now, &mut touched);
     touched
 }
 
@@ -1441,7 +1458,7 @@ impl Fold {
         let start = stretch_settle_start(&self.main.rows, from);
         let running = self.head.running;
         let running_v = Some(self.running_v);
-        let touched = settle_slice(&mut self.main.rows, start, running, running_v, now);
+        let touched = settle_slice(&mut self.main.rows, start, running, false, running_v, now);
         for index in touched {
             self.main.queue(index);
         }
@@ -1450,10 +1467,10 @@ impl Fold {
 }
 
 /// The folds and lines of rows folded on their own, such as an earlier page.
-pub(super) fn settle_all(rows: &mut [Row]) {
+pub(super) fn settle_all(rows: &mut [Row], cut_end: bool) {
     if rows.is_empty() {
         return;
     }
-    settle_slice(rows, 0, false, None, None);
+    settle_slice(rows, 0, false, cut_end, None, None);
     super::team::settle_page(rows);
 }

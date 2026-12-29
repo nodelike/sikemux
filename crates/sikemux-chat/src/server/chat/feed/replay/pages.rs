@@ -5,7 +5,7 @@ use serde_json::Value;
 use sikemux_fold::{ChatEvent, ChatEventKind, PageOf};
 
 use super::super::super::history::{History, Page, Reader};
-use super::super::PAGE_BYTES;
+use super::super::{MAX_REPLAY_BYTES, PAGE_BYTES};
 use super::Replay;
 
 /// Which rows of a chat a client asks for, by event index.
@@ -279,6 +279,7 @@ impl Replay {
         }
         let next = self.next_index;
         let budget = PAGE_BYTES;
+        let turn_budget = MAX_REPLAY_BYTES as u64;
         let forward = |from: u64| {
             let start = points
                 .iter()
@@ -287,13 +288,25 @@ impl Replay {
                 .or_else(|| points.iter().rev().find(|(index, _, _)| *index <= from))
                 .map_or((first, 0), |&(index, at, _)| (index, at));
             let mut hi = next;
-            let mut counted = 1;
+            let mut last_turn = None;
+            let mut counted = 0;
             for &(index, at, starts) in points.iter().filter(|(index, _, _)| *index > start.0) {
-                if at - start.1 > budget || (starts && counted >= turns) {
-                    hi = index;
+                let span = at.saturating_sub(start.1);
+                if starts {
+                    counted += 1;
+                    if counted >= turns || span > budget {
+                        hi = if span <= turn_budget {
+                            index
+                        } else {
+                            last_turn.unwrap_or(index)
+                        };
+                        break;
+                    }
+                    last_turn = Some(index);
+                } else if span > if counted == 0 { turn_budget } else { budget } {
+                    hi = last_turn.unwrap_or(index);
                     break;
                 }
-                counted += usize::from(starts);
             }
             (start.0, hi, hi < next)
         };
@@ -306,10 +319,11 @@ impl Replay {
                         .find(|(index, _, starts)| *index >= before && (*starts || !turn))
                         .map(|&(index, at, _)| (index, at))
                 };
-                let (hi, to) = match (after(true), after(false)) {
-                    (Some(turn), Some(point)) if turn.1 - point.1 <= budget => turn,
-                    (_, Some(point)) => point,
-                    _ => (next, end),
+                let turn_end = after(true).unwrap_or((next, end));
+                let (hi, to) = match after(false) {
+                    Some(point) if turn_end.1.saturating_sub(point.1) <= turn_budget => turn_end,
+                    Some(point) => point,
+                    None => (next, end),
                 };
                 let earlier: Vec<&(u64, u64, bool)> = points
                     .iter()
@@ -318,7 +332,8 @@ impl Replay {
                     .collect();
                 let (mut turn, mut piece, mut counted) = (None, None, 0);
                 for &&(index, at, starts) in &earlier {
-                    if to - at > budget {
+                    let limit = if turn.is_none() { turn_budget } else { budget };
+                    if to - at > limit {
                         break;
                     }
                     piece = Some(index);

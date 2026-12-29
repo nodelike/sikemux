@@ -6019,7 +6019,7 @@ fn quiet_stretch_groups_six_background_wakes_and_absorbs_sikemux_mail() {
         row.msg.fold = None;
         row.msg.team = None;
     }
-    turns::settle_all(&mut chat.fold.main.rows);
+    turns::settle_all(&mut chat.fold.main.rows, false);
     for ((live_fold, live_team), replayed) in live_snapshot.iter().zip(&chat.fold.main.rows) {
         assert_eq!(live_fold, &replayed.msg.fold);
         assert_eq!(live_team, &replayed.msg.team);
@@ -8139,4 +8139,172 @@ fn permission_policy_head_delta_sets_and_clears() {
         change,
         ChatChange::Head { set, .. } if set.get("permissionPolicy") == Some(&Value::Null)
     )));
+}
+
+#[test]
+fn page_of_before_mid_turn_keeps_trigger_thinking_and_tool_calls_folded() {
+    let trigger_text = concat!(
+        "<agent-message from=\"Trigger\" agent-id=\"trigger\" cli=\"sikemux\" ",
+        "note=\"Trigger fired.\">\n",
+        "Daily 16:15 IST Post-Market Case Study & Paper Ledger (citadel)\n",
+        "</agent-message>"
+    );
+    let tool_done = |id: &str, title: &str, kind: &str, path: Option<&str>, at: u64| {
+        let mut update = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": id,
+            "title": title,
+            "kind": kind,
+            "status": "completed",
+        });
+        if let Some(path) = path {
+            update["locations"] = json!([{ "path": path }]);
+        }
+        ChatEvent {
+            kind: ChatEventKind::SessionUpdate,
+            payload: json!({ "sessionId": ROOT, "at": at, "update": update }),
+        }
+    };
+    let events: Vec<(u64, ChatEvent)> = vec![
+        (
+            10,
+            ChatEvent {
+                kind: ChatEventKind::Prompt,
+                payload: json!({ "text": trigger_text, "paths": [], "at": 1_000 }),
+            },
+        ),
+        (
+            11,
+            ChatEvent {
+                kind: ChatEventKind::TurnStarted,
+                payload: json!({ "at": 1_005 }),
+            },
+        ),
+        (
+            12,
+            ChatEvent {
+                kind: ChatEventKind::SessionUpdate,
+                payload: json!({
+                    "sessionId": ROOT,
+                    "at": 1_010,
+                    "update": {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "messageId": "step-487",
+                        "content": { "type": "text", "text": "Trigger activation for the post-market case study" }
+                    }
+                }),
+            },
+        ),
+        (
+            13,
+            tool_done("t1", "ssh citadel 'status'", "execute", None, 2_000),
+        ),
+        (
+            14,
+            tool_done(
+                "t2",
+                "Read paper_journal.md",
+                "read",
+                Some("/repo/docs/paper_journal.md"),
+                3_000,
+            ),
+        ),
+        (
+            15,
+            tool_done(
+                "t3",
+                "Read paper_journal.md",
+                "read",
+                Some("/repo/docs/paper_journal.md"),
+                4_000,
+            ),
+        ),
+        (
+            20,
+            ChatEvent {
+                kind: ChatEventKind::SessionUpdate,
+                payload: json!({
+                    "sessionId": ROOT,
+                    "at": 5_000,
+                    "update": {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "messageId": "step-493",
+                        "content": { "type": "text", "text": "Archive and shadow services" }
+                    }
+                }),
+            },
+        ),
+        (
+            21,
+            tool_done("t4", "ssh citadel 'tail'", "execute", None, 6_000),
+        ),
+        (
+            22,
+            ChatEvent {
+                kind: ChatEventKind::SessionUpdate,
+                payload: json!({
+                    "sessionId": ROOT,
+                    "at": 7_000,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": "step-547",
+                        "content": { "type": "text", "text": "Published GoTrade Day 15 Case Study." }
+                    }
+                }),
+            },
+        ),
+        (
+            23,
+            ChatEvent {
+                kind: ChatEventKind::TurnCompleted,
+                payload: json!({ "stopReason": "end_turn", "at": 8_000 }),
+            },
+        ),
+    ];
+
+    let mut live = Fold::new(PermissionMode::WorkspaceWrite);
+    for (index, event) in &events {
+        let at = event.payload["at"].as_u64().unwrap_or_default();
+        live.apply(*index, event.kind, &event.payload, at);
+    }
+    live.flush();
+
+    // Case 1: `events` covers the whole turn, and the client pages back before mid-turn index 20.
+    // Settling must happen before filtering so the trigger prompt + step-487 rows carry the full
+    // unified WorkFold matching the tail instead of leaking unfolded.
+    let page = live.page_of(&events, PageOf::Before(20), PAGE_BYTES, None, None, None);
+    assert_eq!(page.rows.len(), 2);
+    let prompt_fold = page.rows[0]
+        .fold
+        .as_ref()
+        .expect("trigger prompt absorbed into fold");
+    let first_work_fold = page.rows[1]
+        .fold
+        .as_ref()
+        .expect("pre-split thinking and tool calls must stay folded");
+    assert_eq!(prompt_fold.id, first_work_fold.id);
+    assert_eq!(first_work_fold.calls, 4);
+    assert!(first_work_fold.stretch.is_some());
+    assert!(first_work_fold.took.is_some());
+
+    // Case 2: even when a monstrous turn had to be cut at `before = 20` (events end before 20),
+    // `page_of` knows newer rows exist at >= 20 and must still fold step-487 instead of leaking it.
+    let cut_events: Vec<(u64, ChatEvent)> = events
+        .iter()
+        .filter(|(index, _)| *index < 20)
+        .cloned()
+        .collect();
+    let cut_page = live.page_of(
+        &cut_events,
+        PageOf::Before(20),
+        PAGE_BYTES,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(cut_page.rows.len(), 2);
+    assert!(
+        cut_page.rows[1].fold.is_some(),
+        "cut mid-turn page before newer rows must not leak unfolded thinking/tool calls"
+    );
 }

@@ -545,3 +545,273 @@ async fn feed_handover_preserves_queued_messages_and_restore_queued_keeps_order(
     let ids: Vec<&str> = ordered.iter().map(|item| item.id.as_str()).collect();
     assert_eq!(ids, ["q1", "q2", "q3"]);
 }
+
+/// Reproduces the GoTrade 16:15 IST trigger turn (Task #4454):
+/// 1. A waking trigger prompt followed by ACP session updates before `TurnStarted`.
+/// 2. A first assistant row (`step-487`: thought + ssh + 2 large file reads) followed by a second
+///    assistant row (`step-493`) whose raw tool outputs push the whole turn past 1 MB raw JSONL
+///    while folding down to < 150 KB of JSON.
+/// 3. After the chat rests to disk and reopens, neither the initial view nor paging back may split
+///    the turn or leak unfolded thinking/tool calls above the collapsed `Worked` pill.
+#[tokio::test]
+async fn rested_large_trigger_turn_reopens_folded_without_leaked_tool_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let feed = Feed::new(
+        "agent-gotrade".into(),
+        PermissionMode::WorkspaceWrite,
+        Some(dir.path()),
+    );
+    feed.set_start(ChatStart {
+        session_id: "s".into(),
+        capabilities: json!({}),
+        setup: json!({}),
+    });
+
+    let trigger_prompt = concat!(
+        "<agent-message from=\"Trigger\" agent-id=\"trigger\" cli=\"sikemux\" ",
+        "note=\"Trigger fired.\">\n",
+        "Daily 16:15 IST Post-Market Case Study & Paper Ledger (citadel)\n",
+        "</agent-message>"
+    );
+    let large_output = "line of paper_journal.md output\n".repeat(4_000); // ~128 KB raw JSONL
+
+    let step_493_index = {
+        let mut inner = feed.inner.lock().unwrap();
+        // Earlier 09:20 IST trigger turn so `olderBefore` exists above the 16:15 IST turn.
+        turn(&mut inner.replay, 0);
+
+        // 16:15 IST waking trigger prompt + intervening session updates before TurnStarted.
+        let trigger_index = inner.replay.push(
+            ChatEventKind::Prompt,
+            &json!({ "text": trigger_prompt, "paths": [], "at": 10_000 }),
+        );
+        inner.replay.push(
+            ChatEventKind::SessionUpdate,
+            &json!({
+                "sessionId": "s",
+                "at": 10_001,
+                "update": { "sessionUpdate": "config_option_update", "configOptions": [] }
+            }),
+        );
+        inner.replay.push(
+            ChatEventKind::SessionUpdate,
+            &json!({
+                "sessionId": "s",
+                "at": 10_002,
+                "update": { "sessionUpdate": "usage_update", "size": 1000, "used": 100 }
+            }),
+        );
+        inner
+            .replay
+            .push(ChatEventKind::TurnStarted, &json!({ "at": 10_005 }));
+        assert!(
+            inner
+                .replay
+                .entries
+                .iter()
+                .any(|entry| entry.index == trigger_index && entry.starts_turn),
+            "waking trigger prompt must mark starts_turn even when session updates precede TurnStarted"
+        );
+
+        // Row 1 (step-487): thought + ssh + 2x large read paper_journal.md.
+        inner.replay.push(
+            ChatEventKind::SessionUpdate,
+            &json!({
+                "sessionId": "s",
+                "at": 10_010,
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "messageId": "step-487",
+                    "content": { "type": "text", "text": "Trigger activation for the post-market case study requires verification." }
+                }
+            }),
+        );
+        inner.replay.push(
+            ChatEventKind::SessionUpdate,
+            &json!({
+                "sessionId": "s",
+                "at": 11_000,
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call-ssh-1",
+                    "title": "ssh citadel 'status'",
+                    "kind": "execute",
+                    "status": "completed",
+                    "rawOutput": "ok"
+                }
+            }),
+        );
+        for n in 1..=2 {
+            inner.replay.push(
+                ChatEventKind::SessionUpdate,
+                &json!({
+                    "sessionId": "s",
+                    "at": 12_000 + n * 1_000,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": format!("call-read-{n}"),
+                        "title": "Read paper_journal.md",
+                        "kind": "read",
+                        "status": "completed",
+                        "locations": [{ "path": "/repo/docs/paper_journal.md" }],
+                        "rawOutput": large_output
+                    }
+                }),
+            );
+        }
+
+        // Row 2+ (step-493..step-501): enough raw tool output to exceed 1 MB raw JSONL while
+        // keeping the folded JSON rows well under 1 MB.
+        let mut step_493_index = 0;
+        for step in 0..9u64 {
+            let msg_id = format!("step-{}", 493 + step);
+            let idx = inner.replay.push(
+                ChatEventKind::SessionUpdate,
+                &json!({
+                    "sessionId": "s",
+                    "at": 20_000 + step * 2_000,
+                    "update": {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "messageId": msg_id,
+                        "content": { "type": "text", "text": format!("Checking step {step}") }
+                    }
+                }),
+            );
+            if step == 0 {
+                step_493_index = idx;
+            }
+            inner.replay.push(
+                ChatEventKind::SessionUpdate,
+                &json!({
+                    "sessionId": "s",
+                    "at": 21_000 + step * 2_000,
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": format!("call-cmd-{step}"),
+                        "title": format!("ssh citadel 'cmd {step}'"),
+                        "kind": "execute",
+                        "status": "completed",
+                        "rawOutput": large_output
+                    }
+                }),
+            );
+        }
+
+        // Final reply + TurnCompleted.
+        inner.replay.push(
+            ChatEventKind::SessionUpdate,
+            &json!({
+                "sessionId": "s",
+                "at": 60_000,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "messageId": "step-547",
+                    "content": { "type": "text", "text": "Published GoTrade Day 15 Case Study." }
+                }
+            }),
+        );
+        inner.replay.push(
+            ChatEventKind::TurnCompleted,
+            &json!({ "stopReason": "end_turn", "at": 61_000 }),
+        );
+        inner.replay.settle();
+        step_493_index
+    };
+
+    // Rest compresses history to .jsonl.zst and clears in-memory replay entries.
+    assert!(feed.rest() > 0);
+    assert!(feed.inner.lock().unwrap().replay.entries.is_empty());
+
+    // Reopen chat: view() triggers Replay::reload() and must keep the entire trigger turn folded.
+    let mut all_rows = {
+        let mut inner = feed.inner.lock().unwrap();
+        feed.fold(&mut inner);
+        let older = Feed::holds_older(&inner);
+        let view = feed.fold(&mut inner).view(older);
+        drop(inner);
+        let mut rows = view.rows;
+        if let Some(before) = view.older_before {
+            let page = feed.history(&feed.id, before, 20).unwrap();
+            let mut combined = page.rows;
+            combined.extend(rows);
+            rows = combined;
+        }
+        rows
+    };
+
+    // Locate the 16:15 IST trigger row and every assistant row after it.
+    let trigger_pos = all_rows
+        .iter()
+        .position(|row| {
+            row.parts.iter().any(|part| match part {
+                sikemux_view::chat::ChatPart::Text { text, .. } => {
+                    text.contains("Daily 16:15 IST Post-Market Case Study")
+                }
+                _ => false,
+            })
+        })
+        .expect("trigger prompt present");
+    let trigger_turn = all_rows.drain(trigger_pos..).collect::<Vec<_>>();
+
+    // Every row in the trigger turn (the trigger prompt itself, step-487 with ssh + 2 reads,
+    // step-493..501, and the final reply) must share ONE unified WorkFold with duration and stretch.
+    let fold_id = trigger_turn[1]
+        .fold
+        .as_ref()
+        .expect("step-487 must be folded, never leaked always-expanded")
+        .id
+        .clone();
+    assert!(
+        trigger_turn[1].fold.as_ref().unwrap().stretch.is_some(),
+        "trigger turn must fold as a background wake stretch"
+    );
+    assert!(
+        trigger_turn[1].fold.as_ref().unwrap().took.is_some(),
+        "trigger turn must preserve duration"
+    );
+    assert_eq!(
+        trigger_turn[1].fold.as_ref().unwrap().calls,
+        12,
+        "all 12 tool calls (step-487 + step-493..501) must belong to one unified fold"
+    );
+    for row in &trigger_turn {
+        let fold = row
+            .fold
+            .as_ref()
+            .unwrap_or_else(|| panic!("row {} leaked unfolded!", row.id));
+        assert_eq!(
+            fold.id, fold_id,
+            "row {} split into separate fold {} instead of unified {}",
+            row.id, fold.id, fold_id
+        );
+    }
+
+    // Even when a client explicitly pages back before mid-turn index `step_493_index` (inside
+    // the last turn of the chat), `plan()` + `page_of()` must still settle the whole turn so
+    // the returned trigger prompt and step-487 rows carry the exact same unified WorkFold.
+    let mid_page = feed.history(&feed.id, step_493_index, 20).unwrap();
+    let mid_trigger = mid_page
+        .rows
+        .iter()
+        .position(|row| {
+            row.parts.iter().any(|part| match part {
+                sikemux_view::chat::ChatPart::Text { text, .. } => {
+                    text.contains("Daily 16:15 IST Post-Market Case Study")
+                }
+                _ => false,
+            })
+        })
+        .expect("trigger prompt in mid-turn page");
+    let mid_rows = &mid_page.rows[mid_trigger..];
+    assert_eq!(mid_rows.len(), 2);
+    for row in mid_rows {
+        let fold = row
+            .fold
+            .as_ref()
+            .unwrap_or_else(|| panic!("mid-turn page row {} leaked unfolded!", row.id));
+        assert_eq!(fold.id, fold_id);
+        assert_eq!(fold.calls, 12);
+        assert!(fold.took.is_some());
+    }
+    assert!(mid_rows[1].fold.as_ref().unwrap().stretch.is_some());
+}

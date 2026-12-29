@@ -235,26 +235,12 @@ impl Replay {
         self.seq
     }
 
-    /// Whether `payload` begins a turn, which a prompt does when the turn
-    /// starts right after it. A loaded session has no turns, only what the
-    /// person said and what the agent answered.
+    /// Whether `payload` begins a turn. A prompt sent while idle starts the turn immediately so
+    /// session updates arriving before `TurnStarted` cannot flush it unmarked to disk.
     fn starts_turn(&mut self, kind: ChatEventKind, payload: &Value) -> bool {
         match kind {
-            ChatEventKind::TurnStarted => {
-                let prompt = self.entries.back_mut().filter(|entry| {
-                    entry.event.kind == ChatEventKind::Prompt
-                        && entry.index + 1 == self.next_index
-                        && !entry.on_disk
-                });
-                match prompt {
-                    Some(prompt) => {
-                        prompt.starts_turn = true;
-                        prompt.point = true;
-                        false
-                    }
-                    None => true,
-                }
-            }
+            ChatEventKind::Prompt => !self.in_turn && !self.awaiting,
+            ChatEventKind::TurnStarted => !self.awaiting,
             ChatEventKind::SessionUpdate => {
                 UpdateKind::within(payload) == Some(UpdateKind::UserMessageChunk)
                     && !self.in_turn
@@ -665,6 +651,7 @@ impl Replay {
             }
         }
         self.in_turn = false;
+        self.awaiting = false;
         self.reconnecting = None;
         self.last_from_user = false;
         self.since_point = 0;

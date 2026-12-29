@@ -1150,11 +1150,7 @@ impl Fold {
             Some(session) => fold.subs.remove(session).map(|sub| sub.rows),
             None => Some(std::mem::take(&mut fold.main.rows)),
         };
-        let mut rows: Vec<Row> = folded
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|row| wanted.keeps(row.index))
-            .collect();
+        let mut rows: Vec<Row> = folded.unwrap_or_default();
         for row in &mut rows {
             for part in &mut row.msg.parts {
                 match part {
@@ -1173,8 +1169,15 @@ impl Fold {
             }
         }
         if session.is_none() {
-            super::turns::settle_all(&mut rows);
+            // Settle over the whole turns read from history before filtering to `wanted`, so a
+            // mid-turn split keeps its full fold instead of leaving earlier work unfolded.
+            let cut_end = matches!(
+                wanted,
+                PageOf::Before(before) if self.main.rows.iter().any(|row| row.index >= before)
+            );
+            super::turns::settle_all(&mut rows, cut_end);
         }
+        rows.retain(|row| wanted.keeps(row.index));
         let mut sent: Vec<ChatMessage> = rows.iter().map(whole_row).collect();
         let cut = within(&mut sent, budget, matches!(wanted, PageOf::Before(_)));
         let kept: Vec<&Row> = rows
