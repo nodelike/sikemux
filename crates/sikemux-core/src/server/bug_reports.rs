@@ -403,7 +403,7 @@ fn read_latest_crash_summary() -> (Option<String>, Option<String>) {
         };
         if path.is_file() && name.starts_with("crash-") && name.ends_with(".json") {
             if let Ok(bytes) = std::fs::read(&path) {
-                if let Ok(crash) = serde_json::from_slice::<AutopsyCrash>(&bytes) {
+                if let Ok(crash) = sikemux_base::json::from_slice::<AutopsyCrash>(&bytes) {
                     let proc_name = if crash.process.is_empty() {
                         "app"
                     } else {
@@ -424,7 +424,7 @@ fn read_latest_crash_summary() -> (Option<String>, Option<String>) {
             }
         } else if path.is_file() && name.starts_with("panic-") && name.ends_with(".json") {
             if let Ok(bytes) = std::fs::read(&path) {
-                if let Ok(panic) = serde_json::from_slice::<AutopsyPanic>(&bytes) {
+                if let Ok(panic) = sikemux_base::json::from_slice::<AutopsyPanic>(&bytes) {
                     let proc_name = if panic.process.is_empty() {
                         "app"
                     } else {
@@ -443,7 +443,7 @@ fn read_latest_crash_summary() -> (Option<String>, Option<String>) {
         } else if path.is_dir() && name.starts_with("hang-") {
             let report_path = path.join("report.json");
             if let Ok(bytes) = std::fs::read(&report_path) {
-                if let Ok(hang) = serde_json::from_slice::<AutopsyHang>(&bytes) {
+                if let Ok(hang) = sikemux_base::json::from_slice::<AutopsyHang>(&bytes) {
                     let wd = if hang.watchdog.is_empty() {
                         "ui"
                     } else {
@@ -1013,7 +1013,7 @@ async fn submit_inner(
     let sentry_event_id = snapshot.as_ref().and_then(|s| s.sentry_event_id.clone());
     let diagnostics_str = snapshot
         .as_ref()
-        .and_then(|s| serde_json::to_string_pretty(s).ok())
+        .and_then(|s| sikemux_base::json::to_string_pretty(s).ok())
         .map(|s| clip_chars(&s, MAX_DIAGNOSTICS_CHARS));
 
     let dedupe_key = build_dedupe_key(pending.map(|p| p.id.as_str()), &title, area);
@@ -1081,7 +1081,7 @@ async fn submit_inner(
 
         let challenge_str = challenge.challenge.clone();
         let install_for_pow = install_id.clone();
-        let nonce = tokio::task::spawn_blocking(move || {
+        let nonce = sikemux_base::runtime::spawn_blocking(move || {
             solve_pow(&challenge_str, &install_for_pow, difficulty)
         })
         .await
@@ -1136,7 +1136,7 @@ async fn parse_api_error(response: reqwest::Response) -> CoreError {
     let status = response.status();
     let retry_after = crate::server::account::api::retry_after(&response);
     let body = response.text().await.unwrap_or_default();
-    if let Ok(parsed) = serde_json::from_str::<ApiErrorEnvelope>(&body) {
+    if let Ok(parsed) = sikemux_base::json::from_str::<ApiErrorEnvelope>(&body) {
         let mut msg = if parsed.error.message.trim().is_empty() {
             format!("bug report rejected ({status}: {})", parsed.error.code)
         } else {

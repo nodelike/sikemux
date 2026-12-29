@@ -15,7 +15,7 @@ pub(crate) fn follow(core: &Core) {
     if core.config().notch {
         let socket = core.config().socket.clone();
         let enabled = core.preferences().get().notch.enabled;
-        tokio::task::spawn_blocking(move || {
+        sikemux_base::runtime::spawn_blocking(move || {
             if let Err(error) = mac::configure(&socket, enabled) {
                 eprintln!("sikemux core: the notch did not start: {error}");
             }

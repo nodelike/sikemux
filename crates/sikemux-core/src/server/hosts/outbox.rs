@@ -295,7 +295,7 @@ impl Outbox {
             (waited, self.kept.prepare(&*record))
         };
         if !drop_bodies.is_empty() || save.is_some() {
-            let _ = tokio::task::spawn_blocking(move || {
+            let _ = sikemux_base::runtime::spawn_blocking_detached(move || {
                 for body in drop_bodies {
                     let _ = std::fs::remove_file(body);
                 }

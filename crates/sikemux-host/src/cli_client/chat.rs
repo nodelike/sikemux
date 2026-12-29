@@ -130,7 +130,7 @@ fn print_answer(answer: &Value, json: bool, plain: impl Fn(&Value)) -> Result<i3
     if json {
         sikemux_hostkit::outln!(
             "{}",
-            serde_json::to_string_pretty(answer).unwrap_or_default()
+            sikemux_base::json::to_string_pretty(answer).unwrap_or_default()
         );
     } else {
         plain(answer);

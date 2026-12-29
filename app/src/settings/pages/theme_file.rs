@@ -122,7 +122,7 @@ pub fn export(bench: &Workbench, cx: &mut Context<Workbench>) {
             return;
         };
         let Ok(text) = serde_json::to_value(&palette.theme)
-            .and_then(|value| serde_json::to_string_pretty(&value))
+            .and_then(|value| sikemux_base::json::to_string_pretty(&value))
         else {
             return;
         };

@@ -415,7 +415,7 @@ fn spawn_chunked_encryptor(
     asset_seal: Arc<AssetSeal>,
 ) -> mpsc::Receiver<Result<Vec<u8>, std::io::Error>> {
     let (tx, rx) = mpsc::channel(2);
-    tokio::task::spawn_blocking(move || {
+    sikemux_base::runtime::spawn_blocking(move || {
         let mut file = match std::fs::File::open(&path) {
             Ok(file) => file,
             Err(error) => {
@@ -1167,7 +1167,7 @@ pub async fn put_universal_inline_on_with_access(
     }
 
     let assets_owned = assets.to_vec();
-    let inline_assets = tokio::task::spawn_blocking(move || {
+    let inline_assets = sikemux_base::runtime::spawn_blocking(move || {
         let mut map = BTreeMap::new();
         for asset in assets_owned {
             let bytes = std::fs::read(&asset.path)

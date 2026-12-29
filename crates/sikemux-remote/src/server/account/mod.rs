@@ -332,7 +332,7 @@ fn encode_saved(saved: &Saved) -> CoreResult<String> {
 }
 
 fn decode_saved(text: &str) -> Option<Saved> {
-    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(text.trim()).ok()?).ok()
+    sikemux_base::json::from_slice(&URL_SAFE_NO_PAD.decode(text.trim()).ok()?).ok()
 }
 
 async fn saved_on(server: &ServerContext) -> Option<Saved> {
@@ -340,12 +340,14 @@ async fn saved_on(server: &ServerContext) -> Option<Saved> {
         return saved;
     }
     let key_acct = server.keychain_account();
-    let read = tokio::task::spawn_blocking(move || sikemux_keychain::read(KEY_SERVICE, &key_acct))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .flatten()
-        .and_then(|text| decode_saved(&text));
+    let read = sikemux_base::runtime::spawn_blocking(move || {
+        sikemux_keychain::read(KEY_SERVICE, &key_acct)
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .flatten()
+    .and_then(|text| decode_saved(&text));
     *server.account.saved.locked() = Some(read.clone());
     read
 }
@@ -359,7 +361,7 @@ async fn keep_saved_on(server: &ServerContext, saved: Option<Saved>) -> CoreResu
     }
     let text = saved.as_ref().map(encode_saved).transpose()?;
     let key_acct = server.keychain_account();
-    tokio::task::spawn_blocking(move || match text {
+    sikemux_base::runtime::spawn_blocking(move || match text {
         Some(text) => sikemux_keychain::write(KEY_SERVICE, &key_acct, &text),
         None => sikemux_keychain::delete(KEY_SERVICE, &key_acct),
     })
@@ -498,7 +500,7 @@ pub async fn show_on(core: &Core, server: &ServerContext) {
 pub fn start(core: &Arc<Core>) {
     let core = Arc::downgrade(core);
     follow_renames(core.clone());
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         loop {
             let Some(alive) = core.upgrade() else {
                 return;
@@ -517,7 +519,7 @@ pub fn start(core: &Arc<Core>) {
 /// Passes the computer's new name on soon after the person renames it: to every signed-in server,
 /// which tells the other devices and hosts, and to the devices paired here.
 fn follow_renames(core: std::sync::Weak<Core>) {
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let mut ticker = tokio::time::interval(RENAME_CHECK);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -525,7 +527,7 @@ fn follow_renames(core: std::sync::Weak<Core>) {
             let Some(alive) = core.upgrade() else {
                 return;
             };
-            if let Ok(Some(_)) = tokio::task::spawn_blocking(super::host::renamed).await {
+            if let Ok(Some(_)) = sikemux_base::runtime::spawn_blocking(super::host::renamed).await {
                 for server in alive.servers().list() {
                     devices::keep_name_current_on(&alive, &server).await;
                 }
@@ -696,7 +698,7 @@ fn take_off_on(
     }) {
         let _ = previous.cancel.send(());
     }
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let result = tokio::select! {
             result = signing => result,
             _ = cancelled => Err("sign-in was cancelled".to_owned()),

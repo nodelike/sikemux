@@ -131,7 +131,7 @@ pub fn read(dir: &Path, commits: &[&str], hosts: &[PublicKey]) -> HashMap<String
             .find_map(|(_, blob)| {
                 let blob = std::str::from_utf8(blob).ok()?;
                 let note = verify_note(blob, &made_of, hosts)?;
-                serde_json::from_str::<Note>(note).ok()
+                sikemux_base::json::from_str::<Note>(note).ok()
             });
         if let Some(mut note) = note {
             note.values_mut()

@@ -34,7 +34,7 @@ fn people() -> &'static Mutex<People> {
 pub fn keep_in(file: PathBuf) {
     let mut kept: BTreeMap<String, Person> = std::fs::read(&file)
         .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .and_then(|bytes| sikemux_base::json::from_slice(&bytes).ok())
         .unwrap_or_default();
     let mut people = people().locked();
     let heard_since = !people.by_account.is_empty();

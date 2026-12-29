@@ -76,7 +76,7 @@ fn read_tail(path: &Path) -> std::io::Result<(Vec<JournalEntry>, u64)> {
     }
     let entries = text
         .lines()
-        .filter_map(|line| serde_json::from_str::<JournalEntry>(line).ok())
+        .filter_map(|line| sikemux_base::json::from_str::<JournalEntry>(line).ok())
         .collect();
     Ok((entries, size))
 }

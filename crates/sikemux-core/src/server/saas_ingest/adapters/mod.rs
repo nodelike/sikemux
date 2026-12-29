@@ -97,7 +97,7 @@ pub(crate) async fn read_bounded_json<T: DeserializeOwned>(
     max_bytes: usize,
 ) -> Result<T, AdapterError> {
     let bytes = read_bounded_bytes(resp, max_bytes).await?;
-    serde_json::from_slice(&bytes)
+    sikemux_base::json::from_slice(&bytes)
         .map_err(|e| AdapterError::Fatal(format!("invalid JSON from {label}: {e}")))
 }
 

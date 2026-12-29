@@ -31,7 +31,7 @@ pub fn registry_path(data_dir: &Path) -> PathBuf {
 
 pub fn write_registry(data_dir: &Path, registry: &PersistedRegistry) -> CoreResult<()> {
     let path = registry_path(data_dir);
-    let bytes = serde_json::to_vec_pretty(registry)?;
+    let bytes = sikemux_base::json::to_vec_pretty(registry)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -48,7 +48,7 @@ pub fn load_or_migrate(
     if let Some(dir) = data_dir {
         let reg_path = registry_path(dir);
         if let Ok(bytes) = std::fs::read(&reg_path) {
-            if let Ok(mut parsed) = serde_json::from_slice::<PersistedRegistry>(&bytes) {
+            if let Ok(mut parsed) = sikemux_base::json::from_slice::<PersistedRegistry>(&bytes) {
                 if !parsed.servers.is_empty() {
                     if let Some(override_api) = default_api_override
                         .map(str::trim)

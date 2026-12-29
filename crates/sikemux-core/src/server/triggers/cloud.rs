@@ -251,7 +251,8 @@ pub(crate) fn open_spec(
     let plain = open_bytes(key, &aad, &ciphertext).ok_or_else(|| {
         "decrypt trigger sealed_spec failed (wrong key or tampered AAD)".to_owned()
     })?;
-    serde_json::from_slice(&plain).map_err(|err| format!("parse unsealed trigger spec: {err}"))
+    sikemux_base::json::from_slice(&plain)
+        .map_err(|err| format!("parse unsealed trigger spec: {err}"))
 }
 
 /// AAD binding Tier-1 trigger cursor/dedupe state ciphertext to its `(scope_id, epoch)` tuple.
@@ -291,7 +292,7 @@ pub(crate) fn open_trigger_sync_state(
     let plain = open_bytes(key, &aad, &ciphertext).ok_or_else(|| {
         "decrypt trigger sync state failed (wrong key or tampered AAD)".to_owned()
     })?;
-    serde_json::from_slice(&plain)
+    sikemux_base::json::from_slice(&plain)
         .map_err(|err| format!("parse unsealed trigger sync state: {err}"))
 }
 
@@ -826,7 +827,7 @@ pub(super) fn sync_put_async(core: &Arc<Core>, trigger: &Trigger) {
         return;
     };
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let path = format!("/v1/triggers/{cloud_id}");
         if let Err(error) = host_request(&core, Method::PUT, &path, Some(body)).await {
             eprintln!("sikemux core: cloud trigger {cloud_id} sync deferred: {error}");
@@ -864,7 +865,7 @@ pub(super) fn sync_patch_enabled_async(core: &Arc<Core>, trigger: &Trigger) {
         return;
     };
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let path = format!("/v1/triggers/{cloud_id}");
         if let Err(error) = host_request(&core, Method::PATCH, &path, Some(body)).await {
             eprintln!("sikemux core: cloud trigger {cloud_id} pause sync deferred: {error}");
@@ -882,7 +883,7 @@ pub(super) fn sync_delete_async(core: &Core, trigger: &Trigger) {
     let (Some(cloud_id), Some(core)) = (trigger.cloud_id.clone(), core.arc()) else {
         return;
     };
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let path = format!("/v1/triggers/{cloud_id}");
         if let Err(error) = host_request(&core, Method::DELETE, &path, None).await {
             eprintln!("sikemux core: cloud trigger {cloud_id} delete deferred: {error}");

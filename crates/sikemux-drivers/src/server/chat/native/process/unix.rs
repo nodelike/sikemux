@@ -174,7 +174,12 @@ impl Process {
         self.hand_over.reaping.locked().released = false;
         let (exited, exit) = watch::channel(None);
         drop(exit);
-        tokio::spawn(reap(self.pid, Exit, self.hand_over.reaping.clone(), exited));
+        sikemux_base::runtime::spawn_task(reap(
+            self.pid,
+            Exit,
+            self.hand_over.reaping.clone(),
+            exited,
+        ));
     }
 }
 

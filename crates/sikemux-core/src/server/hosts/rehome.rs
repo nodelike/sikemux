@@ -54,7 +54,7 @@ pub(super) fn host_removed(core: &Core, removed: &str, removed_name: &str) {
             let written = record::sent_to(&core, removed, &identity);
             core.hosts().team.remove(&lead);
             let removed_name = removed_name.to_owned();
-            tokio::spawn(async move {
+            sikemux_base::runtime::spawn_task(async move {
                 match taken_up(&core, project, &lead, count, &removed_name, gone, None).await {
                     Ok(_) => {
                         record::send_to(&core, &home, written);
@@ -379,7 +379,7 @@ fn deliver_here(core: &Core, waiting: Vec<super::outbox::Post>) {
         .filter(|post| post.method == "deliver")
         .filter_map(|post| serde_json::from_value(post.params).ok())
         .collect();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         for carried in carried {
             if let Err(error) = messages::from_host(&core, None, carried, None).await {
                 eprintln!(

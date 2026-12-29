@@ -156,11 +156,11 @@ pub(crate) fn resume(core: &Arc<Core>) {
         if let Some(Late::ChatClosed(due)) = firing.late {
             push_reminders::sync_ack_async(core, &firing.trigger, due, None);
         }
-        tokio::spawn(fire(core.clone(), firing));
+        sikemux_base::runtime::spawn_task(fire(core.clone(), firing));
     }
     if !held.is_empty() {
         let core = core.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             for firing in held {
                 fire(core.clone(), firing).await;
             }
@@ -197,13 +197,13 @@ pub(crate) fn settle(core: &Arc<Core>) {
         push_reminders::sync_ack_async(core, &trigger, due, next_fire);
     }
     for id in looking {
-        tokio::spawn(look(core.clone(), id));
+        sikemux_base::runtime::spawn_task(look(core.clone(), id));
     }
     for trigger in firing.iter().map(|firing| &firing.trigger).chain(&moved) {
         show(core, trigger);
     }
     for firing in firing {
-        tokio::spawn(fire(core.clone(), firing));
+        sikemux_base::runtime::spawn_task(fire(core.clone(), firing));
     }
 }
 

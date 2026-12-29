@@ -56,7 +56,7 @@ pub async fn refresh_on<T: Serialize + DeserializeOwned>(
             let bytes = serde_json::to_value(&kept)
                 .and_then(|value| serde_json::to_vec(&value))
                 .ok()?;
-            let written = tokio::task::spawn_blocking(move || {
+            let written = sikemux_base::runtime::spawn_blocking(move || {
                 std::fs::create_dir_all(kept_at.parent().unwrap_or(&kept_at))?;
                 sikemux_process::files::write_atomic(&kept_at, &bytes, true)
             })

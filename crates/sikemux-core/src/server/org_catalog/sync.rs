@@ -371,7 +371,7 @@ impl Part for CatalogSync {
         let wake = Arc::clone(&self.wake);
         let local_wake = Arc::clone(&self.local_wake);
         let core = Arc::clone(core);
-        vec![tokio::spawn(async move {
+        vec![sikemux_base::runtime::spawn_task(async move {
             // Trigger one initial sync shortly after boot if already signed into an org
             // or signed into a dedicated server awaiting delayed org membership.
             let has_empty_dedicated_server = core.servers().list().into_iter().any(|server| {

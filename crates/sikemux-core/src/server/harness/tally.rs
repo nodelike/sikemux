@@ -37,7 +37,7 @@ pub(super) fn record_tool_call(path: &Path, tool: &str, succeeded: bool) {
 
 pub(super) fn add_tool_call(path: &Path, tool: &str, succeeded: bool) -> std::io::Result<()> {
     let mut tallies: BTreeMap<String, Tally> =
-        sikemux_process::files::read_or_set_aside(path, |bytes| serde_json::from_slice(bytes))
+        sikemux_process::files::read_or_set_aside(path, sikemux_base::json::from_slice)
             .unwrap_or_default();
     let tally = tallies.entry(tool.to_owned()).or_default();
     tally.calls += 1;
@@ -46,7 +46,7 @@ pub(super) fn add_tool_call(path: &Path, tool: &str, succeeded: bool) -> std::io
     }
     sikemux_process::files::write_atomic_unsynced(
         path,
-        &serde_json::to_vec_pretty(&tallies)?,
+        &sikemux_base::json::to_vec_pretty(&tallies)?,
         false,
     )
 }

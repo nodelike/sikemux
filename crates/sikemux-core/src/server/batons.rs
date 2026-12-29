@@ -1249,7 +1249,7 @@ async fn start_local_baton(
             });
         let core_clone = core.clone();
         let agent_clone = agent_id.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             if let Err(error) = super::chat::calls::prompt_chat(
                 &core_clone,
                 PromptChatParams::new(agent_clone.clone(), kickoff),

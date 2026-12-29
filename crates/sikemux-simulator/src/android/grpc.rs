@@ -165,7 +165,9 @@ pub(crate) async fn stream_screenshot(
         .handshake::<_, bytes::Bytes>(socket)
         .await
         .map_err(|error| format!("the emulator's stream did not open: {error}"))?;
-    let connection = tokio::spawn(connection);
+    let connection = sikemux_base::runtime::spawn_task(async move {
+        let _ = connection.await;
+    });
     let result = read(client, port, token, width, height, &mut on_image).await;
     connection.abort();
     result

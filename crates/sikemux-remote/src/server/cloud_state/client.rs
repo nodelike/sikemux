@@ -126,21 +126,17 @@ impl HttpCloudStateClient {
         Self { server }
     }
 
-    async fn send_json<Req: Serialize, Resp: DeserializeOwned>(
+    async fn send_value(
         &self,
         method: Method,
         path: &str,
-        body: Option<&Req>,
-    ) -> CoreResult<Resp> {
-        let upload = body
-            .map(|payload| {
-                serde_json::to_vec(payload).map(|bytes| Upload {
-                    bytes,
-                    content_type: "application/json".into(),
-                    headers: Vec::new(),
-                })
-            })
-            .transpose()?;
+        body: Option<Vec<u8>>,
+    ) -> CoreResult<serde_json::Value> {
+        let upload = body.map(|bytes| Upload {
+            bytes,
+            content_type: "application/json".into(),
+            headers: Vec::new(),
+        });
         let response = host_send_any_on(&self.server, method, path, upload).await?;
         let status = response.status();
         let bytes = response.bytes().await.map_err(|error| {
@@ -152,18 +148,18 @@ impl HttpCloudStateClient {
         if !status.is_success() {
             return Err(http_error(status, &bytes));
         }
-        serde_json::from_slice(&bytes).map_err(|error| {
+        sikemux_base::json::from_slice(&bytes).map_err(|error| {
             CoreError::from(format!(
                 "cloud state response for {path} could not be parsed: {error}"
             ))
         })
     }
 
-    async fn send_json_optional<Resp: DeserializeOwned>(
+    async fn send_value_optional(
         &self,
         method: Method,
         path: &str,
-    ) -> CoreResult<Option<Resp>> {
+    ) -> CoreResult<Option<serde_json::Value>> {
         let response = host_send_any_on(&self.server, method, path, None).await?;
         let status = response.status();
         if status == StatusCode::NOT_FOUND {
@@ -178,7 +174,58 @@ impl HttpCloudStateClient {
         if !status.is_success() {
             return Err(http_error(status, &bytes));
         }
-        let parsed = serde_json::from_slice(&bytes).map_err(|error| {
+        let parsed = sikemux_base::json::from_slice(&bytes).map_err(|error| {
+            CoreError::from(format!(
+                "cloud state response for {path} could not be parsed: {error}"
+            ))
+        })?;
+        Ok(Some(parsed))
+    }
+
+    async fn send_empty_bytes(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+    ) -> CoreResult<()> {
+        let upload = body.map(|bytes| Upload {
+            bytes,
+            content_type: "application/json".into(),
+            headers: Vec::new(),
+        });
+        let response = host_send_any_on(&self.server, method, path, upload).await?;
+        let status = response.status();
+        if !status.is_success() {
+            let bytes = response.bytes().await.unwrap_or_default();
+            return Err(http_error(status, &bytes));
+        }
+        Ok(())
+    }
+
+    async fn send_json<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Req>,
+    ) -> CoreResult<Resp> {
+        let body = body.map(serde_json::to_vec).transpose()?;
+        let value = self.send_value(method, path, body).await?;
+        serde_json::from_value(value).map_err(|error| {
+            CoreError::from(format!(
+                "cloud state response for {path} could not be parsed: {error}"
+            ))
+        })
+    }
+
+    async fn send_json_optional<Resp: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+    ) -> CoreResult<Option<Resp>> {
+        let Some(value) = self.send_value_optional(method, path).await? else {
+            return Ok(None);
+        };
+        let parsed = serde_json::from_value(value).map_err(|error| {
             CoreError::from(format!(
                 "cloud state response for {path} could not be parsed: {error}"
             ))
@@ -192,22 +239,8 @@ impl HttpCloudStateClient {
         path: &str,
         body: Option<&Req>,
     ) -> CoreResult<()> {
-        let upload = body
-            .map(|payload| {
-                serde_json::to_vec(payload).map(|bytes| Upload {
-                    bytes,
-                    content_type: "application/json".into(),
-                    headers: Vec::new(),
-                })
-            })
-            .transpose()?;
-        let response = host_send_any_on(&self.server, method, path, upload).await?;
-        let status = response.status();
-        if !status.is_success() {
-            let bytes = response.bytes().await.unwrap_or_default();
-            return Err(http_error(status, &bytes));
-        }
-        Ok(())
+        let body = body.map(serde_json::to_vec).transpose()?;
+        self.send_empty_bytes(method, path, body).await
     }
 }
 
@@ -217,7 +250,7 @@ fn encode_segment(raw: &str) -> String {
 
 fn http_error(status: StatusCode, body: &[u8]) -> CoreError {
     let text = String::from_utf8_lossy(body);
-    if let Ok(parsed) = serde_json::from_str::<crate::accounts::protocol::ApiError>(&text) {
+    if let Ok(parsed) = sikemux_base::json::from_str::<crate::accounts::protocol::ApiError>(&text) {
         let msg = parsed.error.message.trim();
         if !msg.is_empty() {
             return CoreError::from(format!("cloud state {status}: {msg}"));

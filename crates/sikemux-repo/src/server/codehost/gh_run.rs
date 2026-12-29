@@ -420,7 +420,7 @@ fn number(value: &Value, key: &str) -> Value {
 }
 
 fn pretty(value: &Value) -> String {
-    serde_json::to_string_pretty(value).unwrap_or_default()
+    sikemux_base::json::to_string_pretty(value).unwrap_or_default()
 }
 
 /// A run as `gh --json` names its fields, or none when a field asked for is one it does not keep.

@@ -33,7 +33,7 @@ pub fn write_endpoint(path: &Path, descriptor: &CliEndpointDescriptor) -> std::i
 pub fn remove_owned_endpoint(path: &Path, token: &str) {
     let owned = fs::read(path)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<CliEndpointDescriptor>(&bytes).ok())
+        .and_then(|bytes| sikemux_base::json::from_slice::<CliEndpointDescriptor>(&bytes).ok())
         .is_some_and(|descriptor| descriptor.token == token);
     if owned {
         let _ = fs::remove_file(path);

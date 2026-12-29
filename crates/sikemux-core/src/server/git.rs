@@ -367,7 +367,7 @@ fn queue_deferred_chips(core: &Arc<Core>, folders: Vec<String>) {
         return;
     }
     let weak = Arc::downgrade(core);
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         tokio::time::sleep(DEFERRED_CHIP_DELAY).await;
         let Some(core) = weak.upgrade() else { return };
         let batch: Vec<String> = {
@@ -388,7 +388,7 @@ fn queue_deferred_chips(core: &Arc<Core>, folders: Vec<String>) {
 /// when one changed.
 fn read_chips_now(core: &Arc<Core>, folders: Vec<String>, concurrency: usize) {
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let read: Vec<(String, Option<ProjectGit>)> = stream::iter(folders)
             .map(|folder| async move {
                 let chip = crate::git::status::git_chip(folder.clone()).await.ok();
@@ -491,7 +491,7 @@ impl BranchPull {
 /// or the person picks another repository for it.
 pub(crate) fn read_hosts(core: &Arc<Core>, folders: Vec<String>) {
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let mut read = Vec::with_capacity(folders.len());
         for folder in folders {
             let found = {
@@ -627,7 +627,7 @@ fn refresh_host_now(core: &Arc<Core>, project: String) {
     core.checks().refs_moved(&project);
     super::now::refs_moved(core, &project);
     let weak = Arc::downgrade(core);
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         tokio::time::sleep(HOST_REFRESH_GAP).await;
         let Some(core) = weak.upgrade() else { return };
         let again = {

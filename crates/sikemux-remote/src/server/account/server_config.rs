@@ -55,8 +55,9 @@ pub async fn read(dir: &Path) -> StoredServerConfig {
 
 pub async fn save(dir: &Path, stored: &StoredServerConfig) -> CoreResult<()> {
     let path = path_in(dir);
-    let bytes = serde_json::to_value(stored).and_then(|value| serde_json::to_vec_pretty(&value))?;
-    tokio::task::spawn_blocking(move || {
+    let bytes =
+        serde_json::to_value(stored).and_then(|value| sikemux_base::json::to_vec_pretty(&value))?;
+    sikemux_base::runtime::spawn_blocking(move || {
         std::fs::create_dir_all(path.parent().unwrap_or(&path))?;
         sikemux_process::files::write_atomic(&path, &bytes, true)
     })

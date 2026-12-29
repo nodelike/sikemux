@@ -90,7 +90,7 @@ pub async fn reap(
     exited: watch::Sender<Option<String>>,
 ) {
     let Exit(mut child) = exit;
-    let words = match tokio::task::spawn_blocking(move || child.wait()).await {
+    let words = match sikemux_base::runtime::spawn_blocking(move || child.wait()).await {
         Ok(Ok(status)) => exit_words(status.code()),
         _ => "The agent stopped".to_owned(),
     };

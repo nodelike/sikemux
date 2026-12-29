@@ -1019,7 +1019,7 @@ pub(crate) fn broadcast_tailnet_id(core: &Core, tailnet_id: Option<String>) {
         .collect();
     for connection in connections {
         let params = params.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             let _ = super::link::ask(
                 &connection,
                 asks::TailnetId::METHOD,
@@ -1133,7 +1133,7 @@ pub(super) async fn status_answer(core: &Arc<Core>) -> Result<serde_json::Value,
 /// Asks `host` its live status. Refreshes local tool cache on reconnect too.
 pub(super) fn ask_status(core: &Arc<Core>, host: &str) {
     let (core, host) = (core.clone(), host.to_owned());
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         fetch_status(&core, &host).await;
     });
 }

@@ -736,7 +736,7 @@ pub(crate) async fn handle_a2a_work_request(
             core.changed(What::Read(Topic::Pages));
         }
         let wake_core = core.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             wake_chief_for_work_request(
                 &wake_core,
                 &auto_folder,
@@ -864,7 +864,7 @@ pub(crate) async fn work_request_call_answered(
     .await;
 
     let wake_core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         wake_chief_for_work_request(
             &wake_core,
             &target_folder,
@@ -1045,7 +1045,7 @@ pub(crate) fn on_task_done(core: &Core, project: &str, task_id: u64, result: Opt
     let note = result.map(str::to_owned);
     if let Some(core) = core.arc() {
         let project = project.to_owned();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             let (_, project_name) = project_key_and_name(&core, &project);
             let _ = send_work_status(
                 &core,

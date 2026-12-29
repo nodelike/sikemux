@@ -35,7 +35,7 @@ impl Settling {
 
 impl super::part::Part for Settling {
     fn start(&self, core: &Arc<Core>) -> Vec<tokio::task::JoinHandle<()>> {
-        vec![tokio::spawn(run(core.clone()))]
+        vec![sikemux_base::runtime::spawn_task(run(core.clone()))]
     }
 }
 

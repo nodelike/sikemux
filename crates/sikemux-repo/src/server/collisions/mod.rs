@@ -1487,7 +1487,7 @@ pub fn settle(core: &Arc<Core>) {
     }
     for (to, text) in notes {
         let core = core.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             if let Err(error) = (core.repo_above().messages_from_sikemux)(&core, to, text).await {
                 eprintln!(
                     "sikemux core: a note about shared files did not reach its agent: {error}"

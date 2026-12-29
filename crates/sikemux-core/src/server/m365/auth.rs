@@ -222,7 +222,7 @@ fn load_configured_accounts(data_dir: Option<&Path>) -> Vec<M365Account> {
     let Ok(bytes) = std::fs::read(dir.join(ACCOUNTS_FILE)) else {
         return Vec::new();
     };
-    serde_json::from_slice::<AccountsFile>(&bytes)
+    sikemux_base::json::from_slice::<AccountsFile>(&bytes)
         .map(|f| f.accounts)
         .unwrap_or_default()
 }
@@ -231,7 +231,7 @@ fn discover_from_disk(data_dir: &Path) -> Vec<M365Account> {
     let Ok(bytes) = std::fs::read(data_dir.join("plugins").join("remote_mcp.json")) else {
         return Vec::new();
     };
-    let Ok(parsed) = serde_json::from_slice::<RemoteMcpFile>(&bytes) else {
+    let Ok(parsed) = sikemux_base::json::from_slice::<RemoteMcpFile>(&bytes) else {
         return Vec::new();
     };
     let mut out = Vec::new();

@@ -367,8 +367,9 @@ pub(crate) fn load_authorized_source_summary_conn(
                         .unwrap_or(TrustClass::ExternalUntrusted),
                     raw_chars: row.get::<_, i64>(11)?.max(0) as usize,
                     raw_bytes: row.get::<_, i64>(12)?.max(0) as usize,
-                    metadata: serde_json::from_str(&metadata_raw).unwrap_or_else(|_| json!({})),
-                    topics: serde_json::from_str(&topics_raw).unwrap_or_default(),
+                    metadata: sikemux_base::json::from_str(&metadata_raw)
+                        .unwrap_or_else(|_| json!({})),
+                    topics: sikemux_base::json::from_str(&topics_raw).unwrap_or_default(),
                     distill_status: crate::server::memory::sources::DistillStatus::from_str(
                         &distill_raw,
                     )

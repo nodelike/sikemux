@@ -125,7 +125,7 @@ impl Checks {
         let kept = path
             .as_deref()
             .and_then(|path| std::fs::read(path).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .and_then(|bytes| sikemux_base::json::from_slice(&bytes).ok())
             .unwrap_or_default();
         Self {
             path,
@@ -390,7 +390,7 @@ pub fn first_use(core: &Arc<Core>, provider: Arc<Provider>, model: &str, agent: 
         return;
     }
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let key = match provider.key {
             Some(_) => super::key(&core, &provider.id).await,
             None => None,
@@ -452,7 +452,7 @@ fn verdict(
                     "{api}: answered without calling the tool"
                 )))
             }
-            Some(Value::String(text)) => serde_json::from_str(text).unwrap_or(Value::Null),
+            Some(Value::String(text)) => sikemux_base::json::from_str(text).unwrap_or(Value::Null),
             Some(arguments) => arguments.clone(),
         };
         return Ok(match arguments.get("city").and_then(Value::as_str) {

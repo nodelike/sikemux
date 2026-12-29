@@ -45,7 +45,7 @@ fn parse_notion_cursor(raw: Option<&str>) -> NotionCursor {
     let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return NotionCursor::default();
     };
-    if let Ok(cur) = serde_json::from_str::<NotionCursor>(text) {
+    if let Ok(cur) = sikemux_base::json::from_str::<NotionCursor>(text) {
         return cur;
     }
     NotionCursor {

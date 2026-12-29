@@ -123,7 +123,7 @@ async fn woken(
     core.changed(What::View);
     {
         let (core, agent_id) = (core.clone(), agent.id.clone());
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             if let Err(error) = (core.chat_above().start_saved)(&core, &agent_id, false).await {
                 eprintln!(
                     "sikemux core: an earlier chat named in a message did not start: {error}"

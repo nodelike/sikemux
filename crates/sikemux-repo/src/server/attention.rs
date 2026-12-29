@@ -117,7 +117,7 @@ impl AttentionKernel {
             .as_deref()
             .and_then(|path| {
                 sikemux_process::files::read_or_set_aside(path, |bytes| {
-                    serde_json::from_slice(bytes)
+                    sikemux_base::json::from_slice(bytes)
                 })
             })
             .unwrap_or_default();
@@ -133,7 +133,7 @@ impl AttentionKernel {
         let Some(path) = &self.path else {
             return;
         };
-        if let Ok(bytes) = serde_json::to_vec_pretty(stored) {
+        if let Ok(bytes) = sikemux_base::json::to_vec_pretty(stored) {
             if let Err(error) = sikemux_process::files::write_atomic(path, &bytes, true) {
                 eprintln!("sikemux core: could not save attention kernel: {error}");
             }

@@ -406,7 +406,7 @@ struct RawVerdict {
 pub(crate) fn parse_stage1_verdict(raw: &str) -> Result<Stage1Verdict, String> {
     let json_slice = extract_last_json_object(raw).ok_or("no JSON object found in output")?;
     let parsed: RawVerdict =
-        serde_json::from_str(json_slice).map_err(|e| format!("invalid JSON: {e}"))?;
+        sikemux_base::json::from_str(json_slice).map_err(|e| format!("invalid JSON: {e}"))?;
     if parsed.risk > 100 {
         return Err(format!("risk {} out of range 0..=100", parsed.risk));
     }
@@ -427,7 +427,7 @@ pub(crate) fn parse_stage1_verdict(raw: &str) -> Result<Stage1Verdict, String> {
 pub(crate) fn parse_stage2_verdict(raw: &str) -> Result<Stage2Verdict, String> {
     let json_slice = extract_last_json_object(raw).ok_or("no JSON object found in output")?;
     let parsed: RawVerdict =
-        serde_json::from_str(json_slice).map_err(|e| format!("invalid JSON: {e}"))?;
+        sikemux_base::json::from_str(json_slice).map_err(|e| format!("invalid JSON: {e}"))?;
     if parsed.risk > 100 {
         return Err(format!("risk {} out of range 0..=100", parsed.risk));
     }
@@ -561,7 +561,7 @@ impl ProviderBackend {
 
     async fn resolve_endpoint(&self) -> Result<ResolvedEndpoint, String> {
         let core = self.core.clone();
-        tokio::task::spawn_blocking(move || {
+        sikemux_base::runtime::spawn_blocking(move || {
             let Some(providers) = core.workspaces().providers() else {
                 return Err(
                     "no model provider registry available for Auto Mode classifier".to_owned(),

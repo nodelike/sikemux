@@ -138,7 +138,7 @@ pub fn change_device(core: &Core, change: DeviceChange) -> CoreResult<RemotePair
 /// Tells the app what changed and who was let in, and answers with the same status.
 pub fn announce(core: &Core) -> RemoteStatus {
     if let Some(core) = core.arc() {
-        tokio::spawn(async move { crate::server::account::show(&core).await });
+        sikemux_base::runtime::spawn_task(async move { crate::server::account::show(&core).await });
     }
     tell_admitted(core);
     core.changed(What::Read(Topic::Hosts));

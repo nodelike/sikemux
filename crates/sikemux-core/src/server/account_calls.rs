@@ -55,7 +55,7 @@ fn soon(core: &Arc<Core>) {
         return;
     }
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         tokio::time::sleep(GATHER).await;
         WAITING.store(false, Ordering::Release);
         sync(&core);

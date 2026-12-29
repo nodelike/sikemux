@@ -998,7 +998,7 @@ impl LeaseStore {
 impl Part for LeaseStore {
     fn start(&self, core: &Arc<Core>) -> Vec<tokio::task::JoinHandle<()>> {
         let core = core.clone();
-        vec![tokio::spawn(async move {
+        vec![sikemux_base::runtime::spawn_task(async move {
             let mut interval =
                 tokio::time::interval(Duration::from_millis(LEASE_RENEW_INTERVAL_MS));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1182,7 +1182,8 @@ fn write_lease(conn: &Connection, lease: &ExecutionLease) -> Result<(), LeaseErr
 
 fn row_to_poller_lease(row: &rusqlite::Row<'_>) -> rusqlite::Result<PollerLeaseRecord> {
     let caps_json: String = row.get(5)?;
-    let required_capabilities: Vec<String> = serde_json::from_str(&caps_json).unwrap_or_default();
+    let required_capabilities: Vec<String> =
+        sikemux_base::json::from_str(&caps_json).unwrap_or_default();
     let cloud_backed: i64 = row.get(6)?;
     Ok(PollerLeaseRecord {
         scope_id: row.get(0)?,

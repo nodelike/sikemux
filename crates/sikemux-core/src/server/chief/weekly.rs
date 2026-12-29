@@ -43,7 +43,7 @@ pub(super) async fn count_weeks(core: Arc<Core>) {
     loop {
         ticker.tick().await;
         let pruning = core.clone();
-        let _ = tokio::task::spawn_blocking(move || prune(&pruning)).await;
+        let _ = sikemux_base::runtime::spawn_blocking_detached(move || prune(&pruning)).await;
         let Some((before, began)) =
             week_began(epoch_ms()).and_then(|began| Some((week_before(began)?, began)))
         else {

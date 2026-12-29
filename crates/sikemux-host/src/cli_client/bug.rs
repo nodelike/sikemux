@@ -125,7 +125,7 @@ fn parse_submit_args(args: &[String]) -> Result<Value, String> {
 }
 
 fn print_json(value: &Value) -> Result<(), String> {
-    let text = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
+    let text = sikemux_base::json::to_string_pretty(value).map_err(|error| error.to_string())?;
     sikemux_hostkit::outln!("{text}");
     Ok(())
 }

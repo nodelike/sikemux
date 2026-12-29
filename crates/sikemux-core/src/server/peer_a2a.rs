@@ -2903,7 +2903,7 @@ pub(crate) fn dead_drop_ready(core: &Arc<Core>, server_id: ServerId) {
         entry.rerun = false;
     }
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         loop {
             pull_dead_drops_once(&core, &server_id).await;
             let mut pulling = core.peer().a2a.pulling.locked();

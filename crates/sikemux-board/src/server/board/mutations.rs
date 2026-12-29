@@ -1458,7 +1458,7 @@ pub(super) fn send_notices(core: &Arc<Core>, notices: Vec<Notice>) {
         return;
     }
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         for notice in notices {
             let _ = (core.board_above().messages_from_board)(
                 &core,

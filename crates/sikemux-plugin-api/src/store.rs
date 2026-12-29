@@ -134,7 +134,7 @@ fn read_file_value(path: &Path) -> Result<Option<serde_json::Value>, SettingsErr
         SettingsError(format!("{} cannot be read: {error}", path.display()))
     };
     match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
+        Ok(bytes) => sikemux_base::json::from_slice(&bytes)
             .map(Some)
             .map_err(|error| unreadable(&error)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -161,7 +161,7 @@ fn write_file_value(
         |error: &dyn fmt::Display| SettingsError(format!("saving {}: {error}", path.display()));
     let staged = path.with_extension("json.tmp");
     let bytes = value
-        .and_then(|value| serde_json::to_vec_pretty(&value))
+        .and_then(|value| sikemux_base::json::to_vec_pretty(&value))
         .map_err(|error| failed(&error))?;
     path.parent()
         .map_or(Ok(()), std::fs::create_dir_all)

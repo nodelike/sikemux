@@ -238,7 +238,7 @@ pub(super) async fn tool_read(core: &Arc<Core>, request: &HarnessRequest) -> Res
         .and_then(Value::as_u64)
         .map(|n| n as usize);
 
-    tokio::task::spawn_blocking(move || match format {
+    sikemux_base::runtime::spawn_blocking(move || match format {
         DocumentFormat::Xlsx => {
             let mut opts = XlsxReadOptions {
                 sheet,
@@ -301,7 +301,7 @@ pub(super) async fn tool_write(
         DocumentFormat::Xlsx => {
             let write_req: XlsxWriteRequest = serde_json::from_value(params.clone())
                 .map_err(|error| format!("invalid XLSX write arguments: {error}"))?;
-            tokio::task::spawn_blocking(move || {
+            sikemux_base::runtime::spawn_blocking(move || {
                 let res = write_xlsx(&dest, &write_req)?;
                 serde_json::to_value(res).map_err(|error| error.to_string())
             })
@@ -311,7 +311,7 @@ pub(super) async fn tool_write(
         DocumentFormat::Docx => {
             let write_req: DocxWriteRequest = serde_json::from_value(params.clone())
                 .map_err(|error| format!("invalid DOCX write arguments: {error}"))?;
-            tokio::task::spawn_blocking(move || {
+            sikemux_base::runtime::spawn_blocking(move || {
                 let res = write_docx(&dest, &write_req)?;
                 serde_json::to_value(res).map_err(|error| error.to_string())
             })

@@ -169,13 +169,13 @@ impl Snapshot {
     }
 
     fn parse(bytes: &[u8]) -> Option<Self> {
-        serde_json::from_slice(bytes).ok()
+        sikemux_base::json::from_slice(bytes).ok()
     }
 
     /// The whole feed cut down to the providers Sikemux knows and the models
     /// that read and write text.
     fn trim(feed: &[u8], fetched_at_ms: i64) -> Option<Self> {
-        let all: HashMap<String, Listing> = serde_json::from_slice(feed).ok()?;
+        let all: HashMap<String, Listing> = sikemux_base::json::from_slice(feed).ok()?;
         let providers: BTreeMap<String, Listing> = all
             .into_iter()
             .filter(|(id, _)| wanted(id))
@@ -277,7 +277,7 @@ async fn refresh(path: PathBuf, held: Arc<Mutex<Held>>) {
     let Some(feed) = download().await else {
         return;
     };
-    let trimmed = tokio::task::spawn_blocking(move || {
+    let trimmed = sikemux_base::runtime::spawn_blocking(move || {
         let snapshot = Snapshot::trim(&feed, epoch_ms() as i64)?;
         if let Ok(bytes) = serde_json::to_vec(&snapshot) {
             let _ = sikemux_process::files::write_atomic(&path, &bytes, false);

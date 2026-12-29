@@ -167,7 +167,7 @@ pub fn watch_network_on(core: &Arc<Core>, server: &Arc<ServerContext>) {
     let refresh = server.remote.refresh.clone();
     let weak_core = Arc::downgrade(core);
     let server_ctx = server.clone();
-    inner.network = Some(tokio::spawn(async move {
+    inner.network = Some(sikemux_base::runtime::spawn_task(async move {
         loop {
             let Some(used) = weak_core.upgrade().map(|_| uses_network_on(&server_ctx)) else {
                 return;
@@ -229,8 +229,8 @@ async fn fetch_network_on(
         .and_then(reqwest::Response::error_for_status)
         .ok()?;
     let bytes = response.bytes().await.ok()?;
-    let network = serde_json::from_slice::<Network>(&bytes).ok()?;
-    let flags_off = serde_json::from_slice::<Switched>(&bytes)
+    let network = sikemux_base::json::from_slice::<Network>(&bytes).ok()?;
+    let flags_off = sikemux_base::json::from_slice::<Switched>(&bytes)
         .ok()
         .map(|switched| switched.flags.off);
     Some((network, flags_off))
@@ -477,7 +477,11 @@ pub async fn listen_on(core: &Arc<Core>, server: &Arc<ServerContext>) -> CoreRes
             .await
             .map_err(|error| CoreError::from(format!("remote access did not start: {error}")))?
     };
-    let accept = tokio::spawn(accept_on(core.clone(), server.clone(), endpoint.clone()));
+    let accept = sikemux_base::runtime::spawn_task(accept_on(
+        core.clone(),
+        server.clone(),
+        endpoint.clone(),
+    ));
     let lan_responder = (!direct_only && !tailnet_only)
         .then(|| sikemux_client::lan::spawn_responder(endpoint.clone()))
         .flatten();
@@ -570,7 +574,7 @@ pub fn halt(core: &Core) -> Option<Endpoint> {
         if server.server_id == primary_id {
             primary_ep = ep;
         } else if let Some(ep) = ep {
-            tokio::spawn(async move { ep.close().await });
+            sikemux_base::runtime::spawn_task(async move { ep.close().await });
         }
     }
     primary_ep
@@ -754,7 +758,11 @@ pub fn accept_on(
 ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
     Box::pin(async move {
         while let Some(incoming) = endpoint.accept().await {
-            tokio::spawn(serve_device_on(core.clone(), server.clone(), incoming));
+            sikemux_base::runtime::spawn_task(serve_device_on(
+                core.clone(),
+                server.clone(),
+                incoming,
+            ));
         }
     })
 }

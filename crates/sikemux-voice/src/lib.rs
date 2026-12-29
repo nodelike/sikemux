@@ -308,7 +308,7 @@ impl Voice {
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
-                if let Ok(event) = serde_json::from_str::<VoiceEvent>(&line) {
+                if let Ok(event) = sikemux_base::json::from_str::<VoiceEvent>(&line) {
                     let _ = events.send(event);
                 }
             }

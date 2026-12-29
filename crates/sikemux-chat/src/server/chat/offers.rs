@@ -370,7 +370,7 @@ pub fn ask_offers(core: &Arc<Core>, launcher: String, launch: ChatLaunch) {
         return;
     }
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         if core.workspaces().forget_failed_read(&launcher) {
             tell_waiting(&core, &launcher);
         }

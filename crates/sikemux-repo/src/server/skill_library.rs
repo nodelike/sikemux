@@ -256,8 +256,8 @@ fn concerns(path: &Path, folders: &[PathBuf]) -> bool {
 pub fn watch_global(core: &Arc<Core>) {
     let hub = core.watch_hub().clone();
     let core = Arc::downgrade(core);
-    tokio::spawn(async move {
-        let Ok(folders) = tokio::task::spawn_blocking(global_folders).await else {
+    sikemux_base::runtime::spawn_task(async move {
+        let Ok(folders) = sikemux_base::runtime::spawn_blocking(global_folders).await else {
             return;
         };
         watch_folders(&hub, folders, |skill| {
@@ -284,7 +284,7 @@ async fn follow_watch_targets(
     let paths: Vec<PathBuf> = folders.iter().map(|(_, folder)| folder.clone()).collect();
     let current = watching.clone();
     let watcher = Arc::clone(watcher);
-    if let Ok(Some(watched)) = tokio::task::spawn_blocking(move || {
+    if let Ok(Some(watched)) = sikemux_base::runtime::spawn_blocking(move || {
         let mut targets: HashMap<PathBuf, RecursiveMode> = HashMap::new();
         for folder in paths {
             let (target, mode) = watch_target(&folder);
@@ -310,7 +310,7 @@ async fn watch_folders(
     folders: Vec<(&'static str, PathBuf)>,
     mut tell: impl FnMut(GlobalSkillAdded),
 ) {
-    let Ok((mut known, real)) = tokio::task::spawn_blocking({
+    let Ok((mut known, real)) = sikemux_base::runtime::spawn_blocking({
         let folders = folders.clone();
         move || {
             let mut known = HashSet::new();
@@ -335,7 +335,7 @@ async fn watch_folders(
         tokio::time::sleep(Duration::from_millis(500)).await;
         while changes.try_recv().is_ok() {}
         follow_watch_targets(&watcher, &folders, &mut watching).await;
-        let Ok((next_known, added)) = tokio::task::spawn_blocking({
+        let Ok((next_known, added)) = sikemux_base::runtime::spawn_blocking({
             let folders = folders.clone();
             move || {
                 let added = added_skills(&folders, &mut known);

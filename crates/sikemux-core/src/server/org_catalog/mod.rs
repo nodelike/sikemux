@@ -379,7 +379,7 @@ pub(crate) async fn fetch_catalog_if_modified(
             _ => Err(error),
         };
     }
-    let mut catalog: OrgCatalogResponse = serde_json::from_str(&body).map_err(|error| {
+    let mut catalog: OrgCatalogResponse = sikemux_base::json::from_str(&body).map_err(|error| {
         CoreError::from(format!(
             "the accounts server sent an unreadable catalog: {error}"
         ))

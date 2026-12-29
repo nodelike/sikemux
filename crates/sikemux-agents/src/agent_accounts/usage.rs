@@ -123,7 +123,7 @@ fn readings() -> &'static Mutex<Readings> {
 pub fn keep_readings_in(file: PathBuf) {
     let kept = std::fs::read(&file)
         .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .and_then(|bytes| sikemux_base::json::from_slice(&bytes).ok())
         .unwrap_or_default();
     *readings().locked() = Readings {
         file: Some(file),

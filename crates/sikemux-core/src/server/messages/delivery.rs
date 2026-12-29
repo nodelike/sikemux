@@ -507,7 +507,7 @@ fn paste(core: &Arc<Core>, agent_id: &str, terminal: Arc<Session>, texts: Vec<Qu
     agent::note_input(core, &terminal, b"\r");
     session::queue_input(&terminal, typed, session::Typist::Other, Box::new(drop));
     let (core, agent_id) = (core.clone(), agent_id.to_owned());
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         tokio::time::sleep(ENTER_AFTER_PASTE).await;
         let pending = core
             .harness()
@@ -831,7 +831,7 @@ pub(crate) fn settle(core: &Arc<Core>) {
     next = sooner(next, barrier_next);
     for (barrier, kind) in ready_barriers {
         let core = core.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             super::group::deliver_group_digest(&core, &barrier, kind, None).await;
         });
     }
@@ -1031,7 +1031,7 @@ fn deliver_later(core: &Arc<Core>, agent_id: String, pending: Pending) {
         return;
     }
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let mailbox = &core.harness().mailbox;
         let _delivering = DeliveringGuard {
             mailbox,
@@ -1181,7 +1181,7 @@ pub(super) fn note_wake_failed(core: &Arc<Core>, agent_id: &str, reason: &str) -
             let core = core.clone();
             let worker = agent_id.to_owned();
             let reason = reason.to_owned();
-            tokio::spawn(async move {
+            sikemux_base::runtime::spawn_task(async move {
                 let text = format!("Could not wake to read your message: {reason}");
                 if !super::group::fail_member(
                     &core,

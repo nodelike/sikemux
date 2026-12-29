@@ -50,7 +50,7 @@ impl PreparedSave {
     }
 
     pub async fn write_async(self) {
-        let _ = tokio::task::spawn_blocking(move || self.write()).await;
+        let _ = sikemux_base::runtime::spawn_blocking_detached(move || self.write()).await;
     }
 
     pub fn write_blocking(self) {

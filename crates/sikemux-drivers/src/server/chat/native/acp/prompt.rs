@@ -117,7 +117,7 @@ impl Driver {
             return self.send_prompt(turn, request);
         }
         let driver = self.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             driver
                 .dispatch_prompt(
                     turn,
@@ -275,10 +275,11 @@ impl Driver {
         }
         let log = if self.antigravity {
             let lookup = session_id.clone();
-            let last =
-                tokio::task::spawn_blocking(move || sessions::antigravity::last_step(&lookup))
-                    .await
-                    .unwrap_or(-1);
+            let last = sikemux_base::runtime::spawn_blocking(move || {
+                sessions::antigravity::last_step(&lookup)
+            })
+            .await
+            .unwrap_or(-1);
             Some((session_id.clone(), last))
         } else {
             None
@@ -364,7 +365,7 @@ impl Driver {
             )
             .map_err(|error| describe(&error))?;
         let driver = self.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             driver.drive_prompt(turn, request, sent).await;
         });
         Ok(())
@@ -547,8 +548,8 @@ impl Driver {
                 } else if let Some((session, before)) = self.turns.locked().log.take() {
                     let driver = self.clone();
                     let was_manual_compact = manual_compact.is_some();
-                    tokio::spawn(async move {
-                        let log = tokio::task::spawn_blocking(move || {
+                    sikemux_base::runtime::spawn_task(async move {
+                        let log = sikemux_base::runtime::spawn_blocking(move || {
                             let log = sessions::antigravity::turn_log(&session, before)?;
                             Some((log, session))
                         })

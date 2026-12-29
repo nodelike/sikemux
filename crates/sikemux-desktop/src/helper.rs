@@ -142,12 +142,13 @@ impl HelperClient {
         let client = self.clone();
         let program = executable.into();
         let payload = Value::Object(request);
-        let (waiting, generation) =
-            tokio::task::spawn_blocking(move || client.send(program, id, sender, &payload))
-                .await
-                .map_err(|e| {
-                    HelperCallError::new("helper_stopped", format!("helper dispatch failed: {e}"))
-                })??;
+        let (waiting, generation) = sikemux_base::runtime::spawn_blocking(move || {
+            client.send(program, id, sender, &payload)
+        })
+        .await
+        .map_err(|e| {
+            HelperCallError::new("helper_stopped", format!("helper dispatch failed: {e}"))
+        })??;
 
         match tokio::time::timeout(timeout, receiver).await {
             Ok(Ok(reply)) => {
@@ -173,7 +174,7 @@ impl HelperClient {
                 waiting.locked().senders.remove(&id);
                 if timeout >= HANG {
                     let client = self.clone();
-                    tokio::task::spawn_blocking(move || client.note_hang(generation));
+                    sikemux_base::runtime::spawn_blocking(move || client.note_hang(generation));
                 }
                 Err(HelperCallError::new(
                     "timeout",

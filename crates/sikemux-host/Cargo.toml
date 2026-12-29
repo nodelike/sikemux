@@ -41,6 +41,7 @@ url = "2"
 uuid = { version = "1", features = ["v4", "v7"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "time", "sync", "io-util", "net"] }
 log = "0.4"
+sikemux-base = { path = "../sikemux-base" }
 sikemux-buildinfo = { path = "../sikemux-buildinfo" }
 sikemux-client = { path = "../sikemux-client" }
 sikemux-core = { path = "../sikemux-core" }

@@ -96,7 +96,7 @@ impl McpApps {
     pub fn read(&self, id: &str) -> CoreResult<Record> {
         let file = self.file(id).ok_or("that is not an app")?;
         let bytes = std::fs::read(file).map_err(|_| CoreError::from("that app is gone"))?;
-        serde_json::from_slice(&bytes).map_err(|error| CoreError::from(error.to_string()))
+        sikemux_base::json::from_slice(&bytes).map_err(|error| CoreError::from(error.to_string()))
     }
 
     /// Names the kept app on the update that ends its call.
@@ -184,9 +184,10 @@ fn escape_attribute(text: &str) -> String {
 
 pub async fn read(core: &Core, params: McpAppParams) -> CoreResult<McpApp> {
     let core_held = core.arc().ok_or("the core is stopping")?;
-    let record = tokio::task::spawn_blocking(move || core_held.mcp_apps().read(&params.id))
-        .await
-        .map_err(|error| CoreError::from(error.to_string()))??;
+    let record =
+        sikemux_base::runtime::spawn_blocking(move || core_held.mcp_apps().read(&params.id))
+            .await
+            .map_err(|error| CoreError::from(error.to_string()))??;
     let meta = format!(
         r#"<meta http-equiv="Content-Security-Policy" content="{}">"#,
         escape_attribute(&policy(record.csp.as_ref()))
@@ -208,7 +209,7 @@ pub async fn request(core: &Core, params: McpAppRequestParams) -> CoreResult<Val
     }
     let core_held = core.arc().ok_or("the core is stopping")?;
     let id = params.id.clone();
-    let record = tokio::task::spawn_blocking(move || core_held.mcp_apps().read(&id))
+    let record = sikemux_base::runtime::spawn_blocking(move || core_held.mcp_apps().read(&id))
         .await
         .map_err(|error| CoreError::from(error.to_string()))??;
     let request = ServerRequest {

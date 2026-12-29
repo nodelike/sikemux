@@ -80,7 +80,7 @@ pub(crate) fn read_outcome() -> Option<UpdateOutcome> {
 }
 
 fn read_outcome_at(path: &Path) -> Option<UpdateOutcome> {
-    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    sikemux_base::json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
 pub(crate) fn write_outcome(outcome: &UpdateOutcome) {

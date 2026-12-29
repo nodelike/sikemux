@@ -144,7 +144,8 @@ impl Handoffs {
             let path = file.path();
             let agent = path.file_stem().and_then(|stem| stem.to_str());
             let read = std::fs::read(&path).ok();
-            let kept = read.and_then(|bytes| serde_json::from_slice::<Pending>(&bytes).ok());
+            let kept =
+                read.and_then(|bytes| sikemux_base::json::from_slice::<Pending>(&bytes).ok());
             if let (Some(agent), Some(kept)) = (agent, kept) {
                 pending.insert(agent.to_owned(), kept);
             }

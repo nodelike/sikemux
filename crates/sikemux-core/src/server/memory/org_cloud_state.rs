@@ -116,7 +116,7 @@ fn decode_doc_zstd(bytes: &[u8]) -> Result<CloudProjectMemoryDoc, CloudOrgMemory
     let mut json = Vec::new();
     dec.read_to_end(&mut json)
         .map_err(|e| CloudOrgMemoryError::Transport(format!("zstd decode: {e}")))?;
-    serde_json::from_slice(&json)
+    sikemux_base::json::from_slice(&json)
         .map_err(|e| CloudOrgMemoryError::Transport(format!("parse project memory: {e}")))
 }
 

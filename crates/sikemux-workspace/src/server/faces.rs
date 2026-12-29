@@ -51,7 +51,7 @@ struct Shape {
 fn catalogue() -> &'static Catalogue {
     static CATALOGUE: OnceLock<Catalogue> = OnceLock::new();
     CATALOGUE.get_or_init(|| {
-        serde_json::from_str(include_str!("../../../sikemux-core/src/assets/faces.json"))
+        sikemux_base::json::from_str(include_str!("../../../sikemux-core/src/assets/faces.json"))
             .expect("the faces catalogue is generated and checked")
     })
 }

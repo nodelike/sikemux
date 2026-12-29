@@ -111,7 +111,7 @@ pub(super) async fn read_teammates(core: &Arc<Core>) {
         let member = person.member.clone();
         let connected = Arc::new(AtomicBool::new(false));
         let session_connected = connected.clone();
-        let task = tokio::spawn({
+        let task = sikemux_base::runtime::spawn_task({
             let open = open.clone();
             async move { session(&core, open, person, session_connected).await }
         });
@@ -244,7 +244,7 @@ async fn read_once(
                         let core = core.clone();
                         let org = open.org.clone();
                         let member = person.member.clone();
-                        tokio::spawn(async move {
+                        sikemux_base::runtime::spawn_task(async move {
                             super::super::peer_send::flush_outbox(&core, Some(&org), Some(&member))
                                 .await;
                         });
@@ -649,14 +649,14 @@ pub(super) async fn receive_frame<T: DeserializeOwned>(
     if frame.kind != FrameKind::Control {
         return Err(std::io::Error::other("unexpected frame"));
     }
-    Ok(serde_json::from_slice(&frame.payload)?)
+    Ok(sikemux_base::json::from_slice(&frame.payload)?)
 }
 
 pub(super) fn frames<T: DeserializeOwned + Send + 'static>(
     mut reader: RecvStream,
 ) -> mpsc::Receiver<T> {
     let (send, receive) = mpsc::channel(8);
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         while let Ok(frame) = receive_frame::<T>(&mut reader, MAX_FRAME_BYTES).await {
             if send.send(frame).await.is_err() {
                 return;

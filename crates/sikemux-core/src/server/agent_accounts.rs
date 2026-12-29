@@ -291,7 +291,7 @@ pub(super) async fn remove(core: &Arc<Core>, removing: Removing) -> CoreResult<B
         .await?;
         return Err(IN_USE.into());
     }
-    let removed = tokio::task::spawn_blocking(move || antigravity::remove(&folder)).await;
+    let removed = sikemux_base::runtime::spawn_blocking(move || antigravity::remove(&folder)).await;
     removed.map_err(|error| error.to_string())??;
     forget_person(&book, Some(&gone));
     Ok(book)
@@ -669,7 +669,7 @@ pub(crate) async fn freshen(core: Arc<Core>, book: Book, provider: String) {
         .filter(|(_, reading)| old(reading))
         .map(|(profile, _)| {
             let (core, provider) = (core.clone(), provider.to_owned());
-            tokio::spawn(async move {
+            sikemux_base::runtime::spawn_task(async move {
                 let account = Account {
                     provider: provider.clone(),
                     config_path: profile.config_path.clone(),

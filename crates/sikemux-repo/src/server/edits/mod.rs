@@ -592,7 +592,7 @@ impl Store {
                         let mut log = Log::default();
                         for line in text.lines() {
                             log.lines_on_disk += 1;
-                            if let Ok(edit) = serde_json::from_str(line) {
+                            if let Ok(edit) = sikemux_base::json::from_str(line) {
                                 log.edits.push_back(edit);
                             }
                         }

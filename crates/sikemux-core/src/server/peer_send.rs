@@ -1957,7 +1957,7 @@ pub(crate) fn cancel_forwarded_ask_async(
     forward_id: String,
 ) {
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let hosts = peer::hosts_for_member(&core, &org, &member);
         let frame = PeerSay::CancelForwardedAsk {
             id: 1,

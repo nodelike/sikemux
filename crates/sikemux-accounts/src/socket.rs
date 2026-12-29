@@ -115,7 +115,7 @@ pub async fn next_frame<T: DeserializeOwned>(socket: &mut Socket, wait: Duration
     if let Some((code, reason)) = message.as_close() {
         return Frame::Closed(Close::Server(code.into(), reason.to_owned()));
     }
-    match message.as_text().map(serde_json::from_str) {
+    match message.as_text().map(sikemux_base::json::from_str) {
         Some(Ok(message)) => Frame::Server(message),
         _ => Frame::Other,
     }

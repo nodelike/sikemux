@@ -138,7 +138,7 @@ impl History {
                     _ => return,
                 }
             };
-            let written = tokio::task::spawn_blocking(move || save(&path, &data)).await;
+            let written = sikemux_base::runtime::spawn_blocking(move || save(&path, &data)).await;
             if let Ok(Err(error)) = written {
                 eprintln!("could not save browser history: {error}");
             }
@@ -463,7 +463,7 @@ fn now() -> u64 {
 }
 
 fn load(path: &Path) -> Store {
-    sikemux_process::files::read_or_set_aside(path, |bytes| serde_json::from_slice(bytes))
+    sikemux_process::files::read_or_set_aside(path, sikemux_base::json::from_slice)
         .unwrap_or_default()
 }
 

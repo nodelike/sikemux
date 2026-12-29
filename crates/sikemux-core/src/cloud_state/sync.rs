@@ -283,7 +283,7 @@ impl CloudStateSyncEngine {
         let redactor = self.redactor_for(scope_id);
 
         let (plain_zst, plain_sha256, manifest_records, empty_shared) =
-            tokio::task::spawn_blocking(
+            sikemux_base::runtime::spawn_blocking(
                 move || -> Result<(Vec<u8>, String, usize, bool), String> {
                     let snapshot = capture_brain(&data_dir, &scope, scope_kind, &redactor)?;
                     let empty_shared = scope_kind == Scope::SharedOrg
@@ -347,7 +347,7 @@ impl CloudStateSyncEngine {
         let scope_owned = scope_id.to_owned();
         let object_owned = object_id.clone();
         let (envelope, content_hmac) =
-            tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, String), String> {
+            sikemux_base::runtime::spawn_blocking(move || -> Result<(Vec<u8>, String), String> {
                 seal_chunked_envelope(&dek, &scope_owned, &object_owned, &plain_zst)
                     .map_err(|error| error.to_string())
             })
@@ -488,8 +488,8 @@ impl CloudStateSyncEngine {
         let expected_hmac = remote_hmac.clone();
         let was_fresh = !data_dir.join("memory.sqlite3").exists();
 
-        let (report, dirty_scopes_synced) =
-            tokio::task::spawn_blocking(move || -> Result<(HydrationReport, usize), String> {
+        let (report, dirty_scopes_synced) = sikemux_base::runtime::spawn_blocking(
+            move || -> Result<(HydrationReport, usize), String> {
                 let plain_zst = open_chunked_envelope(
                     &dek,
                     &scope_owned,
@@ -519,9 +519,10 @@ impl CloudStateSyncEngine {
                     0
                 };
                 Ok((report, synced))
-            })
-            .await
-            .map_err(|error| format!("brain pull/merge task failed: {error}"))??;
+            },
+        )
+        .await
+        .map_err(|error| format!("brain pull/merge task failed: {error}"))??;
 
         local_meta
             .last_pulled_brain_hmac
@@ -562,7 +563,7 @@ impl CloudStateSyncEngine {
         let redactor = self.redactor_for(scope_id);
 
         let local_sources =
-            tokio::task::spawn_blocking(move || -> Result<Vec<(String, Vec<u8>)>, String> {
+            sikemux_base::runtime::spawn_blocking(move || -> Result<Vec<(String, Vec<u8>)>, String> {
                 let db_path = data_dir.join("memory.sqlite3");
                 if !db_path.is_file() {
                     return Ok(Vec::new());
@@ -699,13 +700,14 @@ impl CloudStateSyncEngine {
 
             let scope_for_seal = scope_id.to_owned();
             let object_for_seal = object_id.clone();
-            let (envelope, content_hmac) =
-                tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, String), String> {
+            let (envelope, content_hmac) = sikemux_base::runtime::spawn_blocking(
+                move || -> Result<(Vec<u8>, String), String> {
                     seal_chunked_envelope(&dek, &scope_for_seal, &object_for_seal, &plaintext)
                         .map_err(|error| error.to_string())
-                })
-                .await
-                .map_err(|error| format!("source blob seal task failed: {error}"))??;
+                },
+            )
+            .await
+            .map_err(|error| format!("source blob seal task failed: {error}"))??;
 
             let size_bytes = envelope.len() as u64;
             let ticket = self
@@ -860,20 +862,21 @@ impl CloudStateSyncEngine {
 
         let scope_owned = scope_id.to_owned();
         let object_owned = object_id.clone();
-        let plain_range = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
-            open_chunked_envelope_range(
-                &dek,
-                &scope_owned,
-                &object_owned,
-                &header,
-                start,
-                clamped_end,
-                &cipher_slice,
-            )
-            .map_err(|error| error.to_string())
-        })
-        .await
-        .map_err(|error| format!("source blob range decrypt task failed: {error}"))??;
+        let plain_range =
+            sikemux_base::runtime::spawn_blocking(move || -> Result<Vec<u8>, String> {
+                open_chunked_envelope_range(
+                    &dek,
+                    &scope_owned,
+                    &object_owned,
+                    &header,
+                    start,
+                    clamped_end,
+                    &cipher_slice,
+                )
+                .map_err(|error| error.to_string())
+            })
+            .await
+            .map_err(|error| format!("source blob range decrypt task failed: {error}"))??;
 
         Ok(Some(plain_range))
     }
@@ -928,7 +931,7 @@ impl CloudStateSyncEngine {
         let scope_owned = scope_id.to_owned();
         let object_owned = object_id.clone();
         let expected_hmac = fetched.object.content_hmac.clone();
-        let plain = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        let plain = sikemux_base::runtime::spawn_blocking(move || -> Result<Vec<u8>, String> {
             open_chunked_envelope(
                 &dek,
                 &scope_owned,
@@ -1011,8 +1014,8 @@ impl CloudStateSyncEngine {
         let object_owned = object_id.clone();
         let expected_hmac = fetched.object.content_hmac.clone();
 
-        let (report, plain_sha256) =
-            tokio::task::spawn_blocking(move || -> Result<(HydrationReport, String), String> {
+        let (report, plain_sha256) = sikemux_base::runtime::spawn_blocking(
+            move || -> Result<(HydrationReport, String), String> {
                 let plain_zst = open_chunked_envelope(
                     &dek,
                     &scope_owned,
@@ -1039,9 +1042,10 @@ impl CloudStateSyncEngine {
                     );
                 }
                 Ok((report, sha))
-            })
-            .await
-            .map_err(|error| format!("brain hydrate task failed: {error}"))??;
+            },
+        )
+        .await
+        .map_err(|error| format!("brain hydrate task failed: {error}"))??;
 
         local_meta
             .brain_hashes
@@ -1074,8 +1078,8 @@ impl CloudStateSyncEngine {
         let redactor = self.redactor_for(scope_id);
         let events_owned = events.to_vec();
 
-        let folded =
-            tokio::task::spawn_blocking(move || -> Result<super::archive::Archive, String> {
+        let folded = sikemux_base::runtime::spawn_blocking(
+            move || -> Result<super::archive::Archive, String> {
                 let mut raw = Vec::new();
                 for event in &events_owned {
                     let line = serde_json::to_vec(event)
@@ -1085,9 +1089,10 @@ impl CloudStateSyncEngine {
                 }
                 fold_reader(Cursor::new(raw), &naming_key, &redactor)
                     .map_err(|error| format!("fold turn delta: {error}"))
-            })
-            .await
-            .map_err(|error| format!("fold delta task failed: {error}"))??;
+            },
+        )
+        .await
+        .map_err(|error| format!("fold delta task failed: {error}"))??;
 
         for blob in &folded.blobs {
             if !blob.local_only && !blob.data.is_empty() {
@@ -1149,7 +1154,7 @@ impl CloudStateSyncEngine {
         let redactor = self.redactor_for(scope_id);
         let path_owned = log_path.to_path_buf();
 
-        let (archive, archive_sha) = tokio::task::spawn_blocking(
+        let (archive, archive_sha) = sikemux_base::runtime::spawn_blocking(
             move || -> Result<(super::archive::Archive, String), String> {
                 let archive = fold_log(&path_owned, &naming_key, &redactor)
                     .map_err(|error| format!("fold chat log: {error}"))?;
@@ -1223,7 +1228,7 @@ impl CloudStateSyncEngine {
         let object_owned = object_id.clone();
         let plain_bytes = archive.bytes;
         let (envelope, content_hmac) =
-            tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, String), String> {
+            sikemux_base::runtime::spawn_blocking(move || -> Result<(Vec<u8>, String), String> {
                 seal_chunked_envelope(&dek, &scope_owned, &object_owned, &plain_bytes)
                     .map_err(|error| error.to_string())
             })
@@ -1395,7 +1400,7 @@ impl CloudStateSyncEngine {
             }
         }
 
-        let restored = tokio::task::spawn_blocking(move || {
+        let restored = sikemux_base::runtime::spawn_blocking(move || {
             restore_archive(
                 (!archive_plain.is_empty()).then_some(archive_plain.as_slice()),
                 &delta_plains,

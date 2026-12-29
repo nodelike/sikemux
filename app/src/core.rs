@@ -709,7 +709,10 @@ async fn run(
                                 let answered = tokio::time::timeout(SHUT_DOWN_ANSWER, client.ask(ask::Shutdown { stop_all: true })).await;
                                 if !matches!(answered, Ok(Ok(()))) {
                                     let (socket, pid) = (home.socket.clone(), client.hello().pid);
-                                    let _ = tokio::task::spawn_blocking(move || core_start::end(&socket, pid)).await;
+                                    let _ = sikemux_base::runtime::spawn_blocking_detached(move || {
+                                        core_start::end(&socket, pid);
+                                    })
+                                    .await;
                                 }
                                 let _ = updates.send(Update::ShutDown);
                             }
@@ -764,8 +767,8 @@ async fn run(
                 }
                 if handing_over.expected() {
                     let socket = home.socket.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        sikemux_corekit::client::wait_for_core(&socket, HANDOVER_RECONNECT)
+                    let _ = sikemux_base::runtime::spawn_blocking_detached(move || {
+                        let _ = sikemux_corekit::client::wait_for_core(&socket, HANDOVER_RECONNECT);
                     })
                     .await;
                     reconnect.reset();
@@ -785,7 +788,7 @@ async fn run(
             Err(error) => {
                 if deferred_handover {
                     let socket = home.socket.clone();
-                    if tokio::task::spawn_blocking(move || {
+                    if sikemux_base::runtime::spawn_blocking(move || {
                         sikemux_corekit::client::wait_for_core(&socket, HANDOVER_RECONNECT)
                     })
                     .await
@@ -798,10 +801,11 @@ async fn run(
                 if !crate::updates::is_restarting() {
                     eprintln!("sikemux: no core answers: {error}");
                     let socket = home.socket.clone();
-                    let stuck = tokio::task::spawn_blocking(move || core_start::stuck(&socket))
-                        .await
-                        .ok()
-                        .flatten();
+                    let stuck =
+                        sikemux_base::runtime::spawn_blocking(move || core_start::stuck(&socket))
+                            .await
+                            .ok()
+                            .flatten();
                     let Some(pid) = stuck else {
                         let _ = updates.send(Update::Lost(error.to_string()));
                         tokio::time::sleep(reconnect.next()).await;
@@ -843,7 +847,7 @@ async fn handle_stuck(
                 let _ = updates.send(Update::Restarting(pid, RestartPhase::Stopping));
                 let socket = home.socket.clone();
                 let phase_updates = updates.clone();
-                let ended = tokio::task::spawn_blocking(move || {
+                let ended = sikemux_base::runtime::spawn_blocking(move || {
                     core_start::end_with_progress(&socket, pid, |phase| {
                         let mapped = match phase {
                             StopPhase::Stopping => RestartPhase::Stopping,
@@ -897,7 +901,7 @@ async fn wait_to_start_every(
 ) -> WaitOutcome {
     let mut look = tokio::time::interval_at(tokio::time::Instant::now() + look_every, look_every);
     look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut probe_task: Option<tokio::task::JoinHandle<bool>> = None;
+    let mut probe_task: Option<sikemux_base::runtime::TaskJoin<bool>> = None;
     loop {
         tokio::select! {
             biased;
@@ -947,7 +951,9 @@ async fn wait_to_start_every(
             }
             _ = look.tick() => {
                 if probe_task.is_none() && home.socket.exists() {
-                    probe_task = Some(tokio::spawn(probe_socket(home.socket.clone())));
+                    probe_task = Some(sikemux_base::runtime::spawn_task_value(probe_socket(
+                        home.socket.clone(),
+                    )));
                 }
             }
         }

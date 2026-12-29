@@ -920,7 +920,7 @@ fn claims_lock() -> std::sync::MutexGuard<'static, ()> {
 
 fn read_claims(core: &Core) -> Vec<Claim> {
     (claims_file(core))
-        .and_then(|file| files::read_or_set_aside(&file, |bytes| serde_json::from_slice(bytes)))
+        .and_then(|file| files::read_or_set_aside(&file, sikemux_base::json::from_slice))
         .unwrap_or_default()
 }
 

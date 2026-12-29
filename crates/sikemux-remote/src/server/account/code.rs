@@ -169,7 +169,7 @@ async fn send_on(
 
 async fn read_json_value(response: Response) -> Result<serde_json::Value, String> {
     let bytes = response.bytes().await.map_err(|error| error.to_string())?;
-    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
+    sikemux_base::json::from_slice(&bytes).map_err(|error| error.to_string())
 }
 
 async fn read_json<T: DeserializeOwned>(response: Response) -> Result<T, String> {

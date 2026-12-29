@@ -7,6 +7,7 @@ publish = false
 [dependencies]
 sikemux-accounts = { path = "../sikemux-accounts" }
 sikemux-agents = { path = "../sikemux-agents" }
+sikemux-base = { path = "../sikemux-base" }
 sikemux-calls = { path = "../sikemux-calls" }
 sikemux-corekit = { path = "../sikemux-corekit" }
 sikemux-fold = { path = "../sikemux-fold" }

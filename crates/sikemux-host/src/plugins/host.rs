@@ -219,7 +219,7 @@ impl PluginHost {
             return;
         };
         let ids = sikemux_process::files::read_or_set_aside(file, |bytes| {
-            serde_json::from_slice::<Vec<String>>(bytes)
+            sikemux_base::json::from_slice::<Vec<String>>(bytes)
         })
         .unwrap_or_default();
         self.keep_disabled(ids);

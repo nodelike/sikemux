@@ -564,7 +564,8 @@ impl BrowserManager {
         let answer = crate::native::run_helper(&view, &body)
             .await
             .map_err(Error::Other)?;
-        serde_json::from_str(&answer).map_err(|_| Error::Other("the page did not answer".into()))
+        sikemux_base::json::from_str(&answer)
+            .map_err(|_| Error::Other("the page did not answer".into()))
     }
 
     pub async fn end_find(&self, agent_id: &str, tab_id: &str, token: u64) -> BrowserResult<()> {

@@ -881,7 +881,7 @@ fn load_notes_for_threads(
 fn anchor_thread_row(row: &rusqlite::Row) -> rusqlite::Result<AnchorThread> {
     let anchor_json: String = row.get(4)?;
     let target =
-        serde_json::from_str::<AnchorTarget>(&anchor_json).unwrap_or(AnchorTarget::Unknown);
+        sikemux_base::json::from_str::<AnchorTarget>(&anchor_json).unwrap_or(AnchorTarget::Unknown);
     let resolved = row.get::<_, i64>(5)? != 0;
     let status = if resolved {
         AnchorThreadStatus::Resolved

@@ -320,7 +320,7 @@ pub(crate) async fn tool_read(core: &Arc<Core>, request: &HarnessRequest) -> Res
 
     if is_text {
         let mime_for_blocking = mime_type.clone();
-        let (bounded, truncated) = tokio::task::spawn_blocking(move || {
+        let (bounded, truncated) = sikemux_base::runtime::spawn_blocking(move || {
             let raw_text = String::from_utf8_lossy(&bytes);
             let cleaned = if mime_for_blocking.to_ascii_lowercase().contains("html") {
                 sanitize_html_to_text(&raw_text)
@@ -390,7 +390,7 @@ async fn fetch_items(
         .text()
         .await
         .map_err(|error| format!("failed to read Microsoft Graph drive list: {error}"))?;
-    let parsed: DriveItemsResponse = serde_json::from_str(&text)
+    let parsed: DriveItemsResponse = sikemux_base::json::from_str(&text)
         .map_err(|error| format!("failed to parse Microsoft Graph drive list JSON: {error}"))?;
     Ok(parsed.value)
 }
@@ -414,7 +414,7 @@ async fn fetch_item_meta(
         .text()
         .await
         .map_err(|error| format!("failed to read Microsoft Graph item metadata: {error}"))?;
-    serde_json::from_str(&text)
+    sikemux_base::json::from_str(&text)
         .map_err(|error| format!("failed to parse Microsoft Graph item metadata JSON: {error}"))
 }
 

@@ -130,7 +130,7 @@ pub(super) fn all(core: &Core) -> Vec<Journal> {
 
 fn read(folder: &Path) -> Option<Journal> {
     let bytes = std::fs::read(folder.join(FILE)).ok()?;
-    match serde_json::from_slice(&bytes) {
+    match sikemux_base::json::from_slice(&bytes) {
         Ok(journal) => Some(journal),
         Err(error) => {
             eprintln!(

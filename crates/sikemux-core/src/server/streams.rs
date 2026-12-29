@@ -49,7 +49,7 @@ impl Streams {
             stop,
             batch: Mutex::new(Vec::new()),
         });
-        tokio::spawn(flush_while_open(stream.clone()));
+        sikemux_base::runtime::spawn_task(flush_while_open(stream.clone()));
         Ok(stream)
     }
 

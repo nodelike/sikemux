@@ -518,7 +518,7 @@ async fn fetch_events(
         .text()
         .await
         .map_err(|error| format!("failed to read Microsoft Graph calendar response: {error}"))?;
-    let parsed: EventsResponse = serde_json::from_str(&text)
+    let parsed: EventsResponse = sikemux_base::json::from_str(&text)
         .map_err(|error| format!("failed to parse Microsoft Graph calendar JSON: {error}"))?;
     Ok(parsed.value)
 }
@@ -548,7 +548,7 @@ async fn post_event(
     let text = resp.text().await.map_err(|error| {
         format!("failed to read Microsoft Graph create event response: {error}")
     })?;
-    serde_json::from_str(&text)
+    sikemux_base::json::from_str(&text)
         .map_err(|error| format!("failed to parse Microsoft Graph create event JSON: {error}"))
 }
 

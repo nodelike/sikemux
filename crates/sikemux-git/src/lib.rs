@@ -21,15 +21,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use git2::Repository;
-use tokio::task::spawn_blocking;
 
 use sikemux_corekit::flights::shared;
-
-fn spawn_blocking_erased(
-    work: Box<dyn FnOnce() -> Box<dyn std::any::Any + Send> + Send>,
-) -> tokio::task::JoinHandle<Box<dyn std::any::Any + Send>> {
-    spawn_blocking(work)
-}
 
 /// Runs a synchronous closure off the async workers, so a libgit2 walk of a
 /// big repo never stalls the core's other requests.
@@ -39,15 +32,9 @@ where
     T: Send + 'static,
     E: std::fmt::Display + Send + 'static,
 {
-    let boxed = spawn_blocking_erased(Box::new(move || {
-        Box::new(f().map_err(|e| e.to_string())) as Box<dyn std::any::Any + Send>
-    }))
-    .await
-    .map_err(|e| format!("join: {e}"))?;
-    boxed
-        .downcast::<Result<T, String>>()
-        .map(|r| *r)
-        .map_err(|_| "join: result type mismatch".to_owned())?
+    sikemux_base::runtime::spawn_blocking(move || f().map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| format!("join: {e}"))?
 }
 
 /// Cap on concurrent libgit2 tree walks (`git_status` / `git_log` /

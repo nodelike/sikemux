@@ -506,7 +506,7 @@ fn through<T: serde::de::DeserializeOwned + serde::Serialize>(json: &str) -> Rou
 /// Why the accounts server turned a request down, in words for the person.
 pub async fn refusal(response: reqwest::Response) -> String {
     let status = response.status();
-    match response.json::<protocol::ApiError>().await {
+    match sikemux_base::json::response_json::<protocol::ApiError>(response).await {
         Ok(body) => format!("the account server refused: {}", body.error.message),
         Err(_) => format!("the account server answered {status}"),
     }

@@ -424,7 +424,7 @@ fn load_strict_ledger(data_dir: Option<&Path>) -> (StoredLedger, Option<String>)
     };
     let path = dir.join(LEDGER_FILE);
     match std::fs::read(&path) {
-        Ok(bytes) => match serde_json::from_slice::<StoredLedger>(&bytes) {
+        Ok(bytes) => match sikemux_base::json::from_slice::<StoredLedger>(&bytes) {
             Ok(stored) => (stored, None),
             Err(err) => (
                 StoredLedger::default(),

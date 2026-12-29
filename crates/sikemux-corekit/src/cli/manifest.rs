@@ -61,7 +61,7 @@ pub const HOT_FAMILY_ACTIONS: &[(&str, &str, &[&str])] = &[
 ];
 
 static PARSED: LazyLock<Result<Value, String>> =
-    LazyLock::new(|| serde_json::from_str(TOOLS).map_err(|error| error.to_string()));
+    LazyLock::new(|| sikemux_base::json::from_str(TOOLS).map_err(|error| error.to_string()));
 
 static SERVED: LazyLock<Result<Value, String>> = LazyLock::new(|| {
     PARSED

@@ -560,6 +560,6 @@ fn is_epoch_conflict(err: &CoreError) -> bool {
 fn parse_history_blob(raw: Option<&str>) -> CoreResult<Option<EpochHistoryMap>> {
     match raw {
         None => Ok(None),
-        Some(text) => Ok(Some(serde_json::from_str(text)?)),
+        Some(text) => Ok(Some(sikemux_base::json::from_str(text)?)),
     }
 }

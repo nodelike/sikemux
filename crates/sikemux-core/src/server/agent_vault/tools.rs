@@ -732,7 +732,7 @@ pub(crate) async fn tool_read_local(
         // Extract with a full scan window so a private key embedded inside compressed DOCX/PDF
         // text is still caught even when the caller requested a small maxChars slice.
         let scan_limit = MAX_READ_MAX_CHARS;
-        let extracted = tokio::task::spawn_blocking(move || {
+        let extracted = sikemux_base::runtime::spawn_blocking(move || {
             sikemux_pages::office::extract_text_from_bytes(
                 &bytes,
                 Some(&filename),

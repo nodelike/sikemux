@@ -1064,6 +1064,8 @@ pub(crate) fn answer_trust_for(
 
 impl super::part::Part for Tasks {
     fn start(&self, core: &Arc<Core>) -> Vec<tokio::task::JoinHandle<()>> {
-        vec![tokio::spawn(publish_runs(core.clone()))]
+        vec![sikemux_base::runtime::spawn_task(publish_runs(
+            core.clone(),
+        ))]
     }
 }

@@ -1110,7 +1110,7 @@ pub(crate) fn schedule_grace_flush_after(
     receipt_id: String,
     delay_ms: u64,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         if delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }

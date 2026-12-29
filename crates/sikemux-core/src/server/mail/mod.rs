@@ -91,7 +91,9 @@ impl Mail {
     pub(crate) fn new(data_dir: Option<&Path>) -> Self {
         let loaded = data_dir
             .and_then(|dir| std::fs::read(dir.join(TAINTED_ATTACHMENTS_FILE)).ok())
-            .and_then(|bytes| serde_json::from_slice::<TaintedAttachmentStoreFile>(&bytes).ok())
+            .and_then(|bytes| {
+                sikemux_base::json::from_slice::<TaintedAttachmentStoreFile>(&bytes).ok()
+            })
             .map(|store| store.records)
             .unwrap_or_default();
         Self {

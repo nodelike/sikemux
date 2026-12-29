@@ -2490,7 +2490,7 @@ fn migrate_v9_to_v10_dedups_persisted_asked_duplicates_without_losing_commits() 
     });
     std::fs::write(
         boards_dir.join("test-board.json"),
-        serde_json::to_vec_pretty(&v9_board).unwrap(),
+        sikemux_base::json::to_vec_pretty(&v9_board).unwrap(),
     )
     .unwrap();
 
@@ -2559,7 +2559,7 @@ fn teammate_task_id_never_collides_with_local_board_task_id() {
     });
     std::fs::write(
         boards_dir.join("marketingiq.json"),
-        serde_json::to_vec_pretty(&board_json).unwrap(),
+        sikemux_base::json::to_vec_pretty(&board_json).unwrap(),
     )
     .unwrap();
 
@@ -5305,7 +5305,7 @@ async fn audit_work_wait_barriers_deadlock_free_integrity_pii_and_chaser_cleanup
     for _ in 0..4 {
         let c = core.clone();
         let f = folder.clone();
-        handles.push(tokio::task::spawn_blocking(move || {
+        handles.push(sikemux_base::runtime::spawn_blocking(move || {
             for _ in 0..50 {
                 let _ = work::of_folder(&c, &f);
                 let _ = crate::server::triggers::external_waits(&c, &f);

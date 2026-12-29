@@ -113,7 +113,7 @@ pub async fn start(
 ) -> Result<Started, StartError> {
     let found = {
         let (identifier, launch) = (identifier.to_owned(), launch.clone());
-        tokio::task::spawn_blocking(move || start_or_detect_stuck(&identifier, &launch))
+        sikemux_base::runtime::spawn_blocking(move || start_or_detect_stuck(&identifier, &launch))
             .await
             .map_err(|error| StartError::Unreachable(ClientError::Core(error.to_string())))?
     };
@@ -194,7 +194,7 @@ pub async fn upgrade(
     wait_if_deferred: bool,
 ) -> Result<Upgrade, String> {
     let socket = socket.to_owned();
-    let upgraded = tokio::task::spawn_blocking(move || {
+    let upgraded = sikemux_base::runtime::spawn_blocking(move || {
         let request = FrozenRequest::Upgrade { binary, force };
         match frozen_request(&socket, &request, ANSWER_TIMEOUT) {
             Ok(FrozenReply::Accepted) => await_upgrade(&socket, pid, old.as_ref(), RETURN_TIMEOUT)

@@ -663,8 +663,7 @@ async fn fetch_json<T: serde::de::DeserializeOwned>(http: &Client, url: &Url) ->
     if !response.status().is_success() {
         return Err(format!("HTTP {} from {url}", response.status()));
     }
-    response
-        .json::<T>()
+    sikemux_base::json::response_json::<T>(response)
         .await
         .map_err(|error| format!("invalid JSON from {url}: {error}"))
 }

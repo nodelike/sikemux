@@ -167,7 +167,7 @@ pub(super) fn tell_rows_soon(core: &Arc<Core>) {
         return;
     }
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         tokio::time::sleep(ROWS_GATHER).await;
         core.hosts().rows_due.store(false, Ordering::Release);
         let _ = blocking(move || {
@@ -507,7 +507,7 @@ pub(crate) fn resync(core: &Arc<Core>, host: &str) {
         return;
     }
     let (core, host) = (core.clone(), host.to_owned());
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let listed = {
             let core = core.clone();
             blocking(move || Ok((roster::listed(&core), said(&core)))).await
@@ -572,7 +572,7 @@ pub(crate) fn ask_after_workers(core: &Arc<Core>, host: &str) {
         return;
     }
     let (core, host) = (core.clone(), host.to_owned());
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let params = params_of::<asks::Workers>(&WorkersParams { workers });
         if let Err(error) = ask(&core, &host, asks::Workers::METHOD, params, None, ASK_WAIT).await {
             eprintln!(
@@ -625,7 +625,9 @@ pub(super) fn workers_here(
         }
         core.hosts().team.tree_unsent(&held.agent_id);
         let core = core.clone();
-        tokio::spawn(async move { super::spawn::send_commits(&core, &held.agent_id).await });
+        sikemux_base::runtime::spawn_task(async move {
+            super::spawn::send_commits(&core, &held.agent_id).await
+        });
     }
     Ok(Value::Null)
 }
@@ -698,7 +700,7 @@ pub(super) fn notice(core: &Core, to: String, text: String) {
     let Some(core) = core.arc() else {
         return;
     };
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let _ = messages::from_hosts(&core, to, text).await;
     });
 }

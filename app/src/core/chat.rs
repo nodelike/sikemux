@@ -811,7 +811,7 @@ async fn attach(
         return Ok(ChatAttached::Missing);
     }
     Ok(
-        tokio::task::spawn_blocking(move || ChatAttached::from_wire(attachment))
+        sikemux_base::runtime::spawn_blocking(move || ChatAttached::from_wire(attachment))
             .await
             .unwrap_or(ChatAttached::Missing),
     )

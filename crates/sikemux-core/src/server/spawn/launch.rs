@@ -366,7 +366,9 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
     };
     let reports = started.reports;
     let core = core.clone();
-    tokio::spawn(async move { hand_task(&core, started, plan.prompt, dynamic_tail).await });
+    sikemux_base::runtime::spawn_task(async move {
+        hand_task(&core, started, plan.prompt, dynamic_tail).await
+    });
     Ok(woken_by_answers(answer, reports))
 }
 

@@ -32,33 +32,34 @@ use crate::server::workspace_state::WorkspaceParts;
 use crate::server::{Core, CoreError, CoreResult};
 
 fn sources_from_stored(stored: &StoredDeliverableShare) -> Vec<ShareSource> {
-    let mut sources: Vec<ShareSource> = serde_json::from_str::<Vec<Value>>(&stored.items_json)
-        .ok()
-        .map(|items| {
-            items
-                .into_iter()
-                .filter_map(|item| match item.get("kind").and_then(Value::as_str) {
-                    Some("file") => {
-                        item.get("path")
-                            .and_then(Value::as_str)
-                            .map(|path| ShareSource::File {
-                                path: path.to_owned(),
-                                title: None,
-                            })
-                    }
-                    Some("page") => {
-                        item.get("id")
-                            .and_then(Value::as_str)
-                            .map(|id| ShareSource::Page {
-                                id: id.to_owned(),
-                                title: None,
-                            })
-                    }
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut sources: Vec<ShareSource> =
+        sikemux_base::json::from_str::<Vec<Value>>(&stored.items_json)
+            .ok()
+            .map(|items| {
+                items
+                    .into_iter()
+                    .filter_map(|item| match item.get("kind").and_then(Value::as_str) {
+                        Some("file") => {
+                            item.get("path")
+                                .and_then(Value::as_str)
+                                .map(|path| ShareSource::File {
+                                    path: path.to_owned(),
+                                    title: None,
+                                })
+                        }
+                        Some("page") => {
+                            item.get("id")
+                                .and_then(Value::as_str)
+                                .map(|id| ShareSource::Page {
+                                    id: id.to_owned(),
+                                    title: None,
+                                })
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
     if sources.is_empty() {
         if let Some(path) = stored.target_key.strip_prefix("file:") {
             if !path.trim().is_empty() {
@@ -1570,7 +1571,8 @@ pub(crate) async fn deliverable_shares(
                 if filter.is_empty() {
                     return true;
                 }
-                let Ok(items) = serde_json::from_str::<Vec<Value>>(&record.items_json) else {
+                let Ok(items) = sikemux_base::json::from_str::<Vec<Value>>(&record.items_json)
+                else {
                     return false;
                 };
                 items.iter().any(|item| {

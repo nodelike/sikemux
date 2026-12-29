@@ -78,7 +78,7 @@ async fn reach_hosts(
         let _ = updates.send(Update::HostsUnavailable(reason));
     };
     let key = if sikemux_keychain::ready().is_ok() {
-        tokio::task::spawn_blocking(device_key)
+        sikemux_base::runtime::spawn_blocking(device_key)
             .await
             .unwrap_or_else(|error| Err(error.to_string()))
     } else {
@@ -117,7 +117,7 @@ pub(super) fn reach_hosts_later(
         return;
     }
     let (client, updates, reached) = (client.clone(), updates.clone(), reached.clone());
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let _ = reached.send(reach_hosts(&client, &updates).await);
     });
 }
@@ -127,7 +127,7 @@ pub(super) fn follow_links(linked: &Option<Arc<Linked>>, client: &Arc<CoreClient
         return;
     };
     let client = client.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         if let Err(error) = linked.follow(client).await {
             eprintln!("sikemux: the account's other hosts could not be followed: {error}");
         }
@@ -212,7 +212,7 @@ pub(super) fn read_on(
         current.clone(),
         updates.clone(),
     );
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let answer = call_linked(&linked, &host, key.read.method(), watch.params).await;
         send_read(
             Some(host),
@@ -248,7 +248,7 @@ pub(super) fn read(
         current.clone(),
         failed.clone(),
     );
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let answer = client.call(key.read.method(), watch.params).await;
         let answer = answer.map_err(|error| error.to_string());
         let mut failed = failed.locked();

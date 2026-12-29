@@ -803,7 +803,7 @@ pub(crate) fn antigravity_email_in(gemini_dir: &Path) -> Option<String> {
     ];
     for path in token_files {
         if let Ok(bytes) = std::fs::read(&path) {
-            if let Ok(meta) = serde_json::from_slice::<AntigravityOAuthEmail>(&bytes) {
+            if let Ok(meta) = sikemux_base::json::from_slice::<AntigravityOAuthEmail>(&bytes) {
                 let email = [
                     meta.id_token_email.as_deref(),
                     meta.token
@@ -860,7 +860,7 @@ async fn antigravity_email(config_path: Option<&str>) -> Option<String> {
         Some(folder) => sikemux_process::paths::account_dir(folder),
         None => sikemux_process::paths::home()?.join(".gemini"),
     };
-    tokio::task::spawn_blocking(move || antigravity_email_in(&gemini_dir))
+    sikemux_base::runtime::spawn_blocking(move || antigravity_email_in(&gemini_dir))
         .await
         .ok()
         .flatten()

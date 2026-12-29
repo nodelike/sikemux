@@ -427,8 +427,8 @@ async fn stop_with_timeout(
     queue.request_stop();
 
     let wait_queue = Arc::clone(&queue);
-    let summary =
-        tokio::task::spawn_blocking(move || match finished.recv_timeout(finish_timeout) {
+    let summary = sikemux_base::runtime::spawn_blocking(move || {
+        match finished.recv_timeout(finish_timeout) {
             Ok(result) => result,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 wait_queue.cancel();
@@ -439,9 +439,10 @@ async fn stop_with_timeout(
                 wait_queue.cancel();
                 Err("the video did not finish in time".to_string())
             }
-        })
-        .await
-        .map_err(|error| error.to_string())??;
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())??;
 
     guard.completed = true;
     drop(guard);

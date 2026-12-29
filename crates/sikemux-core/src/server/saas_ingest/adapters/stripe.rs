@@ -57,10 +57,10 @@ fn parse_stripe_cursors(raw: Option<&str>) -> StripeCursorState {
     let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return StripeCursorState::default();
     };
-    if let Ok(state) = serde_json::from_str::<StripeCursorState>(text) {
+    if let Ok(state) = sikemux_base::json::from_str::<StripeCursorState>(text) {
         return state;
     }
-    if let Ok(map) = serde_json::from_str::<BTreeMap<String, StripeResourceCursor>>(text) {
+    if let Ok(map) = sikemux_base::json::from_str::<BTreeMap<String, StripeResourceCursor>>(text) {
         return StripeCursorState {
             start_resource_idx: 0,
             resources: map,

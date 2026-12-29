@@ -929,9 +929,10 @@ pub(crate) async fn resume(recovery: Recovery, build: BuildIdentity) -> Result<(
         if state.manifest_dir.is_some() {
             let configuring = core.clone();
             let manifest_dir = state.manifest_dir.clone();
-            let configured =
-                tokio::task::spawn_blocking(move || configuring.configure_manifests(manifest_dir))
-                    .await;
+            let configured = sikemux_base::runtime::spawn_blocking(move || {
+                configuring.configure_manifests(manifest_dir)
+            })
+            .await;
             if !matches!(configured, Ok(Ok(_))) {
                 eprintln!("sikemux core: the person's agent detection rules did not load after the update");
             }

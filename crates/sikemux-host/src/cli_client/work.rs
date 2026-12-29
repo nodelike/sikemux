@@ -218,7 +218,7 @@ fn flag_usize(args: &[String], flag: &str) -> Result<Option<usize>, String> {
 }
 
 fn print_json(value: &Value) -> Result<(), String> {
-    let text = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
+    let text = sikemux_base::json::to_string_pretty(value).map_err(|error| error.to_string())?;
     sikemux_hostkit::outln!("{text}");
     Ok(())
 }

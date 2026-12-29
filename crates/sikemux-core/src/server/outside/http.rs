@@ -77,7 +77,7 @@ pub(crate) async fn serve(core: Weak<Core>) {
         if core.strong_count() == 0 {
             return;
         }
-        tokio::spawn(connection(stream, core.clone(), port));
+        sikemux_base::runtime::spawn_task(connection(stream, core.clone(), port));
     }
 }
 
@@ -471,7 +471,7 @@ async fn call_tool(core: &Arc<Core>, caller: &Caller, params: &Value) -> Value {
         .unwrap_or_else(|| json!({}));
     match chats::call(core, caller, name, &args).await {
         Ok(result) => json!({
-            "content": [{ "type": "text", "text": serde_json::to_string_pretty(&result).unwrap_or_default() }],
+            "content": [{ "type": "text", "text": sikemux_base::json::to_string_pretty(&result).unwrap_or_default() }],
             "structuredContent": result,
             "isError": false,
         }),

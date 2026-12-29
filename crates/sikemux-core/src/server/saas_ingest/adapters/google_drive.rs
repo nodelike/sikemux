@@ -46,7 +46,7 @@ fn parse_drive_cursor(raw: Option<&str>) -> DriveCursor {
     let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return DriveCursor::default();
     };
-    if let Ok(cur) = serde_json::from_str::<DriveCursor>(text) {
+    if let Ok(cur) = sikemux_base::json::from_str::<DriveCursor>(text) {
         return cur;
     }
     DriveCursor {

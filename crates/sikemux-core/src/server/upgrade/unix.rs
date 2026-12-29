@@ -257,7 +257,7 @@ fn upgrade_info(binary: &Path) -> Result<UpgradeInfo, String> {
             binary.display()
         ));
     }
-    serde_json::from_slice(&output).map_err(|error| {
+    sikemux_base::json::from_slice(&output).map_err(|error| {
         format!(
             "{} said something unreadable about its build: {error}",
             binary.display()
@@ -283,7 +283,11 @@ async fn hand_over(core: &Arc<Core>, binary: PathBuf) -> String {
     let flushing: Vec<_> = core
         .clients()
         .into_iter()
-        .map(|client| tokio::spawn(async move { client.wait_flushed(CLIENT_FLUSH).await }))
+        .map(|client| {
+            sikemux_base::runtime::spawn_task(async move {
+                let _ = client.wait_flushed(CLIENT_FLUSH).await;
+            })
+        })
         .collect();
     for flush in flushing {
         let _ = flush.await;

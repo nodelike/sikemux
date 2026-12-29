@@ -983,7 +983,7 @@ pub fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_js
     let value = if bytes.iter().all(u8::is_ascii_whitespace) {
         serde_json::Value::Null
     } else {
-        serde_json::from_slice(bytes)?
+        sikemux_base::json::from_slice(bytes)?
     };
     serde_json::from_value(value)
 }

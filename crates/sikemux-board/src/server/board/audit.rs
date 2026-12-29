@@ -116,7 +116,7 @@ pub fn due(core: &Arc<Core>) -> Option<u64> {
     }
     for project in starting {
         let core = core.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             if let Err(error) = start(&core, &project).await {
                 eprintln!("sikemux core: the drift audit of {project} did not start: {error}");
             }

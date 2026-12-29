@@ -127,7 +127,7 @@ fn first_report(id: &str) -> bool {
     };
     let before = std::fs::read(&path)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<Reported>(&bytes).ok());
+        .and_then(|bytes| sikemux_base::json::from_slice::<Reported>(&bytes).ok());
     if before.is_some_and(|before| before.id == id) {
         return false;
     }

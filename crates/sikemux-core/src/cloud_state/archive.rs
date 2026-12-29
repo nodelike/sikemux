@@ -148,7 +148,7 @@ pub fn read_archive(bytes: &[u8]) -> io::Result<Vec<ChatEvent>> {
     let mut text = String::new();
     zstd::stream::read::Decoder::new(bytes)?.read_to_string(&mut text)?;
     text.lines()
-        .map(|line| serde_json::from_str(line).map_err(io::Error::from))
+        .map(|line| sikemux_base::json::from_str(line).map_err(io::Error::from))
         .collect()
 }
 

@@ -108,7 +108,7 @@ impl Chat {
         let core = self.core.clone();
         let agent_id = self.agent_id().to_owned();
         let generation = self.generation;
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             tokio::time::sleep(SETTLE).await;
             let Some(chat) = core.upgrade().and_then(|core| core.chats().get(&agent_id)) else {
                 return;

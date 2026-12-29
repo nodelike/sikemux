@@ -192,7 +192,7 @@ fn copy_of(document: ModDocument) -> SealedCopy {
 
 fn open(key: &Key, copy: &SealedCopy) -> Option<Sealed> {
     let place = context(&copy.module, &copy.sid, copy.generation, copy.revision);
-    serde_json::from_slice(&open_bound(key, &place, &copy.sealed)?).ok()
+    sikemux_base::json::from_slice(&open_bound(key, &place, &copy.sealed)?).ok()
 }
 
 /// What a document from the account comes to here: opened when this host holds the key it was
@@ -759,7 +759,7 @@ async fn ask<T: DeserializeOwned>(
                 &error,
             )
         })?;
-        return Ok(Answer::Got(serde_json::from_slice(&body).map_err(
+        return Ok(Answer::Got(sikemux_base::json::from_slice(&body).map_err(
             |error| {
                 CoreError::from(format!(
                     "the accounts server's answer to {path} is not what this build reads: {error}"

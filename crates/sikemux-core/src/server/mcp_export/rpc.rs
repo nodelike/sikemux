@@ -325,7 +325,7 @@ fn call_tool_conn(conn: &Connection, caller: &AuthenticatedExportCaller, params:
         Ok(value) => json!({
             "content": [{
                 "type": "text",
-                "text": serde_json::to_string_pretty(&value).unwrap_or_default(),
+                "text": sikemux_base::json::to_string_pretty(&value).unwrap_or_default(),
             }],
             "structuredContent": value,
             "isError": false,
@@ -621,7 +621,7 @@ fn tool_research_search_conn(
                 }
                 let (body, raw_score) =
                     row.map_err(|e| format!("failed to read card search hit: {e}"))?;
-                let Ok(card) = serde_json::from_str::<TopicCard>(&body) else {
+                let Ok(card) = sikemux_base::json::from_str::<TopicCard>(&body) else {
                     continue;
                 };
                 if !authorize_card_conn(conn, caller, &card) {
@@ -750,7 +750,7 @@ fn tool_research_list_cards_conn(
         if out.len() >= limit {
             break;
         }
-        let Ok(card) = serde_json::from_str::<TopicCard>(&raw) else {
+        let Ok(card) = sikemux_base::json::from_str::<TopicCard>(&raw) else {
             continue;
         };
         if !authorize_card_conn(conn, caller, &card) {
@@ -808,7 +808,7 @@ fn tool_research_read_card_conn(
                 .optional()
                 .ok()
                 .flatten()
-                .and_then(|raw| serde_json::from_str::<TopicCard>(&raw).ok())
+                .and_then(|raw| sikemux_base::json::from_str::<TopicCard>(&raw).ok())
                 .filter(|card| {
                     card.card_id == cid
                         && topic_key.is_none_or(|tk| card.topic_key == tk)
@@ -863,7 +863,7 @@ fn tool_research_read_card_conn(
                     stmt.query_map(params_from_iter(values), |row| row.get::<_, String>(0))
                 {
                     for raw in rows.flatten() {
-                        if let Ok(card) = serde_json::from_str::<TopicCard>(&raw) {
+                        if let Ok(card) = sikemux_base::json::from_str::<TopicCard>(&raw) {
                             if card.topic_key == tk && authorize_card_conn(conn, caller, &card) {
                                 found_card = Some(card);
                                 break;

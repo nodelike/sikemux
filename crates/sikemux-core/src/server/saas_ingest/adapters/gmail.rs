@@ -56,7 +56,7 @@ fn parse_gmail_cursor(raw: Option<&str>) -> GmailCursor {
     let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return GmailCursor::default();
     };
-    if let Ok(cur) = serde_json::from_str::<GmailCursor>(text) {
+    if let Ok(cur) = sikemux_base::json::from_str::<GmailCursor>(text) {
         return cur;
     }
     GmailCursor {

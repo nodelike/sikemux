@@ -450,11 +450,13 @@ pub(crate) async fn serve(core: Arc<Core>) {
         held.status.outcome = outcome;
     });
     match own_app() {
-        Some(OwnApp::Host) => drop(tokio::spawn(settle_own_update(core.clone()))),
+        Some(OwnApp::Host) => drop(sikemux_base::runtime::spawn_task(settle_own_update(
+            core.clone(),
+        ))),
         #[cfg(target_os = "macos")]
         Some(OwnApp::Bundle(_)) => {
             let core = core.clone();
-            drop(tokio::spawn(async move {
+            drop(sikemux_base::runtime::spawn_task(async move {
                 super::rollback::settle(core.clone(), READY_AFTER).await;
                 refresh_outcome(&core).await;
             }))
@@ -787,7 +789,7 @@ fn begin_install(core: &Arc<Core>, force: bool, by_itself: bool) -> CoreResult<U
         held.since = Some(Instant::now());
         let status = held.status.clone();
         let core = core.clone();
-        let handle = tokio::spawn(async move {
+        let handle = sikemux_base::runtime::spawn_task(async move {
             if let Err(error) = put_in_place(&core, &app, &found, installed, &id).await {
                 core.updates().edit_for(&core, &id, |held| {
                     held.install_task = None;
@@ -1030,7 +1032,7 @@ fn count_start(id: &str) -> u32 {
     };
     let before = std::fs::read(&path)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<Starts>(&bytes).ok())
+        .and_then(|bytes| sikemux_base::json::from_slice::<Starts>(&bytes).ok())
         .filter(|starts| starts.id == id)
         .map_or(0, |starts| starts.count);
     let starts = Starts {
@@ -1121,7 +1123,7 @@ pub(crate) async fn update_host(core: &Arc<Core>) -> CoreResult<HostUpdate> {
     });
     if in_place.is_some() {
         let core = core.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             tokio::time::sleep(ANSWER_GRACE).await;
             if core.window().is_open() {
                 wait_for_window_restart(&core).await;
@@ -1379,8 +1381,8 @@ fn swap(bundle: &Path, archive: &Path) -> Result<(), String> {
 impl super::part::Part for Updates {
     fn start(&self, core: &Arc<Core>) -> Vec<tokio::task::JoinHandle<()>> {
         vec![
-            tokio::spawn(serve(core.clone())),
-            tokio::spawn(watch_stalls(core.clone())),
+            sikemux_base::runtime::spawn_task(serve(core.clone())),
+            sikemux_base::runtime::spawn_task(watch_stalls(core.clone())),
         ]
     }
 }

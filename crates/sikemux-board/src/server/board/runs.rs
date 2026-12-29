@@ -85,7 +85,7 @@ impl RunStore {
             if trimmed.is_empty() {
                 continue;
             }
-            if let Ok(run) = serde_json::from_str::<WorkRun>(trimmed) {
+            if let Ok(run) = sikemux_base::json::from_str::<WorkRun>(trimmed) {
                 if !by_id.contains_key(&run.run_id) {
                     order.push(run.run_id.clone());
                 }

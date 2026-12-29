@@ -93,7 +93,7 @@ pub fn launch(
 ) {
     let ending = chat.clone();
     let owner = core.clone();
-    let task = tokio::spawn(async move {
+    let task = sikemux_base::runtime::spawn_task(async move {
         if ending.unstarted() {
             ending.wanted.notified().await;
             crate::server::activity_log::chat_launched(&owner, &ending.launch);
@@ -317,7 +317,7 @@ pub fn start(
         chat.launch.cwd.clone(),
         chat.provider().to_owned(),
     );
-    tokio::task::spawn_blocking(move || {
+    sikemux_base::runtime::spawn_blocking(move || {
         let (core, agent_id, cwd, provider) = naming;
         core.name_agent(&agent_id, &cwd, Some(&provider), resume_id.as_deref());
     });
@@ -581,9 +581,9 @@ pub fn take_up(core: &Arc<Core>, dir: &std::path::Path, kept: KeptChat) -> CoreR
     }
     chat.saved_reading.send_replace(true);
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let reading = (core.clone(), chat.clone());
-        let read = tokio::task::spawn_blocking(move || {
+        let read = sikemux_base::runtime::spawn_blocking(move || {
             let (core, chat) = reading;
             if let Some(history) = core.chats().history.as_deref() {
                 chat.feed.recover(history);

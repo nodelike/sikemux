@@ -534,7 +534,7 @@ mod run_entry {
 
     /// The core's own environment at sign-in is the person's, so it needs no PATH of its own.
     pub(super) fn render(_label: &str, launch: &CoreLaunch, _path_env: Option<&str>) -> String {
-        serde_json::to_string_pretty(&Saved {
+        sikemux_base::json::to_string_pretty(&Saved {
             binary: launch.binary.clone(),
             socket: launch.socket.clone(),
             log: launch.log.clone(),
@@ -544,7 +544,7 @@ mod run_entry {
     }
 
     fn read(path: &Path) -> Option<Saved> {
-        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+        sikemux_base::json::from_slice(&std::fs::read(path).ok()?).ok()
     }
 
     /// The app sits beside the core in the install folder.

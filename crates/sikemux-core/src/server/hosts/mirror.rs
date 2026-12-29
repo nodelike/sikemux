@@ -69,7 +69,7 @@ pub(crate) fn workspaces_root(data_dir: &Path) -> PathBuf {
 
 pub(crate) fn read_meta(dir: &Path) -> Option<MirrorMeta> {
     let bytes = std::fs::read(dir.join(MIRROR_META_FILE)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    sikemux_base::json::from_slice(&bytes).ok()
 }
 
 pub(crate) fn record_mirror_use(

@@ -112,13 +112,14 @@ pub(crate) async fn answer_from_client(
         let taken = take_answers(core, AnswersParams { answers: fallback })
             .map_err(crate::server::CoreError::from)?;
         let bg = core.clone();
-        let mut delivering = tokio::spawn(async move { deliver_taken(&bg, taken).await });
+        let mut delivering =
+            sikemux_base::runtime::spawn_task_value(async move { deliver_taken(&bg, taken).await });
         match tokio::time::timeout(ANSWER_WAITS_FOR_DELIVERY, &mut delivering).await {
             Ok(reached) => reached
                 .unwrap_or(Ok(()))
                 .map_err(crate::server::CoreError::from)?,
             Err(_) => {
-                tokio::spawn(async move {
+                sikemux_base::runtime::spawn_task(async move {
                     if let Ok(Err(error)) = delivering.await {
                         eprintln!(
                             "sikemux core: an answered question did not reach its asker, so it is open again: {error}"
@@ -458,7 +459,7 @@ async fn deliver_taken(core: &Arc<Core>, taken: Vec<TakenAnswer>) -> Result<(), 
                 let core = core.clone();
                 let question = letter.question.clone();
                 let text = letter.text.clone();
-                tokio::spawn(async move {
+                sikemux_base::runtime::spawn_task(async move {
                     copy_to_lead(&core, &question, &text).await;
                 });
             }

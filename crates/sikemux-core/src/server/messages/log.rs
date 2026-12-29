@@ -156,7 +156,7 @@ impl<T: Serialize + DeserializeOwned> MessageLog<T> {
             let mut lines: Vec<T> = std::io::BufReader::new(file)
                 .lines()
                 .map_while(Result::ok)
-                .filter_map(|line| serde_json::from_str(&line).ok())
+                .filter_map(|line| sikemux_base::json::from_str(&line).ok())
                 .collect();
             lines.reverse();
             entries.extend(lines);

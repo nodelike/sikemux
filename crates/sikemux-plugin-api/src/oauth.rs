@@ -259,7 +259,7 @@ impl OAuthApp {
         let status = response.status();
         let bytes = read_body(response, MAX_TOKEN_ANSWER).await?;
         if status.is_success() {
-            return Ok(serde_json::from_slice(&bytes)?);
+            return Ok(sikemux_base::json::from_slice(&bytes)?);
         }
         Err(ServiceError::Auth(
             refusal(&bytes).unwrap_or_else(|| format!("http {status}")),

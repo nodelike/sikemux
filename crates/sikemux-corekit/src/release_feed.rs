@@ -102,7 +102,7 @@ async fn read_feed(url: &'static str) -> Result<Newest, String> {
 pub async fn newest(channel: UpdateChannel) -> Result<Newest, String> {
     let reads: Vec<_> = feeds(channel)
         .iter()
-        .map(|url| tokio::spawn(read_feed(url)))
+        .map(|url| sikemux_base::runtime::spawn_task_value(read_feed(url)))
         .collect();
     let mut newest: Option<Newest> = None;
     let mut failure = None;

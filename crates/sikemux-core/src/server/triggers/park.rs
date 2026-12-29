@@ -438,7 +438,7 @@ async fn look(core: &Arc<Core>, seen: &mut ServeSeen) {
                 .took(&on, epoch_ms().saturating_sub(park.since));
         }
         trigger.prompt = format!("{}\n\n{said}", trigger.prompt);
-        tokio::spawn(fire(
+        sikemux_base::runtime::spawn_task(fire(
             core.clone(),
             Firing {
                 trigger,

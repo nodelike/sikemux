@@ -726,7 +726,7 @@ pub(crate) async fn serve(core: Arc<Core>) {
         for account_id in watched_accounts {
             workers.entry(account_id.clone()).or_insert_with(|| {
                 let core = core.clone();
-                tokio::spawn(async move {
+                sikemux_base::runtime::spawn_task(async move {
                     run_account_worker(core, account_id).await;
                 })
             });
@@ -1284,7 +1284,7 @@ pub(crate) fn dispatch_inbound_event(
         // `<untrusted_mail>` envelope (and marks the woken agent tainted inside `on_work`).
         if let (Some(project), Some(work_id)) = (trigger.work_project.clone(), trigger.work_id) {
             let core = core.clone();
-            tokio::spawn(async move {
+            sikemux_base::runtime::spawn_task(async move {
                 on_work(core, &trigger, &project, work_id, Some(&fired_req)).await;
             });
             continue;
@@ -1294,7 +1294,7 @@ pub(crate) fn dispatch_inbound_event(
         if let Some(project) = trigger.board.clone() {
             let mail_subject = build_mail_subject(event);
             let core = core.clone();
-            tokio::spawn(async move {
+            sikemux_base::runtime::spawn_task(async move {
                 on_board(core, &trigger, &project, Some(&fired_req), mail_subject).await;
             });
             continue;
@@ -1316,7 +1316,7 @@ pub(crate) fn dispatch_inbound_event(
             request: Some(fired_req),
             in_flight,
         };
-        tokio::spawn(fire(core.clone(), firing));
+        sikemux_base::runtime::spawn_task(fire(core.clone(), firing));
     }
 }
 

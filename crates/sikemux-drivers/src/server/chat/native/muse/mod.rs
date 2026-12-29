@@ -176,7 +176,7 @@ impl RpcAgent for Session {
                     "userInputId": params["userInputId"],
                     "clarification": { "format": "text", "content": told },
                 });
-                tokio::spawn(async move {
+                sikemux_base::runtime::spawn_task(async move {
                     if let Err(error) = rpc.request("userInput/clarify", params).await {
                         eprintln!(
                             "sikemux core: Muse did not take the note on its question: {error}"
@@ -220,7 +220,7 @@ impl RpcAgent for Session {
             return;
         };
         let sent = driver.rpc.start("approval/decide", decision);
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             let answered = match sent {
                 Ok(sent) => sent.answer(Some(ANSWER_WAIT)).await,
                 Err(error) => Err(error),

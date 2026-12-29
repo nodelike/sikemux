@@ -34,7 +34,7 @@ pub trait Part: Send + Sync {
 
 /// Runs `work` each time the wake `of` the core is woken.
 pub fn on_wake(core: &Arc<Core>, of: fn(&Core) -> &Wake, work: fn(&Arc<Core>)) -> JoinHandle<()> {
-    tokio::spawn(wake::serve(core.clone(), of, work))
+    sikemux_base::runtime::spawn_task(wake::serve(core.clone(), of, work))
 }
 
 /// Coalesces wakes for `debounce` and runs blocking `work` on `lane` off the async pool.
@@ -46,7 +46,7 @@ pub fn on_wake_debounced_on_lane(
     tag: &'static str,
     work: fn(&Arc<Core>),
 ) -> JoinHandle<()> {
-    tokio::spawn(wake::serve_debounced_on_lane(
+    sikemux_base::runtime::spawn_task(wake::serve_debounced_on_lane(
         core.clone(),
         of,
         debounce,

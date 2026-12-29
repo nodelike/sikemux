@@ -195,7 +195,7 @@ impl IntakeStore {
         let mut out = Vec::new();
         if let Ok(iter) = rows {
             for raw in iter.flatten() {
-                if let Ok(view) = serde_json::from_str::<ThoughtReceiptView>(&raw) {
+                if let Ok(view) = sikemux_base::json::from_str::<ThoughtReceiptView>(&raw) {
                     out.push(view);
                 }
             }
@@ -237,7 +237,7 @@ impl IntakeStore {
         let mut out = Vec::new();
         if let Ok(iter) = rows {
             for (receipt_id, raw) in iter.flatten() {
-                if let Ok(view) = serde_json::from_str::<ThoughtReceiptView>(&raw) {
+                if let Ok(view) = sikemux_base::json::from_str::<ThoughtReceiptView>(&raw) {
                     let earliest = view
                         .parts
                         .iter()
@@ -259,9 +259,10 @@ fn decode_record(
     delivery_json: &str,
     attachments_json: &str,
 ) -> Option<ReceiptRecord> {
-    let view: ThoughtReceiptView = serde_json::from_str(view_json).ok()?;
-    let delivery: ThoughtDelivery = serde_json::from_str(delivery_json).unwrap_or_default();
-    let attachments: Vec<String> = serde_json::from_str(attachments_json).unwrap_or_default();
+    let view: ThoughtReceiptView = sikemux_base::json::from_str(view_json).ok()?;
+    let delivery: ThoughtDelivery = sikemux_base::json::from_str(delivery_json).unwrap_or_default();
+    let attachments: Vec<String> =
+        sikemux_base::json::from_str(attachments_json).unwrap_or_default();
     Some(ReceiptRecord {
         view,
         delivery,

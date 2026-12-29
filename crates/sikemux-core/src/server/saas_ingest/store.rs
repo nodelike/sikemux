@@ -252,7 +252,8 @@ pub(crate) fn load_resource_acl_conn(
         |row| {
             let scope_raw: String = row.get(4)?;
             let principals_raw: String = row.get(5)?;
-            let principals: Vec<String> = serde_json::from_str(&principals_raw).unwrap_or_default();
+            let principals: Vec<String> =
+                sikemux_base::json::from_str(&principals_raw).unwrap_or_default();
             let scope = AclScope::parse(&scope_raw).unwrap_or(AclScope::Personal);
             Ok(ResourceAcl {
                 resource_kind: row.get(0)?,
@@ -475,7 +476,7 @@ fn prune_source_ref_from_store_cards_conn(
 
     let mut pruned_any = false;
     for (rowid, body) in rows {
-        let Ok(mut card) = serde_json::from_str::<TopicCard>(&body) else {
+        let Ok(mut card) = sikemux_base::json::from_str::<TopicCard>(&body) else {
             continue;
         };
         let had_ref = card

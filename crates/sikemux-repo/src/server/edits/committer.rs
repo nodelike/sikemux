@@ -223,7 +223,7 @@ pub fn made_since(dir: &Path, since: u64, hosts: &[iroh::PublicKey]) -> Vec<Made
                 sha: sha.to_owned(),
                 at: at.parse().unwrap_or(0),
                 subject: subject.to_owned(),
-                by: serde_json::from_str(text).ok()?,
+                by: sikemux_base::json::from_str(text).ok()?,
             })
         })
         .collect()
@@ -258,7 +258,7 @@ fn read(dir: &Path, commit: &str, hosts: &[iroh::PublicKey]) -> Option<Committer
         parents: &parents,
     };
     let text = trailers::verify_note(&blob, &made_of, hosts)?;
-    serde_json::from_str(text).ok()
+    sikemux_base::json::from_str(text).ok()
 }
 
 fn made_of(dir: &Path, commit: &str) -> Option<(String, Vec<String>)> {

@@ -118,9 +118,10 @@ impl LocalModelWatcher {
     /// cached tool-call checks if any model fingerprint changed.
     pub async fn probe_now(&self, core: &Core) -> LocalDiscoverySnapshot {
         let data_dir = core.data_dir().clone();
-        let manifests = tokio::task::spawn_blocking(move || load_manifests(data_dir.as_deref()))
-            .await
-            .unwrap_or_default();
+        let manifests =
+            sikemux_base::runtime::spawn_blocking(move || load_manifests(data_dir.as_deref()))
+                .await
+                .unwrap_or_default();
 
         let custom_locals: Vec<Arc<Provider>> = core
             .workspaces()
@@ -142,12 +143,12 @@ impl LocalModelWatcher {
 
         let manifest_tasks: Vec<_> = manifests
             .into_iter()
-            .map(|loaded| tokio::spawn(probe_manifest(loaded)))
+            .map(|loaded| sikemux_base::runtime::spawn_task_value(probe_manifest(loaded)))
             .collect();
         let custom_tasks: Vec<_> = custom_locals
             .into_iter()
             .map(|provider| {
-                tokio::spawn(async move {
+                sikemux_base::runtime::spawn_task_value(async move {
                     let models = probe_custom_local(&provider).await;
                     (provider.id.clone(), models)
                 })

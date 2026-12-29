@@ -224,7 +224,7 @@ fn entry(raw: CustomAgentConfig) -> (AgentEntry, BTreeMap<String, String>) {
 /// The agents `text` lists. An entry that cannot be used is skipped and said so, so one
 /// mistake never hides the others.
 fn parse(text: &str, source: &str) -> Parsed {
-    let listing: Listing = match serde_json::from_str(text) {
+    let listing: Listing = match sikemux_base::json::from_str(text) {
         Ok(listing) => listing,
         Err(error) => {
             eprintln!("sikemux core: {source} is not a list of custom agents: {error}");
@@ -433,7 +433,7 @@ fn store(
     agents: Vec<serde_json::Value>,
 ) -> Result<(), String> {
     top.insert("agents".to_owned(), serde_json::Value::Array(agents));
-    let mut text = serde_json::to_string_pretty(&top).map_err(|error| error.to_string())?;
+    let mut text = sikemux_base::json::to_string_pretty(&top).map_err(|error| error.to_string())?;
     text.push('\n');
     sikemux_process::files::write_atomic(path, text.as_bytes(), true)
         .map_err(|error| format!("cannot write {}: {error}", path.display()))?;

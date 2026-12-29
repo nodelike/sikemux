@@ -145,7 +145,7 @@ impl Driver {
             }
         };
         let driver = self.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             tokio::time::sleep(UNPROMPTED_QUIET).await;
             let ended = {
                 let mut turns = driver.turns.locked();
@@ -248,7 +248,7 @@ impl Driver {
             return;
         };
         let turns = self.turns.clone();
-        tokio::spawn(antigravity::follow(
+        sikemux_base::runtime::spawn_task(antigravity::follow(
             self.sink.clone(),
             parent.to_owned(),
             card.to_owned(),

@@ -695,7 +695,7 @@ fn read_file(path: &Path) -> CoreResult<(serde_json::Value, Stored)> {
 }
 
 pub fn write_stored(path: &Path, stored: &Stored) -> CoreResult<()> {
-    sikemux_process::files::write_atomic(path, &serde_json::to_vec_pretty(stored)?, true)?;
+    sikemux_process::files::write_atomic(path, &sikemux_base::json::to_vec_pretty(stored)?, true)?;
     Ok(())
 }
 
@@ -1419,7 +1419,7 @@ pub fn load(keeper: &Keeper, path: &Path) -> CoreResult<(Stored, HostKey, String
             );
             sikemux_process::files::write_atomic(
                 &held_path(path),
-                &serde_json::to_vec_pretty(&file)?,
+                &sikemux_base::json::to_vec_pretty(&file)?,
                 true,
             )?;
             stored.distrust();

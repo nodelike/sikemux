@@ -150,7 +150,7 @@ async fn answer_inner(
     if let Some(updater_id) = updating_agent {
         let core_stop = core.clone();
         let ask_name = call.name().to_owned();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             let note = format!("The person already answered \"{ask_name}\". Stop updating it.");
             let _ =
                 (core_stop.repo_above().messages_from_sikemux)(&core_stop, updater_id, note).await;
@@ -220,11 +220,11 @@ async fn answer_inner(
     if await_delivery {
         return deliver_call.await;
     }
-    let mut delivering = tokio::spawn(deliver_call);
+    let mut delivering = sikemux_base::runtime::spawn_task_value(deliver_call);
     match tokio::time::timeout(REPLY_WAITS_FOR_DELIVERY, &mut delivering).await {
         Ok(reached) => reached.unwrap_or(Ok(())),
         Err(_) => {
-            tokio::spawn(async move {
+            sikemux_base::runtime::spawn_task(async move {
                 if let Ok(Err(error)) = delivering.await {
                     eprintln!(
                         "sikemux core: an answered call did not reach its asker, so it is open again: {error}"

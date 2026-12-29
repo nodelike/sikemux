@@ -555,7 +555,7 @@ fn load_active_topic_cards(conn: &Connection, store_key: &str) -> Result<Vec<Top
     let mut cards = Vec::new();
     for row in rows {
         let body = row.map_err(|e| format!("failed to read mirror topic row: {e}"))?;
-        if let Ok(card) = serde_json::from_str::<TopicCard>(&body) {
+        if let Ok(card) = sikemux_base::json::from_str::<TopicCard>(&body) {
             if card.deleted_at_ms.is_none()
                 && !is_restricted_for_general_org_surface(
                     conn,

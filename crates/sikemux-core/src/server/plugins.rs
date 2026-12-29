@@ -343,7 +343,7 @@ pub(crate) fn stream(
     } = call;
     let stream = core.streams().open(connection, id)?;
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let items = stream.clone();
         let sink: Sink = Box::new(move |value| items.push(value));
         let ended = match plugins(&core, &plugin) {
@@ -366,7 +366,7 @@ pub(crate) async fn agent_tools(core: &Core, project: &str) -> Result<Value, Str
         return Ok(Value::Array(Vec::new()));
     };
     let project = PathBuf::from(project);
-    let remotes = tokio::task::spawn_blocking(move || remote_urls(&project))
+    let remotes = sikemux_base::runtime::spawn_blocking(move || remote_urls(&project))
         .await
         .map_err(|error| error.to_string())?;
     let tools = plugins.agent_tools(&remotes).await;
@@ -1123,7 +1123,7 @@ fn lookup_remote_tool_on_disk(core: &Core, exposed_name: &str) -> Option<RemoteT
         .is_none_or(|entry| entry.modified != modified || entry.len != len);
     if needs_reload {
         let bytes = std::fs::read(&config_path).ok()?;
-        let parsed: RemoteMcpConfigFile = serde_json::from_slice(&bytes).ok()?;
+        let parsed: RemoteMcpConfigFile = sikemux_base::json::from_slice(&bytes).ok()?;
         cache.insert(
             config_path.clone(),
             CachedRemoteMcpDisk {
@@ -1185,7 +1185,7 @@ fn read_remote_mcp_servers_fresh(core: &Core) -> Option<BTreeMap<String, RemoteM
     let data_dir = core.config().data_dir.as_ref()?;
     let config_path = data_dir.join("plugins").join("remote_mcp.json");
     let bytes = std::fs::read(&config_path).ok()?;
-    let parsed: RemoteMcpConfigFile = serde_json::from_slice(&bytes).ok()?;
+    let parsed: RemoteMcpConfigFile = sikemux_base::json::from_slice(&bytes).ok()?;
     Some(parsed.servers)
 }
 

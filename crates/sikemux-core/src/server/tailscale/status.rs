@@ -132,7 +132,7 @@ struct RawWhoisUserProfile {
 /// Extracts only the numeric Tailscale user ID from a `/localapi/v0/whois` response.
 /// Login names, emails, and display names are intentionally ignored.
 pub(crate) fn parse_whois_user_id(bytes: &[u8]) -> Result<Option<i64>, serde_json::Error> {
-    let raw: RawWhois = serde_json::from_slice(bytes)?;
+    let raw: RawWhois = sikemux_base::json::from_slice(bytes)?;
     let Some(user_id) = raw.node.and_then(|node| node.user).filter(|id| *id > 0) else {
         return Ok(None);
     };
@@ -146,7 +146,7 @@ pub(crate) fn parse_whois_user_id(bytes: &[u8]) -> Result<Option<i64>, serde_jso
 
 /// Parses a `/localapi/v0/status` JSON body into a normalized snapshot.
 pub(crate) fn parse_status(bytes: &[u8]) -> Result<StatusSnapshot, serde_json::Error> {
-    let raw: RawStatus = serde_json::from_slice(bytes)?;
+    let raw: RawStatus = sikemux_base::json::from_slice(bytes)?;
     let state = match raw.backend_state.as_deref() {
         Some("Running") => TailscaleState::Connected,
         Some(

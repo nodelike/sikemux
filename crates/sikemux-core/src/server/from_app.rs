@@ -44,7 +44,7 @@ pub(super) fn app_state(data_dir: Option<&Path>) -> Option<Value> {
             |row| row.get(0),
         )
         .ok()?;
-    serde_json::from_str(&json).ok()
+    sikemux_base::json::from_str(&json).ok()
 }
 
 pub(super) fn carry(core: &Arc<Core>, data_dir: Option<&Path>) {

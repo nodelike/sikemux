@@ -118,8 +118,8 @@ pub(crate) fn listed(core: &Core) -> Vec<ThemeSummary> {
 impl super::part::Part for Look {
     fn start(&self, core: &std::sync::Arc<Core>) -> Vec<tokio::task::JoinHandle<()>> {
         vec![
-            tokio::spawn(omarchy::follow(core.clone())),
-            tokio::spawn(files::follow(core.clone())),
+            sikemux_base::runtime::spawn_task(omarchy::follow(core.clone())),
+            sikemux_base::runtime::spawn_task(files::follow(core.clone())),
         ]
     }
 }

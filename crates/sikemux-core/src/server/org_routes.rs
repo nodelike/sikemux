@@ -99,7 +99,7 @@ pub(crate) fn sweep(core: &Arc<Core>) {
         }
         let mover = Mover(at);
         let core = core.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             let _mover = mover;
             chat.settled().await;
             let agent_id = chat.agent_id().to_owned();

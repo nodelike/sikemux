@@ -394,7 +394,7 @@ pub(super) fn launch(
     checked: bool,
 ) {
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let result = super::super::tasks::launch(&core, &execution_id, previous, checked).await;
         let succeeded_preview = result.as_ref().ok().cloned();
         launch_finished(&core, &execution_id, result);

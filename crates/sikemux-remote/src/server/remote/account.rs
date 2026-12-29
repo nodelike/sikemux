@@ -138,7 +138,7 @@ pub fn ensure_live_on(core: &Arc<Core>, server: &Arc<ServerContext>) {
         server: server.clone(),
     });
     let outbox = inner.outbox.clone();
-    let task = tokio::spawn(live::run_with_tls(
+    let task = sikemux_base::runtime::spawn_task(live::run_with_tls(
         account,
         live::url(&base),
         tls,
@@ -169,7 +169,7 @@ pub fn leave_with_retired_key_on(core: &Arc<Core>, server: &Arc<ServerContext>) 
         server: server.clone(),
         key,
     });
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let (_changed, watching) = watch::channel(());
         live::run_with_tls(
             account,
@@ -284,7 +284,7 @@ impl live::Account for HostAccount {
         if link == Link::Live {
             let reconciling = core.clone();
             let server = self.server.clone();
-            tokio::spawn(async move {
+            sikemux_base::runtime::spawn_task(async move {
                 let forgotten = crate::server::account::devices::forget_phones_off_account_on(
                     &reconciling,
                     &server,
@@ -469,14 +469,14 @@ pub fn apply_events_on(core: &Core, server: &Arc<ServerContext>, events: &[Accou
     }
     if let (true, Some(core)) = (plan_changed, core.arc()) {
         let target = server.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             crate::server::account::refresh_allowance_on(&core, &target).await;
         });
     }
     if let (true, Some(core)) = (orgs_changed || shares_changed, core.arc()) {
         let target = server.clone();
         let wake_catalog = orgs_changed || catalog_changed;
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             if orgs_changed {
                 crate::server::account::refresh_orgs_on(&core, &target).await;
             }
@@ -619,7 +619,7 @@ pub fn let_go_on(core: &Core, server: &ServerContext, reason: Option<RevokeReaso
         eprintln!("sikemux core: could not save leaving the account: {error}");
     }
     if let Some(endpoint) = halt_on(core, server) {
-        tokio::spawn(async move { endpoint.close().await });
+        sikemux_base::runtime::spawn_task(async move { endpoint.close().await });
     }
     server.remote.left.notify_waiters();
 }

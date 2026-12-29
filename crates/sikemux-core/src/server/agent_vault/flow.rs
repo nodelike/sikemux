@@ -795,11 +795,12 @@ async fn resolve_field_raw(
         VaultSource::Sikemux => None,
     }) {
         parse_op_ref(&op_ref).map_err(CoreError::from)?;
-        let resolved =
-            tokio::task::spawn_blocking(move || sikemux_keychain::reference::resolve(&op_ref))
-                .await
-                .map_err(|error| CoreError::from(error.to_string()))?
-                .map_err(CoreError::from)?;
+        let resolved = sikemux_base::runtime::spawn_blocking(move || {
+            sikemux_keychain::reference::resolve(&op_ref)
+        })
+        .await
+        .map_err(|error| CoreError::from(error.to_string()))?
+        .map_err(CoreError::from)?;
         return Ok(resolved);
     }
     field.value.clone().ok_or_else(|| {
@@ -905,10 +906,12 @@ async fn resolve_credentials_for_browser(
             } else if let VaultSource::OnePassword { reference } = &entry.source {
                 parse_op_ref(reference).map_err(CoreError::from)?;
                 let op_ref = reference.clone();
-                tokio::task::spawn_blocking(move || sikemux_keychain::reference::resolve(&op_ref))
-                    .await
-                    .map_err(|error| CoreError::from(error.to_string()))?
-                    .map_err(CoreError::from)?
+                sikemux_base::runtime::spawn_blocking(move || {
+                    sikemux_keychain::reference::resolve(&op_ref)
+                })
+                .await
+                .map_err(|error| CoreError::from(error.to_string()))?
+                .map_err(CoreError::from)?
             } else {
                 String::new()
             }

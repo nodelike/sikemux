@@ -36,7 +36,7 @@ pub(crate) fn codex_signed_in(env: &BTreeMap<String, String>) -> Option<SignIn> 
 /// A missing file is a known answer, signed out. An unreadable one is not.
 fn read_json(path: &std::path::Path) -> Option<Value> {
     match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).ok(),
+        Ok(bytes) => sikemux_base::json::from_slice(&bytes).ok(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(Value::Null),
         Err(_) => None,
     }

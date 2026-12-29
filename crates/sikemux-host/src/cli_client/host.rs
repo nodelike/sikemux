@@ -97,7 +97,8 @@ fn doctor(args: &[String]) -> Result<i32, String> {
     });
 
     if json_out {
-        let text = serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?;
+        let text =
+            sikemux_base::json::to_string_pretty(&report).map_err(|error| error.to_string())?;
         sikemux_hostkit::outln!("{text}");
     } else {
         print_report(&report);
@@ -590,7 +591,8 @@ async fn run_tune(dry_run: bool, yes: bool, json_out: bool) -> Result<i32, Strin
     let plan = host_doctor::build_tune_plan().await;
 
     if json_out && (dry_run || !plan.supported || plan.actions.is_empty()) {
-        let text = serde_json::to_string_pretty(&plan).map_err(|error| error.to_string())?;
+        let text =
+            sikemux_base::json::to_string_pretty(&plan).map_err(|error| error.to_string())?;
         sikemux_hostkit::outln!("{text}");
         return Ok(0);
     }
@@ -731,7 +733,8 @@ fn browser_status(args: &[String]) -> Result<i32, String> {
     let status = rt.block_on(query_browser_status());
 
     if json_out {
-        let text = serde_json::to_string_pretty(&status).map_err(|error| error.to_string())?;
+        let text =
+            sikemux_base::json::to_string_pretty(&status).map_err(|error| error.to_string())?;
         sikemux_hostkit::outln!("{text}");
     } else {
         print_browser_status(&status);
@@ -929,7 +932,8 @@ fn browser_restart(args: &[String]) -> Result<i32, String> {
     })?;
 
     if json_out {
-        let text = serde_json::to_string_pretty(&result).map_err(|error| error.to_string())?;
+        let text =
+            sikemux_base::json::to_string_pretty(&result).map_err(|error| error.to_string())?;
         sikemux_hostkit::outln!("{text}");
     } else {
         let pid = result

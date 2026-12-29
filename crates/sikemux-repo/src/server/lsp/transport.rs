@@ -82,7 +82,7 @@ pub fn read_message<R: BufRead>(reader: &mut R) -> LspResult<Option<Value>> {
     }
     let mut buf = vec![0u8; content_length];
     reader.read_exact(&mut buf)?;
-    Ok(Some(serde_json::from_slice(&buf)?))
+    Ok(Some(sikemux_base::json::from_slice(&buf)?))
 }
 
 pub fn next_id(server: &ServerHandle) -> LspResult<i64> {

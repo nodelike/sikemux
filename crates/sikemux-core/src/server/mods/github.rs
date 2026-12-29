@@ -114,7 +114,7 @@ async fn files(repo: &str, commit: &str) -> CoreResult<Vec<(String, u64)>> {
         "list of its files",
     )
     .await?;
-    let tree: Tree = serde_json::from_slice(&body)
+    let tree: Tree = sikemux_base::json::from_slice(&body)
         .map_err(|_| CoreError::from("GitHub's list of its files did not read"))?;
     if tree.truncated {
         return Err("the repository has too many files to be a mod".into());

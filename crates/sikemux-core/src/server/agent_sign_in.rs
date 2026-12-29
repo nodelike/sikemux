@@ -258,14 +258,14 @@ fn signed_in(core: &Arc<Core>, account: &Account) {
         profile.provider == account.agent.as_str() && profile.config_path == account.config_path
     });
     for profile in profiles {
-        tokio::spawn(read_options(core.clone(), profile.clone()));
+        sikemux_base::runtime::spawn_task(read_options(core.clone(), profile.clone()));
         let Some(chats) = waiting().remove(&profile.id) else {
             continue;
         };
         let target = crate::agent_accounts::chat_account(&profile);
         for agent_id in chats {
             let (core, target) = (core.clone(), target.clone());
-            tokio::spawn(async move {
+            sikemux_base::runtime::spawn_task(async move {
                 if let Err(error) = super::chat::move_chat(&core, &agent_id, target).await {
                     eprintln!(
                         "sikemux core: {agent_id} stayed on its account after sign-in: {error}"
@@ -445,7 +445,7 @@ async fn run(
     .flatten()
     {
         let lines_tx = lines_tx.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             let mut reader = BufReader::new(stream).lines();
             while let Ok(Some(line)) = reader.next_line().await {
                 let _ = lines_tx.send(line);

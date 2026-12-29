@@ -531,7 +531,7 @@ pub(super) async fn follow(
         }
         let already = taken.locked().clone();
         let (lookup_parent, lookup_prompt) = (parent.clone(), prompt.clone());
-        let found = tokio::task::spawn_blocking(move || {
+        let found = sikemux_base::runtime::spawn_blocking(move || {
             subagent_started(&lookup_parent, &lookup_prompt, &already)
         })
         .await
@@ -556,7 +556,7 @@ pub(super) async fn follow(
     let mut idle = 0;
     let end = loop {
         let child_id = child.clone();
-        let Ok((run, updates, returned)) = tokio::task::spawn_blocking(move || {
+        let Ok((run, updates, returned)) = sikemux_base::runtime::spawn_blocking(move || {
             let run = subagent_run(&child_id);
             let updates = log.read();
             (run, updates, log)

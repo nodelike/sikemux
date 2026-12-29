@@ -62,7 +62,7 @@ pub(crate) fn relink(core: &Arc<Core>) {
         return;
     }
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         if let Err(error) = link_all(&core).await {
             eprintln!("sikemux core: could not link with the account's other hosts: {error}");
             core.hosts().relink.at(epoch_ms() + BUSY.as_millis() as u64);
@@ -202,7 +202,9 @@ fn ask_about(core: &Arc<Core>, host: &Device) {
     };
     let asked = ask_person(core, request, account, Asking::Listed);
     let core = core.clone();
-    tokio::spawn(async move { answer_to(&core, asked).await });
+    sikemux_base::runtime::spawn_task(async move {
+        let _ = answer_to(&core, asked).await;
+    });
 }
 
 fn platform_of(host: &Device) -> String {

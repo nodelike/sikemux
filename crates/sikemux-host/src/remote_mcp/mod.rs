@@ -2567,7 +2567,7 @@ pub(crate) fn write_state(path: &Path, state: &PersistedState) -> Result<(), Str
             .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
     }
     let bytes = serde_json::to_value(state)
-        .and_then(|value| serde_json::to_vec_pretty(&value))
+        .and_then(|value| sikemux_base::json::to_vec_pretty(&value))
         .map_err(|error| format!("failed to encode remote_mcp.json: {error}"))?;
     sikemux_process::files::write_atomic(path, &bytes, false)
         .map_err(|error| format!("failed to save remote_mcp.json: {error}"))
@@ -2911,7 +2911,7 @@ fn bearer_token_form(name: &str, summary: &str) -> TokenForm {
 }
 
 fn format_arguments_preview(arguments: &Value) -> String {
-    let text = serde_json::to_string_pretty(arguments).unwrap_or_else(|_| "{}".into());
+    let text = sikemux_base::json::to_string_pretty(arguments).unwrap_or_else(|_| "{}".into());
     if text.chars().count() <= MAX_PREVIEW_CHARS {
         text
     } else {

@@ -396,7 +396,7 @@ pub(super) fn send_to(core: &Core, home: &str, posts: Vec<Post>) {
         return;
     };
     let from = core.remote().core_id().unwrap_or_default();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         for post in posts {
             let doing = match &post.call {
                 Some(call) => match core.hosts().receipts.begin(&from, call) {
@@ -714,7 +714,7 @@ fn send(core: &Arc<Core>, identity: &str, only: Option<&str>, carries: Carries) 
     });
     for host in holders {
         let (core, params) = (core.clone(), params.clone());
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             let sent = ask(
                 &core,
                 &host,

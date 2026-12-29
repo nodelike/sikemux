@@ -149,7 +149,7 @@ fn report(directory: &Path, silent: Duration) -> std::io::Result<()> {
     });
     std::fs::write(
         folder.join(REPORT_FILE),
-        serde_json::to_vec_pretty(&report)?,
+        sikemux_base::json::to_vec_pretty(&report)?,
     )?;
     let mut reports: Vec<_> = std::fs::read_dir(directory)?
         .filter_map(Result::ok)

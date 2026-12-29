@@ -348,7 +348,7 @@ async fn session(
             ShareServerMessage::Ask(asked) => {
                 let core = core.clone();
                 let server = server.clone();
-                tokio::spawn(async move {
+                sikemux_base::runtime::spawn_task(async move {
                     if let Some(reply) = answer_on(
                         core.clone(),
                         server.clone(),

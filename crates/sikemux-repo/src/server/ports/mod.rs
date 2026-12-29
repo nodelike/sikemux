@@ -315,7 +315,7 @@ pub fn settle(core: &Arc<Core>) {
         return;
     }
     let looking = core.clone();
-    tokio::task::spawn_blocking(move || {
+    sikemux_base::runtime::spawn_blocking(move || {
         look(&looking);
         if anything_runs(&looking) {
             looking.ports().wake.at(epoch_ms() + LOOK_AGAIN_MS);

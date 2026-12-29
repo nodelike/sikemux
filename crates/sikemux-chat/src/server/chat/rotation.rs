@@ -1009,7 +1009,8 @@ pub fn read(core: &Core, params: RotationBriefParams) -> CoreResult<RotationBrie
     let folder = briefs_folder(core, &params.agent_id).ok_or("Sikemux keeps no briefs here")?;
     let text = std::fs::read(folder.join(format!("{}.json", params.at)))
         .map_err(|_| "Sikemux no longer keeps that brief")?;
-    let brief = serde_json::from_slice(&text).map_err(|_| "that brief could not be read")?;
+    let brief =
+        sikemux_base::json::from_slice(&text).map_err(|_| "that brief could not be read")?;
     Ok(RotationBriefRead { brief })
 }
 

@@ -224,7 +224,7 @@ impl CallLog {
             };
             entries.extend(
                 (bytes.split(|byte| *byte == b'\n'))
-                    .filter_map(|line| serde_json::from_slice::<Entry>(line).ok()),
+                    .filter_map(|line| sikemux_base::json::from_slice::<Entry>(line).ok()),
             );
         }
         Some(entries)

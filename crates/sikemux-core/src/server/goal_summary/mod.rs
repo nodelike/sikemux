@@ -37,7 +37,7 @@ impl Summaries {
         let folder = data_dir.map(|dir| dir.join(FOLDER));
         let titles = (folder.as_ref())
             .and_then(|folder| std::fs::read(folder.join(TITLES)).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .and_then(|bytes| sikemux_base::json::from_slice(&bytes).ok())
             .unwrap_or_default();
         Self {
             folder,

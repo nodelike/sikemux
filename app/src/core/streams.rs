@@ -152,7 +152,7 @@ impl Streams {
             self.settle_tx.clone(),
             self.place.clone(),
         );
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             let _ = client
                 .ask(ask::Resize {
                     id: session,
@@ -178,7 +178,7 @@ impl Streams {
                 }
                 self.attaching += 1;
                 let (settle, host) = (self.settle_tx.clone(), self.place.clone());
-                tokio::spawn(async move {
+                sikemux_base::runtime::spawn_task(async move {
                     match client.attach(session).await {
                         Ok(attached) => {
                             drop(settle.send((host, Settled::Attached(session, attached))))
@@ -197,7 +197,7 @@ impl Streams {
                     return;
                 };
                 let (settle, host) = (self.settle_tx.clone(), self.place.clone());
-                tokio::spawn(async move {
+                sikemux_base::runtime::spawn_task(async move {
                     let _ = client.ask(ask::Detach { stream }).await;
                     let _ = settle.send((host, Settled::Detached(stream)));
                 });
@@ -211,7 +211,7 @@ impl Streams {
             TerminalAsk::Input(input) => {
                 let spawn = |client: Arc<CoreClient>| {
                     let (tx, mut rx) = mpsc::unbounded_channel();
-                    tokio::spawn(async move {
+                    sikemux_base::runtime::spawn_task(async move {
                         while let Some(input) = rx.recv().await {
                             let _ = client.ask(ask::TerminalInput { id: session, input }).await;
                         }
@@ -230,7 +230,7 @@ impl Streams {
             TerminalAsk::Resize(cols, rows) => self.resize(session, cols, rows),
             TerminalAsk::Lines { start, count } => {
                 let (updates, place) = (self.updates.clone(), self.place.clone());
-                tokio::spawn(async move {
+                sikemux_base::runtime::spawn_task(async move {
                     let screenful = match client
                         .lines(session, start, count)
                         .await
@@ -245,7 +245,7 @@ impl Streams {
             }
             TerminalAsk::Copy(range) => {
                 let (updates, place) = (self.updates.clone(), self.place.clone());
-                tokio::spawn(async move {
+                sikemux_base::runtime::spawn_task(async move {
                     if let Ok(text) = client.text(session, range).await {
                         let _ =
                             updates.send(Update::Terminal(place, session, Screenful::Copied(text)));
@@ -268,24 +268,26 @@ impl Streams {
                     backwards,
                     inclusive,
                 };
-                tokio::spawn(async move {
+                sikemux_base::runtime::spawn_task(async move {
                     let found = client.find(request).await.unwrap_or_default();
                     let _ = updates.send(Update::Terminal(place, session, Screenful::Found(found)));
                 });
             }
-            TerminalAsk::Clear => drop(tokio::spawn(async move {
-                client.ask(ask::TerminalClear { id: session }).await
+            TerminalAsk::Clear => drop(sikemux_base::runtime::spawn_task(async move {
+                let _ = client.ask(ask::TerminalClear { id: session }).await;
             })),
-            TerminalAsk::Text { range, reply } => drop(tokio::spawn(async move {
-                if let Ok(text) = client.text(session, range).await {
-                    let _ = reply.send(text);
-                }
+            TerminalAsk::Text { range, reply } => {
+                drop(sikemux_base::runtime::spawn_task(async move {
+                    if let Ok(text) = client.text(session, range).await {
+                        let _ = reply.send(text);
+                    }
+                }))
+            }
+            TerminalAsk::ResetModes => drop(sikemux_base::runtime::spawn_task(async move {
+                let _ = client.ask(ask::ResetModes { id: session }).await;
             })),
-            TerminalAsk::ResetModes => drop(tokio::spawn(async move {
-                client.ask(ask::ResetModes { id: session }).await
-            })),
-            TerminalAsk::Kill => drop(tokio::spawn(async move {
-                client.ask(ask::Kill { id: session }).await
+            TerminalAsk::Kill => drop(sikemux_base::runtime::spawn_task(async move {
+                let _ = client.ask(ask::Kill { id: session }).await;
             })),
         }
     }

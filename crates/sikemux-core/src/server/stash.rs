@@ -269,7 +269,7 @@ pub(crate) async fn attach(
     core.changed(What::Read(Topic::Stash));
     let bg_core = core.clone();
     let taken_id = item.id.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         match take(&bg_core, &taken_id).await {
             Ok(()) => {
                 StashState::shared().locked().mark_taken_done(&taken_id);

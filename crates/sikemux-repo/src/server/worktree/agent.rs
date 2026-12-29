@@ -67,7 +67,7 @@ pub fn stamp_owner(worktree_path: &Path, project_id: &str, agent_id: &str, repo_
             .unwrap_or_else(|_| repo_path.to_path_buf()),
         created_at: sikemux_process::clock::epoch_ms(),
     };
-    if let Ok(bytes) = serde_json::to_vec_pretty(&stamp) {
+    if let Ok(bytes) = sikemux_base::json::to_vec_pretty(&stamp) {
         let _ =
             sikemux_process::files::write_atomic(&git_dir.join(OWNER_STAMP_FILE), &bytes, false);
     }
@@ -79,7 +79,7 @@ pub fn read_owner(worktree_path: &Path) -> Option<WorktreeOwner> {
         .trimmed(&["rev-parse", "--path-format=absolute", "--git-dir"])
         .ok()?;
     let bytes = std::fs::read(Path::new(&git_dir).join(OWNER_STAMP_FILE)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    sikemux_base::json::from_slice(&bytes).ok()
 }
 
 /// A worktree of the repository `checkout` is in, cut from where it is now on
@@ -278,7 +278,7 @@ pub fn set_up_made_again(core: &Arc<Core>, agent_id: &str, resumed: &ResumedIn) 
     };
     let (core, agent_id) = (core.clone(), agent_id.to_owned());
     let (repo, cwd) = (tree.repo.clone(), resumed.cwd.clone());
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         if let Some(error) = set_up(&core, &repo, &cwd).await {
             eprintln!(
                 "sikemux core: {agent_id}'s worktree made again is not fully set up: {error}"

@@ -209,7 +209,9 @@ pub(crate) async fn sign_in_finish(
     // Whoever waited for this asks for the organizations' projects next.
     if let Some(orgs) = account::read_orgs_on(core, &server).await {
         let (core, server) = (core.clone(), server.clone());
-        tokio::spawn(async move { account::fetch_org_logos_on(&core, &server, orgs).await });
+        sikemux_base::runtime::spawn_task(async move {
+            account::fetch_org_logos_on(&core, &server, orgs).await
+        });
     }
     hooks::connect_on(core, server.clone());
     super::triggers::push_reminders::sync_all_active_for_server_async(

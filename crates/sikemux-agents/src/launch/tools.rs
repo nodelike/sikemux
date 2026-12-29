@@ -313,7 +313,8 @@ impl Tools {
         std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
         let path = directory.join("claude-mcp.json");
         let document = json!({ "mcpServers": { TOOLS_SERVER: mcp_server_document(launch) } });
-        let bytes = serde_json::to_vec_pretty(&document).map_err(|error| error.to_string())?;
+        let bytes =
+            sikemux_base::json::to_vec_pretty(&document).map_err(|error| error.to_string())?;
         sikemux_process::files::write_atomic(&path, &bytes, false)
             .map_err(|error| error.to_string())?;
         Ok(vec![format!("--mcp-config={}", path.to_string_lossy())])
@@ -622,7 +623,8 @@ fn yaml_platform_append(text: &str, platform: &str) -> (bool, Option<String>) {
 
 fn unquote_yaml_scalar(value: &str) -> String {
     if value.starts_with('"') && value.ends_with('"') {
-        serde_json::from_str::<String>(value).unwrap_or_else(|_| value.trim_matches('"').to_owned())
+        sikemux_base::json::from_str::<String>(value)
+            .unwrap_or_else(|_| value.trim_matches('"').to_owned())
     } else {
         value.trim_matches('\'').to_owned()
     }

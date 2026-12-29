@@ -656,7 +656,8 @@ async fn read_json<T: serde::de::DeserializeOwned>(
     max_bytes: usize,
 ) -> Result<T, String> {
     let bytes = read_body_capped(resp, label, max_bytes).await?;
-    serde_json::from_slice(&bytes).map_err(|error| format!("{label} decode failed: {error}"))
+    sikemux_base::json::from_slice(&bytes)
+        .map_err(|error| format!("{label} decode failed: {error}"))
 }
 
 async fn check_status(

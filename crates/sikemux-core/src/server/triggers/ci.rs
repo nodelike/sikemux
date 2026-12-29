@@ -453,7 +453,7 @@ pub(crate) fn ci_moved(core: &Arc<Core>, repo: &Shown) {
             .collect()
     };
     for id in ids {
-        tokio::spawn(look(core.clone(), id, false));
+        sikemux_base::runtime::spawn_task(look(core.clone(), id, false));
     }
 }
 

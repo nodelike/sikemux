@@ -148,7 +148,7 @@ async fn report_activity(
         }
         return Ok(());
     }
-    let days = tokio::task::spawn_blocking(move || days(first, today))
+    let days = sikemux_base::runtime::spawn_blocking(move || days(first, today))
         .await
         .map_err(|error| error.to_string())?;
     let platform = platform();
@@ -201,7 +201,7 @@ pub(crate) fn reach(core: &Arc<Core>, step: Step) {
         return;
     };
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         match note_step(&data_dir, step).await {
             Ok(true) => core.usage_wake().notify_one(),
             Ok(false) => {}
@@ -418,7 +418,7 @@ fn reported_channel(
 
 fn load_record(path: &Path) -> Result<UsageRecord, String> {
     if let Some(record) =
-        sikemux_process::files::read_or_set_aside(path, |bytes| serde_json::from_slice(bytes))
+        sikemux_process::files::read_or_set_aside(path, sikemux_base::json::from_slice)
     {
         return Ok(record);
     }

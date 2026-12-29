@@ -140,7 +140,7 @@ pub(crate) fn settle(core: &Arc<Core>) {
     let pane_id = format!("pane-spare-{}", uuid::Uuid::new_v4().simple());
     held.starting = Some(pane_id.clone());
     drop(held);
-    tokio::spawn(start(core.clone(), target, size, pane_id));
+    sikemux_base::runtime::spawn_task(start(core.clone(), target, size, pane_id));
 }
 
 struct ShellTarget {
@@ -758,7 +758,7 @@ pub(crate) fn discard(core: &Arc<Core>) {
 pub(crate) fn stop(core: &Arc<Core>, id: SessionId) {
     if let Some(target) = core.take_session_for_kill(id) {
         let core = core.clone();
-        tokio::task::spawn_blocking(move || session::kill(&core, &target));
+        sikemux_base::runtime::spawn_blocking(move || session::kill(&core, &target));
     }
 }
 

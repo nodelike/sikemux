@@ -125,7 +125,7 @@ pub(crate) fn follow(core: &Arc<Core>) {
     drop(watching);
     for group in fresh {
         let owner = Arc::downgrade(core);
-        tokio::spawn(async move { scan(&owner, &group).await });
+        sikemux_base::runtime::spawn_task(async move { scan(&owner, &group).await });
     }
 }
 
@@ -174,7 +174,7 @@ fn start(core: &Arc<Core>) -> WatchHandle {
             let _ = changed.send(event.paths.clone());
         }
     });
-    tokio::spawn(listen(Arc::downgrade(core), heard));
+    sikemux_base::runtime::spawn_task(listen(Arc::downgrade(core), heard));
     watcher
 }
 

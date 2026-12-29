@@ -202,11 +202,12 @@ pub fn read_back(cwd: &Path) -> Option<AgentWorktree> {
 fn load_meta(root: &Path) -> Result<SnapshotMeta, String> {
     let bytes = fs::read(root.join(META_FILE))
         .map_err(|error| format!("could not read snapshot metadata: {error}"))?;
-    serde_json::from_slice(&bytes).map_err(|error| format!("unreadable snapshot metadata: {error}"))
+    sikemux_base::json::from_slice(&bytes)
+        .map_err(|error| format!("unreadable snapshot metadata: {error}"))
 }
 
 fn save_meta(root: &Path, meta: &SnapshotMeta) -> Result<(), String> {
-    let bytes = serde_json::to_vec_pretty(meta)
+    let bytes = sikemux_base::json::to_vec_pretty(meta)
         .map_err(|error| format!("could not encode snapshot metadata: {error}"))?;
     fs::write(root.join(META_FILE), bytes)
         .map_err(|error| format!("could not write snapshot metadata: {error}"))

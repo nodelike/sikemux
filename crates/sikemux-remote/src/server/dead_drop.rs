@@ -116,7 +116,7 @@ pub fn open_dead_drop(
     if actual_sender != expected_sender {
         return Err("dead-drop ciphertext sender key does not match envelope fromHost".into());
     }
-    let payload: DeadDropPlaintext = serde_json::from_slice(&plain)
+    let payload: DeadDropPlaintext = sikemux_base::json::from_slice(&plain)
         .map_err(|error| format!("corrupt dead-drop plaintext payload: {error}"))?;
     if payload.ticket.from != envelope.from_host
         || payload.ticket.to != local_host

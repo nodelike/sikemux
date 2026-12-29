@@ -131,7 +131,7 @@ impl Driver {
         let message: String = url::form_urlencoded::byte_serialize(told.as_bytes()).collect();
         let path = format!("/api/session/{session}/form/{form}?message={message}");
         let client = self.client.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             if let Err(error) = client.delete(&path).await {
                 eprintln!("sikemux core: OpenCode did not take the note on its question: {error}");
             }
@@ -146,7 +146,7 @@ impl Driver {
                 Some("always") => "always",
                 _ => "reject",
             };
-            tokio::spawn(async move {
+            sikemux_base::runtime::spawn_task(async move {
                 let path = format!(
                     "/api/session/{}/permission/{}/reply",
                     reply.session, reply.id
@@ -166,7 +166,7 @@ impl Driver {
 
     fn watch(&self, mut heard: mpsc::UnboundedReceiver<Value>) -> JoinHandle<()> {
         let driver = self.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             loop {
                 while let Some(event) = heard.recv().await {
                     driver.handle(&event);
@@ -439,8 +439,10 @@ impl Opencode {
                         json!({ "permissions": rules(mode, catalog.permissions(agent)) });
                     client.patch(&path, permissions).await.map_err(refused)?;
                     let (sink, launch, existing) = (sink.clone(), launch.clone(), existing.clone());
-                    let _ = tokio::task::spawn_blocking(move || replay(&sink, &launch, &existing))
-                        .await;
+                    let _ = sikemux_base::runtime::spawn_blocking_detached(move || {
+                        replay(&sink, &launch, &existing)
+                    })
+                    .await;
                     return Ok(session);
                 }
                 Err(error) if error.status == Some(404) => {}
@@ -904,7 +906,7 @@ impl Backend for Opencode {
         };
         let (reading, _) = Reading::start(Quiet, lines);
         let follower = driver.clone();
-        let events = tokio::spawn(async move {
+        let events = sikemux_base::runtime::spawn_task(async move {
             let Some(mut heard) = follower.reconnect(&[0, 500, 1500]).await else {
                 follower
                     .sink

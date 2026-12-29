@@ -297,7 +297,7 @@ pub(super) fn sync_upsert_async(core: &Arc<Core>, trigger: &Trigger) {
     };
     let trigger_id = payload.trigger_id;
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         if let Err(error) = host_request_on(
             &core,
             &server,
@@ -337,7 +337,7 @@ pub(super) fn sync_ack_async(
         serde_json::to_value(&upsert).ok()
     });
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let path = format!("/v1/triggers/reminders/{id}/ack");
         match as_host_on::<PushReminderAckResult>(&core, &server, Method::POST, &path, Some(body))
             .await
@@ -390,7 +390,7 @@ pub(super) fn sync_cancel_for_org_async(
         return;
     };
     let id = trigger_id(trigger);
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let path = format!("/v1/triggers/reminders/{id}");
         if let Err(error) = host_request_on(&core, &server, Method::DELETE, &path, None).await {
             eprintln!("sikemux core: push reminder {id} cancel deferred: {error}");
@@ -441,7 +441,7 @@ pub(crate) fn sync_all_active_for_server_async(core: &Arc<Core>, target_server: 
     let batches: Vec<(Arc<ServerContext>, Vec<PushReminderUpsert>)> =
         per_server.into_values().collect();
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         for (server, payloads) in batches {
             for payload in payloads {
                 let Ok(bytes) = serde_json::to_vec(&payload) else {

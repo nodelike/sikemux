@@ -389,8 +389,8 @@ impl Keeper for HostKeeper {
 pub fn start(core: &Arc<Core>) {
     let keeper: &'static HostKeeper = Box::leak(Box::new(HostKeeper(Arc::downgrade(core))));
     sikemux_plugin_api::vault::keep(keeper);
-    tokio::spawn(sync::run(Arc::downgrade(core)));
-    tokio::spawn(sync::keep_uses(Arc::downgrade(core)));
+    sikemux_base::runtime::spawn_task(sync::run(Arc::downgrade(core)));
+    sikemux_base::runtime::spawn_task(sync::keep_uses(Arc::downgrade(core)));
     org::start(core);
 }
 

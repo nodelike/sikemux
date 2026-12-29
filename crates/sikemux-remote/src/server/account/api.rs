@@ -38,7 +38,7 @@ async fn as_host_value_on(
             &error,
         )
     })?;
-    serde_json::from_slice(&body).map_err(|error| {
+    sikemux_base::json::from_slice(&body).map_err(|error| {
         CoreError::from(format!(
             "the accounts server's answer to {path} is not what this build reads: {error}"
         ))
@@ -267,7 +267,7 @@ pub async fn host_send_on_with_headers(
 }
 
 fn error_message(status: reqwest::StatusCode, body: &str) -> String {
-    if let Ok(parsed) = serde_json::from_str::<crate::accounts::protocol::ApiError>(body) {
+    if let Ok(parsed) = sikemux_base::json::from_str::<crate::accounts::protocol::ApiError>(body) {
         let message = parsed.error.message.trim();
         if !message.is_empty() {
             return message.to_owned();

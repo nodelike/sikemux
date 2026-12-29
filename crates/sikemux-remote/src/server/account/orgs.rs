@@ -576,7 +576,7 @@ fn read_org_policies_sync(dir: &Path, user_id: &str) -> HashMap<String, OrgPolic
     let Ok(bytes) = std::fs::read(dir.join(FILE)) else {
         return HashMap::new();
     };
-    let Ok(kept) = serde_json::from_slice::<KeptOrgsFile>(&bytes) else {
+    let Ok(kept) = sikemux_base::json::from_slice::<KeptOrgsFile>(&bytes) else {
         return HashMap::new();
     };
     if kept.user_id != user_id {
@@ -689,7 +689,7 @@ async fn sync_logos_on(server: &ServerContext, dir: &Path, orgs: &[OrgMembership
             continue;
         }
         let bytes = bytes.to_vec();
-        let written = tokio::task::spawn_blocking(move || {
+        let written = sikemux_base::runtime::spawn_blocking(move || {
             std::fs::create_dir_all(path.parent().unwrap_or(&path))?;
             sikemux_process::files::write_atomic(&path, &bytes, true)
         })
@@ -1150,7 +1150,7 @@ pub async fn read_on(core: &Core, server: &ServerContext) -> Option<FreshOrgs> {
             })
             .ok();
             let policy_bytes = serde_json::to_vec(&KeptPolicyFile { user_id, policies }).ok();
-            let write_result = tokio::task::spawn_blocking(move || {
+            let write_result = sikemux_base::runtime::spawn_blocking(move || {
                 std::fs::create_dir_all(kept_at.parent().unwrap_or(&kept_at))?;
                 if let Some(bytes) = orgs_bytes {
                     sikemux_process::files::write_atomic(&kept_at, &bytes, true)?;

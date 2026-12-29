@@ -66,7 +66,7 @@ pub async fn serve(core: Arc<Core>, bind_addr: String) {
             continue;
         };
         let core = core.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             let mut buf = [0u8; 1024];
             let Ok(read) = stream.read(&mut buf).await else {
                 return;

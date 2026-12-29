@@ -138,7 +138,7 @@ pub fn due(core: &Arc<Core>) -> Option<u64> {
     };
     for (project, id, ticket, work) in due {
         let core = core.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             let pushing = matches!(work, Work::Push { .. });
             run(&core, &project, id, &ticket, work).await;
             if pushing {

@@ -978,11 +978,9 @@ pub(crate) fn devtools(
     let handler =
         CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, json| {
             if let Some(done) = done.take() {
-                done(
-                    result.map_err(|error| error.message()).and_then(|()| {
-                        serde_json::from_str(&json).map_err(|error| error.to_string())
-                    }),
-                );
+                done(result.map_err(|error| error.message()).and_then(|()| {
+                    sikemux_base::json::from_str(&json).map_err(|error| error.to_string())
+                }));
             }
             Ok(())
         }));

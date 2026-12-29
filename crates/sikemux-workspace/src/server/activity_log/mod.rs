@@ -892,7 +892,7 @@ impl ActivityLog {
             return cached.clone();
         }
         let loaded: HashMap<String, PriceOverride> =
-            sikemux_process::files::read_or_set_aside(path, |bytes| serde_json::from_slice(bytes))
+            sikemux_process::files::read_or_set_aside(path, sikemux_base::json::from_slice)
                 .unwrap_or_default();
         *self.prices_cache.locked() = Some(loaded.clone());
         loaded

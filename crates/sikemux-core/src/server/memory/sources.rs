@@ -730,8 +730,8 @@ fn row_to_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<SourceSummary> {
         trust_class: TrustClass::from_str(&trust_raw).unwrap_or(TrustClass::ExternalUntrusted),
         raw_chars: row.get::<_, i64>(11)?.max(0) as usize,
         raw_bytes: row.get::<_, i64>(12)?.max(0) as usize,
-        metadata: serde_json::from_str(&meta_raw).unwrap_or_else(|_| json!({})),
-        topics: serde_json::from_str(&topics_raw).unwrap_or_default(),
+        metadata: sikemux_base::json::from_str(&meta_raw).unwrap_or_else(|_| json!({})),
+        topics: sikemux_base::json::from_str(&topics_raw).unwrap_or_default(),
         distill_status: DistillStatus::from_str(&distill_raw).unwrap_or(DistillStatus::Pending),
         last_mined_at: row
             .get::<_, Option<i64>>(16)?
@@ -2010,7 +2010,8 @@ pub(crate) fn remine_sources_for_store(
                 let source_id: String = row.get(0)?;
                 let title: String = row.get(1)?;
                 let topics_raw: String = row.get(2)?;
-                let topics: Vec<String> = serde_json::from_str(&topics_raw).unwrap_or_default();
+                let topics: Vec<String> =
+                    sikemux_base::json::from_str(&topics_raw).unwrap_or_default();
                 Ok((source_id, title, topics))
             })?;
             Ok(rows.flatten().collect())

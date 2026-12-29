@@ -708,7 +708,7 @@ pub(crate) fn read_work(core: &Core, agent_id: &str) {
         return;
     };
     let agent_id = agent_id.to_owned();
-    tokio::task::spawn_blocking(move || keep_work(&core, &agent_id));
+    sikemux_base::runtime::spawn_blocking(move || keep_work(&core, &agent_id));
 }
 
 /// The watch credited the agent with files a command of its wrote: once its turn has ended, where

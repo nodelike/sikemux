@@ -198,6 +198,6 @@ pub async fn serve(core: Arc<Core>) {
 
 impl super::part::Part for Changes {
     fn start(&self, core: &Arc<Core>) -> Vec<tokio::task::JoinHandle<()>> {
-        vec![tokio::spawn(serve(core.clone()))]
+        vec![sikemux_base::runtime::spawn_task(serve(core.clone()))]
     }
 }

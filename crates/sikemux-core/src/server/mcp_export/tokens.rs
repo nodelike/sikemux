@@ -154,7 +154,7 @@ impl McpExportTokens {
         let stored = path
             .as_deref()
             .and_then(|p| {
-                sikemux_process::files::read_or_set_aside(p, |bytes| serde_json::from_slice(bytes))
+                sikemux_process::files::read_or_set_aside(p, sikemux_base::json::from_slice)
             })
             .unwrap_or_default();
         Self {
@@ -167,7 +167,7 @@ impl McpExportTokens {
         let Some(path) = self.path.as_deref() else {
             return Ok(());
         };
-        let bytes = serde_json::to_vec_pretty(stored)
+        let bytes = sikemux_base::json::to_vec_pretty(stored)
             .map_err(|e| format!("failed to serialize MCP export tokens: {e}"))?;
         sikemux_process::files::write_atomic(path, &bytes, true)
             .map_err(|e| format!("failed to persist MCP export tokens: {e}"))

@@ -64,7 +64,9 @@ fn pack(value: &impl Serialize) -> io::Result<Vec<u8>> {
 }
 
 fn unpack<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
-    Ok(serde_json::from_slice(&zstd::stream::decode_all(bytes)?)?)
+    Ok(sikemux_base::json::from_slice(&zstd::stream::decode_all(
+        bytes,
+    )?)?)
 }
 
 impl Manifest {

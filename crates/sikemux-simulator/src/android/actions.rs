@@ -598,7 +598,7 @@ impl Android {
                 .spawn()
                 .map_err(|error| format!("could not start the emulator: {error}"))?;
             let (exited, on_exit) = tokio::sync::oneshot::channel();
-            tokio::spawn(async move {
+            sikemux_base::runtime::spawn_task(async move {
                 let _ = exited.send(watch_emulator(child).await);
             });
             emulator_exit = Some(on_exit);

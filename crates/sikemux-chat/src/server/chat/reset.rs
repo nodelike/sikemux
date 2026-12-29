@@ -224,7 +224,7 @@ fn read_saved(path: &Path) -> Vec<Waiting> {
     let Ok(bytes) = std::fs::read(path) else {
         return Vec::new();
     };
-    let entries = match serde_json::from_slice::<Vec<Value>>(&bytes) {
+    let entries = match sikemux_base::json::from_slice::<Vec<Value>>(&bytes) {
         Ok(entries) => entries,
         Err(error) => {
             keep_unreadable(path, &error.to_string());
@@ -283,7 +283,7 @@ pub fn schedule(chat: &Arc<Chat>, launch: &ChatLaunch, prompt: Replay, resets_at
         }
     }
     let (chat, launch) = (chat.clone(), launch.clone());
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let own = match resets_at {
             None => reset_from_usage(&core, &launch).await,
             known => known,
@@ -369,14 +369,14 @@ pub fn stop(core: &Core, agent_id: &str) -> bool {
 pub fn wake_on_readings(core: &Arc<Core>) -> tokio::task::JoinHandle<()> {
     let mut landed = usage::readings_landed();
     let core = Arc::downgrade(core);
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         while landed.changed().await.is_ok() {
             let Some(core) = core.upgrade() else {
                 return;
             };
             for agent_id in core.chats().resets.due_with_room(&core) {
                 let core = core.clone();
-                tokio::spawn(async move { resume(&core, agent_id).await });
+                sikemux_base::runtime::spawn_task(async move { resume(&core, agent_id).await });
             }
         }
     })
@@ -412,7 +412,7 @@ fn has_room(core: &Core, agent_id: &str, since: u64, now: u64) -> bool {
 fn arm(core: &Arc<Core>, waiting: &Waiting) -> tokio::task::AbortHandle {
     let wait = Duration::from_millis(waiting.at.saturating_sub(epoch_ms()));
     let (core, agent_id) = (Arc::downgrade(core), waiting.agent_id.clone());
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         tokio::time::sleep(wait).await;
         if let Some(core) = core.upgrade() {
             resume(&core, agent_id).await;
@@ -447,7 +447,7 @@ pub fn resume_now(core: &Arc<Core>, agent_id: &str) {
         return;
     }
     let (core, agent_id) = (core.clone(), agent_id.to_owned());
-    tokio::spawn(async move { resume(&core, agent_id).await });
+    sikemux_base::runtime::spawn_task(async move { resume(&core, agent_id).await });
 }
 
 fn usage_resets_at(usage: &usage::Usage, model: Option<&str>, now: u64) -> Option<u64> {

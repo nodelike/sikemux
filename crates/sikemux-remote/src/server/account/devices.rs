@@ -182,11 +182,11 @@ pub async fn remember_name_sent_on(core: &Core, server: &ServerContext, name: &s
         return;
     };
     let bytes = name.as_bytes().to_vec();
-    let _ = tokio::task::spawn_blocking(move || {
+    let _ = sikemux_base::runtime::spawn_blocking_detached(move || {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        sikemux_process::files::write_atomic(&path, &bytes, true)
+        let _ = sikemux_process::files::write_atomic(&path, &bytes, true);
     })
     .await;
 }
@@ -203,7 +203,7 @@ pub async fn keep_name_current_on(core: &Core, server: &ServerContext) {
     let (Some(path), Some(_)) = (name_sent_path_on(core, server), server.remote.owner()) else {
         return;
     };
-    let Ok(current) = tokio::task::spawn_blocking(super::super::host::name).await else {
+    let Ok(current) = sikemux_base::runtime::spawn_blocking(super::super::host::name).await else {
         return;
     };
     let current: String = current.chars().take(NAME_LIMIT).collect();
@@ -367,7 +367,7 @@ pub fn tell_joined(core: &Arc<Core>, key: String) {
 
 pub fn tell_joined_on(core: &Arc<Core>, server: Arc<ServerContext>, key: String) {
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let devices: CoreResult<DeviceList> =
             as_host_on(&core, &server, Method::GET, "/v1/devices", None).await;
         let Some(device) = devices

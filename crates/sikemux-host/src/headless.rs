@@ -465,7 +465,7 @@ fn status(json: bool) -> i32 {
     if json {
         sikemux_hostkit::outln!(
             "{}",
-            serde_json::to_string_pretty(&status).unwrap_or_default()
+            sikemux_base::json::to_string_pretty(&status).unwrap_or_default()
         );
     } else {
         print_status(&status);

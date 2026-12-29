@@ -294,7 +294,8 @@ fn sign(hook: &OsString, file: &OsString, note_file: Option<&Path>) {
 fn put_note(note_file: &Path) {
     let pending = std::fs::read(note_file);
     let _ = std::fs::remove_file(note_file);
-    let Ok(pending) = serde_json::from_slice::<PendingNote>(&pending.unwrap_or_default()) else {
+    let Ok(pending) = sikemux_base::json::from_slice::<PendingNote>(&pending.unwrap_or_default())
+    else {
         return;
     };
     let git = || {

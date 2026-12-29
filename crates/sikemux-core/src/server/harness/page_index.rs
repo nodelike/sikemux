@@ -290,10 +290,10 @@ impl ProvenanceRef {
 }
 
 fn decode_provenance_json(raw: &str) -> Vec<ProvenanceRef> {
-    if let Ok(structured) = serde_json::from_str::<Vec<ProvenanceRef>>(raw) {
+    if let Ok(structured) = sikemux_base::json::from_str::<Vec<ProvenanceRef>>(raw) {
         return structured;
     }
-    if let Ok(legacy) = serde_json::from_str::<Vec<String>>(raw) {
+    if let Ok(legacy) = sikemux_base::json::from_str::<Vec<String>>(raw) {
         return legacy
             .iter()
             .filter_map(|item| ProvenanceRef::parse_str(item).ok())
@@ -767,7 +767,7 @@ impl PageIndex {
             let Some(raw) = raw else {
                 return Ok(false);
             };
-            let Ok(mut sender) = serde_json::from_str::<PageSender>(&raw) else {
+            let Ok(mut sender) = sikemux_base::json::from_str::<PageSender>(&raw) else {
                 return Ok(false);
             };
             if !sender.unread {
@@ -797,7 +797,7 @@ impl PageIndex {
                 .optional()
                 .map_err(|error| error.to_string())?
                 .flatten();
-            Ok(raw.and_then(|json| serde_json::from_str::<PageSender>(&json).ok()))
+            Ok(raw.and_then(|json| sikemux_base::json::from_str::<PageSender>(&json).ok()))
         })
         .ok()
         .flatten()
@@ -824,7 +824,7 @@ impl PageIndex {
             tx.execute("DELETE FROM pages WHERE id = ?1", [id])
                 .map_err(|error| error.to_string())?;
             tx.commit().map_err(|error| error.to_string())?;
-            Ok(serde_json::from_str::<PageSender>(&raw).ok())
+            Ok(sikemux_base::json::from_str::<PageSender>(&raw).ok())
         })
     }
 

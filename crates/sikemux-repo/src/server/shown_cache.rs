@@ -176,7 +176,7 @@ fn follow<S: Shows>(core: &Arc<Core>) {
     }
     let weak = Arc::downgrade(core);
     let wake = cache.wake.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let mut wait = QUICKEST;
         loop {
             tokio::select! {
@@ -286,7 +286,7 @@ pub fn read_again_settled<S: Shows>(core: &Arc<Core>, keys: Vec<S::Key>) {
         return;
     }
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         refresh::<S>(&core, keys.clone()).await;
         tokio::time::sleep(SETTLING).await;
         refresh::<S>(&core, keys).await;
@@ -298,5 +298,5 @@ pub fn read_again<S: Shows>(core: &Arc<Core>, keys: Vec<S::Key>) {
         return;
     }
     let core = core.clone();
-    tokio::spawn(async move { refresh::<S>(&core, keys).await });
+    sikemux_base::runtime::spawn_task(async move { refresh::<S>(&core, keys).await });
 }

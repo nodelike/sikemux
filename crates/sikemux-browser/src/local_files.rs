@@ -125,7 +125,7 @@ impl LocalFiles {
             let Ok(listener) = TcpListener::from_std(listener) else {
                 return;
             };
-            let serving = tokio::spawn(folder.serve(listener));
+            let serving = sikemux_base::runtime::spawn_task(folder.serve(listener));
             let _ = stopped.await;
             serving.abort();
         });
@@ -167,7 +167,7 @@ impl LocalFiles {
             let Ok(listener) = TcpListener::from_std(listener) else {
                 return;
             };
-            let serving = tokio::spawn(folder.serve(listener));
+            let serving = sikemux_base::runtime::spawn_task(folder.serve(listener));
             let _ = stopped.await;
             serving.abort();
         });
@@ -256,7 +256,7 @@ impl LocalFiles {
             let Ok(listener) = TcpListener::from_std(listener) else {
                 return;
             };
-            let serving = tokio::spawn(folder.serve(listener));
+            let serving = sikemux_base::runtime::spawn_task(folder.serve(listener));
             let _ = stopped.await;
             serving.abort();
         });
@@ -418,7 +418,7 @@ impl Folder {
     async fn serve(self, listener: TcpListener) {
         while let Ok((stream, _)) = listener.accept().await {
             let folder = self.clone();
-            tokio::spawn(async move {
+            sikemux_base::runtime::spawn_task(async move {
                 let _ = folder.handle(stream).await;
             });
         }

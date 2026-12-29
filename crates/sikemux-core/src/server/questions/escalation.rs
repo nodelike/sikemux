@@ -102,7 +102,7 @@ fn waits_in_reply(core: &Arc<Core>, agent_id: &str) {
         browser_nudge.unwrap_or_default()
     );
     let (core, agent_id) = (core.clone(), agent_id.to_owned());
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let why = "Sent by Sikemux itself because your turn ended waiting with nothing set to wake you, not by the person.";
         if let Err(error) = messages::send_back(&core, agent_id, text, why).await {
             eprintln!("sikemux core: an agent waiting on nothing was not sent back: {error}");
@@ -227,7 +227,7 @@ fn prose_ask_in_reply(core: &Arc<Core>, agent_id: &str) {
         ),
     };
     let (core, agent_id) = (core.clone(), agent_id.to_owned());
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let why = "Sent by Sikemux itself because your turn ended with a prose ask or unlinked deliverable artifact instead of calling ask, not by the person.";
         if let Err(error) = messages::send_back(&core, agent_id, text, why).await {
             eprintln!("sikemux core: a prose ask was not sent back: {error}");
@@ -347,7 +347,7 @@ fn follow_rule(
         .insert(agent_id.to_owned(), rule.clone());
     drop(state);
     let (core, agent_id) = (core.clone(), agent_id.to_owned());
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let text = format!(
             "You ended your turn offering: {offer}\n\nA rule of this project is about that: {rule}\n\nThe rule decides, not this note. If it tells you to do the work, do it. If it says to wait for the person's word, or not to do it, leave the work as it is and end your turn without offering it again: the person sees how you left it on your row and takes it up in your chat. What leaves this machine still stops for them."
         );
@@ -376,7 +376,7 @@ pub(crate) fn settle(core: &Arc<Core>) {
     let unpicked = std::mem::take(&mut core.harness().questions.state.locked().unpicked);
     for (asker, note) in unpicked {
         let core = core.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             let _ = messages::work_from_sikemux(&core, asker, note, "about a call of yours").await;
         });
     }
@@ -677,7 +677,7 @@ pub(super) fn tell_window(core: &Arc<Core>) {
     };
     let id = call.id;
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         if tokio::time::timeout(WINDOW_ANSWER_WAIT, call.answer)
             .await
             .is_err()

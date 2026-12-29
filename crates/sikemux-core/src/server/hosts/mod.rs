@@ -693,7 +693,7 @@ fn kit_addresses(id: &str) -> Vec<SocketAddr> {
     else {
         return Vec::new();
     };
-    let Ok(named) = serde_json::from_str::<HashMap<String, Vec<SocketAddr>>>(&text) else {
+    let Ok(named) = sikemux_base::json::from_str::<HashMap<String, Vec<SocketAddr>>>(&text) else {
         return Vec::new();
     };
     if !named
@@ -1192,7 +1192,7 @@ fn adopt(core: &Arc<Core>, host: &str, connection: Connection) -> Connection {
     flush(core, host);
     core.hosts().copies.reached(host);
     route::resync(core, host);
-    tokio::task::spawn_blocking(machine::refresh_tools_cache);
+    sikemux_base::runtime::spawn_blocking(machine::refresh_tools_cache);
     core.hosts().machines.clear_host_auth_expired(host);
     machine::ask_status(core, host);
     spawn::settle_pending_on(core, host);

@@ -319,7 +319,7 @@ pub(crate) async fn add(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         Err(error) => {
             if let Some(hook_id) = hook_id {
                 let core = core.clone();
-                tokio::spawn(async move {
+                sikemux_base::runtime::spawn_task(async move {
                     drop(super::super::hooks::remove_hook(&core, &hook_id).await)
                 });
             }

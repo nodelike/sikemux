@@ -66,7 +66,7 @@ pub(crate) fn tell(core: &Arc<Core>, long: Vec<Long>) {
         return;
     }
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         for long in long {
             super::messages::report_calm(&core, long.agent, long.to, long.text).await;
         }

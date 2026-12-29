@@ -731,8 +731,8 @@ pub(crate) fn load_topic_card_by_id_conn(
     let Some(raw) = body else {
         return Ok(None);
     };
-    let card: TopicCard =
-        serde_json::from_str(&raw).map_err(|e| format!("corrupt topic card `{card_id}`: {e}"))?;
+    let card: TopicCard = sikemux_base::json::from_str(&raw)
+        .map_err(|e| format!("corrupt topic card `{card_id}`: {e}"))?;
     if card.card_id != card_id {
         return Ok(None);
     }
@@ -758,7 +758,7 @@ pub(crate) fn load_topic_card_by_topic_key_conn(
         .map_err(|e| format!("failed to read topic cards: {e}"))?;
     for row in rows {
         let raw = row.map_err(|e| format!("failed to read topic card row: {e}"))?;
-        if let Ok(card) = serde_json::from_str::<TopicCard>(&raw) {
+        if let Ok(card) = sikemux_base::json::from_str::<TopicCard>(&raw) {
             if card.topic_key == topic_key {
                 return Ok(Some(card));
             }
@@ -1441,7 +1441,7 @@ pub(crate) fn upsert_merged_topic_card_conn(
             })
             .map_err(|e| format!("failed to read existing topic cards for merge: {e}"))?;
         for row in rows.flatten() {
-            if let Ok(card) = serde_json::from_str::<TopicCard>(&row.1) {
+            if let Ok(card) = sikemux_base::json::from_str::<TopicCard>(&row.1) {
                 if card.card_id == incoming.card_id || card.topic_key == incoming.topic_key {
                     existing = Some((row.0, card));
                     break;
@@ -1562,7 +1562,7 @@ pub(crate) fn collect_recent_topic_cards_conn(
             continue;
         };
         for raw in rows.flatten() {
-            if let Ok(card) = serde_json::from_str::<TopicCard>(&raw) {
+            if let Ok(card) = sikemux_base::json::from_str::<TopicCard>(&raw) {
                 cards.push(card);
             }
         }
@@ -1633,7 +1633,7 @@ pub(crate) fn lookup_topic_card_versions_conn(
     let mut out = HashMap::new();
     for row in rows {
         let body = row.map_err(|e| format!("failed to read topic card version row: {e}"))?;
-        let Ok(card) = serde_json::from_str::<TopicCard>(&body) else {
+        let Ok(card) = sikemux_base::json::from_str::<TopicCard>(&body) else {
             continue;
         };
         if wanted.contains(card.card_id.as_str()) {
@@ -1737,7 +1737,7 @@ pub(crate) fn search_topic_cards_scoped_conn(
     for row in rows {
         let (store_key, body, raw_score) =
             row.map_err(|e| format!("failed to read topic card search row: {e}"))?;
-        let Ok(card) = serde_json::from_str::<TopicCard>(&body) else {
+        let Ok(card) = sikemux_base::json::from_str::<TopicCard>(&body) else {
             continue;
         };
         if card.deleted_at_ms.is_some() {

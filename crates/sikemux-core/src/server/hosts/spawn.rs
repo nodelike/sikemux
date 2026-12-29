@@ -861,7 +861,9 @@ pub(super) fn not_started(core: &Core, agent_id: &str) {
 /// Finds out in the background whether the worker `agent_id` started on `host`.
 pub(super) fn settle_later(core: &Arc<Core>, host: &str, agent_id: &str) {
     let (core, host, agent_id) = (core.clone(), host.to_owned(), agent_id.to_owned());
-    tokio::spawn(async move { settle_pending(&core, &host, &agent_id, PENDING_AGAIN).await });
+    sikemux_base::runtime::spawn_task(async move {
+        settle_pending(&core, &host, &agent_id, PENDING_AGAIN).await
+    });
 }
 
 /// Holds a worker's place among those whose start is asked after, until dropped.
@@ -898,7 +900,7 @@ pub(crate) fn settle_pending_on(core: &Arc<Core>, host: &str) {
             continue;
         }
         let (core, host) = (core.clone(), host.to_owned());
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             settle_pending(&core, &host, &worker.agent_id, Duration::ZERO).await
         });
     }

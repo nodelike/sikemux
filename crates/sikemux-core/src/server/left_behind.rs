@@ -242,7 +242,7 @@ fn waiting_on_person_ask(
 pub(crate) fn tell_chiefs(core: &Arc<Core>, notes: Vec<Unowned>) {
     for note in notes {
         let core = core.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             let why = "because asks of the person's have nobody on them";
             if let Err(error) =
                 super::messages::work_from_sikemux(&core, note.chief, note.text, why).await

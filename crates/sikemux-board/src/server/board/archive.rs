@@ -106,7 +106,7 @@ pub fn archived(boards: &Boards, folder: &str) -> HashSet<(u64, u64)> {
         return HashSet::new();
     };
     (text.lines())
-        .filter_map(|line| serde_json::from_str::<Archived>(line).ok())
+        .filter_map(|line| sikemux_base::json::from_str::<Archived>(line).ok())
         .map(|card| (card.id, card.at))
         .collect()
 }
@@ -137,13 +137,13 @@ pub(super) fn move_project(boards: &Boards, moving: &ProjectMove) -> Result<(), 
         return Ok(());
     }
     let mut own: HashSet<(u64, u64)> = (read(&into)?.lines())
-        .filter_map(|line| serde_json::from_str::<Card>(line).ok())
+        .filter_map(|line| sikemux_base::json::from_str::<Card>(line).ok())
         .map(|card| (card.id, card.at))
         .collect();
     let mut stays = String::new();
     let mut cards = Vec::new();
     for line in leaving.lines() {
-        let card = serde_json::from_str::<Card>(line).ok();
+        let card = sikemux_base::json::from_str::<Card>(line).ok();
         let Some(mut card) = card.filter(|card| !moving.back || moving.cards.took(card.id)) else {
             stays.push_str(line);
             stays.push('\n');

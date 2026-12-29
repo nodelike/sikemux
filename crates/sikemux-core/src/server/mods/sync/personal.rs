@@ -100,7 +100,7 @@ fn carry(
     let path = data_dir.join(AGREED);
     let mut agreed: Agreed = std::fs::read(&path)
         .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .and_then(|bytes| sikemux_base::json::from_slice(&bytes).ok())
         .filter(|agreed: &Agreed| agreed.account == account)
         .unwrap_or_else(|| Agreed {
             account,
@@ -149,7 +149,7 @@ fn settings(core: &Core, agreed: &mut BTreeMap<String, Setting>) -> CoreResult<V
         .into_iter()
         .filter_map(|(key, doc)| {
             let text = doc.get(VALUE)?.as_str()?;
-            Some((key, serde_json::from_str(text).ok()?))
+            Some((key, sikemux_base::json::from_str(text).ok()?))
         })
         .collect();
     let starting = of_person_in(&core.preferences().starting());

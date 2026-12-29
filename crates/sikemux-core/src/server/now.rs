@@ -579,10 +579,10 @@ const CI_AGAIN: Duration = Duration::from_secs(60);
 /// its agents' fixes is.
 pub(crate) fn refs_moved(core: &Arc<Core>, path: &str) {
     let (core, path) = (core.clone(), path.to_owned());
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let read = {
             let (core, path) = (core.clone(), path.clone());
-            tokio::task::spawn_blocking(move || release_of(&core, &path)).await
+            sikemux_base::runtime::spawn_blocking(move || release_of(&core, &path)).await
         };
         let Ok(Some((mut release, tip))) = read else {
             return;
@@ -626,7 +626,7 @@ pub(crate) fn refs_moved(core: &Arc<Core>, path: &str) {
         );
         if tip_moved || tag_moved {
             let (core, path) = (core.clone(), path.clone());
-            let _ = tokio::task::spawn_blocking(move || {
+            let _ = sikemux_base::runtime::spawn_blocking_detached(move || {
                 if tip_moved {
                     super::turn_state::branch_moved(&core, &path);
                 }
@@ -641,7 +641,7 @@ pub(crate) fn refs_moved(core: &Arc<Core>, path: &str) {
         }
         if going {
             let weak = Arc::downgrade(&core);
-            tokio::spawn(async move {
+            sikemux_base::runtime::spawn_task(async move {
                 tokio::time::sleep(CI_AGAIN).await;
                 if let Some(core) = weak.upgrade() {
                     refs_moved(&core, &path);

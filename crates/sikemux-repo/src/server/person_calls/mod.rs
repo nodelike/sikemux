@@ -1844,9 +1844,9 @@ impl super::part::Part for PersonCalls {
             return Vec::new();
         }
         let core = core.clone();
-        vec![tokio::spawn(
-            async move { after_restart(&core, left).await },
-        )]
+        vec![sikemux_base::runtime::spawn_task(async move {
+            after_restart(&core, left).await
+        })]
     }
 }
 

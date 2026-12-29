@@ -107,7 +107,7 @@ impl Control {
         const ASKS: usize = 3;
         let control = self.clone();
         let first = self.ask_mode(&mode);
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             let mut why = String::new();
             let mut asked = Some(first);
             for _ in 0..ASKS {

@@ -317,7 +317,7 @@ pub async fn clone(core: &Arc<Core>, params: CloneProjectParams) -> CoreResult<P
             task: None,
         },
     );
-    let task = tokio::spawn(run(core.clone(), project.id.clone(), url, dir));
+    let task = sikemux_base::runtime::spawn_task(run(core.clone(), project.id.clone(), url, dir));
     if let Some(clone) = core.clones().0.locked().get_mut(&project.id) {
         clone.task = Some(task.abort_handle());
     }

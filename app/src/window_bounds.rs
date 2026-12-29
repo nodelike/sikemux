@@ -278,7 +278,7 @@ pub fn read_from(path: &Path) -> Option<SavedWindowBounds> {
 
 pub fn write_to(path: &Path, saved: &SavedWindowBounds) -> std::io::Result<()> {
     let bytes = serde_json::to_value(saved)
-        .and_then(|value| serde_json::to_vec_pretty(&value))
+        .and_then(|value| sikemux_base::json::to_vec_pretty(&value))
         .map_err(std::io::Error::other)?;
     files::write_atomic_unsynced(path, &bytes, true)
 }
@@ -297,7 +297,7 @@ fn read_windows_from(path: &Path) -> Option<Vec<SavedWindow>> {
 
 fn write_windows_to(path: &Path, windows: &[SavedWindow]) -> std::io::Result<()> {
     let bytes = serde_json::to_value(windows)
-        .and_then(|value| serde_json::to_vec_pretty(&value))
+        .and_then(|value| sikemux_base::json::to_vec_pretty(&value))
         .map_err(std::io::Error::other)?;
     files::write_atomic_unsynced(path, &bytes, true)
 }

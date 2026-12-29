@@ -97,10 +97,10 @@ fn parse_channel_cursors(raw: Option<&str>) -> BTreeMap<String, SlackChannelCurs
     let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return BTreeMap::new();
     };
-    if let Ok(map) = serde_json::from_str::<BTreeMap<String, SlackChannelCursor>>(text) {
+    if let Ok(map) = sikemux_base::json::from_str::<BTreeMap<String, SlackChannelCursor>>(text) {
         return map;
     }
-    if let Ok(legacy) = serde_json::from_str::<BTreeMap<String, String>>(text) {
+    if let Ok(legacy) = sikemux_base::json::from_str::<BTreeMap<String, String>>(text) {
         return legacy
             .into_iter()
             .map(|(k, ts)| {

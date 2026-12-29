@@ -292,7 +292,7 @@ fn plan(
             continue;
         }
         let Some(item) = account::open_item(key, listed)
-            .and_then(|plain| serde_json::from_slice::<Item>(&plain).ok())
+            .and_then(|plain| sikemux_base::json::from_slice::<Item>(&plain).ok())
         else {
             eprintln!(
                 "sikemux core: item {} in the account's vault does not open",

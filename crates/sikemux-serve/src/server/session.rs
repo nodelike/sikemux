@@ -468,13 +468,16 @@ impl PendingStart {
         if let Some(agent) = self.session.agent.as_ref() {
             agent::publish_start(core, agent);
         }
-        tokio::spawn(write_input(Arc::downgrade(&self.session), self.input_jobs));
-        tokio::spawn(pump_frames(
+        sikemux_base::runtime::spawn_task(write_input(
+            Arc::downgrade(&self.session),
+            self.input_jobs,
+        ));
+        sikemux_base::runtime::spawn_task(pump_frames(
             core.clone(),
             Arc::downgrade(&self.session),
             self.session.frames.clone(),
         ));
-        tokio::spawn(read_output(core.clone(), self.session));
+        sikemux_base::runtime::spawn_task(read_output(core.clone(), self.session));
         (core.above().ports_changed)(core);
     }
 }
@@ -486,21 +489,21 @@ pub fn start_adopted(
     session: Arc<Session>,
     input_jobs: mpsc::UnboundedReceiver<InputJob>,
 ) {
-    tokio::spawn(write_input(Arc::downgrade(&session), input_jobs));
-    tokio::spawn(pump_frames(
+    sikemux_base::runtime::spawn_task(write_input(Arc::downgrade(&session), input_jobs));
+    sikemux_base::runtime::spawn_task(pump_frames(
         core.clone(),
         Arc::downgrade(&session),
         session.frames.clone(),
     ));
     if !session.exit_reported() {
-        tokio::spawn(read_output(core.clone(), session));
+        sikemux_base::runtime::spawn_task(read_output(core.clone(), session));
     }
 }
 
 /// Starts the readers a failed hand-over stopped.
 pub fn thaw(core: &Arc<Core>, session: Arc<Session>) {
     if session.reader_frozen.swap(false, Ordering::AcqRel) {
-        tokio::spawn(read_output(core.clone(), session));
+        sikemux_base::runtime::spawn_task(read_output(core.clone(), session));
     }
 }
 
@@ -935,7 +938,7 @@ fn broadcast_output(core: &Arc<Core>, session: &Session, bytes: &[u8]) {
     reply_to_program(session, replies);
     if retitled && !session.title_pending.swap(true, Ordering::AcqRel) {
         let (core, id) = (core.clone(), session.id);
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             tokio::time::sleep(TITLE_GAP).await;
             let Some(session) = core.session(id) else {
                 return;
@@ -970,7 +973,7 @@ fn look_at_command(core: &Arc<Core>, session: &Session) {
         return;
     }
     let (core, id) = (core.clone(), session.id);
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let mut left = looks;
         while let Some(wait) = COMMAND_LOOKS.get(looks - left) {
             tokio::time::sleep(*wait).await;
@@ -1011,7 +1014,7 @@ pub async fn stop_command(core: &Arc<Core>, params: SessionParams) -> CoreResult
     };
     queue_input(&session, vec![0x03], Typist::Other, Box::new(|_| ()));
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         for force in [false, true] {
             tokio::time::sleep(STOP_GRACE).await;
             let Some(session) = core.session(id) else {
@@ -1139,7 +1142,7 @@ pub fn type_when_ready(session: &Arc<Session>, draft: String, typist: Typist) {
         START_WAIT
     };
     let session = Arc::downgrade(session);
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         tokio::time::sleep(wait).await;
         if let Some(session) = session.upgrade() {
             type_waiting(&session, &session.screen.locked());

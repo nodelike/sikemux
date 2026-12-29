@@ -67,7 +67,9 @@ pub(crate) fn heard(core: &Arc<Core>, events: &[AccountEvent]) {
         }
         if !disk_evict.is_empty() {
             if let Some(dir) = core.config().attachment_dir.clone() {
-                tokio::task::spawn_blocking(move || remove_cached_files(&dir, &disk_evict));
+                sikemux_base::runtime::spawn_blocking(move || {
+                    remove_cached_files(&dir, &disk_evict)
+                });
             }
         }
     }
@@ -87,7 +89,7 @@ pub(crate) fn heard(core: &Arc<Core>, events: &[AccountEvent]) {
         return;
     }
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         for id in ids {
             match item(&core, &id).await {
                 Ok(item) => deliver(&core, item).await,
@@ -101,7 +103,7 @@ pub(crate) fn heard(core: &Arc<Core>, events: &[AccountEvent]) {
 /// connection is up again.
 pub(crate) fn catch_up(core: &Arc<Core>) {
     let core = core.clone();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let mut cursor = None;
         loop {
             let list = match page(&core, StashTaken::False, cursor.as_deref()).await {

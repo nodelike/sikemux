@@ -961,9 +961,10 @@ fn inspect_child_repos_for_publish(
 /// The repositories of a local project in the shape the organization's server takes them.
 pub(crate) async fn repos_for_server(project: &ProjectInfo) -> Vec<Value> {
     let repos = project.repos.clone();
-    let resolved = tokio::task::spawn_blocking(move || inspect_local_repos_for_publish(repos))
-        .await
-        .unwrap_or_default();
+    let resolved =
+        sikemux_base::runtime::spawn_blocking(move || inspect_local_repos_for_publish(repos))
+            .await
+            .unwrap_or_default();
     build_publish_org_repos_payload(&[], &resolved)
 }
 
@@ -1652,7 +1653,7 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
         .collect();
     let path_scope =
         SpacePathScope::build(core, &space, &all_projects, &projects, &adoptable_projects);
-    let discovered_by_project = tokio::task::spawn_blocking(move || {
+    let discovered_by_project = sikemux_base::runtime::spawn_blocking(move || {
         discover_child_repos_sync(discovery_inputs, path_scope)
     })
     .await
@@ -3648,7 +3649,7 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                                 &adoptable,
                             );
                             let project_id_key = project.id.clone();
-                            let discovered_all = tokio::task::spawn_blocking(move || {
+                            let discovered_all = sikemux_base::runtime::spawn_blocking(move || {
                                 discover_child_repos_sync(vec![discovery_input], discovery_scope)
                                     .remove(&project_id_key)
                                     .unwrap_or_default()
@@ -5332,7 +5333,7 @@ async fn publish_project(
     let local_id_for_discovery = local.id.clone();
 
     let (resolved_local_repos, attachable_children, resolved_child_repos) =
-        tokio::task::spawn_blocking(move || {
+        sikemux_base::runtime::spawn_blocking(move || {
             let resolved_local = inspect_local_repos_for_publish(local_repos_snapshot);
             let attachable: Vec<DiscoveredChildRepo> =
                 if let (Some(input), Some(scope)) = (discovery_input, path_scope) {
@@ -5416,9 +5417,11 @@ async fn publish_project(
         .map(|p| p.repos)
         .unwrap_or_default();
     let post_attach_resolved = if auto_attached_child_repos > 0 {
-        tokio::task::spawn_blocking(move || inspect_local_repos_for_publish(post_attach_repos))
-            .await
-            .unwrap_or(resolved_local_repos)
+        sikemux_base::runtime::spawn_blocking(move || {
+            inspect_local_repos_for_publish(post_attach_repos)
+        })
+        .await
+        .unwrap_or(resolved_local_repos)
     } else {
         resolved_local_repos
     };

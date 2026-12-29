@@ -358,7 +358,13 @@ pub fn settle(core: &Arc<Core>) {
         let command = match project_check(&project) {
             Ok(ProjectCheck::Command(command)) => command,
             Ok(ProjectCheck::Ci { ci }) => {
-                tokio::spawn(wait_for_ci(core.clone(), project, dir, commits, ci));
+                sikemux_base::runtime::spawn_task(wait_for_ci(
+                    core.clone(),
+                    project,
+                    dir,
+                    commits,
+                    ci,
+                ));
                 continue;
             }
             Err(_) => {
@@ -370,14 +376,14 @@ pub fn settle(core: &Arc<Core>) {
             state.running.remove(&project);
             continue;
         }
-        tokio::spawn(run_batch(core.clone(), project, dir, commits, command));
+        sikemux_base::runtime::spawn_task(run_batch(core.clone(), project, dir, commits, command));
     }
     let notes = std::mem::take(&mut state.notes);
     let publish = std::mem::take(&mut state.publish);
     drop(guard);
     for (to, text) in notes {
         let core = core.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             if let Err(error) = (core.repo_above().messages_from_sikemux)(&core, to, text).await {
                 eprintln!("sikemux core: a note about a check did not reach its agent: {error}");
             }
@@ -1103,7 +1109,7 @@ fn record_check_receipt(
         ])
         .ok()
         .filter(|out| out.status.success())
-        .and_then(|out| serde_json::from_slice(&out.stdout).ok())
+        .and_then(|out| sikemux_base::json::from_slice(&out.stdout).ok())
         .and_then(|value| crate::tasks::config::validate(&value).ok())
         .map(|(config, _)| crate::tasks::config::WorkspaceChecks {
             high_risk_paths: config.high_risk_paths,
@@ -1118,7 +1124,7 @@ fn record_check_receipt(
         ])
         .ok()
         .filter(|out| out.status.success())
-        .and_then(|out| serde_json::from_slice(&out.stdout).ok())
+        .and_then(|out| sikemux_base::json::from_slice(&out.stdout).ok())
         .and_then(|value| crate::tasks::config::parse_workspace_checks_value(&value))
     {
         if checks.high_risk_paths.is_some() {

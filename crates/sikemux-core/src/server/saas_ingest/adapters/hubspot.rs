@@ -126,10 +126,10 @@ fn parse_hubspot_cursors(raw: Option<&str>) -> HubSpotCursorState {
     let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return HubSpotCursorState::default();
     };
-    if let Ok(state) = serde_json::from_str::<HubSpotCursorState>(text) {
+    if let Ok(state) = sikemux_base::json::from_str::<HubSpotCursorState>(text) {
         return state;
     }
-    if let Ok(map) = serde_json::from_str::<BTreeMap<String, HubSpotResourceCursor>>(text) {
+    if let Ok(map) = sikemux_base::json::from_str::<BTreeMap<String, HubSpotResourceCursor>>(text) {
         return HubSpotCursorState {
             start_resource_idx: 0,
             resources: map,

@@ -295,7 +295,9 @@ async fn model_list(
         status if !status.is_success() => return Err(Unlisted::Answered(status)),
         _ => {}
     }
-    let list: ModelList = response.json().await.map_err(|_| Unlisted::NotAList)?;
+    let list: ModelList = sikemux_base::json::response_json(response)
+        .await
+        .map_err(|_| Unlisted::NotAList)?;
     let unprefixed = |id: String| match id.strip_prefix("models/") {
         Some(name) => name.to_owned(),
         None => id,
@@ -479,7 +481,7 @@ pub async fn routes(core: &Arc<Core>, params: RoutesParams) -> CoreResult<Vec<Mo
         })
         .map(|provider| {
             let core = core.clone();
-            tokio::spawn(async move {
+            sikemux_base::runtime::spawn_task_value(async move {
                 match provider.models.clone() {
                     Some(models) => (provider, models),
                     None => {
@@ -580,7 +582,7 @@ pub async fn connect(core: &Arc<Core>, params: ConnectParams) -> CoreResult<()> 
 
 /// The key itself, read from 1Password when what was entered is an `op://` reference.
 pub async fn resolved(entered: String) -> CoreResult<String> {
-    tokio::task::spawn_blocking(move || sikemux_keychain::reference::resolve(&entered))
+    sikemux_base::runtime::spawn_blocking(move || sikemux_keychain::reference::resolve(&entered))
         .await
         .map_err(|error| CoreError::from(error.to_string()))?
         .map_err(CoreError::from)

@@ -289,7 +289,7 @@ fn read_manifest(folder: &Path) -> Result<Manifest, String> {
 }
 
 fn parse_manifest(text: &str) -> Result<Manifest, String> {
-    let mut manifest: Manifest = serde_json::from_str(text)
+    let mut manifest: Manifest = sikemux_base::json::from_str(text)
         .map_err(|error| format!("its {MANIFEST} does not read: {error}"))?;
     manifest.name = manifest.name.trim().chars().take(MAX_NAME_CHARS).collect();
     if manifest.name.is_empty() {
@@ -451,7 +451,7 @@ pub(super) async fn list(core: &Arc<Core>) -> CoreResult<ModList> {
         let examples = EXAMPLES
             .iter()
             .filter_map(|(id, manifest, _)| {
-                let manifest: Manifest = serde_json::from_str(manifest).ok()?;
+                let manifest: Manifest = sikemux_base::json::from_str(manifest).ok()?;
                 Some(ModExample {
                     id: (*id).to_owned(),
                     name: manifest.name,
@@ -755,8 +755,8 @@ pub(crate) fn watch(core: &Arc<Core>) -> Option<tokio::task::JoinHandle<()>> {
     let folder = core.mods().folder.clone()?;
     let hub = core.watch_hub().clone();
     let core = Arc::downgrade(core);
-    Some(tokio::spawn(async move {
-        let Ok(real) = tokio::task::spawn_blocking({
+    Some(sikemux_base::runtime::spawn_task(async move {
+        let Ok(real) = sikemux_base::runtime::spawn_blocking({
             let folder = folder.clone();
             move || resolved(&folder)
         })
@@ -783,7 +783,7 @@ pub(crate) fn watch(core: &Arc<Core>) -> Option<tokio::task::JoinHandle<()>> {
                           current: Option<(PathBuf, RecursiveMode)>| {
             let watcher = Arc::clone(watcher);
             let folder = folder.to_path_buf();
-            tokio::task::spawn_blocking(move || {
+            sikemux_base::runtime::spawn_blocking(move || {
                 let target = watch_target(&folder);
                 if current.as_ref() == Some(&target) {
                     return current;
@@ -821,7 +821,9 @@ pub(crate) fn watch(core: &Arc<Core>) -> Option<tokio::task::JoinHandle<()>> {
 impl super::part::Part for Mods {
     fn start(&self, core: &Arc<Core>) -> Vec<tokio::task::JoinHandle<()>> {
         self.data.attach(core);
-        let mut tasks = vec![tokio::spawn(sync::run(Arc::downgrade(core)))];
+        let mut tasks = vec![sikemux_base::runtime::spawn_task(sync::run(
+            Arc::downgrade(core),
+        ))];
         if let Some(watcher) = watch(core) {
             tasks.push(watcher);
         }

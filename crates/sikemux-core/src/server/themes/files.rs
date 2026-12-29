@@ -119,7 +119,8 @@ fn write(theme: &Theme) -> Result<(), String> {
     if let Some(fields) = fields.as_object_mut() {
         fields.remove("id");
     }
-    let text = serde_json::to_string_pretty(&fields).map_err(|error| error.to_string())? + "\n";
+    let text =
+        sikemux_base::json::to_string_pretty(&fields).map_err(|error| error.to_string())? + "\n";
     let unfinished = folder.join(format!(".{}.json.part", theme.id));
     std::fs::write(&unfinished, text).map_err(|error| error.to_string())?;
     std::fs::rename(&unfinished, file(&folder, &theme.id)).map_err(|error| error.to_string())

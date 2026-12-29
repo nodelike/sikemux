@@ -279,7 +279,7 @@ impl BrainSnapshot {
         let mut raw = Vec::new();
         dec.read_to_end(&mut raw)
             .map_err(|e| format!("decompress brain: {e}"))?;
-        serde_json::from_slice(&raw).map_err(|e| format!("decode brain json: {e}"))
+        sikemux_base::json::from_slice(&raw).map_err(|e| format!("decode brain json: {e}"))
     }
 }
 
@@ -445,7 +445,8 @@ pub fn hydrate_brain(data_dir: &Path, snapshot: &BrainSnapshot) -> Result<Hydrat
 }
 
 fn write_json_atomic(path: &Path, value: &Value) -> Result<(), String> {
-    let bytes = serde_json::to_vec_pretty(value).map_err(|e| format!("serialize json: {e}"))?;
+    let bytes =
+        sikemux_base::json::to_vec_pretty(value).map_err(|e| format!("serialize json: {e}"))?;
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     std::fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
@@ -861,8 +862,9 @@ fn hydrate_memory_sqlite(
 
     for entry in &mem.entries {
         if entry.kind == crate::server::memory::research::TOPIC_CARD_KIND {
-            if let Ok(card) =
-                serde_json::from_str::<crate::server::memory::research::TopicCard>(&entry.body)
+            if let Ok(card) = sikemux_base::json::from_str::<
+                crate::server::memory::research::TopicCard,
+            >(&entry.body)
             {
                 let (merged, changed) =
                     crate::server::memory::research::upsert_merged_topic_card_conn(&tx, &card)?;

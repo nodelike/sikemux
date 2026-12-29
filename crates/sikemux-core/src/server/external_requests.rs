@@ -655,7 +655,8 @@ pub(crate) fn process_callback(
     watch: &ExternalRequestWatch,
     delivery: &HookDelivery,
 ) -> CallbackOutcome {
-    let Some(parsed) = serde_json::from_slice::<CallbackPayload>(&delivery.body).ok() else {
+    let Some(parsed) = sikemux_base::json::from_slice::<CallbackPayload>(&delivery.body).ok()
+    else {
         return CallbackOutcome {
             prompt: String::new(),
             terminal: false,

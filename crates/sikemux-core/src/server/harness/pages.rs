@@ -76,7 +76,7 @@ pub(crate) fn turn_ended(core: &Core, agent_id: &str) {
         return;
     };
     let agent = agent_id.to_owned();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         verify_turn_artifact_links(&core, &agent).await;
     });
 }

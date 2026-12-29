@@ -190,7 +190,7 @@ async fn read_message<T: for<'de> Deserialize<'de>>(recv: &mut RecvStream) -> st
     if frame.kind != FrameKind::Control {
         return Err(std::io::Error::other("unexpected frame"));
     }
-    Ok(serde_json::from_slice(&frame.payload)?)
+    Ok(sikemux_base::json::from_slice(&frame.payload)?)
 }
 
 async fn write_body_stalled(

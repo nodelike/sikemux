@@ -10,7 +10,7 @@ pub mod goals;
 pub mod presence;
 impl crate::server::part::Part for Notifier {
     fn start(&self, core: &Arc<Core>) -> Vec<tokio::task::JoinHandle<()>> {
-        vec![tokio::spawn(run(core.clone()))]
+        vec![sikemux_base::runtime::spawn_task(run(core.clone()))]
     }
 }
 
@@ -274,7 +274,10 @@ impl Notifier {
 pub async fn run(core: Arc<Core>) {
     let (signals, mut received) = mpsc::unbounded_channel();
     *core.notify().signals.locked() = Some(signals);
-    let _ = tokio::task::spawn_blocking(super::host::name).await;
+    let _ = sikemux_base::runtime::spawn_blocking_detached(|| {
+        let _ = super::host::name();
+    })
+    .await;
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut inbox_due: Option<tokio::time::Instant> = None;
@@ -326,7 +329,7 @@ async fn when(due: Option<tokio::time::Instant>) {
 /// so it runs off the threads that serve connections.
 async fn away_now(core: &Core) -> bool {
     let presence = core.notify().presence();
-    tokio::task::spawn_blocking(move || presence.away())
+    sikemux_base::runtime::spawn_blocking(move || presence.away())
         .await
         .ok()
         .flatten()

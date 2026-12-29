@@ -137,7 +137,7 @@ fn fd_limit() -> (Option<u64>, Option<u64>) {
 }
 
 fn snapshot_text(bench: &Workbench) -> String {
-    serde_json::to_string_pretty(&snapshot(bench)).unwrap_or_default()
+    sikemux_base::json::to_string_pretty(&snapshot(bench)).unwrap_or_default()
 }
 
 pub fn render(
@@ -328,7 +328,7 @@ pub fn render(
                 .overflow_y_scroll()
                 .child(signals)
                 .children(diagnostics.explain.as_ref().map(|explain| {
-                    mono_block(serde_json::to_string_pretty(explain).unwrap_or_default(), t.warn)
+                    mono_block(sikemux_base::json::to_string_pretty(explain).unwrap_or_default(), t.warn)
                         .border_b(crate::theme::border())
                         .border_color(t.border)
                 }))

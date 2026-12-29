@@ -229,7 +229,7 @@ pub(crate) fn show_terminals(core: &Arc<Core>, agent_ids: &[String]) {
             continue;
         }
         let (core, agent_id) = (core.clone(), agent_id.clone());
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             let size = super::spare::opening_size(&core);
             if let Err(error) = start_terminal(&core, &agent_id, size, None).await {
                 eprintln!("sikemux core: {agent_id}'s terminal did not start again: {error}");
@@ -722,7 +722,7 @@ async fn place(core: &Arc<Core>, chosen: &mut Launch) -> Option<Value> {
     let placed = if book.smart {
         let freshening = super::agent_accounts::freshen(core.clone(), book.clone(), kind.clone());
         match chosen.waits_for_person {
-            true => drop(tokio::spawn(freshening)),
+            true => drop(sikemux_base::runtime::spawn_task(freshening)),
             false => freshening.await,
         }
         super::agent_accounts::placement(&book, &kind, &chat, |_| true).or_else(|| {
@@ -1053,7 +1053,7 @@ pub(crate) fn start_chat(
     choice: ChatChoice,
 ) {
     let (core, client) = (core.clone(), client.clone());
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let result = start_new(&core, Some(&client), choice).await;
         client.answer::<ask::StartChat>(request_id, result);
     });

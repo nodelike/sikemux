@@ -476,7 +476,7 @@ fn call_async_inner(
             Err(error) => return done(Err(error)),
         };
         let answer = json
-            .and_then(|json| serde_json::from_str::<String>(&json).ok())
+            .and_then(|json| sikemux_base::json::from_str::<String>(&json).ok())
             .unwrap_or_default();
         done(match answer.split_at_checked(1) {
             Some(("o", text)) => Ok(text.to_owned()),

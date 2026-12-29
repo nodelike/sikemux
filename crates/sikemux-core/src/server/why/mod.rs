@@ -782,7 +782,7 @@ pub(crate) fn turn_ended(core: &Core, agent: &str) {
         return;
     };
     let agent = agent.to_owned();
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let sourcing = core.clone();
         let _ = blocking(move || {
             source(&sourcing, &agent, asked_at);

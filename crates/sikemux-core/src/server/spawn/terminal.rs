@@ -242,7 +242,7 @@ pub(super) async fn spawn_terminal(
         opening.name.clone(),
         opening.lead_id.clone(),
     );
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         tokio::time::sleep(TERMINAL_READY_WAIT).await;
         if messages::is_waiting(&watcher, &agent_id, messages::TASK)
             && watcher.agent_session(&agent_id).is_some()

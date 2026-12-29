@@ -568,7 +568,7 @@ pub fn resume(core: &Arc<Core>) {
         return;
     };
     let Some(saved) = sikemux_process::files::read_or_set_aside(&path, |bytes| {
-        serde_json::from_slice::<Vec<Saved>>(bytes)
+        sikemux_base::json::from_slice::<Vec<Saved>>(bytes)
     }) else {
         return;
     };
@@ -672,7 +672,7 @@ fn tell_lead(core: &Arc<Core>, agent: &str, text: String, calm: bool) {
 /// dropped when it is asleep or has other messages waiting.
 fn tell(core: &Arc<Core>, agent: &str, text: String) {
     let (core, agent) = (core.clone(), agent.to_owned());
-    tokio::spawn(async move {
+    sikemux_base::runtime::spawn_task(async move {
         let told =
             (core.repo_above().messages_work_from_sikemux)(&core, agent, text, "about its land");
         if let Err(error) = told.await {
@@ -2012,7 +2012,7 @@ fn land_queue_policy(repo: &Path, rev: &str) -> LandQueuePolicy {
         ],
     )
     .ok()
-    .and_then(|source| serde_json::from_str(&source).ok())
+    .and_then(|source| sikemux_base::json::from_str(&source).ok())
     .and_then(|value| crate::tasks::config::validate(&value).ok())
     .map(|(config, _)| config);
     let mut policy = match config {
@@ -2035,7 +2035,7 @@ fn land_queue_policy(repo: &Path, rev: &str) -> LandQueuePolicy {
         ],
     )
     .ok()
-    .and_then(|source| serde_json::from_str(&source).ok())
+    .and_then(|source| sikemux_base::json::from_str(&source).ok())
     .and_then(|value| crate::tasks::config::parse_workspace_checks_value(&value))
     {
         if checks.high_risk_paths.is_some() {
@@ -2065,7 +2065,7 @@ fn workspace_checks_at(repo: &Path, rev: &str) -> crate::tasks::config::Workspac
         ],
     )
     .ok()
-    .and_then(|source| serde_json::from_str(&source).ok())
+    .and_then(|source| sikemux_base::json::from_str(&source).ok())
     .and_then(|value| crate::tasks::config::validate(&value).ok())
     .map(|(config, _)| crate::tasks::config::WorkspaceChecks {
         high_risk_paths: config.high_risk_paths,
@@ -2081,7 +2081,7 @@ fn workspace_checks_at(repo: &Path, rev: &str) -> crate::tasks::config::Workspac
         ],
     )
     .ok()
-    .and_then(|source| serde_json::from_str(&source).ok())
+    .and_then(|source| sikemux_base::json::from_str(&source).ok())
     .and_then(|value| crate::tasks::config::parse_workspace_checks_value(&value))
     {
         if checks.high_risk_paths.is_some() {
@@ -2179,7 +2179,7 @@ fn land_checks_due(repo: &Path, from: &str, to: &str) -> Vec<(LandCheck, Vec<Str
     ) else {
         return Vec::new();
     };
-    let Ok(config) = serde_json::from_str(&source)
+    let Ok(config) = sikemux_base::json::from_str(&source)
         .map_err(|_| ())
         .and_then(|value| crate::tasks::config::validate(&value).map_err(|_| ()))
         .map(|(config, _)| config)

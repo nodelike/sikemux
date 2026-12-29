@@ -354,7 +354,7 @@ pub(super) async fn run(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
     let req_owned = request.clone();
     let main_handle = tokio::runtime::Handle::current();
 
-    tokio::task::spawn_blocking(move || {
+    sikemux_base::runtime::spawn_blocking(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

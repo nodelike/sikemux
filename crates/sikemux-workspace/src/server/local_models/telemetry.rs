@@ -114,7 +114,7 @@ struct OllamaPsModel {
 }
 
 pub fn parse_ollama_ps(bytes: &[u8]) -> Option<LocalTelemetrySnapshot> {
-    let parsed: OllamaPsResponse = serde_json::from_slice(bytes).ok()?;
+    let parsed: OllamaPsResponse = sikemux_base::json::from_slice(bytes).ok()?;
     let loaded_models = parsed
         .models
         .into_iter()
@@ -155,7 +155,7 @@ pub fn parse_llama_slots(
     bytes: &[u8],
     fallback_model: Option<&str>,
 ) -> Option<LocalTelemetrySnapshot> {
-    let slots: Vec<LlamaSlot> = serde_json::from_slice(bytes).ok()?;
+    let slots: Vec<LlamaSlot> = sikemux_base::json::from_slice(bytes).ok()?;
     if slots.is_empty() {
         return Some(LocalTelemetrySnapshot {
             ready: true,
@@ -211,7 +211,7 @@ struct LmStudioModel {
 }
 
 pub fn parse_lmstudio_models(bytes: &[u8]) -> Option<LocalTelemetrySnapshot> {
-    let parsed: LmStudioModelsResponse = serde_json::from_slice(bytes).ok()?;
+    let parsed: LmStudioModelsResponse = sikemux_base::json::from_slice(bytes).ok()?;
     let loaded_models = parsed
         .data
         .into_iter()
@@ -239,7 +239,7 @@ pub fn parse_lmstudio_models(bytes: &[u8]) -> Option<LocalTelemetrySnapshot> {
 }
 
 pub fn parse_status_json(bytes: &[u8]) -> Option<LocalTelemetrySnapshot> {
-    serde_json::from_slice(bytes).ok()
+    sikemux_base::json::from_slice(bytes).ok()
 }
 
 #[cfg(test)]

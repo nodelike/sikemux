@@ -399,8 +399,7 @@ pub async fn fetch_auth_config_with_client(
     if !response.status().is_success() {
         return Err(crate::refusal(response).await);
     }
-    response
-        .json::<AuthConfig>()
+    sikemux_base::json::response_json::<AuthConfig>(response)
         .await
         .map_err(|error| format!("The server returned an unreadable auth config: {error}"))
 }

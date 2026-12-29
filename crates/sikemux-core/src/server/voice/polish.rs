@@ -426,7 +426,7 @@ async fn transcribe_local_parakeet(
     let sample_rate_hz = session.sample_rate_hz;
     let channels = session.channels;
     let encoding = session.encoding;
-    tokio::task::spawn_blocking(move || {
+    sikemux_base::runtime::spawn_blocking(move || {
         runner.transcribe_audio_bytes(
             data_dir.as_deref(),
             &audio_bytes,

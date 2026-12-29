@@ -240,7 +240,11 @@ pub(crate) fn connect_on(core: &Arc<Core>, server: Arc<ServerContext>) {
     link.running = true;
     link.again = false;
     let url = socket_url(&base, "/v1/hooks/live");
-    link.task = Some(tokio::spawn(run(Arc::downgrade(core), server, url)));
+    link.task = Some(sikemux_base::runtime::spawn_task(run(
+        Arc::downgrade(core),
+        server,
+        url,
+    )));
 }
 
 /// Tears down any active `/v1/hooks/live` socket for `server_id`.
@@ -348,7 +352,7 @@ fn delivery(core: &Core, received: Received) -> Result<HookDelivery, DeliveryErr
         let plain = open_hook_payload(&sealed, &keypair, &ctx).ok_or_else(|| {
             DeliveryError::Drop("failed to unseal its edge-encrypted payload".into())
         })?;
-        let parsed: SealedHookPayload = serde_json::from_slice(&plain)
+        let parsed: SealedHookPayload = sikemux_base::json::from_slice(&plain)
             .map_err(|_| DeliveryError::Drop("its unsealed payload is not valid JSON".into()))?;
         (
             hook_method_name(parsed.method)?,

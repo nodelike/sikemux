@@ -399,7 +399,7 @@ pub(crate) async fn serve(core: &Arc<Core>, agent_id: &str) -> Result<String, St
     let dir = checkout(core, agent_id).ok_or("The agent has no checkout to serve")?;
     let looked = {
         let (core, dir) = (core.clone(), dir.clone());
-        tokio::task::spawn_blocking(move || (served_at(&core, &dir), serving_task(&dir)))
+        sikemux_base::runtime::spawn_blocking(move || (served_at(&core, &dir), serving_task(&dir)))
             .await
             .map_err(|error| error.to_string())?
     };
@@ -427,7 +427,7 @@ pub(crate) async fn serve(core: &Arc<Core>, agent_id: &str) -> Result<String, St
         }
         let found = {
             let (core, dir) = (core.clone(), dir.clone());
-            tokio::task::spawn_blocking(move || served_at(&core, &dir))
+            sikemux_base::runtime::spawn_blocking(move || served_at(&core, &dir))
                 .await
                 .map_err(|error| error.to_string())?
         };

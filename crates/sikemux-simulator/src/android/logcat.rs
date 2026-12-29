@@ -350,10 +350,10 @@ impl Logcat {
         let ready_flag = Arc::clone(&ready);
         let ready_notify = Arc::clone(&notify);
         let stderr_slot = Arc::clone(&exit_error);
-        let task = tokio::spawn(async move {
+        let task = sikemux_base::runtime::spawn_task(async move {
             let mut child = child;
             let stderr_task = stderr.map(|mut err| {
-                tokio::spawn(async move {
+                sikemux_base::runtime::spawn_task_value(async move {
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 512];
                     while let Ok(read) = err.read(&mut chunk).await {

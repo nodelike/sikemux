@@ -174,7 +174,7 @@ impl WorkingStateStore {
     fn load_from_disk(&self, key: &str, work_id: u64) -> Option<WorkWorkingState> {
         let path = self.file_for(key, work_id)?;
         let bytes = std::fs::read(&path).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        sikemux_base::json::from_slice(&bytes).ok()
     }
 
     fn write_atomic_fsync(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -538,7 +538,9 @@ impl WorkingStateStore {
                         continue;
                     }
                     if let Ok(bytes) = std::fs::read(&path) {
-                        if let Ok(state) = serde_json::from_slice::<WorkWorkingState>(&bytes) {
+                        if let Ok(state) =
+                            sikemux_base::json::from_slice::<WorkWorkingState>(&bytes)
+                        {
                             by_work.insert(state.work_id, state);
                         }
                     }

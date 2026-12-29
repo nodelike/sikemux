@@ -86,7 +86,7 @@ impl Manifest {
             reason = "tools.json is built into the binary and checked before every release"
         )]
         let built: Built =
-            serde_json::from_str(TOOLS).expect("tools/tools.json is a valid tool manifest");
+            sikemux_base::json::from_str(TOOLS).expect("tools/tools.json is a valid tool manifest");
         Self {
             guide: built.guide,
             guide_text: GUIDE.to_owned(),

@@ -1019,7 +1019,7 @@ impl Backend for Acp {
         }
         if let Some((turn, end)) = adopted.orphaned_turn {
             let ending = driver.clone();
-            tokio::spawn(async move {
+            sikemux_base::runtime::spawn_task(async move {
                 ending.sink.end_turn(turn, end);
             });
         }

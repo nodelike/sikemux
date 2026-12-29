@@ -67,7 +67,7 @@ impl RpcAgent for Session {
                 after,
             } => {
                 let watch_driver = driver.clone();
-                let handle = tokio::spawn(async move {
+                let handle = sikemux_base::runtime::spawn_task(async move {
                     tokio::time::sleep(after).await;
                     let effects = watch_driver
                         .session
@@ -989,7 +989,7 @@ impl Backend for Codex {
             return;
         };
         let driver = self.driver.clone();
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             let thread = driver.session_id();
             let params = json!({
                 "threadId": thread,

@@ -289,13 +289,13 @@ impl Android {
             if let Some(running) = &self.running_override {
                 running.clone()
             } else {
-                tokio::task::spawn_blocking(sdk::running)
+                sikemux_base::runtime::spawn_blocking(sdk::running)
                     .await
                     .unwrap_or_default()
             }
             #[cfg(not(all(test, unix)))]
             {
-                tokio::task::spawn_blocking(sdk::running)
+                sikemux_base::runtime::spawn_blocking(sdk::running)
                     .await
                     .unwrap_or_default()
             }
@@ -305,13 +305,13 @@ impl Android {
             if let Some(avds) = &self.avds_override {
                 avds.clone()
             } else {
-                tokio::task::spawn_blocking(sdk::avds)
+                sikemux_base::runtime::spawn_blocking(sdk::avds)
                     .await
                     .unwrap_or_default()
             }
             #[cfg(not(all(test, unix)))]
             {
-                tokio::task::spawn_blocking(sdk::avds)
+                sikemux_base::runtime::spawn_blocking(sdk::avds)
                     .await
                     .unwrap_or_default()
             }

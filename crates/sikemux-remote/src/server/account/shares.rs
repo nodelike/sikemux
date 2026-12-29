@@ -183,7 +183,7 @@ async fn send_on(
 async fn refused(response: reqwest::Response) -> CoreError {
     let status = response.status();
     let said = response.text().await.unwrap_or_default();
-    if let Ok(parsed) = serde_json::from_str::<ApiError>(&said) {
+    if let Ok(parsed) = sikemux_base::json::from_str::<ApiError>(&said) {
         return parsed.error.message.into();
     }
     format!("the accounts server answered {status}: {said}").into()

@@ -13,7 +13,7 @@ pub fn composing(core: &Arc<Core>, agent_id: &str) {
         chat.start_agent();
     } else if stopped(core, agent_id) {
         let (core, agent_id) = (core.clone(), agent_id.to_owned());
-        tokio::spawn(async move {
+        sikemux_base::runtime::spawn_task(async move {
             match wake_shown(&core, &agent_id).await {
                 Ok(chat) => chat.start_agent(),
                 Err(error) => eprintln!(
@@ -42,9 +42,10 @@ pub async fn unshelve(core: &Arc<Core>, agent_id: &str, session: Option<&str>) {
         agent_id.to_owned(),
         session.map(str::to_owned),
     );
-    let taken =
-        tokio::task::spawn_blocking(move || reading.chats().unshelve(&agent, session.as_deref()))
-            .await;
+    let taken = sikemux_base::runtime::spawn_blocking(move || {
+        reading.chats().unshelve(&agent, session.as_deref())
+    })
+    .await;
     if let Ok(Some(feed)) = taken {
         core.chats().know_agents(core, agent_id, &feed);
         if let Some(agent) = core.workspaces().agent(agent_id) {
@@ -76,7 +77,7 @@ pub async fn attach(
                     draft: core.drafts().chat_draft(agent_id),
                 };
                 let client = client.clone();
-                if tokio::task::spawn_blocking(move || {
+                if sikemux_base::runtime::spawn_blocking(move || {
                     feed.attach(&client, request_id, standing, since);
                 })
                 .await
@@ -129,7 +130,7 @@ pub async fn attach(
     };
     let feed = chat.feed.clone();
     let client_conn = client.clone();
-    if tokio::task::spawn_blocking(move || {
+    if sikemux_base::runtime::spawn_blocking(move || {
         feed.attach(&client_conn, request_id, standing, since);
     })
     .await
@@ -507,7 +508,10 @@ async fn tell_sleeping(core: &Arc<Core>, agent_id: &str, before: Option<&str>, t
             }
         }
     }
-    let _ = tokio::task::spawn_blocking(move || feed.rest()).await;
+    let _ = sikemux_base::runtime::spawn_blocking_detached(move || {
+        feed.rest();
+    })
+    .await;
 }
 
 const MOVE_ANSWERED_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);

@@ -101,7 +101,9 @@ pub(super) fn start_at_login(home: &Home, remote_on: Option<bool>) {
     let (Some(enabled), Some(launch)) = (remote_on, home.launch.clone()) else {
         return;
     };
-    tokio::task::spawn_blocking(move || login_item::sync(IDENTIFIER, Some(&launch), enabled));
+    sikemux_base::runtime::spawn_blocking(move || {
+        login_item::sync(IDENTIFIER, Some(&launch), enabled)
+    });
 }
 
 pub fn utc_offset_minutes() -> i32 {

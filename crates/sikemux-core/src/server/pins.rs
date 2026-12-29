@@ -246,7 +246,7 @@ fn read_all(folder: &Path) -> Vec<Pin> {
             sikemux_process::files::read_or_set_aside(&entry.path(), |bytes| {
                 Ok::<_, std::convert::Infallible>(
                     (bytes.split(|byte| *byte == b'\n'))
-                        .filter_map(|line| serde_json::from_slice::<Pin>(line).ok())
+                        .filter_map(|line| sikemux_base::json::from_slice::<Pin>(line).ok())
                         .collect::<Vec<_>>(),
                 )
             })
@@ -773,7 +773,7 @@ fn decide_after(core: &Core, agent_id: &str) {
         return;
     };
     let agent_id = agent_id.to_owned();
-    tokio::task::spawn_blocking(move || {
+    sikemux_base::runtime::spawn_blocking(move || {
         let served = super::pictures::checkout(&core, &agent_id)
             .and_then(|dir| super::pictures::served_at(&core, &dir))
             .and_then(|url| url::Url::parse(&url).ok())

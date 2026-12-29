@@ -1671,7 +1671,7 @@ fn unpack_page_from_path(
     reader
         .read_exact(&mut meta_bytes)
         .map_err(|error| error.to_string())?;
-    let meta: PageMeta = serde_json::from_slice(&meta_bytes)
+    let meta: PageMeta = sikemux_base::json::from_slice(&meta_bytes)
         .map_err(|error| format!("bad page metadata: {error}"))?;
     if !crate::pages::is_page_id(&meta.id) {
         return Err("page bundle carries an invalid page id".into());

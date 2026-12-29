@@ -133,7 +133,8 @@ impl Session {
         if frame.len() as u64 > MAX_CLI_RESPONSE_BYTES {
             return Err("Sikemux sent an oversized CLI response".into());
         }
-        serde_json::from_slice(&frame).map_err(|_| "Sikemux sent an invalid CLI response".into())
+        sikemux_base::json::from_slice(&frame)
+            .map_err(|_| "Sikemux sent an invalid CLI response".into())
     }
 }
 
