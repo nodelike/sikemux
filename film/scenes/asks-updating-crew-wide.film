@@ -1,0 +1,21 @@
+# One ask above the composer while another agent updates it, in a wide window.
+stage 1760 900
+window 1760 900
+prefer themeId aura-noir
+prefer starAsked true
+replies asks-updating-crew.json
+project storefront shop
+patch asks-updating.diff
+chat Mira
+title "Order emails"
+chat Cleo
+title "Import the prices"
+say "Ask me when prices import."
+settle 6
+front Cleo
+move 500,300 0.3
+settle 2
+snap asks-updating-crew-wide-one-waits
+say "Have Mira add the slow hours."
+settle 6
+snap asks-updating-crew-wide-one-updating

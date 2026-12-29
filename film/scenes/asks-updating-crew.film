@@ -1,0 +1,60 @@
+# Asks another agent is updating, then beside ones that wait: above the composer, under the bell and listed.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+replies asks-updating-crew.json
+project storefront shop
+patch asks-updating.diff
+chat Mira
+title "Order emails"
+chat Cleo
+title "Import the prices"
+say "Ask me when prices import."
+settle 6
+front Cleo
+move 500,300 0.3
+settle 2
+snap asks-updating-crew-one-waits
+say "Have Mira add the slow hours."
+settle 6
+snap asks-updating-crew-one-updating
+chat Wren
+title "Cache the product pages"
+say "Put the cache questions to me."
+settle 8
+front Wren
+settle 2
+click 660,663
+settle 1
+click 730,60
+move 500,200 0.3
+settle 2
+snap asks-updating-crew-waits
+click "Asks"
+move 500,200 0.3
+settle 2
+snap asks-updating-crew-bell-waits
+click 500,200
+settle 1
+click 1090,63
+move 500,560 0.3
+settle 2
+snap asks-updating-crew-list-waits
+click 1090,63
+settle 1
+say "Have Mira cover the in-memory store."
+settle 6
+move 500,200 0.3
+settle 1
+snap asks-updating-crew-updating
+click "Asks"
+move 500,200 0.3
+settle 2
+snap asks-updating-crew-bell-updating
+click 500,200
+settle 1
+click 1090,63
+move 500,560 0.3
+settle 2
+snap asks-updating-crew-list-updating

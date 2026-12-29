@@ -1,0 +1,225 @@
+[
+ {
+  "when": "ask me when prices import",
+  "steps": [
+   {
+    "tool": "mcp__sikemux-tools__page_show",
+    "call": "page.show",
+    "input": {
+     "path": "notes/expiry.html",
+     "title": "When the price import runs"
+    },
+    "ms": 300
+   },
+   {
+    "tool": "mcp__sikemux-tools__ask",
+    "call": "agent.ask",
+    "input": {
+     "title": "When the price import runs",
+     "question": "When should the price import run?",
+     "kind": "taste",
+     "page": "$page",
+     "blocked": false,
+     "pick": "At night",
+     "choices": [
+      {
+       "label": "At night",
+       "detail": "Nobody shops while it runs."
+      },
+      {
+       "label": "Every hour",
+       "detail": "Fresh prices, a slower shop."
+      }
+     ]
+    },
+    "ms": 300
+   },
+   {
+    "say": "The ask is up."
+   }
+  ]
+ },
+ {
+  "when": "have mira add the slow hours",
+  "steps": [
+   {
+    "tool": "mcp__sikemux-tools__agent_send",
+    "call": "agent.send",
+    "input": {
+     "to": "Mira",
+     "text": "Add the slow hours to the price import page.",
+     "ask": "$ask"
+    },
+    "ms": 300
+   },
+   {
+    "say": "Mira is on it."
+   }
+  ]
+ },
+ {
+  "when": "put the cache questions to me",
+  "steps": [
+   {
+    "tool": "mcp__sikemux-tools__page_show",
+    "call": "page.show",
+    "input": {
+     "path": "notes/home.html",
+     "title": "Empty projects page"
+    },
+    "ms": 300
+   },
+   {
+    "tool": "mcp__sikemux-tools__ask",
+    "call": "agent.ask",
+    "input": {
+     "title": "Empty projects page",
+     "question": "Which empty projects page should we build?",
+     "kind": "taste",
+     "page": "$page",
+     "blocked": false,
+     "pick": "Guided",
+     "choices": [
+      {
+       "label": "Friendly",
+       "detail": "Warm, but one path only."
+      },
+      {
+       "label": "Guided",
+       "detail": "The first deploy in a click or two."
+      }
+     ]
+    },
+    "ms": 300
+   },
+   {
+    "tool": "mcp__sikemux-tools__page_show",
+    "call": "page.show",
+    "input": {
+     "path": "notes/expiry.html",
+     "title": "Cache expiry"
+    },
+    "ms": 300
+   },
+   {
+    "tool": "mcp__sikemux-tools__ask",
+    "call": "agent.ask",
+    "input": {
+     "title": "Cache expiry",
+     "question": "How long should a cached product page live?",
+     "kind": "taste",
+     "page": "$page",
+     "blocked": false,
+     "pick": "An hour",
+     "choices": [
+      {
+       "label": "An hour",
+       "detail": "A missed price change shows within the hour."
+      },
+      {
+       "label": "A day",
+       "detail": "Fewer renders, older prices."
+      }
+     ]
+    },
+    "ms": 300
+   },
+   {
+    "tool": "mcp__sikemux-tools__page_show",
+    "call": "page.show",
+    "input": {
+     "path": "notes/store.html",
+     "title": "Product page cache: Redis or SQLite, measured on staging"
+    },
+    "ms": 300
+   },
+   {
+    "tool": "mcp__sikemux-tools__ask",
+    "call": "agent.ask",
+    "input": {
+     "title": "Product page cache: Redis or SQLite, measured on staging",
+     "question": "Which store should the product page cache use?",
+     "kind": "taste",
+     "page": "$page",
+     "blocked": false,
+     "pick": "Redis",
+     "choices": [
+      {
+       "label": "Redis",
+       "detail": "41 ms a page, one copy to clear."
+      },
+      {
+       "label": "SQLite",
+       "detail": "212 ms a page, a copy on every app server."
+      }
+     ]
+    },
+    "ms": 300
+   },
+   {
+    "say": "Three asks are up: the store, the expiry and the empty projects page."
+   }
+  ]
+ },
+ {
+  "when": "have mira cover the in-memory store",
+  "steps": [
+   {
+    "tool": "mcp__sikemux-tools__agent_send",
+    "call": "agent.send",
+    "input": {
+     "to": "Mira",
+     "text": "Cover the in-memory store on the cache page.",
+     "ask": "$ask"
+    },
+    "ms": 300
+   },
+   {
+    "tool": "mcp__sikemux-tools__ask",
+    "call": "agent.ask",
+    "input": {
+     "edit": "Cache expiry",
+     "updating": true
+    },
+    "ms": 300
+   },
+   {
+    "tool": "Bash",
+    "input": {
+     "command": "node scripts/bench-cache.mjs --expiry",
+     "description": "Measure misses by expiry"
+    },
+    "ms": 600000,
+    "result": ""
+   }
+  ]
+ },
+ {
+  "when": "slow hours to the price",
+  "steps": [
+   {
+    "tool": "Bash",
+    "input": {
+     "command": "node scripts/slow-hours.mjs",
+     "description": "Count the slow hours"
+    },
+    "ms": 600000,
+    "result": ""
+   }
+  ]
+ },
+ {
+  "when": "in-memory store on the cache",
+  "steps": [
+   {
+    "tool": "Bash",
+    "input": {
+     "command": "node scripts/bench-cache.mjs --memory",
+     "description": "Measure the in-memory store"
+    },
+    "ms": 600000,
+    "result": ""
+   }
+  ]
+ }
+]

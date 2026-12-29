@@ -610,7 +610,7 @@ impl Claude {
                     Some("page.show") => named.page = made("/page/id"),
                     Some("page.list") => named.page = made("/pages/0/id"),
                     Some("agent.spawn") => named.worker = made("/agentId"),
-                    Some("agent.ask") if input["edit"].is_null() => {
+                    Some("agent.ask") if input.get("edit").is_none() => {
                         named.ask = made("/questionId");
                     }
                     _ => {}
