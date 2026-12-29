@@ -2568,3 +2568,221 @@ fn p0_2_signing_in_guard_blocks_handoff_tab_close_and_wait_tools() {
 
     crate::person::release_person_lock(tab_id);
 }
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn page_js_focus_replace_skips_select_contents_on_focused_cross_origin_frame() {
+    let rt = rquickjs::Runtime::new().unwrap();
+    let ctx = rquickjs::Context::full(&rt).unwrap();
+
+    let raw: String = ctx.with(|ctx| {
+        let harness = format!(
+            r##"(() => {{
+                let rangeCalls = 0;
+                let selectNodeCalls = 0;
+                let selectionMutated = 0;
+                let innerSelected = 0;
+
+                const makeSelection = () => ({{
+                    removeAllRanges() {{ selectionMutated += 1; }},
+                    addRange() {{ selectionMutated += 1; }},
+                }});
+                const doc = {{
+                    nodeType: 9,
+                    title: "Checkout",
+                    readyState: "complete",
+                    defaultView: null,
+                    activeElement: null,
+                    addEventListener: () => {{}},
+                    removeEventListener: () => {{}},
+                    querySelectorAll: () => [],
+                    querySelector: () => null,
+                    createTreeWalker: () => ({{ nextNode: () => null }}),
+                    createRange: () => {{
+                        rangeCalls += 1;
+                        return {{
+                            selectNodeContents() {{ selectNodeCalls += 1; }},
+                        }};
+                    }},
+                }};
+                const docEl = {{
+                    tagName: "HTML",
+                    nodeType: 1,
+                    ownerDocument: doc,
+                    getRootNode: () => doc,
+                }};
+                const body = {{
+                    tagName: "BODY",
+                    nodeType: 1,
+                    isContentEditable: false,
+                    ownerDocument: doc,
+                    getRootNode: () => doc,
+                    children: [],
+                }};
+                doc.documentElement = docEl;
+                doc.body = body;
+                doc.defaultView = globalThis;
+
+                const crossOriginIframe = {{
+                    tagName: "IFRAME",
+                    nodeType: 1,
+                    src: "https://www.zuora.com/apps/PublicHostedPageLite.do",
+                    textContent: "Fallback iframe content",
+                    isConnected: true,
+                    ownerDocument: doc,
+                    getRootNode: () => doc,
+                    getAttribute: () => null,
+                    addEventListener: () => {{}},
+                    get contentDocument() {{
+                        throw new Error("SecurityError: blocked a cross-origin frame");
+                    }},
+                }};
+                const crossOriginFrame = {{
+                    tagName: "FRAME",
+                    nodeType: 1,
+                    src: "https://pay.example.com/card",
+                    textContent: "",
+                    isConnected: true,
+                    ownerDocument: doc,
+                    getRootNode: () => doc,
+                    getAttribute: () => null,
+                    addEventListener: () => {{}},
+                    contentDocument: null,
+                }};
+
+                const innerDoc = {{
+                    nodeType: 9,
+                    defaultView: null,
+                    activeElement: null,
+                    addEventListener: () => {{}},
+                    removeEventListener: () => {{}},
+                    querySelectorAll: () => [],
+                    createTreeWalker: () => ({{ nextNode: () => null }}),
+                }};
+                const innerInput = {{
+                    tagName: "INPUT",
+                    nodeType: 1,
+                    type: "text",
+                    value: "4242",
+                    isConnected: true,
+                    labels: [],
+                    parentElement: null,
+                    ownerDocument: innerDoc,
+                    getRootNode: () => innerDoc,
+                    getAttribute: (k) => (k === "aria-label" ? "Card number" : null),
+                    select() {{ innerSelected += 1; }},
+                }};
+                innerDoc.activeElement = innerInput;
+                innerDoc.body = {{ tagName: "BODY", ownerDocument: innerDoc }};
+                innerDoc.documentElement = {{ tagName: "HTML", ownerDocument: innerDoc }};
+                innerDoc.defaultView = {{ getSelection: makeSelection }};
+                const sameOriginIframe = {{
+                    tagName: "IFRAME",
+                    nodeType: 1,
+                    src: "https://github.com/billing/frame",
+                    isConnected: true,
+                    ownerDocument: doc,
+                    getRootNode: () => doc,
+                    getAttribute: () => null,
+                    addEventListener: () => {{}},
+                    contentDocument: innerDoc,
+                }};
+
+                const editable = {{
+                    tagName: "DIV",
+                    nodeType: 1,
+                    isContentEditable: true,
+                    textContent: "Existing draft",
+                    isConnected: true,
+                    parentElement: body,
+                    ownerDocument: doc,
+                    getRootNode: () => doc,
+                    getAttribute: (k) => (k === "aria-label" ? "Note" : null),
+                }};
+
+                globalThis.window = globalThis;
+                globalThis.getSelection = makeSelection;
+                globalThis.addEventListener = () => {{}};
+                globalThis.removeEventListener = () => {{}};
+                globalThis.NodeFilter = {{ SHOW_ELEMENT: 1, SHOW_TEXT: 4 }};
+                globalThis.Node = {{ ELEMENT_NODE: 1, TEXT_NODE: 3 }};
+                globalThis.Element = function() {{}};
+                globalThis.MutationObserver = class {{
+                    observe() {{}}
+                    disconnect() {{}}
+                }};
+                globalThis.URL = class {{
+                    constructor(raw) {{
+                        const match = /^https?:\/\/([^/]+)/i.exec(String(raw));
+                        this.host = match ? match[1] : "";
+                    }}
+                }};
+                globalThis.document = doc;
+                globalThis.location = {{ href: "https://github.com/settings/billing" }};
+
+                {PAGE_SCRIPT}
+
+                doc.activeElement = crossOriginIframe;
+                const iframeResult = window.__sikemux.focus(null, null, true);
+                const afterIframe = {{ rangeCalls, selectNodeCalls, selectionMutated }};
+
+                doc.activeElement = crossOriginFrame;
+                const frameResult = window.__sikemux.focus(null, null, true);
+                const afterFrame = {{ rangeCalls, selectNodeCalls, selectionMutated }};
+
+                doc.activeElement = sameOriginIframe;
+                const sameOriginResult = window.__sikemux.focus(null, null, true);
+
+                doc.activeElement = editable;
+                const editableResult = window.__sikemux.focus(null, null, true);
+                const afterEditable = {{ rangeCalls, selectNodeCalls, selectionMutated }};
+
+                return JSON.stringify({{
+                    iframeResult,
+                    afterIframe,
+                    frameResult,
+                    afterFrame,
+                    sameOriginResult,
+                    innerSelected,
+                    editableResult,
+                    afterEditable,
+                }});
+            }})()"##
+        );
+        ctx.eval::<String, _>(harness.as_str()).unwrap_or_else(|e| {
+            let caught = ctx.catch();
+            panic!("QuickJS error {e:?}: {:?}", caught);
+        })
+    });
+
+    let parsed: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        parsed["iframeResult"],
+        json!({ "replacing": false, "into": "frame from www.zuora.com" })
+    );
+    assert_eq!(
+        parsed["afterIframe"],
+        json!({ "rangeCalls": 0, "selectNodeCalls": 0, "selectionMutated": 0 })
+    );
+    assert_eq!(
+        parsed["frameResult"],
+        json!({ "replacing": false, "into": "frame from pay.example.com" })
+    );
+    assert_eq!(
+        parsed["afterFrame"],
+        json!({ "rangeCalls": 0, "selectNodeCalls": 0, "selectionMutated": 0 })
+    );
+    assert_eq!(
+        parsed["sameOriginResult"],
+        json!({ "replacing": true, "into": "Card number" })
+    );
+    assert_eq!(parsed["innerSelected"], json!(1));
+    assert_eq!(
+        parsed["editableResult"],
+        json!({ "replacing": true, "into": "Note" })
+    );
+    assert_eq!(
+        parsed["afterEditable"],
+        json!({ "rangeCalls": 1, "selectNodeCalls": 1, "selectionMutated": 2 })
+    );
+}
