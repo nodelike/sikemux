@@ -412,10 +412,14 @@ fn scoped_projects_from(
                 .as_ref()
                 .map(|link| canonical_org_key(&link.org_id))
                 .filter(|s| !s.is_empty());
+            let link_revoked = project
+                .org_project
+                .as_ref()
+                .is_some_and(|link| link.org_sync_state == OrgSyncState::Revoked);
             let shared_org = legacy_shared_org(core, &project.path);
 
             if let Some(org) = space_org.as_deref() {
-                if linked_org.as_deref().is_some_and(|o| o != org) {
+                if linked_org.as_deref().is_some_and(|o| o != org) && !link_revoked {
                     return false;
                 }
                 if shared_org.as_deref().is_some_and(|o| o != org) {
@@ -436,7 +440,7 @@ fn scoped_projects_from(
                 let linked_to_org = linked_org.as_deref() == Some(org);
                 let shared_to_org = shared_org.as_deref() == Some(org);
                 let hinted_to_org = project.space.is_none()
-                    && linked_org.is_none()
+                    && (linked_org.is_none() || link_revoked)
                     && shared_org.is_none()
                     && project
                         .org_match_hint
@@ -1593,9 +1597,18 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
     } else {
         Vec::new()
     };
+    let space_org_canon = space
+        .org_id
+        .as_deref()
+        .map(canonical_org_key)
+        .filter(|s| !s.is_empty());
     let linked_org_ids: HashSet<&str> = projects
         .iter()
-        .filter_map(|p| p.org_project.as_ref().map(|l| l.org_project_id.as_str()))
+        .filter_map(|p| {
+            let link = p.org_project.as_ref()?;
+            (space_org_canon.as_deref() == Some(canonical_org_key(&link.org_id).as_str()))
+                .then_some(link.org_project_id.as_str())
+        })
         .collect();
 
     let unlinked_catalog: Vec<&OrgCatalogProject> = catalog_opt
@@ -2359,6 +2372,7 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                 {
                     if let Some((org_proj_id, _, _, _, _)) = resolve_org_project_for_plan(
                         &scoped,
+                        space.org_id.as_deref(),
                         catalog_opt.as_ref(),
                         raw.project_id.as_deref(),
                         raw.org_project_id.as_deref(),
@@ -2684,6 +2698,7 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     };
                     let target_org_project = resolve_org_project_for_plan(
                         &scoped,
+                        Some(org_id.as_str()),
                         catalog_opt.as_ref(),
                         raw.project_id.as_deref(),
                         raw.org_project_id.as_deref(),
@@ -3704,6 +3719,7 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     let Some((org_proj_id, proj_name, _can_manage, can_write, status)) =
                         resolve_org_project_for_plan(
                             &scoped,
+                            Some(org_id.as_str()),
                             catalog_opt.as_ref(),
                             raw.project_id.as_deref(),
                             raw.org_project_id.as_deref(),
@@ -3790,6 +3806,7 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     let Some((org_proj_id, proj_name, _can_manage, can_write, status)) =
                         resolve_org_project_for_plan(
                             &scoped,
+                            Some(org_id.as_str()),
                             catalog_opt.as_ref(),
                             raw.project_id.as_deref(),
                             raw.org_project_id.as_deref(),
@@ -3875,6 +3892,7 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                     let Some((org_proj_id, proj_name, can_manage, _can_write, status)) =
                         resolve_org_project_for_plan(
                             &scoped,
+                            Some(org_id.as_str()),
                             catalog_opt.as_ref(),
                             raw.project_id.as_deref(),
                             raw.org_project_id.as_deref(),
@@ -3957,6 +3975,7 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                                 .as_deref()
                                 .and_then(|pid| find_scoped_project(&scoped, pid))
                                 .and_then(|p| p.org_project.as_ref())
+                                .filter(|l| canonical_org_key(&l.org_id) == org_id)
                                 .map(|l| l.org_project_id.as_str())
                         })
                         .map(str::trim)
@@ -4154,19 +4173,23 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
 
 fn resolve_org_project_for_plan(
     scoped: &[ProjectInfo],
+    space_org: Option<&str>,
     catalog: Option<&OrgCatalogResponse>,
     local_project_id: Option<&str>,
     explicit_org_project_id: Option<&str>,
 ) -> Option<(String, String, bool, bool, OrgProjectStatus)> {
+    let space_org_canon = space_org.map(canonical_org_key).filter(|s| !s.is_empty());
     let org_project_id = explicit_org_project_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .or_else(|| {
+            let target_org = space_org_canon.as_deref()?;
             local_project_id
                 .map(str::trim)
                 .and_then(|pid| find_scoped_project(scoped, pid))
                 .and_then(|p| p.org_project.as_ref())
+                .filter(|l| canonical_org_key(&l.org_id) == target_org)
                 .map(|l| l.org_project_id.clone())
         })?;
 
@@ -5036,7 +5059,8 @@ async fn execute_single_op(
         }
         ("rename", OpScope::Org) | ("org_update", _) => {
             let org_id = resolve_target_org_id(space, raw.org_id.as_deref())?;
-            let org_project_id = resolve_org_project_id_for_apply(core, raw, ref_ids, ref_org_ids)?;
+            let org_project_id =
+                resolve_org_project_id_for_apply(core, &org_id, raw, ref_ids, ref_org_ids)?;
             let mut patch = Map::new();
             if let Some(name) = raw.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 patch.insert("name".to_owned(), Value::String(name.to_owned()));
@@ -5063,7 +5087,8 @@ async fn execute_single_op(
         }
         ("org_attach_repo", _) => {
             let org_id = resolve_target_org_id(space, raw.org_id.as_deref())?;
-            let org_project_id = resolve_org_project_id_for_apply(core, raw, ref_ids, ref_org_ids)?;
+            let org_project_id =
+                resolve_org_project_id_for_apply(core, &org_id, raw, ref_ids, ref_org_ids)?;
             let raw_remote = raw.remote_url.as_deref().unwrap_or_default();
             let normalized = org_catalog::normalize_remote_with_ssh_fallback(raw_remote);
             let ee_remote_url = org_catalog::canonical_remote_url_for_ee(raw_remote, &normalized);
@@ -5119,7 +5144,8 @@ async fn execute_single_op(
         }
         ("org_detach_repo", _) => {
             let org_id = resolve_target_org_id(space, raw.org_id.as_deref())?;
-            let org_project_id = resolve_org_project_id_for_apply(core, raw, ref_ids, ref_org_ids)?;
+            let org_project_id =
+                resolve_org_project_id_for_apply(core, &org_id, raw, ref_ids, ref_org_ids)?;
             let org_repo_id = raw
                 .org_repo_id
                 .as_deref()
@@ -5136,7 +5162,8 @@ async fn execute_single_op(
         }
         ("org_archive", _) => {
             let org_id = resolve_target_org_id(space, raw.org_id.as_deref())?;
-            let org_project_id = resolve_org_project_id_for_apply(core, raw, ref_ids, ref_org_ids)?;
+            let org_project_id =
+                resolve_org_project_id_for_apply(core, &org_id, raw, ref_ids, ref_org_ids)?;
             let archived = org_catalog::archive_org_project(core, &org_id, &org_project_id)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -5145,7 +5172,8 @@ async fn execute_single_op(
         }
         ("org_restore", _) => {
             let org_id = resolve_target_org_id(space, raw.org_id.as_deref())?;
-            let org_project_id = resolve_org_project_id_for_apply(core, raw, ref_ids, ref_org_ids)?;
+            let org_project_id =
+                resolve_org_project_id_for_apply(core, &org_id, raw, ref_ids, ref_org_ids)?;
             let restored = org_catalog::restore_org_project(core, &org_id, &org_project_id)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -5440,6 +5468,7 @@ async fn publish_project(
 
 fn resolve_org_project_id_for_apply(
     core: &Core,
+    org_id: &str,
     raw: &RawOperation,
     ref_ids: &HashMap<String, String>,
     ref_org_ids: &HashMap<String, String>,
@@ -5460,7 +5489,11 @@ fn resolve_org_project_id_for_apply(
     {
         let pid = resolve_ref_or_id(pid_raw, ref_ids)?;
         if let Some(project) = core.workspaces().project_info(&pid) {
-            if let Some(link) = project.org_project {
+            let target_org = canonical_org_key(org_id);
+            if let Some(link) = project
+                .org_project
+                .filter(|link| canonical_org_key(&link.org_id) == target_org)
+            {
                 return Ok(link.org_project_id);
             }
         }
