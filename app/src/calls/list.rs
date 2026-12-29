@@ -1,15 +1,16 @@
 use std::rc::Rc;
 
 use gpui_kit::base::Button as BaseButton;
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, relative, Anchor, AnyElement, App, FontWeight, InteractiveElement, IntoElement,
     ParentElement, SharedString, Styled, WeakEntity,
 };
-use sikemux_view::calls::{CallFront, PersonCall};
+use sikemux_view::calls::{CallAsker, CallFront, PersonCall};
 
 use super::{
     asker_mark, profile_badge, prose, snooze_menu_items, snoozed_disclosure, tab_takeover_state,
-    teammate_chip, TabTakeoverState,
+    teammate_chip, updating, TabTakeoverState,
 };
 use crate::core::Target;
 use crate::hosts::Place;
@@ -19,6 +20,8 @@ use crate::ui::{self, Button, Clicks, EmptyState, Tag, Variant};
 use crate::workbench::Workbench;
 
 pub(crate) const ROW_HEIGHT: f32 = 32.;
+/// A row whose second line says what its agent is updating.
+const UPDATING_HEIGHT: f32 = 54.;
 const TAIL_WIDTH: f32 = 32.;
 
 pub(crate) type OnOpen = Rc<dyn Fn(&str, &mut App)>;
@@ -214,9 +217,18 @@ pub(crate) fn ask_row(
             Some((profile, action)) => (profile, Some(action)),
             None => (None, None),
         };
+    let updated = updating::row_tag(call, t);
+    let changed = updated.is_some();
+    let elapsed = updating::elapsed(call);
+    let status = elapsed.is_some().then(|| {
+        let agent = call.updating.as_ref()?;
+        let agent = agent_pill_in(&agent.agent, target, bench, read, cx);
+        updating::status(call, agent, None, bench, cx)
+    });
+    let status = status.flatten();
+    let updates = status.is_some();
     let age = div()
-        .absolute()
-        .inset_0()
+        .when(!changed, |age| age.absolute().inset_0())
         .flex()
         .items_center()
         .justify_end()
@@ -225,7 +237,10 @@ pub(crate) fn ask_row(
         .text_color(t.text_tertiary)
         .whitespace_nowrap()
         .group_hover(row_group.clone(), |style| style.opacity(0.))
-        .child(prose::age(call));
+        .map(|age| match updated {
+            Some(tag) => age.child(tag),
+            None => age.child(elapsed.unwrap_or_else(|| prose::age(call))),
+        });
     let snooze = div()
         .absolute()
         .inset_0()
@@ -237,9 +252,11 @@ pub(crate) fn ask_row(
         .child(snooze_icon_control(call, id_prefix, on_snooze));
     let tail = div()
         .relative()
-        .w(px(TAIL_WIDTH))
+        .when(!changed, |tail| tail.w(px(TAIL_WIDTH)))
         .h(px(22.))
         .flex_none()
+        .flex()
+        .items_center()
         .child(age)
         .child(snooze);
 
@@ -248,7 +265,10 @@ pub(crate) fn ask_row(
         .id(SharedString::from(format!("{id_prefix}-row-{}", call.id)))
         .group(row_group)
         .w_full()
-        .h(px(ROW_HEIGHT))
+        .h(px(match status {
+            Some(_) => UPDATING_HEIGHT,
+            None => ROW_HEIGHT,
+        }))
         .px(px(10.))
         .flex()
         .items_center()
@@ -261,8 +281,8 @@ pub(crate) fn ask_row(
                 .flex_1()
                 .min_w_0()
                 .flex()
-                .items_center()
-                .gap(px(6.))
+                .flex_col()
+                .gap(px(3.))
                 .child(
                     div()
                         .min_w_0()
@@ -272,7 +292,8 @@ pub(crate) fn ask_row(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.text_primary)
                         .child(title),
-                ),
+                )
+                .children(status.map(|line| div().w_full().flex().child(line))),
         )
         .child(
             div()
@@ -285,7 +306,7 @@ pub(crate) fn ask_row(
                 .children(tab_btn.map(|btn| div().flex_none().child(btn)))
                 .children(teammate)
                 .children(
-                    (!call.asker.agent_id.is_empty()).then(|| {
+                    (!updates && !call.asker.agent_id.is_empty()).then(|| {
                         asker_pill_slot(id_prefix, "asker", call, target, bench, read, cx)
                     }),
                 )
@@ -491,13 +512,23 @@ fn asker_pill_in(
             return teammate_chip(person, true, Some(read), cx);
         }
     }
-    if let Some(known) = read.agent_by_id(&call.asker.agent_id) {
+    agent_pill_in(&call.asker, target, bench, read, cx)
+}
+
+pub(super) fn agent_pill_in(
+    agent: &CallAsker,
+    target: &Target,
+    bench: &WeakEntity<Workbench>,
+    read: &Workbench,
+    cx: &App,
+) -> AnyElement {
+    if let Some(known) = read.agent_by_id(&agent.agent_id) {
         return crate::chat::agent_pill(&known, 11.5, bench, cx).into_any_element();
     }
     crate::chat::unknown_agent_pill(
-        &call.asker.agent_id,
-        &call.asker.name,
-        asker_mark(read, call, 12., cx),
+        &agent.agent_id,
+        &agent.name,
+        asker_mark(read, agent, 12., cx),
         11.5,
         target.clone(),
         bench,

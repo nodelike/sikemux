@@ -11,14 +11,14 @@ use gpui_kit::{
     WeakEntity, Window,
 };
 use sikemux_view::calls::{
-    CallAnswer, CallClient, CallFront, CallResult, CallTab, CallWhy, PersonCall,
+    CallAnswer, CallAsker, CallClient, CallFront, CallResult, CallTab, CallWhy, PersonCall,
 };
 
 use super::answered::{self, Answered};
 use super::popover::{snooze_control, snoozed_pill, teammate_chip};
 use super::prose;
 use super::{
-    settled_at, Cards, EVIDENCE_HEIGHT, EVIDENCE_WIDTH, FACE, PICTURE_SIZE, ROW_HEIGHT,
+    settled_at, updating, Cards, EVIDENCE_HEIGHT, EVIDENCE_WIDTH, FACE, PICTURE_SIZE, ROW_HEIGHT,
     STRIP_HEIGHT, STRIP_LEAD,
 };
 use crate::core::Target;
@@ -30,11 +30,11 @@ use crate::ui::{self, selectable, Button, Clicks, Variant};
 use crate::workbench::Workbench;
 
 /// The asker's own face, or its agent's mark; the chief wears Sikemux's.
-pub(super) fn asker_mark(bench: &Workbench, call: &PersonCall, size: f32, cx: &App) -> AnyElement {
-    if call.asker.chief {
+pub(super) fn asker_mark(bench: &Workbench, asker: &CallAsker, size: f32, cx: &App) -> AnyElement {
+    if asker.chief {
         return ui::chief_mark(size);
     }
-    bench.agent_mark(&call.asker.agent_id, &call.asker.cli, size, cx)
+    bench.agent_mark(&asker.agent_id, &asker.cli, size, cx)
 }
 
 /// What a card answers through: the core of its call, the cards' store and the window's store.
@@ -353,19 +353,20 @@ pub(super) fn linked_page(
         bench,
     } = through;
     let owner = call.about.as_ref().unwrap_or(&call.asker);
+    let stale = cards.read(cx).waits_for_update(call);
     let rows: Vec<AnyElement> = (call.pages().enumerate())
         .map(|(at, page)| {
             let (picture, load) = {
                 let cards = cards.read(cx);
                 (
-                    cards.page_picture_cached(&page.id),
-                    cards.needs_page_picture(&page.id),
+                    cards.page_picture_cached(page),
+                    cards.needs_page_picture(page),
                 )
             };
             if load {
-                let (cards, id, target) = (cards.clone(), page.id.clone(), target.clone());
+                let (cards, page, target) = (cards.clone(), page.clone(), target.clone());
                 cx.defer(move |cx| {
-                    cards.update(cx, |cards, cx| cards.load_page_picture(&id, &target, cx));
+                    cards.update(cx, |cards, cx| cards.load_page_picture(&page, &target, cx));
                 });
             }
             let place = if owner.agent_id.is_empty() {
@@ -389,11 +390,24 @@ pub(super) fn linked_page(
                     });
                 })
             };
+            let mark = updating::page_mark(call, page, Tokens::get(cx));
             let page = sikemux_view::chat::PageRef {
                 id: page.id.clone(),
                 title: page.title.clone(),
             };
-            crate::chat::page::tab_row(&page, picture, place, at > 0, open, cx)
+            let mut row = crate::chat::page::tab_row(&page, picture, place, at > 0, open, cx);
+            row.mark = mark;
+            if stale {
+                row.thumb = div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .opacity(updating::STALE)
+                    .child(row.thumb)
+                    .into_any_element();
+            }
+            row.render(cx)
         })
         .collect();
     (!rows.is_empty()).then(|| crate::chat::page::tab_frame(id, rows, cx))
@@ -415,12 +429,13 @@ pub(super) fn card(
         bench,
     } = through;
     let t = Tokens::get(cx).clone();
-    let (field, chosen, sending) = {
+    let (field, chosen, sending, waiting) = {
         let cards = cards.read(cx);
         (
             cards.held_field(&call.id),
             cards.chosen(call),
             cards.sending(&call.id),
+            cards.waits_for_update(call),
         )
     };
     if field.is_none() {
@@ -560,7 +575,13 @@ pub(super) fn card(
         Some(_) => &[],
         None => call.options.as_slice(),
     };
-    let rows = (options.iter()).map(|option| option_row(call, option, &chosen, sending, cards, &t));
+    let rows = (options.iter()).map(|option| {
+        let row = option_row(call, option, &chosen, sending || waiting, cards, &t);
+        match waiting {
+            true => div().opacity(updating::STALE).child(row).into_any_element(),
+            false => row,
+        }
+    });
     let hint = match call.is_work_request() || org_request.is_some() {
         true => t!("Add a note (optional)…"),
         false => note_hint(call, &chosen),
@@ -664,7 +685,26 @@ pub(super) fn card(
                     .ok();
             })
         });
+    let answer_anyway = (waiting && !typed).then(|| {
+        let (cards, call) = (cards.clone(), call.clone());
+        Button::new(
+            SharedString::from(format!("call-anyway-{}", call.id)),
+            t!("Answer anyway"),
+            Variant::Outline,
+        )
+        .sized(26., 11., 12.)
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            cards.update(cx, |cards, cx| cards.answer_anyway(&call, cx));
+        })
+    });
     let buttons = match (call.tab.as_ref(), takeover_state) {
+        _ if answer_anyway.is_some() => div()
+            .flex()
+            .items_center()
+            .gap(SPACE_1)
+            .children(open_ask)
+            .children(answer_anyway),
         (Some(_), Some(TabTakeoverState::Waiting)) => {
             let (bench_take, id_take, dismiss_take) =
                 (bench.clone(), call.id.clone(), dismiss.clone());
@@ -754,8 +794,15 @@ pub(super) fn card(
             }),
     };
     let snooze = snooze_control(call, bench, "call-card", 26., cx);
+    let agent = updating::pill(call, target, bench, cx);
+    let status = agent
+        .and_then(|agent| updating::status(call, agent, Some(&dismiss), bench, cx))
+        .map(|line| div().mt(px(14.)).flex().child(line));
     let foot = div()
-        .mt(px(14.))
+        .mt(match status {
+            Some(_) => SPACE_2,
+            None => px(14.),
+        })
         .flex()
         .items_center()
         .justify_between()
@@ -784,6 +831,7 @@ pub(super) fn card(
         })
         .children(block)
         .children(runs)
+        .children(status)
         .child(foot)
         .into_any_element()
 }
@@ -804,7 +852,7 @@ pub(super) fn who(
     let has_agent = !call.asker.agent_id.is_empty();
     let asker_pill = has_agent.then(|| {
         let asker = (bench.upgrade())
-            .map(|strong| asker_mark(strong.read(cx), call, 13., cx))
+            .map(|strong| asker_mark(strong.read(cx), &call.asker, 13., cx))
             .unwrap_or_else(|| ui::mark(&call.asker.cli, 13., cx));
         crate::chat::agent_pill_of(
             &call.asker.agent_id,
@@ -848,7 +896,7 @@ pub(super) fn who(
                 .child(place.tag(12., cx).text_color(t.text_secondary))
         })
         .child(div().text_color(t.text_disabled).child("·"))
-        .child(div().flex_none().child(prose::age(call)))
+        .child(div().flex_none().child(updating::age(call, &t)))
         .when_some(call.about.as_ref(), |who, about| {
             who.child(div().text_color(t.text_disabled).child("·"))
                 .child(t!("about"))

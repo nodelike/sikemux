@@ -22,12 +22,19 @@ pub(super) fn tiles(
     sending: bool,
     through: Through,
     t: &Tokens,
+    cx: &App,
 ) -> gpui_kit::Div {
+    let waiting = through.cards.read(cx).waits_for_update(call);
     let tiles = call.options.iter().enumerate().map(|(ix, option)| {
         let on = chosen.contains(&option.id);
-        tile(call, (ix, option), on, sending, through, t)
+        tile(call, (ix, option), on, sending || waiting, through, t)
     });
-    div().flex().flex_col().gap(px(6.)).children(tiles)
+    div()
+        .when(waiting, |tiles| tiles.opacity(updating::STALE))
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .children(tiles)
 }
 
 fn tile(
@@ -115,6 +122,9 @@ fn pick_tag(t: &Tokens) -> ui::Tag {
         .ink(t.accent)
 }
 
+/// The room the updating line keeps; on a narrower desk the buttons go under it.
+const STATUS_LEAST: f32 = 240.;
+
 pub(super) fn deck_actions(
     call: &PersonCall,
     page: &WeakEntity<Page>,
@@ -127,12 +137,13 @@ pub(super) fn deck_actions(
     if (bench.upgrade()).is_some_and(|bench| bench.read(cx).composer_busy(&call.id, cx)) {
         return None;
     }
-    let (chosen, sending, active_opt) = {
+    let (chosen, sending, active_opt, waiting) = {
         let cards = through.cards.read(cx);
         (
             cards.chosen(call),
             cards.sending(&call.id),
             cards.effective_pick(call).cloned(),
+            cards.waits_for_update(call),
         )
     };
     let takeover_state = call.tab.as_ref().and_then(|tab| {
@@ -142,84 +153,87 @@ pub(super) fn deck_actions(
     });
     let later = later_button(call, page, sending, t);
 
-    let main_btn: Option<AnyElement> =
-        if let (Some(tab), true) = (call.tab.as_ref(), chosen.is_empty()) {
-            match takeover_state {
-                Some(TabTakeoverState::Projected) => {
-                    let (bench_done, id_done, owner_done, tab_done) = (
-                        bench.clone(),
-                        call.id.clone(),
-                        tab.agent_id.clone(),
-                        tab.tab_id.clone(),
-                    );
-                    Some(
-                        accent_deck_button(
-                            SharedString::from(format!("call-deck-done-{}", call.id)),
-                            t!("Done, hand back to @{name}", name = call.asker.name),
-                            sending,
-                            t,
-                        )
-                        .on_click(move |_, _, cx| {
-                            let _ = bench_done.update(cx, |bench, cx| {
-                                bench.finish_takeover(Some(&id_done), &owner_done, &tab_done, cx)
-                            });
-                        })
-                        .into_any_element(),
+    let main_btn: Option<AnyElement> = if waiting {
+        Some(answer_anyway_button(call, through.cards, t).into_any_element())
+    } else if let (Some(tab), true) = (call.tab.as_ref(), chosen.is_empty()) {
+        match takeover_state {
+            Some(TabTakeoverState::Projected) => {
+                let (bench_done, id_done, owner_done, tab_done) = (
+                    bench.clone(),
+                    call.id.clone(),
+                    tab.agent_id.clone(),
+                    tab.tab_id.clone(),
+                );
+                Some(
+                    accent_deck_button(
+                        SharedString::from(format!("call-deck-done-{}", call.id)),
+                        t!("Done, hand back to @{name}", name = call.asker.name),
+                        sending,
+                        t,
                     )
-                }
-                _ => {
-                    let (bench_take, id_take) = (bench.clone(), call.id.clone());
-                    Some(
-                        accent_deck_button(
-                            SharedString::from(format!("call-deck-take-{}", call.id)),
-                            t!("Take over live").to_owned(),
-                            sending,
-                            t,
-                        )
-                        .on_click(move |_, _, cx| {
-                            let _ = bench_take
-                                .update(cx, |bench, cx| bench.take_over_call_tab(&id_take, cx));
-                        })
-                        .into_any_element(),
-                    )
-                }
+                    .on_click(move |_, _, cx| {
+                        let _ = bench_done.update(cx, |bench, cx| {
+                            bench.finish_takeover(Some(&id_done), &owner_done, &tab_done, cx)
+                        });
+                    })
+                    .into_any_element(),
+                )
             }
-        } else if names_simulator(call) && chosen.is_empty() {
-            let (bench_open, id_open) = (bench.clone(), call.id.clone());
-            Some(
-                accent_deck_button(
-                    SharedString::from(format!("call-deck-simulator-{}", call.id)),
-                    t!("Open simulator").to_owned(),
-                    sending,
-                    t,
+            _ => {
+                let (bench_take, id_take) = (bench.clone(), call.id.clone());
+                Some(
+                    accent_deck_button(
+                        SharedString::from(format!("call-deck-take-{}", call.id)),
+                        t!("Take over live").to_owned(),
+                        sending,
+                        t,
+                    )
+                    .on_click(move |_, _, cx| {
+                        let _ = bench_take
+                            .update(cx, |bench, cx| bench.take_over_call_tab(&id_take, cx));
+                    })
+                    .into_any_element(),
                 )
-                .on_click(move |_, _, cx| {
-                    let _ = bench_open.update(cx, |bench, cx| bench.open_call_front(&id_open, cx));
-                })
-                .into_any_element(),
+            }
+        }
+    } else if names_simulator(call) && chosen.is_empty() {
+        let (bench_open, id_open) = (bench.clone(), call.id.clone());
+        Some(
+            accent_deck_button(
+                SharedString::from(format!("call-deck-simulator-{}", call.id)),
+                t!("Open simulator").to_owned(),
+                sending,
+                t,
             )
-        } else if let Some(opt) = active_opt.as_ref() {
-            let short = short_option_label(opt);
-            let (bench_go, id_go) = (bench.clone(), call.id.clone());
-            let label = t!("Go with {label}", label = short);
-            Some(
-                accent_deck_button(
-                    SharedString::from(format!("call-deck-go-{}", call.id)),
-                    label,
-                    sending,
-                    t,
-                )
-                .on_click(move |_, _, cx| {
-                    let _ = bench_go.update(cx, |bench, cx| {
-                        bench.commit_deck_pick(&id_go, cx);
-                    });
-                })
-                .into_any_element(),
+            .on_click(move |_, _, cx| {
+                let _ = bench_open.update(cx, |bench, cx| bench.open_call_front(&id_open, cx));
+            })
+            .into_any_element(),
+        )
+    } else if let Some(opt) = active_opt.as_ref() {
+        let short = short_option_label(opt);
+        let (bench_go, id_go) = (bench.clone(), call.id.clone());
+        let label = t!("Go with {label}", label = short);
+        Some(
+            accent_deck_button(
+                SharedString::from(format!("call-deck-go-{}", call.id)),
+                label,
+                sending,
+                t,
             )
-        } else {
-            None
-        };
+            .on_click(move |_, _, cx| {
+                let _ = bench_go.update(cx, |bench, cx| {
+                    bench.commit_deck_pick(&id_go, cx);
+                });
+            })
+            .into_any_element(),
+        )
+    } else {
+        None
+    };
 
+    let status = updating::pill(call, through.target, bench, cx)
+        .and_then(|agent| updating::status(call, agent, None, bench, cx));
     Some(
         div()
             .flex_none()
@@ -228,11 +242,28 @@ pub(super) fn deck_actions(
             .pt(px(10.))
             .pb(px(10.))
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_end()
             .gap(px(8.))
-            .children(later)
-            .children(main_btn),
+            .children(status.map(|status| {
+                div()
+                    .flex()
+                    .flex_grow(1.)
+                    .flex_basis(px(STATUS_LEAST))
+                    .min_w_0()
+                    .child(status)
+            }))
+            .child(
+                div()
+                    .max_w_full()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.))
+                    .children(later)
+                    .children(main_btn),
+            ),
     )
 }
 
@@ -270,6 +301,29 @@ pub(super) fn later_button(
     )
 }
 
+fn answer_anyway_button(call: &PersonCall, cards: &Entity<Cards>, t: &Tokens) -> BaseButton {
+    let hover = t.surface_hover;
+    let (cards, call) = (cards.clone(), call.clone());
+    BaseButton::new(SharedString::from(format!("call-deck-anyway-{}", call.id)))
+        .h(px(30.))
+        .px(px(12.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .rounded(px(7.))
+        .border(theme::border())
+        .border_color(t.border)
+        .text_size(theme::ui_text(13.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(t.text_primary)
+        .hover(move |style| style.bg(hover))
+        .on_click(move |_, _, cx| {
+            cards.update(cx, |cards, cx| cards.answer_anyway(&call, cx));
+        })
+        .accessibility_label(t!("Answer anyway"))
+        .child(t!("Answer anyway"))
+}
+
 pub(super) fn names_simulator(call: &PersonCall) -> bool {
     matches!(
         call.front,
@@ -294,6 +348,7 @@ pub(super) fn accent_deck_button(
         .rounded(px(7.))
         .bg(t.accent)
         .text_size(theme::ui_text(13.))
+        .line_height(gpui::relative(crate::ui::LABEL_LINE))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(t.on_accent)
         .disabled(disabled)

@@ -432,6 +432,9 @@ impl Workbench {
             return;
         };
         let call = call.clone();
+        if self.calls.read(cx).waits_for_update(&call) {
+            return;
+        }
         let explicit = self.calls.read(cx).chosen(&call).into_iter().next();
         let picked = match explicit.as_deref() {
             Some(opt_id) => call.options.iter().find(|opt| opt.id == opt_id),

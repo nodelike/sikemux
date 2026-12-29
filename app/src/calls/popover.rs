@@ -9,7 +9,7 @@ use gpui_kit::{
 use sikemux_view::calls::PersonCall;
 
 use super::card::{asker_mark, card, notice, Through};
-use super::{list, page, prose, CallsOf, Cards, CARD_WIDTH};
+use super::{list, page, prose, updating, CallsOf, Cards, CARD_WIDTH};
 use crate::chat::Press;
 use crate::core::Target;
 use crate::icons::Icon;
@@ -63,7 +63,7 @@ impl InChat {
         let t = Tokens::get(cx);
         let bench = self.bench.upgrade();
         let mark = |call: &PersonCall| match &bench {
-            Some(bench) => asker_mark(bench.read(cx), call, ASKER_MARK, cx),
+            Some(bench) => asker_mark(bench.read(cx), &call.asker, ASKER_MARK, cx),
             None => ui::mark(&call.asker.cli, ASKER_MARK, cx),
         };
         let notices: Vec<AnyElement> = (self.calls.settled.iter())
@@ -171,23 +171,25 @@ pub(super) fn answered_in_chat<'a>(
 }
 
 /// The top bar's bell over the calls waiting on the person in every project on every host this
-/// window reaches, with their count, which opens them; dimmed with no badge when only snoozed
-/// calls exist, and none while nothing is open.
+/// window reaches, with their count, which opens them; dimmed with no badge when every one
+/// is snoozed or being updated, and none while nothing is open.
 pub(crate) fn chip(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement> {
     let count = bench.count_everywhere(cx);
+    let updating = bench.updating_count_everywhere(cx);
     let snoozed = bench.snoozed_count_everywhere(cx);
-    if count == 0 && snoozed == 0 {
+    if count == 0 && updating == 0 && snoozed == 0 {
         return None;
     }
     let t = Tokens::get(cx).clone();
     let this = cx.entity().downgrade();
     let cards = bench.calls.clone();
-    let words = match (count, snoozed) {
-        (1, _) => t!("1 ask").to_owned(),
-        (count, _) if count > 1 => t!("{count} asks", count = count),
-        (0, 1) => t!("1 snoozed ask").to_owned(),
-        (0, snoozed) => t!("{count} snoozed asks", count = snoozed),
-        _ => t!("Asks").to_owned(),
+    let words = match (count, updating, snoozed) {
+        (1, ..) => t!("1 ask").to_owned(),
+        (0, 0, 1) => t!("1 snoozed ask").to_owned(),
+        (0, 0, snoozed) => t!("{count} snoozed asks", count = snoozed),
+        (0, 1, _) => t!("1 ask being updated").to_owned(),
+        (0, updating, _) => t!("{count} asks being updated", count = updating),
+        (count, ..) => t!("{count} asks", count = count),
     };
     let hover = t.surface_hover;
     let bell_color = if count > 0 {
@@ -562,7 +564,7 @@ pub(super) fn snoozed_row(
 ) -> AnyElement {
     let t = Tokens::get(cx);
     let asker = (bench.upgrade())
-        .map(|strong| asker_mark(strong.read(cx), call, 12., cx))
+        .map(|strong| asker_mark(strong.read(cx), &call.asker, 12., cx))
         .unwrap_or_else(|| ui::mark(&call.asker.cli, 12., cx));
     let (cards_open, id_open) = (cards.clone(), call.id.clone());
     let (bench_wake, id_wake) = (bench.clone(), call.id.clone());
@@ -658,8 +660,15 @@ pub(super) fn folded(
 ) -> AnyElement {
     let t = Tokens::get(cx);
     let asker = (bench.upgrade())
-        .map(|strong| asker_mark(strong.read(cx), call, 12., cx))
+        .map(|strong| asker_mark(strong.read(cx), &call.asker, 12., cx))
         .unwrap_or_else(|| ui::mark(&call.asker.cli, 12., cx));
+    let status = call.is_updating().then(|| {
+        updating::pill(call, target, bench, cx)
+            .and_then(|agent| updating::status(call, agent, None, bench, cx))
+    });
+    let status = status.flatten();
+    let updates = status.is_some();
+    let updated = updating::row_tag(call, t);
     let (cards, id) = (cards.clone(), call.id.clone());
     let hover = t.surface_hover;
     BaseButton::new(SharedString::from(format!("call-row-{}", call.id)))
@@ -672,6 +681,7 @@ pub(super) fn folded(
         .gap(px(9.))
         .rounded(radius_2())
         .text_size(theme::ui_text(13.))
+        .line_height(relative(ui::LABEL_LINE))
         .text_color(t.text_primary)
         .hover(move |style| style.bg(hover))
         .on_click(move |_, _, cx| {
@@ -680,50 +690,56 @@ pub(super) fn folded(
                 cx.notify();
             });
         })
-        .child(if call.asker.agent_id.is_empty() {
-            call.from_person
-                .as_ref()
-                .map(|person| {
-                    teammate_chip(
-                        person,
-                        true,
-                        bench.upgrade().as_ref().map(|strong| strong.read(cx)),
-                        cx,
-                    )
-                })
-                .unwrap_or_else(|| div().child(call.asker.name.clone()).into_any_element())
-        } else {
-            crate::chat::agent_pill_of(
-                &call.asker.agent_id,
-                &call.asker.name,
-                asker,
-                11.5,
-                target.clone(),
-                bench,
-                cx,
-            )
-            .into_any_element()
-        })
-        .child(
+        .children((!updates).then(|| {
+            if call.asker.agent_id.is_empty() {
+                call.from_person
+                    .as_ref()
+                    .map(|person| {
+                        teammate_chip(
+                            person,
+                            true,
+                            bench.upgrade().as_ref().map(|strong| strong.read(cx)),
+                            cx,
+                        )
+                    })
+                    .unwrap_or_else(|| div().child(call.asker.name.clone()).into_any_element())
+            } else {
+                crate::chat::agent_pill_of(
+                    &call.asker.agent_id,
+                    &call.asker.name,
+                    asker,
+                    11.5,
+                    target.clone(),
+                    bench,
+                    cx,
+                )
+                .into_any_element()
+            }
+        }))
+        .child(status.unwrap_or_else(|| {
             div()
                 .flex_1()
                 .min_w_0()
                 .truncate()
                 .line_height(relative(ui::LABEL_LINE))
-                .child(prose::plain_headline(call)),
-        )
+                .child(prose::plain_headline(call))
+        }))
         .children(page::work_tag(call, false, t))
         .children(elsewhere.map(|named| named.tag(11.5, cx).flex_none().max_w(px(140.))))
         .child(
             div()
                 .flex_none()
-                .w(px(26.))
+                .when(updated.is_none(), |tail| tail.w(px(26.)))
                 .flex()
                 .justify_end()
                 .text_size(theme::ui_text(11.5))
                 .font_features(theme::tabular())
                 .text_color(t.text_tertiary)
-                .child(prose::age(call)),
+                .child(match (updated, updating::elapsed(call)) {
+                    (Some(tag), _) => tag.into_any_element(),
+                    (None, Some(elapsed)) => elapsed.into_any_element(),
+                    (None, None) => prose::age(call).into_any_element(),
+                }),
         )
         .into_any_element()
 }
