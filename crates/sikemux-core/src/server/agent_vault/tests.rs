@@ -4373,14 +4373,28 @@ async fn payments_deny_hostless_and_non_https_schemes_without_minting_lease() {
         "",
         "   ",
         "about:blank",
+        "about:80",
         "file:///tmp/x.html",
         "data:text/html,<h1>pay</h1>",
         "data:text/html,foo@github.com",
         "blob:https://evil.com/x",
         "javascript:void(0)",
+        "javascript:80",
         "app:finder",
+        "app:80",
+        "http:80",
+        "https:443",
         "file://github.com/share/evil.html",
         "ftp://github.com/",
+        "//github.com",
+        "//attacker@github.com",
+        "\\/attacker@github.com",
+        "/github.com",
+        "\\github.com",
+        "https://*.github.com",
+        "http://*.localhost",
+        "http://.localhost",
+        "https://a*.github.com",
     ];
 
     for (idx, target) in denied_targets.iter().enumerate() {
@@ -4507,7 +4521,15 @@ async fn payments_deny_hostless_and_non_https_schemes_without_minting_lease() {
     .expect("approve github.com");
     assert!(gh_task.await.expect("join").is_ok());
 
-    for spoofed in ["file://github.com/share/evil.html", "ftp://github.com/"] {
+    for spoofed in [
+        "file://github.com/share/evil.html",
+        "ftp://github.com/",
+        "//github.com",
+        "//attacker@github.com",
+        "\\/attacker@github.com",
+        "/github.com",
+        "\\github.com",
+    ] {
         assert!(
             resolve_for_browser(
                 &core,

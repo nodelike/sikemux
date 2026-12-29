@@ -485,9 +485,18 @@ pub(crate) fn sanitize_prompt_title(raw: &str) -> String {
     }
 }
 
+fn is_valid_payment_host(host: &str) -> bool {
+    !host.is_empty() && !host.contains('*') && !host.starts_with('.') && !host.contains("..")
+}
+
 fn is_loopback_host(host: &str) -> bool {
+    if !is_valid_payment_host(host) {
+        return false;
+    }
     host == "localhost"
-        || host.ends_with(".localhost")
+        || host
+            .strip_suffix(".localhost")
+            .is_some_and(|prefix| !prefix.is_empty() && !prefix.ends_with('.'))
         || host
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback())
@@ -523,14 +532,14 @@ fn resolve_payment_target(raw: &str) -> Result<String, PaymentTargetError> {
         match parsed.scheme() {
             "https" => {
                 let norm = normalize_domain(trimmed);
-                if norm.is_empty() {
+                if !is_valid_payment_host(&norm) {
                     return Err(PaymentTargetError::EmptyHost);
                 }
                 Ok(norm)
             }
             "http" => {
                 let norm = normalize_domain(trimmed);
-                if norm.is_empty() {
+                if !is_valid_payment_host(&norm) {
                     return Err(PaymentTargetError::EmptyHost);
                 }
                 if !is_loopback_host(&norm) {
@@ -545,20 +554,41 @@ fn resolve_payment_target(raw: &str) -> Result<String, PaymentTargetError> {
             other => Err(PaymentTargetError::DisallowedScheme(other.to_owned())),
         }
     } else {
-        // Bare host caller (`browser.dialog` auth.host, `desktop_*` bundle IDs). Reject opaque
-        // schemes without `://` (`about:`, `data:`, `javascript:`, `mailto:`, `app:`) and `@`.
-        let head = trimmed.split(['/', '?', '#']).next().unwrap_or(trimmed);
+        // Bare host caller (`browser.dialog` auth.host, `desktop_*` bundle IDs). Reject protocol-
+        // relative/path/query/fragment forms, opaque schemes without `://`, and `@` userinfo.
+        let head = trimmed.split(['/', '\\', '?', '#']).next().unwrap_or("");
+        if head.is_empty()
+            || trimmed.contains(['/', '\\', '?', '#'])
+            || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(PaymentTargetError::EmptyHost);
+        }
         let is_ipv6 = head.starts_with('[')
             || (head.matches(':').count() >= 2 && head.parse::<std::net::Ipv6Addr>().is_ok());
         if !is_ipv6 {
             if let Some((before, after)) = head.split_once(':') {
-                if after.is_empty()
+                let scheme = before.to_ascii_lowercase();
+                let is_known_scheme = matches!(
+                    scheme.as_str(),
+                    "about"
+                        | "app"
+                        | "blob"
+                        | "data"
+                        | "file"
+                        | "ftp"
+                        | "http"
+                        | "https"
+                        | "javascript"
+                        | "mailto"
+                        | "ws"
+                        | "wss"
+                );
+                if is_known_scheme
+                    || after.is_empty()
                     || !after.chars().all(|c| c.is_ascii_digit())
                     || after.parse::<u16>().is_err()
                 {
-                    return Err(PaymentTargetError::DisallowedScheme(
-                        before.to_ascii_lowercase(),
-                    ));
+                    return Err(PaymentTargetError::DisallowedScheme(scheme));
                 }
             }
         }
@@ -566,7 +596,7 @@ fn resolve_payment_target(raw: &str) -> Result<String, PaymentTargetError> {
             return Err(PaymentTargetError::EmptyHost);
         }
         let norm = normalize_domain(trimmed);
-        if norm.is_empty() {
+        if !is_valid_payment_host(&norm) {
             return Err(PaymentTargetError::EmptyHost);
         }
         Ok(norm)
