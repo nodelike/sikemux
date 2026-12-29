@@ -57,6 +57,60 @@ fn is_screenshot_thumbnail(path: &Path) -> bool {
         .contains("/TemporaryItems/NSIRD_screencaptureui_")
 }
 
+/// Folders macOS protects per app bundle under Privacy & Security, so `Sikemux Core` can be
+/// refused with `EPERM` even when `Sikemux.app` just received the file from a drop or picker.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_HOME_PRIVACY_DIRS: [&str; 6] = [
+    "Desktop",
+    "Documents",
+    "Downloads",
+    "Pictures",
+    "Movies",
+    "Music",
+];
+
+/// Whether `path` sits in a macOS privacy-protected folder outside `workspaces`, where
+/// `Sikemux Core` (a separate signed bundle from `Sikemux.app`) may lack TCC read access.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn is_macos_privacy_path(path: &Path, home: Option<&Path>, workspaces: &[&Path]) -> bool {
+    if workspaces
+        .iter()
+        .any(|root| !root.as_os_str().is_empty() && path.starts_with(root))
+    {
+        return false;
+    }
+    if path.starts_with("/Volumes") {
+        return true;
+    }
+    let Some(home) = home.filter(|home| !home.as_os_str().is_empty()) else {
+        return false;
+    };
+    let Ok(rel) = path.strip_prefix(home) else {
+        return false;
+    };
+    let mut comps = rel.components().filter_map(|component| match component {
+        std::path::Component::Normal(part) => part.to_str(),
+        _ => None,
+    });
+    let Some(first) = comps.next() else {
+        return false;
+    };
+    if MACOS_HOME_PRIVACY_DIRS
+        .iter()
+        .any(|dir| first.eq_ignore_ascii_case(dir))
+    {
+        return true;
+    }
+    if first.eq_ignore_ascii_case("Library") {
+        return comps.next().is_some_and(|second| {
+            second.eq_ignore_ascii_case("Mobile Documents")
+                || second.eq_ignore_ascii_case("Containers")
+                || second.eq_ignore_ascii_case("Group Containers")
+        });
+    }
+    false
+}
+
 /// `path`, or for a screenshot's thumbnail a copy of it in the temporary folder that stays
 /// after macOS deletes the original.
 pub fn lasting(path: &Path) -> PathBuf {
@@ -287,7 +341,8 @@ impl Composing {
 impl Workbench {
     /// Hands the next message of `agent`'s chat files the person chose on this host. A chat
     /// on another host cannot read them where they are, so they go to its core to keep, as a
-    /// screenshot's thumbnail does, which is gone once the drop is over.
+    /// screenshot's thumbnail or a macOS privacy-protected file outside the agent's workspace
+    /// does, since `Sikemux Core` runs as a separate macOS bundle with its own TCC permissions.
     pub fn attach(
         &mut self,
         agent: &str,
@@ -296,8 +351,19 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let elsewhere = *self.chat_target(agent).place() != Place::This;
+        #[cfg(target_os = "macos")]
+        let (home, workspaces) = if elsewhere {
+            (None, Vec::new())
+        } else {
+            (
+                self.home_at(&Place::This).map(PathBuf::from),
+                self.agent_workspaces(agent),
+            )
+        };
         let composing = self.composing(agent);
         let (mut keep, mut there): (Vec<PathBuf>, Vec<PathBuf>) = (Vec::new(), Vec::new());
+        #[cfg(target_os = "macos")]
+        let mut stage_local: Vec<PathBuf> = Vec::new();
         for path in paths {
             let going = composing.and_then(|composing| {
                 (composing.kept_from.get(&path))
@@ -306,13 +372,47 @@ impl Workbench {
             match going {
                 Some(kept) => there.push(kept.clone()),
                 None if elsewhere || is_screenshot_thumbnail(&path) => keep.push(path),
+                #[cfg(target_os = "macos")]
+                None if {
+                    let roots: Vec<&Path> = workspaces.iter().map(PathBuf::as_path).collect();
+                    is_macos_privacy_path(&path, home.as_deref(), &roots)
+                } =>
+                {
+                    stage_local.push(path);
+                }
                 None => there.push(path),
             }
         }
         if !keep.is_empty() {
-            self.keep_files(agent, keep, window, cx);
+            self.keep_files(agent, keep, false, window, cx);
+        }
+        #[cfg(target_os = "macos")]
+        if !stage_local.is_empty() {
+            self.keep_files(agent, stage_local, true, window, cx);
         }
         self.attach_there(agent, there, Vec::new(), window, cx);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn agent_workspaces(&self, agent: &str) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        let Some(view) = self.this_view() else {
+            return roots;
+        };
+        if let Some(saved) = view.workspace.agents.iter().find(|saved| saved.id == agent) {
+            roots.push(saved.cwd.clone());
+            if let Some(project) = view
+                .workspace
+                .projects
+                .iter()
+                .find(|project| project.id == saved.project)
+            {
+                if project.path != saved.cwd {
+                    roots.push(project.path.clone());
+                }
+            }
+        }
+        roots
     }
 
     /// Hands the next message of `agent`'s chat files that are already where the agent runs,
@@ -472,33 +572,52 @@ impl Workbench {
     }
 
     /// Reads files off the window's thread and has the chat's core keep each, attaching it
-    /// once the core says where it went; one too large to send is said so.
+    /// once the core says where it went. When `fallback_to_path` is true (local macOS TCC
+    /// staging), directories, oversized files, and unreadable paths fall back to attaching the
+    /// original path instead of failing as cross-host transfers.
     fn keep_files(
         &self,
         agent: &str,
         paths: Vec<PathBuf>,
+        fallback_to_path: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        enum ReadOutcome {
+            Bytes(Vec<u8>),
+            TooLarge,
+            Error(std::io::Error),
+            Fallback,
+        }
         let agent = agent.to_owned();
         let read = cx.background_spawn(async move {
             paths
                 .into_iter()
                 .map(|path| {
-                    let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
-                    let bytes = (size <= MAX_KEPT).then(|| std::fs::read(&path));
-                    (path, bytes)
+                    let outcome = match std::fs::metadata(&path) {
+                        Ok(meta) if meta.is_dir() && fallback_to_path => ReadOutcome::Fallback,
+                        Ok(meta) if meta.len() > MAX_KEPT => match fallback_to_path {
+                            true => ReadOutcome::Fallback,
+                            false => ReadOutcome::TooLarge,
+                        },
+                        _ => match std::fs::read(&path) {
+                            Ok(bytes) => ReadOutcome::Bytes(bytes),
+                            Err(_) if fallback_to_path => ReadOutcome::Fallback,
+                            Err(error) => ReadOutcome::Error(error),
+                        },
+                    };
+                    (path, outcome)
                 })
                 .collect::<Vec<_>>()
         });
         cx.spawn_in(window, async move |this, cx| {
-            for (path, bytes) in read.await {
+            for (path, outcome) in read.await {
                 let name = path.file_name().map_or_else(
                     || "screenshot.png".to_owned(),
                     |name| name.to_string_lossy().into_owned(),
                 );
-                match bytes {
-                    Some(Ok(bytes)) => {
+                match outcome {
+                    ReadOutcome::Bytes(bytes) => {
                         let mime = mime_of(&path);
                         let (owner, from) = (agent.clone(), path.clone());
                         let kept =
@@ -516,7 +635,13 @@ impl Workbench {
                         })
                         .ok();
                     }
-                    Some(Err(error)) => {
+                    ReadOutcome::Fallback => {
+                        this.update_in(cx, |bench, window, cx| {
+                            bench.attach_there(&agent, vec![path], Vec::new(), window, cx)
+                        })
+                        .ok();
+                    }
+                    ReadOutcome::Error(error) => {
                         let note = match path.is_dir() {
                             true => t!(
                                 "{name} is a folder, which can't go to another host",
@@ -531,7 +656,7 @@ impl Workbench {
                         })
                         .ok();
                     }
-                    None => {
+                    ReadOutcome::TooLarge => {
                         let note = t!(
                             "{name} is over {megabytes} MB, too large to send to the chat",
                             name = name,

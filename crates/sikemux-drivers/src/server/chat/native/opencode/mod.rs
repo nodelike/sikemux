@@ -256,6 +256,57 @@ fn refused(error: Refused) -> String {
     error.message
 }
 
+const UNABLE_TO_READ_ATTACHMENT: &str = "Unable to read attachment: ";
+
+fn prompt_refused(error: Refused) -> String {
+    explain_unreadable_attachment(&error.message).unwrap_or(error.message)
+}
+
+fn explain_unreadable_attachment(message: &str) -> Option<String> {
+    let uri = message.strip_prefix(UNABLE_TO_READ_ATTACHMENT)?.trim();
+    let path = url::Url::parse(uri).ok()?.to_file_path().ok()?;
+    explain_unreadable_path(&path, probe_read_error(&path)?)
+}
+
+fn probe_read_error(path: &std::path::Path) -> Option<std::io::Error> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => std::fs::read_dir(path).err(),
+        Ok(_) => std::fs::File::open(path).err(),
+        Err(error) => {
+            #[cfg(target_os = "macos")]
+            if error.raw_os_error() != Some(libc::EPERM) {
+                if let Some(parent_err) = path
+                    .parent()
+                    .and_then(|parent| std::fs::read_dir(parent).err())
+                    .filter(|err| err.raw_os_error() == Some(libc::EPERM))
+                {
+                    return Some(parent_err);
+                }
+            }
+            Some(error)
+        }
+    }
+}
+
+fn explain_unreadable_path(path: &std::path::Path, error: std::io::Error) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    if error.raw_os_error() == Some(libc::EPERM) {
+        return Some(format!(
+            "macOS does not let Sikemux read {}. Turn on Sikemux Core in System Settings > \
+             Privacy & Security > Files and Folders, or add it under Full Disk Access, then \
+             try again. If it is already on, run `sikemux restart` in a terminal.",
+            path.display()
+        ));
+    }
+    if error.kind() == std::io::ErrorKind::NotFound {
+        return Some(format!(
+            "The attached file could not be read because it no longer exists: {}",
+            path.display()
+        ));
+    }
+    None
+}
+
 /// The session's permission rules for a chat in `mode` on an agent whose own rules are `agent`.
 /// OpenCode applies a session's rules after its agent's, and the last matching rule wins. YOLO
 /// turns every ask into an allow and keeps what the agent denies. Normal asks before commands
@@ -701,7 +752,7 @@ impl Backend for Opencode {
             .client
             .post(&self.driver.path(route), body)
             .await;
-        match sent.map_err(refused) {
+        match sent.map_err(prompt_refused) {
             Ok(sent) => self.driver.sent(&prompt, &sent),
             Err(said) => {
                 let effects = self.driver.session.locked().refused(turn, said);
@@ -731,7 +782,7 @@ impl Backend for Opencode {
                 .client
                 .post(&driver.path("/prompt"), body)
                 .await
-                .map_err(refused)?;
+                .map_err(prompt_refused)?;
             driver.sent(&prompt, &sent);
             driver
                 .sink
@@ -985,5 +1036,80 @@ mod tests {
             prompt_body(&said("hi"), shape).unwrap(),
             json!({ "text": "hi", "files": [] })
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prompt_body_encodes_spaces_percent_narrow_nbsp_and_non_ascii_paths() {
+        let paths = vec![
+            "/Users/alex/Desktop/Screenshot 2026-12-28 at 23.11.56.png".to_owned(),
+            "/Users/alex/Desktop/Screenshot 2026-12-28 at 11.11.56\u{202f}PM.png".to_owned(),
+            "/Users/alex/Desktop/Screenshot%20literal.png".to_owned(),
+            "/Users/alex/Desktop/café #1 ?v=2.png".to_owned(),
+        ];
+        let prompt = Prompt {
+            paths: paths.clone(),
+            ..said("look")
+        };
+        let body = prompt_body(&prompt, Shape::Flat).unwrap();
+        let files = body["files"].as_array().unwrap();
+        assert_eq!(files.len(), paths.len());
+        assert_eq!(
+            files[0]["uri"],
+            "file:///Users/alex/Desktop/Screenshot%202026-12-28%20at%2023.11.56.png"
+        );
+        assert_eq!(
+            files[1]["uri"],
+            "file:///Users/alex/Desktop/Screenshot%202026-12-28%20at%2011.11.56%E2%80%AFPM.png"
+        );
+        assert_eq!(
+            files[2]["uri"],
+            "file:///Users/alex/Desktop/Screenshot%2520literal.png"
+        );
+        for (file, raw) in files.iter().zip(&paths) {
+            let uri = file["uri"].as_str().unwrap();
+            let decoded = url::Url::parse(uri).unwrap().to_file_path().unwrap();
+            assert_eq!(decoded, std::path::PathBuf::from(raw));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explain_unreadable_attachment_decodes_missing_file_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "Screenshot 2026-12-28 at 23.11.56.png",
+            "Screenshot 2026-12-28 at 11.11.56\u{202f}PM.png",
+            "Screenshot%20literal.png",
+            "café.png",
+        ] {
+            let missing = dir.path().join(name);
+            let uri = url::Url::from_file_path(&missing).unwrap();
+            let raw = format!("Unable to read attachment: {uri}");
+            let explained = explain_unreadable_attachment(&raw).unwrap();
+            assert!(
+                explained.contains(&missing.display().to_string()),
+                "expected decoded path {} in {explained}",
+                missing.display()
+            );
+            assert!(explained.contains("no longer exists"));
+        }
+        assert_eq!(explain_unreadable_attachment("Some other error"), None);
+        assert_eq!(
+            explain_unreadable_attachment("Unable to read attachment: /raw/path.png"),
+            None
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn explain_unreadable_path_guides_macos_tcc_on_eperm() {
+        let path =
+            std::path::Path::new("/Users/alex/Desktop/Screenshot 2026-12-28 at 23.11.56.png");
+        let explained =
+            explain_unreadable_path(path, std::io::Error::from_raw_os_error(libc::EPERM)).unwrap();
+        assert!(explained.contains("Sikemux Core"));
+        assert!(explained.contains("Files and Folders"));
+        assert!(explained.contains(&path.display().to_string()));
     }
 }

@@ -188,3 +188,58 @@ fn chip_inside_tracked_heading_matches_measured_width_without_clipping(cx: &mut 
         "chip width ({heading_w:?}) should fit measured box ({measured_w:?}) without clipping"
     );
 }
+
+#[test]
+fn macos_privacy_paths_outside_workspace_are_staged_for_core() {
+    let home = Path::new("/Users/alex");
+    let workspace = [Path::new("/Users/alex/proj/app")];
+    assert!(is_macos_privacy_path(
+        Path::new("/Users/alex/Desktop/Screenshot 2026-12-28 at 23.11.56.png"),
+        Some(home),
+        &workspace,
+    ));
+    assert!(is_macos_privacy_path(
+        Path::new("/Users/alex/Desktop/Screenshot 2026-12-28 at 11.11.56\u{202f}PM.png"),
+        Some(home),
+        &workspace,
+    ));
+    assert!(is_macos_privacy_path(
+        Path::new("/Users/alex/Downloads/mockup.png"),
+        Some(home),
+        &workspace,
+    ));
+    assert!(is_macos_privacy_path(
+        Path::new("/Users/alex/Documents/notes.pdf"),
+        Some(home),
+        &workspace,
+    ));
+    assert!(is_macos_privacy_path(
+        Path::new("/Users/alex/Library/Mobile Documents/com~apple~CloudDocs/shot.png"),
+        Some(home),
+        &workspace,
+    ));
+    assert!(is_macos_privacy_path(
+        Path::new("/Volumes/Drive/shot.png"),
+        Some(home),
+        &workspace,
+    ));
+
+    // Files inside the workspace itself stay on their real path so the agent can edit them.
+    let desktop_workspace = [Path::new("/Users/alex/Desktop/my-repo")];
+    assert!(!is_macos_privacy_path(
+        Path::new("/Users/alex/Desktop/my-repo/src/main.rs"),
+        Some(home),
+        &desktop_workspace,
+    ));
+    // Non-TCC project/temp paths are not copied unnecessarily.
+    assert!(!is_macos_privacy_path(
+        Path::new("/Users/alex/proj/app/src/main.rs"),
+        Some(home),
+        &workspace,
+    ));
+    assert!(!is_macos_privacy_path(
+        Path::new("/tmp/scratch.png"),
+        Some(home),
+        &workspace,
+    ));
+}
