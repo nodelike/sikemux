@@ -371,7 +371,11 @@ pub(crate) fn caller_boundary_org(
         }) {
             return Some(org);
         }
-        if let Some(agent) = core.workspaces().agent(id) {
+        if let Some(agent) = core
+            .workspaces()
+            .agent(id)
+            .or_else(|| core.workspaces().closed_agent(id))
+        {
             if let Some(proj) = core
                 .workspaces()
                 .projects()
@@ -388,6 +392,11 @@ pub(crate) fn caller_boundary_org(
                     .and_then(|s| s.org_id)
                     .filter(|o| !o.trim().is_empty())
                 {
+                    return Some(org);
+                }
+            }
+            if !agent.project.is_empty() {
+                if let Some(org) = boundary_org_id(core, &agent.project) {
                     return Some(org);
                 }
             }
@@ -410,6 +419,9 @@ pub(crate) fn caller_boundary_org(
             resolved
         };
         if let Some(org) = boundary_org_id(core, &candidate) {
+            return Some(org);
+        }
+        if let Some(org) = boundary_org_id(core, project) {
             return Some(org);
         }
     }
@@ -447,6 +459,26 @@ pub(crate) fn server_for_project(
         .or_else(|| boundary_org_id(core, &canonical_str))
         .or_else(|| boundary_org_id(core, &raw_str));
     match org_id {
+        Some(org) => core
+            .servers()
+            .for_org_str(&org)
+            .map(|(server, _)| server)
+            .ok_or_else(|| {
+                crate::server::CoreError::from("no connected server owns that organization")
+            }),
+        None => Ok(core.servers().primary()),
+    }
+}
+
+/// Resolves the connected server owning the caller's isolation boundary Org ID (across Space
+/// Chief, open or closed agent's project/space/cwd, and project folder), or the primary server
+/// outside any org boundary. Fails closed when an org boundary has no connected server.
+pub(crate) fn server_for_caller(
+    core: &Core,
+    agent_id: Option<&str>,
+    project: &str,
+) -> crate::server::CoreResult<Arc<crate::server::registry::ServerContext>> {
+    match caller_boundary_org(core, agent_id, project) {
         Some(org) => core
             .servers()
             .for_org_str(&org)

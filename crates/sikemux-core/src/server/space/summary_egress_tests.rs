@@ -1217,6 +1217,8 @@ async fn shared_page_update_project_egress_without_taint_mail_draft_id_request_c
                 access_level: None,
                 org_id: None,
                 project_id: None,
+                server_id: None,
+                app_origin: None,
             },
             None,
         )

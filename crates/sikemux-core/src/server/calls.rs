@@ -514,10 +514,7 @@ calls! { core, client, method, params;
         super::chat::authenticate(&core, &params.agent_id, params.method_id).await?
     },
     "shareChat" = ShareChat: Owner, signs("Share a chat through a link."), counted => {
-        let server = match core.workspaces().agent(&params.agent_id) {
-            Some(agent) => super::shares::server_for_project(&core, std::path::Path::new(&agent.project))?,
-            None => core.servers().primary(),
-        };
+        let server = super::shares::server_for_caller(&core, Some(&params.agent_id), "")?;
         share::share_chat_for_on(&core, &server, params)?
     },
     "stopShare" = StopShare: Owner => share::stop(&core, &params.id)?,

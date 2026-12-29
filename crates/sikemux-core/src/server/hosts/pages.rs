@@ -57,6 +57,10 @@ pub(crate) struct SyncedShare {
     pub org_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_origin: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -812,34 +816,36 @@ pub(super) async fn list_here(core: &Arc<Core>, params: ListPagesParams) -> Answ
     let pages = blocking(move || {
         let open_calls = core_list.harness().questions.open_ids();
         let limit = params.limit.clamp(1, page_index::LIBRARY_HOLDS);
-        if !params.agents.is_empty() {
-            return core_list
+        let mut pages = if !params.agents.is_empty() {
+            core_list
                 .harness()
                 .page_index
                 .list_for_agents(&params.agents, &params.words, &open_calls, limit)
-                .map_err(crate::server::CoreError::from);
-        }
-        if params.all_projects {
-            return core_list
+                .map_err(crate::server::CoreError::from)?
+        } else if params.all_projects {
+            core_list
                 .harness()
                 .page_index
                 .list(&params.words, None, &open_calls, limit)
-                .map_err(crate::server::CoreError::from);
-        }
-        let projects = matching_local_projects(
-            &core_list,
-            params.lead_agent_id.as_deref(),
-            params.identity.as_deref(),
-            params.root_commit.as_deref(),
-        );
-        if projects.is_empty() {
-            return Ok(Vec::new());
-        }
-        core_list
-            .harness()
-            .page_index
-            .list_for_projects(&projects, &params.words, &open_calls, limit)
-            .map_err(crate::server::CoreError::from)
+                .map_err(crate::server::CoreError::from)?
+        } else {
+            let projects = matching_local_projects(
+                &core_list,
+                params.lead_agent_id.as_deref(),
+                params.identity.as_deref(),
+                params.root_commit.as_deref(),
+            );
+            if projects.is_empty() {
+                return Ok(Vec::new());
+            }
+            core_list
+                .harness()
+                .page_index
+                .list_for_projects(&projects, &params.words, &open_calls, limit)
+                .map_err(crate::server::CoreError::from)?
+        };
+        crate::server::harness::pages::rebind_listed_pages_share_urls(&core_list, &mut pages);
+        Ok(pages)
     })
     .await
     .map_err(|error| error.to_string())?;
@@ -979,6 +985,8 @@ pub(crate) async fn sync_share_to_linked_hosts(
             access_level: link.access_level,
             org_id: link.org_id,
             project_id: link.project_id,
+            server_id: link.server_id,
+            app_origin: link.app_origin,
         }),
     };
     let params = params_of::<asks::SyncPageShare>(&payload);
@@ -1026,6 +1034,8 @@ pub(super) async fn sync_share_here(core: &Arc<Core>, params: SyncPageShareParam
                 access_level: synced.access_level,
                 org_id: synced.org_id,
                 project_id: synced.project_id,
+                server_id: synced.server_id,
+                app_origin: synced.app_origin,
             };
             let updated = blocking(move || {
                 index
@@ -1107,6 +1117,8 @@ pub(crate) async fn find_share_elsewhere(
                 access_level: synced.access_level,
                 org_id: synced.org_id,
                 project_id: synced.project_id,
+                server_id: synced.server_id,
+                app_origin: synced.app_origin,
             });
             break;
         }
@@ -1139,6 +1151,8 @@ pub(super) async fn find_share_here(core: &Arc<Core>, params: FindPageShareParam
                     access_level: link.access_level,
                     org_id: link.org_id,
                     project_id: link.project_id,
+                    server_id: link.server_id,
+                    app_origin: link.app_origin,
                 }));
             }
             if let Some(stored) = index
@@ -1149,9 +1163,11 @@ pub(super) async fn find_share_here(core: &Arc<Core>, params: FindPageShareParam
                     id: stored.share_id,
                     key: stored.key,
                     told: stored.told,
-                    access_level: None,
-                    org_id: None,
-                    project_id: None,
+                    access_level: stored.access_level,
+                    org_id: stored.org_id,
+                    project_id: stored.project_id,
+                    server_id: stored.server_id,
+                    app_origin: stored.app_origin,
                 }));
             }
             return Ok(None);
@@ -1173,6 +1189,8 @@ pub(super) async fn find_share_here(core: &Arc<Core>, params: FindPageShareParam
                     access_level: link.access_level,
                     org_id: link.org_id,
                     project_id: link.project_id,
+                    server_id: link.server_id,
+                    app_origin: link.app_origin,
                 }));
             }
             let key = format!("page:{page_id}");
@@ -1184,9 +1202,11 @@ pub(super) async fn find_share_here(core: &Arc<Core>, params: FindPageShareParam
                     id: stored.share_id,
                     key: stored.key,
                     told: stored.told,
-                    access_level: None,
-                    org_id: None,
-                    project_id: None,
+                    access_level: stored.access_level,
+                    org_id: stored.org_id,
+                    project_id: stored.project_id,
+                    server_id: stored.server_id,
+                    app_origin: stored.app_origin,
                 }));
             }
         }
@@ -1205,6 +1225,8 @@ pub(super) async fn find_share_here(core: &Arc<Core>, params: FindPageShareParam
                     access_level: link.access_level,
                     org_id: link.org_id,
                     project_id: link.project_id,
+                    server_id: link.server_id,
+                    app_origin: link.app_origin,
                 }));
             }
         }
@@ -1311,6 +1333,8 @@ fn build_meta(
             access_level: link.access_level,
             org_id: link.org_id,
             project_id: link.project_id,
+            server_id: link.server_id,
+            app_origin: link.app_origin,
         });
     PageMeta {
         id: id.to_owned(),
@@ -1493,6 +1517,8 @@ fn store_unpacked(core: &Core, meta: &PageMeta, notify_chief: bool) {
                 access_level: share.access_level.clone(),
                 org_id: share.org_id.clone(),
                 project_id: share.project_id.clone(),
+                server_id: share.server_id.clone(),
+                app_origin: share.app_origin.clone(),
             };
             let _ = index.record_synced_share(&meta.id, &meta.agent, &meta.title, &link);
         }

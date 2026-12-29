@@ -2275,30 +2275,501 @@ async fn self_hosted_deliverables_and_pages_use_owning_server_app_origin() {
     );
     assert!(cloud_state.locked().ended.is_empty());
 
-    // 5. When a self-hosted EE server IS the primary server, even unlinked deliverables use its origin.
+    // 5. Switching the primary server to EE preserves already-shared Cloud links (and stops them on
+    //    Cloud), while newly shared unlinked deliverables upload to and use the new primary EE origin.
     let mut ee_primary = ServerEntry::from_origin(&ee_api, None, None, true).unwrap();
     ee_primary.app_origin = EE_APP_ORIGIN.to_owned();
     core.servers().add_or_update(ee_primary, true).unwrap();
 
-    let personal_info_under_ee_primary = deliverable_info(
+    let existing_personal_info = deliverable_info(
         &core,
         DeliverableInfoParams {
-            paths: vec![personal_file_str],
+            paths: vec![personal_file_str.clone()],
             page_ids: Vec::new(),
             title: None,
         },
     )
     .await
     .unwrap();
+    assert_eq!(
+        existing_personal_info.shared.as_ref().map(|s| s.url.as_str()),
+        Some(personal_shared.share.url.as_str()),
+        "already-uploaded Cloud deliverable must keep its Cloud origin after primary server changes"
+    );
+
+    stop_deliverable_share(
+        &core,
+        StopDeliverableShareParams {
+            share_id: Some(personal_shared.share.share_id.clone()),
+            path: None,
+            items: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        cloud_state
+            .locked()
+            .ended
+            .get(&personal_shared.share.share_id)
+            .copied(),
+        Some(true),
+        "stopping a pre-existing Cloud deliverable after primary switch must delete on Cloud"
+    );
+
+    let fresh_unlinked = personal_proj.join("fresh.csv");
+    std::fs::write(&fresh_unlinked, "col\nval\n").unwrap();
+    let fresh_unlinked_str = fresh_unlinked.to_string_lossy().into_owned();
+    let fresh_shared = share_deliverable(
+        &core,
+        ShareDeliverableParams {
+            items: vec![ShareSource::File {
+                path: fresh_unlinked_str.clone(),
+                title: None,
+            }],
+            title: None,
+            told: false,
+            strip_speaker_notes: true,
+            share_id: None,
+            access_level: None,
+            org_id: None,
+            project_id: None,
+        },
+    )
+    .await
+    .unwrap();
     assert!(
-        personal_info_under_ee_primary
-            .shared
-            .as_ref()
-            .unwrap()
+        fresh_shared
+            .share
             .url
             .starts_with(&format!("{EE_APP_ORIGIN}/p/")),
-        "primary self-hosted server must use its configured app_origin instead of app.sikemux.com"
+        "new unlinked deliverable under primary self-hosted server must use its app_origin, got {}",
+        fresh_shared.share.url
     );
+    let fresh_info = deliverable_info(
+        &core,
+        DeliverableInfoParams {
+            paths: vec![fresh_unlinked_str],
+            page_ids: Vec::new(),
+            title: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fresh_info.shared.as_ref().map(|s| s.url.as_str()),
+        Some(fresh_shared.share.url.as_str())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn share_url_and_stop_stay_pinned_to_upload_server_after_project_links_to_ee() {
+    use crate::server::harness::deliverables::deliverable_info;
+    use crate::server::registry::ServerEntry;
+    use crate::server::workspace;
+    use sikemux_calls::harness::{DeliverableInfoParams, PagesParams};
+    use sikemux_calls::workspace::{AddProjectParams, SpacesParams, UpdateProjectParams};
+    use sikemux_view::workspace::SpaceInfo;
+
+    const EE_APP_ORIGIN: &str = "https://app.sikemux.swishx.com";
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let repo = dir.path().join("marketingiq");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+
+    let cloud_state = Arc::new(Mutex::new(ServerState::default()));
+    let cloud_api = stand_in_server(cloud_state.clone()).await;
+    let ee_state = Arc::new(Mutex::new(ServerState::default()));
+    let ee_api = stand_in_server(ee_state.clone()).await;
+
+    let core = signed_in_core(&data, &cloud_api);
+    let cloud_origin = core.servers().primary().app_origin();
+    let repo_info = workspace::add_project(&core, AddProjectParams::at(repo.clone()))
+        .await
+        .unwrap();
+
+    // 1. Share an artifact BEFORE the project is linked to an EE org (uploads to Cloud).
+    let old_src = repo.join("academy.html");
+    std::fs::write(&old_src, "<!doctype html><body><h1>Academy v1</h1></body>").unwrap();
+    let old_shown = show_page(
+        &core,
+        show_request(
+            &repo.to_string_lossy(),
+            "agent-old",
+            &old_src,
+            "SwishX Academy",
+        ),
+    )
+    .await
+    .unwrap();
+    let old_page_id = old_shown["page"]["id"].as_str().unwrap().to_owned();
+    let old_share = share_page(
+        &core,
+        SharePageParams {
+            id: old_page_id.clone(),
+            lifetime_ms: 0,
+            anyone: true,
+            told: true,
+            theme: String::new(),
+            share_id: None,
+            access_level: None,
+            org_id: None,
+            project_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(old_share.url.starts_with(&format!("{cloud_origin}/p/")));
+    assert_eq!(cloud_state.locked().puts, 1);
+    assert_eq!(ee_state.locked().puts, 0);
+
+    // 2. Connect the self-hosted EE server and move the project into the EE org Space.
+    let mut ee_entry = ServerEntry::from_origin(&ee_api, None, None, false).unwrap();
+    ee_entry.app_origin = EE_APP_ORIGIN.to_owned();
+    let ee_server = core.servers().add_or_update(ee_entry, false).unwrap();
+    ee_server
+        .remote
+        .stand_in(SecretKey::generate(), Some("usr_swishx"), Vec::new());
+    let ee_org = ee_server.canonical_org_id("org_swishx");
+    workspace::set_spaces(
+        &core,
+        SpacesParams {
+            spaces: vec![SpaceInfo {
+                id: "sp-swishx".into(),
+                name: "SwishX".into(),
+                icon: "building".into(),
+                browser_profile: None,
+                org_id: Some(ee_org),
+                chief: None,
+                overlap_spaces: Vec::new(),
+            }],
+        },
+    )
+    .unwrap();
+    workspace::update_project(
+        &core,
+        UpdateProjectParams::space(repo_info.id, Some("sp-swishx".into())),
+    )
+    .unwrap();
+
+    // 3. Share a second artifact AFTER linking to EE (uploads to EE).
+    let new_src = repo.join("undrift.html");
+    std::fs::write(&new_src, "<!doctype html><body><h1>Undrift</h1></body>").unwrap();
+    let new_shown = show_page(
+        &core,
+        show_request(
+            &repo.to_string_lossy(),
+            "agent-new",
+            &new_src,
+            "Undrift Report",
+        ),
+    )
+    .await
+    .unwrap();
+    let new_page_id = new_shown["page"]["id"].as_str().unwrap().to_owned();
+    let new_share = share_page(
+        &core,
+        SharePageParams {
+            id: new_page_id.clone(),
+            lifetime_ms: 0,
+            anyone: true,
+            told: false,
+            theme: String::new(),
+            share_id: None,
+            access_level: None,
+            org_id: None,
+            project_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(new_share.url.starts_with(&format!("{EE_APP_ORIGIN}/p/")));
+    assert_eq!(ee_state.locked().puts, 1);
+
+    // 4. Every read surface keeps the old share on Cloud and the new share on EE (zero false 404s).
+    let lib = library(
+        &core,
+        PagesParams {
+            project: repo.to_string_lossy().into_owned(),
+            words: String::new(),
+            agent: None,
+        },
+    )
+    .await
+    .unwrap();
+    let old_row = lib.iter().find(|p| p.id == old_page_id).unwrap();
+    let new_row = lib.iter().find(|p| p.id == new_page_id).unwrap();
+    assert_eq!(
+        old_row.shared.as_ref().map(|s| s.url.as_str()),
+        Some(old_share.url.as_str()),
+        "pre-EE Cloud share must keep its Cloud URL in library()"
+    );
+    assert_eq!(
+        new_row.shared.as_ref().map(|s| s.url.as_str()),
+        Some(new_share.url.as_str()),
+        "EE share must keep its EE URL in library()"
+    );
+
+    let read_old = read_page(&core, PageParams::new(&old_page_id))
+        .await
+        .unwrap();
+    assert_eq!(
+        read_old
+            .page
+            .as_ref()
+            .and_then(|p| p.shared.as_ref())
+            .map(|s| s.url.as_str()),
+        Some(old_share.url.as_str())
+    );
+    let info_old = deliverable_info(
+        &core,
+        DeliverableInfoParams {
+            paths: Vec::new(),
+            page_ids: vec![old_page_id.clone()],
+            title: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        info_old.shared.as_ref().map(|s| s.url.as_str()),
+        Some(old_share.url.as_str())
+    );
+
+    // 5. Updating the Cloud-shared page inside an EE org project must fail closed (zero EE->Cloud leak).
+    std::fs::write(
+        &old_src,
+        "<!doctype html><body><h1>Academy v2 org</h1></body>",
+    )
+    .unwrap();
+    show_page(
+        &core,
+        show_request(
+            &repo.to_string_lossy(),
+            "agent-old",
+            &old_src,
+            "SwishX Academy",
+        ),
+    )
+    .await
+    .unwrap();
+    let _ = sync_pending(&core, &data, 0).await;
+    assert_eq!(
+        cloud_state.locked().puts,
+        1,
+        "background sync must not upload post-EE-link edits to the old Cloud server"
+    );
+    let (_, problem) = core
+        .harness()
+        .page_index
+        .share_status(&old_page_id)
+        .unwrap()
+        .unwrap();
+    assert!(
+        problem
+            .as_deref()
+            .is_some_and(|msg| msg.contains("another server")),
+        "expected cross-server refusal problem, got {problem:?}"
+    );
+
+    let reshare_err = share_page(
+        &core,
+        SharePageParams {
+            id: old_page_id.clone(),
+            lifetime_ms: 0,
+            anyone: true,
+            told: false,
+            theme: String::new(),
+            share_id: None,
+            access_level: None,
+            org_id: None,
+            project_id: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        reshare_err.message.contains("another server"),
+        "expected cross-server refusal on share_page, got {}",
+        reshare_err.message
+    );
+
+    // 6. Stopping each share routes DELETE to the exact server holding it (zero orphaned links).
+    let old_share_id = old_share
+        .url
+        .rsplit("/p/")
+        .next()
+        .unwrap()
+        .split('#')
+        .next()
+        .unwrap()
+        .to_owned();
+    let new_share_id = new_share
+        .url
+        .rsplit("/p/")
+        .next()
+        .unwrap()
+        .split('#')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    stop_page_share(&core, PageParams::new(&old_page_id))
+        .await
+        .unwrap();
+    assert_eq!(
+        cloud_state.locked().ended.get(&old_share_id).copied(),
+        Some(true),
+        "stopping old Cloud share must DELETE on Cloud"
+    );
+    assert!(ee_state.locked().ended.is_empty());
+
+    stop_page_share(&core, PageParams::new(&new_page_id))
+        .await
+        .unwrap();
+    assert_eq!(
+        ee_state.locked().ended.get(&new_share_id).copied(),
+        Some(true),
+        "stopping EE share must DELETE on EE"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn server_for_agent_and_page_context_resolve_org_for_open_and_closed_agents_by_project_uuid()
+{
+    use crate::server::registry::ServerEntry;
+    use crate::server::workspace;
+    use sikemux_calls::workspace::{AddProjectParams, SpacesParams, UpdateProjectParams};
+    use sikemux_view::workspace::{SpaceInfo, WorkspaceAgent};
+    use sikemux_wire::protocol::PermissionMode;
+
+    const EE_APP_ORIGIN: &str = "https://app.sikemux.swishx.com";
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let ee_proj = dir.path().join("swishx-studio");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&ee_proj).unwrap();
+
+    let cloud_state = Arc::new(Mutex::new(ServerState::default()));
+    let cloud_api = stand_in_server(cloud_state.clone()).await;
+    let ee_state = Arc::new(Mutex::new(ServerState::default()));
+    let ee_api = stand_in_server(ee_state.clone()).await;
+
+    let core = signed_in_core(&data, &cloud_api);
+    let mut ee_entry = ServerEntry::from_origin(&ee_api, None, None, false).unwrap();
+    ee_entry.app_origin = EE_APP_ORIGIN.to_owned();
+    let ee_server = core.servers().add_or_update(ee_entry, false).unwrap();
+    ee_server
+        .remote
+        .stand_in(SecretKey::generate(), Some("usr_swishx"), Vec::new());
+    let ee_org = ee_server.canonical_org_id("org_swishx");
+
+    workspace::set_spaces(
+        &core,
+        SpacesParams {
+            spaces: vec![SpaceInfo {
+                id: "sp-swishx".into(),
+                name: "SwishX".into(),
+                icon: "building".into(),
+                browser_profile: None,
+                org_id: Some(ee_org),
+                chief: Some("agent-space-chief".into()),
+                overlap_spaces: Vec::new(),
+            }],
+        },
+    )
+    .unwrap();
+    let ee_info = workspace::add_project(&core, AddProjectParams::at(ee_proj.clone()))
+        .await
+        .unwrap();
+    workspace::update_project(
+        &core,
+        UpdateProjectParams::space(ee_info.id.clone(), Some("sp-swishx".into())),
+    )
+    .unwrap();
+
+    // Real workspace agents store project UUID (not folder path) in `agent.project`.
+    core.workspaces()
+        .put_agent(WorkspaceAgent {
+            id: "agent-uuid-worker".into(),
+            provider: "claude".into(),
+            name: Some("Worker".into()),
+            project: ee_info.id.clone(),
+            cwd: dir.path().to_path_buf(),
+            title: "Worker".into(),
+            renamed: false,
+            titled: false,
+            lead: None,
+            group: None,
+            side_of: None,
+            resume_id: None,
+            permission_mode: PermissionMode::Auto,
+            profile_id: None,
+            model: None,
+            model_provider: None,
+            effort: None,
+            tags: Vec::new(),
+            keep_alive: false,
+            asleep: false,
+            worktree: None,
+            buddy: None,
+            face: None,
+            pty_id: None,
+            terminal: false,
+            created_at: 1,
+        })
+        .unwrap();
+
+    // Open agent with project UUID routes to EE (not Cloud).
+    let resolved_open = server_for_page_context(&core, None, Some("agent-uuid-worker")).unwrap();
+    assert_eq!(resolved_open.server_id, ee_server.server_id);
+
+    // Space Chief routes to EE (not Cloud).
+    let resolved_chief = server_for_page_context(&core, None, Some("agent-space-chief")).unwrap();
+    assert_eq!(resolved_chief.server_id, ee_server.server_id);
+
+    // Closed agent still routes to EE (not Cloud).
+    workspace::close_agent(&core, "agent-uuid-worker".into()).unwrap();
+    assert!(core.workspaces().agent("agent-uuid-worker").is_none());
+    let resolved_closed = server_for_page_context(&core, None, Some("agent-uuid-worker")).unwrap();
+    assert_eq!(resolved_closed.server_id, ee_server.server_id);
+
+    // Sharing an unscoped page authored by that closed agent uploads to EE and returns EE origin.
+    let src = ee_proj.join("closed-worker.html");
+    std::fs::write(&src, "<!doctype html><body><h1>Closed Worker</h1></body>").unwrap();
+    let shown = show_page(
+        &core,
+        show_request("", "agent-uuid-worker", &src, "Closed Worker Report"),
+    )
+    .await
+    .unwrap();
+    let page_id = shown["page"]["id"].as_str().unwrap().to_owned();
+    let shared = share_page(
+        &core,
+        SharePageParams {
+            id: page_id,
+            lifetime_ms: 0,
+            anyone: true,
+            told: false,
+            theme: String::new(),
+            share_id: None,
+            access_level: None,
+            org_id: None,
+            project_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        shared.url.starts_with(&format!("{EE_APP_ORIGIN}/p/")),
+        "closed EE agent share must use EE origin, got {}",
+        shared.url
+    );
+    assert_eq!(ee_state.locked().puts, 1);
+    assert_eq!(cloud_state.locked().puts, 0);
 }
 
 #[tokio::test]

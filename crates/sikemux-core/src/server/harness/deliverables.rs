@@ -18,7 +18,10 @@ use sikemux_view::chat::{
 };
 
 use super::page_index::{self, StoredDeliverableShare};
-use super::pages::{server_for_page_context, share_page, stop_page_share, stop_page_share_by_id};
+use super::pages::{
+    resolve_server_for_existing_share, server_for_page_context, server_for_recorded_share,
+    share_page, share_url_for_recorded_server, stop_page_share, stop_page_share_by_id,
+};
 use crate::server::changed::{ChangedCore, Topic, What};
 use crate::server::connection::blocking;
 use crate::server::parts::Parts;
@@ -320,6 +323,44 @@ fn server_for_stored_deliverable(
         .unwrap_or_else(|_| core.servers().primary())
 }
 
+fn deliverable_has_boundary(
+    core: &Core,
+    items: &[ShareSource],
+    page_contexts: &HashMap<String, (String, String)>,
+) -> bool {
+    for item in items {
+        match item {
+            ShareSource::File { path, .. } => {
+                let trimmed = path.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let folder = core.workspaces().project_of(Path::new(trimmed));
+                let candidate = if folder.is_empty() { trimmed } else { &folder };
+                if crate::server::shares::boundary_org_id(core, candidate).is_some()
+                    || crate::server::shares::boundary_org_id(core, trimmed).is_some()
+                {
+                    return true;
+                }
+            }
+            ShareSource::Page { id, .. } => {
+                if let Some((agent, project)) = page_contexts.get(id.trim()) {
+                    if crate::server::shares::caller_boundary_org(
+                        core,
+                        (!agent.is_empty()).then_some(agent.as_str()),
+                        project,
+                    )
+                    .is_some()
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 const MAX_DELIVERABLE_ITEMS: usize = 64;
 const MAX_INLINE_HTML_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SINGLE_ASSET_BYTES: u64 = 512 * 1024 * 1024;
@@ -448,6 +489,33 @@ fn target_key_for(sources: &[ShareSource]) -> Result<String, String> {
     Ok(format!("bundle:{}", hex::encode(hasher.finalize())))
 }
 
+fn stored_to_view(
+    core: &Core,
+    stored: &StoredDeliverableShare,
+    fallback_server: impl FnOnce() -> Arc<ServerContext>,
+) -> DeliverableShare {
+    DeliverableShare {
+        share_id: stored.share_id.clone(),
+        url: share_url_for_recorded_server(
+            core,
+            stored.server_id.as_deref(),
+            stored.app_origin.as_deref(),
+            &stored.share_id,
+            &stored.key,
+            fallback_server,
+        ),
+        title: stored.title.clone(),
+        kind: stored.kind.clone(),
+        item_count: stored.item_count,
+        created_at: stored.created_at,
+        updated_at: stored.updated_at,
+        problem: stored.problem.clone(),
+        access_level: stored.access_level.clone(),
+        org_id: stored.org_id.clone(),
+        project_id: stored.project_id.clone(),
+    }
+}
+
 fn stored_to_view_on(server: &ServerContext, stored: &StoredDeliverableShare) -> DeliverableShare {
     DeliverableShare {
         share_id: stored.share_id.clone(),
@@ -528,19 +596,28 @@ fn page_link_to_deliverable_share(
     link: &page_index::Link,
     title: &str,
 ) -> DeliverableShare {
-    let server = server_for_page_context(
+    let url = share_url_for_recorded_server(
         core,
-        shown_by
-            .map(|(_, project)| project.as_str())
-            .filter(|p| !p.is_empty()),
-        shown_by
-            .map(|(agent, _)| agent.as_str())
-            .filter(|a| !a.is_empty()),
-    )
-    .unwrap_or_else(|_| core.servers().primary());
+        link.server_id.as_deref(),
+        link.app_origin.as_deref(),
+        &link.id,
+        &link.key,
+        || {
+            server_for_page_context(
+                core,
+                shown_by
+                    .map(|(_, project)| project.as_str())
+                    .filter(|p| !p.is_empty()),
+                shown_by
+                    .map(|(agent, _)| agent.as_str())
+                    .filter(|a| !a.is_empty()),
+            )
+            .unwrap_or_else(|_| core.servers().primary())
+        },
+    );
     DeliverableShare {
         share_id: link.id.clone(),
-        url: crate::server::share::page::url_on(&server, &link.id, &link.key),
+        url,
         title: title.to_owned(),
         kind: "Artifact".to_owned(),
         item_count: 1,
@@ -640,9 +717,11 @@ pub(crate) async fn deliverable_info(
     let mut items = Vec::with_capacity(total);
     for (path_str, mut item, stored_share) in raw_files {
         if let Some(stored) = stored_share {
-            let server = server_for_deliverable(core, Some(&path_str), &[], &page_contexts)
-                .unwrap_or_else(|_| server_for_stored_deliverable(core, &stored, &page_contexts));
-            item.shared = Some(stored_to_view_on(&server, &stored));
+            item.shared = Some(stored_to_view(core, &stored, || {
+                server_for_deliverable(core, Some(&path_str), &[], &page_contexts).unwrap_or_else(
+                    |_| server_for_stored_deliverable(core, &stored, &page_contexts),
+                )
+            }));
         }
         items.push(item);
     }
@@ -665,8 +744,9 @@ pub(crate) async fn deliverable_info(
 
     let shared = if items.len() > 1 {
         bundle_stored.map(|stored| {
-            let server = server_for_stored_deliverable(core, &stored, &page_contexts);
-            stored_to_view_on(&server, &stored)
+            stored_to_view(core, &stored, || {
+                server_for_stored_deliverable(core, &stored, &page_contexts)
+            })
         })
     } else {
         items.first().and_then(|item| item.shared.clone())
@@ -1123,75 +1203,106 @@ pub(crate) async fn share_deliverable(
         .filter(|id| !id.is_empty())
         .map(str::to_owned);
     let now = epoch_ms();
-    let (mut share_id, mut link_key, created_at, was_existing, was_explicit, existing_stored) =
-        if let Some(req_id) = requested_share_id {
-            let index = core.harness().page_index.clone();
-            let req_lookup = req_id.clone();
-            let local = blocking(move || {
-                if let Some(stored) = index
-                    .deliverable_share_by_id(&req_lookup)
-                    .map_err(CoreError::from)?
-                {
-                    let id = stored.share_id.clone();
-                    let key = stored.key.clone();
-                    let created = stored.created_at;
-                    return Ok(Some((id, key, created, Some(stored))));
-                }
-                if let Some(link) = index.share_by_id(&req_lookup).map_err(CoreError::from)? {
-                    return Ok(Some((link.id, link.key, now, None)));
-                }
-                Ok(None)
-            })
-            .await?;
-            let found = match local {
-                Some(found) => Some(found),
-                None => {
-                    if let Some(arc) = core.arc() {
-                        crate::server::hosts::pages::find_share_elsewhere(
-                            &arc,
-                            crate::server::hosts::pages::FindPageShareParams {
-                                share_id: Some(req_id.clone()),
-                                ..Default::default()
-                            },
+    let (
+        mut share_id,
+        mut link_key,
+        created_at,
+        was_existing,
+        was_explicit,
+        existing_stored,
+        existing_server,
+    ) = if let Some(req_id) = requested_share_id {
+        let index = core.harness().page_index.clone();
+        let req_lookup = req_id.clone();
+        let local = blocking(move || {
+            if let Some(stored) = index
+                .deliverable_share_by_id(&req_lookup)
+                .map_err(CoreError::from)?
+            {
+                let id = stored.share_id.clone();
+                let key = stored.key.clone();
+                let created = stored.created_at;
+                let srv = (stored.server_id.clone(), stored.app_origin.clone());
+                return Ok(Some((id, key, created, Some(stored), srv)));
+            }
+            if let Some(link) = index.share_by_id(&req_lookup).map_err(CoreError::from)? {
+                let srv = (link.server_id.clone(), link.app_origin.clone());
+                return Ok(Some((link.id, link.key, now, None, srv)));
+            }
+            Ok(None)
+        })
+        .await?;
+        let found = match local {
+            Some(found) => Some(found),
+            None => {
+                if let Some(arc) = core.arc() {
+                    crate::server::hosts::pages::find_share_elsewhere(
+                        &arc,
+                        crate::server::hosts::pages::FindPageShareParams {
+                            share_id: Some(req_id.clone()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .map(|link| {
+                        (
+                            link.id,
+                            link.key,
+                            now,
+                            None,
+                            (link.server_id, link.app_origin),
                         )
-                        .await
-                        .map(|link| (link.id, link.key, now, None))
-                    } else {
-                        None
-                    }
-                }
-            };
-            let Some((id, key, created, stored)) = found else {
-                return Err(format!(
-                    "share {req_id} was not found on this host or linked hosts; its encryption key is required to update it in place"
-                )
-                .into());
-            };
-            (id, key, created, true, true, stored)
-        } else {
-            let index = core.harness().page_index.clone();
-            let key_lookup = bundle.target_key.clone();
-            let existing = blocking(move || {
-                index
-                    .deliverable_share_by_key(&key_lookup)
-                    .map_err(CoreError::from)
-            })
-            .await?;
-            match existing {
-                Some(stored) => {
-                    let id = stored.share_id.clone();
-                    let key = stored.key.clone();
-                    let created = stored.created_at;
-                    (id, key, created, true, false, Some(stored))
-                }
-                None => {
-                    let (id, key) = crate::server::share::page::new_link()?;
-                    (id, key, now, false, false, None)
+                    })
+                } else {
+                    None
                 }
             }
         };
+        let Some((id, key, created, stored, srv)) = found else {
+            return Err(format!(
+                "share {req_id} was not found on this host or linked hosts; its encryption key is required to update it in place"
+            )
+            .into());
+        };
+        (id, key, created, true, true, stored, srv)
+    } else {
+        let index = core.harness().page_index.clone();
+        let key_lookup = bundle.target_key.clone();
+        let existing = blocking(move || {
+            index
+                .deliverable_share_by_key(&key_lookup)
+                .map_err(CoreError::from)
+        })
+        .await?;
+        match existing {
+            Some(stored) => {
+                let id = stored.share_id.clone();
+                let key = stored.key.clone();
+                let created = stored.created_at;
+                let srv = (stored.server_id.clone(), stored.app_origin.clone());
+                (id, key, created, true, false, Some(stored), srv)
+            }
+            None => {
+                let (id, key) = crate::server::share::page::new_link()?;
+                (id, key, now, false, false, None, (None, None))
+            }
+        }
+    };
 
-    let server = server_for_deliverable(core, None, &params.items, &bundle.page_contexts)?;
+    let target_server = server_for_deliverable(core, None, &params.items, &bundle.page_contexts)?;
+    let has_boundary = deliverable_has_boundary(core, &params.items, &bundle.page_contexts);
+    let server = if was_existing {
+        resolve_server_for_existing_share(
+            core,
+            target_server,
+            has_boundary,
+            existing_server.0.as_deref(),
+            existing_server.1.as_deref(),
+            &share_id,
+        )?
+    } else {
+        target_server
+    };
     let access = deliverable_share_access(
         core,
         &server,
@@ -1311,6 +1422,8 @@ pub(crate) async fn share_deliverable(
         access_level: access.access_level.clone(),
         org_id: access.org_id.clone(),
         project_id: access.project_id.clone(),
+        server_id: Some(server.server_id.as_str().to_owned()),
+        app_origin: Some(server.app_origin()),
     };
     let share = stored_to_view_on(&server, &stored);
     let index_save = core.harness().page_index.clone();
@@ -1381,43 +1494,55 @@ pub(crate) async fn stop_deliverable_share(
         return Err("stopDeliverableShare requires shareId, path, or items".into());
     };
 
-    let (share_id, stored_sources, page_contexts) = match stored {
-        Some(record) => {
-            let sources = sources_from_stored(&record);
-            let index_ctx = core.harness().page_index.clone();
-            let sources_for_ctx = sources.clone();
-            let contexts =
-                blocking(move || Ok(collect_page_contexts(&index_ctx, &sources_for_ctx)))
-                    .await
-                    .unwrap_or_default();
-            (record.share_id, sources, contexts)
-        }
-        None => {
-            if let Some(id) = params
-                .share_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-            {
+    let (share_id, stored_sources, page_contexts, stored_server_id, stored_app_origin) =
+        match stored {
+            Some(record) => {
+                let sources = sources_from_stored(&record);
                 let index_ctx = core.harness().page_index.clone();
-                let items_for_ctx = params.items.clone();
+                let sources_for_ctx = sources.clone();
                 let contexts =
-                    blocking(move || Ok(collect_page_contexts(&index_ctx, &items_for_ctx)))
+                    blocking(move || Ok(collect_page_contexts(&index_ctx, &sources_for_ctx)))
                         .await
                         .unwrap_or_default();
-                (id.to_owned(), Vec::new(), contexts)
-            } else {
-                return Ok(());
+                (
+                    record.share_id,
+                    sources,
+                    contexts,
+                    record.server_id,
+                    record.app_origin,
+                )
             }
-        }
-    };
+            None => {
+                if let Some(id) = params
+                    .share_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                {
+                    let index_ctx = core.harness().page_index.clone();
+                    let items_for_ctx = params.items.clone();
+                    let contexts =
+                        blocking(move || Ok(collect_page_contexts(&index_ctx, &items_for_ctx)))
+                            .await
+                            .unwrap_or_default();
+                    (id.to_owned(), Vec::new(), contexts, None, None)
+                } else {
+                    return Ok(());
+                }
+            }
+        };
 
     let sources = if params.items.is_empty() {
         &stored_sources
     } else {
         &params.items
     };
-    let server = server_for_deliverable(core, params.path.as_deref(), sources, &page_contexts)?;
+    let server = server_for_recorded_share(
+        core,
+        stored_server_id.as_deref(),
+        stored_app_origin.as_deref(),
+        || server_for_deliverable(core, params.path.as_deref(), sources, &page_contexts),
+    )?;
     crate::server::share::page::delete_on(&server, &share_id).await?;
     let index_del = core.harness().page_index.clone();
     let id_del = share_id.clone();
@@ -1475,8 +1600,9 @@ pub(crate) async fn deliverable_shares(
     Ok(records
         .into_iter()
         .map(|record| {
-            let server = server_for_stored_deliverable(core, &record, &page_contexts);
-            stored_to_view_on(&server, &record)
+            stored_to_view(core, &record, || {
+                server_for_stored_deliverable(core, &record, &page_contexts)
+            })
         })
         .collect())
 }
