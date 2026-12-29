@@ -1,0 +1,30 @@
+# An ask being updated in a window too tight for the artifact's name, in the chat and on its page.
+stage 1340 900
+window 1340 900
+prefer themeId aura-noir
+prefer starAsked true
+replies asks-updating.json
+project storefront shop
+patch asks-updating.diff
+chat Wren
+title "Cache the product pages"
+say "Put the cache questions to me."
+settle 8
+front Wren
+settle 2
+say "Look at the expiry again."
+settle 6
+say "Cover the in-memory store too."
+settle 6
+click 610,663
+move 500,300 0.3
+settle 2
+snap asks-updating-tight-strip
+click 680,60
+move 850,560 0.3
+settle 2
+snap asks-updating-tight-desk
+click 709,168
+move 850,560 0.3
+settle 2
+snap asks-updating-tight-page
