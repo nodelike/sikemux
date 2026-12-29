@@ -347,6 +347,12 @@ pub(crate) struct Link {
 /// Recorded `(server_id, app_origin)` for a share link, keyed by share ID.
 pub(crate) type ShareServerMap = HashMap<String, (Option<String>, Option<String>)>;
 
+/// Validates and normalizes an untrusted or persisted share `app_origin` (rejecting non-HTTPS
+/// non-loopback schemes, embedded credentials, paths, queries, and fragments).
+pub(crate) fn validated_app_origin(raw: Option<&str>) -> Option<String> {
+    raw.and_then(|origin| sikemux_client::accounts::config::canonical_origin(origin).ok())
+}
+
 /// A shared deliverable file or multi-item bundle recorded in the local pages index.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StoredDeliverableShare {
@@ -2174,11 +2180,12 @@ impl PageIndex {
         })
     }
 
-    /// Batch-reads recorded `(server_id, app_origin)` for a set of share link IDs in one query.
+    /// Batch-reads recorded `(server_id, app_origin)` for a set of share link IDs in chunked queries.
     pub(crate) fn share_servers_by_ids(
         &self,
         share_ids: &[String],
     ) -> Result<ShareServerMap, String> {
+        const CHUNK_SIZE: usize = 500;
         if share_ids.is_empty() {
             return Ok(HashMap::new());
         }
@@ -2193,26 +2200,29 @@ impl PageIndex {
         if unique.is_empty() {
             return Ok(HashMap::new());
         }
-        let places = vec!["?"; unique.len()].join(", ");
-        let sql =
-            format!("SELECT id, server_id, app_origin FROM page_shares WHERE id IN ({places})");
         self.with(|connection| {
-            let mut stmt = connection
-                .prepare(&sql)
-                .map_err(|error| error.to_string())?;
-            let rows = stmt
-                .query_map(params_from_iter(unique.iter().copied()), |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                    ))
-                })
-                .map_err(|error| error.to_string())?;
             let mut map = HashMap::new();
-            for row in rows {
-                let (id, server_id, app_origin) = row.map_err(|error| error.to_string())?;
-                map.insert(id, (server_id, app_origin));
+            for chunk in unique.chunks(CHUNK_SIZE) {
+                let places = vec!["?"; chunk.len()].join(", ");
+                let sql = format!(
+                    "SELECT id, server_id, app_origin FROM page_shares WHERE id IN ({places})"
+                );
+                let mut stmt = connection
+                    .prepare(&sql)
+                    .map_err(|error| error.to_string())?;
+                let rows = stmt
+                    .query_map(params_from_iter(chunk.iter().copied()), |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    })
+                    .map_err(|error| error.to_string())?;
+                for row in rows {
+                    let (id, server_id, app_origin) = row.map_err(|error| error.to_string())?;
+                    map.insert(id, (server_id, app_origin));
+                }
             }
             Ok(map)
         })
@@ -2538,6 +2548,7 @@ impl PageIndex {
             )
             .map_err(|error| error.to_string())?;
             let anyone = link.access_level.as_deref().unwrap_or("public") == "public";
+            let app_origin = validated_app_origin(link.app_origin.as_deref());
             tx.execute(
                 "INSERT INTO page_shares (scope, title, id, key, anyone, expires, theme, behind, problem, told, access_level, org_id, project_id, server_id, app_origin)
                  VALUES (?1, ?2, ?3, ?4, ?7, 0, ?5, 0, NULL, ?6, ?8, ?9, ?10, ?11, ?12)
@@ -2551,8 +2562,12 @@ impl PageIndex {
                      access_level = excluded.access_level,
                      org_id = excluded.org_id,
                      project_id = excluded.project_id,
-                     server_id = excluded.server_id,
-                     app_origin = excluded.app_origin,
+                     server_id = CASE WHEN page_shares.id = excluded.id
+                         THEN COALESCE(excluded.server_id, page_shares.server_id)
+                         ELSE excluded.server_id END,
+                     app_origin = CASE WHEN page_shares.id = excluded.id
+                         THEN COALESCE(excluded.app_origin, page_shares.app_origin)
+                         ELSE excluded.app_origin END,
                      behind = 0,
                      problem = NULL",
                 params![
@@ -2567,7 +2582,7 @@ impl PageIndex {
                     link.org_id,
                     link.project_id,
                     link.server_id,
-                    link.app_origin,
+                    app_origin,
                 ],
             )
             .map_err(|error| error.to_string())?;
@@ -3557,12 +3572,8 @@ fn listed_row(row: &rusqlite::Row) -> rusqlite::Result<ListedPage> {
                 let project_id: Option<String> = row.get(21)?;
                 let app_origin: Option<String> = row.get(22)?;
                 let anyone = access_level.as_deref().unwrap_or("public") == "public";
-                let url = match app_origin
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|origin| !origin.is_empty())
-                {
-                    Some(origin) => format!("{}/p/{link}#{key}", origin.trim_end_matches('/')),
+                let url = match validated_app_origin(app_origin.as_deref()) {
+                    Some(origin) => format!("{origin}/p/{link}#{key}"),
                     None => crate::server::share::page::url(&link, &key),
                 };
                 Some(PageShare {

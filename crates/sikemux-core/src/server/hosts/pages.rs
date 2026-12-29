@@ -1035,7 +1035,7 @@ pub(super) async fn sync_share_here(core: &Arc<Core>, params: SyncPageShareParam
                 org_id: synced.org_id,
                 project_id: synced.project_id,
                 server_id: synced.server_id,
-                app_origin: synced.app_origin,
+                app_origin: page_index::validated_app_origin(synced.app_origin.as_deref()),
             };
             let updated = blocking(move || {
                 index
@@ -1118,7 +1118,7 @@ pub(crate) async fn find_share_elsewhere(
                 org_id: synced.org_id,
                 project_id: synced.project_id,
                 server_id: synced.server_id,
-                app_origin: synced.app_origin,
+                app_origin: page_index::validated_app_origin(synced.app_origin.as_deref()),
             });
             break;
         }
@@ -1518,7 +1518,7 @@ fn store_unpacked(core: &Core, meta: &PageMeta, notify_chief: bool) {
                 org_id: share.org_id.clone(),
                 project_id: share.project_id.clone(),
                 server_id: share.server_id.clone(),
-                app_origin: share.app_origin.clone(),
+                app_origin: page_index::validated_app_origin(share.app_origin.as_deref()),
             };
             let _ = index.record_synced_share(&meta.id, &meta.agent, &meta.title, &link);
         }

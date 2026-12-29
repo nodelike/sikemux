@@ -144,20 +144,13 @@ fn server_for_deliverable(
             ShareSource::Page { id, .. } => {
                 let trimmed = id.trim();
                 if let Some((agent, project)) = page_contexts.get(trimmed) {
-                    if !project.is_empty() {
-                        consider_path(&mut chosen, project)?;
-                    } else if !agent.is_empty() {
-                        let server = server_for_page_context(core, None, Some(agent.as_str()))?;
-                        if server.server_id != core.servers().primary().server_id
-                            || crate::server::shares::caller_boundary_org(
-                                core,
-                                Some(agent.as_str()),
-                                "",
-                            )
-                            .is_some()
-                        {
-                            record_deliverable_server(&mut chosen, server)?;
-                        }
+                    let agent_opt = (!agent.is_empty()).then_some(agent.as_str());
+                    if crate::server::shares::caller_boundary_org(core, agent_opt, project)
+                        .is_some()
+                    {
+                        let server =
+                            crate::server::shares::server_for_caller(core, agent_opt, project)?;
+                        record_deliverable_server(&mut chosen, server)?;
                     }
                 }
             }

@@ -3068,3 +3068,256 @@ async fn share_page_defaults_to_org_on_org_project_and_self_hosted_and_strips_pr
         assert!(headers.contains_key("x-page-title"));
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn share_url_and_rebind_reject_untrusted_app_origins_and_align_page_deliverables() {
+    use crate::server::harness::deliverables::share_deliverable;
+    use crate::server::registry::ServerEntry;
+    use crate::server::workspace;
+    use sikemux_calls::harness::{PageLife, ShareDeliverableParams, ShareSource};
+    use sikemux_calls::workspace::{AddProjectParams, SpacesParams, UpdateProjectParams};
+    use sikemux_view::workspace::SpaceInfo;
+
+    const EE_APP_ORIGIN: &str = "https://app.sikemux.swishx.com";
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let org_repo = dir.path().join("org-repo");
+    let personal_repo = dir.path().join("personal-repo");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&org_repo).unwrap();
+    std::fs::create_dir_all(&personal_repo).unwrap();
+
+    let cloud_state = Arc::new(Mutex::new(ServerState::default()));
+    let cloud_api = stand_in_server(cloud_state.clone()).await;
+    let ee_state = Arc::new(Mutex::new(ServerState::default()));
+    let ee_api = stand_in_server(ee_state.clone()).await;
+
+    let core = signed_in_core(&data, &cloud_api);
+    let cloud_origin = core.servers().primary().app_origin();
+
+    // 1. Untrusted/malicious origins in recorded shares or remote-only ListedPages are rejected.
+    let bad_origins = [
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "http://evil.tld",
+        "https://user:pass@evil.tld",
+        "https://evil.tld/r?u=foo",
+    ];
+    for bad in bad_origins {
+        let formatted =
+            share_url_for_recorded_server(&core, None, Some(bad), "shr_test", "key_test", || {
+                core.servers().primary()
+            });
+        assert_eq!(
+            formatted,
+            format!("{cloud_origin}/p/shr_test#key_test"),
+            "share_url_for_recorded_server must reject {bad:?}"
+        );
+
+        let mut remote_page = ListedPage {
+            id: "dddddddddddddddddddddddddddddddd".into(),
+            title: "Remote".into(),
+            project: personal_repo.to_string_lossy().into_owned(),
+            agent: "Remote".into(),
+            agent_id: String::new(),
+            shown_at: 1,
+            version: 1,
+            versions: 1,
+            latest_id: "dddddddddddddddddddddddddddddddd".into(),
+            pinned: false,
+            life: PageLife::Kept,
+            shared: Some(PageShare {
+                url: format!("{bad}/p/shr_remote#key_remote"),
+                anyone: true,
+                expires_at: 0,
+                problem: None,
+                access_level: Some("public".into()),
+                org_id: None,
+                project_id: None,
+            }),
+            from_teammate: None,
+            kind: "artifact".into(),
+            is_stale: false,
+            derived_from: Vec::new(),
+        };
+        rebind_listed_page_share_url_with(&core, &mut remote_page, &HashMap::new());
+        assert_eq!(
+            remote_page.shared.as_ref().map(|s| s.url.as_str()),
+            Some(format!("{cloud_origin}/p/shr_remote#key_remote").as_str()),
+            "rebind_listed_page_share_url_with must reject remote origin {bad:?}"
+        );
+    }
+
+    // Valid remote non-default origin is preserved and normalized.
+    let mut valid_remote = ListedPage {
+        id: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".into(),
+        title: "Remote EE".into(),
+        project: personal_repo.to_string_lossy().into_owned(),
+        agent: "Remote".into(),
+        agent_id: String::new(),
+        shown_at: 1,
+        version: 1,
+        versions: 1,
+        latest_id: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".into(),
+        pinned: false,
+        life: PageLife::Kept,
+        shared: Some(PageShare {
+            url: "https://APP.SIKEMUX.SWISHX.COM/p/shr_ee#key_ee".into(),
+            anyone: false,
+            expires_at: 0,
+            problem: None,
+            access_level: Some("org".into()),
+            org_id: Some("org_swishx".into()),
+            project_id: None,
+        }),
+        from_teammate: None,
+        kind: "artifact".into(),
+        is_stale: false,
+        derived_from: Vec::new(),
+    };
+    rebind_listed_page_share_url_with(&core, &mut valid_remote, &HashMap::new());
+    assert_eq!(
+        valid_remote.shared.as_ref().map(|s| s.url.as_str()),
+        Some("https://app.sikemux.swishx.com/p/shr_ee#key_ee")
+    );
+
+    // 2. An EE agent authoring a ShareSource::Page under a non-empty personal project path must
+    // route deliverable bundles to the EE server consistently with deliverable_has_boundary.
+    let mut ee_entry = ServerEntry::from_origin(&ee_api, None, None, false).unwrap();
+    ee_entry.app_origin = EE_APP_ORIGIN.to_owned();
+    let ee_server = core.servers().add_or_update(ee_entry, false).unwrap();
+    ee_server
+        .remote
+        .stand_in(SecretKey::generate(), Some("usr_swishx"), Vec::new());
+    let ee_org = ee_server.canonical_org_id("org_swishx");
+    workspace::set_spaces(
+        &core,
+        SpacesParams {
+            spaces: vec![SpaceInfo {
+                id: "sp-swishx".into(),
+                name: "SwishX".into(),
+                icon: "building".into(),
+                browser_profile: None,
+                org_id: Some(ee_org),
+                chief: None,
+                overlap_spaces: Vec::new(),
+            }],
+        },
+    )
+    .unwrap();
+    let org_proj = workspace::add_project(&core, AddProjectParams::at(org_repo.clone()))
+        .await
+        .unwrap();
+    workspace::update_project(
+        &core,
+        UpdateProjectParams::space(org_proj.id.clone(), Some("sp-swishx".into())),
+    )
+    .unwrap();
+    let _personal_proj = workspace::add_project(&core, AddProjectParams::at(personal_repo.clone()))
+        .await
+        .unwrap();
+
+    core.workspaces()
+        .put_agent(sikemux_view::workspace::WorkspaceAgent {
+            id: "agent-ee-bundle".into(),
+            provider: "claude".into(),
+            name: Some("EE Bundle Author".into()),
+            project: org_proj.id,
+            cwd: org_repo.clone(),
+            title: "EE Bundle Author".into(),
+            renamed: false,
+            titled: false,
+            lead: None,
+            group: None,
+            side_of: None,
+            resume_id: None,
+            permission_mode: sikemux_wire::protocol::PermissionMode::Auto,
+            profile_id: None,
+            model: None,
+            model_provider: None,
+            effort: None,
+            tags: Vec::new(),
+            keep_alive: false,
+            asleep: false,
+            worktree: None,
+            buddy: None,
+            face: None,
+            pty_id: None,
+            terminal: false,
+            created_at: 1,
+        })
+        .unwrap();
+
+    let page_src = personal_repo.join("ee-note.html");
+    std::fs::write(&page_src, "<!doctype html><body><h1>EE Note</h1></body>").unwrap();
+    let shown = show_page(
+        &core,
+        show_request(
+            &personal_repo.to_string_lossy(),
+            "agent-ee-bundle",
+            &page_src,
+            "EE Note",
+        ),
+    )
+    .await
+    .unwrap();
+    let page_id = shown["page"]["id"].as_str().unwrap().to_owned();
+
+    let extra_file = personal_repo.join("notes.txt");
+    std::fs::write(&extra_file, "supporting notes").unwrap();
+
+    let bundle_items = vec![
+        ShareSource::Page {
+            id: page_id.clone(),
+            title: Some("EE Note".into()),
+        },
+        ShareSource::File {
+            path: extra_file.to_string_lossy().into_owned(),
+            title: Some("notes.txt".into()),
+        },
+    ];
+    let first = share_deliverable(
+        &core,
+        ShareDeliverableParams {
+            items: bundle_items.clone(),
+            title: Some("EE Bundle".into()),
+            told: false,
+            strip_speaker_notes: true,
+            share_id: None,
+            access_level: None,
+            org_id: None,
+            project_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        first.share.url.starts_with(&format!("{EE_APP_ORIGIN}/p/")),
+        "expected EE origin for bundle containing EE agent page under personal path, got {}",
+        first.share.url
+    );
+    assert_eq!(ee_state.locked().puts, 1);
+    assert_eq!(cloud_state.locked().puts, 0);
+
+    // Re-sharing the same bundle must succeed in place on EE (no target/boundary mismatch).
+    let second = share_deliverable(
+        &core,
+        ShareDeliverableParams {
+            items: bundle_items,
+            title: Some("EE Bundle".into()),
+            told: false,
+            strip_speaker_notes: true,
+            share_id: Some(first.share.share_id.clone()),
+            access_level: None,
+            org_id: None,
+            project_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(second.share.share_id, first.share.share_id);
+    assert_eq!(second.share.url, first.share.url);
+    assert_eq!(ee_state.locked().puts, 2);
+    assert_eq!(cloud_state.locked().puts, 0);
+}

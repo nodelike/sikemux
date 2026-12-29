@@ -2432,8 +2432,9 @@ pub(crate) fn server_for_page_context(
     server_for_agent(core, agent_id)
 }
 
-fn format_page_url(app_origin: &str, id: &str, key: &str) -> String {
-    format!("{}/p/{id}#{key}", app_origin.trim_end_matches('/'))
+fn format_page_url(app_origin: &str, id: &str, key: &str) -> Option<String> {
+    let origin = page_index::validated_app_origin(Some(app_origin))?;
+    Some(format!("{origin}/p/{id}#{key}"))
 }
 
 fn split_page_share_url(url: &str) -> Option<(&str, &str, &str)> {
@@ -2467,8 +2468,8 @@ pub(crate) fn share_url_for_recorded_server(
             return crate::server::share::page::url_on(&server, id, key);
         }
     }
-    if let Some(origin) = app_origin.map(str::trim).filter(|s| !s.is_empty()) {
-        return format_page_url(origin, id, key);
+    if let Some(url) = app_origin.and_then(|origin| format_page_url(origin, id, key)) {
+        return url;
     }
     let server = fallback_server();
     crate::server::share::page::url_on(&server, id, key)
@@ -2483,11 +2484,12 @@ pub(crate) fn server_for_recorded_share(
     app_origin: Option<&str>,
     fallback_server: impl FnOnce() -> CoreResult<Arc<crate::server::registry::ServerContext>>,
 ) -> CoreResult<Arc<crate::server::registry::ServerContext>> {
+    let valid_origin = page_index::validated_app_origin(app_origin);
     if let Some(sid) = server_id.map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(server) = core.servers().get_str(sid) {
             return Ok(server);
         }
-        if let Some(origin) = app_origin.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(origin) = valid_origin.as_deref() {
             if let Some(server) = core.servers().for_origin(origin) {
                 return Ok(server);
             }
@@ -2496,7 +2498,7 @@ pub(crate) fn server_for_recorded_share(
             "the server holding this shared link is not connected",
         ));
     }
-    if let Some(origin) = app_origin.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(origin) = valid_origin.as_deref() {
         return core.servers().for_origin(origin).ok_or_else(|| {
             CoreError::from("the server holding this shared link is not connected")
         });
@@ -2516,16 +2518,17 @@ pub(crate) fn resolve_server_for_existing_share(
     share_id: &str,
 ) -> CoreResult<Arc<crate::server::registry::ServerContext>> {
     let prev_sid = prev_server_id.map(str::trim).filter(|s| !s.is_empty());
-    let prev_origin = prev_app_origin.map(str::trim).filter(|s| !s.is_empty());
+    let prev_origin = page_index::validated_app_origin(prev_app_origin);
     if prev_sid.is_none() && prev_origin.is_none() {
         return Ok(target);
     }
+    let target_origin = page_index::validated_app_origin(Some(&target.app_origin()));
     let matches_target = prev_sid.is_some_and(|sid| sid == target.server_id.as_str())
         || (prev_sid.is_none()
-            && prev_origin.is_some_and(|origin| {
-                origin
-                    .trim_end_matches('/')
-                    .eq_ignore_ascii_case(target.app_origin().trim_end_matches('/'))
+            && prev_origin.as_deref().is_some_and(|origin| {
+                target_origin
+                    .as_deref()
+                    .is_some_and(|target| origin.eq_ignore_ascii_case(target))
             }));
     if matches_target {
         return Ok(target);
@@ -2535,7 +2538,7 @@ pub(crate) fn resolve_server_for_existing_share(
             "share {share_id} belongs to another server; stop sharing it first before sharing on this server"
         )));
     }
-    server_for_recorded_share(core, prev_sid, prev_origin, || Ok(target))
+    server_for_recorded_share(core, prev_sid, prev_origin.as_deref(), || Ok(target))
 }
 
 fn rebind_listed_page_share_url_with(
@@ -2568,14 +2571,14 @@ fn rebind_listed_page_share_url_with(
         );
         return;
     }
-    // Remote-only page from a linked host: preserve any non-default origin the remote host already bound.
+    // Remote-only page from a linked host: preserve a validated non-default origin the remote host
+    // already bound, rejecting malformed or untrusted schemes, credentials, paths, or queries.
     let default_origin = crate::accounts::app_base();
-    if !origin.is_empty()
-        && !origin
-            .trim_end_matches('/')
-            .eq_ignore_ascii_case(default_origin.trim_end_matches('/'))
-    {
-        return;
+    if let Some(canonical) = page_index::validated_app_origin(Some(origin)) {
+        if !canonical.eq_ignore_ascii_case(default_origin.trim_end_matches('/')) {
+            shared.url = format!("{canonical}/p/{id}#{key}");
+            return;
+        }
     }
     let server = fallback();
     shared.url = crate::server::share::page::url_on(&server, id, key);
