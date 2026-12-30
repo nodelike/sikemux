@@ -297,3 +297,69 @@ describe("sikemux.caddy app.sikemux.com Content-Security-Policy", () => {
     ]);
   });
 });
+
+describe("sikemux.caddy updates.sikemux.com EE channel manifests", () => {
+  const updatesStart = CADDYFILE.indexOf("updates.sikemux.com {");
+  const relayStart = CADDYFILE.indexOf("relay.sikemux.com {");
+  const block = CADDYFILE.slice(updatesStart, relayStart);
+
+  it("restricts @ee_channel to GET/HEAD on signed stable/nightly manifest files", () => {
+    const matcherMatch = /\t@ee_channel\s*\{([\s\S]*?)\n\t\}/.exec(block);
+    expect(matcherMatch?.[1]).toBeTruthy();
+    const matcherBody = matcherMatch?.[1] ?? "";
+
+    const methodsMatch = /^\t+method\s+(.+)$/m.exec(matcherBody);
+    const regexMatch = /^\t+path_regexp\s+(\S+)$/m.exec(matcherBody);
+    expect(methodsMatch?.[1]?.trim().split(/\s+/)).toEqual(["GET", "HEAD"]);
+    expect(regexMatch?.[1]).toBeTruthy();
+
+    const pathRegex = new RegExp(regexMatch?.[1] ?? "");
+    for (const allowed of [
+      "/ee/channels/stable.json",
+      "/ee/channels/stable.json.sig",
+      "/ee/channels/nightly.json",
+      "/ee/channels/nightly.json.sig",
+    ]) {
+      expect(pathRegex.test(allowed), `expected ${allowed} to match`).toBe(
+        true,
+      );
+    }
+    for (const rejected of [
+      "/ee/channels/",
+      "/ee/channels",
+      "/ee/channels/canary.json",
+      "/ee/channels/stable.json.sig.bak",
+      "/ee/channels/stable.json/",
+      "/ee/channels/../manifest",
+      "/ee/other.json",
+      "/",
+    ]) {
+      expect(pathRegex.test(rejected), `expected ${rejected} to reject`).toBe(
+        false,
+      );
+    }
+  });
+
+  it("proxies @ee_channel to the dedicated R2 origin with stripped auth/cookies and 60s caching", () => {
+    const handleMatch =
+      /\thandle @ee_channel\s*\{([\s\S]*?)\n\t\}\n\trespond 404/.exec(block);
+    expect(handleMatch?.[1]).toBeTruthy();
+    const handleBody = handleMatch?.[1] ?? "";
+
+    expect(handleBody).toContain(
+      "reverse_proxy https://ee-updates-origin.sikemux.com {",
+    );
+    expect(handleBody).toContain("header_up Host {upstream_hostport}");
+    expect(handleBody).toContain("header_up -Authorization");
+    expect(handleBody).toContain("header_up -Cookie");
+    expect(handleBody).toContain(
+      'header_down Cache-Control "public, max-age=60"',
+    );
+
+    // Keep existing routes and fail-closed 404 intact.
+    expect(block).toContain("handle /manifest {");
+    expect(block).toContain("route @asset {");
+    expect(block).toContain("handle @r2_asset {");
+    expect(block).toContain("\trespond 404\n");
+  });
+});

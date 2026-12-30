@@ -222,6 +222,18 @@ updates.sikemux.com {
 			lb_try_interval 250ms
 		}
 	}
+	@ee_channel {
+		method GET HEAD
+		path_regexp ^/ee/channels/(stable|nightly)\.json(\.sig)?$
+	}
+	handle @ee_channel {
+		reverse_proxy https://ee-updates-origin.sikemux.com {
+			header_up Host {upstream_hostport}
+			header_up -Authorization
+			header_up -Cookie
+			header_down Cache-Control "public, max-age=60"
+		}
+	}
 	respond 404
 	log {
 		output file /var/log/caddy/sikemux-updates.log {
