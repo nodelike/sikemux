@@ -5039,6 +5039,150 @@
           "body": "ApiError"
         }
       }
+    },
+    {
+      "method": "post",
+      "path": "/v1/ask-inbox",
+      "operationId": "createAskInboxItem",
+      "summary": "Create or CAS-upsert an E2EE person-scoped ask envelope with per-device wrapped DEK slots",
+      "auth": "sessionOrDevice",
+      "request": "AskInboxCreateRequest",
+      "responses": {
+        "200": {
+          "description": "Existing ask updated via CAS upsert.",
+          "body": "AskInboxItem"
+        },
+        "201": {
+          "description": "New E2EE person-scoped ask created.",
+          "body": "AskInboxItem"
+        },
+        "400": {
+          "description": "Invalid envelope, key slots, or plaintext field rejected.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Caller is not permitted to create asks or denied by inboxAccess policy.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "Expected version upsert target does not exist.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "Ask already exists or CAS version mismatch.",
+          "body": "AskInboxConflictError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/ask-inbox",
+      "operationId": "listAskInboxItems",
+      "summary": "List open and updated E2EE person-scoped asks with per-device key slot isolation",
+      "auth": "sessionOrDevice",
+      "query": {
+        "status": "AskInboxStatusFilter",
+        "since": "AskInboxTimestamp",
+        "cursor": "AskInboxCursor",
+        "originHostId": "DeviceKey",
+        "orgId": "AskInboxOrgId",
+        "deviceId": "DeviceKey",
+        "limit": "AskInboxLimit"
+      },
+      "responses": {
+        "200": {
+          "description": "Paginated ask envelopes scoped to the authenticated account and device.",
+          "body": "AskInboxListResponse"
+        },
+        "400": {
+          "description": "Invalid filter, timestamp, cursor, or limit.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Denied by inboxAccess policy.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "get",
+      "path": "/v1/ask-inbox/{id}",
+      "operationId": "getAskInboxItem",
+      "summary": "Fetch a single E2EE person-scoped ask envelope with per-device key slot isolation",
+      "auth": "sessionOrDevice",
+      "query": {
+        "deviceId": "DeviceKey"
+      },
+      "responses": {
+        "200": {
+          "description": "The requested ask envelope.",
+          "body": "AskInboxItem"
+        },
+        "403": {
+          "description": "Denied by inboxAccess policy.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "No ask on this account matches id.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/ask-inbox/{id}/keys",
+      "operationId": "upsertAskInboxKeySlots",
+      "summary": "Add or rotate per-device wrapped DEK slots for an existing E2EE ask",
+      "auth": "sessionOrDevice",
+      "request": "AskInboxKeysUpsertRequest",
+      "responses": {
+        "200": {
+          "description": "Wrapped DEK slots stored and live sync receipt broadcast.",
+          "body": "AskInboxKeysUpsertResponse"
+        },
+        "400": {
+          "description": "Invalid wrapped DEK envelope or unknown recipient device.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Caller does not hold access to wrap keys or denied by inboxAccess policy.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "No ask on this account matches id.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "patch",
+      "path": "/v1/ask-inbox/{id}",
+      "operationId": "transitionAskInboxItem",
+      "summary": "Atomically transition or update an E2EE ask using optimistic Postgres CAS on version",
+      "auth": "sessionOrDevice",
+      "request": "AskInboxTransitionRequest",
+      "responses": {
+        "200": {
+          "description": "Transition committed, version incremented, and live sync receipt broadcast.",
+          "body": "AskInboxItem"
+        },
+        "400": {
+          "description": "Invalid transition payload or missing encrypted answer fields.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Caller cannot perform this transition or denied by inboxAccess policy.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "No ask on this account matches id.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "Optimistic CAS version mismatch or ask is already terminal.",
+          "body": "AskInboxConflictError"
+        }
+      }
     }
   ]
 }

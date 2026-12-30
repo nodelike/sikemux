@@ -1,0 +1,16 @@
+{
+  "askId": "question-0194b8c0-7a12-7000-8000-000000000001",
+  "originHostId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "originAgentId": "agent-chief-1",
+  "expiresAt": "2027-01-07T04:00:00.000Z",
+  "ciphertext": "Q2lwaGVydGV4dFBheWxvYWRGb3JBc2tJbmJveFRlc3Q",
+  "nonce": "MTIzNDU2Nzg5MDEy",
+  "aad": "sikemux-ask-inbox-v1|user_2abc123|question-0194b8c0-7a12-7000-8000-000000000001|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|1",
+  "keySlots": [
+    {
+      "recipientDeviceId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "envelopeVersion": 1,
+      "wrappedDek": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+  ]
+}

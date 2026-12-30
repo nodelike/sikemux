@@ -1,0 +1,8 @@
+{
+  "id": 91,
+  "type": "ask_inbox.changed",
+  "at": "2026-12-31T04:00:00.000Z",
+  "askId": "question-0194b8c0-7a12-7000-8000-000000000001",
+  "askVersion": 2,
+  "askStatus": "answered"
+}

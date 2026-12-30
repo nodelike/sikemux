@@ -46,6 +46,12 @@ data class AccountEvent(
     val stashId: StashItemId? = null,
     /** The fold that finished, on orgs.changed. */
     val foldId: String? = null,
+    /** The person-scoped ask that changed, on ask_inbox.changed. */
+    val askId: String? = null,
+    /** Monotonic version of the person-scoped ask after the change, on ask_inbox.changed. */
+    val askVersion: Long? = null,
+    /** Lifecycle status of the person-scoped ask after the change, on ask_inbox.changed. */
+    val askStatus: String? = null,
 )
 
 @Immutable
@@ -69,6 +75,7 @@ enum class AccountEventType(
     CatalogChanged("catalog.changed"),
     FederationChanged("federation.changed"),
     DeadDropReady("dead_drop.ready"),
+    AskInboxChanged("ask_inbox.changed"),
 
     /** A value added after this build, which it cannot act on. */
     Unknown("unknown"),

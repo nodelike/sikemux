@@ -232,6 +232,40 @@ export interface PageAccessExtension {
   ) => Promise<PageAccessPublishDecision>;
 }
 
+export type AskInboxAction =
+  "create" | "read" | "add_keys" | "answer" | "snooze" | "withdraw" | "edit";
+
+export interface AskInboxAccessInput {
+  userId: string;
+  deviceKey: string | null;
+  via: Identity["via"];
+  action: AskInboxAction;
+  askId?: string;
+  originHostId?: string;
+  orgId?: string | null;
+  recipientDeviceIds?: readonly string[];
+}
+
+export interface AskInboxAccessDecision {
+  allowed: boolean;
+  status?: 401 | 403 | 404;
+  code?: ErrorCode;
+  message?: string;
+}
+
+export interface AskInboxAccessExtension {
+  /**
+   * Authorizes a person-scoped Ask Inbox operation before reading, creating, wrapping keys,
+   * or transitioning asks. Omitting this hook (or returning `{ allowed: true }`) defaults to
+   * allow for MIT personal/Cloud accounts; extensions (e.g. sikemux-ee) can enforce org
+   * membership, standing, device approval, and org policy here.
+   */
+  authorize?: (
+    db: Kysely<Tables> | Transaction<Tables>,
+    params: AskInboxAccessInput,
+  ) => Promise<AskInboxAccessDecision>;
+}
+
 /**
  * Additive composition seam for extensions built on top of the MIT solo server.
  * Every hook is optional and falls back to solo behavior when omitted.
@@ -248,6 +282,8 @@ export interface ServerExtension {
   cloudStateScope?: CloudStateScopeExtension;
   /** Optional shared-page access policy and live org-membership gate (e.g. EE org-only links). */
   pageAccess?: PageAccessExtension;
+  /** Optional access policy hook for E2EE Person-Scoped Ask Inbox (e.g. EE org/standing/policy checks). */
+  inboxAccess?: AskInboxAccessExtension;
   /** Mounted before the per-IP rate limiter (for external webhooks with their own limits). */
   registerPreLimitRoutes?: (app: Hono<Env>, services: Services) => void;
   /** Optional middleware hook mounted after CORS and before /v1 routes (e.g. license entitlement & seat-cap guards). */

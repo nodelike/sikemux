@@ -11,6 +11,17 @@ import type {
   AccountProfile,
   Allowance,
   ApprovedHost,
+  AskInboxCreateRequest,
+  AskInboxCursor,
+  AskInboxItem,
+  AskInboxKeysUpsertRequest,
+  AskInboxKeysUpsertResponse,
+  AskInboxLimit,
+  AskInboxListResponse,
+  AskInboxOrgId,
+  AskInboxStatusFilter,
+  AskInboxTimestamp,
+  AskInboxTransitionRequest,
   AuthConfig,
   BillingCatalog,
   BillingLink,
@@ -38,6 +49,7 @@ import type {
   CloudStateQuota,
   CloudStateTier,
   Device,
+  DeviceKey,
   DeviceList,
   DeviceRegistration,
   DeviceRename,
@@ -1255,6 +1267,41 @@ export function apiClient(send: Send) {
       send<ExternalRequestAgentStatusResult>(
         "PATCH",
         `/v1/requests/${encodeURIComponent(id)}/status`,
+        body,
+      ),
+    /** Create or CAS-upsert an E2EE person-scoped ask envelope with per-device wrapped DEK slots. */
+    createAskInboxItem: (body: AskInboxCreateRequest) =>
+      send<AskInboxItem>("POST", `/v1/ask-inbox`, body),
+    /** List open and updated E2EE person-scoped asks with per-device key slot isolation. */
+    listAskInboxItems: (
+      query: {
+        status?: AskInboxStatusFilter;
+        since?: AskInboxTimestamp;
+        cursor?: AskInboxCursor;
+        originHostId?: DeviceKey;
+        orgId?: AskInboxOrgId;
+        deviceId?: DeviceKey;
+        limit?: AskInboxLimit;
+      } = {},
+    ) => send<AskInboxListResponse>("GET", `/v1/ask-inbox${search(query)}`),
+    /** Fetch a single E2EE person-scoped ask envelope with per-device key slot isolation. */
+    getAskInboxItem: (id: string, query: { deviceId?: DeviceKey } = {}) =>
+      send<AskInboxItem>(
+        "GET",
+        `/v1/ask-inbox/${encodeURIComponent(id)}${search(query)}`,
+      ),
+    /** Add or rotate per-device wrapped DEK slots for an existing E2EE ask. */
+    upsertAskInboxKeySlots: (id: string, body: AskInboxKeysUpsertRequest) =>
+      send<AskInboxKeysUpsertResponse>(
+        "POST",
+        `/v1/ask-inbox/${encodeURIComponent(id)}/keys`,
+        body,
+      ),
+    /** Atomically transition or update an E2EE ask using optimistic Postgres CAS on version. */
+    transitionAskInboxItem: (id: string, body: AskInboxTransitionRequest) =>
+      send<AskInboxItem>(
+        "PATCH",
+        `/v1/ask-inbox/${encodeURIComponent(id)}`,
         body,
       ),
   };

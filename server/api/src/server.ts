@@ -18,6 +18,7 @@ import {
   purgeTakenSignatures,
   StandingCache,
 } from "./auth.ts";
+import { sweepAskInbox } from "./ask-inbox/sweeper.ts";
 import { sweepCloudState } from "./cloud-state/objects.ts";
 import type { Config } from "./config.ts";
 import { openDatabase } from "./db.ts";
@@ -388,6 +389,9 @@ export async function startServer(
         : []),
       sweepCloudState(database.db, r2, log).catch((error: unknown) =>
         log.error({ err: error }, "cloud state background sweep failed"),
+      ),
+      sweepAskInbox(database.db, log, { presence }).catch((error: unknown) =>
+        log.error({ err: error }, "ask inbox background sweep failed"),
       ),
       purgeTriggerDeliveries(database.db, log).catch((error: unknown) =>
         log.error({ err: error }, "purging expired trigger deliveries failed"),

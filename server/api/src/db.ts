@@ -7,6 +7,8 @@ import {
 } from "kysely";
 import type {
   AccountEventType,
+  AskInboxCloseReason,
+  AskInboxStatus,
   BillingInterval,
   BillingProductId,
   InvoiceLine,
@@ -108,6 +110,11 @@ export interface Tables {
     subject: string | null;
     subject_role: DeviceRole | null;
     reason: RevokeReason | null;
+    meta: ColumnType<
+      Record<string, unknown> | null,
+      string | null | undefined,
+      string | null
+    >;
     at: CreatedAt;
   };
   work_address_sittings: {
@@ -1258,6 +1265,66 @@ export interface Tables {
     error_description: string | null;
     expires_at: Date;
     created_at: CreatedAt;
+  };
+  ask_inbox: {
+    user_id: string;
+    ask_id: string;
+    origin_host_id: string;
+    origin_agent_id: string;
+    org_id: ColumnType<string | null, string | null | undefined, string | null>;
+    version: ColumnType<number, number | undefined, number>;
+    status: ColumnType<
+      AskInboxStatus,
+      AskInboxStatus | undefined,
+      AskInboxStatus
+    >;
+    close_reason: ColumnType<
+      AskInboxCloseReason | null,
+      AskInboxCloseReason | null | undefined,
+      AskInboxCloseReason | null
+    >;
+    snoozed_until: ColumnType<
+      Date | null,
+      Date | null | undefined,
+      Date | null
+    >;
+    expires_at: Date;
+    ciphertext: string;
+    nonce: string;
+    aad: string;
+    answer_ciphertext: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    answer_nonce: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    answer_aad: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    answered_by_device_id: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    answered_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
+    created_at: CreatedAt;
+    updated_at: ColumnType<Date, Date | undefined, Date>;
+  };
+  ask_inbox_keys: {
+    user_id: string;
+    ask_id: string;
+    recipient_device_id: string;
+    recipient_role: DeviceRole;
+    envelope_version: ColumnType<number, number | undefined, number>;
+    wrapped_dek: string;
+    created_at: CreatedAt;
+    updated_at: ColumnType<Date, Date | undefined, Date>;
   };
 }
 

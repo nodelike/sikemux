@@ -50,6 +50,12 @@ export interface AccountEvent {
   stashId?: StashItemId;
   /** The fold that finished, on orgs.changed. */
   foldId?: string;
+  /** The person-scoped ask that changed, on ask_inbox.changed. */
+  askId?: string;
+  /** Monotonic version of the person-scoped ask after the change, on ask_inbox.changed. */
+  askVersion?: number;
+  /** Lifecycle status of the person-scoped ask after the change, on ask_inbox.changed. */
+  askStatus?: string;
 }
 
 export type AccountEventType =
@@ -68,7 +74,8 @@ export type AccountEventType =
   | "shares.changed"
   | "catalog.changed"
   | "federation.changed"
-  | "dead_drop.ready";
+  | "dead_drop.ready"
+  | "ask_inbox.changed";
 export const accountEventTypeValues: readonly AccountEventType[] = [
   "device.added",
   "device.changed",
@@ -86,6 +93,7 @@ export const accountEventTypeValues: readonly AccountEventType[] = [
   "catalog.changed",
   "federation.changed",
   "dead_drop.ready",
+  "ask_inbox.changed",
 ];
 
 /** The account's E2EE keybag and active/revoked Account Root Key slots. */
@@ -186,6 +194,177 @@ export interface ApprovedHost {
 
 /** A semantic version, such as 0.5.0 or 0.6.0-nightly.3. */
 export type AppVersion = string;
+
+/** Non-PII reason a person-scoped ask transitioned to a terminal state. */
+export type AskInboxCloseReason =
+  | "user_answered"
+  | "user_withdrawn"
+  | "host_revoked"
+  | "host_stale"
+  | "ttl_expired";
+export const askInboxCloseReasonValues: readonly AskInboxCloseReason[] = [
+  "user_answered",
+  "user_withdrawn",
+  "host_revoked",
+  "host_stale",
+  "ttl_expired",
+];
+
+/** Authoritative server state returned on HTTP 409 CAS mismatch so losing devices converge immediately. */
+export interface AskInboxConflictDetail {
+  askId: AskInboxId;
+  expectedVersion: number;
+  currentVersion: number;
+  currentStatus: AskInboxStatus;
+  closeReason: AskInboxCloseReason | null;
+  answeredByDeviceId: DeviceKey | null;
+  answeredAt: string | null;
+  updatedAt: string;
+}
+
+/** HTTP 409 Conflict body for atomic CAS races on person-scoped asks. */
+export interface AskInboxConflictError {
+  error: ErrorDetail;
+  conflict: AskInboxConflictDetail;
+}
+
+/** Create or CAS-upsert an E2EE person-scoped ask envelope from an owning host. */
+export interface AskInboxCreateRequest {
+  askId: AskInboxId;
+  originHostId: DeviceKey;
+  originAgentId: string;
+  orgId?: string;
+  /** When updating an existing ask via upsert, the expected current version for CAS. */
+  expectedVersion?: number;
+  status?: AskInboxStatus;
+  snoozedUntil?: string;
+  expiresAt?: string;
+  ciphertext: string;
+  nonce: string;
+  aad: string;
+  keySlots: AskInboxKeySlotInput[];
+}
+
+/** Opaque base64url keyset cursor for paginating GET /v1/ask-inbox. */
+export type AskInboxCursor = string;
+
+/** Stable identifier for a person-scoped ask. */
+export type AskInboxId = string;
+
+/** E2EE person-scoped ask envelope stored by the server with zero plaintext ask body, choices, or answer. */
+export interface AskInboxItem {
+  askId: AskInboxId;
+  userId: string;
+  originHostId: DeviceKey;
+  originAgentId: string;
+  /** Optional organization identifier when the ask originates in an org workspace. */
+  orgId: string | null;
+  /** Monotonic positive integer used for optimistic CAS state transitions. */
+  version: number;
+  status: AskInboxStatus;
+  closeReason: AskInboxCloseReason | null;
+  snoozedUntil: string | null;
+  expiresAt: string;
+  /** Single AES-256-GCM ciphertext (unpadded base64url) holding the encrypted ask body and choices. */
+  ciphertext: string;
+  /** 12-byte AES-256-GCM nonce encoded as unpadded base64url. */
+  nonce: string;
+  /** Canonical metadata binding string authenticated with ciphertext. */
+  aad: string;
+  /** Encrypted answer or settlement payload sealed under the ask DEK. */
+  answerCiphertext: string | null;
+  /** 12-byte AES-256-GCM nonce for answerCiphertext. */
+  answerNonce: string | null;
+  /** Canonical metadata binding string authenticated with answerCiphertext. */
+  answerAad: string | null;
+  /** Wrapped DEK slots visible to the caller: caller's own slot on non-origin devices, or all slots for originHostId. */
+  keySlots: AskInboxKeySlot[];
+  answeredByDeviceId: DeviceKey | null;
+  answeredAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Stored wrapped DEK slot for a single device or host on the account. */
+export interface AskInboxKeySlot {
+  recipientDeviceId: DeviceKey;
+  recipientRole: DeviceRole;
+  envelopeVersion: number;
+  wrappedDek: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Per-device wrapped 32-byte AES-256-GCM DEK slot sealed with sikemux-crypto envelope format. */
+export interface AskInboxKeySlotInput {
+  recipientDeviceId: DeviceKey;
+  /** sikemux-crypto wrap envelope version: 1 or 2 for X25519, 3 for hybrid X25519 + ML-KEM-768. */
+  envelopeVersion: number;
+  /** Unpadded base64url wrapped DEK envelope sealed for recipientDeviceId. */
+  wrappedDek: string;
+}
+
+/** Add or rotate wrapped DEK slots for newly paired or online devices on an existing ask. */
+export interface AskInboxKeysUpsertRequest {
+  keySlots: AskInboxKeySlotInput[];
+}
+
+/** Result of adding or rotating wrapped DEK slots on an ask. */
+export interface AskInboxKeysUpsertResponse {
+  askId: AskInboxId;
+  version: number;
+  addedDeviceIds: DeviceKey[];
+  updatedDeviceIds: DeviceKey[];
+  keySlots: AskInboxKeySlot[];
+}
+
+/** Page size (1 to 100) for GET /v1/ask-inbox. */
+export type AskInboxLimit = string;
+
+/** Paginated list of E2EE person-scoped asks for the authenticated account. */
+export interface AskInboxListResponse {
+  items: AskInboxItem[];
+  nextCursor: string | null;
+  serverTime: string;
+}
+
+/** Optional organization identifier filter for GET /v1/ask-inbox. */
+export type AskInboxOrgId = string;
+
+/** Lifecycle state of a person-scoped E2EE ask. */
+export type AskInboxStatus =
+  "open" | "answered" | "withdrawn" | "snoozed" | "expired";
+export const askInboxStatusValues: readonly AskInboxStatus[] = [
+  "open",
+  "answered",
+  "withdrawn",
+  "snoozed",
+  "expired",
+];
+
+/** Comma-separated status filter or 'active' for GET /v1/ask-inbox. */
+export type AskInboxStatusFilter = string;
+
+/** ISO-8601 timestamp query parameter for incremental GET /v1/ask-inbox sync. */
+export type AskInboxTimestamp = string;
+
+/** Atomic CAS state transition (answer, snooze, unsnooze, withdraw, expire, or edit) for a person-scoped ask. */
+export interface AskInboxTransitionRequest {
+  /** Required current ask version for Postgres CAS guard. */
+  expectedVersion: number;
+  status?: AskInboxStatus;
+  closeReason?: AskInboxCloseReason;
+  snoozedUntil?: string;
+  expiresAt?: string;
+  ciphertext?: string;
+  nonce?: string;
+  aad?: string;
+  answerCiphertext?: string;
+  answerNonce?: string;
+  answerAad?: string;
+  answeredByDeviceId?: DeviceKey;
+  keySlots?: AskInboxKeySlotInput[];
+}
 
 /** Public authentication discovery payload returned by GET /v1/auth/config before sign-in. */
 export interface AuthConfig {
@@ -4251,6 +4430,24 @@ export interface Definitions {
   ApnsTokenRegistration: ApnsTokenRegistration;
   ApprovedHost: ApprovedHost;
   AppVersion: AppVersion;
+  AskInboxCloseReason: AskInboxCloseReason;
+  AskInboxConflictDetail: AskInboxConflictDetail;
+  AskInboxConflictError: AskInboxConflictError;
+  AskInboxCreateRequest: AskInboxCreateRequest;
+  AskInboxCursor: AskInboxCursor;
+  AskInboxId: AskInboxId;
+  AskInboxItem: AskInboxItem;
+  AskInboxKeySlot: AskInboxKeySlot;
+  AskInboxKeySlotInput: AskInboxKeySlotInput;
+  AskInboxKeysUpsertRequest: AskInboxKeysUpsertRequest;
+  AskInboxKeysUpsertResponse: AskInboxKeysUpsertResponse;
+  AskInboxLimit: AskInboxLimit;
+  AskInboxListResponse: AskInboxListResponse;
+  AskInboxOrgId: AskInboxOrgId;
+  AskInboxStatus: AskInboxStatus;
+  AskInboxStatusFilter: AskInboxStatusFilter;
+  AskInboxTimestamp: AskInboxTimestamp;
+  AskInboxTransitionRequest: AskInboxTransitionRequest;
   AuthConfig: AuthConfig;
   AuthProviderKind: AuthProviderKind;
   BillingCatalog: BillingCatalog;

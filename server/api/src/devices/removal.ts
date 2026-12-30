@@ -2,6 +2,10 @@ import type { DeviceRole, RevokeReason } from "@sikemux/protocol";
 import { sql, type Transaction } from "kysely";
 
 import { audit, type Actor } from "../audit.ts";
+import {
+  expireAsksForRevokedHost,
+  removeKeySlotsForRevokedDevice,
+} from "../ask-inbox/sweeper.ts";
 import type { Tables } from "../db.ts";
 import { appendEvent } from "../events/log.ts";
 import type { ServerExtension } from "../extension.ts";
@@ -85,6 +89,7 @@ export async function removeDevice(
       .where("ended_at", "is", null)
       .execute();
     await leaveVault(trx, userId, key);
+    await expireAsksForRevokedHost(trx, userId, key);
     await extension?.onHostRemoved?.(trx, key);
     const added = await trx
       .selectFrom("devices")
@@ -106,6 +111,7 @@ export async function removeDevice(
         extension,
       );
   }
+  await removeKeySlotsForRevokedDevice(trx, userId, key);
   await appendEvent(trx, {
     userId,
     type: "device.revoked",

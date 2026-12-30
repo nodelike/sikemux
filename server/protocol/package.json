@@ -5,6 +5,7 @@
   "sideEffects": false,
   "exports": {
     ".": "./src/index.ts",
+    "./ask-inbox": "./src/ask-inbox.ts",
     "./avatar": "./src/avatar.ts",
     "./cloud-state-crypto": "./src/cloud-state-crypto.ts",
     "./hook-seal": "./src/hook-seal.ts",

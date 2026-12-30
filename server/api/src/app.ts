@@ -32,6 +32,7 @@ import {
   type TurnstileVerifier,
 } from "./bugs/routes.ts";
 import type { BugReportGate } from "./config.ts";
+import { askInboxRoutes } from "./ask-inbox/routes.ts";
 import { cloudStateRoutes } from "./cloud-state/routes.ts";
 import { deviceRoutes } from "./devices/routes.ts";
 import { healthRoutes } from "./health/routes.ts";
@@ -223,6 +224,8 @@ export function createApp(services: Services) {
   app.route("/v1/vault", vaultRoutes(resolved));
   // Cloud State carries wrapped keybags, epoch history blobs, and sealed deltas, so it limits its own bodies too.
   app.route("/v1/cloud-state", cloudStateRoutes(resolved));
+  // Person-scoped E2EE ask envelopes carry ciphertext and per-device wrapped DEK slots, so ask-inbox limits its own bodies too.
+  app.route("/v1/ask-inbox", askInboxRoutes(resolved));
   // A push carries many sealed documents and a mod's files are uploaded, so mods limit their own bodies too.
   app.route("/v1/mods", modRoutes(resolved));
   // A shared page is uploaded whole, so pages limit their own bodies too.

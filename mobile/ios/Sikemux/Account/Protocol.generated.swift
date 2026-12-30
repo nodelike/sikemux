@@ -37,6 +37,12 @@ struct AccountEvent: Codable, Hashable, Sendable {
     var stashId: StashItemId?
     /// The fold that finished, on orgs.changed.
     var foldId: String?
+    /// The person-scoped ask that changed, on ask_inbox.changed.
+    var askId: String?
+    /// Monotonic version of the person-scoped ask after the change, on ask_inbox.changed.
+    var askVersion: Int?
+    /// Lifecycle status of the person-scoped ask after the change, on ask_inbox.changed.
+    var askStatus: String?
 }
 
 enum AccountEventType: String, Codable, Hashable, Sendable {
@@ -56,6 +62,7 @@ enum AccountEventType: String, Codable, Hashable, Sendable {
     case catalogChanged = "catalog.changed"
     case federationChanged = "federation.changed"
     case deadDropReady = "dead_drop.ready"
+    case askInboxChanged = "ask_inbox.changed"
     /// A value added after this build, which it cannot act on.
     case unknown
 

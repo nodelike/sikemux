@@ -1,0 +1,8 @@
+{
+  "recipientDeviceId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "recipientRole": "client",
+  "envelopeVersion": 1,
+  "wrappedDek": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+  "createdAt": "2026-12-31T04:00:00.000Z",
+  "updatedAt": "2026-12-31T04:00:00.000Z"
+}

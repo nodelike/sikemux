@@ -75,6 +75,15 @@ pub struct AccountEvent {
     /// The fold that finished, on orgs.changed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fold_id: Option<String>,
+    /// The person-scoped ask that changed, on ask_inbox.changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask_id: Option<String>,
+    /// Monotonic version of the person-scoped ask after the change, on ask_inbox.changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask_version: Option<i64>,
+    /// Lifecycle status of the person-scoped ask after the change, on ask_inbox.changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask_status: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -111,6 +120,8 @@ pub enum AccountEventType {
     FederationChanged,
     #[serde(rename = "dead_drop.ready")]
     DeadDropReady,
+    #[serde(rename = "ask_inbox.changed")]
+    AskInboxChanged,
     /// A value added after this build, which it cannot act on.
     #[serde(other)]
     Unknown,
