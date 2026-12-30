@@ -39,6 +39,8 @@ mod page_pinch;
 #[cfg(target_os = "macos")]
 mod parked_page_size;
 #[cfg(target_os = "macos")]
+mod parked_tab_resigns_first_responder;
+#[cfg(target_os = "macos")]
 mod pdf_export;
 #[cfg(target_os = "macos")]
 mod scaled_viewport_resize;
@@ -105,6 +107,10 @@ const CASES: &[Case] = &[
     Case {
         name: parked_page_size::TEST,
         run: parked_page_size::run,
+    },
+    Case {
+        name: parked_tab_resigns_first_responder::TEST,
+        run: parked_tab_resigns_first_responder::run,
     },
     Case {
         name: pdf_export::TEST,

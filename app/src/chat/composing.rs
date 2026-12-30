@@ -1505,6 +1505,7 @@ impl Workbench {
                         if let Some(composing) = bench.composing_mut(&owner) {
                             composing.focused = true;
                         }
+                        crate::keyboard::reclaim_native_keyboard(window);
                     }
                     InputEvent::Blur => {
                         if let Some(composing) = bench.composing_mut(&owner) {
@@ -1580,6 +1581,7 @@ impl Workbench {
             crate::terminal::hand_to(self, key, text, cx);
             if let Some(focus) = self.terminals.focus(key) {
                 window.focus(focus, cx);
+                crate::keyboard::reclaim_native_keyboard(window);
             }
             return;
         }

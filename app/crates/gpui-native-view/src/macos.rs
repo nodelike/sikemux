@@ -3,6 +3,7 @@ use std::ffi::{c_void, CStr};
 use std::ptr::NonNull;
 use std::rc::{self, Rc};
 use std::sync::{OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use futures::channel::mpsc;
@@ -10,7 +11,7 @@ use futures::StreamExt;
 use gpui::{App, Bounds, FocusHandle, Pixels, Subscription, WeakFocusHandle, Window};
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
-use objc2::{define_class, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2::{define_class, sel, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
     NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSView, NSWindow, NSWindowOrderingMode,
 };
@@ -136,12 +137,49 @@ pub fn window_view(window: &Window) -> Option<Retained<NSView>> {
     own.or_else(|| STAND_IN.with(|stand_in| stand_in.borrow().clone()))
 }
 
+const DIAGNOSTIC_LOG_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Installs the macOS keyboard reclaim monitor and `GPUIView` key guards eagerly at
+/// window startup so clicks and keys work even before any `NativeView` has painted.
+pub fn install_keyboard_guards() {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    reclaim_keyboard_on_click();
+    keep_keys_with_native_views();
+}
+
+/// Returns `NSWindow.firstResponder` to `window`'s `GPUIView` unless this call runs
+/// while forwarding a click on a visible native subview to GPUI.
+pub fn reclaim_keyboard_for_window(window: &Window) {
+    if MainThreadMarker::new().is_none() || FORWARDING_NATIVE_PRESS.get() {
+        return;
+    }
+    let Some(gpui_view) = window_view(window) else {
+        return;
+    };
+    let Some(ns_window) = gpui_view.window() else {
+        return;
+    };
+    let _ = reclaim_first_responder(&ns_window, &gpui_view);
+}
+
+/// Whether a visible native subview inside `window`'s `GPUIView` currently holds
+/// the window's keyboard.
+pub fn native_view_holds_keyboard(window: &Window) -> bool {
+    if MainThreadMarker::new().is_none() {
+        return false;
+    }
+    window_view(window).is_some_and(|gpui_view| native_holds_keyboard(&gpui_view))
+}
+
 /// Gives GPUI the keyboard back when the person clicks something GPUI draws, or
 /// types while no view they can see holds it. AppKit hands the keyboard to a
 /// clicked native view and, once that view is hidden or removed, to the window
 /// itself, and never back to GPUI, so every key after that would beep.
 pub(crate) fn reclaim_keyboard_on_click() {
-    if CLICK_MONITOR.with(|monitor| monitor.borrow().is_some()) {
+    if MainThreadMarker::new().is_none() || CLICK_MONITOR.with(|monitor| monitor.borrow().is_some())
+    {
         return;
     }
     let block = RcBlock::new(|event: NonNull<NSEvent>| -> *mut NSEvent {
@@ -150,10 +188,52 @@ pub(crate) fn reclaim_keyboard_on_click() {
         event.as_ptr()
     });
     let mask = NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::KeyDown;
-    // SAFETY: main thread, as every element's prepaint is. AppKit copies the block, and
-    // the monitor it returns is kept in CLICK_MONITOR so it stays installed.
+    // SAFETY: main thread (checked above). AppKit copies the block, and the monitor
+    // it returns is kept in CLICK_MONITOR so it stays installed.
     let monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) };
     CLICK_MONITOR.with(|slot| *slot.borrow_mut() = monitor);
+}
+
+fn log_rate_limited(
+    last: &'static std::thread::LocalKey<Cell<Option<Instant>>>,
+    emit: impl FnOnce(),
+) {
+    let now = Instant::now();
+    let should_log = last.with(|slot| {
+        if slot
+            .get()
+            .is_some_and(|prev| now.duration_since(prev) < DIAGNOSTIC_LOG_INTERVAL)
+        {
+            return false;
+        }
+        slot.set(Some(now));
+        true
+    });
+    if should_log {
+        emit();
+    }
+}
+
+fn reclaim_first_responder(window: &NSWindow, gpui_view: &NSView) -> bool {
+    let holds_keyboard = window
+        .firstResponder()
+        .is_some_and(|responder| std::ptr::eq(&*responder, gpui_view.as_ref()));
+    if holds_keyboard {
+        return true;
+    }
+    let reclaimed = window.makeFirstResponder(Some(gpui_view));
+    if !reclaimed {
+        log_rate_limited(&LAST_RECLAIM_FAIL_LOG, || {
+            let stubborn = window
+                .firstResponder()
+                .map(|responder| responder.class().name().to_string_lossy().into_owned())
+                .unwrap_or_else(|| "<none>".to_owned());
+            eprintln!(
+                "sikemux: failed to reclaim firstResponder to GPUIView (stubborn responder: {stubborn})"
+            );
+        });
+    }
+    reclaimed
 }
 
 fn reclaim_keyboard(event: &NSEvent) {
@@ -180,11 +260,20 @@ fn reclaim_keyboard(event: &NSEvent) {
     let Some(gpui_view) = gpui_view else {
         return;
     };
-    let holds_keyboard = window
-        .firstResponder()
-        .is_some_and(|responder| std::ptr::eq(&*responder, gpui_view.as_ref()));
-    if !holds_keyboard {
-        window.makeFirstResponder(Some(&gpui_view));
+    let _ = reclaim_first_responder(&window, &gpui_view);
+}
+
+struct ForwardingNativePress(bool);
+
+impl ForwardingNativePress {
+    fn enter() -> Self {
+        Self(FORWARDING_NATIVE_PRESS.replace(true))
+    }
+}
+
+impl Drop for ForwardingNativePress {
+    fn drop(&mut self) {
+        FORWARDING_NATIVE_PRESS.set(self.0);
     }
 }
 
@@ -194,6 +283,7 @@ fn tell_gpui_of_press(content: Retained<NSView>, event: &NSEvent) {
     let Some(gpui_view) = gpui_view_in(content) else {
         return;
     };
+    let _forwarding = ForwardingNativePress::enter();
     if event.r#type() == NSEventType::RightMouseDown {
         gpui_view.rightMouseDown(event);
     } else {
@@ -201,11 +291,70 @@ fn tell_gpui_of_press(content: Retained<NSView>, event: &NSEvent) {
     }
 }
 
-/// Whether the window's keyboard is with a view of this window that is on show.
+fn rects_intersect(a: NSRect, b: NSRect) -> bool {
+    if a.size.width <= 0.0 || a.size.height <= 0.0 || b.size.width <= 0.0 || b.size.height <= 0.0 {
+        return false;
+    }
+    let left = a.origin.x.max(b.origin.x);
+    let right = (a.origin.x + a.size.width).min(b.origin.x + b.size.width);
+    let bottom = a.origin.y.max(b.origin.y);
+    let top = (a.origin.y + a.size.height).min(b.origin.y + b.size.height);
+    right > left && top > bottom
+}
+
+/// Whether `view` is unhidden inside `container` and both `view` and every ancestor up to
+/// `container` overlap `container`'s bounds (rejecting offscreen or zero-sized parked views).
+fn view_is_visible_in(view: &NSView, container: &NSView) -> bool {
+    if view.isHiddenOrHasHiddenAncestor() || !view.isDescendantOf(container) {
+        return false;
+    }
+    let container_bounds = container.bounds();
+    if container_bounds.size.width <= 0.0 || container_bounds.size.height <= 0.0 {
+        return false;
+    }
+    let mut current = Some(view.retain());
+    while let Some(node) = current {
+        let rect = node.convertRect_toView(node.bounds(), Some(container));
+        if !rects_intersect(rect, container_bounds) {
+            return false;
+        }
+        if std::ptr::eq(&*node, container) {
+            break;
+        }
+        // SAFETY: main thread, and `node` is retained.
+        current = unsafe { node.superview() };
+    }
+    true
+}
+
+/// Whether the window's keyboard is with a visible, on-screen view of this window.
 fn keyboard_is_seen(window: &NSWindow) -> bool {
+    let Some(content) = window.contentView() else {
+        return false;
+    };
     first_responder_view(window).is_some_and(|view| {
-        view.window().as_deref() == Some(window) && !view.isHiddenOrHasHiddenAncestor()
+        view.window().as_deref() == Some(window) && view_is_visible_in(&view, &content)
     })
+}
+
+#[doc(hidden)]
+pub fn has_click_monitor() -> bool {
+    CLICK_MONITOR.with(|monitor| monitor.borrow().is_some())
+}
+
+#[doc(hidden)]
+pub fn keyboard_is_seen_in_window(window: &NSWindow) -> bool {
+    keyboard_is_seen(window)
+}
+
+#[doc(hidden)]
+pub fn native_holds_keyboard_in_view(host: &NSView) -> bool {
+    native_holds_keyboard(host)
+}
+
+#[doc(hidden)]
+pub fn reclaim_keyboard_in_host(window: &NSWindow, host: &NSView) -> bool {
+    reclaim_first_responder(window, host)
 }
 
 fn first_responder_view(window: &NSWindow) -> Option<Retained<NSView>> {
@@ -412,14 +561,15 @@ fn original_imps_for(view: &NSView) -> Option<OriginalImps> {
     None
 }
 
-/// Whether a native subview inside `gpui_view` currently holds the window's keyboard.
+/// Whether a visible native subview inside `gpui_view` currently holds the window's keyboard.
 fn native_holds_keyboard(gpui_view: &NSView) -> bool {
     let Some(responder) = first_responder(gpui_view) else {
         return false;
     };
     !std::ptr::eq(&*responder, gpui_view)
         && responder.isDescendantOf(gpui_view)
-        && drawn_by_gpui(responder).is_none()
+        && drawn_by_gpui(responder.clone()).is_none()
+        && view_is_visible_in(&responder, gpui_view)
 }
 
 /// Mac hardware key code for F6 (`window.nextArea` / `window.previousArea`).
@@ -534,6 +684,22 @@ unsafe extern "C-unwind" fn guard_key_down(
     raw_event: *mut AnyObject,
 ) {
     if native_holds_keyboard(view) {
+        if let Some(responder) = first_responder(view) {
+            let visible = responder.visibleRect();
+            if responder.isHiddenOrHasHiddenAncestor()
+                || visible.size.width <= 0.0
+                || visible.size.height <= 0.0
+                || !view_is_visible_in(&responder, view)
+            {
+                log_rate_limited(&LAST_DROPPED_KEY_LOG, || {
+                    let class = responder.class().name().to_string_lossy();
+                    let frame = responder.frame();
+                    eprintln!(
+                        "sikemux: dropped KeyDown while hidden/offscreen responder {class} held focus (frame={frame:?})"
+                    );
+                });
+            }
+        }
         return;
     }
     let Some(original) = original_imps_for(view).and_then(|imps| imps.key_down) else {
@@ -666,6 +832,9 @@ thread_local! {
     static CLICK_MONITOR: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
     static POINTER_MONITOR: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
     static OVER_NATIVE: Cell<bool> = const { Cell::new(false) };
+    static FORWARDING_NATIVE_PRESS: Cell<bool> = const { Cell::new(false) };
+    static LAST_DROPPED_KEY_LOG: Cell<Option<Instant>> = const { Cell::new(None) };
+    static LAST_RECLAIM_FAIL_LOG: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 impl Keyboard {
@@ -799,14 +968,19 @@ fn watch_first_responder(gpui_view: &NSView, window: &mut Window, cx: &mut App) 
 }
 
 fn follow_native_focus(window: &mut Window, cx: &mut App) {
-    let Some(responder) = window_view(window).and_then(|view| first_responder(&view)) else {
+    let Some(gpui_view) = window_view(window) else {
         return;
     };
+    let Some(responder) = first_responder(&gpui_view) else {
+        return;
+    };
+    if !view_is_visible_in(&responder, &gpui_view) {
+        return;
+    }
     let focus = FOLLOWERS.with(|followers| {
         followers.borrow().iter().find_map(|follower| {
             let shown = follower.surface.upgrade()?.surface.responder()?;
-            responder
-                .isDescendantOf(&shown)
+            (responder.isDescendantOf(&shown) && view_is_visible_in(&shown, &gpui_view))
                 .then(|| follower.focus.upgrade())
                 .flatten()
         })

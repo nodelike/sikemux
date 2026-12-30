@@ -37,9 +37,15 @@ use gpui::{
 pub use linux::window_x11;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
-pub use macos::install_key_guards_on_class;
+pub use macos::{
+    has_click_monitor, install_key_guards_on_class, keyboard_is_seen_in_window,
+    native_holds_keyboard_in_view, reclaim_keyboard_in_host,
+};
 #[cfg(target_os = "macos")]
-pub use macos::{stand_in_for_offscreen, window_view, OwnedView};
+pub use macos::{
+    install_keyboard_guards, native_view_holds_keyboard, reclaim_keyboard_for_window,
+    stand_in_for_offscreen, window_view, OwnedView,
+};
 #[cfg(target_os = "macos")]
 pub use objc2::rc::Retained;
 #[cfg(target_os = "macos")]

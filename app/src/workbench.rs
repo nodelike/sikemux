@@ -41,14 +41,20 @@ use sikemux_calls::agent_accounts::AccountUsage;
 use sikemux_calls::layout::ActivateProjectParams;
 
 /// A click in the app's own window takes the keyboard back from a page holding it. On
-/// Linux a page is a window of another connection, which X would otherwise leave it with.
+/// Linux a page is a window of another connection, which X would otherwise leave it with;
+/// on macOS AppKit will not move `firstResponder` back to `GPUIView` on its own.
 #[cfg(target_os = "linux")]
-fn keyboard_back() {
+fn keyboard_back(_: &Window) {
     sikemux_browser::give_keyboard_back();
 }
 
-#[cfg(not(target_os = "linux"))]
-fn keyboard_back() {}
+#[cfg(target_os = "macos")]
+fn keyboard_back(window: &Window) {
+    gpui_native_view::reclaim_keyboard_for_window(window);
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn keyboard_back(_: &Window) {}
 
 /// The longest a space's name may be, as on the Mac.
 pub(crate) const MAX_SPACE_NAME: usize = 40;
@@ -273,6 +279,8 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Self {
         let window_id = window.window_handle().window_id();
+        #[cfg(target_os = "macos")]
+        gpui_native_view::install_keyboard_guards();
         cx.defer_in(window, |bench, _, cx| crate::accounts::read(bench, cx));
         let store_for_close = store.clone();
         window.on_window_should_close(cx, move |window, cx| {
@@ -1343,7 +1351,7 @@ impl Render for Workbench {
             .track_focus(&self.keys.focus)
             .relative()
             .size_full()
-            .capture_any_mouse_down(|_, _, _| keyboard_back())
+            .capture_any_mouse_down(|_, window, _| keyboard_back(window))
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
                 cx.listener(|bench, _, _, cx| bench.step_visit(-1, cx)),

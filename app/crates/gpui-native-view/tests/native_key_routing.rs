@@ -181,6 +181,34 @@ mod macos {
         impl InheritedOnlyHostView {}
     );
 
+    define_class!(
+        // SAFETY: plain NSView subclass used on the main thread to test a responder that
+        // refuses `resignFirstResponder`.
+        #[unsafe(super(NSView))]
+        #[thread_kind = MainThreadOnly]
+        struct StubbornResponderView;
+
+        impl StubbornResponderView {
+            #[unsafe(method(acceptsFirstResponder))]
+            fn accepts_first_responder(&self) -> Bool {
+                Bool::YES
+            }
+
+            #[unsafe(method(resignFirstResponder))]
+            fn resign_first_responder(&self) -> Bool {
+                Bool::NO
+            }
+        }
+    );
+
+    impl StubbornResponderView {
+        fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
+            let this = mtm.alloc::<Self>().set_ivars(());
+            // SAFETY: `initWithFrame:` is NSView's designated initializer.
+            unsafe { msg_send![super(this), initWithFrame: frame] }
+        }
+    }
+
     fn key_event(
         kind: NSEventType,
         flags: NSEventModifierFlags,
@@ -212,6 +240,18 @@ mod macos {
     pub fn run() {
         let mtm = MainThreadMarker::new().expect("runs on the main thread");
         let _app = NSApplication::sharedApplication(mtm);
+
+        // Eager startup installation must register the click/key reclaim monitor before any
+        // `Placement::new` has ever run.
+        assert!(
+            !gpui_native_view::has_click_monitor(),
+            "click monitor should not be installed before startup hook"
+        );
+        gpui_native_view::install_keyboard_guards();
+        assert!(
+            gpui_native_view::has_click_monitor(),
+            "install_keyboard_guards must install click monitor eagerly without Placement::new"
+        );
 
         // 0. Guarding a class that inherits key methods must never mutate `NSView`/`NSResponder`,
         //    and per-class storage must allow guarding multiple distinct classes in one process.
@@ -284,6 +324,14 @@ mod macos {
         assert!(
             window.makeFirstResponder(Some(&native_text)),
             "native text view should become first responder"
+        );
+        assert!(
+            gpui_native_view::keyboard_is_seen_in_window(&window),
+            "visible native text view should count as seen keyboard focus"
+        );
+        assert!(
+            gpui_native_view::native_holds_keyboard_in_view(&host),
+            "visible native text view inside host should count as holding keyboard"
         );
         host.reset();
 
@@ -516,6 +564,80 @@ mod macos {
         assert_eq!(host.ivars().key_down.get(), 1);
         assert_eq!(host.ivars().key_up.get(), 1);
         assert_eq!(host.ivars().do_command.get(), 1);
+
+        // 6. Parked offscreen native subview at (-32000, -32000) WITHOUT `setHidden(true)` must
+        //    NEVER count as seen or holding keyboard focus, must NOT drop keys routed to host,
+        //    and must allow reclaiming firstResponder back to host cleanly.
+        assert!(
+            window.makeFirstResponder(Some(&native_text)),
+            "native text view should take first responder before parking"
+        );
+        native_clip.setFrameOrigin(NSPoint::new(-32_000.0, -32_000.0));
+        assert!(
+            !native_clip.isHidden(),
+            "test verifies offscreen parking without setHidden(true)"
+        );
+        assert!(
+            !gpui_native_view::keyboard_is_seen_in_window(&window),
+            "offscreen parked native view must not count as seen keyboard focus"
+        );
+        assert!(
+            !gpui_native_view::native_holds_keyboard_in_view(&host),
+            "offscreen parked native view must not count as holding keyboard"
+        );
+        host.reset();
+        assert!(
+            window.performKeyEquivalent(&up),
+            "key equivalents must reach host when native subview is parked offscreen"
+        );
+        host.keyDown(&up);
+        host.keyUp(&key_event(
+            NSEventType::KeyUp,
+            arrow_flags,
+            "\u{F700}",
+            126,
+            win_num,
+        ));
+        // SAFETY: `moveUp:` is a standard NSResponder command selector.
+        unsafe { host.doCommandBySelector(sel!(moveUp:)) };
+        assert_eq!(host.ivars().perform_key_equivalent.get(), 1);
+        assert_eq!(host.ivars().key_down.get(), 1);
+        assert_eq!(host.ivars().key_up.get(), 1);
+        assert_eq!(host.ivars().do_command.get(), 1);
+        assert!(
+            gpui_native_view::reclaim_keyboard_in_host(&window, &host),
+            "reclaim must succeed from parked native subview"
+        );
+        assert!(
+            window.firstResponder().is_some_and(|r| {
+                let host_view: &NSView = &host;
+                std::ptr::eq(&*r, host_view.as_ref())
+            }),
+            "host must be firstResponder after reclaim"
+        );
+
+        // 7. Zero-sized parked clip (0x0, unhidden) and hidden clip at on-screen frame must also
+        //    not count as seen or holding keyboard focus.
+        native_clip.setFrame(NSRect::ZERO);
+        assert!(window.makeFirstResponder(Some(&native_text)));
+        assert!(!gpui_native_view::keyboard_is_seen_in_window(&window));
+        assert!(!gpui_native_view::native_holds_keyboard_in_view(&host));
+
+        native_clip.setFrame(frame);
+        native_clip.setHidden(true);
+        assert!(!gpui_native_view::keyboard_is_seen_in_window(&window));
+        assert!(!gpui_native_view::native_holds_keyboard_in_view(&host));
+        native_clip.setHidden(false);
+
+        // 8. A stubborn responder refusing `resignFirstResponder` causes reclaim to return false
+        //    cleanly (and logs a rate-limited diagnostic warning).
+        let stubborn = StubbornResponderView::new(mtm, frame);
+        host.addSubview(&stubborn);
+        assert!(window.makeFirstResponder(Some(&stubborn)));
+        assert!(
+            !gpui_native_view::reclaim_keyboard_in_host(&window, &host),
+            "reclaim must report false when stubborn responder refuses resignFirstResponder"
+        );
 
         println!("test {} ... ok", super::TEST_NAME);
     }

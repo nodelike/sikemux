@@ -1,4 +1,4 @@
-use gpui_kit::{Focusable, VisualTestContext};
+use gpui_kit::{AppContext, Focusable, VisualTestContext};
 use serde_json::json;
 use sikemux_view::chat::{ChatConnection, ChatHead};
 use sikemux_wire::protocol::{ChatAttachment, ChatMark};
@@ -128,4 +128,114 @@ fn escape_over_the_asks_popover_never_stops_the_turn_under_it(cx: &mut gpui::Tes
         typing(window),
         "the draft has the keys back with the bell gone"
     );
+}
+
+#[gpui::test]
+fn answering_the_last_ask_returns_typing_to_the_chat_composer(cx: &mut gpui::TestAppContext) {
+    let (bench, updates, _asked, window) = chatting(cx);
+    let ready = json!({
+        "head": ChatHead {
+            connection: ChatConnection::Ready,
+            running: false,
+            ..ChatHead::default()
+        },
+        "rows": [],
+        "subagents": {},
+        "olderBefore": null,
+    });
+    let attached = ChatAttached::from_wire(ChatAttachment::Live {
+        view: ready,
+        mark: ChatMark {
+            feed: "f1".into(),
+            seq: 1,
+        },
+    });
+    for update in [
+        Update::Connected("test".into()),
+        Update::Chat("worker-1".into(), ChatNews::Attached(attached)),
+    ] {
+        updates.send(update).expect("window listens");
+    }
+    let asker = json!({ "agentId": "chief", "name": "chief", "cli": "claude" });
+    let call = serde_json::from_value::<sikemux_view::calls::PersonCall>(json!({
+        "id": "ask-1", "project": "/tmp/sikemux", "kind": "taste", "asker": asker,
+        "about": asker, "question": "Proceed?", "canHandBack": false, "state": "open",
+        "options": [{ "id": "yes", "label": "Yes" }],
+        "raisedAt": 1, "shownIn": [],
+    }))
+    .expect("call");
+
+    let show = |open: &[sikemux_view::calls::PersonCall], window: &mut VisualTestContext| {
+        let mut view = window.update(|_, cx| bench.read(cx).this_view().expect("view").clone());
+        view.calls = open.to_vec();
+        updates
+            .send(Update::View(Place::This, Box::new(view)))
+            .expect("window listens");
+        settle(window);
+    };
+    show(&[call], window);
+
+    let draft = window.update(|_, cx| {
+        bench
+            .read(cx)
+            .composing("worker-1")
+            .expect("composer")
+            .draft
+            .clone()
+    });
+
+    // Open the Asks popover, focus the ask's reply input, then answer/clear the ask.
+    let at = bounds_of("calls-chip-button", window).expect("calls-chip-button drawn");
+    window.simulate_click(at.center(), Default::default());
+    settle(window);
+    window.update(|window, cx| {
+        let cards = bench.read(cx).calls.clone();
+        let field = cards.read(cx).held_field("ask-1").expect("ask reply field");
+        field.update(cx, |field, cx| field.focus(window, cx));
+    });
+    settle(window);
+
+    // Clear the ask (simulating answer completion unmounting the card and bell).
+    show(&[], window);
+
+    let composer_focused =
+        window.update(|window, cx| draft.read(cx).focus_handle(cx).is_focused(window));
+    assert!(
+        composer_focused,
+        "answering the last ask must return focus to the chat composer"
+    );
+
+    window.simulate_input("ship it");
+    settle(window);
+    let typed = window.update(|_, cx| draft.read(cx).value().to_string());
+    assert_eq!(
+        typed, "ship it",
+        "typing after answering an ask must insert text into the chat draft"
+    );
+
+    // Stale unmounted PopoverState with is_open() == true must not trap focus in settle_keys.
+    let _stale_popover = window.update(|window, cx| {
+        let stale = cx.new(|cx| gpui_kit::component::popover::PopoverState::new(true, cx));
+        let bench_weak = bench.downgrade();
+        stale.update(cx, |_, cx| {
+            crate::keyboard::keep_in_popover(&bench_weak, window, cx);
+        });
+        // Focus the unmounted popover once, then trigger settle_keys: since it is not mounted
+        // (Keys::Gone), settle_keys must reclaim focus for the chat composer.
+        let handle = stale.read(cx).focus_handle(cx);
+        handle.focus(window, cx);
+        bench.update(cx, |bench, cx| bench.settle_keys(window, cx));
+        stale
+    });
+    settle(window);
+
+    let recovered = window.update(|window, cx| draft.read(cx).focus_handle(cx).is_focused(window));
+    assert!(
+        recovered,
+        "stale unmounted popover must not steal or trap focus from the chat composer"
+    );
+    window.simulate_input(" now");
+    settle(window);
+    let typed_after = window.update(|_, cx| draft.read(cx).value().to_string());
+    assert_eq!(typed_after, "ship it now");
 }

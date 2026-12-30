@@ -11,6 +11,27 @@ use sikemux_view::layout::PaneKind;
 use crate::tabs;
 use crate::workbench::Workbench;
 
+/// Ensures the host GPUI view holds the window's native keyboard focus on macOS when
+/// GPUI focuses a text input or view of its own.
+#[cfg(target_os = "macos")]
+pub(crate) fn reclaim_native_keyboard(window: &Window) {
+    gpui_native_view::reclaim_keyboard_for_window(window);
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn reclaim_native_keyboard(_: &Window) {}
+
+/// Whether a visible native subview currently holds the window's keyboard on macOS.
+#[cfg(target_os = "macos")]
+fn native_holds_keyboard(window: &Window) -> bool {
+    gpui_native_view::native_view_holds_keyboard(window)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn native_holds_keyboard(_: &Window) -> bool {
+    false
+}
+
 /// A view that takes the keyboard once it shows, after the person opened it.
 #[derive(Clone, PartialEq)]
 pub enum TakesKeys {
@@ -174,14 +195,18 @@ impl Workbench {
     /// button of its chrome. The workbench keeps it over Settings, a palette or a question, and
     /// while a view waits to take it; Devices and its like take it while they cover the stage.
     pub(crate) fn settle_keys(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.wants_keys(window, cx) {
+        if !self.wants_keys(window, cx) || native_holds_keyboard(window) {
             return;
         }
         if let Some(popover) = self.popover_focus(cx) {
             if !popover.contains_focused(window, cx) {
                 popover.focus(window, cx);
+                reclaim_native_keyboard(window);
+                return;
             }
-            return;
+            if self.keys(window, cx) != Keys::Gone {
+                return;
+            }
         }
         self.keys.lent.set(false);
         let held = window.focused(cx);
@@ -193,11 +218,14 @@ impl Workbench {
             // What holds them may be a field not drawn yet, which takes them once it is.
             if held.is_none() {
                 self.keys.focus.focus(window, cx);
+                reclaim_native_keyboard(window);
             }
             return;
         }
         if let Some(screen) = self.screen_focus(cx) {
-            return screen.focus(window, cx);
+            screen.focus(window, cx);
+            reclaim_native_keyboard(window);
+            return;
         }
         let focused = self.focused_view();
         let filling = self.filling_view().or_else(|| focused.clone());
@@ -207,6 +235,7 @@ impl Workbench {
         }
         if window.focused(cx) == held {
             self.keys.focus.focus(window, cx);
+            reclaim_native_keyboard(window);
         }
     }
 

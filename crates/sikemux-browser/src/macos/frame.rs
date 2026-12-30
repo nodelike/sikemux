@@ -58,6 +58,44 @@ pub fn place(webview: &WKWebView, frame: NSRect, page: Option<NSSize>) {
     view.setFrameOrigin(origin);
 }
 
+/// Moves the window's keyboard off `webview` back to its host view when `webview` is
+/// parked out of sight, and clears any stale click record inside `webview`.
+pub fn resign_keyboard_if_focused(webview: &WKWebView) {
+    crate::input::clear_person_clicked_if_inside(webview);
+    let Some(window) = webview.window() else {
+        return;
+    };
+    let is_inside = window.firstResponder().is_some_and(|responder| {
+        responder
+            .downcast_ref::<NSView>()
+            .is_some_and(|view| view.isDescendantOf(webview))
+    });
+    if !is_inside {
+        return;
+    }
+    let host = gpui_ancestor(webview)
+        // SAFETY: main thread, and `webview` is alive.
+        .or_else(|| unsafe { webview.superview() })
+        .or_else(|| window.contentView());
+    if !window.makeFirstResponder(host.as_deref().map(|v| &**v)) {
+        window.makeFirstResponder(None);
+    }
+}
+
+fn gpui_ancestor(view: &NSView) -> Option<Retained<NSView>> {
+    let class = AnyClass::get(c"GPUIView")?;
+    // SAFETY: main thread, and `view` is alive.
+    let mut current = unsafe { view.superview() };
+    while let Some(ancestor) = current {
+        if ancestor.isKindOfClass(class) {
+            return Some(ancestor);
+        }
+        // SAFETY: main thread, and `ancestor` is retained.
+        current = unsafe { ancestor.superview() };
+    }
+    None
+}
+
 /// Draw the page less `clip_left` and `clip_right` off its sides and less the
 /// `holes`, all in the page's own top-down pixels. A native view is not cut
 /// off by the DOM around it, so a swipe would carry the page over the rails
