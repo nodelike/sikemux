@@ -770,7 +770,8 @@ pub(crate) fn active_agents_here(core: &Core) -> u32 {
 }
 
 pub(crate) fn active_workers_here(core: &Core, caller: Option<&str>) -> u32 {
-    core.chats()
+    let running = core
+        .chats()
         .all()
         .into_iter()
         .filter(|chat| {
@@ -789,7 +790,10 @@ pub(crate) fn active_workers_here(core: &Core, caller: Option<&str>) -> u32 {
                     .is_none();
             !is_top_level_caller
         })
-        .count() as u32
+        .count() as u32;
+    running.saturating_add(crate::server::swarm_safety::pending_local_spawns_count(
+        core,
+    ))
 }
 
 /// Marks `(this, provider)` as auth-expired unless another configured account for `provider`

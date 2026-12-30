@@ -245,6 +245,7 @@ pub(crate) struct ForHost {
     pub launcher: Option<String>,
     pub resume: Option<Saved>,
     pub dynamic_tail: Option<String>,
+    pub read_only: bool,
 }
 
 pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, String> {
@@ -257,6 +258,9 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
         .as_deref()
         .map(PermissionMode::parse)
         .transpose()?;
+    if plan.read_only && parsed_mode == Some(PermissionMode::Bypass) {
+        return Err("read-only remote workers cannot run with permission mode bypass".into());
+    }
     let project = core.workspaces().project_of(&plan.cwd);
     let has_local_project = core.workspaces().project_by_path_or_id(&project).is_some();
     let effective_mode = match parsed_mode {
@@ -315,6 +319,11 @@ pub(crate) fn start_for_host(core: &Arc<Core>, plan: ForHost) -> Result<Value, S
         launch.permission_mode,
         &launch.provider,
     );
+    let clamped_mode = if plan.read_only && clamped_mode == PermissionMode::Bypass {
+        PermissionMode::WorkspaceWrite
+    } else {
+        clamped_mode
+    };
     launch.permission_mode = clamped_mode;
     let clamp_notice = clamp_notice(clamped_mode, clamp_reason.as_deref());
     let named = core.names().adopt(

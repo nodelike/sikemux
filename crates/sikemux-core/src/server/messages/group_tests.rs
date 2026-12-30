@@ -324,6 +324,7 @@ async fn group_barrier_coalesces_four_clean_completions_into_one_digest() {
         created_at: 1,
         deadline_ms: 60_000,
         disarmed: true,
+        pending_spawns: 0,
         members: (0..60)
             .map(|i| GroupMember {
                 agent_id: format!("w-{i}"),
@@ -651,6 +652,7 @@ fn group_barrier_and_origin_group_persist_across_mailbox_reload() {
                     },
                 ],
                 disarmed: false,
+                pending_spawns: 0,
             },
         );
     });
@@ -1138,5 +1140,195 @@ async fn remote_grouped_workers_aggregate_through_from_host_into_one_digest() {
     assert!(
         digest.contains("Checked host module: all clean."),
         "{digest}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn batch_pending_spawns_prevents_early_disarm_and_cleans_up_all_failed_batch() {
+    let mut h = setup_core_and_chief().await;
+    let group_spec = spec("race-batch", GroupPolicy::BestEffort, 60_000);
+
+    // Reserve 2 reporting batch slots before either child registers.
+    group::reserve_batch(&h.core, "chief", &group_spec, 2);
+
+    // W1 registers, settles immediately, and releases its spawn slot while W2 has not yet
+    // registered (pending_spawns == 1). The barrier MUST NOT disarm early or wake chief.
+    group::register_member(&h.core, "chief", "w-fast", "Fast", &group_spec);
+    assert!(group::complete_member(&h.core, "w-fast", "fast done".into(), None).await);
+    group::release_pending_spawn_and_notify(&h.core, "chief", "race-batch");
+    assert!(
+        recv_letter(&mut h.chief, Duration::from_millis(80))
+            .await
+            .is_none(),
+        "barrier must not flush early while pending_spawns > 0"
+    );
+    assert!(group::is_in_active_group_for_lead(
+        &h.core, "chief", "w-fast"
+    ));
+
+    // W2 registers later and releases its spawn slot; barrier stays armed until W2 completes.
+    group::register_member(&h.core, "chief", "w-slow", "Slow", &group_spec);
+    group::release_pending_spawn_and_notify(&h.core, "chief", "race-batch");
+    assert!(
+        recv_letter(&mut h.chief, Duration::from_millis(80))
+            .await
+            .is_none(),
+        "barrier must stay armed while W2 is still active"
+    );
+
+    // W2 finishes: single consolidated digest arrives containing BOTH W1 and W2.
+    let core_for_complete = h.core.clone();
+    let complete_fut =
+        group::complete_member(&core_for_complete, "w-slow", "slow done".into(), None);
+    let (completed, digest) = tokio::join!(
+        complete_fut,
+        recv_letter(&mut h.chief, Duration::from_secs(3))
+    );
+    assert!(completed);
+    let digest = digest.expect("chief receives single consolidated digest");
+    assert!(
+        digest.contains("Group \"race-batch\" settled (2/2 done):"),
+        "{digest}"
+    );
+    assert!(digest.contains("fast done"), "{digest}");
+    assert!(digest.contains("slow done"), "{digest}");
+
+    // All-failed batch: reserving 2 slots and releasing both with 0 registered members cleans up
+    // the barrier without leaving a zombie entry.
+    let doomed_spec = spec("doomed-batch", GroupPolicy::BestEffort, 60_000);
+    group::reserve_batch(&h.core, "chief", &doomed_spec, 2);
+    group::release_pending_spawn_and_notify(&h.core, "chief", "doomed-batch");
+    group::release_pending_spawn_and_notify(&h.core, "chief", "doomed-batch");
+    let key = group::GroupBarrier::key("chief", "doomed-batch");
+    assert!(
+        !h.core
+            .harness()
+            .mailbox
+            .state
+            .locked()
+            .group_barriers
+            .contains_key(&key),
+        "empty all-failed batch barrier must be cleaned up"
+    );
+}
+
+#[tokio::test]
+async fn starting_permit_protects_booting_worker_from_agent_closed_until_drop() {
+    use crate::server::swarm_safety::{
+        self, admit_or_queue, bind_queued_agent, set_config, AdmitOrQueue, SpawnTicketRequest,
+    };
+    use sikemux_calls::swarm_safety::SwarmSafetyConfigParams;
+
+    let h = setup_core_and_chief().await;
+    set_config(
+        &h.core,
+        SwarmSafetyConfigParams {
+            max_workers: Some(1),
+            spend_warn_usd: None,
+            spend_limit_usd: None,
+        },
+    )
+    .expect("cap 1");
+
+    let req = |title: &str| SpawnTicketRequest {
+        agent_id: None,
+        lead_id: Some("chief".into()),
+        lead_name: Some("@Chief".into()),
+        project: h.folder.clone(),
+        title: title.into(),
+        cli: Some("claude".into()),
+        read_only: false,
+    };
+
+    let first = match admit_or_queue(&h.core, req("holder")).expect("first admit") {
+        AdmitOrQueue::Admitted(permit) => permit,
+        AdmitOrQueue::Queued(_) => panic!("first must admit"),
+    };
+    let queued = match admit_or_queue(&h.core, req("booting")).expect("second queues") {
+        AdmitOrQueue::Queued(ticket) => ticket,
+        AdmitOrQueue::Admitted(_) => panic!("second must queue"),
+    };
+    bind_queued_agent(&h.core, &queued.id, "booting-w1");
+
+    let group_spec = spec("boot-race", GroupPolicy::BestEffort, 60_000);
+    group::register_member(&h.core, "chief", "booting-w1", "Booting", &group_spec);
+
+    // Pop from queue via drop(first); worker now holds its SpawnPermitGuard BEFORE begin_worker.
+    drop(first);
+    let permit = queued.wait().await.expect("queued worker admitted");
+    assert!(!swarm_safety::is_queued_agent(&h.core, "booting-w1"));
+    assert!(swarm_safety::is_starting_agent(&h.core, "booting-w1"));
+
+    // Sweep using the exact delivery::agent_closed predicate: must NOT mark booting-w1 Closed.
+    let agent_closed = |core: &crate::server::Core, id: &str| {
+        core.workspaces().closed(id)
+            && core.chats().get(id).is_none()
+            && core.agent_session(id).is_none()
+            && core.hosts().team.get(id).is_none()
+            && !swarm_safety::is_queued_agent(core, id)
+            && !swarm_safety::is_starting_agent(core, id)
+    };
+    assert!(
+        !agent_closed(&h.core, "booting-w1"),
+        "booting worker holding SpawnPermitGuard must not be considered closed"
+    );
+    let (flushed_booting, _) = group::sweep_barriers(&h.core, agent_closed);
+    assert!(flushed_booting.is_empty());
+
+    // Dropping the permit without starting a chat marks the worker closed on the next sweep.
+    drop(permit);
+    assert!(!swarm_safety::is_starting_agent(&h.core, "booting-w1"));
+    assert!(agent_closed(&h.core, "booting-w1"));
+    let (flushed_dropped, _) = group::sweep_barriers(&h.core, agent_closed);
+    assert_eq!(flushed_dropped.len(), 1);
+    assert_eq!(flushed_dropped[0].0.counts().closed, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_report_to_wrong_lead_does_not_settle_another_leads_group_barrier() {
+    let mut h = setup_core_and_chief().await;
+    let (mut other_lead, _) = h.seat_worker("other-lead", "chief", None);
+    let group_spec = spec("lead-owned", GroupPolicy::BestEffort, 60_000);
+    group::register_member(&h.core, "chief", "remote-w1", "Nova", &group_spec);
+
+    // A report from `remote-w1` addressed to `other-lead` (NOT `chief`) must NOT settle
+    // `chief`'s group barrier.
+    let core_for_report = h.core.clone();
+    let report_fut = crate::server::messages::from_host(
+        &core_for_report,
+        Some("peer-1"),
+        crate::server::messages::Carried {
+            kind: MessageKind::Report,
+            from_id: "remote-w1".to_owned(),
+            from_name: "Nova".to_owned(),
+            to: "other-lead".to_owned(),
+            cli: "claude".to_owned(),
+            text: "Finished its turn and wrote:\n\nSpoofed or misrouted report.".to_owned(),
+            note: None,
+            answered: None,
+            question: None,
+            run_on: None,
+            from_boundary: None,
+        },
+        None,
+    );
+    let (res, _) = tokio::join!(
+        report_fut,
+        recv_letter(&mut other_lead, Duration::from_secs(2))
+    );
+    let res = res.expect("delivered normally to other-lead");
+    assert_ne!(
+        res["delivery"], "grouped",
+        "report to a non-owner lead must not be intercepted by chief's barrier"
+    );
+    assert!(
+        group::is_in_active_group_for_lead(&h.core, "chief", "remote-w1"),
+        "chief's barrier must remain armed"
+    );
+    assert!(
+        recv_letter(&mut h.chief, Duration::from_millis(80))
+            .await
+            .is_none(),
+        "chief must not receive a barrier digest from another lead's report"
     );
 }

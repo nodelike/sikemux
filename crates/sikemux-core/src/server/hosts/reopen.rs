@@ -296,6 +296,7 @@ pub(super) async fn reopen_here(
             .map(|profile| LauncherId::on(&ran.provider, profile).to_string()),
         resume: Some(saved),
         dynamic_tail: params.dynamic_tail,
+        read_only: false,
     };
     let core = core.clone();
     let mut answer = blocking(move || {

@@ -290,11 +290,13 @@ fn tell(
 
 /// Removes a linked-host worker's checkout directory (including build output like `target/`).
 pub(super) fn remove_worker_tree(tree: &Tree) {
-    if tree.read_only {
-        return;
-    }
     if tree.workspace_sync {
         super::workspace_sync::remove_workspace_tree(tree);
+    } else if tree.read_only && tree.repo == tree.path {
+        // Unique per-agent non-git scratch dir; never delete a git repo or mirror.
+        if tree.base.is_empty() && !tree.path.join(".git").exists() && tree.path.exists() {
+            let _ = std::fs::remove_dir_all(&tree.path);
+        }
     } else {
         super::super::worktree::remove(&tree.repo, &tree.path, &tree.branch);
     }

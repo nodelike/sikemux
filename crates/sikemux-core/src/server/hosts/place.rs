@@ -152,6 +152,9 @@ pub(crate) struct Requirements {
     pub needs_any_browser: bool,
     /// True for read-only shared workers that do not allocate worktrees or build artifacts.
     pub read_only: bool,
+    /// True for read-only git repo sweeps that require a warm remote checkout rather than streaming
+    /// a bundle onto a cold peer.
+    pub require_warm_repo: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -959,6 +962,13 @@ fn select_host(
                 }
             }
         }
+        if params.req.require_warm_repo && is_remote && !host.warm_repo {
+            rejected.push(format!(
+                "{}: does not have a warm repo checkout for read-only sweep",
+                host.name
+            ));
+            continue;
+        }
         if let Some(why) = host_constraint_reason(&host.status, params.req) {
             rejected.push(format!("{}: {why}", host.name));
             continue;
@@ -1353,6 +1363,9 @@ pub(crate) fn resolve(core: &Arc<Core>, request: PlaceRequest<'_>) -> Result<Tar
         Selector::Match(req) => req,
     };
     req.read_only = request.read_only;
+    req.require_warm_repo = request.read_only
+        && !request.target_repo_uncloned
+        && (crate::git::is_git_repo(request.cwd) || request.repo_identity.is_some());
     let has_mesh_browser_home = super::browser_mesh::active(core).is_some();
     let inferred_caps = infer_interactive_caps(request.prompt, request.title);
     for cap in &inferred_caps {

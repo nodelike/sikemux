@@ -15,6 +15,7 @@ use crate::server::workspace_state::WorkspaceParts;
 
 use super::Core;
 
+#[derive(Clone, Copy)]
 pub(crate) struct RoleRequest<'a> {
     pub project: &'a str,
     pub cwd: &'a Path,
@@ -152,6 +153,10 @@ fn provider_candidate(
     provider: &super::model_providers::OnHand,
     preferred_model: Option<String>,
 ) -> Option<RoleCandidate> {
+    let model = preferred_model.or_else(|| provider.models.first().cloned());
+    if super::org_routes::refused(core, cwd, Some(&provider.id), model.as_deref()).is_some() {
+        return None;
+    }
     let cli = provider
         .agents
         .iter()
@@ -160,15 +165,8 @@ fn provider_candidate(
                 && launchers
                     .iter()
                     .any(|launcher| launcher.agent.provider == agent.as_str())
-        })
-        .or_else(|| {
-            provider
-                .agents
-                .iter()
-                .find(|agent| super::yolo_policy::allows_cli_provider(core, cwd, agent))
         })?
         .clone();
-    let model = preferred_model.or_else(|| provider.models.first().cloned());
     Some(RoleCandidate {
         cli,
         model,
@@ -660,6 +658,14 @@ pub(crate) fn candidates_for_placement(
                 .map(str::to_owned)
                 .or_else(|| matched.and_then(|item| item.provider.clone())),
         };
+        if let Some(reason) = super::org_routes::refused(
+            core,
+            req.cwd,
+            candidate.provider.as_deref(),
+            candidate.model.as_deref(),
+        ) {
+            return Err(reason);
+        }
         return Ok(PlacementPlan {
             role: Some(role),
             candidates: vec![candidate],
@@ -671,6 +677,8 @@ pub(crate) fn candidates_for_placement(
         return Err(format!("role \"{role}\" has no candidates configured"));
     }
 
+    let launchers = core.workspaces().chat_launchers();
+    let on_hand = super::model_providers::on_hand(core, req.cwd);
     let mut candidates: Vec<RoleCandidate> = route
         .chain
         .iter()
@@ -687,6 +695,31 @@ pub(crate) fn candidates_for_placement(
                 effective.provider = Some(provider.to_owned());
             }
             effective
+        })
+        .filter(|effective| {
+            if super::org_routes::refused(
+                core,
+                req.cwd,
+                effective.provider.as_deref(),
+                effective.model.as_deref(),
+            )
+            .is_some()
+            {
+                return false;
+            }
+            if let Some(provider_id) = effective.provider.as_deref() {
+                let installed = launchers
+                    .iter()
+                    .any(|launcher| launcher.agent.provider == effective.cli);
+                let available = on_hand.iter().any(|provider| {
+                    provider.id.eq_ignore_ascii_case(provider_id)
+                        && provider.agents.iter().any(|agent| agent == &effective.cli)
+                });
+                if !installed || !available {
+                    return false;
+                }
+            }
+            true
         })
         .collect();
     if candidates.is_empty() {
@@ -837,8 +870,10 @@ pub(crate) fn resolve_for_remote_status(
     status: Option<&super::hosts::machine::HostStatus>,
 ) -> Result<ResolvedRole, String> {
     let plan = candidates_for_placement(core, req)?;
+    let role = plan.role.as_deref().unwrap_or(req.role);
     if let Some(status) = status {
         let mut first_skip: Option<String> = None;
+        let mut any_remote = false;
         for (index, candidate) in plan.candidates.iter().enumerate() {
             if candidate.provider.is_some() {
                 if first_skip.is_none() {
@@ -846,6 +881,7 @@ pub(crate) fn resolve_for_remote_status(
                 }
                 continue;
             }
+            any_remote = true;
             if status.is_cli_auth_expired(&candidate.cli) {
                 if first_skip.is_none() {
                     first_skip = Some("auth expired".into());
@@ -873,9 +909,31 @@ pub(crate) fn resolve_for_remote_status(
                 Some(_) => {}
             }
         }
+        return if !any_remote {
+            Err(format!(
+                "role \"{role}\" has no remote-eligible candidates for {host_name} (custom providers are local-only)"
+            ))
+        } else {
+            let reason = first_skip
+                .as_deref()
+                .unwrap_or("no signed-in CLI with quota room");
+            Err(format!(
+                "role \"{role}\" has no available CLI on {host_name} ({reason})"
+            ))
+        };
     }
-    resolved_for_host(&plan, host_name, 0, None)
-        .ok_or_else(|| "role has no candidates configured".to_owned())
+    let Some(first_remote_idx) = plan
+        .candidates
+        .iter()
+        .position(|candidate| candidate.provider.is_none())
+    else {
+        return Err(format!(
+            "role \"{role}\" has no remote-eligible candidates for {host_name} (custom providers are local-only)"
+        ));
+    };
+    let skip_note = (first_remote_idx > 0).then_some("custom provider is local-only");
+    resolved_for_host(&plan, host_name, first_remote_idx, skip_note)
+        .ok_or_else(|| format!("role \"{role}\" has no remote-eligible candidates configured"))
 }
 
 pub(crate) fn chain_clis_for(
@@ -1174,10 +1232,31 @@ mod tests {
         assert_eq!(capability_tier("research"), Some("deep"));
     }
 
+    fn test_claude_launcher() -> Launcher {
+        Launcher {
+            id: "claude:builtin-claude".into(),
+            label: "Claude".into(),
+            agent: crate::launch::AgentSpec::new("claude"),
+            permission_mode: crate::launch::PermissionMode::Auto,
+            status: Some(AgentStatus::Ready { account: None }),
+            program: Some(std::path::PathBuf::from("/usr/bin/true")),
+        }
+    }
+
+    fn set_project_role_route(core: &Core, project: &str, route: RoleRoute) {
+        use crate::server::board_state::BoardParts;
+        use sikemux_process::sync::Locked;
+        let mut state = core.boards().state.locked();
+        let board = state.made(project);
+        board.settings.role_routes.push(route);
+        core.boards().save(&mut state, project);
+    }
+
     #[test]
     fn leaf_chain_prefers_local_omlx_then_flash_haiku_then_cheap_api() {
         let dir = tempfile::tempdir().expect("tempdir");
         let core = Core::new(Default::default(), Some(dir.path())).expect("core");
+        let launchers = vec![test_claude_launcher()];
         let on_hand = vec![
             OnHand {
                 id: "ollama".to_owned(),
@@ -1199,7 +1278,7 @@ mod tests {
             },
         ];
 
-        let chain = leaf_chain_from(&core, dir.path(), &[], &on_hand);
+        let chain = leaf_chain_from(&core, dir.path(), &launchers, &on_hand);
         let omlx_pos = chain
             .iter()
             .position(|c| c.provider.as_deref() == Some("omlx"))
@@ -1219,6 +1298,201 @@ mod tests {
         assert!(
             omlx_pos < ollama_pos && ollama_pos < haiku_pos && haiku_pos < api_pos,
             "leaf chain must order local oMLX -> other local -> Flash/Haiku -> cheap API: {chain:?}"
+        );
+    }
+
+    #[test]
+    fn leaf_local_placement_never_picks_uninstalled_cli_or_org_refused_provider() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core = Core::new(Default::default(), Some(dir.path())).expect("core");
+        let claude_launcher = test_claude_launcher();
+        let org_refused_id = format!("{}other-org-deepseek", crate::launch::providers::ORG_ROUTE);
+        let on_hand = vec![
+            OnHand {
+                id: "omlx".to_owned(),
+                kind: Kind::Local,
+                agents: vec!["claude".to_owned()],
+                models: vec!["qwen3-coder-30b".to_owned()],
+            },
+            OnHand {
+                id: org_refused_id.clone(),
+                kind: Kind::Api,
+                agents: vec!["claude".to_owned()],
+                models: vec!["deepseek-chat".to_owned()],
+            },
+        ];
+
+        // 1. With no installed CLIs (`launchers = &[]`), provider_candidate must NOT select
+        //    the uninstalled CLI for oMLX or any other provider.
+        let chain_no_launchers = leaf_chain_from(&core, dir.path(), &[], &on_hand);
+        assert!(
+            chain_no_launchers
+                .iter()
+                .all(|c| c.provider.as_deref() != Some("omlx")),
+            "uninstalled CLI must never be picked for oMLX: {chain_no_launchers:?}"
+        );
+
+        // 2. Even with claude installed, an org-refused provider is filtered out of leaf_chain_from
+        //    and out of candidates_for_placement (even if added via custom role_routes override).
+        let chain_with_launcher = leaf_chain_from(
+            &core,
+            dir.path(),
+            std::slice::from_ref(&claude_launcher),
+            &on_hand,
+        );
+        assert!(
+            chain_with_launcher
+                .iter()
+                .all(|c| c.provider.as_deref() != Some(org_refused_id.as_str())),
+            "org-refused provider must be filtered out of leaf chain: {chain_with_launcher:?}"
+        );
+
+        core.workspaces().set_launchers(vec![claude_launcher]);
+        let project = dir.path().to_string_lossy().into_owned();
+        set_project_role_route(
+            &core,
+            &project,
+            RoleRoute {
+                role: "leaf".to_owned(),
+                chain: vec![
+                    RoleCandidate {
+                        cli: "claude".to_owned(),
+                        model: Some("deepseek-chat".to_owned()),
+                        effort: None,
+                        provider: Some(org_refused_id.clone()),
+                    },
+                    RoleCandidate {
+                        cli: "codex".to_owned(),
+                        model: Some("qwen3-coder-30b".to_owned()),
+                        effort: None,
+                        provider: Some("omlx".to_owned()),
+                    },
+                    candidate("claude", Some("haiku"), Some("low")),
+                ],
+                custom: true,
+            },
+        );
+
+        let plan = candidates_for_placement(
+            &core,
+            RoleRequest {
+                project: &project,
+                cwd: dir.path(),
+                role: "leaf",
+                lead_cli: Some("claude"),
+                explicit_cli: None,
+                explicit_model: None,
+                explicit_effort: None,
+                explicit_provider: None,
+            },
+        )
+        .expect("placement plan");
+        assert!(
+            plan.candidates
+                .iter()
+                .all(|c| c.provider.as_deref() != Some(org_refused_id.as_str())),
+            "org-refused provider must be filtered from placement plan: {:?}",
+            plan.candidates
+        );
+        assert!(
+            plan.candidates
+                .iter()
+                .all(|c| !(c.cli == "codex" && c.provider.as_deref() == Some("omlx"))),
+            "uninstalled CLI custom provider must be filtered from placement plan: {:?}",
+            plan.candidates
+        );
+        assert_eq!(plan.candidates[0].cli, "claude");
+        assert_eq!(plan.candidates[0].model.as_deref(), Some("haiku"));
+    }
+
+    #[test]
+    fn resolve_for_remote_status_never_leaks_local_omlx_when_peer_missing_status_or_zero_room() {
+        use crate::server::hosts::machine::{CliRoom, HostPressure, HostStatus, PROTOCOL_GEN};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core = Core::new(Default::default(), Some(dir.path())).expect("core");
+        let project = dir.path().to_string_lossy().into_owned();
+
+        // Install a local launcher + local custom oMLX route as candidates[0] followed by a
+        // remote-eligible claude/haiku candidate.
+        core.workspaces()
+            .set_launchers(vec![test_claude_launcher()]);
+        set_project_role_route(
+            &core,
+            &project,
+            RoleRoute {
+                role: "leaf".to_owned(),
+                chain: vec![
+                    RoleCandidate {
+                        cli: "claude".to_owned(),
+                        model: Some("local-omlx-qwen3-30b".to_owned()),
+                        effort: None,
+                        provider: Some("omlx".to_owned()),
+                    },
+                    candidate("claude", Some("haiku"), Some("low")),
+                ],
+                custom: true,
+            },
+        );
+
+        let req = RoleRequest {
+            project: &project,
+            cwd: dir.path(),
+            role: "leaf",
+            lead_cli: Some("claude"),
+            explicit_cli: None,
+            explicit_model: None,
+            explicit_effort: None,
+            explicit_provider: None,
+        };
+
+        // 1. Peer status is None: must pick first `provider.is_none()` candidate, never local oMLX.
+        let no_status =
+            resolve_for_remote_status(&core, req, "linux-peer", None).expect("fallback");
+        assert!(
+            no_status.provider.is_none(),
+            "remote fallback must never carry a local provider: {no_status:?}"
+        );
+        assert_ne!(
+            no_status.model.as_deref(),
+            Some("local-omlx-qwen3-30b"),
+            "remote fallback must never leak local oMLX model"
+        );
+        assert_eq!(no_status.model.as_deref(), Some("haiku"));
+
+        // 2. Peer status has 0% room on all CLIs: must return explicit Err, never local oMLX.
+        let zero_room = HostStatus {
+            protocol_gen: PROTOCOL_GEN,
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            kind: None,
+            cores: 8,
+            memory_total: 32 << 30,
+            memory_used: 8 << 30,
+            pressure: HostPressure::default(),
+            heaviest_agent: None,
+            disk_free: 100 << 30,
+            active_agents: 0,
+            builds_in_use: 0,
+            capabilities: Vec::new(),
+            tools: Vec::new(),
+            clis: vec![CliRoom {
+                cli: "claude".into(),
+                room_pct: 0,
+                auth_expired: false,
+                auth_verified_at: None,
+            }],
+            browser_home: false,
+            browser_headless: false,
+            tailnet_id: None,
+            addresses: Vec::new(),
+            shed: None,
+        };
+        let err = resolve_for_remote_status(&core, req, "linux-peer", Some(&zero_room))
+            .expect_err("0% room on remote peer must return explicit error");
+        assert!(
+            err.contains("0% room") || err.contains("no available CLI"),
+            "unexpected error: {err}"
         );
     }
 }

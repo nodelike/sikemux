@@ -103,6 +103,8 @@ pub(crate) struct GroupBarrier {
     pub(crate) deadline_ms: u64,
     pub(crate) members: Vec<GroupMember>,
     #[serde(default)]
+    pub(crate) pending_spawns: usize,
+    #[serde(default)]
     pub(crate) disarmed: bool,
 }
 
@@ -139,7 +141,9 @@ impl GroupBarrier {
     }
 
     pub(crate) fn all_settled(&self) -> bool {
-        !self.members.is_empty() && self.members.iter().all(|m| !m.status.is_active())
+        self.pending_spawns == 0
+            && !self.members.is_empty()
+            && self.members.iter().all(|m| !m.status.is_active())
     }
 
     pub(crate) fn status_header(&self) -> String {
@@ -200,6 +204,94 @@ pub(crate) fn parse_group_spec(params: &Value) -> Result<Option<GroupSpec>, Stri
     }))
 }
 
+/// Reserves `count` in-flight batch spawns on the barrier for `(lead_id, spec.id)` before
+/// sibling launches run concurrently so an early-settling worker cannot flush or disarm the
+/// barrier before its siblings finish registering.
+pub(crate) fn reserve_batch(core: &Core, lead_id: &str, spec: &GroupSpec, count: usize) {
+    if count == 0 {
+        return;
+    }
+    let now = epoch_ms();
+    let deadline_ms = now.saturating_add(spec.timeout_ms);
+    let key = GroupBarrier::key(lead_id, &spec.id);
+    let effective_deadline = core.harness().mailbox.change(|state| {
+        let barrier = match state.group_barriers.entry(key) {
+            std::collections::hash_map::Entry::Occupied(occupied) => {
+                let existing = occupied.into_mut();
+                if existing.disarmed {
+                    *existing = GroupBarrier {
+                        group_id: spec.id.clone(),
+                        lead_id: lead_id.to_owned(),
+                        policy: spec.policy,
+                        created_at: now,
+                        deadline_ms,
+                        members: Vec::new(),
+                        pending_spawns: count,
+                        disarmed: false,
+                    };
+                } else {
+                    existing.deadline_ms = existing.deadline_ms.max(deadline_ms);
+                    existing.pending_spawns = existing.pending_spawns.saturating_add(count);
+                }
+                existing
+            }
+            std::collections::hash_map::Entry::Vacant(vacant) => vacant.insert(GroupBarrier {
+                group_id: spec.id.clone(),
+                lead_id: lead_id.to_owned(),
+                policy: spec.policy,
+                created_at: now,
+                deadline_ms,
+                members: Vec::new(),
+                pending_spawns: count,
+                disarmed: false,
+            }),
+        };
+        barrier.deadline_ms
+    });
+    core.harness().mailbox.wake.at(effective_deadline);
+}
+
+/// Decrements `pending_spawns` after a reserved batch child finishes launching (whether it
+/// registered or failed to start). Cleans up an empty barrier if all spawns failed, and flushes
+/// the consolidated digest if all registered members have already settled.
+pub(crate) fn release_pending_spawn_and_notify(core: &Core, lead_id: &str, group_id: &str) {
+    let key = GroupBarrier::key(lead_id, group_id);
+    let mut ready = None;
+    core.harness().mailbox.change(|state| {
+        let mut remove_empty = false;
+        if let Some(barrier) = state.group_barriers.get_mut(&key) {
+            barrier.pending_spawns = barrier.pending_spawns.saturating_sub(1);
+            if !barrier.disarmed {
+                if barrier.pending_spawns == 0 && barrier.members.is_empty() {
+                    barrier.disarmed = true;
+                    remove_empty = true;
+                } else if barrier.all_settled() {
+                    barrier.disarmed = true;
+                    ready = Some(barrier.clone());
+                }
+            }
+        }
+        if remove_empty {
+            state.group_barriers.remove(&key);
+        }
+    });
+    let Some(barrier) = ready else {
+        return;
+    };
+    if let (Some(arc), Ok(handle)) = (core.arc(), tokio::runtime::Handle::try_current()) {
+        handle.spawn(async move {
+            deliver_group_digest(&arc, &barrier, DigestKind::Settled, None).await;
+        });
+    } else {
+        core.harness().mailbox.change(|state| {
+            let key = GroupBarrier::key(&barrier.lead_id, &barrier.group_id);
+            if let Some(existing) = state.group_barriers.get_mut(&key) {
+                existing.disarmed = false;
+            }
+        });
+    }
+}
+
 pub(crate) fn register_member(
     core: &Core,
     lead_id: &str,
@@ -222,6 +314,7 @@ pub(crate) fn register_member(
                         created_at: now,
                         deadline_ms,
                         members: Vec::new(),
+                        pending_spawns: 0,
                         disarmed: false,
                     };
                 } else {
@@ -236,6 +329,7 @@ pub(crate) fn register_member(
                 created_at: now,
                 deadline_ms,
                 members: Vec::new(),
+                pending_spawns: 0,
                 disarmed: false,
             }),
         };
@@ -266,6 +360,15 @@ pub(crate) fn is_in_active_group(core: &Core, worker_id: &str) -> bool {
     active_group_of(core, worker_id).is_some()
 }
 
+pub(crate) fn is_in_active_group_for_lead(core: &Core, lead_id: &str, worker_id: &str) -> bool {
+    let state = core.harness().mailbox.state.locked();
+    state.group_barriers.values().any(|barrier| {
+        !barrier.disarmed
+            && barrier.lead_id == lead_id
+            && barrier.members.iter().any(|m| m.agent_id == worker_id)
+    })
+}
+
 pub(crate) fn status_headers_for_lead(core: &Core, lead_id: &str) -> Vec<String> {
     let state = core.harness().mailbox.state.locked();
     let mut armed: Vec<&GroupBarrier> = state
@@ -287,16 +390,37 @@ pub(crate) async fn complete_member(
     summary: String,
     ref_text: Option<String>,
 ) -> bool {
+    complete_member_inner(core, None, worker_id, summary, ref_text).await
+}
+
+pub(crate) async fn complete_member_for_lead(
+    core: &Arc<Core>,
+    lead_id: &str,
+    worker_id: &str,
+    summary: String,
+    ref_text: Option<String>,
+) -> bool {
+    complete_member_inner(core, Some(lead_id), worker_id, summary, ref_text).await
+}
+
+async fn complete_member_inner(
+    core: &Arc<Core>,
+    expected_lead: Option<&str>,
+    worker_id: &str,
+    summary: String,
+    ref_text: Option<String>,
+) -> bool {
     let clean_summary =
         crate::text::clipped(&crate::text::one_line(&summary), MAX_SUMMARY_CELL_CHARS);
     let clean_ref = ref_text
         .map(|r| crate::text::clipped(&crate::text::one_line(&r), MAX_REF_CELL_CHARS))
         .filter(|r| !r.is_empty());
     let outcome = core.harness().mailbox.change(|state| {
-        let barrier = state
-            .group_barriers
-            .values_mut()
-            .find(|b| !b.disarmed && b.members.iter().any(|m| m.agent_id == worker_id))?;
+        let barrier = state.group_barriers.values_mut().find(|b| {
+            !b.disarmed
+                && expected_lead.is_none_or(|lead| b.lead_id == lead)
+                && b.members.iter().any(|m| m.agent_id == worker_id)
+        })?;
         if let Some(member) = barrier.members.iter_mut().find(|m| m.agent_id == worker_id) {
             member.status = GroupMemberStatus::Done {
                 summary: clean_summary,
@@ -329,6 +453,26 @@ pub(crate) async fn fail_member(
     reason: String,
     detail: Option<String>,
 ) -> bool {
+    fail_member_inner(core, None, worker_id, reason, detail).await
+}
+
+pub(crate) async fn fail_member_for_lead(
+    core: &Arc<Core>,
+    lead_id: &str,
+    worker_id: &str,
+    reason: String,
+    detail: Option<String>,
+) -> bool {
+    fail_member_inner(core, Some(lead_id), worker_id, reason, detail).await
+}
+
+async fn fail_member_inner(
+    core: &Arc<Core>,
+    expected_lead: Option<&str>,
+    worker_id: &str,
+    reason: String,
+    detail: Option<String>,
+) -> bool {
     let clean_reason =
         crate::text::clipped(&crate::text::one_line(&reason), MAX_FAILURE_REASON_CHARS);
     let clean_reason = if clean_reason.is_empty() {
@@ -350,10 +494,11 @@ pub(crate) async fn fail_member(
     }
 
     let action = core.harness().mailbox.change(|state| {
-        let barrier = state
-            .group_barriers
-            .values_mut()
-            .find(|b| !b.disarmed && b.members.iter().any(|m| m.agent_id == worker_id))?;
+        let barrier = state.group_barriers.values_mut().find(|b| {
+            !b.disarmed
+                && expected_lead.is_none_or(|lead| b.lead_id == lead)
+                && b.members.iter().any(|m| m.agent_id == worker_id)
+        })?;
         let mut worker_name = worker_id.to_owned();
         if let Some(member) = barrier.members.iter_mut().find(|m| m.agent_id == worker_id) {
             worker_name = member.name.clone();
@@ -362,7 +507,8 @@ pub(crate) async fn fail_member(
             };
         }
         let counts = barrier.counts();
-        if barrier.policy == GroupPolicy::FirstFail || counts.running == 0 {
+        let in_flight = counts.running.saturating_add(barrier.pending_spawns);
+        if barrier.policy == GroupPolicy::FirstFail || in_flight == 0 {
             barrier.disarmed = true;
             Some(FailAction::Flush(barrier.clone(), worker_name))
         } else {
@@ -370,8 +516,8 @@ pub(crate) async fn fail_member(
                 lead_id: barrier.lead_id.clone(),
                 group_id: barrier.group_id.clone(),
                 worker_name,
-                still_running: counts.running,
-                total: counts.total,
+                still_running: in_flight,
+                total: counts.total.saturating_add(barrier.pending_spawns),
                 deadline_ms: barrier.deadline_ms,
             })
         }
@@ -549,7 +695,7 @@ pub(crate) fn unregister_member_and_notify(core: &Core, worker_id: &str) {
             return;
         };
         barrier.members.retain(|m| m.agent_id != worker_id);
-        if barrier.members.is_empty() {
+        if barrier.members.is_empty() && barrier.pending_spawns == 0 {
             barrier.disarmed = true;
         } else if barrier.all_settled() {
             barrier.disarmed = true;

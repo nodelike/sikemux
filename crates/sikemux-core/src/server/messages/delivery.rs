@@ -831,13 +831,15 @@ pub(crate) fn prompt_settled(core: &Core, agent_id: &str, last_output_ms: u64) {
 }
 
 /// Whether `agent_id` is gone from this host (neither saved in the workspace, running as an
-/// untracked chat/terminal, tracked as a live remote worker, nor waiting in the spawn queue).
+/// untracked chat/terminal, tracked as a live remote worker, waiting in the spawn queue, nor
+/// currently booting under an admitted spawn permit).
 fn agent_closed(core: &Core, agent_id: &str) -> bool {
     core.workspaces().closed(agent_id)
         && core.chats().get(agent_id).is_none()
         && core.agent_session(agent_id).is_none()
         && core.hosts().team.get(agent_id).is_none()
         && !super::super::swarm_safety::is_queued_agent(core, agent_id)
+        && !super::super::swarm_safety::is_starting_agent(core, agent_id)
 }
 
 /// Gives each agent that has rested since its turn ended the messages

@@ -193,6 +193,24 @@ pub fn cut(repo: &Path, branch: &str, start: &str) -> Result<(String, PathBuf), 
     Ok((branch, path))
 }
 
+/// Cuts an isolated detached worktree of `repo` at `start` (creating no branch) at `target`.
+pub fn cut_detached(repo: &Path, target: &Path, start: &str) -> Result<PathBuf, String> {
+    let main = main_checkout(repo).unwrap_or_else(|| repo.to_path_buf());
+    let lock = path_lock(&main);
+    let _guard = lock.locked();
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("could not make {}: {error}", parent.display()))?;
+    }
+    if target.exists() {
+        remove(repo, target, "");
+    }
+    let target_str = target.to_string_lossy().into_owned();
+    Git::slow(repo).trimmed(&["worktree", "add", "--detach", &target_str, start])?;
+    own::mark(target)?;
+    Ok(target.to_path_buf())
+}
+
 pub fn remove(repo: &Path, path: &Path, branch: &str) {
     if snapshot::is_snapshot(path) || branch.starts_with("snapshot/") {
         if path.exists() {

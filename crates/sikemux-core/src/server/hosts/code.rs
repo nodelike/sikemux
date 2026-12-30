@@ -1342,6 +1342,63 @@ pub(crate) fn relative(inside: &str) -> Result<PathBuf, String> {
     }
 }
 
+fn readonly_worker_dir(core: &Core, project: &str, agent_id: &str) -> PathBuf {
+    use sha2::Digest;
+    let digest = hex::encode(sha2::Sha256::digest(agent_id.as_bytes()));
+    core.config()
+        .data_dir
+        .clone()
+        .unwrap_or_else(std::env::temp_dir)
+        .join(CLONES)
+        .join("readonly")
+        .join(format!(
+            "{}-{}-{}",
+            slug(project),
+            slug(agent_id),
+            digest.get(..8).unwrap_or(&digest)
+        ))
+}
+
+fn checkout_detached_read_only(
+    core: &Core,
+    repo: PathBuf,
+    agent_id: &str,
+    code: &Code,
+    inside: &Path,
+) -> Result<Checked, String> {
+    let target_commit =
+        if !code.commit.is_empty() && is_commit_id(&code.commit) && has_commit(&repo, &code.commit)
+        {
+            code.commit.clone()
+        } else {
+            Git::quick(&repo)
+                .trimmed(&["rev-parse", "HEAD"])
+                .map_err(|error| format!("peer checkout has no HEAD commit: {error}"))?
+        };
+    let target = readonly_worker_dir(core, &code.project, agent_id);
+    let path = worktree::cut_detached(&repo, &target, &target_commit)?;
+    let sub = path.join(inside);
+    let work = if sub.is_dir() { sub } else { path.clone() };
+    Ok(Checked::Ready(
+        Box::new(Tree {
+            agent_id: agent_id.to_owned(),
+            repo,
+            path,
+            branch: String::new(),
+            base: target_commit,
+            lead_changes: None,
+            sent: None,
+            workspace_sync: false,
+            zero_commit_git: code.zero_commit_git,
+            base_manifest: None,
+            remote_only: code.remote_only,
+            repo_alias: code.repo_alias.clone(),
+            read_only: true,
+        }),
+        work,
+    ))
+}
+
 /// Cuts a checkout of the lead's code on the branch `branch`, from the project
 /// here or a copy of its own, with `bundle` when the lead sent one.
 pub(crate) fn checkout(
@@ -1354,38 +1411,36 @@ pub(crate) fn checkout(
 ) -> Result<Checked, String> {
     if code.read_only {
         let inside = relative(&code.inside)?;
-        if let Some(repo) = worker_repo(core, code) {
-            let head = Git::quick(&repo)
-                .trimmed(&["rev-parse", "HEAD"])
-                .unwrap_or_default();
-            let sub = repo.join(&inside);
-            let work = if sub.is_dir() { sub } else { repo.clone() };
+        if code.mode == CodeMode::WorkspaceSnapshot {
+            let scratch = readonly_worker_dir(core, &code.project, agent_id);
+            std::fs::create_dir_all(&scratch)
+                .map_err(|error| format!("could not make {}: {error}", scratch.display()))?;
             return Ok(Checked::Ready(
                 Box::new(Tree {
                     agent_id: agent_id.to_owned(),
-                    repo: repo.clone(),
-                    path: repo,
-                    branch: code.branch.clone().unwrap_or_default(),
-                    base: head,
+                    repo: scratch.clone(),
+                    path: scratch.clone(),
+                    branch: String::new(),
+                    base: String::new(),
                     lead_changes: None,
                     sent: None,
                     workspace_sync: false,
-                    zero_commit_git: code.zero_commit_git,
+                    zero_commit_git: false,
                     base_manifest: None,
                     remote_only: code.remote_only,
                     repo_alias: code.repo_alias.clone(),
                     read_only: true,
                 }),
-                work,
+                scratch,
             ));
+        }
+        if let Some(repo) = worker_repo(core, code) {
+            return checkout_detached_read_only(core, repo, agent_id, code, &inside);
         }
         let mirror = clone_dir(core, host, code);
         if mirror.join(".git").exists()
             && Git::quick(&mirror).trimmed(&["rev-parse", "HEAD"]).is_ok()
         {
-            let head = Git::quick(&mirror)
-                .trimmed(&["rev-parse", "HEAD"])
-                .unwrap_or_default();
             mirror::record_mirror_use(
                 &mirror,
                 code.identity.clone(),
@@ -1394,57 +1449,34 @@ pub(crate) fn checkout(
                 host,
                 false,
             );
-            let sub = mirror.join(&inside);
-            let work = if sub.is_dir() { sub } else { mirror.clone() };
+            return checkout_detached_read_only(core, mirror, agent_id, code, &inside);
+        }
+        if !code.remote_only && code.zero_commit_git && !is_commit_id(&code.commit) {
+            let scratch = readonly_worker_dir(core, &code.project, agent_id);
+            std::fs::create_dir_all(&scratch)
+                .map_err(|error| format!("could not make {}: {error}", scratch.display()))?;
             return Ok(Checked::Ready(
                 Box::new(Tree {
                     agent_id: agent_id.to_owned(),
-                    repo: mirror.clone(),
-                    path: mirror,
-                    branch: code.branch.clone().unwrap_or_default(),
-                    base: head,
+                    repo: scratch.clone(),
+                    path: scratch.clone(),
+                    branch: String::new(),
+                    base: String::new(),
                     lead_changes: None,
                     sent: None,
                     workspace_sync: false,
-                    zero_commit_git: code.zero_commit_git,
+                    zero_commit_git: true,
                     base_manifest: None,
-                    remote_only: code.remote_only,
+                    remote_only: false,
                     repo_alias: code.repo_alias.clone(),
                     read_only: true,
                 }),
-                work,
+                scratch,
             ));
         }
-        // No local checkout or mirror on this peer: start read-only in a lightweight scratch
-        // folder without requesting a git bundle or full workspace archive (research mirror
-        // delta still syncs independently).
-        let scratch = core
-            .config()
-            .data_dir
-            .clone()
-            .unwrap_or_else(std::env::temp_dir)
-            .join(CLONES)
-            .join(format!("readonly-{}", slug(&code.project)));
-        std::fs::create_dir_all(&scratch)
-            .map_err(|error| format!("could not make {}: {error}", scratch.display()))?;
-        return Ok(Checked::Ready(
-            Box::new(Tree {
-                agent_id: agent_id.to_owned(),
-                repo: scratch.clone(),
-                path: scratch.clone(),
-                branch: String::new(),
-                base: String::new(),
-                lead_changes: None,
-                sent: None,
-                workspace_sync: false,
-                zero_commit_git: false,
-                base_manifest: None,
-                remote_only: code.remote_only,
-                repo_alias: code.repo_alias.clone(),
-                read_only: true,
-            }),
-            scratch,
-        ));
+        // Cold peer for a git repo read-only sweep: fall through to normal remote-only clone or
+        // git bundle sync so the worker gets the real repo in an isolated detached worktree
+        // instead of landing in an empty directory.
     }
     if code.mode == CodeMode::WorkspaceSnapshot {
         return workspace_sync::checkout_workspace(core, host, agent_id, code, bundle, branch);
@@ -1510,10 +1542,13 @@ pub(crate) fn checkout(
                 ));
             }
         };
+        let inside = relative(&code.inside)?;
+        if code.read_only {
+            return checkout_detached_read_only(core, repo, agent_id, code, &inside);
+        }
         let head = Git::quick(&repo)
             .trimmed(&["rev-parse", "HEAD"])
             .map_err(|error| format!("peer checkout has no HEAD commit: {error}"))?;
-        let inside = relative(&code.inside)?;
         let (branch, path) = worktree::cut(&repo, branch, &head)?;
         worktree::seed_in_background(&repo, &path);
         return Ok(Checked::Ready(
@@ -1583,6 +1618,10 @@ pub(crate) fn checkout(
             !code.shallow_roots.is_empty(),
         );
         core.hosts().copies.wake.now();
+    }
+    if code.read_only {
+        let _ = Git::quick(&repo).trimmed(&["update-ref", "-d", &incoming]);
+        return checkout_detached_read_only(core, repo, agent_id, code, &inside);
     }
     let added = worktree::cut(&repo, branch, &code.commit);
     let _ = Git::quick(&repo).trimmed(&["update-ref", "-d", &incoming]);
@@ -2192,7 +2231,7 @@ mod tests {
     }
 
     #[test]
-    fn read_only_remote_package_and_checkout_skip_git_bundling_and_preserve_repo() {
+    fn read_only_remote_package_and_checkout_isolate_worktree_handle_cold_peers_and_clean_up() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let repo = tmp.path().join("sample-repo");
         std::fs::create_dir_all(&repo).expect("mkdir");
@@ -2218,31 +2257,118 @@ mod tests {
         assert!(packed.code.patch.is_none());
         assert_eq!(packed.left_behind, 0);
 
-        // Peer checkout with read_only returns Ready immediately without Checked::Needs bundle.
+        // 1. Cold peer for a git repo MUST request a bundle instead of landing in an empty dir.
         let data = tmp.path().join("data");
         std::fs::create_dir_all(&data).expect("data dir");
         let core = Core::new(Default::default(), Some(&data)).expect("core");
-        let checked = checkout(
+        let cold = checkout(
             &core,
             "lead-host",
-            "agent-ro-1",
+            "agent-ro-cold",
             &packed.code,
             None,
             "ro-branch",
         )
-        .expect("read-only checkout");
-        let (tree, work_dir) = match checked {
-            Checked::Ready(tree, cwd) => (*tree, cwd),
-            Checked::Needs(_) => panic!("read-only checkout must not request a git bundle"),
-            Checked::NeedsWorkspace => {
-                panic!("read-only checkout must not request a workspace archive")
-            }
-        };
-        assert!(tree.read_only);
-        assert!(work_dir.is_dir());
+        .expect("cold peer check");
+        assert!(
+            matches!(cold, Checked::Needs(ref tips) if tips.is_empty()),
+            "cold peer must request git bundle rather than spawning in an empty scratch dir"
+        );
 
-        // Teardown must leave read-only paths untouched.
-        super::super::route::remove_worker_tree(&tree);
-        assert!(work_dir.is_dir());
+        // Once the bundle is supplied, the cold peer populates its mirror and cuts an isolated
+        // detached read-only worktree (never launching directly inside the mirror).
+        let built = bundle_for(&repo, &packed.code.commit, &[], false).expect("bundle");
+        let hydrated = checkout(
+            &core,
+            "lead-host",
+            "agent-ro-cold",
+            &packed.code,
+            Some(built.file.path()),
+            "ro-branch",
+        )
+        .expect("hydrated read-only checkout");
+        let (cold_tree, cold_work) = match hydrated {
+            Checked::Ready(tree, cwd) => (*tree, cwd),
+            _ => panic!("expected Ready detached worktree after bundle"),
+        };
+        assert!(cold_tree.read_only);
+        assert!(cold_tree.branch.is_empty(), "must be detached (no branch)");
+        assert_ne!(
+            cold_tree.path, cold_tree.repo,
+            "must never run directly inside the shared mirror"
+        );
+        assert!(cold_work.join("README.md").is_file());
+        let mirror_path = cold_tree.repo.clone();
+        super::super::route::remove_worker_tree(&cold_tree);
+        assert!(
+            !cold_work.exists(),
+            "closing worker must remove its detached read-only worktree"
+        );
+        assert!(
+            mirror_path.join(".git").exists(),
+            "shared mirror must remain intact after worktree cleanup"
+        );
+
+        // 2. Warm peer (mirror already hydrated) skips bundle transfer and still isolates in a
+        // detached worktree.
+        let warm = checkout(
+            &core,
+            "lead-host",
+            "agent-ro-warm",
+            &packed.code,
+            None,
+            "ro-branch",
+        )
+        .expect("warm peer read-only checkout");
+        let (warm_tree, warm_work) = match warm {
+            Checked::Ready(tree, cwd) => (*tree, cwd),
+            Checked::Needs(_) => panic!("warm peer must skip git bundle transfer"),
+            Checked::NeedsWorkspace => panic!("warm peer must not request workspace archive"),
+        };
+        assert!(warm_tree.read_only);
+        assert_ne!(warm_tree.path, warm_tree.repo);
+        assert!(warm_work.join("README.md").is_file());
+        super::super::route::remove_worker_tree(&warm_tree);
+        assert!(!warm_work.exists());
+        assert!(mirror_path.join(".git").exists());
+
+        // 3. Non-git read-only scratch dirs are uniquely scoped per agent (no collision) and
+        // removed cleanly on worker close.
+        let non_git = tmp.path().join("docs-only");
+        std::fs::create_dir_all(&non_git).expect("non_git");
+        let non_git_packed =
+            package_for_read_only(&non_git, Some("ws:docs".to_owned())).expect("non-git pack");
+        let (t1, d1) = match checkout(
+            &core,
+            "lead-host",
+            "agent-ro-doc-1",
+            &non_git_packed.code,
+            None,
+            "ro",
+        )
+        .expect("doc 1")
+        {
+            Checked::Ready(t, d) => (*t, d),
+            _ => panic!("non-git read-only should be Ready"),
+        };
+        let (t2, d2) = match checkout(
+            &core,
+            "lead-host",
+            "agent-ro-doc-2",
+            &non_git_packed.code,
+            None,
+            "ro",
+        )
+        .expect("doc 2")
+        {
+            Checked::Ready(t, d) => (*t, d),
+            _ => panic!("non-git read-only should be Ready"),
+        };
+        assert_ne!(d1, d2, "per-agent scratch dirs must never collide");
+        super::super::route::remove_worker_tree(&t1);
+        assert!(!d1.exists());
+        assert!(d2.exists());
+        super::super::route::remove_worker_tree(&t2);
+        assert!(!d2.exists());
     }
 }

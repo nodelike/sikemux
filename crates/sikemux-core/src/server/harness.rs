@@ -2205,49 +2205,43 @@ fn record_taint_with_tool(
     }
 }
 
-/// The agents a start or a message reached take the asks it names, and those of the caller's turn
-/// when it hands them on as work.
-pub(super) fn handing(
+fn parse_task_param(params: &Value) -> Option<u64> {
+    params.get("task").and_then(|value| {
+        value.as_u64().or_else(|| {
+            value
+                .as_str()
+                .map(|text| text.trim().trim_start_matches('#'))
+                .and_then(|text| text.parse::<u64>().ok())
+        })
+    })
+}
+
+fn is_reached_entry(entry: &Value) -> bool {
+    !matches!(
+        entry.get("delivery").and_then(Value::as_str),
+        Some("repeat" | "held" | "dropped" | "autoAnswered" | "notSent")
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_handing(
     core: &Core,
     request: &HarnessRequest,
-    answer: Result<Value, String>,
-) -> Result<Value, String> {
-    let (Ok(value), Some(from)) = (&answer, &request.agent_id) else {
-        return answer;
-    };
-    let reached: Vec<String> = std::iter::once(value)
-        .chain(value["sent"].as_array().into_iter().flatten())
-        .filter(|entry| {
-            !matches!(
-                entry.get("delivery").and_then(Value::as_str),
-                Some("repeat" | "held" | "dropped" | "autoAnswered" | "notSent")
-            )
-        })
-        .filter_map(|reached| reached["agentId"].as_str().map(str::to_owned))
-        .collect();
+    from: &str,
+    reached: &[String],
+    task_id: Option<u64>,
+    title: Option<&str>,
+    work: Option<bool>,
+    spawn: bool,
+) {
     if reached.is_empty() {
-        return answer;
+        return;
     }
-    let named: Vec<u64> = request
-        .params
-        .get("task")
-        .and_then(|value| {
-            value.as_u64().or_else(|| {
-                value
-                    .as_str()
-                    .map(|text| text.trim().trim_start_matches('#'))
-                    .and_then(|text| text.parse::<u64>().ok())
-            })
-        })
-        .into_iter()
-        .collect();
-    let title = request.params.get("title").and_then(Value::as_str);
-    let work = request.params.get("work").and_then(Value::as_bool);
-    let spawn = request.method == "agent.spawn";
+    let named: Vec<u64> = task_id.into_iter().collect();
     super::now::asks::handed(
         core,
         from,
-        &reached,
+        reached,
         &named,
         title,
         work == Some(true),
@@ -2258,36 +2252,107 @@ pub(super) fn handing(
         let (root_id, max_usd) =
             super::board::verifier::work_budget_target(core, &project, task_id)
                 .unwrap_or((task_id, None));
-        for agent in &reached {
+        for agent in reached {
             super::swarm_safety::bind_agent_work(core, agent, &project, root_id, max_usd);
         }
     } else if spawn {
         if let Some((project, work_id)) = super::swarm_safety::work_of_agent(core, from) {
-            for agent in &reached {
+            for agent in reached {
                 super::swarm_safety::bind_agent_work(core, agent, &project, work_id, None);
             }
         }
     }
     if spawn {
         if let Some(thread_id) = super::swarm_safety::a2a_thread_of_agent(core, from) {
-            for agent in &reached {
+            for agent in reached {
                 super::swarm_safety::bind_a2a_thread(core, agent, &thread_id);
             }
         }
     }
     let mark = work.or_else(|| (spawn && core.names().for_person(from)).then_some(true));
     if let Some(mark) = mark {
-        for agent in &reached {
+        for agent in reached {
             core.names().mark_for_person(agent, mark);
         }
     }
     // Propagate active untrusted taint and external A2A ChatTaint to any child spawned or messaged
     // during a tainted turn so an agent cannot launder untrusted input via cross-project consults
     // or worker delegation.
-    for agent in &reached {
+    for agent in reached {
         core.space().taint().inherit_untrusted(from, agent);
         core.space().taint().inherit_external_chat(from, agent);
         core.space().taint().inherit_summary_only(from, agent);
+    }
+}
+
+/// The agents a start or a message reached take the asks it names, and those of the caller's turn
+/// when it hands them on as work.
+pub(super) fn handing(
+    core: &Core,
+    request: &HarnessRequest,
+    answer: Result<Value, String>,
+) -> Result<Value, String> {
+    let (Ok(value), Some(from)) = (&answer, &request.agent_id) else {
+        return answer;
+    };
+    let top_task = parse_task_param(&request.params);
+    let top_title = request.params.get("title").and_then(Value::as_str);
+    let top_work = request.params.get("work").and_then(Value::as_bool);
+    let spawn = request.method == "agent.spawn";
+
+    let direct_reached: Vec<String> = std::iter::once(value)
+        .chain(value["sent"].as_array().into_iter().flatten())
+        .filter(|entry| is_reached_entry(entry))
+        .filter_map(|reached| reached["agentId"].as_str().map(str::to_owned))
+        .collect();
+    if !direct_reached.is_empty() {
+        apply_handing(
+            core,
+            request,
+            from,
+            &direct_reached,
+            top_task,
+            top_title,
+            top_work,
+            spawn,
+        );
+    }
+
+    if let Some(spawned) = value.get("spawned").and_then(Value::as_array) {
+        let task_items = request.params.get("tasks").and_then(Value::as_array);
+        for (pos, entry) in spawned.iter().enumerate() {
+            if !is_reached_entry(entry) {
+                continue;
+            }
+            let Some(agent_id) = entry.get("agentId").and_then(Value::as_str) else {
+                continue;
+            };
+            let idx = entry
+                .get("index")
+                .and_then(Value::as_u64)
+                .map(|idx| idx as usize)
+                .unwrap_or(pos);
+            let item = task_items.and_then(|items| items.get(idx));
+            let task_id = item.and_then(parse_task_param).or(top_task);
+            let title = item
+                .and_then(|item| item.get("title"))
+                .and_then(Value::as_str)
+                .or(top_title);
+            let work = item
+                .and_then(|item| item.get("work"))
+                .and_then(Value::as_bool)
+                .or(top_work);
+            apply_handing(
+                core,
+                request,
+                from,
+                &[agent_id.to_owned()],
+                task_id,
+                title,
+                work,
+                spawn,
+            );
+        }
     }
     answer
 }

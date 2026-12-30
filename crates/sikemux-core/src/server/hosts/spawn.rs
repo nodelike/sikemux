@@ -304,14 +304,19 @@ pub(crate) async fn spawn_on(
                         })
                         .or_else(|| {
                             plan.candidates.iter().find(|candidate| {
-                                crate::server::yolo_policy::allows_cli_provider(
-                                    &core,
-                                    &cwd,
-                                    &candidate.cli,
-                                )
+                                candidate.provider.is_none()
+                                    && crate::server::yolo_policy::allows_cli_provider(
+                                        &core,
+                                        &cwd,
+                                        &candidate.cli,
+                                    )
                             })
                         })
-                        .or_else(|| plan.candidates.first())
+                        .or_else(|| {
+                            plan.candidates
+                                .iter()
+                                .find(|candidate| candidate.provider.is_none())
+                        })
                         .ok_or("cli must name the agent to start, such as claude or codex")?;
                     (
                         picked.cli.clone(),
@@ -532,6 +537,12 @@ pub(crate) async fn spawn_on(
         named.project.as_str()
     };
     let wanted_mode = core.workspaces().worker_permission_mode(&lead, &provider);
+    let wanted_mode =
+        if is_read_only && wanted_mode == sikemux_wire::protocol::PermissionMode::Bypass {
+            sikemux_wire::protocol::PermissionMode::WorkspaceWrite
+        } else {
+            wanted_mode
+        };
     let (clamped_mode, _) = crate::server::yolo_policy::enforce_launch_for_project(
         core,
         Some(project_key),
@@ -1097,6 +1108,12 @@ pub(super) async fn start_here(
     if params.cli.trim().is_empty() {
         return Err("the worker needs a cli".into());
     }
+    if params.code.read_only
+        && params.lead.mode.as_deref()
+            == Some(sikemux_wire::protocol::PermissionMode::Bypass.as_str())
+    {
+        return Err("read-only remote workers cannot run with permission mode bypass".into());
+    }
     if core.names().get(&params.agent_id).is_some() {
         return Err("that agent already runs here".into());
     }
@@ -1208,6 +1225,7 @@ pub(super) async fn start_here(
         launcher,
         resume: None,
         dynamic_tail: params.dynamic_tail.clone(),
+        read_only: tree.read_only,
     };
     let started = {
         let core = core.clone();

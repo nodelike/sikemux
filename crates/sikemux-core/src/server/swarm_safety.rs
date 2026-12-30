@@ -94,6 +94,8 @@ struct State {
     admitted_opening: u32,
     read_only_opening: u32,
     read_only_agents: HashSet<String>,
+    starting_agents: HashSet<String>,
+    starting_tickets: HashMap<String, Option<String>>,
     queued: VecDeque<QueuedSpawnEntry>,
     #[cfg(test)]
     spawn_wait_override: Option<Duration>,
@@ -229,17 +231,27 @@ pub(crate) struct SpawnTicketRequest {
 }
 
 /// Held while an admitted spawn sets up its worktree and starts its chat, so concurrent
-/// spawns cannot bypass the worker cap during startup.
+/// spawns cannot bypass the worker cap during startup and `sweep_barriers` does not mark a
+/// newly admitted worker closed before `chat::begin_worker` registers it.
 pub(crate) struct SpawnPermitGuard {
     core: Arc<Core>,
     read_only: bool,
+    ticket_id: Option<String>,
+    agent_id: Option<String>,
 }
 
 impl SpawnPermitGuard {
-    fn new(core: &Arc<Core>, read_only: bool) -> Self {
+    fn new(
+        core: &Arc<Core>,
+        read_only: bool,
+        ticket_id: Option<String>,
+        agent_id: Option<String>,
+    ) -> Self {
         Self {
             core: core.clone(),
             read_only,
+            ticket_id,
+            agent_id,
         }
     }
 }
@@ -251,6 +263,14 @@ impl Drop for SpawnPermitGuard {
             state.admitted_opening = state.admitted_opening.saturating_sub(1);
             if self.read_only {
                 state.read_only_opening = state.read_only_opening.saturating_sub(1);
+            }
+            if let Some(ticket_id) = self.ticket_id.as_deref() {
+                if let Some(Some(bound_agent)) = state.starting_tickets.remove(ticket_id) {
+                    state.starting_agents.remove(&bound_agent);
+                }
+            }
+            if let Some(agent_id) = self.agent_id.as_deref() {
+                state.starting_agents.remove(agent_id);
             }
         }
         recheck(&self.core);
@@ -377,6 +397,7 @@ struct GovernorEval {
     auto_cap: u32,
     effective_cap: u32,
     read_only_cap: u32,
+    combined_cap: u32,
     throttled: bool,
     throttle_reason: Option<String>,
     memory_pressure: MemoryPressureLevel,
@@ -387,11 +408,15 @@ struct GovernorEval {
 
 impl GovernorEval {
     fn lane_has_room(&self, read_only: bool, active_build: u32, active_read_only: u32) -> bool {
-        if self.effective_cap == 0 {
+        let combined = active_build.saturating_add(active_read_only);
+        if self.effective_cap == 0 || self.combined_cap == 0 {
             return false;
         }
         if self.configured_cap > 0 {
-            return active_build.saturating_add(active_read_only) < self.effective_cap;
+            return combined < self.effective_cap;
+        }
+        if combined >= self.combined_cap {
+            return false;
         }
         if read_only {
             self.read_only_cap > 0 && active_read_only < self.read_only_cap
@@ -541,24 +566,42 @@ fn evaluate(core: &Core, state: &State) -> GovernorEval {
     );
     let headroom = min_free_headroom_bytes(memory_total_bytes);
     let low_headroom = memory_total_bytes > 0 && memory_free_bytes < headroom;
-    let read_only_cap =
+    let (read_only_cap, combined_cap) =
         if state.frozen || memory_pressure == MemoryPressureLevel::Critical || low_headroom {
-            0
+            (0, 0)
         } else if configured_cap > 0 {
-            effective_cap
+            (effective_cap, effective_cap)
+        } else if memory_pressure == MemoryPressureLevel::Warn {
+            (effective_cap.min((auto_cap / 2).max(1)), effective_cap)
         } else {
-            auto_cap
+            // Keep read-only research unstarved alongside full builds while preventing 2*auto_cap
+            // combined runaway in auto-RAM mode.
+            (auto_cap, auto_cap.saturating_add((auto_cap / 2).max(1)))
         };
 
+    let read_only_full = read_only_cap > 0 && active_read_only_workers >= read_only_cap;
+    let combined_full = configured_cap == 0 && combined_cap > 0 && active_workers >= combined_cap;
     let throttled = state.frozen
         || effective_cap == 0
         || lane_active >= effective_cap
+        || read_only_full
+        || combined_full
         || !state.queued.is_empty();
-    if throttled && throttle_reason.is_none() && !state.queued.is_empty() {
-        throttle_reason = Some(format!(
-            "{} spawn(s) waiting for capacity",
-            state.queued.len()
-        ));
+    if throttled && throttle_reason.is_none() {
+        if !state.queued.is_empty() {
+            throttle_reason = Some(format!(
+                "{} spawn(s) waiting for capacity",
+                state.queued.len()
+            ));
+        } else if read_only_full {
+            throttle_reason = Some(format!(
+                "Read-only worker lane is at capacity ({active_read_only_workers}/{read_only_cap})"
+            ));
+        } else if combined_full {
+            throttle_reason = Some(format!(
+                "Combined worker capacity reached ({active_workers}/{combined_cap})"
+            ));
+        }
     }
 
     GovernorEval {
@@ -570,6 +613,7 @@ fn evaluate(core: &Core, state: &State) -> GovernorEval {
         auto_cap,
         effective_cap,
         read_only_cap,
+        combined_cap,
         throttled,
         throttle_reason,
         memory_pressure,
@@ -756,13 +800,27 @@ pub(crate) fn mark_read_only(core: &Core, agent_id: &str) {
     if agent_id.is_empty() {
         return;
     }
-    let mut state = core.swarm_safety().state.locked();
-    state.read_only_agents.insert(agent_id.to_owned());
-    // Periodically prune closed agents so the set never grows unbounded over long sessions.
-    if state.read_only_agents.len() > 128 {
-        state
-            .read_only_agents
-            .retain(|id| core.chats().get(id).is_some() || !core.workspaces().closed(id));
+    let snapshot: Option<Vec<String>> = {
+        let mut state = core.swarm_safety().state.locked();
+        state.read_only_agents.insert(agent_id.to_owned());
+        // Snapshot outside `swarm_safety.state` before checking chats/workspaces so we never
+        // nest `swarm_safety` -> `workspaces` locks.
+        (state.read_only_agents.len() > 128)
+            .then(|| state.read_only_agents.iter().cloned().collect())
+    };
+    if let Some(ids) = snapshot {
+        let stale: Vec<String> = ids
+            .into_iter()
+            .filter(|id| {
+                id != agent_id && core.chats().get(id).is_none() && core.workspaces().closed(id)
+            })
+            .collect();
+        if !stale.is_empty() {
+            let mut state = core.swarm_safety().state.locked();
+            for id in stale {
+                state.read_only_agents.remove(&id);
+            }
+        }
     }
 }
 
@@ -775,10 +833,43 @@ pub(crate) fn is_queued_agent(core: &Core, agent_id: &str) -> bool {
         .any(|entry| entry.agent_id.as_deref() == Some(agent_id) && !entry.release.is_closed())
 }
 
+pub(crate) fn is_starting_agent(core: &Core, agent_id: &str) -> bool {
+    core.swarm_safety()
+        .state
+        .locked()
+        .starting_agents
+        .contains(agent_id)
+}
+
+pub(crate) fn pending_local_spawns_count(core: &Core) -> u32 {
+    let (queued, starting): (u32, Vec<String>) = {
+        let state = core.swarm_safety().state.locked();
+        let queued = state
+            .queued
+            .iter()
+            .filter(|entry| !entry.release.is_closed())
+            .count() as u32;
+        let starting = state.starting_agents.iter().cloned().collect();
+        (queued, starting)
+    };
+    let starting_untracked = starting
+        .into_iter()
+        .filter(|id| {
+            core.chats()
+                .get(id)
+                .is_none_or(|chat| !is_chat_actively_working(core, &chat))
+        })
+        .count() as u32;
+    queued.saturating_add(starting_untracked)
+}
+
 pub(crate) fn bind_queued_agent(core: &Core, ticket_id: &str, agent_id: &str) {
     let mut state = core.swarm_safety().state.locked();
     if let Some(entry) = state.queued.iter_mut().find(|entry| entry.id == ticket_id) {
         entry.agent_id = Some(agent_id.to_owned());
+    } else if let Some(slot) = state.starting_tickets.get_mut(ticket_id) {
+        *slot = Some(agent_id.to_owned());
+        state.starting_agents.insert(agent_id.to_owned());
     }
 }
 
@@ -814,6 +905,9 @@ pub(crate) fn admit_or_queue(
             if request.read_only {
                 state.read_only_opening = state.read_only_opening.saturating_add(1);
             }
+            if let Some(agent_id) = request.agent_id.as_ref() {
+                state.starting_agents.insert(agent_id.clone());
+            }
             drop(state);
             if trim_idle {
                 super::lifecycle::sleep_oldest_idle(core, 1);
@@ -822,6 +916,8 @@ pub(crate) fn admit_or_queue(
             return Ok(AdmitOrQueue::Admitted(SpawnPermitGuard::new(
                 core,
                 request.read_only,
+                None,
+                request.agent_id,
             )));
         }
         if state.queued.len() >= MAX_QUEUED_SPAWNS {
@@ -959,7 +1055,18 @@ pub(crate) fn recheck(core: &Core) {
                     } else {
                         active_build = active_build.saturating_add(1);
                     }
-                    let permit = SpawnPermitGuard::new(&entry.core, entry.read_only);
+                    if let Some(agent_id) = entry.agent_id.as_ref() {
+                        state.starting_agents.insert(agent_id.clone());
+                    }
+                    state
+                        .starting_tickets
+                        .insert(entry.id.clone(), entry.agent_id.clone());
+                    let permit = SpawnPermitGuard::new(
+                        &entry.core,
+                        entry.read_only,
+                        Some(entry.id),
+                        entry.agent_id,
+                    );
                     released.push((entry.release, permit));
                 } else {
                     remaining.push_back(entry);
@@ -1011,7 +1118,14 @@ pub(crate) fn force_queued_spawn(
         if entry.read_only {
             state.read_only_opening = state.read_only_opening.saturating_add(1);
         }
-        let permit = SpawnPermitGuard::new(&entry.core, entry.read_only);
+        if let Some(agent_id) = entry.agent_id.as_ref() {
+            state.starting_agents.insert(agent_id.clone());
+        }
+        state
+            .starting_tickets
+            .insert(entry.id.clone(), entry.agent_id.clone());
+        let permit =
+            SpawnPermitGuard::new(&entry.core, entry.read_only, Some(entry.id), entry.agent_id);
         (entry.release, permit)
     };
     if tx.send(QueueOutcome::Admitted(permit)).is_err() {
@@ -3172,5 +3286,73 @@ mod tests {
         crit_ro.read_only = true;
         let crit_outcome = admit_or_queue(&core, crit_ro).expect("critical queues");
         assert!(matches!(crit_outcome, AdmitOrQueue::Queued(_)));
+    }
+
+    #[tokio::test]
+    async fn auto_ram_dual_lane_bounds_combined_cap_marks_throttled_and_counts_queued_load() {
+        let core = Arc::new(Core::new(Default::default(), None).expect("core"));
+        let root = tempfile::tempdir().expect("tempdir");
+
+        let (auto_cap, combined_cap) = {
+            let state = core.swarm_safety().state.locked();
+            let eval = evaluate(&core, &state);
+            (eval.auto_cap, eval.combined_cap)
+        };
+        assert!(auto_cap >= 1);
+        if auto_cap >= 2 {
+            assert!(
+                combined_cap < auto_cap * 2,
+                "combined_cap ({combined_cap}) must prevent 2*auto_cap ({}) runaway",
+                auto_cap * 2
+            );
+        }
+
+        // Fill build lane to auto_cap.
+        for idx in 0..auto_cap {
+            let chat = insert_ready_chat(&core, &format!("b-{idx}"), root.path());
+            chat.start_prompted();
+        }
+
+        // Read-only workers can run up to `combined_cap - auto_cap`, then MUST queue (no 2*auto_cap).
+        let extra_ro = combined_cap.saturating_sub(auto_cap);
+        let mut ro_permits = Vec::new();
+        for idx in 0..extra_ro {
+            let mut ro = ticket(&format!("ro-{idx}"));
+            ro.read_only = true;
+            match admit_or_queue(&core, ro).expect("ro admit within combined cap") {
+                AdmitOrQueue::Admitted(permit) => ro_permits.push(permit),
+                AdmitOrQueue::Queued(_) => {
+                    panic!("read-only worker #{idx} within combined_cap should admit")
+                }
+            }
+        }
+        // Next read-only worker hits combined_cap and queues; eval reports throttled = true and
+        // active_workers_here() accounts for the queued spawn so placement bursts to peers.
+        let mut overflow_ro = ticket("ro-overflow");
+        overflow_ro.read_only = true;
+        let queued = match admit_or_queue(&core, overflow_ro).expect("overflow queues") {
+            AdmitOrQueue::Queued(t) => t,
+            AdmitOrQueue::Admitted(_) => {
+                panic!("read-only worker beyond combined_cap must queue")
+            }
+        };
+        {
+            let state = core.swarm_safety().state.locked();
+            let eval = evaluate(&core, &state);
+            assert!(
+                eval.throttled,
+                "full combined lane must mark eval.throttled"
+            );
+        }
+        assert!(
+            pending_local_spawns_count(&core) >= 1,
+            "queued local spawn must count toward pending local load"
+        );
+        assert!(
+            crate::server::hosts::machine::active_workers_here(&core, None) > auto_cap,
+            "active_workers_here must include queued local spawns"
+        );
+        drop(queued);
+        drop(ro_permits);
     }
 }

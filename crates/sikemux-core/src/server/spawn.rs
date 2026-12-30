@@ -243,9 +243,10 @@ fn auto_group_id(title: Option<&str>) -> String {
 }
 
 struct PreparedBatch {
-    children: Vec<HarnessRequest>,
+    children: Vec<(HarnessRequest, bool)>,
     group: Option<messages::group::GroupSpec>,
     auto_grouped: bool,
+    reporting_count: usize,
     any_reports: bool,
 }
 
@@ -387,7 +388,7 @@ fn prepare_batch_requests(request: &HarnessRequest) -> Result<PreparedBatch, Str
 
     let (group_spec, auto_grouped) = if let Some(spec) = explicit_group {
         (Some(spec), false)
-    } else if items.len() >= 2 && reporting_count >= 1 {
+    } else if reporting_count >= 2 {
         let mut probe = serde_json::Map::new();
         let generated_id = auto_group_id(batch_title);
         probe.insert("group".to_owned(), Value::String(generated_id));
@@ -424,7 +425,7 @@ fn prepare_batch_requests(request: &HarnessRequest) -> Result<PreparedBatch, Str
             }
             let mut child = request.clone();
             child.params = Value::Object(merged);
-            child
+            (child, item_reports)
         })
         .collect();
 
@@ -432,21 +433,56 @@ fn prepare_batch_requests(request: &HarnessRequest) -> Result<PreparedBatch, Str
         children,
         group: group_spec,
         auto_grouped,
+        reporting_count,
         any_reports: reporting_count > 0,
     })
+}
+
+struct PendingBatchSlot {
+    core: Arc<Core>,
+    lead_id: String,
+    group_id: String,
+}
+
+impl Drop for PendingBatchSlot {
+    fn drop(&mut self) {
+        messages::group::release_pending_spawn_and_notify(
+            &self.core,
+            &self.lead_id,
+            &self.group_id,
+        );
+    }
 }
 
 async fn spawn_batch(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
     let prepared = prepare_batch_requests(request)?;
     super::swarm_safety::check_not_frozen(core)?;
 
+    let batch_barrier = match (&prepared.group, request.agent_id.as_deref()) {
+        (Some(spec), Some(lead_id)) if prepared.reporting_count > 0 => {
+            messages::group::reserve_batch(core, lead_id, spec, prepared.reporting_count);
+            Some((lead_id.to_owned(), spec.id.clone()))
+        }
+        _ => None,
+    };
+
     let futs = prepared
         .children
         .into_iter()
         .enumerate()
-        .map(|(idx, child)| {
+        .map(|(idx, (child, item_reports))| {
             let core = core.clone();
+            let slot = item_reports.then(|| {
+                batch_barrier
+                    .as_ref()
+                    .map(|(lead_id, group_id)| PendingBatchSlot {
+                        core: core.clone(),
+                        lead_id: lead_id.clone(),
+                        group_id: group_id.clone(),
+                    })
+            });
             async move {
+                let _slot = slot.flatten();
                 let title = child
                     .params
                     .get("title")
@@ -463,7 +499,12 @@ async fn spawn_batch(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
     let mut failed = Vec::new();
     for (idx, title, result) in outcomes {
         match result {
-            Ok(val) => spawned.push(val),
+            Ok(mut val) => {
+                if let Some(fields) = val.as_object_mut() {
+                    fields.insert("index".into(), idx.into());
+                }
+                spawned.push(val);
+            }
             Err(error) => failed.push(json!({
                 "index": idx,
                 "title": title,
@@ -2287,12 +2328,23 @@ mod tests {
             launcher: None,
             resume: None,
             dynamic_tail: None,
+            read_only: false,
         };
 
         // Invalid mode string must fail closed with an error instead of falling back to Bypass.
         assert!(
             start_for_host(&core, make_plan("ag-bad-mode", Some("not-a-mode"))).is_err(),
             "unrecognized permission mode must fail closed"
+        );
+
+        // Read-only remote workers must explicitly refuse PermissionMode::Bypass.
+        let mut ro_bypass = make_plan("ag-ro-bypass", Some("bypass"));
+        ro_bypass.read_only = true;
+        let ro_err = start_for_host(&core, ro_bypass)
+            .expect_err("read-only remote worker must refuse bypass permission mode");
+        assert!(
+            ro_err.contains("bypass"),
+            "unexpected read-only bypass error: {ro_err}"
         );
 
         // Legacy peer with mode: None targeting an untracked host mirror must fail closed to Safe.
@@ -2738,7 +2790,7 @@ mod tests {
         assert!(group.id.starts_with("codebase-sweep-"), "{}", group.id);
         assert_eq!(prepared.children.len(), 2);
 
-        let first = &prepared.children[0].params;
+        let first = &prepared.children[0].0.params;
         assert_eq!(first["role"], "leaf");
         assert_eq!(first["group"], group.id);
         assert_eq!(
@@ -2746,7 +2798,7 @@ mod tests {
             "Shared context: check error paths.\n\nInspect crates/sikemux-core"
         );
 
-        let second = &prepared.children[1].params;
+        let second = &prepared.children[1].0.params;
         assert_eq!(second["role"], "verify");
         assert_eq!(second["group"], group.id);
 
@@ -2760,6 +2812,21 @@ mod tests {
         let single = prepare_batch_requests(&single_req).expect("single batch");
         assert!(!single.auto_grouped);
         assert!(single.group.is_none());
+
+        // Two-task batch with only 1 reporting worker does not auto-group (requires >= 2 reporting).
+        let one_reporter_req = HarnessRequest {
+            params: json!({
+                "tasks": [
+                    { "title": "Reporter", "prompt": "Check A", "report": true },
+                    { "title": "Silent", "prompt": "Check B", "report": false }
+                ]
+            }),
+            ..req.clone()
+        };
+        let one_reporter = prepare_batch_requests(&one_reporter_req).expect("valid mixed batch");
+        assert!(!one_reporter.auto_grouped);
+        assert!(one_reporter.group.is_none());
+        assert_eq!(one_reporter.reporting_count, 1);
 
         // Atomic validation rejects invalid task before any worker starts.
         let bad_req = HarnessRequest {
