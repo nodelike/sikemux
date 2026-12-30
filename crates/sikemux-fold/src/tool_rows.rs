@@ -1278,6 +1278,39 @@ pub(super) const SPECS: &[(&str, Spec)] = &[
         },
     ),
     (
+        "external_request_reply",
+        Spec {
+            verb: "reply",
+            kind: "edit",
+            icon: "share",
+            target: &["request {id}", "external thread"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "external_request_status",
+        Spec {
+            verb: "update",
+            kind: "edit",
+            icon: "share",
+            target: &["request {id}", "external status"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
+        "external_request_read",
+        Spec {
+            verb: "read",
+            kind: "read",
+            icon: "share",
+            target: &["request {id}", "external thread"],
+            detail: &[],
+            plugin: None,
+        },
+    ),
+    (
         "microsoft_accounts",
         Spec {
             verb: "list",
