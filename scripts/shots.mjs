@@ -57,6 +57,7 @@ import {
   pruneBinCache,
   publishBinCacheAtomic,
   readValidBinCache,
+  removeTempDir,
   tryAcquireLock,
   writeNodeModulesStamp,
 } from "./lib/shots-cache.mjs";
@@ -247,18 +248,19 @@ const activeWorkDirs = new Set();
 const heldPaths = new Set();
 let stopping = false;
 
+const say = (text) => console.error(`\x1b[35m›\x1b[0m ${text}`);
+
 function cleanupFiles() {
   for (const work of activeWorkDirs) {
-    rmSync(work, {
-      recursive: true,
-      force: true,
-      maxRetries: 10,
-      retryDelay: 100,
-    });
+    removeTempDir(work, { warn: say });
   }
   activeWorkDirs.clear();
   for (const path of heldPaths) {
-    rmSync(path, { recursive: true, force: true });
+    try {
+      rmSync(path, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup of locks and queue files on exit.
+    }
   }
   heldPaths.clear();
 }
@@ -282,7 +284,6 @@ for (const [signal, code] of [
   });
 }
 
-const say = (text) => console.error(`\x1b[35m›\x1b[0m ${text}`);
 async function run(command, args, cwd, env = {}, { timeoutMs = 0 } = {}) {
   const started = Date.now();
   const child = spawn(command, args, {
@@ -626,6 +627,13 @@ async function runMac(side) {
         writeFileSync(join(work, "run/bin/open"), "#!/bin/sh\nexit 0\n", {
           mode: 0o755,
         });
+        // macOS /etc/zshrc resets HISTFILE and SAVEHIST after env inheritance; .zlogin runs after
+        // /etc/zshrc and prevents exiting login zsh shells from writing .zsh_history mid-cleanup.
+        mkdirSync(join(work, "run/home"), { recursive: true });
+        writeFileSync(
+          join(work, "run/home/.zlogin"),
+          "unset HISTFILE\nSAVEHIST=0\n",
+        );
         try {
           const filmArgs = [
             scenePathIn(captureCheckout, scene),
@@ -651,17 +659,16 @@ async function runMac(side) {
             join(prepared.binDir, "examples/film"),
             filmArgs,
             captureCheckout,
-            { SIKEMUX_CONFIG_DIR: join(work, "config") },
+            {
+              SIKEMUX_CONFIG_DIR: join(work, "config"),
+              HISTFILE: "/dev/null",
+              SAVEHIST: "0",
+            },
             { timeoutMs: SCENE_TIMEOUT_MS },
           );
         } finally {
           activeWorkDirs.delete(work);
-          rmSync(work, {
-            recursive: true,
-            force: true,
-            maxRetries: 10,
-            retryDelay: 100,
-          });
+          removeTempDir(work, { warn: say });
         }
       }
       compare();
@@ -973,7 +980,7 @@ function pruneOldShots() {
       .sort((a, b) => b.mtime - a.mtime);
     for (const runDir of runs.slice(OUT_KEEP)) {
       if (resolve(runDir.path) === out) continue;
-      rmSync(runDir.path, { recursive: true, force: true });
+      removeTempDir(runDir.path, { warn: say });
     }
   }
   const tempRoot = tmpdir();
@@ -983,7 +990,7 @@ function pruneOldShots() {
     if (activeWorkDirs.has(path)) continue;
     const mtime = statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? 0;
     if (Date.now() - mtime > STALE_TEMP_IDLE_MS) {
-      rmSync(path, { recursive: true, force: true });
+      removeTempDir(path, { warn: say });
     }
   }
 }

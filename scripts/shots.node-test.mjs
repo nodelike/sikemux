@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
+import { removeTempDir } from "./lib/shots-cache.mjs";
 import {
   fetchCommitArgs,
   guardCheckout,
@@ -227,6 +228,77 @@ test(
       assert.equal(git(checkout, "rev-parse", "HEAD").trim(), detachedCommit);
     } finally {
       rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test("removeTempDir recovers from late writes during teardown (ENOTEMPTY race)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "shots-enotempty-"));
+  const home = join(dir, "run", "home");
+  mkdirSync(home, { recursive: true });
+  for (let i = 0; i < 40; i += 1) {
+    writeFileSync(join(home, `f${i}`), "x");
+  }
+  const writer = spawn(process.execPath, [
+    "-e",
+    `
+      const fs = require("node:fs");
+      const target = ${JSON.stringify(join(home, ".zsh_history"))};
+      const end = Date.now() + 150;
+      while (Date.now() < end) {
+        try { fs.writeFileSync(target, "cmd\\n"); } catch {}
+      }
+    `,
+  ]);
+  try {
+    await new Promise((r) => setTimeout(r, 20));
+    const warnings = [];
+    const removed = removeTempDir(dir, {
+      warn: (msg) => warnings.push(msg),
+      maxPasses: 3,
+      maxRetries: 5,
+      retryDelay: 50,
+    });
+    assert.equal(removed, true);
+    assert.equal(existsSync(dir), false);
+    assert.deepEqual(warnings, []);
+  } finally {
+    writer.kill();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test(
+  "zlogin disables zsh history saving in a throwaway HOME even after /etc/zshrc",
+  { skip: process.platform === "win32" || !existsSync("/bin/zsh") },
+  () => {
+    const home = mkdtempSync(join(tmpdir(), "shots-zlogin-"));
+    try {
+      writeFileSync(join(home, ".zshrc"), 'PROMPT="%1~ > "\n');
+      writeFileSync(join(home, ".zlogin"), "unset HISTFILE\nSAVEHIST=0\n");
+      const res = spawnSync(
+        "/bin/zsh",
+        [
+          "-i",
+          "-l",
+          "-c",
+          "print -r -- HISTFILE=${HISTFILE:-} SAVEHIST=$SAVEHIST",
+        ],
+        {
+          env: {
+            PATH: process.env.PATH,
+            HOME: home,
+            HISTFILE: "/dev/null",
+            SAVEHIST: "0",
+          },
+          encoding: "utf8",
+          timeout: 5000,
+        },
+      );
+      assert.equal(res.status, 0);
+      assert.match(res.stdout, /HISTFILE= SAVEHIST=0/);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
     }
   },
 );
