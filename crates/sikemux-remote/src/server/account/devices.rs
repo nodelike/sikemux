@@ -306,14 +306,14 @@ pub async fn forget_phones_off_account_on(core: &Core, server: &ServerContext) -
     let keys: Vec<String> = list.devices.into_iter().map(|device| device.key).collect();
     let forgotten = server.remote.forget_phones_off(&owner, since, &keys)?;
     for device in &forgotten {
-        core.close_device_clients(Some(&device.id));
+        core.close_device_clients_on(server.server_id.as_str(), Some(&device.id));
         eprintln!(
             "sikemux core: forgot a device ({}): the account no longer has it",
             device.id.get(..8).unwrap_or(&device.id)
         );
     }
     if !forgotten.is_empty() {
-        crate::server::remote::announce(core);
+        crate::server::remote::announce_on(core, server);
     }
     Ok(())
 }

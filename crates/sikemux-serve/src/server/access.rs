@@ -14,6 +14,10 @@ use sikemux_wire::protocol::{ask, DeviceAccess, Request};
 
 use super::{CoreError, CoreResult};
 
+fn default_device_server_id() -> String {
+    "cloud".to_owned()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Peer {
     /// Sikemux's own window or notch, over the core's socket, as the code
@@ -22,13 +26,13 @@ pub enum Peer {
     /// Any other program on this host, over the core's socket.
     Local,
     Device {
+        #[serde(default = "default_device_server_id")]
+        server_id: String,
         id: String,
     },
     /// A shared chat's link to its viewers, inside the core. It only reads
     /// the chat it shares, and is refused every request.
-    Share {
-        id: String,
-    },
+    Share { id: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,6 +208,13 @@ impl Rule {
 }
 
 impl Peer {
+    pub fn device(server_id: impl Into<String>, id: impl Into<String>) -> Self {
+        Self::Device {
+            server_id: server_id.into(),
+            id: id.into(),
+        }
+    }
+
     pub fn is_local(&self) -> bool {
         matches!(self, Peer::App | Peer::Local)
     }
@@ -211,12 +222,29 @@ impl Peer {
     pub fn device_id(&self) -> Option<String> {
         match self {
             Peer::App | Peer::Local | Peer::Share { .. } => None,
-            Peer::Device { id } => Some(id.clone()),
+            Peer::Device { id, .. } => Some(id.clone()),
+        }
+    }
+
+    pub fn server_id(&self) -> Option<&str> {
+        match self {
+            Peer::Device { server_id, .. } => Some(server_id.as_str()),
+            Peer::App | Peer::Local | Peer::Share { .. } => None,
         }
     }
 
     pub fn is_device(&self, id: &str) -> bool {
-        matches!(self, Peer::Device { id: own } if own == id)
+        matches!(self, Peer::Device { id: own, .. } if own == id)
+    }
+
+    pub fn is_device_on(&self, server_id: &str, id: Option<&str>) -> bool {
+        match self {
+            Peer::Device {
+                server_id: own_server,
+                id: own_id,
+            } => own_server == server_id && id.is_none_or(|wanted| own_id == wanted),
+            _ => false,
+        }
     }
 }
 
@@ -262,7 +290,7 @@ mod tests {
     const SESSION: SessionId = 1;
 
     fn device() -> Peer {
-        Peer::Device { id: "phone".into() }
+        Peer::device("cloud", "phone")
     }
 
     fn standing(access: DeviceAccess) -> Option<Standing> {

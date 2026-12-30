@@ -26,10 +26,12 @@ use sikemux_view::work::ExternalBlocker;
 
 use crate::cli::protocol::HarnessRequest;
 use crate::server::parts::Parts;
+use crate::server::remote_state::RemoteParts;
 use crate::server::workspace_state::WorkspaceParts;
 
-use super::account::api::{as_host, host_request};
+use super::account::api::{as_host_on, host_request_on};
 use super::mail::sanitize::wrap_untrusted_external_request;
+use super::registry::ServerContext;
 use super::triggers::HookDelivery;
 use super::Core;
 
@@ -200,6 +202,10 @@ pub(crate) struct ExternalRequestWatch {
     pub link_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_id: Option<String>,
+    /// Server owning this external request (`/v1/requests`), recorded at creation time so follow-up
+    /// reads, replies, status updates, and revocations never silently route to Cloud `primary()`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -402,12 +408,32 @@ fn check_plaintext_allowed_for_state(
     Ok(())
 }
 
+fn server_for_external_request(
+    core: &Core,
+    agent_id: Option<&str>,
+    project: &str,
+    recorded_server_id: Option<&str>,
+) -> Result<Arc<ServerContext>, String> {
+    if let Some(sid) = recorded_server_id
+        .map(str::trim)
+        .filter(|sid| !sid.is_empty())
+    {
+        return core.servers().get_str(sid).ok_or_else(|| {
+            format!("the server ({sid}) holding this external request is not connected")
+        });
+    }
+    crate::server::shares::server_for_caller(core, agent_id, project)
+        .map_err(|error| error.to_string())
+}
+
 async fn verify_legacy_plaintext_allowed(
     core: &Arc<Core>,
+    server: &ServerContext,
     request_id: &str,
 ) -> Result<ExternalRequestState, String> {
-    let state: ExternalRequestState = as_host(
+    let state: ExternalRequestState = as_host_on(
         core,
+        server,
         Method::GET,
         &format!("/v1/requests/{request_id}/state"),
         None,
@@ -736,8 +762,9 @@ pub(crate) async fn execute_approved_create(
         },
     )?;
 
-    // 2. Register a host webhook so approve/request_changes/reply/upload/forward wake this host in real time.
-    let hook = super::hooks::register_hook(core)
+    // 2. Register a host webhook on the owning server so approve/request_changes/reply/upload/forward wake this host in real time.
+    let server = server_for_external_request(core, Some(agent_id), &project, None)?;
+    let hook = super::hooks::register_hook_on(core, &server)
         .await
         .map_err(|error| format!("could not register callback webhook: {error}"))?;
 
@@ -784,8 +811,9 @@ pub(crate) async fn execute_approved_create(
         scope_id: None,
     };
 
-    let created: ExternalRequestCreated = match as_host(
+    let created: ExternalRequestCreated = match as_host_on(
         core,
+        &server,
         Method::POST,
         "/v1/requests",
         Some(serde_json::to_value(body).map_err(|e| e.to_string())?),
@@ -794,7 +822,7 @@ pub(crate) async fn execute_approved_create(
     {
         Ok(created) => created,
         Err(error) => {
-            let _ = super::hooks::remove_hook(core, &hook.hook_id).await;
+            let _ = super::hooks::remove_hook_on(core, &server, &hook.hook_id).await;
             return Err(format!("could not create external approval link: {error}"));
         }
     };
@@ -810,6 +838,7 @@ pub(crate) async fn execute_approved_create(
         url: final_url.clone(),
         link_key: Some(link_key_str),
         page_id: created.page_id.clone(),
+        server_id: Some(server.server_id.to_string()),
         work_id,
         work_project: work_id.map(|_| project.clone()),
         response_policy: response_policy_str,
@@ -937,12 +966,20 @@ async fn tool_revoke(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
         return Err("id must be 22-128 URL-safe characters ([A-Za-z0-9_-])".to_owned());
     }
 
+    let server = server_for_external_request(
+        core,
+        Some(&agent_id),
+        &project,
+        matched.as_ref().and_then(|(_, w)| w.server_id.as_deref()),
+    )?;
+
     let body = ExternalRequestRevoke {
         cascade: Some(cascade),
         reason,
     };
-    let result: ExternalRequestRevokeResult = as_host(
+    let result: ExternalRequestRevokeResult = as_host_on(
         core,
+        &server,
         Method::POST,
         &format!("/v1/requests/{request_id}/revoke"),
         Some(serde_json::to_value(body).map_err(|e| e.to_string())?),
@@ -1065,21 +1102,25 @@ async fn tool_reply(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value,
 
     let params = &request.params;
     let matched = find_watch(core, &agent_id, &project, params)?;
-    let (request_id, root_request_id, link_key_opt, existing_page_id) = match matched {
-        Some((_, watch)) => (
-            watch.request_id,
-            watch.root_request_id,
-            watch.link_key,
-            watch.page_id,
-        ),
-        None => {
-            let id = required_str(params, "id", 128)?;
-            if !is_valid_request_id_or_token(&id) {
-                return Err("id must be 22-128 URL-safe characters ([A-Za-z0-9_-])".to_owned());
+    let (request_id, root_request_id, link_key_opt, existing_page_id, watch_server_id) =
+        match matched {
+            Some((_, watch)) => (
+                watch.request_id,
+                watch.root_request_id,
+                watch.link_key,
+                watch.page_id,
+                watch.server_id,
+            ),
+            None => {
+                let id = required_str(params, "id", 128)?;
+                if !is_valid_request_id_or_token(&id) {
+                    return Err("id must be 22-128 URL-safe characters ([A-Za-z0-9_-])".to_owned());
+                }
+                (id.clone(), id, None, None, None)
             }
-            (id.clone(), id, None, None)
-        }
-    };
+        };
+    let server =
+        server_for_external_request(core, Some(&agent_id), &project, watch_server_id.as_deref())?;
 
     let kind_str = optional_str(params, "kind", 32)?.unwrap_or_else(|| "reply".to_owned());
     let kind = match kind_str.as_str() {
@@ -1192,7 +1233,7 @@ async fn tool_reply(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value,
             decode_link_key(raw).ok_or_else(|| "stored watch link_key is malformed".to_owned())?,
         ),
         None => {
-            verify_legacy_plaintext_allowed(core, &request_id).await?;
+            verify_legacy_plaintext_allowed(core, &server, &request_id).await?;
             None
         }
     };
@@ -1364,8 +1405,9 @@ async fn tool_reply(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value,
         agent_status: status_update,
     };
 
-    let result: ExternalRequestSenderMessageResult = as_host(
+    let result: ExternalRequestSenderMessageResult = as_host_on(
         core,
+        &server,
         Method::POST,
         &format!("/v1/requests/{request_id}/messages"),
         Some(serde_json::to_value(body).map_err(|e| e.to_string())?),
@@ -1442,16 +1484,23 @@ async fn tool_status(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
     )?;
 
     let matched = find_watch(core, &agent_id, &project, params)?;
-    let (request_id, root_request_id, link_key_opt) = match matched {
-        Some((_, watch)) => (watch.request_id, watch.root_request_id, watch.link_key),
+    let (request_id, root_request_id, link_key_opt, watch_server_id) = match matched {
+        Some((_, watch)) => (
+            watch.request_id,
+            watch.root_request_id,
+            watch.link_key,
+            watch.server_id,
+        ),
         None => {
             let id = required_str(params, "id", 128)?;
             if !is_valid_request_id_or_token(&id) {
                 return Err("id must be 22-128 URL-safe characters ([A-Za-z0-9_-])".to_owned());
             }
-            (id.clone(), id, None)
+            (id.clone(), id, None, None)
         }
     };
+    let server =
+        server_for_external_request(core, Some(&agent_id), &project, watch_server_id.as_deref())?;
 
     let (plain_label, payload_sealed) = match link_key_opt.as_deref() {
         Some(raw) => {
@@ -1469,7 +1518,7 @@ async fn tool_status(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
             (None, sealed)
         }
         None => {
-            verify_legacy_plaintext_allowed(core, &request_id).await?;
+            verify_legacy_plaintext_allowed(core, &server, &request_id).await?;
             (label, None)
         }
     };
@@ -1481,8 +1530,9 @@ async fn tool_status(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
         page_revision,
     };
 
-    let result: ExternalRequestAgentStatusResult = as_host(
+    let result: ExternalRequestAgentStatusResult = as_host_on(
         core,
+        &server,
         Method::PATCH,
         &format!("/v1/requests/{request_id}/status"),
         Some(serde_json::to_value(body).map_err(|e| e.to_string())?),
@@ -1508,20 +1558,23 @@ async fn tool_read(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
     let params = &request.params;
 
     let matched = find_watch(core, &agent_id, &project, params)?;
-    let (request_id, link_key_opt) = match matched {
-        Some((_, watch)) => (watch.request_id, watch.link_key),
+    let (request_id, link_key_opt, watch_server_id) = match matched {
+        Some((_, watch)) => (watch.request_id, watch.link_key, watch.server_id),
         None => {
             let id = required_str(params, "id", 128)?;
             if !is_valid_request_id_or_token(&id) {
                 return Err("id must be 22-128 URL-safe characters ([A-Za-z0-9_-])".to_owned());
             }
-            (id, None)
+            (id, None, None)
         }
     };
+    let server =
+        server_for_external_request(core, Some(&agent_id), &project, watch_server_id.as_deref())?;
     let link_key = link_key_opt.as_deref().and_then(decode_link_key);
 
-    let state: ExternalRequestState = as_host(
+    let state: ExternalRequestState = as_host_on(
         core,
+        &server,
         Method::GET,
         &format!("/v1/requests/{request_id}/state"),
         None,
@@ -1613,8 +1666,9 @@ async fn tool_read(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
         if role == "recipient" {
             has_untrusted = true;
         }
-        let mut res = host_request(
+        let mut res = host_request_on(
             core,
+            &server,
             Method::GET,
             &format!("/v1/requests/{request_id}/uploads/{download_id}"),
             None,
@@ -2347,6 +2401,7 @@ mod tests {
             url: "https://app.sikemux.test/r/tok123".to_owned(),
             link_key: None,
             page_id: None,
+            server_id: None,
             work_id: Some(card_id),
             work_project: Some(project.clone()),
             response_policy: "single_use".to_owned(),
@@ -2550,6 +2605,7 @@ mod tests {
             url: "https://app.sikemux.test/r/pausedtok123".to_owned(),
             link_key: None,
             page_id: None,
+            server_id: None,
             work_id: Some(card_id),
             work_project: Some(project.clone()),
             response_policy: "single_use".to_owned(),
@@ -2964,6 +3020,7 @@ mod tests {
             url: format!("https://app.sikemux.test/r/tok123456789012345678901234567890#{key_str}"),
             link_key: Some(key_str.clone()),
             page_id: None,
+            server_id: None,
             work_id: None,
             work_project: Some(project.clone()),
             response_policy: "single_use".to_owned(),
@@ -3137,6 +3194,7 @@ mod tests {
             url: format!("https://app.sikemux.test/r/tok123456789012345678901234567890#{key_str}"),
             link_key: Some(key_str),
             page_id: None,
+            server_id: None,
             work_id: None,
             work_project: Some(project.clone()),
             response_policy: "single_use".to_owned(),

@@ -1502,12 +1502,18 @@ pub(crate) async fn spawn(
         if let Some(policy) = containment.sandbox_policy.as_ref() {
             let enforced = apply_sandbox_to_command(&mut prepared.command, policy)?;
             if enforced {
+                let per_port_network_enforced =
+                    sikemux_sandbox::probe_capability().network_enforced;
                 prepared.owner.loopback_containment = match &policy.network {
                     sikemux_sandbox::NetworkPolicy::LoopbackProxyOnly {
+                        allowed_ports,
                         allow_localhost_except,
-                        ..
                     } => {
-                        if allow_localhost_except.is_some()
+                        if allowed_ports.is_empty() && allow_localhost_except.is_none() {
+                            Some(super::prepare::LoopbackContainment::DenyAll)
+                        } else if !per_port_network_enforced {
+                            None
+                        } else if allow_localhost_except.is_some()
                             && policy.mode == sikemux_sandbox::SandboxMode::WorkspaceWrite
                         {
                             Some(super::prepare::LoopbackContainment::LoopbackProxyOnly)
@@ -1600,10 +1606,11 @@ async fn prepare_containment(
         && taint.external_chat.is_none()
         && org_policy.effective_shell_risk_cap() != sikemux_drivers::policy::ShellRiskCap::ReadOnly
         && !project_dir.as_os_str().is_empty();
-    let macos_per_port_loopback =
-        cfg!(target_os = "macos") && sikemux_sandbox::probe_capability().network_enforced;
+    let network_enforced = sikemux_sandbox::probe_capability().network_enforced;
+    let macos_per_port_loopback = cfg!(target_os = "macos") && network_enforced;
 
     let (grant, network) = if org_policy.egress_mode == sikemux_drivers::policy::EgressMode::Offline
+        || (!network_enforced && !has_model_proxy && taint.external_chat.is_some())
     {
         (None, sikemux_sandbox::NetworkPolicy::DenyAll)
     } else {
@@ -1612,11 +1619,10 @@ async fn prepare_containment(
             .issue_grant(core, &agent_id, cwd.clone())
             .await
             .map_err(|err| CoreError::from(format!("failed to start EgressProxy: {err}")))?;
+        let model_port = has_model_proxy.then(|| core.model_proxy().port()).flatten();
         let mut allowed_ports = vec![grant.port()];
-        if has_model_proxy {
-            if let Some(model_port) = core.model_proxy().port() {
-                allowed_ports.push(model_port);
-            }
+        if let Some(model_port) = model_port {
+            allowed_ports.push(model_port);
         }
         let allow_localhost_except = if workspace_loopback_allowed {
             let proxy_ports = allowed_ports.clone();
@@ -1635,9 +1641,18 @@ async fn prepare_containment(
         // On macOS, Seatbelt enforces per-port loopback rules at the kernel level, so setting
         // NO_PROXY for loopback lets proxy-aware HTTP clients reach local dev services directly
         // while Sikemux own ports, DNS port 53, and external IPs still fail closed with EPERM.
-        let allow_loopback_no_proxy =
-            has_model_proxy || (macos_per_port_loopback && allow_localhost_except.is_some());
-        let env_vars = grant.env_vars(allow_loopback_no_proxy);
+        // Without kernel per-port loopback isolation (Linux bwrap), never emit wildcard localhost
+        // NO_PROXY: route localhost HTTP clients through EgressProxy (which blocks loopback SSRF),
+        // exempting only the specific local ModelProxy port when present.
+        let no_proxy =
+            if macos_per_port_loopback && (has_model_proxy || allow_localhost_except.is_some()) {
+                "localhost,127.0.0.1,::1".to_owned()
+            } else if let Some(port) = model_port {
+                format!("127.0.0.1:{port},localhost:{port}")
+            } else {
+                String::new()
+            };
+        let env_vars = grant.env_vars_with_no_proxy(&no_proxy);
         match target {
             SpawnTarget::Task { request } => {
                 for (k, v) in env_vars {
@@ -1899,6 +1914,14 @@ fn apply_sandbox_to_command(
     let mut spec = sikemux_sandbox::CommandSpec::new(program.clone());
     spec.args = args.to_vec();
     spec.cwd = command.get_cwd().map(PathBuf::from);
+    for (key, value) in command.iter_extra_env_as_str() {
+        if key.starts_with("GIT_CONFIG_") {
+            spec.env.push((
+                std::ffi::OsString::from(key),
+                std::ffi::OsString::from(value),
+            ));
+        }
+    }
     let wrapped = sikemux_sandbox::wrap_command(policy, spec)
         .map_err(|err| CoreError::from(err.to_string()))?;
     if !wrapped.enforced {
@@ -1934,6 +1957,12 @@ fn apply_sandbox_to_command(
                 rebuilt.env_remove(key);
             }
         }
+    }
+    for key in &wrapped.env_remove {
+        rebuilt.env_remove(key);
+    }
+    for (key, value) in &wrapped.env {
+        rebuilt.env(key, value);
     }
     *command = rebuilt;
     Ok(true)

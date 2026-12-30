@@ -528,7 +528,7 @@ pub(super) fn remote_above() -> RemoteAbove {
             super::peer::wake(core);
         },
         hosts_relink: |core| core.hosts().relink.now(),
-        serve_link: |core, connection| Box::pin(hosts::serve(core, connection)),
+        serve_link: |core, server, connection| Box::pin(hosts::serve(core, server, connection)),
         serve_peer: |core, server_id, connection| {
             Box::pin(super::peer::serve(core, server_id, connection))
         },

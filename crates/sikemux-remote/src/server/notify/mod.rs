@@ -1293,11 +1293,9 @@ fn wants(
 }
 
 /// Only phones that may let a device in hear that one asks.
-fn answers_pairing(core: &Core, phone: &str) -> bool {
-    let peer = Peer::Device {
-        id: phone.to_owned(),
-    };
-    access::permit(&peer, core.remote().standing_of(phone), Needs::Owner).is_ok()
+fn answers_pairing_on(server: &crate::server::registry::ServerContext, phone: &str) -> bool {
+    let peer = Peer::device(server.server_id.as_str(), phone);
+    access::permit(&peer, server.remote.standing_of(phone), Needs::Owner).is_ok()
 }
 
 /// The phone has this agent open on screen, so it already sees it.
@@ -1423,10 +1421,23 @@ fn alert_all_with(core: &Core, draft: &Draft, now: u64, push_allowed: bool) {
     if !push_allowed {
         return;
     }
-    let phones = alert_phones(core, draft, now, |phone| {
-        (draft.kind != NotificationKind::Pairing || answers_pairing(core, phone))
-            && due(core, phone, draft, now)
-            && !watching(core, phone, draft)
+    let pending_server_id = if draft.kind == NotificationKind::Pairing {
+        core.servers().list().into_iter().find_map(|server| {
+            server
+                .remote
+                .has_pending(|pending| pairing_card(&pending.id) == draft.card)
+                .then(|| server.server_id.to_string())
+        })
+    } else {
+        None
+    };
+    let phones = alert_phones(core, draft, now, |server, phone| {
+        let pairing_ok = draft.kind != NotificationKind::Pairing
+            || (pending_server_id
+                .as_deref()
+                .is_none_or(|id| id == server.server_id.as_str())
+                && answers_pairing_on(server, phone));
+        pairing_ok && due(core, phone, draft, now) && !watching(core, phone, draft)
     });
     for phone in phones {
         sent(core, &phone, draft, now);
@@ -1435,31 +1446,38 @@ fn alert_all_with(core: &Core, draft: &Draft, now: u64, push_allowed: bool) {
 
 /// Posts `draft` to each phone that asked to hear of its kind and `also` lets
 /// through, and answers which they were.
-fn alert_phones(core: &Core, draft: &Draft, now: u64, also: impl Fn(&str) -> bool) -> Vec<String> {
-    let Some((host, targets)) = core.remote().notify_targets() else {
-        return Vec::new();
-    };
+fn alert_phones(
+    core: &Core,
+    draft: &Draft,
+    now: u64,
+    also: impl Fn(&crate::server::registry::ServerContext, &str) -> bool,
+) -> Vec<String> {
     let away = core.notify().state.locked().away;
     let host_name = core.notify().host_name();
-    let outbox = core.remote().outbox();
     let mut posted = Vec::new();
-    for target in targets {
-        let phone = target.device_id.clone();
-        if !wants(&target.prefs, draft.kind, &draft.from, away, now) || !also(&phone) {
-            continue;
-        }
-        let Some(blob) = address(draft, &host, &host_name, &target) else {
+    for server in core.servers().list() {
+        let Some((host, targets)) = server.remote.notify_targets() else {
             continue;
         };
-        outbox.post(Push {
-            to: phone.clone(),
-            kind: PushKind::Alert,
-            collapse_id: target.key.collapse_id(&draft.card),
-            activity_token: None,
-            blob,
-            expires_at: draft.expires_at,
-        });
-        posted.push(phone);
+        let outbox = server.remote.outbox();
+        for target in targets {
+            let phone = target.device_id.clone();
+            if !wants(&target.prefs, draft.kind, &draft.from, away, now) || !also(&server, &phone) {
+                continue;
+            }
+            let Some(blob) = address(draft, &host, &host_name, &target) else {
+                continue;
+            };
+            outbox.post(Push {
+                to: phone.clone(),
+                kind: PushKind::Alert,
+                collapse_id: target.key.collapse_id(&draft.card),
+                activity_token: None,
+                blob,
+                expires_at: draft.expires_at,
+            });
+            posted.push(phone);
+        }
     }
     posted
 }
@@ -1519,50 +1537,52 @@ fn clear_all(core: &Core, agent_id: &str, card: &str, request_id: Option<String>
         .locked()
         .alerted
         .remove(&(APP.to_owned(), card.to_owned()));
-    let Some((host, targets)) = core.remote().notify_targets() else {
-        return;
-    };
     let host_name = core.notify().host_name();
-    let outbox = core.remote().outbox();
-    for target in targets {
-        let shown = (target.device_id.clone(), card.to_owned());
-        if !core.notify().state.locked().alerted.remove(&shown) {
-            continue;
-        }
-        let collapse_id = target.key.collapse_id(card);
-        if outbox.withdraw(&target.device_id, &collapse_id) {
-            continue;
-        }
-        let draft = Draft {
-            kind: NotificationKind::Clear,
-            card: card.to_owned(),
-            agent_id: agent_id.to_owned(),
-            from: agent_id.to_owned(),
-            chat: request_id.is_some(),
-            provider: String::new(),
-            chat_title: None,
-            title: String::new(),
-            body: String::new(),
-            detail: None,
-            request_id: request_id.clone(),
-            allow_option_id: None,
-            reject_option_id: None,
-            call_id: None,
-            options: Vec::new(),
-            at: now,
-            expires_at: now + CLEAR_LIFE_MS,
-        };
-        let Some(blob) = address(&draft, &host, &host_name, &target) else {
+    for server in core.servers().list() {
+        let Some((host, targets)) = server.remote.notify_targets() else {
             continue;
         };
-        outbox.post(Push {
-            to: target.device_id.clone(),
-            kind: PushKind::Clear,
-            collapse_id,
-            activity_token: None,
-            blob,
-            expires_at: draft.expires_at,
-        });
+        let outbox = server.remote.outbox();
+        for target in targets {
+            let shown = (target.device_id.clone(), card.to_owned());
+            if !core.notify().state.locked().alerted.remove(&shown) {
+                continue;
+            }
+            let collapse_id = target.key.collapse_id(card);
+            if outbox.withdraw(&target.device_id, &collapse_id) {
+                continue;
+            }
+            let draft = Draft {
+                kind: NotificationKind::Clear,
+                card: card.to_owned(),
+                agent_id: agent_id.to_owned(),
+                from: agent_id.to_owned(),
+                chat: request_id.is_some(),
+                provider: String::new(),
+                chat_title: None,
+                title: String::new(),
+                body: String::new(),
+                detail: None,
+                request_id: request_id.clone(),
+                allow_option_id: None,
+                reject_option_id: None,
+                call_id: None,
+                options: Vec::new(),
+                at: now,
+                expires_at: now + CLEAR_LIFE_MS,
+            };
+            let Some(blob) = address(&draft, &host, &host_name, &target) else {
+                continue;
+            };
+            outbox.post(Push {
+                to: target.device_id.clone(),
+                kind: PushKind::Clear,
+                collapse_id,
+                activity_token: None,
+                blob,
+                expires_at: draft.expires_at,
+            });
+        }
     }
 }
 

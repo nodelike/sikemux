@@ -190,15 +190,24 @@ impl EgressGrant {
 
     /// Environment variables routing child HTTP/HTTPS traffic through this loopback proxy.
     ///
-    /// When `allow_loopback_no_proxy` is true (e.g. an agent session also using `ModelProxy`),
-    /// `NO_PROXY` exempts loopback while Seatbelt restricts loopback strictly to the proxy ports.
+    /// When `allow_loopback_no_proxy` is true (e.g. macOS Seatbelt with per-port loopback rules),
+    /// `NO_PROXY` exempts loopback while Seatbelt restricts loopback strictly to allowed ports.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn env_vars(&self, allow_loopback_no_proxy: bool) -> Vec<(String, String)> {
-        let url = self.proxy_url();
         let no_proxy = if allow_loopback_no_proxy {
-            "localhost,127.0.0.1,::1".to_owned()
+            "localhost,127.0.0.1,::1"
         } else {
-            String::new()
+            ""
         };
+        self.env_vars_with_no_proxy(no_proxy)
+    }
+
+    /// Environment variables routing child HTTP/HTTPS traffic through this loopback proxy with an
+    /// explicit `NO_PROXY` list (avoiding wildcard localhost bypasses where kernel per-port
+    /// loopback enforcement is unavailable).
+    pub(crate) fn env_vars_with_no_proxy(&self, no_proxy: &str) -> Vec<(String, String)> {
+        let url = self.proxy_url();
+        let no_proxy = no_proxy.to_owned();
         vec![
             ("HTTP_PROXY".to_owned(), url.clone()),
             ("HTTPS_PROXY".to_owned(), url.clone()),

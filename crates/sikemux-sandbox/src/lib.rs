@@ -414,16 +414,119 @@ pub fn default_deny_read_paths(
     paths
 }
 
+/// Resolves `.git` hooks/config write-deny paths for both standard checkouts and git worktrees
+/// (where `.git` is a pointer file referencing a separate `gitdir` and `commondir`).
+pub fn git_containment_deny_write_paths(workspace_root: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    };
+    push_unique(workspace_root.join(".git/hooks"));
+    push_unique(workspace_root.join(".git/config"));
+
+    let mut current = Some(workspace_root);
+    for _ in 0..64 {
+        let Some(dir) = current else {
+            break;
+        };
+        let dot_git = dir.join(".git");
+        let Ok(meta) = std::fs::symlink_metadata(&dot_git) else {
+            current = dir.parent();
+            continue;
+        };
+        if meta.is_file() {
+            // Deny modifying the `.git` worktree pointer file so sandboxed code cannot redirect
+            // `gitdir:` to a writable directory with malicious hooks.
+            push_unique(dot_git.clone());
+            if let Ok(contents) = std::fs::read_to_string(&dot_git) {
+                if let Some(raw_gitdir) = contents
+                    .lines()
+                    .find_map(|line| line.trim().strip_prefix("gitdir:"))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let gitdir_raw = Path::new(raw_gitdir);
+                    let gitdir = if gitdir_raw.is_absolute() {
+                        gitdir_raw.to_path_buf()
+                    } else {
+                        dir.join(gitdir_raw)
+                    };
+                    let gitdir = std::fs::canonicalize(&gitdir).unwrap_or(gitdir);
+                    push_unique(gitdir.join("hooks"));
+                    push_unique(gitdir.join("config"));
+                    let commondir_file = gitdir.join("commondir");
+                    push_unique(commondir_file.clone());
+                    if let Ok(common_raw) = std::fs::read_to_string(&commondir_file) {
+                        let trimmed = common_raw.trim();
+                        if !trimmed.is_empty() {
+                            let common_path = Path::new(trimmed);
+                            let commondir = if common_path.is_absolute() {
+                                common_path.to_path_buf()
+                            } else {
+                                gitdir.join(common_path)
+                            };
+                            let commondir = std::fs::canonicalize(&commondir).unwrap_or(commondir);
+                            push_unique(commondir.join("hooks"));
+                            push_unique(commondir.join("config"));
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        if meta.is_dir() {
+            push_unique(dot_git.join("hooks"));
+            push_unique(dot_git.join("config"));
+            break;
+        }
+        current = dir.parent();
+    }
+    paths
+}
+
+/// Appends `core.hooksPath=/dev/null` via `GIT_CONFIG_*` so git inside a sandbox cannot run
+/// workspace-supplied or redirected git hooks.
+pub fn inject_git_hooks_deny_env(cmd: &mut SandboxedCommand) {
+    let existing_count = cmd
+        .env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "GIT_CONFIG_COUNT")
+        .and_then(|(_, v)| v.to_str())
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .or_else(|| {
+            if cmd.env_remove.iter().any(|k| k == "GIT_CONFIG_COUNT") {
+                None
+            } else {
+                std::env::var("GIT_CONFIG_COUNT")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+            }
+        })
+        .unwrap_or(0);
+
+    let key_name = OsString::from(format!("GIT_CONFIG_KEY_{existing_count}"));
+    let val_name = OsString::from(format!("GIT_CONFIG_VALUE_{existing_count}"));
+    let next_count = existing_count.saturating_add(1);
+
+    cmd.env.retain(|(k, _)| k != "GIT_CONFIG_COUNT");
+    cmd.env.push((
+        OsString::from("GIT_CONFIG_COUNT"),
+        OsString::from(next_count.to_string()),
+    ));
+    cmd.env.push((key_name, OsString::from("core.hooksPath")));
+    cmd.env.push((val_name, OsString::from("/dev/null")));
+}
+
 /// Persistence & configuration-poisoning paths denied for writes even inside allowed roots.
 pub fn default_deny_write_paths(
     workspace_root: &Path,
     home_dir: Option<&Path>,
     sikemux_account_dir: Option<&Path>,
 ) -> Vec<PathBuf> {
-    let mut paths = vec![
-        workspace_root.join(".git/hooks"),
-        workspace_root.join(".git/config"),
-    ];
+    let mut paths = git_containment_deny_write_paths(workspace_root);
     if let Some(home) = home_dir {
         for rel in [
             ".ssh",

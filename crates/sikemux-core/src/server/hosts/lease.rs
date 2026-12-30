@@ -17,7 +17,7 @@ use sikemux_process::sync::Locked;
 use sikemux_view::workspace::{ExecutionLeaseSummary, HomePolicy};
 
 use crate::accounts::live::parse_rfc3339;
-use crate::server::account::api::as_host;
+use crate::server::account::api::as_host_on;
 use crate::server::part::Part;
 use crate::server::parts::Parts;
 use crate::server::remote_state::RemoteParts;
@@ -816,15 +816,22 @@ impl LeaseStore {
         ttl_ms: u64,
     ) -> Result<Option<PollerLeaseClaim>, String> {
         let poller_key = sanitize_poller_key(poller_key);
-        let host_id = core
-            .remote()
-            .core_id()
+        let server = (!scope_id.ends_with(":local"))
+            .then(|| crate::server::shares::server_for_scope(core, scope_id))
+            .flatten()
+            .filter(|server| server.remote.signed_in_api().is_some());
+        let host_id = server
+            .as_ref()
+            .and_then(|s| s.remote.core_id())
+            .or_else(|| {
+                crate::server::shares::default_personal_server(core)
+                    .remote
+                    .core_id()
+            })
             .unwrap_or_else(|| "local-host".to_owned());
         let now = epoch_ms();
 
-        if core.servers().primary().remote.signed_in_api().is_some()
-            && !scope_id.ends_with(":local")
-        {
+        if let Some(server) = server {
             let payload = PollerLeaseAcquire {
                 scope_id: scope_id.to_owned(),
                 poller_key: poller_key.clone(),
@@ -835,8 +842,9 @@ impl LeaseStore {
                     .then(|| host_capabilities.to_vec()),
             };
             if let Ok(body) = serde_json::to_value(&payload) {
-                match as_host::<PollerLeaseAcquireResult>(
+                match as_host_on::<PollerLeaseAcquireResult>(
                     core,
+                    &server,
                     Method::POST,
                     "/v1/triggers/leases/acquire",
                     Some(body),
@@ -882,7 +890,7 @@ impl LeaseStore {
         }
     }
 
-    /// Renews a held poller lease against cloud `/v1/triggers/leases/renew` (or local SQLite).
+    /// Renews a held poller lease against its owning server's `/v1/triggers/leases/renew` (or local SQLite).
     /// Returns `false` if fenced out by a newer epoch or another holder.
     pub async fn renew_poller(
         &self,
@@ -893,35 +901,57 @@ impl LeaseStore {
         ttl_ms: u64,
     ) -> bool {
         let poller_key = sanitize_poller_key(poller_key);
-        let host_id = core
-            .remote()
-            .core_id()
+        let server = (!scope_id.ends_with(":local"))
+            .then(|| crate::server::shares::server_for_scope(core, scope_id))
+            .flatten()
+            .filter(|server| server.remote.signed_in_api().is_some());
+        let host_id = server
+            .as_ref()
+            .and_then(|s| s.remote.core_id())
+            .or_else(|| {
+                crate::server::shares::default_personal_server(core)
+                    .remote
+                    .core_id()
+            })
             .unwrap_or_else(|| "local-host".to_owned());
         let now = epoch_ms();
         let cloud_backed = self
             .get_poller(scope_id, &poller_key)
             .is_some_and(|rec| rec.cloud_backed);
 
-        if cloud_backed && core.servers().primary().remote.signed_in_api().is_some() {
-            let payload = PollerLeaseRenew {
-                scope_id: scope_id.to_owned(),
-                poller_key: poller_key.clone(),
-                fencing_epoch: fencing_epoch as i64,
-                ttl_ms: Some(ttl_ms.clamp(5_000, 300_000) as i64),
-            };
-            if let Ok(body) = serde_json::to_value(&payload) {
-                match as_host::<PollerLeaseRenewResult>(
-                    core,
-                    Method::POST,
-                    "/v1/triggers/leases/renew",
-                    Some(body),
-                )
-                .await
-                {
-                    Ok(res) => {
-                        if let Some(lease) = &res.lease {
-                            self.record_poller_remote(lease, now);
-                        } else if !res.renewed {
+        if cloud_backed {
+            if let Some(server) = server {
+                let payload = PollerLeaseRenew {
+                    scope_id: scope_id.to_owned(),
+                    poller_key: poller_key.clone(),
+                    fencing_epoch: fencing_epoch as i64,
+                    ttl_ms: Some(ttl_ms.clamp(5_000, 300_000) as i64),
+                };
+                if let Ok(body) = serde_json::to_value(&payload) {
+                    match as_host_on::<PollerLeaseRenewResult>(
+                        core,
+                        &server,
+                        Method::POST,
+                        "/v1/triggers/leases/renew",
+                        Some(body),
+                    )
+                    .await
+                    {
+                        Ok(res) => {
+                            if let Some(lease) = &res.lease {
+                                self.record_poller_remote(lease, now);
+                            } else if !res.renewed {
+                                self.release_poller_local(
+                                    scope_id,
+                                    &poller_key,
+                                    &host_id,
+                                    fencing_epoch,
+                                    now,
+                                );
+                            }
+                            return res.renewed;
+                        }
+                        Err(err) if !err.is_unreachable() => {
                             self.release_poller_local(
                                 scope_id,
                                 &poller_key,
@@ -929,27 +959,28 @@ impl LeaseStore {
                                 fencing_epoch,
                                 now,
                             );
+                            return false;
                         }
-                        return res.renewed;
-                    }
-                    Err(err) if !err.is_unreachable() => {
-                        self.release_poller_local(
-                            scope_id,
-                            &poller_key,
-                            &host_id,
-                            fencing_epoch,
-                            now,
-                        );
-                        return false;
-                    }
-                    Err(_) => {
-                        // Transient network error: do not extend past server TTL indefinitely,
-                        // keep checking local guard until network returns or lease expires.
-                        return self
-                            .can_emit_poller(scope_id, &poller_key, &host_id, fencing_epoch, now)
-                            .is_ok();
+                        Err(_) => {
+                            // Transient network error: do not extend past server TTL indefinitely,
+                            // keep checking local guard until network returns or lease expires.
+                            return self
+                                .can_emit_poller(
+                                    scope_id,
+                                    &poller_key,
+                                    &host_id,
+                                    fencing_epoch,
+                                    now,
+                                )
+                                .is_ok();
+                        }
                     }
                 }
+            } else {
+                // Scope's owning server is disconnected: never silently renew against Cloud.
+                return self
+                    .can_emit_poller(scope_id, &poller_key, &host_id, fencing_epoch, now)
+                    .is_ok();
             }
         }
 
@@ -957,7 +988,7 @@ impl LeaseStore {
             .is_ok()
     }
 
-    /// Voluntarily releases a held poller lease locally and in the cloud (preserving monotonic epoch).
+    /// Voluntarily releases a held poller lease locally and on its owning server (preserving monotonic epoch).
     pub async fn release_poller(
         &self,
         core: &Core,
@@ -966,9 +997,18 @@ impl LeaseStore {
         fencing_epoch: u64,
     ) {
         let poller_key = sanitize_poller_key(poller_key);
-        let host_id = core
-            .remote()
-            .core_id()
+        let server = (!scope_id.ends_with(":local"))
+            .then(|| crate::server::shares::server_for_scope(core, scope_id))
+            .flatten()
+            .filter(|server| server.remote.signed_in_api().is_some());
+        let host_id = server
+            .as_ref()
+            .and_then(|s| s.remote.core_id())
+            .or_else(|| {
+                crate::server::shares::default_personal_server(core)
+                    .remote
+                    .core_id()
+            })
             .unwrap_or_else(|| "local-host".to_owned());
         let now = epoch_ms();
         let cloud_backed = self
@@ -976,20 +1016,23 @@ impl LeaseStore {
             .is_some_and(|rec| rec.cloud_backed);
         self.release_poller_local(scope_id, &poller_key, &host_id, fencing_epoch, now);
 
-        if cloud_backed && core.servers().primary().remote.signed_in_api().is_some() {
-            let payload = PollerLeaseRelease {
-                scope_id: scope_id.to_owned(),
-                poller_key,
-                fencing_epoch: fencing_epoch as i64,
-            };
-            if let Ok(body) = serde_json::to_value(&payload) {
-                let _ = as_host::<PollerLeaseReleaseResult>(
-                    core,
-                    Method::POST,
-                    "/v1/triggers/leases/release",
-                    Some(body),
-                )
-                .await;
+        if cloud_backed {
+            if let Some(server) = server {
+                let payload = PollerLeaseRelease {
+                    scope_id: scope_id.to_owned(),
+                    poller_key,
+                    fencing_epoch: fencing_epoch as i64,
+                };
+                if let Ok(body) = serde_json::to_value(&payload) {
+                    let _ = as_host_on::<PollerLeaseReleaseResult>(
+                        core,
+                        &server,
+                        Method::POST,
+                        "/v1/triggers/leases/release",
+                        Some(body),
+                    )
+                    .await;
+                }
             }
         }
     }
@@ -1004,40 +1047,51 @@ impl Part for LeaseStore {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 interval.tick().await;
-                let host_id = core
-                    .remote()
-                    .core_id()
-                    .unwrap_or_else(|| "local-host".to_owned());
+                let mut host_ids: Vec<String> = Vec::new();
+                for server in core.servers().list() {
+                    if let Some(id) = server.remote.core_id() {
+                        if !host_ids.contains(&id) {
+                            host_ids.push(id);
+                        }
+                    }
+                }
+                if host_ids.is_empty() {
+                    host_ids.push("local-host".to_owned());
+                }
                 let now = epoch_ms();
                 if core.host_mode().is_draining_or_standby() {
-                    let owned = core.leases().owned_poller_leases(&host_id, now);
+                    for host_id in &host_ids {
+                        let owned = core.leases().owned_poller_leases(host_id, now);
+                        for lease in owned {
+                            core.leases()
+                                .release_poller(
+                                    &core,
+                                    &lease.scope_id,
+                                    &lease.poller_key,
+                                    lease.fencing_epoch,
+                                )
+                                .await;
+                        }
+                    }
+                    continue;
+                }
+                for host_id in &host_ids {
+                    if host_id != "local-host" {
+                        let _ = core.leases().renew_owned_for_host(host_id, now);
+                    }
+                    let owned = core.leases().owned_poller_leases(host_id, now);
                     for lease in owned {
-                        core.leases()
-                            .release_poller(
+                        let _ = core
+                            .leases()
+                            .renew_poller(
                                 &core,
                                 &lease.scope_id,
                                 &lease.poller_key,
                                 lease.fencing_epoch,
+                                LEASE_TTL_MS,
                             )
                             .await;
                     }
-                    continue;
-                }
-                if let Some(real_host_id) = core.remote().core_id() {
-                    let _ = core.leases().renew_owned_for_host(&real_host_id, now);
-                }
-                let owned = core.leases().owned_poller_leases(&host_id, now);
-                for lease in owned {
-                    let _ = core
-                        .leases()
-                        .renew_poller(
-                            &core,
-                            &lease.scope_id,
-                            &lease.poller_key,
-                            lease.fencing_epoch,
-                            LEASE_TTL_MS,
-                        )
-                        .await;
                 }
             }
         })]

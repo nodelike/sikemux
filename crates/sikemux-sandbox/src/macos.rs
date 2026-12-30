@@ -79,7 +79,7 @@ impl SandboxBackend for MacOsSeatbeltBackend {
         args.push(cmd.program);
         args.extend(cmd.args);
 
-        Ok(SandboxedCommand {
+        let mut wrapped = SandboxedCommand {
             program: OsString::from(SANDBOX_EXEC_PATH),
             args,
             cwd: cmd.cwd,
@@ -88,7 +88,11 @@ impl SandboxBackend for MacOsSeatbeltBackend {
             backend: SandboxBackendKind::MacOsSeatbelt,
             enforced: true,
             profile_summary: Some(profile),
-        })
+        };
+        if policy.mode != SandboxMode::Off {
+            crate::inject_git_hooks_deny_env(&mut wrapped);
+        }
+        Ok(wrapped)
     }
 }
 

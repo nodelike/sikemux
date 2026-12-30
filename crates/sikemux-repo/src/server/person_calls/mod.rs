@@ -251,7 +251,7 @@ pub struct AgentCall {
 pub(super) fn client_of(peer: &Peer) -> Option<CallClient> {
     match peer {
         Peer::App => Some(CallClient::App),
-        Peer::Device { id } => Some(CallClient::Device { id: id.clone() }),
+        Peer::Device { id, .. } => Some(CallClient::Device { id: id.clone() }),
         Peer::Local | Peer::Share { .. } => None,
     }
 }
@@ -843,7 +843,7 @@ impl PersonCalls {
             match by {
                 Some(CallClient::App) => self.activity.call_closed("ask", Some(&Peer::App), waited),
                 Some(CallClient::Device { id }) => {
-                    let peer = Peer::Device { id };
+                    let peer = Peer::device("cloud", id);
                     self.activity.call_closed("ask", Some(&peer), waited);
                 }
                 Some(CallClient::Chat) => self.activity.call_answered_in_chat("ask", waited),

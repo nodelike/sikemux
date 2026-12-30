@@ -59,10 +59,8 @@ pub async fn set_owner_on(
         }
         Ok(stored.pending_leave.is_some())
     })?;
-    if server.is_primary() {
-        for device in &dropped {
-            core.close_device_clients(Some(device));
-        }
+    for device in &dropped {
+        core.close_device_clients_on(server.server_id.as_str(), Some(device));
     }
     if server.remote.owner().is_none() {
         unlink_all_on(core, server);
@@ -591,9 +589,7 @@ pub fn apply_events_on(core: &Core, server: &Arc<ServerContext>, events: &[Accou
         });
     }
     for (device, reason) in &forgotten {
-        if server.is_primary() {
-            core.close_device_clients(Some(&device.id));
-        }
+        core.close_device_clients_on(server.server_id.as_str(), Some(&device.id));
         eprintln!(
             "sikemux core: forgot {} ({}): {}",
             if device.name.is_empty() {
@@ -688,16 +684,51 @@ pub fn let_go_on(core: &Core, server: &ServerContext, reason: Option<RevokeReaso
 
 /// Takes a device or linked host off this host only, as the person chose.
 pub fn revoke(core: &Core, id: &str) -> CoreResult<RemoteStatus> {
-    take_off(core, id, true)
+    let server = core
+        .servers()
+        .list()
+        .into_iter()
+        .find(|server| server.remote.is_paired(id) || server.remote.link(id).is_some())
+        .unwrap_or_else(|| core.servers().primary());
+    revoke_on(core, &server, id)
+}
+
+/// Takes a device or linked host off `server` only, as the person chose.
+pub fn revoke_on(
+    core: &Core,
+    server: &crate::server::registry::ServerContext,
+    id: &str,
+) -> CoreResult<RemoteStatus> {
+    take_off_on(core, server, id, true)
 }
 
 /// Forgets a device that left this host by itself, as on signing out.
 pub fn forget_leaving(core: &Core, id: &str) -> CoreResult<RemoteStatus> {
-    take_off(core, id, false)
+    let server = core
+        .servers()
+        .list()
+        .into_iter()
+        .find(|server| server.remote.is_paired(id))
+        .unwrap_or_else(|| core.servers().primary());
+    forget_leaving_on(core, &server, id)
 }
 
-fn take_off(core: &Core, id: &str, by_the_person: bool) -> CoreResult<RemoteStatus> {
-    let linked = core.remote().change(|stored| {
+/// Forgets a device that left `server` by itself, as on signing out.
+pub fn forget_leaving_on(
+    core: &Core,
+    server: &crate::server::registry::ServerContext,
+    id: &str,
+) -> CoreResult<RemoteStatus> {
+    take_off_on(core, server, id, false)
+}
+
+fn take_off_on(
+    core: &Core,
+    server: &crate::server::registry::ServerContext,
+    id: &str,
+    by_the_person: bool,
+) -> CoreResult<RemoteStatus> {
+    let linked = server.remote.change(|stored| {
         let linked = stored.links.iter().any(|link| link.id == id);
         let device = stored.forget(id);
         if by_the_person {
@@ -722,11 +753,11 @@ fn take_off(core: &Core, id: &str, by_the_person: bool) -> CoreResult<RemoteStat
         }
         Ok(linked)
     })?;
-    if linked {
+    if linked && server.is_primary() {
         (core.remote_above().hosts_unlink)(core, id);
     }
-    core.close_device_clients(Some(id));
-    Ok(announce(core))
+    core.close_device_clients_on(server.server_id.as_str(), Some(id));
+    Ok(announce_on(core, server))
 }
 
 pub fn account_link(inner: &Inner) -> Option<AccountLink> {

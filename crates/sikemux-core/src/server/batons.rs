@@ -524,6 +524,16 @@ pub(crate) async fn create_baton(
     };
 
     let source_agent_name = agent.name.clone().or_else(|| core.names().name(&agent.id));
+    let live_chat = core.chats().get(&agent.id).map(|chat| chat.current_now());
+    let source_effort = live_chat
+        .as_ref()
+        .and_then(|current| current.effort.clone())
+        .or_else(|| agent.effort.clone());
+    let source_permission_mode = live_chat
+        .as_ref()
+        .map(|current| current.permission_mode)
+        .or(Some(agent.permission_mode));
+    let source_read_only = super::swarm_safety::is_read_only(core, &agent.id);
     let source_host = core.remote().core_id();
     let reason = params.reason.unwrap_or(BatonReason::Manual);
 
@@ -538,6 +548,9 @@ pub(crate) async fn create_baton(
         source_agent_name,
         source_provider: agent.provider.clone(),
         source_model: extracted.model_label.or(agent.model.clone()),
+        source_effort,
+        source_permission_mode,
+        source_read_only,
         source_host,
         reason,
         git: git_ref,
@@ -696,6 +709,9 @@ pub(crate) fn store_received_chat_baton(
         source_agent_name: shared.source_agent_name,
         source_provider: shared.source_provider,
         source_model: shared.source_model,
+        source_effort: None,
+        source_permission_mode: None,
+        source_read_only: false,
         source_host: None,
         reason: BatonReason::Handoff,
         git: None,
@@ -804,6 +820,9 @@ fn from_shared_baton(
         source_agent_name: shared.source_agent_name,
         source_provider: shared.source_provider,
         source_model: shared.source_model,
+        source_effort: None,
+        source_permission_mode: None,
+        source_read_only: false,
         source_host: None,
         reason: BatonReason::Handoff,
         git,
@@ -1147,6 +1166,46 @@ fn prepare_local_worktree(
     Ok(Some((aw, cwd, note)))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BatonLaunchOptions {
+    model: Option<String>,
+    effort: Option<String>,
+    permission_mode: PermissionMode,
+    read_only: bool,
+}
+
+fn resolve_baton_launch_options(
+    baton: &BatonPacket,
+    params: &ResumeBatonParams,
+    chosen_provider: &str,
+) -> BatonLaunchOptions {
+    let same_provider = chosen_provider.eq_ignore_ascii_case(&baton.source_provider);
+    let model = params
+        .model
+        .clone()
+        .or_else(|| same_provider.then(|| baton.source_model.clone()).flatten());
+    let effort = params
+        .effort
+        .as_deref()
+        .or_else(|| {
+            same_provider
+                .then(|| baton.source_effort.as_deref())
+                .flatten()
+        })
+        .and_then(|effort| crate::agent_accounts::defaults::clean_effort(chosen_provider, effort));
+    let permission_mode = params
+        .permission_mode
+        .or(baton.source_permission_mode)
+        .unwrap_or(PermissionMode::Auto);
+    let read_only = params.read_only.unwrap_or(baton.source_read_only);
+    BatonLaunchOptions {
+        model,
+        effort,
+        permission_mode,
+        read_only,
+    }
+}
+
 async fn start_local_baton(
     core: &Arc<Core>,
     baton: &BatonPacket,
@@ -1182,13 +1241,15 @@ async fn start_local_baton(
         params.profile_id.as_deref(),
         params.model.as_deref(),
     )?;
+    let chosen_provider = crate::server::workspace::LauncherId::parse(&launcher).kind;
+    let options = resolve_baton_launch_options(baton, params, chosen_provider);
 
     let choice = ChatChoice {
         launcher,
         project: project.id.clone(),
-        permission_mode: Some(PermissionMode::Auto),
-        model: params.model.clone(),
-        effort: None,
+        permission_mode: Some(options.permission_mode),
+        model: options.model,
+        effort: options.effort,
         resume_id: None,
         cwd: Some(cwd.clone()),
         title: Some(baton.title.clone()),
@@ -1196,6 +1257,9 @@ async fn start_local_baton(
     };
 
     let (agent_id, _) = launching::start_new(core, None, choice).await?;
+    if options.read_only {
+        super::swarm_safety::mark_read_only(core, &agent_id);
+    }
 
     let (worktree_path, branch) = if let Some(aw) = agent_worktree {
         let wt_path = aw.path.to_string_lossy().into_owned();
@@ -1284,6 +1348,12 @@ pub(crate) struct TakeBatonParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<PermissionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
     #[serde(default = "default_true")]
     pub auto_start: bool,
@@ -1340,6 +1410,9 @@ async fn resume_on_host(
         work: remote_work.clone(),
         provider: params.provider.clone(),
         model: params.model.clone(),
+        effort: params.effort.clone(),
+        permission_mode: params.permission_mode,
+        read_only: params.read_only,
         prompt: params.prompt.clone(),
         auto_start: params.auto_start,
     };
@@ -1390,6 +1463,9 @@ pub(crate) async fn take_baton_here(
         provider: params.provider,
         profile_id: None,
         model: params.model,
+        effort: params.effort,
+        permission_mode: params.permission_mode,
+        read_only: params.read_only,
         model_provider: None,
         host: None,
         fresh_worktree: false,

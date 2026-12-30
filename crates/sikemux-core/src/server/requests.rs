@@ -426,7 +426,15 @@ pub(super) fn admit(core: &Core, client: &ClientConn, rule: &Rule) -> CoreResult
         return Err(access::APP_ONLY.into());
     }
     if rule.signs.is_some() {
-        core.remote().may_sign(&client.peer)?;
+        match &client.peer {
+            Peer::Device { server_id, .. } => {
+                let Some(server) = core.servers().get_str(server_id) else {
+                    return Err(access::UNPAIRED.into());
+                };
+                server.remote.may_sign(&client.peer)?;
+            }
+            _ => core.remote().may_sign(&client.peer)?,
+        }
     }
     Ok(())
 }
@@ -435,7 +443,15 @@ pub(super) fn admit(core: &Core, client: &ClientConn, rule: &Rule) -> CoreResult
 /// that signs for them.
 async fn sign(core: &Core, client: &ClientConn, signs: Option<&str>) -> CoreResult<()> {
     match signs {
-        Some(what) => core.remote().sign(&client.peer, what).await,
+        Some(what) => match &client.peer {
+            Peer::Device { server_id, .. } => {
+                let Some(server) = core.servers().get_str(server_id) else {
+                    return Err(access::UNPAIRED.into());
+                };
+                server.remote.sign(&client.peer, what).await
+            }
+            _ => core.remote().sign(&client.peer, what).await,
+        },
         None => Ok(()),
     }
 }
@@ -1379,19 +1395,20 @@ impl Dispatcher<'_> {
                 self.lanes.enqueue(LaneKey::Remote, permit, async move {
                     let started_at = Instant::now();
                     let peer = client.peer.clone();
-                    let result = blocking(move || {
-                        let result = match &peer {
-                            Peer::Device { id } => {
-                                core.remote().set_notifications(id, key_id, &key, prefs)
+                    let result = blocking(move || match &peer {
+                        Peer::Device { server_id, id } => match core.servers().get_str(server_id) {
+                            Some(server) => {
+                                let res = server.remote.set_notifications(id, key_id, &key, prefs);
+                                if res.is_ok() {
+                                    remote::announce_on(&core, &server);
+                                }
+                                res
                             }
-                            Peer::App | Peer::Local | Peer::Share { .. } => {
-                                Err("only a paired phone can ask for notifications".into())
-                            }
-                        };
-                        if result.is_ok() {
-                            remote::announce(&core);
+                            None => Err(access::UNPAIRED.into()),
+                        },
+                        Peer::App | Peer::Local | Peer::Share { .. } => {
+                            Err("only a paired phone can ask for notifications".into())
                         }
-                        result
                     })
                     .await;
                     client.answer::<ask::SetNotifications>(request_id, result);
@@ -1402,17 +1419,20 @@ impl Dispatcher<'_> {
                 self.lanes.enqueue(LaneKey::Remote, permit, async move {
                     let started_at = Instant::now();
                     let peer = client.peer.clone();
-                    let result = blocking(move || {
-                        let result = match &peer {
-                            Peer::Device { id } => core.remote().clear_notifications(id),
-                            Peer::App | Peer::Local | Peer::Share { .. } => {
-                                Err("only a paired phone has notifications to stop".into())
+                    let result = blocking(move || match &peer {
+                        Peer::Device { server_id, id } => match core.servers().get_str(server_id) {
+                            Some(server) => {
+                                let res = server.remote.clear_notifications(id);
+                                if res.is_ok() {
+                                    remote::announce_on(&core, &server);
+                                }
+                                res
                             }
-                        };
-                        if result.is_ok() {
-                            remote::announce(&core);
+                            None => Err(access::UNPAIRED.into()),
+                        },
+                        Peer::App | Peer::Local | Peer::Share { .. } => {
+                            Err("only a paired phone has notifications to stop".into())
                         }
-                        result
                     })
                     .await;
                     client.answer::<ask::ClearNotifications>(request_id, result);
@@ -1423,7 +1443,11 @@ impl Dispatcher<'_> {
                 self.tasks.spawn(permit, async move {
                     let started_at = Instant::now();
                     let access = match &client.peer {
-                        Peer::Device { id } => core.remote().standing_of(id).map(|it| it.access),
+                        Peer::Device { server_id, id } => core
+                            .servers()
+                            .get_str(server_id)
+                            .and_then(|server| server.remote.standing_of(id))
+                            .map(|it| it.access),
                         _ => None,
                     };
                     let host = blocking(move || {
@@ -1485,10 +1509,16 @@ impl Dispatcher<'_> {
             Request::AnswerPairing(ask::AnswerPairing { id, allow, access }) => {
                 spawn_core(permit, async move {
                     let started_at = Instant::now();
-                    let result = sign(&core, &client, signs)
-                        .await
-                        .and_then(|()| core.remote().answer(&id, allow.then_some(access)))
-                        .map(|()| remote::announce(&core));
+                    let result = sign(&core, &client, signs).await.and_then(|()| {
+                        let server = core
+                            .servers()
+                            .list()
+                            .into_iter()
+                            .find(|s| s.remote.is_pending(&id))
+                            .unwrap_or_else(|| core.servers().primary());
+                        server.remote.answer(&id, allow.then_some(access))?;
+                        Ok(remote::announce_on(&core, &server))
+                    });
                     client.answer::<ask::AnswerPairing>(request_id, result.map(Box::new));
                     log_slow_request(kind, client.id, request_id, received_at, started_at);
                 });
@@ -1505,19 +1535,24 @@ impl Dispatcher<'_> {
                 });
             }
             Request::Unpair => {
-                let Peer::Device { id } = &client.peer else {
+                let Peer::Device { server_id, id } = &client.peer else {
                     client.respond(
                         request_id,
                         Err("only a paired device can unpair itself".into()),
                     );
                     return;
                 };
+                let server_id = server_id.clone();
                 let id = id.clone();
                 spawn_core(permit, async move {
                     let started_at = Instant::now();
                     client.answer::<ask::Unpair>(request_id, Ok(()));
                     client.wait_flushed(SHUTDOWN_FLUSH).await;
-                    if let Err(error) = remote::forget_leaving(&core, &id) {
+                    let result = match core.servers().get_str(&server_id) {
+                        Some(server) => remote::forget_leaving_on(&core, &server, &id),
+                        None => Ok(core.remote().status()),
+                    };
+                    if let Err(error) = result {
                         eprintln!("sikemux core: could not unpair {id}: {error}");
                     }
                     log_slow_request(kind, client.id, request_id, received_at, started_at);

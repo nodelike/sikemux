@@ -772,7 +772,7 @@ impl ServerCore for Core {
     }
 
     fn is_idle(&self) -> bool {
-        !self.remote().is_enabled()
+        !self.servers().list().iter().any(|s| s.remote.is_enabled())
             && self.connections().locked().is_empty()
             && self.running_sessions() == 0
             && self.chats().count() == 0
@@ -781,7 +781,10 @@ impl ServerCore for Core {
     fn permit(&self, peer: &access::Peer, needs: access::Needs) -> CoreResult<()> {
         let standing = match peer {
             access::Peer::App | access::Peer::Local | access::Peer::Share { .. } => None,
-            access::Peer::Device { id } => self.remote().standing_of(id),
+            access::Peer::Device { server_id, id } => self
+                .servers()
+                .get_str(server_id)
+                .and_then(|server| server.remote.standing_of(id)),
         };
         access::permit(peer, standing, needs)
     }
@@ -1038,6 +1041,85 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServerError> {
     run_core(core, listener, lock).await
 }
 
+pub(crate) struct CoreHostApiSigner(pub(crate) std::sync::Weak<Core>);
+
+impl plugins::HostApiSigner for CoreHostApiSigner {
+    fn api_origin(&self) -> Option<String> {
+        let core = self.0.upgrade()?;
+        shares::default_personal_server(&core)
+            .remote
+            .signed_in_api()
+            .map(|url| url.trim_end_matches('/').to_owned())
+    }
+
+    fn sign(&self, method: &str, path: &str, body: &[u8]) -> Result<(String, String), String> {
+        let core = self
+            .0
+            .upgrade()
+            .ok_or_else(|| "Sikemux core is shutting down".to_owned())?;
+        let server = shares::default_personal_server(&core);
+        if server.remote.signed_in_api().is_none() {
+            return Err(
+                "Sign in to your Sikemux account to use this OAuth integration.".to_owned(),
+            );
+        }
+        let (_, authorization, body_sha256) =
+            account::api::sign_host_request_on(&server, method, path, body)
+                .map_err(|error| error.to_string())?;
+        Ok((authorization, body_sha256))
+    }
+
+    fn sign_for_origin(
+        &self,
+        origin: &str,
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Result<(String, String), String> {
+        let core = self
+            .0
+            .upgrade()
+            .ok_or_else(|| "Sikemux core is shutting down".to_owned())?;
+        let requested = origin.trim().trim_end_matches('/');
+        let signed_servers: Vec<Arc<registry::ServerContext>> = core
+            .servers()
+            .list()
+            .into_iter()
+            .filter(|server| server.remote.signed_in_api().is_some())
+            .collect();
+        if signed_servers.is_empty() {
+            return Err(
+                "Sign in to your Sikemux account to use this OAuth integration.".to_owned(),
+            );
+        }
+        let matched = signed_servers.iter().find(|server| {
+            server
+                .remote
+                .signed_in_api()
+                .is_some_and(|api| api.trim_end_matches('/').eq_ignore_ascii_case(requested))
+        });
+        let Some(server) = matched else {
+            let allowed: Vec<String> = signed_servers
+                .iter()
+                .filter_map(|server| {
+                    server
+                        .remote
+                        .signed_in_api()
+                        .map(|api| api.trim_end_matches('/').to_owned())
+                })
+                .collect();
+            return Err(format!(
+                "Refusing to send Sikemux host credentials to OAuth broker origin {requested} (signed in to {})",
+                allowed.join(", ")
+            ));
+        };
+        let (_, authorization, body_sha256) =
+            account::api::sign_host_request_on(server, method, path, body)
+                .map_err(|error| error.to_string())?;
+        Ok((authorization, body_sha256))
+    }
+}
+
 pub(crate) async fn start_tools(core: &Arc<Core>) -> Option<tools::ToolEndpoint> {
     let path = core.config().cli_endpoint.clone()?;
     tools::ToolEndpoint::start(core.clone(), path)
@@ -1072,31 +1154,6 @@ pub(crate) async fn run_core(
         core.remote().core_id(),
     );
     if let Some(plugins::Provided(plugins)) = config.plugins {
-        struct CoreHostApiSigner(std::sync::Weak<Core>);
-        impl plugins::HostApiSigner for CoreHostApiSigner {
-            fn api_origin(&self) -> Option<String> {
-                self.0
-                    .upgrade()?
-                    .remote()
-                    .signed_in_api()
-                    .map(|url| url.trim_end_matches('/').to_owned())
-            }
-            fn sign(
-                &self,
-                method: &str,
-                path: &str,
-                body: &[u8],
-            ) -> Result<(String, String), String> {
-                let core = self
-                    .0
-                    .upgrade()
-                    .ok_or_else(|| "Sikemux core is shutting down".to_owned())?;
-                let (_, authorization, body_sha256) =
-                    account::api::sign_host_request(&core, method, path, body)
-                        .map_err(|error| error.to_string())?;
-                Ok((authorization, body_sha256))
-            }
-        }
         plugins.set_host_api_signer(Arc::new(CoreHostApiSigner(Arc::downgrade(&core))));
         vault::start(&core);
     }

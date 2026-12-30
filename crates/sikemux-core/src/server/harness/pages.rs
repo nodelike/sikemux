@@ -97,7 +97,11 @@ fn known_local_artifact(core: &Core, id: &str) -> bool {
 /// Downgrades any `sikemux://artifact/...` link in `text` whose id is malformed (or missing
 /// locally when no linked hosts are configured) so mangled worker links never propagate to leads.
 pub(crate) fn sanitize_report_artifact_links(core: &Core, text: &str) -> String {
-    let has_linked_hosts = !core.remote().links().is_empty();
+    let has_linked_hosts = core
+        .servers()
+        .list()
+        .into_iter()
+        .any(|server| !server.remote.links().is_empty());
     sikemux_markdown::downgrade_artifact_links(text, |url| {
         let id = url
             .strip_prefix(sikemux_view::chat::ARTIFACT_URI)
@@ -1236,7 +1240,7 @@ pub(crate) async fn show_page(
         .map(|(shared, provenance, staleness)| {
             let share = shared.map(|(link, problem)| {
                 let anyone = link.access_level.as_deref().unwrap_or("public") == "public";
-                let url = share_url_for_recorded_server(
+                let resolved_url = try_share_url_for_recorded_server(
                     core,
                     link.server_id.as_deref(),
                     link.app_origin.as_deref(),
@@ -1248,11 +1252,17 @@ pub(crate) async fn show_page(
                             (!project.is_empty()).then_some(project.as_str()),
                             asker.as_deref(),
                         )
-                        .unwrap_or_else(|_| core.servers().primary())
                     },
                 );
+                let problem = if resolved_url.is_none() {
+                    problem.or_else(|| {
+                        Some("the server holding this shared link is not connected".to_owned())
+                    })
+                } else {
+                    problem
+                };
                 PageShare {
-                    url,
+                    url: resolved_url.unwrap_or_default(),
                     expires_at: 0,
                     anyone,
                     problem,
@@ -1403,7 +1413,13 @@ pub(crate) async fn list_pages(
             })
             .await
             .map_err(|error| error.to_string())??;
-        if needs_remote_share && !core.remote().links().is_empty() {
+        if needs_remote_share
+            && core
+                .servers()
+                .list()
+                .into_iter()
+                .any(|server| !server.remote.links().is_empty())
+        {
             if let Some(link) = crate::server::hosts::pages::find_share_elsewhere(
                 core,
                 crate::server::hosts::pages::FindPageShareParams {
@@ -1429,7 +1445,7 @@ pub(crate) async fn list_pages(
                 })
                 .await;
                 let anyone = link.access_level.as_deref().unwrap_or("public") == "public";
-                let url = share_url_for_recorded_server(
+                let resolved_url = try_share_url_for_recorded_server(
                     core,
                     link.server_id.as_deref(),
                     link.app_origin.as_deref(),
@@ -1441,14 +1457,15 @@ pub(crate) async fn list_pages(
                             lookup_project.as_deref(),
                             lookup_agent.as_deref(),
                         )
-                        .unwrap_or_else(|_| core.servers().primary())
                     },
                 );
                 let shared = PageShare {
-                    url,
+                    problem: resolved_url
+                        .is_none()
+                        .then(|| "the server holding this shared link is not connected".to_owned()),
+                    url: resolved_url.unwrap_or_default(),
                     expires_at: 0,
                     anyone,
-                    problem: None,
                     access_level: link.access_level,
                     org_id: link.org_id,
                     project_id: link.project_id,
@@ -2452,9 +2469,36 @@ fn collect_listed_share_ids(pages: &[ListedPage]) -> Vec<String> {
         .collect()
 }
 
+/// Formats a share URL strictly using the share's recorded server/origin or `fallback_server`,
+/// returning `None` when the owning server is disconnected (never silently falling back to Cloud).
+pub(crate) fn try_share_url_for_recorded_server(
+    core: &Core,
+    server_id: Option<&str>,
+    app_origin: Option<&str>,
+    id: &str,
+    key: &str,
+    fallback_server: impl FnOnce() -> CoreResult<Arc<crate::server::registry::ServerContext>>,
+) -> Option<String> {
+    if let Some(sid) = server_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(server) = core.servers().get_str(sid) {
+            return Some(crate::server::share::page::url_on(&server, id, key));
+        }
+        if let Some(url) = app_origin.and_then(|origin| format_page_url(origin, id, key)) {
+            return Some(url);
+        }
+        return None;
+    }
+    if let Some(url) = app_origin.and_then(|origin| format_page_url(origin, id, key)) {
+        return Some(url);
+    }
+    let server = fallback_server().ok()?;
+    Some(crate::server::share::page::url_on(&server, id, key))
+}
+
 /// Formats a share URL using the share's recorded server first (resolving `server_id` from the
 /// registry to pick up any updated `app_origin`, else keeping the stored `app_origin`), and only
 /// consulting `fallback_server` for legacy rows without recorded server metadata.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn share_url_for_recorded_server(
     core: &Core,
     server_id: Option<&str>,
@@ -2558,17 +2602,18 @@ fn rebind_listed_page_share_url_with(
             (!page.project.is_empty()).then_some(page.project.as_str()),
             (!page.agent_id.is_empty()).then_some(page.agent_id.as_str()),
         )
-        .unwrap_or_else(|_| core.servers().primary())
     };
     if let Some((server_id, app_origin)) = share_servers.get(id) {
-        shared.url = share_url_for_recorded_server(
+        if let Some(url) = try_share_url_for_recorded_server(
             core,
             server_id.as_deref(),
             app_origin.as_deref(),
             id,
             key,
             fallback,
-        );
+        ) {
+            shared.url = url;
+        }
         return;
     }
     // Remote-only page from a linked host: preserve a validated non-default origin the remote host
@@ -2580,8 +2625,9 @@ fn rebind_listed_page_share_url_with(
             return;
         }
     }
-    let server = fallback();
-    shared.url = crate::server::share::page::url_on(&server, id, key);
+    if let Ok(server) = fallback() {
+        shared.url = crate::server::share::page::url_on(&server, id, key);
+    }
 }
 
 /// Rewrites a listed page's `shared.url` using its recorded server first, falling back to its
@@ -3262,7 +3308,12 @@ pub(crate) async fn serve_uploads(core: Arc<Core>, data_dir: PathBuf) {
 
 async fn serve_uploads_with(core: Arc<Core>, data_dir: PathBuf, backoff: Backoff) {
     let wake = core.harness().page_shares.wake.clone();
-    if core.remote().signed_in_api().is_some() {
+    if core
+        .servers()
+        .list()
+        .into_iter()
+        .any(|server| server.remote.signed_in_api().is_some())
+    {
         core.harness()
             .page_shares
             .signed_in_again

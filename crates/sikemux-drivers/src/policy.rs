@@ -172,7 +172,8 @@ impl InsightSharingLevel {
 }
 
 /// Integrity or freshness failure detected while verifying a cached or synced org policy.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PolicyIntegrityFailure {
     /// Signature verification failed, a required signature was missing, a rollback was detected,
     /// or the local policy cache was corrupt. Always clamps fail-closed.
@@ -234,7 +235,8 @@ impl A2ATrustCeiling {
 }
 
 /// Active org autonomy policy evaluated by the desktop client.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct OrgAutonomyPolicy {
     pub yolo_mode: YoloMode,
     pub enforce_fail_closed: bool,
@@ -400,6 +402,126 @@ impl OrgAutonomyPolicy {
     pub fn effective_a2a_max_turns(&self, default_cap: u8) -> u8 {
         self.a2a_max_turns
             .map_or(default_cap, |limit| limit.clamp(1, default_cap))
+    }
+
+    /// Combines two org policies by keeping the stricter constraint on every field so a
+    /// wire-propagated policy can tighten enforcement on remote checkouts without ever
+    /// weakening a locally verified policy.
+    pub fn strictest(&self, other: &Self) -> Self {
+        let yolo_mode = match (self.yolo_mode, other.yolo_mode) {
+            (YoloMode::Disabled, _) | (_, YoloMode::Disabled) => YoloMode::Disabled,
+            (YoloMode::InternalOnly, _) | (_, YoloMode::InternalOnly) => YoloMode::InternalOnly,
+            (YoloMode::Allowed, YoloMode::Allowed) => YoloMode::Allowed,
+        };
+        let max_autonomous_shell_risk = match (
+            self.max_autonomous_shell_risk,
+            other.max_autonomous_shell_risk,
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        let allowed_cli_providers = match (
+            self.allowed_cli_providers.as_ref(),
+            other.allowed_cli_providers.as_ref(),
+        ) {
+            (None, None) => None,
+            (Some(a), None) => Some(a.clone()),
+            (None, Some(b)) => Some(b.clone()),
+            (Some(a), Some(b)) => Some(
+                a.iter()
+                    .filter(|cand| b.iter().any(|item| item.eq_ignore_ascii_case(cand)))
+                    .cloned()
+                    .collect(),
+            ),
+        };
+        let auto_mode_policy = match (self.auto_mode_policy, other.auto_mode_policy) {
+            (AutoModePolicy::Disabled, _) | (_, AutoModePolicy::Disabled) => {
+                AutoModePolicy::Disabled
+            }
+            (AutoModePolicy::Required, _) | (_, AutoModePolicy::Required) => {
+                AutoModePolicy::Required
+            }
+            (AutoModePolicy::OrgDefault, AutoModePolicy::OrgDefault) => AutoModePolicy::OrgDefault,
+        };
+        let (egress_mode, allowed_egress_domains) = match (self.egress_mode, other.egress_mode) {
+            (EgressMode::Offline, _) | (_, EgressMode::Offline) => {
+                (EgressMode::Offline, Vec::new())
+            }
+            (EgressMode::AllowlistOnly, EgressMode::AllowlistOnly) => (
+                EgressMode::AllowlistOnly,
+                self.allowed_egress_domains
+                    .iter()
+                    .filter(|domain| {
+                        other
+                            .allowed_egress_domains
+                            .iter()
+                            .any(|item| item.eq_ignore_ascii_case(domain))
+                    })
+                    .cloned()
+                    .collect(),
+            ),
+            (EgressMode::AllowlistOnly, EgressMode::Standard) => (
+                EgressMode::AllowlistOnly,
+                self.allowed_egress_domains.clone(),
+            ),
+            (EgressMode::Standard, EgressMode::AllowlistOnly) => (
+                EgressMode::AllowlistOnly,
+                other.allowed_egress_domains.clone(),
+            ),
+            (EgressMode::Standard, EgressMode::Standard) => (EgressMode::Standard, Vec::new()),
+        };
+        let insight_sharing_level = match (self.insight_sharing_level, other.insight_sharing_level)
+        {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        let integrity_failure = match (&self.integrity_failure, &other.integrity_failure) {
+            (Some(a @ PolicyIntegrityFailure::Tampered { .. }), _) => Some(a.clone()),
+            (_, Some(b @ PolicyIntegrityFailure::Tampered { .. })) => Some(b.clone()),
+            (Some(a), _) => Some(a.clone()),
+            (None, Some(b)) => Some(b.clone()),
+            (None, None) => None,
+        };
+        let a2a_max_trust = match (self.a2a_max_trust, other.a2a_max_trust) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        let min_opt_u32 = |a: Option<u32>, b: Option<u32>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        };
+        let min_opt_u8 = |a: Option<u8>, b: Option<u8>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        };
+
+        Self {
+            yolo_mode,
+            enforce_fail_closed: self.enforce_fail_closed || other.enforce_fail_closed,
+            org_name: self.org_name.clone().or_else(|| other.org_name.clone()),
+            policy_reachable: self.policy_reachable && other.policy_reachable,
+            max_autonomous_shell_risk,
+            allowed_cli_providers,
+            auto_mode_policy,
+            egress_mode,
+            allowed_egress_domains,
+            insight_sharing_level,
+            policy_version: self.policy_version.or(other.policy_version),
+            integrity_failure,
+            a2a_enabled: self.a2a_enabled && other.a2a_enabled,
+            a2a_max_trust,
+            a2a_max_wakes_per_hour: min_opt_u32(
+                self.a2a_max_wakes_per_hour,
+                other.a2a_max_wakes_per_hour,
+            ),
+            a2a_max_hops: min_opt_u8(self.a2a_max_hops, other.a2a_max_hops),
+            a2a_max_turns: min_opt_u8(self.a2a_max_turns, other.a2a_max_turns),
+        }
     }
 }
 

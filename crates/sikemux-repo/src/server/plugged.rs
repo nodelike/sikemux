@@ -68,6 +68,29 @@ pub trait HostApiSigner: Send + Sync {
     fn api_origin(&self) -> Option<String>;
     /// Signs `(method, path_and_query, body)` and returns `(authorization_header, body_sha256_hex)`.
     fn sign(&self, method: &str, path: &str, body: &[u8]) -> Result<(String, String), String>;
+    /// Signs `(method, path_and_query, body)` specifically for `origin`, using the connected
+    /// server matching `origin`. Never silently falls back to a different server's credentials.
+    fn sign_for_origin(
+        &self,
+        origin: &str,
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Result<(String, String), String> {
+        let Some(signed_origin) = self.api_origin() else {
+            return Err(
+                "Sign in to your Sikemux account to use this OAuth integration.".to_owned(),
+            );
+        };
+        let requested = origin.trim_end_matches('/');
+        let signed = signed_origin.trim_end_matches('/');
+        if requested != signed {
+            return Err(format!(
+                "Refusing to send Sikemux host credentials to OAuth broker origin {requested} (signed in to {signed})"
+            ));
+        }
+        self.sign(method, path, body)
+    }
 }
 
 pub trait Plugins: Send + Sync {

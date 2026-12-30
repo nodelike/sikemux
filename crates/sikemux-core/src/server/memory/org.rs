@@ -486,10 +486,11 @@ pub(super) async fn serve(core: Arc<Core>) {
 }
 
 async fn sync(core: &Arc<Core>) {
-    if !core.remote().loaded() {
+    let servers = core.servers().list();
+    if !servers.iter().any(|server| server.remote.loaded()) {
         return;
     }
-    let signed_in = core.remote().owner().is_some();
+    let signed_in = servers.iter().any(|server| server.remote.owner().is_some());
     let sharing = match signed_in {
         true => sharing(core).await,
         false => Some(Sharing::default()),

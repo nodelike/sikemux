@@ -750,12 +750,32 @@ impl Remote {
         })
     }
 
-    /// Whether `peer` may sign for the person.
+    /// Whether `peer` may sign for the person on this server.
     pub fn may_sign(&self, peer: &Peer) -> CoreResult<()> {
-        let standing = peer.device_id().and_then(|id| self.standing_of(&id));
+        let standing = match peer {
+            Peer::Device { server_id, id } => {
+                let own_server = self.inner.locked().server_id.clone();
+                if server_id != own_server.as_str() {
+                    None
+                } else {
+                    self.standing_of(id)
+                }
+            }
+            Peer::App | Peer::Local | Peer::Share { .. } => None,
+        };
         super::access::may_sign(peer, standing)
     }
 
+    pub fn has_pending(&self, mut predicate: impl FnMut(&PendingDevice) -> bool) -> bool {
+        self.inner
+            .locked()
+            .pending
+            .iter()
+            .any(|pending| predicate(&pending.device))
+    }
+}
+
+impl Remote {
     /// `peer` signs for the person in `what`, the core's own words for the request. A core
     /// at High, as the Windows service starts it, takes this computer's word only from a window
     /// of its own, which the person's other programs cannot press.

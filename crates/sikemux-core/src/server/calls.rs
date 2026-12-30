@@ -1705,9 +1705,7 @@ mod tests {
 
     #[test]
     fn remote_harness_install_and_sign_in_are_strictly_owner_only() {
-        let peer = Peer::Device {
-            id: "teammate-or-device".into(),
-        };
+        let peer = Peer::device("cloud", "teammate-or-device");
         let non_owner_full = Some(Standing {
             access: DeviceAccess::Full,
             owners: false,
@@ -1767,9 +1765,7 @@ mod tests {
             paired: true,
             app_signed: true,
         };
-        let unpaired = Peer::Device {
-            id: "unpaired".into(),
-        };
+        let unpaired = Peer::device("cloud", "unpaired");
         for method in ["hosts", "themes"] {
             let entry = row(method);
             let rule = crate::server::access::Rule::new(entry.needs, entry.program, entry.signs);
@@ -1814,9 +1810,7 @@ mod tests {
             paired: true,
             app_signed: true,
         };
-        let peer = Peer::Device {
-            id: "device-a".into(),
-        };
+        let peer = Peer::device("cloud", "device-a");
         let non_owner_full = Some(Standing {
             access: DeviceAccess::Full,
             owners: false,
@@ -1887,9 +1881,7 @@ mod tests {
             paired: true,
             app_signed: true,
         };
-        let peer = Peer::Device {
-            id: "device-a".into(),
-        };
+        let peer = Peer::device("cloud", "device-a");
         let non_owner_full = Some(Standing {
             access: DeviceAccess::Full,
             owners: false,

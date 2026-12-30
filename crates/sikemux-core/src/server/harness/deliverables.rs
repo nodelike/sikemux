@@ -20,7 +20,7 @@ use sikemux_view::chat::{
 use super::page_index::{self, StoredDeliverableShare};
 use super::pages::{
     resolve_server_for_existing_share, server_for_page_context, server_for_recorded_share,
-    share_page, share_url_for_recorded_server, stop_page_share, stop_page_share_by_id,
+    share_page, stop_page_share, stop_page_share_by_id, try_share_url_for_recorded_server,
 };
 use crate::server::changed::{ChangedCore, Topic, What};
 use crate::server::connection::blocking;
@@ -119,8 +119,19 @@ fn server_for_deliverable(
     path: Option<&str>,
     items: &[ShareSource],
     page_contexts: &HashMap<String, (String, String)>,
+    explicit_org_id: Option<&str>,
 ) -> CoreResult<Arc<ServerContext>> {
     let mut chosen: Option<Arc<ServerContext>> = None;
+    if let Some(org) = explicit_org_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let (server, _) = core
+            .servers()
+            .for_org_str(org)
+            .ok_or_else(|| CoreError::from("no connected server owns that organization"))?;
+        record_deliverable_server(&mut chosen, server)?;
+    }
     let consider_path = |chosen: &mut Option<Arc<ServerContext>>, raw: &str| -> CoreResult<()> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -157,7 +168,7 @@ fn server_for_deliverable(
             }
         }
     }
-    Ok(chosen.unwrap_or_else(|| core.servers().primary()))
+    Ok(chosen.unwrap_or_else(|| crate::server::shares::default_personal_server(core)))
 }
 
 fn deliverable_share_access(
@@ -311,10 +322,22 @@ fn server_for_stored_deliverable(
     core: &Core,
     stored: &StoredDeliverableShare,
     page_contexts: &HashMap<String, (String, String)>,
-) -> Arc<ServerContext> {
+) -> CoreResult<Arc<ServerContext>> {
     let sources = sources_from_stored(stored);
-    server_for_deliverable(core, None, &sources, page_contexts)
-        .unwrap_or_else(|_| core.servers().primary())
+    server_for_recorded_share(
+        core,
+        stored.server_id.as_deref(),
+        stored.app_origin.as_deref(),
+        || {
+            server_for_deliverable(
+                core,
+                None,
+                &sources,
+                page_contexts,
+                stored.org_id.as_deref(),
+            )
+        },
+    )
 }
 
 fn deliverable_has_boundary(
@@ -486,24 +509,33 @@ fn target_key_for(sources: &[ShareSource]) -> Result<String, String> {
 fn stored_to_view(
     core: &Core,
     stored: &StoredDeliverableShare,
-    fallback_server: impl FnOnce() -> Arc<ServerContext>,
+    fallback_server: impl FnOnce() -> CoreResult<Arc<ServerContext>>,
 ) -> DeliverableShare {
+    let resolved_url = try_share_url_for_recorded_server(
+        core,
+        stored.server_id.as_deref(),
+        stored.app_origin.as_deref(),
+        &stored.share_id,
+        &stored.key,
+        fallback_server,
+    );
+    let problem = if resolved_url.is_none() {
+        stored
+            .problem
+            .clone()
+            .or_else(|| Some("the server holding this shared link is not connected".to_owned()))
+    } else {
+        stored.problem.clone()
+    };
     DeliverableShare {
         share_id: stored.share_id.clone(),
-        url: share_url_for_recorded_server(
-            core,
-            stored.server_id.as_deref(),
-            stored.app_origin.as_deref(),
-            &stored.share_id,
-            &stored.key,
-            fallback_server,
-        ),
+        url: resolved_url.unwrap_or_default(),
         title: stored.title.clone(),
         kind: stored.kind.clone(),
         item_count: stored.item_count,
         created_at: stored.created_at,
         updated_at: stored.updated_at,
-        problem: stored.problem.clone(),
+        problem,
         access_level: stored.access_level.clone(),
         org_id: stored.org_id.clone(),
         project_id: stored.project_id.clone(),
@@ -590,7 +622,7 @@ fn page_link_to_deliverable_share(
     link: &page_index::Link,
     title: &str,
 ) -> DeliverableShare {
-    let url = share_url_for_recorded_server(
+    let resolved_url = try_share_url_for_recorded_server(
         core,
         link.server_id.as_deref(),
         link.app_origin.as_deref(),
@@ -606,18 +638,19 @@ fn page_link_to_deliverable_share(
                     .map(|(agent, _)| agent.as_str())
                     .filter(|a| !a.is_empty()),
             )
-            .unwrap_or_else(|_| core.servers().primary())
         },
     );
     DeliverableShare {
         share_id: link.id.clone(),
-        url,
+        problem: resolved_url
+            .is_none()
+            .then(|| "the server holding this shared link is not connected".to_owned()),
+        url: resolved_url.unwrap_or_default(),
         title: title.to_owned(),
         kind: "Artifact".to_owned(),
         item_count: 1,
         created_at: 0,
         updated_at: 0,
-        problem: None,
         access_level: link.access_level.clone(),
         org_id: link.org_id.clone(),
         project_id: link.project_id.clone(),
@@ -712,9 +745,14 @@ pub(crate) async fn deliverable_info(
     for (path_str, mut item, stored_share) in raw_files {
         if let Some(stored) = stored_share {
             item.shared = Some(stored_to_view(core, &stored, || {
-                server_for_deliverable(core, Some(&path_str), &[], &page_contexts).unwrap_or_else(
-                    |_| server_for_stored_deliverable(core, &stored, &page_contexts),
+                server_for_deliverable(
+                    core,
+                    Some(&path_str),
+                    &[],
+                    &page_contexts,
+                    stored.org_id.as_deref(),
                 )
+                .or_else(|_| server_for_stored_deliverable(core, &stored, &page_contexts))
             }));
         }
         items.push(item);
@@ -1283,8 +1321,18 @@ pub(crate) async fn share_deliverable(
         }
     };
 
-    let target_server = server_for_deliverable(core, None, &params.items, &bundle.page_contexts)?;
-    let has_boundary = deliverable_has_boundary(core, &params.items, &bundle.page_contexts);
+    let target_server = server_for_deliverable(
+        core,
+        None,
+        &params.items,
+        &bundle.page_contexts,
+        params.org_id.as_deref(),
+    )?;
+    let has_boundary = deliverable_has_boundary(core, &params.items, &bundle.page_contexts)
+        || params
+            .org_id
+            .as_deref()
+            .is_some_and(|org| !org.trim().is_empty());
     let server = if was_existing {
         resolve_server_for_existing_share(
             core,
@@ -1535,7 +1583,7 @@ pub(crate) async fn stop_deliverable_share(
         core,
         stored_server_id.as_deref(),
         stored_app_origin.as_deref(),
-        || server_for_deliverable(core, params.path.as_deref(), sources, &page_contexts),
+        || server_for_deliverable(core, params.path.as_deref(), sources, &page_contexts, None),
     )?;
     crate::server::share::page::delete_on(&server, &share_id).await?;
     let index_del = core.harness().page_index.clone();

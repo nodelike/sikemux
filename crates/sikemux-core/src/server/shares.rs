@@ -468,8 +468,105 @@ pub(crate) fn project_org(core: &Core, path: &Path) -> Option<String> {
     space_home_org(core, &candidate)
 }
 
-/// Resolves the connected server owning `folder`'s org boundary, or the primary server for personal
-/// projects.
+/// Returns the connected server to use for personal (non-org-bounded) operations:
+/// Cloud (`primary()`) when signed in, otherwise the sole signed-in server (supporting EE-only
+/// accounts without Cloud sign-in), falling back to `primary()` when signed out everywhere.
+pub(crate) fn default_personal_server(core: &Core) -> Arc<crate::server::registry::ServerContext> {
+    let primary = core.servers().primary();
+    if primary.remote.signed_in_api().is_some() || primary.remote.owner().is_some() {
+        return primary;
+    }
+    let mut signed_in = core
+        .servers()
+        .list()
+        .into_iter()
+        .filter(|s| s.remote.signed_in_api().is_some() || s.remote.owner().is_some());
+    if let Some(only) = signed_in.next() {
+        if signed_in.next().is_none() {
+            return only;
+        }
+    }
+    primary
+}
+
+/// Strictly resolves the connected server owning `scope_id` (`org:<org>`, `project:<org>:<id>`,
+/// `space:<id>`, or `personal:<owner>`). Returns `None` rather than silently falling back to
+/// Cloud `primary()` when the owning server is absent or disconnected.
+pub(crate) fn server_for_scope(
+    core: &Core,
+    scope_id: &str,
+) -> Option<Arc<crate::server::registry::ServerContext>> {
+    let scope_id = scope_id.trim();
+    if scope_id.is_empty() {
+        return None;
+    }
+    if let Some(rest) = scope_id.strip_prefix("project:") {
+        let (org_ref, project_id) = rest.rsplit_once(':')?;
+        if org_ref.is_empty() || project_id.is_empty() {
+            return None;
+        }
+        return core
+            .servers()
+            .for_org_str(org_ref)
+            .map(|(server, _)| server);
+    }
+    if let Some(org_ref) = scope_id.strip_prefix("org:") {
+        if org_ref.is_empty() {
+            return None;
+        }
+        return core
+            .servers()
+            .for_org_str(org_ref)
+            .map(|(server, _)| server);
+    }
+    if let Some(space_id) = scope_id.strip_prefix("space:") {
+        if space_id.is_empty() {
+            return None;
+        }
+        if let Some(space) = core
+            .workspaces()
+            .spaces()
+            .into_iter()
+            .find(|space| space.id == space_id)
+        {
+            if let Some(org) = space
+                .org_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|org| !org.is_empty())
+            {
+                return core.servers().for_org_str(org).map(|(server, _)| server);
+            }
+            let server = default_personal_server(core);
+            return (server.remote.signed_in_api().is_some() || server.remote.owner().is_some())
+                .then_some(server);
+        }
+        return None;
+    }
+    if let Some(owner) = scope_id.strip_prefix("personal:") {
+        if owner.is_empty() || owner == "local" {
+            return None;
+        }
+        return core
+            .servers()
+            .list()
+            .into_iter()
+            .find(|server| server.remote.owner().as_deref() == Some(owner));
+    }
+    None
+}
+
+/// True iff `scope_id` strictly belongs to `server` (never leaking EE scopes to Cloud or vice versa).
+pub(crate) fn scope_belongs_to_server(
+    core: &Core,
+    scope_id: &str,
+    server: &crate::server::registry::ServerContext,
+) -> bool {
+    server_for_scope(core, scope_id).is_some_and(|owner| owner.server_id == server.server_id)
+}
+
+/// Resolves the connected server owning `folder`'s org boundary, or the default personal server
+/// for personal projects. Fails closed when an org boundary has no connected server.
 pub(crate) fn server_for_project(
     core: &Core,
     folder: &Path,
@@ -491,13 +588,13 @@ pub(crate) fn server_for_project(
             .ok_or_else(|| {
                 crate::server::CoreError::from("no connected server owns that organization")
             }),
-        None => Ok(core.servers().primary()),
+        None => Ok(default_personal_server(core)),
     }
 }
 
 /// Resolves the connected server owning the caller's isolation boundary Org ID (across Space
-/// Chief, open or closed agent's project/space/cwd, and project folder), or the primary server
-/// outside any org boundary. Fails closed when an org boundary has no connected server.
+/// Chief, open or closed agent's project/space/cwd, and project folder), or the default personal
+/// server outside any org boundary. Fails closed when an org boundary has no connected server.
 pub(crate) fn server_for_caller(
     core: &Core,
     agent_id: Option<&str>,
@@ -511,7 +608,7 @@ pub(crate) fn server_for_caller(
             .ok_or_else(|| {
                 crate::server::CoreError::from("no connected server owns that organization")
             }),
-        None => Ok(core.servers().primary()),
+        None => Ok(default_personal_server(core)),
     }
 }
 

@@ -524,9 +524,10 @@ impl DeviceViewCore for Core {
 
     fn client_wants_load(&self, client: &ClientConn) -> bool {
         match &client.peer {
-            access::Peer::Device { id } => !self
-                .remote()
-                .device_platform(id)
+            access::Peer::Device { server_id, id } => !self
+                .servers()
+                .get_str(server_id)
+                .and_then(|server| server.remote.device_platform(id))
                 .is_some_and(|platform| matches!(platform.as_str(), "ios" | "android")),
             peer => !matches!(peer, access::Peer::Share { .. }),
         }

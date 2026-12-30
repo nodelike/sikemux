@@ -131,7 +131,7 @@ pub(super) async fn pulled(
     method: &str,
     params: Value,
 ) -> Result<PulledFile, Refusal> {
-    if core.remote().link(host).is_none() {
+    if super::server_for_link(core, host).is_none() {
         return Err(Refusal::not_linked(not_linked(core, host).to_string()));
     }
     match method {
@@ -156,7 +156,7 @@ pub(super) async fn answer(
     body: Option<Received>,
     call: Option<String>,
 ) -> Result<Value, Refusal> {
-    if core.remote().link(host).is_none() {
+    if super::server_for_link(core, host).is_none() {
         return Err(Refusal::not_linked(not_linked(core, host).to_string()));
     }
     if method == Receipt::METHOD {

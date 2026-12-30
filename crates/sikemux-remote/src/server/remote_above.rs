@@ -67,8 +67,9 @@ pub struct RemoteAbove {
     pub hosts_wake: fn(&Core),
     /// The hosts of the account are linked again.
     pub hosts_relink: fn(&Core),
-    /// A linked host connected: its link is served until it ends.
-    pub serve_link: fn(Arc<Core>, Connection) -> Serving,
+    /// A linked host connected on `server`: its link is served until it ends.
+    pub serve_link:
+        fn(Arc<Core>, Arc<crate::server::registry::ServerContext>, Connection) -> Serving,
     /// Answers a teammate's host reading a project shared with their org on the receiving server.
     pub serve_peer: fn(Arc<Core>, crate::accounts::ServerId, Connection) -> Serving,
     /// What this host draws behind its panes, for a browser on the account.

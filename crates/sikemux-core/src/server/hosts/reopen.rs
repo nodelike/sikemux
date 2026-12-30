@@ -22,7 +22,7 @@ use super::super::Core;
 use super::calls::{self as asks, params_of, HostAsk};
 use super::route::pin;
 use super::spawn::{self as remote, LeadParams, MAX_PROMPT_BYTES, SPAWN_WAIT};
-use super::team::{Foreign, Tree};
+use super::team::{Foreign, RemoteOrgPolicy, Tree, WorkerSpec};
 use super::{call, find, name_of, Failed};
 
 /// The closed worker of `lead` called `wanted`, by name or agent id, that ran on a linked host.
@@ -65,7 +65,28 @@ pub(crate) async fn reopen(
             .await
             .map_err(|error| error.to_string())?
     };
-    let wanted_mode = core.workspaces().worker_permission_mode(&lead, &closed.cli);
+    let wanted_mode = closed
+        .permission_mode
+        .unwrap_or_else(|| core.workspaces().worker_permission_mode(&lead, &closed.cli));
+    let prev_spec = core.hosts().team.worker_spec(&closed.agent_id);
+    let requested_model = request
+        .params
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let requested_effort = request
+        .params
+        .get("effort")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let requested_read_only = request.params.get("readOnly").and_then(Value::as_bool);
+    let model = requested_model.or_else(|| prev_spec.as_ref().and_then(|s| s.model.clone()));
+    let effort = requested_effort.or_else(|| prev_spec.as_ref().and_then(|s| s.effort.clone()));
+    let read_only = requested_read_only.or_else(|| prev_spec.as_ref().map(|s| s.read_only));
     let target_project = (!closed.project.is_empty())
         .then_some(closed.project.as_str())
         .or((!request.project.is_empty()).then_some(request.project.as_str()));
@@ -75,12 +96,26 @@ pub(crate) async fn reopen(
         &lead_cwd,
     )
     .await;
+    let (org_id, org_policy) =
+        crate::server::yolo_policy::resolve_org_and_policy_for_project_or_cwd(
+            core,
+            target_project,
+            &lead_cwd,
+        );
     let (clamped_mode, _) = crate::server::yolo_policy::enforce_launch_for_project(
         core,
         target_project,
         &lead_cwd,
         wanted_mode,
         &closed.cli,
+    );
+    core.hosts().team.set_worker_spec(
+        &closed.agent_id,
+        WorkerSpec {
+            model: model.clone(),
+            effort: effort.clone(),
+            read_only: read_only.unwrap_or(false),
+        },
     );
     let named = core.names().adopt(
         Adopted {
@@ -139,6 +174,11 @@ pub(crate) async fn reopen(
         dynamic_tail: None,
         research_delta,
         lead_lineage,
+        model,
+        effort,
+        read_only,
+        org_id,
+        org_policy,
     });
     let handle = |name: &str| crate::server::names::at_name(name);
     match call(
@@ -206,6 +246,16 @@ pub(super) struct ReopenParams {
     research_delta: Option<remote::ResearchDeltaCatchup>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     lead_lineage: Vec<crate::server::names::LineageEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    read_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    org_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    org_policy: Option<sikemux_drivers::policy::OrgAutonomyPolicy>,
 }
 
 /// A linked host asks this one to take up again the session of a worker of its agent that
@@ -254,7 +304,12 @@ pub(super) async fn reopen_here(
     }
     remote::take_lead(core, host, &params.lead, &project);
     remote::apply_lead_lineage(core, &params.lead.agent_id, params.lead_lineage.clone());
-    if core.hosts().team.tree(&params.agent_id).is_none() {
+    let existing_tree = core.hosts().team.tree(&params.agent_id);
+    let read_only = params
+        .read_only
+        .or_else(|| existing_tree.as_ref().map(|tree| tree.read_only))
+        .unwrap_or(false);
+    if existing_tree.is_none() {
         if let Some(wt) = resumed.worktree {
             core.hosts().team.add_tree(Tree {
                 agent_id: params.agent_id.clone(),
@@ -269,9 +324,19 @@ pub(super) async fn reopen_here(
                 base_manifest: None,
                 remote_only: false,
                 repo_alias: None,
-                read_only: false,
+                read_only,
             });
         }
+    }
+    if params.org_id.is_some() || params.org_policy.is_some() {
+        core.hosts().team.set_remote_org_policy(
+            &params.agent_id,
+            RemoteOrgPolicy {
+                org_id: params.org_id.clone(),
+                policy: params.org_policy.clone(),
+                cwd: resumed.cwd.clone(),
+            },
+        );
     }
     let _ = core
         .hosts()
@@ -279,11 +344,24 @@ pub(super) async fn reopen_here(
         .take(host, |post| post.key.as_deref() == Some("team"));
     let lead = &params.lead;
     let session = saved.session_id.clone();
-    let profile = core
-        .workspaces()
-        .closed_agent(&params.agent_id)
-        .and_then(|was| was.profile_id)
+    let was = core.workspaces().closed_agent(&params.agent_id);
+    let profile = was
+        .as_ref()
+        .and_then(|was| was.profile_id.clone())
         .or_else(|| ran.profile.clone());
+    let model = params
+        .model
+        .clone()
+        .or_else(|| was.as_ref().and_then(|was| was.model.clone()));
+    let effort = params
+        .effort
+        .as_deref()
+        .and_then(|effort| crate::agent_accounts::defaults::clean_effort(&ran.provider, effort))
+        .or_else(|| was.as_ref().and_then(|was| was.effort.clone()));
+    let mode = lead.mode.clone().or_else(|| {
+        was.as_ref()
+            .map(|was| was.permission_mode.as_str().to_owned())
+    });
     let plan = ForHost {
         agent_id: params.agent_id.clone(),
         name: params.name.clone(),
@@ -294,10 +372,10 @@ pub(super) async fn reopen_here(
         } else {
             lead.cli.clone()
         },
-        mode: lead.mode.clone(),
+        mode,
         provider: ran.provider.clone(),
-        model: None,
-        effort: None,
+        model,
+        effort,
         title: ran.title.clone(),
         reports: params.reports,
         cwd: resumed.cwd,
@@ -308,10 +386,17 @@ pub(super) async fn reopen_here(
         resume: Some(saved),
         dynamic_tail: params.dynamic_tail,
     };
+    if let Some(org_id) = params.org_id.as_deref() {
+        crate::server::yolo_policy::refresh_if_expired_for_org(core, org_id).await;
+    }
     crate::server::yolo_policy::refresh_if_expired_for_cwd(core, &plan.cwd).await;
+    let agent_id_for_ro = params.agent_id.clone();
     let core = core.clone();
     let mut answer = blocking(move || {
         let answer = local::start_for_host(&core, plan)?;
+        if read_only {
+            super::super::swarm_safety::mark_read_only(&core, &agent_id_for_ro);
+        }
         super::changed(&core);
         Ok(answer)
     })

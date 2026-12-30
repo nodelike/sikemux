@@ -561,8 +561,8 @@ pub fn halt_on(core: &Core, server: &ServerContext) -> Option<Endpoint> {
         inner.pending.clear();
         inner.running.take()
     };
+    core.close_device_clients_on(server.server_id.as_str(), None);
     if server.is_primary() {
-        core.close_device_clients(None);
         (core.remote_above().hosts_halt)(core);
     }
     running.map(|running| {
@@ -819,11 +819,11 @@ pub async fn serve_device_on(core: Arc<Core>, server: Arc<ServerContext>, incomi
         }
     };
     if connection.alpn() == JOIN_ALPN {
-        crate::server::join::serve(core, connection).await;
+        crate::server::join::serve_on(core, server, connection).await;
         return;
     }
     if connection.alpn() == super::LINK_ALPN {
-        (core.remote_above().serve_link)(core.clone(), connection).await;
+        (core.remote_above().serve_link)(core.clone(), server, connection).await;
         return;
     }
     if server.remote.tailnet_only() {
@@ -838,7 +838,7 @@ pub async fn serve_device_on(core: Arc<Core>, server: Arc<ServerContext>, incomi
         }
     }
     if connection.alpn() == sikemux_wire::look::LOOK_ALPN {
-        crate::server::look::serve(core, connection).await;
+        crate::server::look::serve_on(core, server, connection).await;
         return;
     }
     if connection.alpn() == sikemux_accounts::peer::PEER_ALPN {
@@ -862,15 +862,21 @@ pub async fn serve_device_on(core: Arc<Core>, server: Arc<ServerContext>, incomi
         }
     };
     let connected_at = std::time::Instant::now();
-    eprintln!("sikemux core: device {short_id} connected");
+    eprintln!(
+        "sikemux core: device {short_id} connected on {}",
+        server.server_id
+    );
     server.remote.note_connected(&id, true);
     if server.is_primary() {
         (core.remote_above().hosts_device_connected)(&core, &id);
-        announce(&core);
     }
+    announce_on(&core, &server);
     serve_client(
         core.clone(),
-        Peer::Device { id: id.clone() },
+        Peer::Device {
+            server_id: server.server_id.as_str().to_owned(),
+            id: id.clone(),
+        },
         None,
         Box::new(recv),
         Box::new(send),
@@ -881,13 +887,12 @@ pub async fn serve_device_on(core: Arc<Core>, server: Arc<ServerContext>, incomi
         .map(|why| why.to_string())
         .unwrap_or_else(|| "eof".into());
     eprintln!(
-        "sikemux core: device {short_id} disconnected after {}s ({reason})",
+        "sikemux core: device {short_id} disconnected from {} after {}s ({reason})",
+        server.server_id,
         connected_at.elapsed().as_secs()
     );
     server.remote.note_connected(&id, false);
-    if server.is_primary() {
-        announce(&core);
-    }
+    announce_on(&core, &server);
     if !server.remote.is_paired(&id) {
         connection.close(
             sikemux_client::remote::NOT_PAIRED.into(),

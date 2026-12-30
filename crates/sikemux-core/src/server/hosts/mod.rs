@@ -253,7 +253,11 @@ impl Hosts {
 
     fn reach(&self, host: &str) -> listed::Reach {
         let state = self.state.locked();
-        if state.connections.contains_key(host) {
+        if state
+            .connections
+            .get(host)
+            .is_some_and(|conn| conn.close_reason().is_none())
+        {
             listed::Reach::Connected
         } else if state.down.get(host).is_some_and(|down| down.failures > 0) {
             listed::Reach::Away
@@ -263,11 +267,34 @@ impl Hosts {
     }
 
     fn connected(&self, host: &str) -> Option<Connection> {
-        self.state.locked().connections.get(host).cloned()
+        let mut state = self.state.locked();
+        let conn = state.connections.get(host)?.clone();
+        if conn.close_reason().is_some() {
+            state.connections.remove(host);
+            return None;
+        }
+        Some(conn)
+    }
+
+    fn evict_connection(&self, host: &str, stable_id: usize) -> bool {
+        let mut state = self.state.locked();
+        let matches = state
+            .connections
+            .get(host)
+            .is_some_and(|conn| conn.stable_id() == stable_id);
+        if matches {
+            state.connections.remove(host);
+            state.last_heard.insert(host.to_owned(), epoch_ms());
+        }
+        matches
     }
 
     pub(crate) fn is_connected(&self, host: &str) -> bool {
-        self.state.locked().connections.contains_key(host)
+        self.state
+            .locked()
+            .connections
+            .get(host)
+            .is_some_and(|conn| conn.close_reason().is_none())
     }
 
     pub(crate) fn last_heard(&self, host: &str) -> Option<u64> {
@@ -285,13 +312,21 @@ impl Hosts {
     /// not yet found out of reach.
     pub(crate) fn reachable(&self, host: &str) -> bool {
         let state = self.state.locked();
-        state.connections.contains_key(host) || !state.down.contains_key(host)
+        state
+            .connections
+            .get(host)
+            .is_some_and(|conn| conn.close_reason().is_none())
+            || !state.down.contains_key(host)
     }
 
     /// Since when `host` has been out of reach, while it has failed to answer.
     pub(crate) fn away_since(&self, host: &str) -> Option<u64> {
         let state = self.state.locked();
-        if state.connections.contains_key(host) {
+        if state
+            .connections
+            .get(host)
+            .is_some_and(|conn| conn.close_reason().is_none())
+        {
             return None;
         }
         (state.down.get(host))
@@ -361,7 +396,12 @@ impl Hosts {
     /// Retries `host` immediately if it is currently away in backoff.
     pub(crate) fn retry_host_now(&self, host: &str) {
         let mut state = self.state.locked();
-        if state.connections.contains_key(host) || state.dialing.contains(host) {
+        if state
+            .connections
+            .get(host)
+            .is_some_and(|conn| conn.close_reason().is_none())
+            || state.dialing.contains(host)
+        {
             return;
         }
         if let Some(down) = state.down.get_mut(host) {
@@ -402,7 +442,11 @@ impl Hosts {
     /// How this host last fared reaching `host`, for a diagnosis of why it is out of reach.
     pub(crate) fn dial_state(&self, host: &str, known_tailnet_ips: &[IpAddr]) -> DialState {
         let state = self.state.locked();
-        if let Some(connection) = state.connections.get(host) {
+        if let Some(connection) = state
+            .connections
+            .get(host)
+            .filter(|conn| conn.close_reason().is_none())
+        {
             let paths = connection.paths();
             let selected = paths.iter().find(|path| path.is_selected());
             let selected_relay = selected.as_ref().is_some_and(|path| path.is_relay());
@@ -641,10 +685,15 @@ pub(crate) fn remember_host_addresses(
     }
 }
 
-pub(crate) fn addr_of(core: &Core, id: &str, addresses: &[String]) -> Result<EndpointAddr, String> {
+pub(crate) fn addr_of(
+    core: &Core,
+    remote: &crate::server::remote::Remote,
+    id: &str,
+    addresses: &[String],
+) -> Result<EndpointAddr, String> {
     let peer_tailnet_ips = core.tailscale().peer_ips_for_host(id);
     if peer_tailnet_ips.is_empty() {
-        return addr_of_on(core.remote(), id, addresses);
+        return addr_of_on(remote, id, addresses);
     }
     let mut parsed: Vec<SocketAddr> = addresses
         .iter()
@@ -653,7 +702,7 @@ pub(crate) fn addr_of(core: &Core, id: &str, addresses: &[String]) -> Result<End
     let synthesized = synthesize_tailnet_addrs(&parsed, &peer_tailnet_ips);
     parsed.extend(synthesized);
     let ordered = prioritize_addresses(parsed, &peer_tailnet_ips);
-    addr_of_on(core.remote(), id, &ordered)
+    addr_of_on(remote, id, &ordered)
 }
 
 pub(crate) fn addr_of_on(
@@ -852,14 +901,15 @@ fn linked_hosts_for_device(
 
 async fn dial(core: &Core, id: &str, addresses: &[String]) -> Result<Connection, DialError> {
     let failed = |failure, message: String| DialError { failure, message };
-    let endpoint = core.remote().endpoint().ok_or_else(|| {
+    let server = server_for_link(core, id).unwrap_or_else(|| core.servers().primary());
+    let endpoint = server.remote.endpoint().ok_or_else(|| {
         failed(
             DialFailure::Off,
             "remote access is off on this host, so it reaches no other host".into(),
         )
     })?;
-    let mut addr =
-        addr_of(core, id, addresses).map_err(|message| failed(DialFailure::Other, message))?;
+    let mut addr = addr_of(core, &server.remote, id, addresses)
+        .map_err(|message| failed(DialFailure::Other, message))?;
     if addr.relay_urls().next().is_some() {
         let discovered = sikemux_client::lan::probe(addr.id, LAN_PROBE_WAIT).await;
         for ip in discovered {
@@ -876,14 +926,14 @@ async fn dial(core: &Core, id: &str, addresses: &[String]) -> Result<Connection,
     }
 }
 
-/// The connection to a linked host, made now if there is none.
-async fn connection(core: &Arc<Core>, host: &str) -> Result<Connection, Failed> {
-    if let Some(connection) = core.hosts().connected(host) {
-        return Ok(connection);
-    }
-    let link = core
-        .remote()
-        .link(host)
+fn find_link_any_server(core: &Core, host: &str) -> Option<StoredLink> {
+    server_for_link(core, host)
+        .and_then(|server| server.remote.link(host))
+        .or_else(|| core.remote().link(host))
+}
+
+async fn dial_fresh(core: &Arc<Core>, host: &str) -> Result<Connection, Failed> {
+    let link = find_link_any_server(core, host)
         .ok_or_else(|| Failed::Refused(format!("{} is no longer linked", name_of(core, host))))?;
     match dial(core, host, &link.addresses).await {
         Ok(connection) => Ok(adopt(core, host, connection)),
@@ -895,6 +945,71 @@ async fn connection(core: &Arc<Core>, host: &str) -> Result<Connection, Failed> 
                 link.name
             )))
         }
+    }
+}
+
+/// The connection to a linked host, made now if there is none, along with whether it came from
+/// the cache.
+async fn acquire_connection(core: &Arc<Core>, host: &str) -> Result<(Connection, bool), Failed> {
+    if let Some(connection) = core.hosts().connected(host) {
+        return Ok((connection, true));
+    }
+    dial_fresh(core, host)
+        .await
+        .map(|connection| (connection, false))
+}
+
+fn is_closed_connection_error(why: &str) -> bool {
+    let lower = why.to_ascii_lowercase();
+    lower.contains("connection lost")
+        || lower.contains("connection closed")
+        || lower.contains("closed by peer")
+        || lower.contains("application closed")
+        || lower.contains("locally closed")
+        || lower.contains("reset")
+        || lower.contains("unexpected eof")
+        || lower.contains("broken pipe")
+}
+
+fn is_idempotent_host_ask(method: &str) -> bool {
+    matches!(
+        method,
+        "close"
+            | "halt"
+            | "read"
+            | "workers"
+            | "status"
+            | "receipt"
+            | "harnessState"
+            | "tailnetId"
+            | "findPageShare"
+            | "search"
+            | "readPage"
+            | "listPages"
+            | "gitStatus"
+            | "pullCommits"
+            | "pullPage"
+            | "pullSpaceBlob"
+    )
+}
+
+fn should_redial_after_error(
+    from_cache: bool,
+    conn_closed: bool,
+    method: &str,
+    id: Option<&str>,
+    err: &Failed,
+) -> bool {
+    if !from_cache {
+        return false;
+    }
+    match err {
+        Failed::Unreachable(_) => true,
+        Failed::Unknown(why) => {
+            (conn_closed || is_closed_connection_error(why))
+                && (id.is_some() || is_idempotent_host_ask(method))
+        }
+        Failed::Refused(_) | Failed::Retry(_) | Failed::NotLinked(_) => false,
     }
 }
 
@@ -938,8 +1053,24 @@ pub(crate) async fn pull(
     method: &str,
     params: Value,
 ) -> Result<link::Received, Failed> {
-    let connection = connection(core, host).await?;
-    link::pull(&connection, method, params, STALL).await
+    let (connection, from_cache) = acquire_connection(core, host).await?;
+    let first = link::pull(&connection, method, params.clone(), STALL).await;
+    match first {
+        Err(ref err)
+            if should_redial_after_error(
+                from_cache,
+                connection.close_reason().is_some(),
+                method,
+                None,
+                err,
+            ) =>
+        {
+            core.hosts().evict_connection(host, connection.stable_id());
+            let fresh = dial_fresh(core, host).await?;
+            link::pull(&fresh, method, params, STALL).await
+        }
+        other => other,
+    }
 }
 
 /// What became of the call `id` this host made to `host`. A host too old to keep receipts
@@ -962,8 +1093,26 @@ async fn asking(
     limit: Duration,
     id: Option<&str>,
 ) -> Result<Value, Failed> {
-    let connection = connection(core, host).await?;
-    let answer = link::ask(&connection, method, params, body, limit, id).await;
+    let (connection, from_cache) = acquire_connection(core, host).await?;
+    let first = link::ask(&connection, method, params.clone(), body, limit, id).await;
+    let answer = match first {
+        Err(ref err)
+            if should_redial_after_error(
+                from_cache,
+                connection.close_reason().is_some(),
+                method,
+                id,
+                err,
+            ) =>
+        {
+            core.hosts().evict_connection(host, connection.stable_id());
+            match dial_fresh(core, host).await {
+                Ok(fresh) => link::ask(&fresh, method, params, body, limit, id).await,
+                Err(dial_err) => Err(dial_err),
+            }
+        }
+        other => other,
+    };
     if let Err(Failed::NotLinked(_)) = &answer {
         unlinked_there(core, host);
     }
@@ -1063,6 +1212,9 @@ async fn flush_lane(core: Arc<Core>, host: String, lane: String) {
                 break;
             }
             Err(Failed::Retry(_) | Failed::Unreachable(_) | Failed::Unknown(_)) => {
+                if connection.close_reason().is_some() {
+                    core.hosts().evict_connection(&host, connection.stable_id());
+                }
                 core.hosts().hold(&host, &lane, RETRY_MS);
                 break;
             }
@@ -1293,11 +1445,15 @@ async fn until_closed(core: Arc<Core>, host: String, connection: Connection) {
     }
 }
 
-/// A linked host opened a connection to this one.
-pub(crate) async fn serve(core: Arc<Core>, connection: Connection) {
+/// A linked host opened a connection to this one on `server`.
+pub(crate) async fn serve(
+    core: Arc<Core>,
+    server: Arc<crate::server::registry::ServerContext>,
+    connection: Connection,
+) {
     let host = connection.remote_id().to_string();
-    if core.remote().link(&host).is_some() {
-        if core.remote().tailnet_only() {
+    if server.remote.link(&host).is_some() {
+        if server.remote.tailnet_only() {
             if let Err(reason) =
                 (core.remote_above().tailscale_check_peer)(core.clone(), connection.clone()).await
             {
@@ -1312,7 +1468,7 @@ pub(crate) async fn serve(core: Arc<Core>, connection: Connection) {
         adopt(&core, &host, connection);
         return;
     }
-    join::answer(core, connection).await;
+    join::answer(core, server, connection).await;
 }
 
 /// The person here removed the link with `host`: the other host hears of it
@@ -1420,6 +1576,9 @@ pub(crate) fn settle(core: &Arc<Core>) {
     let connected: Vec<String>;
     {
         let mut state = core.hosts().state.locked();
+        state
+            .connections
+            .retain(|_, conn| conn.close_reason().is_none());
         state.down.retain(|host, _| linked.contains(host));
         state
             .held
@@ -1575,6 +1734,16 @@ fn introduction(core: &Core) -> Value {
         }
     }
     info
+}
+
+pub(crate) fn server_for_link(
+    core: &Core,
+    host: &str,
+) -> Option<Arc<crate::server::registry::ServerContext>> {
+    core.servers()
+        .list()
+        .into_iter()
+        .find(|server| server.remote.link(host).is_some())
 }
 
 fn not_linked(core: &Core, host: &str) -> CoreError {

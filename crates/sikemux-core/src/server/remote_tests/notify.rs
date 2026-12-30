@@ -406,18 +406,8 @@ async fn the_phone_s_choices_and_mutes_hold() {
 #[tokio::test]
 async fn nothing_reaches_a_phone_showing_the_chat() {
     let host = host(NotifyWhen::Always);
-    let client = ClientConn::stand_in(
-        &host.core,
-        Peer::Device {
-            id: host.phone.clone(),
-        },
-    );
-    let other = ClientConn::stand_in(
-        &host.core,
-        Peer::Device {
-            id: "someone-else".into(),
-        },
-    );
+    let client = ClientConn::stand_in(&host.core, Peer::device("cloud", host.phone.clone()));
+    let other = ClientConn::stand_in(&host.core, Peer::device("cloud", "someone-else"));
     let chat = host.core.chats().get("chat-1").unwrap();
     chat.feed.subscribe(&client);
     chat.feed.subscribe(&other);

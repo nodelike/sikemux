@@ -9,7 +9,7 @@ fn a_request_from_a_later_release_is_refused_by_its_id() {
 #[test]
 fn a_device_is_served_in_the_newest_version_both_sides_speak() {
     use super::{agreed_version, Peer, OLDEST_PROTOCOL_VERSION, PROTOCOL_VERSION};
-    let phone = Peer::Device { id: "phone".into() };
+    let phone = Peer::device("cloud", "phone");
     let (oldest, newest) = (OLDEST_PROTOCOL_VERSION, PROTOCOL_VERSION);
     assert_eq!(agreed_version(&phone, oldest, oldest), Some(oldest));
     assert_eq!(agreed_version(&phone, oldest, newest + 3), Some(newest));

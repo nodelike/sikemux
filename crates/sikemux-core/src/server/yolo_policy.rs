@@ -322,13 +322,52 @@ fn resolve_org_id_for_project_or_cwd(
     resolve_org_id_for_cwd(core, cwd)
 }
 
+fn combine_optional_policies(
+    a: Option<OrgAutonomyPolicy>,
+    b: Option<OrgAutonomyPolicy>,
+) -> Option<OrgAutonomyPolicy> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.strictest(&b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
+}
+
+fn resolve_remote_org_policy_entry(
+    core: &Core,
+    entry: &super::hosts::team::RemoteOrgPolicy,
+) -> Option<OrgAutonomyPolicy> {
+    let local_for_org = entry
+        .org_id
+        .as_deref()
+        .and_then(|org_id| resolve_for_org(core, org_id));
+    combine_optional_policies(local_for_org, entry.policy.clone())
+}
+
+/// Resolves both the owning org ID and effective org autonomy policy for `(project_key, cwd)`
+/// so remote spawn/reopen can propagate org policy to linked hosts running `host-projects/`.
+pub(crate) fn resolve_org_and_policy_for_project_or_cwd(
+    core: &Core,
+    project_key: Option<&str>,
+    cwd: &Path,
+) -> (Option<String>, Option<OrgAutonomyPolicy>) {
+    let org_id = resolve_org_id_for_project_or_cwd(core, project_key, cwd).or_else(|| {
+        core.hosts()
+            .team
+            .remote_org_policy_for_cwd(cwd)
+            .and_then(|entry| entry.org_id)
+    });
+    let policy = resolve_for_project_or_cwd(core, project_key, cwd);
+    (org_id, policy)
+}
+
 /// Resolves the active org autonomy policy for `cwd`, or `None` for solo/personal projects.
 pub(crate) fn resolve_for_cwd(core: &Core, cwd: &Path) -> Option<OrgAutonomyPolicy> {
     resolve_for_project_or_cwd(core, None, cwd)
 }
 
 /// Resolves the active org autonomy policy for `project_key` (path or canonical project ID) first,
-/// falling back to `cwd`.
+/// falling back to `cwd` and any wire-propagated remote org policy for `host-projects/` checkouts.
 pub(crate) fn resolve_for_project_or_cwd(
     core: &Core,
     project_key: Option<&str>,
@@ -337,8 +376,14 @@ pub(crate) fn resolve_for_project_or_cwd(
     if let Some(override_policy) = env_policy_override() {
         return Some(override_policy);
     }
-    let org_id = resolve_org_id_for_project_or_cwd(core, project_key, cwd)?;
-    resolve_for_org(core, &org_id)
+    let local = resolve_org_id_for_project_or_cwd(core, project_key, cwd)
+        .and_then(|org_id| resolve_for_org(core, &org_id));
+    let remote = core
+        .hosts()
+        .team
+        .remote_org_policy_for_cwd(cwd)
+        .and_then(|entry| resolve_remote_org_policy_entry(core, &entry));
+    combine_optional_policies(local, remote)
 }
 
 fn agent_project_and_cwd(core: &Core, agent_id: &str) -> Option<(Option<String>, PathBuf)> {
@@ -458,8 +503,14 @@ pub(crate) fn resolve_for_agent(core: &Core, agent_id: &str) -> Option<OrgAutono
     if let Some(override_policy) = env_policy_override() {
         return Some(override_policy);
     }
-    let (project, cwd) = agent_project_and_cwd(core, agent_id)?;
-    resolve_for_project_or_cwd(core, project.as_deref(), &cwd)
+    let local = agent_project_and_cwd(core, agent_id)
+        .and_then(|(project, cwd)| resolve_for_project_or_cwd(core, project.as_deref(), &cwd));
+    let remote = core
+        .hosts()
+        .team
+        .remote_org_policy(agent_id)
+        .and_then(|entry| resolve_remote_org_policy_entry(core, &entry));
+    combine_optional_policies(local, remote)
 }
 
 /// Whether `org_id` has a cached signed policy that expired past `CLOCK_SKEW_SECS` (never
@@ -517,7 +568,13 @@ pub(crate) async fn refresh_if_expired_for_project_or_cwd(
     if env_policy_override().is_some() {
         return false;
     }
-    let Some(org_id) = resolve_org_id_for_project_or_cwd(core, project_key, cwd) else {
+    let org_id = resolve_org_id_for_project_or_cwd(core, project_key, cwd).or_else(|| {
+        core.hosts()
+            .team
+            .remote_org_policy_for_cwd(cwd)
+            .and_then(|entry| entry.org_id)
+    });
+    let Some(org_id) = org_id else {
         return false;
     };
     refresh_if_expired_for_org(core, &org_id).await
@@ -533,10 +590,20 @@ pub(crate) async fn refresh_if_expired_for_agent(core: &Arc<Core>, agent_id: &st
     if env_policy_override().is_some() {
         return false;
     }
-    let Some((project, cwd)) = agent_project_and_cwd(core, agent_id) else {
+    if let Some((project, cwd)) = agent_project_and_cwd(core, agent_id) {
+        if refresh_if_expired_for_project_or_cwd(core, project.as_deref(), &cwd).await {
+            return true;
+        }
+    }
+    let Some(org_id) = core
+        .hosts()
+        .team
+        .remote_org_policy(agent_id)
+        .and_then(|entry| entry.org_id)
+    else {
         return false;
     };
-    refresh_if_expired_for_project_or_cwd(core, project.as_deref(), &cwd).await
+    refresh_if_expired_for_org(core, &org_id).await
 }
 
 /// Bounded single-flight refresh matching `resolve_for_agent(agent_id).or_else(|| resolve_for_cwd(cwd))`

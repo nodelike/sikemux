@@ -10,6 +10,7 @@ use crate::server::changed::What;
 use crate::server::chat_state::ChatParts;
 use crate::server::device_view::DeviceViewCore;
 use crate::server::parts::Parts;
+use crate::server::remote_state::RemoteParts;
 use crate::server::workspace_state::WorkspaceCore;
 use crate::server::workspace_state::WorkspaceParts;
 use std::collections::{HashMap, HashSet};
@@ -1496,14 +1497,15 @@ pub(crate) fn permit(core: &Core, worker: &Foreign, request_id: &str, option_id:
 
 /// A linked host passes on its person's answer to a permission request of an agent here.
 pub(super) fn permit_here(core: &Core, host: &str, params: PermitParams) -> CoreResult<Value> {
+    let server_id = super::server_for_link(core, host)
+        .map(|s| s.server_id.to_string())
+        .unwrap_or_else(|| core.servers().primary().server_id.to_string());
     super::super::chat::reply_permission(
         core,
         &params.agent_id,
         &params.request_id,
         params.option_id,
-        &super::super::access::Peer::Device {
-            id: host.to_owned(),
-        },
+        &super::super::access::Peer::device(server_id, host),
     )?;
     Ok(Value::Null)
 }

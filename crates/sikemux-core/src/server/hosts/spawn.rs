@@ -32,7 +32,7 @@ use super::calls::{self as asks, params_of, HostAsk};
 use super::code::{self, Checked, Code, CodeMode, Packed};
 use super::link::{Received, Refusal};
 use super::route::pin;
-use super::team::{Foreign, Role, Tree};
+use super::team::{Foreign, RemoteOrgPolicy, Role, Tree, WorkerSpec};
 use super::workspace_sync;
 use super::{call, find, name_of, post, Failed, Sending, Stands};
 
@@ -660,6 +660,12 @@ pub(crate) async fn spawn_on(
     )
     .await;
     let clamped_mode = remote_worker_permission_mode(core, &lead, project_key, &cwd, &provider);
+    let (org_id, org_policy) =
+        crate::server::yolo_policy::resolve_org_and_policy_for_project_or_cwd(
+            core,
+            Some(project_key),
+            &cwd,
+        );
     let Handed {
         name,
         answer,
@@ -690,6 +696,8 @@ pub(crate) async fn spawn_on(
             // applies `research_delta`, syncs its own OS-local mirror, and builds its own tail.
             dynamic_tail: None,
             research_delta,
+            org_id,
+            org_policy,
         },
     )
     .await
@@ -808,6 +816,8 @@ pub(crate) struct Handing {
     pub wait: Duration,
     pub dynamic_tail: Option<String>,
     pub research_delta: Option<ResearchDeltaCatchup>,
+    pub org_id: Option<String>,
+    pub org_policy: Option<sikemux_drivers::policy::OrgAutonomyPolicy>,
 }
 
 pub(crate) struct Handed {
@@ -840,9 +850,19 @@ pub(crate) async fn hand_over(
         wait,
         dynamic_tail,
         research_delta,
+        org_id,
+        org_policy,
     } = handing;
     let id = super::call_id();
     let now = epoch_ms();
+    core.hosts().team.set_worker_spec(
+        &agent_id,
+        WorkerSpec {
+            model: model.clone(),
+            effort: effort.clone(),
+            read_only: packed.code.read_only,
+        },
+    );
     core.hosts().team.add(Foreign {
         agent_id: agent_id.clone(),
         host: link.id.clone(),
@@ -883,6 +903,8 @@ pub(crate) async fn hand_over(
         dynamic_tail,
         research_delta,
         lead_lineage,
+        org_id,
+        org_policy,
     };
     let task = params_of::<asks::Spawn>(&spawn_params);
     let started = match call(core, &link.id, asks::Spawn::METHOD, task, None, wait, &id).await {
@@ -1201,6 +1223,10 @@ pub(super) struct SpawnParams {
     research_delta: Option<ResearchDeltaCatchup>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     lead_lineage: Vec<crate::server::names::LineageEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    org_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    org_policy: Option<sikemux_drivers::policy::OrgAutonomyPolicy>,
 }
 
 /// A linked host asks this one to start a worker for its agent.
@@ -1306,6 +1332,16 @@ pub(super) async fn start_here(
         .outbox
         .take(host, |post| post.key.as_deref() == Some("team"));
     core.hosts().team.add_tree(tree.clone());
+    if params.org_id.is_some() || params.org_policy.is_some() {
+        core.hosts().team.set_remote_org_policy(
+            &params.agent_id,
+            RemoteOrgPolicy {
+                org_id: params.org_id.clone(),
+                policy: params.org_policy.clone(),
+                cwd: cwd.clone(),
+            },
+        );
+    }
     let plan = ForHost {
         agent_id: params.agent_id.clone(),
         name: params.name.clone(),
@@ -1335,6 +1371,9 @@ pub(super) async fn start_here(
         resume: None,
         dynamic_tail: params.dynamic_tail.clone(),
     };
+    if let Some(org_id) = params.org_id.as_deref() {
+        crate::server::yolo_policy::refresh_if_expired_for_org(core, org_id).await;
+    }
     crate::server::yolo_policy::refresh_if_expired_for_cwd(core, &plan.cwd).await;
     let started = {
         let core = core.clone();
@@ -1353,6 +1392,7 @@ pub(super) async fn start_here(
         }
         Err(error) => {
             core.hosts().team.remove_tree(&params.agent_id);
+            core.hosts().team.remove_remote_org_policy(&params.agent_id);
             let _ = blocking(move || {
                 super::route::remove_worker_tree(&tree);
                 Ok(())
@@ -2336,6 +2376,8 @@ mod remote_only_tests {
             dynamic_tail: None,
             research_delta: None,
             lead_lineage: Vec::new(),
+            org_id: None,
+            org_policy: None,
         };
         start_here(&core, "host-lead", params, None)
             .await
@@ -2495,6 +2537,8 @@ mod remote_only_tests {
                 dynamic_tail: None,
                 research_delta: None,
                 lead_lineage: Vec::new(),
+                org_id: None,
+                org_policy: None,
             },
             None,
         )
@@ -2548,6 +2592,8 @@ mod remote_only_tests {
                 dynamic_tail: None,
                 research_delta: None,
                 lead_lineage: Vec::new(),
+                org_id: None,
+                org_policy: None,
             },
             None,
         )
@@ -2609,6 +2655,8 @@ mod remote_only_tests {
                 dynamic_tail: None,
                 research_delta: None,
                 lead_lineage: Vec::new(),
+                org_id: None,
+                org_policy: None,
             },
             None,
         )

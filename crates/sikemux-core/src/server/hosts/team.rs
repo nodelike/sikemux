@@ -3,11 +3,12 @@
 //! the host it runs on and its agent id, and shown under its own name with
 //! the host's. Kept in `host-team.json`, so a team outlives a restart.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
+use sikemux_drivers::policy::OrgAutonomyPolicy;
 use sikemux_process::sync::Locked;
 
 use sikemux_view::inbox::{AgentShown, InboxItem};
@@ -132,6 +133,31 @@ pub(crate) struct Tree {
     pub read_only: bool,
 }
 
+/// Org autonomy policy propagated over the remote spawn/reopen wire so dynamically materialized
+/// `host-projects/` checkouts enforce org policy even without a local workspace project entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RemoteOrgPolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<OrgAutonomyPolicy>,
+    pub cwd: PathBuf,
+}
+
+/// Launch options remembered per remote worker on the lead host so remote reopen preserves
+/// model, effort, and read-only posture alongside permission mode.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorkerSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Record {
@@ -143,6 +169,12 @@ struct Record {
     /// Lightweight `(worker_id, parent_id)` lineage for closed remote workers, newest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     closed_leads: Vec<(String, String)>,
+    /// Wire-propagated org autonomy policies for remote workers running here, keyed by agent id.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    org_policies: HashMap<String, RemoteOrgPolicy>,
+    /// Remembered launch specs for remote workers spawned from here, keyed by agent id.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    worker_specs: HashMap<String, WorkerSpec>,
 }
 
 pub(crate) struct Team {
@@ -244,6 +276,11 @@ impl Team {
                 }
                 if let Some(next) = rebase_path(&tree.path) {
                     tree.path = next;
+                }
+            }
+            for entry in record.org_policies.values_mut() {
+                if let Some(next) = rebase_path(&entry.cwd) {
+                    entry.cwd = next;
                 }
             }
         });
@@ -617,6 +654,57 @@ impl Team {
                 .position(|tree| tree.agent_id == agent_id)?;
             Some(record.trees.remove(index))
         })
+    }
+
+    pub(crate) fn set_remote_org_policy(&self, agent_id: &str, entry: RemoteOrgPolicy) {
+        self.change(|record| {
+            record.org_policies.insert(agent_id.to_owned(), entry);
+        });
+    }
+
+    pub(crate) fn remote_org_policy(&self, agent_id: &str) -> Option<RemoteOrgPolicy> {
+        self.record.locked().org_policies.get(agent_id).cloned()
+    }
+
+    pub(crate) fn remote_org_policy_for_cwd(&self, cwd: &Path) -> Option<RemoteOrgPolicy> {
+        if cwd.as_os_str().is_empty() {
+            return None;
+        }
+        let resolved_cwd = sikemux_process::files::real_path(cwd).ok();
+        let record = self.record.locked();
+        let mut best: Option<(usize, &RemoteOrgPolicy)> = None;
+        for entry in record.org_policies.values() {
+            let matched = cwd.starts_with(&entry.cwd)
+                || resolved_cwd.as_deref().is_some_and(|real| {
+                    real.starts_with(&entry.cwd)
+                        || sikemux_process::files::real_path(&entry.cwd)
+                            .ok()
+                            .is_some_and(|entry_real| real.starts_with(&entry_real))
+                });
+            if matched {
+                let len = entry.cwd.as_os_str().len();
+                if best.is_none_or(|(best_len, _)| len > best_len) {
+                    best = Some((len, entry));
+                }
+            }
+        }
+        best.map(|(_, entry)| entry.clone())
+    }
+
+    pub(crate) fn remove_remote_org_policy(&self, agent_id: &str) {
+        self.change(|record| {
+            record.org_policies.remove(agent_id);
+        });
+    }
+
+    pub(crate) fn set_worker_spec(&self, agent_id: &str, spec: WorkerSpec) {
+        self.change(|record| {
+            record.worker_specs.insert(agent_id.to_owned(), spec);
+        });
+    }
+
+    pub(crate) fn worker_spec(&self, agent_id: &str) -> Option<WorkerSpec> {
+        self.record.locked().worker_specs.get(agent_id).cloned()
     }
 }
 
