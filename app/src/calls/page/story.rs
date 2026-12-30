@@ -90,10 +90,15 @@ pub(super) fn story_card(
             })
         })
         .map(|link| div().mt(px(12.)).child(link_tile(call, link, through, &t)));
+    let in_pick = prose.against_in_pick(
+        SharedString::from(format!("call-page-against-{}", call.id)),
+        window,
+        cx,
+    );
     let tiles = has_tiles.then(|| {
         div()
             .mt(px(12.))
-            .child(tiles(call, &chosen, sending, through, &t, cx))
+            .child(tiles(call, &chosen, sending, in_pick, through, &t, cx))
     });
     let context = context_block(call, has_tiles, through, prose, window, &t, cx);
     let banner = forwarded_ask_banner(call, through, &t, cx);
@@ -449,7 +454,8 @@ fn hero_preview(
     )
 }
 
-/// What led to the call, the case against it, and what it rests on, for reading before a choice.
+/// What led to the call, the case against it when no option holds it, and what it rests on, for
+/// reading before a choice.
 fn context_block(
     call: &PersonCall,
     body_apart: bool,

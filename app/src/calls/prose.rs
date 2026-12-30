@@ -1,12 +1,12 @@
 use std::rc::Rc;
 
 use gpui_kit::{
-    canvas, div, px, relative, AnyElement, App, ClipboardItem, FocusHandle, FontWeight,
-    InteractiveElement, KeyBinding, MouseButton, ParentElement, Pixels, ScrollHandle, SharedString,
-    Styled, Window,
+    canvas, div, px, relative, AnyElement, App, ClickEvent, ClipboardItem, FocusHandle, FontWeight,
+    HighlightStyle, InteractiveElement, KeyBinding, MouseButton, ParentElement, Pixels,
+    ScrollHandle, SharedString, Styled, Window,
 };
-use gpui_transcript::{Copy, DocSelect, LinkIcon, Markdown, OnLink, Pen, Style};
-use sikemux_view::calls::PersonCall;
+use gpui_transcript::{Copy, DocSelect, Kind, LinkIcon, Markdown, OnLink, Pen, Style, Tints};
+use sikemux_view::calls::{CallOption, PersonCall};
 
 use super::{context_words, Through};
 use crate::theme::{self, Tokens, SPACE_1, SPACE_2};
@@ -36,6 +36,8 @@ pub(super) struct RenderedCall {
     pub(super) context: Option<Rc<Markdown>>,
     pub(super) evidence: Vec<Rc<Markdown>>,
     pub(super) against: Option<Rc<Markdown>>,
+    /// Whether the point against is drawn inside the option it argues with.
+    against_in_pick: bool,
 }
 
 impl RenderedCall {
@@ -43,7 +45,13 @@ impl RenderedCall {
         &self.id
     }
 
-    pub(super) fn sync(slot: &mut Option<Rc<Self>>, call: &PersonCall) -> (Rc<Self>, bool) {
+    /// The words of `call`, kept in `slot` while they stay the same, for a place that draws the
+    /// options `drawn`.
+    pub(super) fn sync(
+        slot: &mut Option<Rc<Self>>,
+        call: &PersonCall,
+        drawn: &[CallOption],
+    ) -> (Rc<Self>, bool) {
         let (headline_src, body_src) = question_parts(call);
         let context_src = context_words(call);
         let evidence_src: Vec<String> = (call.evidence.iter())
@@ -51,6 +59,9 @@ impl RenderedCall {
             .map(|evidence| evidence.what.clone())
             .collect();
         let against_src = call.against.clone();
+        let against_in_pick = drawn
+            .iter()
+            .any(|option| call.pick.as_ref() == Some(&option.id));
         let unchanged = slot.as_ref().is_some_and(|kept| {
             kept.id == call.id
                 && kept.headline_src == headline_src
@@ -58,6 +69,7 @@ impl RenderedCall {
                 && kept.context_src == context_src
                 && kept.evidence_src == evidence_src
                 && kept.against_src == against_src
+                && kept.against_in_pick == against_in_pick
         });
         if !unchanged {
             *slot = None;
@@ -70,7 +82,11 @@ impl RenderedCall {
                 body: body_src.as_deref().map(render),
                 context: context_src.as_deref().map(render),
                 evidence: evidence_src.iter().map(|what| render(what)).collect(),
-                against: against_src.as_deref().map(render),
+                against: against_src.as_deref().map(|text| match against_in_pick {
+                    true => labelled_against(text),
+                    false => render(text),
+                }),
+                against_in_pick,
                 headline_src,
                 body_src,
                 context_src,
@@ -100,14 +116,24 @@ pub(super) struct ProseStyles {
 }
 
 impl ProseStyles {
-    pub(super) fn page(call: &PersonCall, through: Through, window: &mut Window, cx: &App) -> Self {
+    pub(super) fn page(
+        call: &PersonCall,
+        rendered: &RenderedCall,
+        through: Through,
+        window: &mut Window,
+        cx: &App,
+    ) -> Self {
         Self::build(
             call,
+            rendered,
             through,
             None,
             (19., 1.3, 8.),
             (13.5, 1.6, 10.),
-            (12.5, 1.5, 8.),
+            match rendered.against_in_pick {
+                true => (theme::TEXT_XS, 17. / theme::TEXT_XS, 6.),
+                false => (12.5, 1.5, 8.),
+            },
             window,
             cx,
         )
@@ -115,6 +141,7 @@ impl ProseStyles {
 
     pub(super) fn popover(
         call: &PersonCall,
+        rendered: &RenderedCall,
         through: Through,
         dismiss: crate::ui::list_picker::Dismiss,
         window: &mut Window,
@@ -122,19 +149,30 @@ impl ProseStyles {
     ) -> Self {
         Self::build(
             call,
+            rendered,
             through,
             Some(dismiss),
             (15., 1.35, 6.),
             (12.5, 1.5, 8.),
-            (12.5, 1.5, 8.),
+            match rendered.against_in_pick {
+                true => (11.5, 1.4, 6.),
+                false => (12.5, 1.5, 8.),
+            },
             window,
             cx,
         )
     }
 
-    fn work(call: &PersonCall, through: Through, window: &mut Window, cx: &App) -> Self {
+    fn work(
+        call: &PersonCall,
+        rendered: &RenderedCall,
+        through: Through,
+        window: &mut Window,
+        cx: &App,
+    ) -> Self {
         Self::build(
             call,
+            rendered,
             through,
             None,
             (theme::TEXT_MD, 1.5, 6.),
@@ -148,6 +186,7 @@ impl ProseStyles {
     #[allow(clippy::too_many_arguments)]
     fn build(
         call: &PersonCall,
+        rendered: &RenderedCall,
         through: Through,
         dismiss: Option<crate::ui::list_picker::Dismiss>,
         (headline_size, headline_lh, headline_gap): (f32, f32, f32),
@@ -161,6 +200,8 @@ impl ProseStyles {
         let place = through.target.place().clone();
         let held = call.clone();
         let on_link: OnLink = Rc::new(move |href: &str, window: &mut Window, cx: &mut App| {
+            // A link inside an option opens without also choosing it.
+            cx.stop_propagation();
             if let Some(dismiss) = &dismiss {
                 dismiss(window, cx);
             }
@@ -199,11 +240,30 @@ impl ProseStyles {
             strong_ink: Some(t.text_secondary),
             ..body.clone()
         };
+        let in_pick = rendered.against_in_pick;
+        let (against_ink, against_strong) = match in_pick {
+            true => (t.text_tertiary, t.text_secondary),
+            false => (t.text_secondary, t.text_primary),
+        };
+        let label = HighlightStyle {
+            color: Some(t.text_secondary),
+            font_weight: Some(FontWeight::MEDIUM),
+            ..HighlightStyle::default()
+        };
         let against = Style {
             line_height: against_lh,
             gap: px(against_gap),
-            ink: t.text_secondary,
-            strong_ink: Some(t.text_primary),
+            ink: against_ink,
+            strong_ink: Some(against_strong),
+            tints: in_pick.then(|| -> Tints {
+                Rc::new(move |text: &str| {
+                    let words = t!("Against it:");
+                    match text.starts_with(words) {
+                        true => vec![(0..words.len(), label)],
+                        false => Vec::new(),
+                    }
+                })
+            }),
             on_link: Some(on_link),
             link_icon: Some(link_icon),
             ..crate::reading::reading_style(against_size, cx)
@@ -334,6 +394,7 @@ impl<'a> Prose<'a> {
         Some(block(drawn))
     }
 
+    /// The point against as a row of its own, unless the pick holds it.
     pub(super) fn against_row(
         &self,
         id: SharedString,
@@ -341,7 +402,8 @@ impl<'a> Prose<'a> {
         cx: &mut App,
     ) -> Option<gpui_kit::Div> {
         let t = Tokens::get(cx);
-        let against = self.rendered.against.as_ref()?;
+        let against =
+            (self.rendered.against.as_ref()).filter(|_| !self.rendered.against_in_pick)?;
         Some(
             self.selectable(
                 div()
@@ -365,6 +427,22 @@ impl<'a> Prose<'a> {
                     ))),
             ),
         )
+    }
+
+    /// The point against for the option that is the pick, when that option is drawn.
+    pub(super) fn against_in_pick(
+        &self,
+        id: SharedString,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<InPick> {
+        let against = (self.rendered.against.as_ref()).filter(|_| self.rendered.against_in_pick)?;
+        let style = &self.styles.against;
+        let drawn = self.pen.markdown_with(style, id, against, window, cx);
+        Some(InPick {
+            line: self.selectable(block(drawn)),
+            select: self.select.clone(),
+        })
     }
 
     pub(super) fn copy_action(&self) -> impl Fn(&Copy, &mut Window, &mut App) + 'static {
@@ -392,6 +470,33 @@ impl<'a> Prose<'a> {
         .absolute()
         .inset_0()
     }
+}
+
+/// The point against as an option holds it.
+pub(super) struct InPick {
+    pub(super) line: gpui_kit::Div,
+    pub(super) select: DocSelect,
+}
+
+/// Whether `click` ended a press that selected words of the point against in `select`.
+pub(super) fn dragged_over(select: Option<&DocSelect>, click: &ClickEvent) -> bool {
+    match (select, click) {
+        (Some(select), ClickEvent::Mouse(mouse)) => select.selected_from(mouse.down.position),
+        _ => false,
+    }
+}
+
+/// `text` led by its label, on the same line unless it opens with a list or another block.
+fn labelled_against(text: &str) -> Rc<Markdown> {
+    let read = crate::reading::render(text);
+    let runs_on =
+        (read.blocks().first()).is_some_and(|block| matches!(block.kind, Kind::Paragraph));
+    let label = t!("Against it:");
+    let labelled = match runs_on {
+        true => format!("{label} {}", text.trim_start()),
+        false => format!("{label}\n\n{text}"),
+    };
+    Rc::new(crate::reading::render(&labelled))
 }
 
 /// An ask's own words as a Work shows them, kept between frames so they stay selected.
@@ -432,12 +537,12 @@ impl AskProse {
             cards: &cards,
             bench,
         };
-        let (rendered, changed) = RenderedCall::sync(&mut self.rendered, &call);
+        let (rendered, changed) = RenderedCall::sync(&mut self.rendered, &call, &[]);
         if changed {
             self.select.clear();
         }
         let headed = rendered.body.is_none() || plain_line(&rendered.headline_src) != title.trim();
-        let mut styles = ProseStyles::work(&call, through, window, cx);
+        let mut styles = ProseStyles::work(&call, &rendered, through, window, cx);
         if !headed {
             Rc::make_mut(&mut styles.body).ink = Tokens::get(cx).text_primary;
         }
@@ -632,10 +737,10 @@ mod tests {
         );
 
         let mut cache = None;
-        let (first, changed) = RenderedCall::sync(&mut cache, &call);
+        let (first, changed) = RenderedCall::sync(&mut cache, &call, &[]);
         assert!(changed);
         assert!(first.body.is_some());
-        let (second, changed) = RenderedCall::sync(&mut cache, &call);
+        let (second, changed) = RenderedCall::sync(&mut cache, &call, &[]);
         assert!(!changed);
         assert!(Rc::ptr_eq(&first, &second));
     }

@@ -413,8 +413,22 @@ pub(super) fn linked_page(
     (!rows.is_empty()).then(|| crate::chat::page::tab_frame(id, rows, cx))
 }
 
+/// Whether `call` only tells what a teammate did with a request, which takes no option and no words.
+fn is_notice(call: &PersonCall) -> bool {
+    call.work.is_some() && !call.is_work_request()
+}
+
+/// The options the card of `call` draws. An org request is answered from the buttons, so its card
+/// holds only the note.
+pub(super) fn drawn_options(call: &PersonCall) -> &[sikemux_view::calls::CallOption] {
+    match call.org_project_request.is_some() || is_notice(call) {
+        true => &[],
+        false => &call.options,
+    }
+}
+
 /// The card of `call`: who asks, the question, its context and pictures, the options with the
-/// field under them, the point against, and the footer that answers it.
+/// field under them, the point against in the pick or on its own, and the footer that answers it.
 pub(super) fn card(
     call: &PersonCall,
     dismiss: crate::ui::list_picker::Dismiss,
@@ -452,8 +466,7 @@ pub(super) fn card(
     let typed = field
         .as_ref()
         .is_some_and(|field| !field.read(cx).value().trim().is_empty());
-    // What a teammate did with a request is read and put away: it takes no option and no words.
-    let notice = call.work.is_some() && !call.is_work_request();
+    let notice = is_notice(call);
     let tail = snoozed_pill(call).or_else(|| super::page::work_tag(call, false, &t));
     let who = who(
         call,
@@ -569,14 +582,21 @@ pub(super) fn card(
             })
         }
     };
-    // An org request is answered from the buttons, so its card holds only the note.
     let org_request = call.org_project_request.as_ref();
-    let options = match org_request {
-        Some(_) => &[],
-        None => call.options.as_slice(),
-    };
-    let rows = (options.iter())
-        .map(|option| option_row(call, option, &chosen, (sending, waiting), cards, &t));
+    let options = drawn_options(call);
+    let mut in_pick = prose.against_in_pick(
+        SharedString::from(format!("call-against-{}", call.id)),
+        window,
+        cx,
+    );
+    let rows = options.iter().map(|option| {
+        let against = match call.pick.as_ref() == Some(&option.id) {
+            true => in_pick.take(),
+            false => None,
+        };
+        let state = (sending, waiting);
+        option_row(call, option, &chosen, state, against, cards, &t)
+    });
     let hint = match call.is_work_request() || org_request.is_some() {
         true => t!("Add a note (optional)…"),
         false => note_hint(call, &chosen),
@@ -919,16 +939,19 @@ pub(super) fn context_words(call: &PersonCall) -> Option<String> {
     }
 }
 
-/// One option of `call` as a row that chooses it, with the chief's pick marked.
+/// One option of `call` as a row that chooses it, with the chief's pick marked and holding the
+/// point `against` it.
 pub(super) fn option_row(
     call: &PersonCall,
     option: &sikemux_view::calls::CallOption,
     chosen: &[String],
     (sending, waiting): (bool, bool),
+    against: Option<prose::InPick>,
     cards: &Entity<Cards>,
     t: &Tokens,
 ) -> AnyElement {
     let on = chosen.contains(&option.id);
+    let select = against.as_ref().map(|against| against.select.clone());
     let key = radio(on, t);
     let pick = (call.pick.as_ref() == Some(&option.id)).then(|| pick_mark(t).ml_auto().pl(SPACE_2));
     let label = div()
@@ -949,6 +972,12 @@ pub(super) fn option_row(
                     SharedString::from(format!("call-detail-{}-{}", call.id, option.id)),
                     detail,
                 ))
+        }))
+        .children(against.map(|against| {
+            against.line.mt(match option.detail.is_some() {
+                true => px(4.),
+                false => px(1.),
+            })
         }));
     let (cards, call) = (cards.clone(), call.clone());
     let option = option.id.clone();
@@ -970,7 +999,9 @@ pub(super) fn option_row(
         .hover(move |style| style.bg(hover))
         .on_click(move |click, window, cx| {
             cx.stop_propagation();
-            if selectable::selected_by(click, window, cx) {
+            if selectable::selected_by(click, window, cx)
+                || prose::dragged_over(select.as_ref(), click)
+            {
                 return;
             }
             cards.update(cx, |cards, cx| cards.choose(&call, &option, cx));

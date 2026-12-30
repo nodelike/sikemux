@@ -1,5 +1,6 @@
 use sikemux_view::calls::CallOption;
 
+use super::super::prose::{dragged_over, InPick};
 use super::super::*;
 use super::Page;
 use crate::theme::{TEXT_2XS, TEXT_SM, TEXT_XS};
@@ -20,6 +21,7 @@ pub(super) fn tiles(
     call: &PersonCall,
     chosen: &[String],
     sending: bool,
+    mut in_pick: Option<InPick>,
     through: Through,
     t: &Tokens,
     cx: &App,
@@ -27,7 +29,12 @@ pub(super) fn tiles(
     let waiting = through.cards.read(cx).waits_for_update(call);
     let tiles = call.options.iter().enumerate().map(|(ix, option)| {
         let on = chosen.contains(&option.id);
-        tile(call, (ix, option), (on, waiting), sending, through, t)
+        let against = match call.pick.as_ref() == Some(&option.id) {
+            true => in_pick.take(),
+            false => None,
+        };
+        let state = (on, waiting, sending);
+        tile(call, (ix, option), state, against, through, t)
     });
     div().flex().flex_col().gap(px(6.)).children(tiles)
 }
@@ -35,8 +42,8 @@ pub(super) fn tiles(
 fn tile(
     call: &PersonCall,
     (ix, option): (usize, &CallOption),
-    (on, waiting): (bool, bool),
-    sending: bool,
+    (on, waiting, sending): (bool, bool, bool),
+    against: Option<InPick>,
     through: Through,
     t: &Tokens,
 ) -> AnyElement {
@@ -91,6 +98,8 @@ fn tile(
                 detail.clone(),
             ))
     });
+    let select = against.as_ref().map(|against| against.select.clone());
+    let against = against.map(|against| against.line.w_full().mt(px(5.)).pl(px(22.)));
     BaseButton::new(SharedString::from(format!("call-option-{}-{ix}", call.id)))
         .w_full()
         .px(px(11.))
@@ -104,13 +113,14 @@ fn tile(
         .border_color(t.line)
         .hover(move |style| style.bg(hover))
         .on_click(move |click, window, cx| {
-            if selectable::selected_by(click, window, cx) {
+            if selectable::selected_by(click, window, cx) || dragged_over(select.as_ref(), click) {
                 return;
             }
             cards.update(cx, |cards, cx| cards.choose(&held, &id, cx));
         })
         .child(title)
         .children(reason)
+        .children(against)
         .into_any_element()
 }
 

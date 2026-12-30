@@ -808,14 +808,14 @@ enum Markdown {
 struct InlineMarkdownText: View {
     let text: String
     let style: MarkdownStyle
-    let prefix: (text: String, color: Color)?
+    let prefix: (text: String, color: Color, weight: Font.Weight)?
     let allowLinks: Bool
     let onOpenURL: ((URL) -> Void)?
 
     init(
         _ text: String,
         style: MarkdownStyle,
-        prefix: (text: String, color: Color)? = nil,
+        prefix: (text: String, color: Color, weight: Font.Weight)? = nil,
         allowLinks: Bool = true,
         onOpenURL: ((URL) -> Void)? = nil
     ) {
@@ -830,7 +830,7 @@ struct InlineMarkdownText: View {
         let content = Markdown.attributed(Markdown.parseInlines(text), style: style, allowLinks: allowLinks)
         guard let prefix else { return content }
         var head = AttributedString(prefix.text)
-        head.font = Theme.ui(style.size, style.weight)
+        head.font = Theme.ui(style.size, prefix.weight)
         head.foregroundColor = prefix.color
         return head + content
     }

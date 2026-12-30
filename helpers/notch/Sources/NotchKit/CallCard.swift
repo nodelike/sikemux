@@ -170,7 +170,7 @@ private struct EvidencePictureView: View {
 }
 
 /// A call's card, as the Mac draws it: who asks, the question, its context and pictures, the
-/// options with the field under them, the point against, and the footer that answers it.
+/// options with the point against in the pick or after them, the field, and the footer.
 struct CallCard: View {
     let store: NotchStore
     let island: IslandModel
@@ -236,11 +236,11 @@ struct CallCard: View {
                 Color.clear.frame(height: 12)
             }
             options
-            if let against = call.against {
+            if let against = call.against, !pickDrawn {
                 InlineMarkdownText(
                     against,
                     style: .body,
-                    prefix: ("Against it: ", Theme.inkDim),
+                    prefix: ("Against it: ", Theme.inkDim, .regular),
                     onOpenURL: store.openExternal
                 )
                 .padding(.top, 12)
@@ -400,11 +400,16 @@ struct CallCard: View {
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.hairline, lineWidth: 1))
     }
 
+    private var pickDrawn: Bool { call.options.contains { $0.id == call.pick } }
+
     private var options: some View {
         VStack(spacing: 0) {
             ForEach(Array(call.options.enumerated()), id: \.element.id) { index, option in
                 if index > 0 { Theme.hairline.frame(height: 1) }
-                OptionRow(call: call, option: option, chosen: chosen.contains(option.id), sending: draft.sending) {
+                OptionRow(
+                    call: call, option: option, chosen: chosen.contains(option.id), sending: draft.sending,
+                    onOpenURL: store.openExternal
+                ) {
                     draft.choose(option.id, in: call)
                 }
             }
@@ -489,38 +494,80 @@ private struct OptionRow: View {
     let option: CallOption
     let chosen: Bool
     let sending: Bool
+    let onOpenURL: (URL) -> Void
     let choose: () -> Void
     @State private var hovering = false
 
+    private var picked: Bool { call.pick == option.id }
+
     var body: some View {
-        Button(action: choose) {
-            HStack(spacing: 10) {
-                Radio(on: chosen)
-                VStack(alignment: .leading, spacing: 1) {
+        Group {
+            if picked, let against = call.against {
+                // A link in a button's label can't be clicked, so the button lies behind the words.
+                // Its words fade by hand while sending, as a disabled button's do.
+                row(against: against)
+                    .opacity(sending ? 0.5 : 1)
+                    .background {
+                        Button(action: choose) { ground.contentShape(Rectangle()) }
+                            .plainButton()
+                            .disabled(sending)
+                            .accessibilityLabel(spoken)
+                    }
+            } else {
+                Button(action: choose) {
+                    row(against: nil).background(ground).contentShape(Rectangle())
+                }
+                .plainButton()
+                .disabled(sending)
+            }
+        }
+        .onHover { hovering = $0 }
+    }
+
+    private var ground: Color { chosen ? Theme.chosen : hovering ? Theme.hover : .clear }
+
+    private var spoken: String {
+        [option.label, option.detail, "pick"].compactMap { $0.map(Markdown.plainLine) }.joined(separator: ", ")
+    }
+
+    private func row(against: String?) -> some View {
+        HStack(spacing: 10) {
+            Radio(on: chosen).allowsHitTesting(false)
+            VStack(alignment: .leading, spacing: 1) {
+                Group {
                     InlineMarkdownText(option.label, style: .optionLabel, allowLinks: false)
                     if let detail = option.detail {
                         InlineMarkdownText(detail, style: .optionDetail, allowLinks: false)
                     }
                 }
-                Spacer(minLength: 8)
-                if call.pick == option.id {
-                    HStack(spacing: 5) {
-                        IconView(icon: Icons.brand, size: 12).foregroundStyle(Theme.accent)
-                        Text("pick")
-                    }
-                    .font(Theme.ui(11))
-                    .foregroundStyle(Theme.inkDim)
+                .allowsHitTesting(false)
+                .accessibilityHidden(against != nil)
+                if let against {
+                    InlineMarkdownText(
+                        against,
+                        style: .optionDetail,
+                        prefix: ("Against it: ", Theme.inkSoft, .medium),
+                        onOpenURL: onOpenURL
+                    )
+                    .onTapGesture { if !sending { choose() } }
+                    .padding(.top, option.detail == nil ? 0 : 3)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .frame(minHeight: 34)
-            .background(chosen ? Theme.chosen : hovering ? Theme.hover : .clear)
-            .contentShape(Rectangle())
+            Spacer(minLength: 8)
+            if picked {
+                HStack(spacing: 5) {
+                    IconView(icon: Icons.brand, size: 12).foregroundStyle(Theme.accent)
+                    Text("pick")
+                }
+                .font(Theme.ui(11))
+                .foregroundStyle(Theme.inkDim)
+                .allowsHitTesting(false)
+                .accessibilityHidden(against != nil)
+            }
         }
-        .plainButton()
-        .disabled(sending)
-        .onHover { hovering = $0 }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .frame(minHeight: 34)
     }
 }
 
