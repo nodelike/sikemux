@@ -1339,11 +1339,23 @@ pub(crate) fn waited(
                 agent_id: target.agent_id,
             },
             Err(error) => {
+                let trimmed = agent.trim().trim_start_matches('@');
+                if agents.iter().any(|open| open.agent_id == trimmed) {
+                    return Err(error);
+                }
                 let named = core
                     .names()
-                    .get(agent.trim())
+                    .get(trimmed)
                     .filter(|named| named.agent_id != caller)
                     .ok_or(error)?;
+                roster::check_space_access(
+                    core,
+                    caller,
+                    &project,
+                    &named.project,
+                    &named.agent_id,
+                    roster::AccessMode::Read,
+                )?;
                 Waited {
                     agent_id: named.agent_id,
                     name: named.name,

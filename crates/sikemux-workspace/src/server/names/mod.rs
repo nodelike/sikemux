@@ -1256,6 +1256,48 @@ impl Names {
             .map(|closed| (closed.agent_id.clone(), closed.ran.clone()))
     }
 
+    /// The name (or id) of the newest closed worker with the id or name `wanted` that `lead`
+    /// started, or started an agent that did, across both saved sessions and sessionless closures.
+    pub fn closed_worker_name(&self, lead: &str, wanted: &str) -> Option<String> {
+        let book = self.book.locked();
+        let led = |by: Option<&str>| by.is_some_and(|by| by == lead || book.leads(lead, by));
+        book.closed_sessions
+            .iter()
+            .find(|closed| {
+                (closed.agent_id == wanted
+                    || closed
+                        .name
+                        .as_deref()
+                        .is_some_and(|called| same(called, wanted)))
+                    && led(closed.lead.as_deref())
+            })
+            .map(|closed| {
+                closed
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| closed.agent_id.clone())
+            })
+            .or_else(|| {
+                book.closed_lineage
+                    .iter()
+                    .find(|closed| {
+                        !closed.active_elsewhere
+                            && (closed.agent_id == wanted
+                                || closed
+                                    .name
+                                    .as_deref()
+                                    .is_some_and(|called| same(called, wanted)))
+                            && led(closed.lead.as_deref())
+                    })
+                    .map(|closed| {
+                        closed
+                            .name
+                            .clone()
+                            .unwrap_or_else(|| closed.agent_id.clone())
+                    })
+            })
+    }
+
     /// Whether an agent here runs or recently ran `session_id`.
     pub fn knows_session(&self, session_id: &str) -> bool {
         let book = self.book.locked();

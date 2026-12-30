@@ -198,7 +198,7 @@ pub(crate) async fn find(
             caller_project.to_owned(),
         );
         blocking(move || {
-            let hosts = unknown_on(&core, &wanted);
+            let hosts = unknown_on(&core, &caller, &caller_project, &wanted);
             let boundary = (!caller.is_empty())
                 .then(|| roster::agent_boundary_snapshot(&core, &caller, &caller_project));
             Ok((hosts, boundary))
@@ -252,17 +252,26 @@ pub(crate) async fn find(
 }
 
 /// The reachable linked hosts to ask for `wanted`, none when an agent this host knows goes by it.
-fn unknown_on(core: &Core, wanted: &str) -> Vec<String> {
+fn unknown_on(core: &Core, caller: &str, caller_project: &str, wanted: &str) -> Vec<String> {
     let (name, on) = super::super::messages::on_host(wanted);
     let known = roster::listed(core).iter().any(|agent| {
         agent.agent_id == wanted
-            || agent.name.as_deref().is_some_and(|known| {
+            || (agent.name.as_deref().is_some_and(|known| {
                 known.eq_ignore_ascii_case(name)
                     && on.is_none_or(|on| {
                         roster::host_of(core, agent)
                             .is_some_and(|host| host.eq_ignore_ascii_case(on))
                     })
-            })
+            }) && (caller.is_empty()
+                || roster::check_space_access(
+                    core,
+                    caller,
+                    caller_project,
+                    &agent.project,
+                    &agent.agent_id,
+                    roster::AccessMode::List,
+                )
+                .is_ok()))
     });
     if known {
         return Vec::new();

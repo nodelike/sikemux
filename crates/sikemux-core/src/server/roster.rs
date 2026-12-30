@@ -878,7 +878,21 @@ fn closable(
     project: &str,
     caller: &str,
 ) -> Result<Listed, String> {
-    let target = resolve(core, agents, to, project, caller)?;
+    let target = match resolve(core, agents, to, project, caller) {
+        Ok(target) => target,
+        Err(why) => {
+            let (wanted, on) = super::messages::on_host(to.trim().trim_start_matches('@'));
+            if on.is_none() && !agents.iter().any(|agent| agent.agent_id == wanted) {
+                if let Some(name) = core.names().closed_worker_name(caller, wanted) {
+                    return Err(format!(
+                        "{} is already closed",
+                        super::names::at_name(&name)
+                    ));
+                }
+            }
+            return Err(why);
+        }
+    };
     if target.reach == Reach::Remote {
         return Ok(target);
     }
@@ -1625,18 +1639,34 @@ pub(crate) fn resolve_for_with_grant(
         .iter()
         .filter(named)
         .partition(|agent| agent.agent_id == caller);
-    if called.is_empty() && !yours.is_empty() {
+    // Keep bare-name resolution scoped to Spaces visible to the caller so name collisions
+    // across isolated Spaces never leak existence or trip false boundary refusals.
+    let visible: Vec<&Listed> = called
+        .into_iter()
+        .filter(|agent| {
+            check_space_access(
+                core,
+                caller,
+                project,
+                &agent.project,
+                &agent.agent_id,
+                AccessMode::List,
+            )
+            .is_ok()
+        })
+        .collect();
+    if visible.is_empty() && !yours.is_empty() {
         return Err("That agent is you".into());
     }
-    let allowed: Vec<&Listed> = called
+    let allowed: Vec<&Listed> = visible
         .iter()
         .copied()
         .filter(|agent| {
             check_space_access(core, caller, project, &agent.project, &agent.agent_id, mode).is_ok()
         })
         .collect();
-    if allowed.is_empty() && !called.is_empty() {
-        if let Some(first) = called.first() {
+    if allowed.is_empty() && !visible.is_empty() {
+        if let Some(first) = visible.first() {
             check_space_access(core, caller, project, &first.project, &first.agent_id, mode)?;
         }
     }

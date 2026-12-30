@@ -617,15 +617,15 @@ pub(crate) async fn ask(core: &Arc<Core>, request: &HarnessRequest) -> Result<Va
         mark_pick(pick, &mut choices);
     }
     (core.harness().questions).keep_pictures(&request.project, &mut choices)?;
+    let project_path = super::caller::project_of(core, request);
     let about_wanted = text_param(params, "about", 200)?;
     let (about, held_question) = match &about_wanted {
         Some(wanted) => match handed_question(core, &agent_id, wanted) {
             Some(about) => (Some(about), Some(wanted.clone())),
-            None => (about_of(core, &agent_id, wanted).await, None),
+            None => (about_of(core, &agent_id, &project_path, wanted).await, None),
         },
         None => (None, None),
     };
-    let project_path = super::caller::project_of(core, request);
     let held_work = held_question.as_deref().and_then(|id| {
         core.harness()
             .questions
@@ -1281,18 +1281,40 @@ async fn link_pages(core: &Core, question: &Question) {
     let _ = super::connection::blocking(linked).await;
 }
 
-/// The open agent `wanted` names, by name or id, looked for in the asker's project first. None
-/// when it is the asker itself, which the card already names.
-async fn about_of(core: &Arc<Core>, asker: &str, wanted: &str) -> Option<CallAsker> {
-    let wanted = wanted.trim_start_matches('@').to_owned();
-    let (core, asker) = (core.clone(), asker.to_owned());
+/// The open agent `wanted` names, by name or id, looked for in the asker's project first and
+/// scoped to Spaces visible to the asker. None when it is the asker itself, which the card already
+/// names.
+async fn about_of(
+    core: &Arc<Core>,
+    asker: &str,
+    asker_project: &str,
+    wanted: &str,
+) -> Option<CallAsker> {
+    let wanted = wanted.trim().trim_start_matches('@').to_owned();
+    let (core, asker, asker_project) = (core.clone(), asker.to_owned(), asker_project.to_owned());
     tokio::task::spawn_blocking(move || {
-        let project = core.names().get(&asker).map(|named| named.project);
+        let project = if !asker_project.is_empty() {
+            Some(asker_project)
+        } else {
+            core.names().get(&asker).map(|named| named.project)
+        };
+        let caller_project = project.as_deref().unwrap_or("");
         let found = (super::roster::listed(&core).into_iter())
             .filter(|listed| {
                 listed.agent_id == wanted
                     || (listed.name.as_deref())
                         .is_some_and(|name| name.eq_ignore_ascii_case(&wanted))
+            })
+            .filter(|listed| {
+                super::roster::check_space_access(
+                    &core,
+                    &asker,
+                    caller_project,
+                    &listed.project,
+                    &listed.agent_id,
+                    super::roster::AccessMode::List,
+                )
+                .is_ok()
             })
             .min_by_key(|listed| Some(&listed.project) != project.as_ref())?;
         (found.agent_id != asker).then(|| CallAsker {
