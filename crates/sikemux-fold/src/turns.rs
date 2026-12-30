@@ -375,14 +375,20 @@ fn work_fold_range(
     reply: (usize, usize),
     sent_shown: bool,
     use_segment_span: bool,
+    allow_open: bool,
 ) -> Option<TurnFold> {
     let parts = turn_parts(rows, start, end);
     let (first, last) = (rows.get(start)?, rows.get(end)?);
-    let (mut calls, mut worked, mut acted) = (0, false, false);
+    let (mut calls, mut worked, mut acted, mut pure_thought) = (0, false, false, true);
     let mut did = Did::default();
     for (row_idx, part_idx, part) in &parts {
         let in_reply = (*row_idx, *part_idx) >= reply && is_reply(part);
-        if in_reply || (sent_shown && is_sent(part)) || outlives(part) {
+        if in_reply {
+            pure_thought &= !matches!(part, ChatPart::Tool { .. });
+            continue;
+        }
+        if (sent_shown && is_sent(part)) || outlives(part) {
+            pure_thought &= !matches!(part, ChatPart::Tool { .. } | ChatPart::Subagent { .. });
             continue;
         }
         if let ChatPart::Tool {
@@ -394,12 +400,14 @@ fn work_fold_range(
         }
         worked |= !is_reply(part);
         acted |= !is_reply(part) && !matches!(part, ChatPart::Thought { .. });
+        pure_thought &= (*row_idx, *part_idx) < reply && matches!(part, ChatPart::Thought { .. });
     }
     let took = if use_segment_span {
         segment_span(rows, start, end, run_start)
     } else {
         turn_span(rows, start, end)
     };
+    let stopped = (rows.iter().take(end + 1).skip(start)).any(|row| row.stopped);
     worked.then(|| TurnFold {
         fold: WorkFold {
             id: first.msg.id.clone(),
@@ -409,8 +417,9 @@ fn work_fold_range(
             calls,
             took,
             thought: !acted,
+            stays_open: allow_open && !acted && pure_thought && !stopped,
             did: did.said(),
-            stopped: (rows.iter().take(end + 1).skip(start)).any(|row| row.stopped),
+            stopped,
             stretch: None,
         },
         reply,
@@ -427,7 +436,7 @@ fn work_fold_segment(rows: &[Row], start: usize, end: usize, run_start: usize) -
     let reply = parts
         .get(from)
         .map_or((end + 1, 0), |(row, at, _)| (*row, *at));
-    work_fold_range(rows, start, end, run_start, reply, !wrote, true)
+    work_fold_range(rows, start, end, run_start, reply, !wrote, true, false)
 }
 
 /// Folds completed pre-text work in a live segment `start..=end` right above its visible text.
@@ -436,6 +445,7 @@ fn work_fold_live_segment(
     start: usize,
     end: usize,
     run_start: usize,
+    single_segment: bool,
 ) -> Option<TurnFold> {
     let parts = turn_parts(rows, start, end);
     let mut from = parts.iter().position(
@@ -456,6 +466,7 @@ fn work_fold_live_segment(
         (reply_row, reply_part),
         false,
         true,
+        single_segment,
     )
 }
 
@@ -471,7 +482,9 @@ fn work_fold(rows: &[Row], start: usize, end: usize, cut_end: bool) -> Option<Tu
     let is_reply: fn(&ChatPart) -> bool = if wrote { is_reply } else { is_reply_or_sent };
     let from = reply_from(&parts, is_reply);
     let reply = (parts.get(from)).map_or((end + 1, 0), |(row, at, _)| (*row, *at));
-    work_fold_range(rows, start, end, start, reply, !wrote, false)
+    let finished = (rows.iter().take(end + 1).skip(start)).any(|row| row.finished);
+    let allow_open = wrote && finished && !cut_end;
+    work_fold_range(rows, start, end, start, reply, !wrote, false, allow_open)
 }
 
 fn row_shown(
@@ -778,7 +791,7 @@ fn inspect_wake(
     });
     let replied = wrote || (sent_shown && parts.iter().any(|(_, _, part)| is_sent(part)));
     let turn = work_fold_range(
-        rows, asst_start, asst_end, asst_start, reply, sent_shown, split,
+        rows, asst_start, asst_end, asst_start, reply, sent_shown, split, false,
     );
     let calls = turn.as_ref().map_or(0, |turn| turn.fold.calls);
     let did = (turn.as_ref()).map_or_else(Vec::new, |turn| turn.fold.did.clone());
@@ -904,10 +917,12 @@ fn settle_live_run(
     now: Option<u64>,
     touched: &mut Vec<usize>,
 ) {
-    for (seg_start, seg_end) in split_at_text(rows, start, end) {
+    let segments = split_at_text(rows, start, end);
+    let single_segment = segments.len() == 1;
+    for (seg_start, seg_end) in segments {
         let settled = rows.get(seg_end).is_some_and(row_has_visible_text);
         let turn = settled
-            .then(|| work_fold_live_segment(rows, seg_start, seg_end, start))
+            .then(|| work_fold_live_segment(rows, seg_start, seg_end, start, single_segment))
             .flatten();
         let read_from = causal_v(rows, seg_start, seg_end, seg_start, running_v, now);
         settle_single_run(
@@ -989,7 +1004,7 @@ fn settle_settled_run(
         );
         return;
     };
-    let first_turn = work_fold_range(rows, start, first_end, start, reply, !wrote, true);
+    let first_turn = work_fold_range(rows, start, first_end, start, reply, !wrote, true, false);
     settle_single_run(
         rows,
         start,
@@ -1130,6 +1145,7 @@ fn flush_stretch(
                 calls,
                 took,
                 thought,
+                stays_open: false,
                 did: Vec::new(),
                 stopped: false,
                 stretch: None,
@@ -1154,6 +1170,7 @@ fn flush_stretch(
                 calls,
                 took,
                 thought,
+                stays_open: false,
                 did: Vec::new(),
                 stopped: false,
                 stretch: (index == first_asst).then(|| Box::new(stretch.clone())),

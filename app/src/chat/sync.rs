@@ -1403,6 +1403,144 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    fn cut_off_thinking_fold_stays_shut_with_chevron_while_pure_thought_reply_stays_open(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (bench, updates, _asked, window) = chatting(cx);
+        window.update(|_, cx| crate::motion::set_motion(Motion::Off, cx));
+        updates
+            .send(Update::Connected("test".into()))
+            .expect("connected");
+
+        let has_toggle = |window: &mut VisualTestContext, id: &str| {
+            settle(window);
+            window.update(|window, _| {
+                gpui_base::test_support::snapshots(window)
+                    .iter()
+                    .filter(|element| element.visible())
+                    .filter_map(|element| Some(element.path().last()?.to_string()))
+                    .any(|found| found == id)
+            })
+        };
+        let scroll_max = |bench: &Entity<Workbench>, window: &mut VisualTestContext| {
+            settle(window);
+            window.update(|_, cx| {
+                let chat = bench.read(cx).chats.open.get("worker-1").expect("chat");
+                chat.transcript.read(cx).list().max_offset_for_scrollbar().y
+            })
+        };
+
+        let thoughts: Vec<serde_json::Value> = (0..25)
+            .map(|i| {
+                json!({
+                    "kind": "thought",
+                    "id": format!("th-{i}"),
+                    "text": format!(
+                        "Step {i}: Auditing recent commit history and checking mid-turn steering state across every active session."
+                    ),
+                })
+            })
+            .collect();
+
+        // 1. Cut-off thinking run (thought: true, staysOpen: false / omitted, shown: []):
+        // must render a chevron fold toggle (`work:m1`) and keep all thinking shut until opened.
+        let cut_rows = vec![
+            json!({
+                "id": "m0",
+                "role": "user",
+                "parts": [{ "kind": "text", "id": "u0", "text": "fix that shit." }],
+                "fromEvent": 0,
+            }),
+            json!({
+                "id": "m1",
+                "role": "assistant",
+                "parts": thoughts.clone(),
+                "fold": {
+                    "id": "m1",
+                    "last": "m1",
+                    "from": 25,
+                    "shown": [],
+                    "calls": 0,
+                    "took": 14988,
+                    "thought": true,
+                },
+                "fromEvent": 1,
+            }),
+            json!({
+                "id": "m2",
+                "role": "user",
+                "parts": [{ "kind": "text", "id": "u2", "text": "see bruv." }],
+                "fromEvent": 2,
+            }),
+        ];
+        attach(&updates, None, cut_rows, None, window);
+        assert!(
+            has_toggle(window, "work:m1"),
+            "cut-off thinking fold must render a chevron toggle"
+        );
+        assert_eq!(
+            scroll_max(&bench, window),
+            px(0.),
+            "cut-off thinking fold must keep its thinking trace shut"
+        );
+
+        let reader = window.update(|_, cx| {
+            let chat = bench.read(cx).chats.open.get("worker-1").expect("chat");
+            chat.reader.clone()
+        });
+        reader.update(window, |reading, cx| {
+            reading.opened.insert("m1".into());
+            cx.notify();
+        });
+        assert!(
+            scroll_max(&bench, window) > px(100.),
+            "opening the chevron toggle reveals the folded thinking trace"
+        );
+
+        // 2. Genuine pure thinking turn over a visible reply (staysOpen: true):
+        // renders without a chevron toggle and keeps thinking open over the reply.
+        let mut pure_parts = thoughts;
+        pure_parts.push(json!({
+            "kind": "text",
+            "id": "reply-1",
+            "text": "No. The cart stays in the browser.",
+        }));
+        let pure_rows = vec![
+            json!({
+                "id": "m10",
+                "role": "user",
+                "parts": [{ "kind": "text", "id": "u10", "text": "Will it lose its cart?" }],
+                "fromEvent": 10,
+            }),
+            json!({
+                "id": "m11",
+                "role": "assistant",
+                "parts": pure_parts,
+                "fold": {
+                    "id": "m11",
+                    "last": "m11",
+                    "from": 25,
+                    "shown": [25],
+                    "calls": 0,
+                    "took": 4000,
+                    "thought": true,
+                    "staysOpen": true,
+                },
+                "fromEvent": 11,
+            }),
+        ];
+        attach(&updates, None, pure_rows, None, window);
+        assert!(
+            !has_toggle(window, "work:m11"),
+            "pure thinking-only turn over reply stays plain without a chevron toggle"
+        );
+        assert!(
+            scroll_max(&bench, window) > px(100.),
+            "pure thinking-only turn over reply shows its thinking open"
+        );
+    }
+
+    #[gpui::test]
     fn optimistic_permission_mode_flips_immediately_coalesces_and_reconciles(
         cx: &mut gpui::TestAppContext,
     ) {

@@ -151,7 +151,7 @@ pub(super) fn row(
     let folded = quiet
         && match fold {
             // Thinking with nothing done stays out over the reply.
-            Some(fold) if fold.thought && stretch.is_none() => false,
+            Some(fold) if fold.stays_open && stretch.is_none() => false,
             Some(fold) => !looks.reading.opened.contains(&fold.id),
             None => live.is_some() && !looks.reading.live_open,
         };
@@ -1565,7 +1565,7 @@ pub(super) fn work(
     .into_iter()
     .chain((counted.into_iter()).map(|counted| format!("· {counted}").into_any_element()))
     .collect();
-    if fold.thought && stretch.is_none() {
+    if fold.stays_open && stretch.is_none() {
         let line = work_line(looks).children(says);
         return line_ruled(line, looks.rule).into_any_element();
     }
