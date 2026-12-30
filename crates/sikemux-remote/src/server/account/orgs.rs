@@ -19,7 +19,7 @@ use sikemux_view::device::{AccountOrg, OrgRole, ServerReach};
 use tokio::sync::watch;
 
 use super::api::host_send_any_on;
-use super::{folder_for, kept, profile, server_config};
+use super::{folder_for, kept, profile, server_config, PolicyCacheSource};
 use crate::accounts::protocol::{self, OrgMembership, OrgMemberships, OrgPlan, OrgRuleAdding};
 use crate::server::registry::ServerContext;
 use crate::server::remote_state::RemoteParts;
@@ -100,6 +100,8 @@ pub struct OrgAutonomyPolicyRecord {
     pub a2a_max_hops: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub a2a_max_turns: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_device_approval: Option<bool>,
 }
 
 /// Configured Ed25519 public keys used to verify signed org policy envelopes.
@@ -541,21 +543,27 @@ fn load_env_signing_keys() -> Option<PolicySigningKeys> {
     configured.then_some(keys)
 }
 
-fn resolve_signing_keys_on(core: &Core, server: &ServerContext) -> Option<PolicySigningKeys> {
+fn resolve_signing_keys_with_env(
+    server: &ServerContext,
+    dir: Option<&Path>,
+    env_keys: Option<PolicySigningKeys>,
+) -> Option<PolicySigningKeys> {
     let mut keys = server.account.policy_signing_keys().unwrap_or_default();
     let mut has_any = server.account.policy_signing_keys().is_some();
 
-    if let Some(env_keys) = load_env_signing_keys() {
-        if keys.default_key.is_none() {
-            keys.default_key = env_keys.default_key;
+    if !server.is_cloud() {
+        if let Some(env_keys) = env_keys {
+            if keys.default_key.is_none() {
+                keys.default_key = env_keys.default_key;
+            }
+            for (id, key) in env_keys.by_key_id {
+                keys.by_key_id.entry(id).or_insert(key);
+            }
+            for (org_id, key) in env_keys.by_org_id {
+                keys.by_org_id.entry(org_id).or_insert(key);
+            }
+            has_any = true;
         }
-        for (id, key) in env_keys.by_key_id {
-            keys.by_key_id.entry(id).or_insert(key);
-        }
-        for (org_id, key) in env_keys.by_org_id {
-            keys.by_org_id.entry(org_id).or_insert(key);
-        }
-        has_any = true;
     }
 
     if let Some((key_id, raw_key)) = server.policy_signing_key() {
@@ -570,8 +578,8 @@ fn resolve_signing_keys_on(core: &Core, server: &ServerContext) -> Option<Policy
         }
     }
 
-    if let Some(dir) = folder_for(core, server) {
-        let stored = server_config::read_sync(&dir);
+    if let Some(dir) = dir {
+        let stored = server_config::read_sync(dir);
         if let Some(raw_key) = stored.policy_public_key.as_deref() {
             if let Some(bytes) = decode_fixed_bytes::<32>(raw_key) {
                 if let Some(key_id) = stored
@@ -591,6 +599,11 @@ fn resolve_signing_keys_on(core: &Core, server: &ServerContext) -> Option<Policy
     }
 
     has_any.then_some(keys)
+}
+
+fn resolve_signing_keys_on(core: &Core, server: &ServerContext) -> Option<PolicySigningKeys> {
+    let env_keys = (!server.is_cloud()).then(load_env_signing_keys).flatten();
+    resolve_signing_keys_with_env(server, folder_for(core, server).as_deref(), env_keys)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -970,6 +983,13 @@ fn extract_autonomy_policies(
             .and_then(|v| u8::try_from(v).ok());
         let a2a_max_turns = extract_u64(policy, org, "a2aMaxTurns", "a2a_max_turns")
             .and_then(|v| u8::try_from(v).ok());
+        let require_device_approval = policy_field(
+            policy,
+            org,
+            "requireDeviceApproval",
+            "require_device_approval",
+        )
+        .and_then(serde_json::Value::as_bool);
 
         let has_policy_fields = yolo_mode.is_some()
             || enforce_fail_closed
@@ -985,7 +1005,8 @@ fn extract_autonomy_policies(
             || a2a_max_trust.is_some()
             || a2a_max_wakes_per_hour.is_some()
             || a2a_max_hops.is_some()
-            || a2a_max_turns.is_some();
+            || a2a_max_turns.is_some()
+            || require_device_approval.is_some();
 
         if has_policy_fields {
             records.push(OrgAutonomyPolicyRecord {
@@ -1012,6 +1033,7 @@ fn extract_autonomy_policies(
                 a2a_max_wakes_per_hour,
                 a2a_max_hops,
                 a2a_max_turns,
+                require_device_approval,
             });
         }
     }
@@ -1053,26 +1075,38 @@ fn autonomy_policy_on(
     core: &Core,
     server: &ServerContext,
     raw_org_id: &str,
-) -> (Option<OrgAutonomyPolicyRecord>, bool, bool, u64) {
+) -> (
+    Option<OrgAutonomyPolicyRecord>,
+    bool,
+    bool,
+    PolicyCacheSource,
+    u64,
+) {
     let reachable = server.account.orgs_policy_reachable();
-    if let Some((record, corrupt, generation)) =
+    if let Some((record, corrupt, source, generation)) =
         server.account.cached_autonomy_policy_with_gen(raw_org_id)
     {
-        return (record, reachable, corrupt, generation);
+        return (record, reachable, corrupt, source, generation);
     }
     if let (Some(owner), Some(dir)) = (server.remote.owner(), folder_for(core, server)) {
-        let (map, corrupt) = match read_autonomy_policies_sync(&dir, &owner) {
-            PolicyReadOutcome::Loaded(map) => (map, false),
-            PolicyReadOutcome::Missing => (HashMap::new(), false),
-            PolicyReadOutcome::Corrupt => (HashMap::new(), true),
+        let (map, corrupt, source) = match read_autonomy_policies_sync(&dir, &owner) {
+            PolicyReadOutcome::Loaded(map) => (map, false, PolicyCacheSource::LoadedFromDisk),
+            PolicyReadOutcome::Missing => (HashMap::new(), false, PolicyCacheSource::MissingOnDisk),
+            PolicyReadOutcome::Corrupt => (HashMap::new(), true, PolicyCacheSource::LoadedFromDisk),
         };
-        let (record, winning_corrupt, generation) = server
+        let (record, winning_corrupt, winning_source, generation) = server
             .account
-            .install_autonomy_policies_if_unloaded_and_get(raw_org_id, map, corrupt);
-        return (record, reachable, winning_corrupt, generation);
+            .install_autonomy_policies_if_unloaded_and_get(raw_org_id, map, corrupt, source);
+        return (
+            record,
+            reachable,
+            winning_corrupt,
+            winning_source,
+            generation,
+        );
     }
-    let (corrupt, generation) = server.account.autonomy_policy_corrupt_and_gen();
-    (None, reachable, corrupt, generation)
+    let (corrupt, source, generation) = server.account.autonomy_policy_state_and_gen();
+    (None, reachable, corrupt, source, generation)
 }
 
 /// Returns the cached autonomy policy record for `org_id` and whether the last org policy fetch
@@ -1081,7 +1115,7 @@ pub fn autonomy_policy(core: &Core, org_id: &str) -> (Option<OrgAutonomyPolicyRe
     let Some((server, raw_org_id)) = core.servers().for_org_str(org_id) else {
         return (None, true);
     };
-    let (record, reachable, _, _) = autonomy_policy_on(core, &server, &raw_org_id);
+    let (record, reachable, _, _, _) = autonomy_policy_on(core, &server, &raw_org_id);
     (record, reachable)
 }
 
@@ -1091,7 +1125,8 @@ fn autonomy_policy_verified_inner(
     raw_org_id: &str,
     kick_background_refresh: bool,
 ) -> (Option<OrgAutonomyPolicyRecord>, bool, PolicyVerification) {
-    let (record, reachable, corrupt, generation) = autonomy_policy_on(core, server, raw_org_id);
+    let (record, reachable, corrupt, source, generation) =
+        autonomy_policy_on(core, server, raw_org_id);
     if corrupt {
         return (
             record,
@@ -1101,10 +1136,43 @@ fn autonomy_policy_verified_inner(
             },
         );
     }
+    let keys = resolve_signing_keys_on(core, server);
     let Some(record) = record else {
+        let requires_signed = keys
+            .as_ref()
+            .is_some_and(|k| k.has_explicit_key_for_org(raw_org_id));
+        if requires_signed
+            && (!reachable
+                || source != PolicyCacheSource::FetchedFromServer
+                || keys.as_ref().is_some_and(|k| k.require_signed))
+        {
+            if kick_background_refresh && reachable {
+                maybe_kick_background_policy_refresh(core, server);
+            }
+            let reason = match source {
+                PolicyCacheSource::MissingOnDisk => {
+                    "cached orgs-policy.json is missing while a policy signing key is pinned"
+                }
+                PolicyCacheSource::Unloaded => {
+                    "signed org policy has not been fetched while a policy signing key is pinned"
+                }
+                PolicyCacheSource::LoadedFromDisk => {
+                    "cached orgs-policy.json is missing a signed policy entry for this organization"
+                }
+                PolicyCacheSource::FetchedFromServer => {
+                    "signed org policy is missing while a policy signing key is pinned"
+                }
+            };
+            return (
+                None,
+                reachable,
+                PolicyVerification::Tampered {
+                    reason: reason.into(),
+                },
+            );
+        }
         return (None, reachable, PolicyVerification::UnsignedAllowed);
     };
-    let keys = resolve_signing_keys_on(core, server);
     let sig = if let Some(cached) = server
         .account
         .cached_sig_verification(raw_org_id, generation, &keys)
@@ -1156,6 +1224,17 @@ pub fn autonomy_policy_verified(
     org_id: &str,
 ) -> (Option<OrgAutonomyPolicyRecord>, bool, PolicyVerification) {
     let Some((server, raw_org_id)) = core.servers().for_org_str(org_id) else {
+        if sikemux_accounts::OrgRef::parse(org_id)
+            .is_some_and(|parsed| !parsed.server_id.is_cloud())
+        {
+            return (
+                None,
+                false,
+                PolicyVerification::Tampered {
+                    reason: "owning organization server is not connected".into(),
+                },
+            );
+        }
         return (None, true, PolicyVerification::UnsignedAllowed);
     };
     autonomy_policy_verified_inner(core, &server, &raw_org_id, true)
@@ -1288,17 +1367,25 @@ async fn warm_cached_policies_if_unloaded(core: &Core, server: &ServerContext) {
     };
     match outcome {
         PolicyReadOutcome::Loaded(map) => {
-            let _ = server.account.set_autonomy_policies_if_unloaded(map, false);
+            let _ = server.account.set_autonomy_policies_if_unloaded(
+                map,
+                false,
+                PolicyCacheSource::LoadedFromDisk,
+            );
         }
         PolicyReadOutcome::Missing => {
-            let _ = server
-                .account
-                .set_autonomy_policies_if_unloaded(HashMap::new(), false);
+            let _ = server.account.set_autonomy_policies_if_unloaded(
+                HashMap::new(),
+                false,
+                PolicyCacheSource::MissingOnDisk,
+            );
         }
         PolicyReadOutcome::Corrupt => {
-            let _ = server
-                .account
-                .set_autonomy_policies_if_unloaded(HashMap::new(), true);
+            let _ = server.account.set_autonomy_policies_if_unloaded(
+                HashMap::new(),
+                true,
+                PolicyCacheSource::LoadedFromDisk,
+            );
         }
     }
 }
@@ -1806,7 +1893,7 @@ mod tests {
         // Deterministic TOCTOU reproduction: Thread A snapshots (valid, gen1), Thread B swaps in
         // tampered (bumping gen1 -> gen2 and clearing cache), then Thread A tries to store
         // SignedValid under gen1.
-        let (snap_record, _, gen1) = account
+        let (snap_record, _, _, gen1) = account
             .cached_autonomy_policy_with_gen("org_acme")
             .expect("cached policy");
         let snap_record = snap_record.expect("valid record");
@@ -1857,7 +1944,7 @@ mod tests {
 
         barrier.wait();
         for _ in 0..400 {
-            let Some((Some(rec), _, gen)) = account.cached_autonomy_policy_with_gen("org_acme")
+            let Some((Some(rec), _, _, gen)) = account.cached_autonomy_policy_with_gen("org_acme")
             else {
                 continue;
             };
@@ -2037,37 +2124,60 @@ mod tests {
             HashMap::from([("org_swishx".into(), valid.clone())]),
             false,
         );
-        assert!(!account.set_autonomy_policies_if_unloaded(HashMap::new(), true));
+        assert!(!account.set_autonomy_policies_if_unloaded(
+            HashMap::new(),
+            true,
+            PolicyCacheSource::LoadedFromDisk,
+        ));
         assert!(!account.orgs_policy_corrupt());
-        let (cached, corrupt, gen) = account
+        let (cached, corrupt, source, gen) = account
             .cached_autonomy_policy_with_gen("org_swishx")
             .expect("cache populated");
         assert!(!corrupt);
+        assert_eq!(source, PolicyCacheSource::FetchedFromServer);
         assert_eq!(gen, fresh_gen);
         assert_eq!(cached.expect("policy retained").org_id, "org_swishx");
 
         // 2. Cold-start install_autonomy_policies_if_unloaded_and_get never clobbers policies
         //    already installed by read_on (neither with empty Missing nor with Corrupt), and
         //    returns the winning fresh snapshot.
-        let (rec_missing, corrupt_missing, gen_missing) = account
-            .install_autonomy_policies_if_unloaded_and_get("org_swishx", HashMap::new(), false);
+        let (rec_missing, corrupt_missing, source_missing, gen_missing) = account
+            .install_autonomy_policies_if_unloaded_and_get(
+                "org_swishx",
+                HashMap::new(),
+                false,
+                PolicyCacheSource::MissingOnDisk,
+            );
         assert!(!corrupt_missing);
+        assert_eq!(source_missing, PolicyCacheSource::FetchedFromServer);
         assert_eq!(gen_missing, fresh_gen);
         assert_eq!(rec_missing.expect("fresh policy wins").org_id, "org_swishx");
 
-        let (rec_corrupt, corrupt_flag, gen_corrupt) = account
-            .install_autonomy_policies_if_unloaded_and_get("org_swishx", HashMap::new(), true);
+        let (rec_corrupt, corrupt_flag, source_corrupt, gen_corrupt) = account
+            .install_autonomy_policies_if_unloaded_and_get(
+                "org_swishx",
+                HashMap::new(),
+                true,
+                PolicyCacheSource::LoadedFromDisk,
+            );
         assert!(!corrupt_flag);
+        assert_eq!(source_corrupt, PolicyCacheSource::FetchedFromServer);
         assert_eq!(gen_corrupt, fresh_gen);
         assert_eq!(rec_corrupt.expect("fresh policy wins").org_id, "org_swishx");
         assert!(account.earliest_policy_renew_at_secs().is_some());
 
         // On an unloaded account, install_autonomy_policies_if_unloaded_and_get installs atomically.
         let cold = super::super::Account::default();
-        let (cold_rec, cold_corrupt, _) =
-            cold.install_autonomy_policies_if_unloaded_and_get("org_swishx", HashMap::new(), true);
+        let (cold_rec, cold_corrupt, cold_source, _) = cold
+            .install_autonomy_policies_if_unloaded_and_get(
+                "org_swishx",
+                HashMap::new(),
+                true,
+                PolicyCacheSource::LoadedFromDisk,
+            );
         assert!(cold_rec.is_none());
         assert!(cold_corrupt);
+        assert_eq!(cold_source, PolicyCacheSource::LoadedFromDisk);
         assert!(cold.orgs_policy_corrupt());
 
         // 3. Concurrent corrupt <-> valid recovery transitions never expose a torn
@@ -2094,7 +2204,7 @@ mod tests {
 
         barrier.wait();
         for _ in 0..1200 {
-            let (record, corrupt, _) = shared
+            let (record, corrupt, _, _) = shared
                 .cached_autonomy_policy_with_gen("org_swishx")
                 .expect("cache populated");
             match (record, corrupt) {
@@ -2120,11 +2230,16 @@ mod tests {
                 let cold_barrier = Arc::clone(&race_barrier);
                 let cold_reader = std::thread::spawn(move || {
                     cold_barrier.wait();
-                    let (rec, corrupt, _) = cold_acct
+                    let (rec, corrupt, _, _) = cold_acct
                         .install_autonomy_policies_if_unloaded_and_get(
                             "org_swishx",
                             HashMap::new(),
                             cold_corrupt_disk,
+                            if cold_corrupt_disk {
+                                PolicyCacheSource::LoadedFromDisk
+                            } else {
+                                PolicyCacheSource::MissingOnDisk
+                            },
                         );
                     if cold_corrupt_disk {
                         assert!(
@@ -2141,7 +2256,7 @@ mod tests {
                 );
                 cold_reader.join().expect("cold reader thread");
 
-                let (final_rec, final_corrupt, _) = raced
+                let (final_rec, final_corrupt, _, _) = raced
                     .cached_autonomy_policy_with_gen("org_swishx")
                     .expect("final cache populated");
                 assert!(
@@ -2156,5 +2271,82 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn cloud_server_ignores_env_policy_signing_key_override() {
+        use crate::server::registry::ServerEntry;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (_, pk) = test_keypair();
+        let env_keys = PolicySigningKeys::new().with_default_key(pk);
+
+        let cloud = ServerContext::cloud_default(Some(dir.path()));
+        assert!(
+            resolve_signing_keys_with_env(&cloud, None, Some(env_keys.clone())).is_none(),
+            "Cloud server must never accept SIKEMUX_ORG_POLICY_PUBLIC_KEY env override"
+        );
+
+        let ee_entry = ServerEntry::from_origin("https://ee.acme.example", None, None, false)
+            .expect("ee server entry");
+        let ee = ServerContext::new(ee_entry, Some(dir.path())).expect("ee server context");
+        let resolved = resolve_signing_keys_with_env(&ee, None, Some(env_keys))
+            .expect("non-Cloud server should accept env policy signing key");
+        assert_eq!(resolved.default_key, Some(pk));
+    }
+
+    #[test]
+    fn extracts_ee_wave1a_signed_policy_fields_and_verifies_canonical_payload() {
+        let (kp, pk) = test_keypair();
+        let now = 1_795_000_100;
+        let raw = serde_json::json!({
+            "orgs": [
+                {
+                    "id": "org_acme",
+                    "name": "Acme",
+                    "policy": {
+                        "yoloMode": "internal_only",
+                        "enforceFailClosed": true,
+                        "maxAutonomousShellRisk": "workspace_write",
+                        "allowedCliProviders": ["claude"],
+                        "autoModePolicy": "assisted",
+                        "egressMode": "allowlist",
+                        "allowedEgressDomains": ["api.acme.example"],
+                        "insightSharingLevel": "summary",
+                        "policyVersion": 7,
+                        "updatedAt": "2026-12-30T12:00:00.000Z",
+                        "issuedAt": 1_795_000_000,
+                        "expiresAt": 1_795_086_400,
+                        "offlineGraceSecs": 14_400,
+                        "policyKeyId": "org-policy-v1",
+                        "a2aEnabled": true,
+                        "a2aMaxTrust": "member",
+                        "a2aMaxWakesPerHour": 20,
+                        "a2aMaxHops": 3,
+                        "a2aMaxTurns": 12,
+                        "requireDeviceApproval": true
+                    }
+                }
+            ]
+        });
+        let mut policies = extract_autonomy_policies(&raw, Some(now));
+        assert_eq!(policies.len(), 1);
+        let record = policies.first_mut().expect("extracted policy");
+        assert_eq!(record.require_device_approval, Some(true));
+        assert_eq!(record.offline_grace_secs, Some(14_400));
+
+        // Exact 20-key canonical payload matching sikemux-ee Wave 1A signing.ts.
+        let payload = String::from_utf8(canonical_policy_payload(record)).expect("utf8");
+        assert_eq!(
+            payload,
+            r#"sikemux-org-policy|v1|{"a2aEnabled":true,"a2aMaxHops":3,"a2aMaxTrust":"member","a2aMaxTurns":12,"a2aMaxWakesPerHour":20,"allowedCliProviders":["claude"],"allowedEgressDomains":["api.acme.example"],"autoModePolicy":"assisted","egressMode":"allowlist","enforceFailClosed":true,"expiresAt":1795086400,"insightSharingLevel":"summary","issuedAt":1795000000,"keyId":"org-policy-v1","maxAutonomousShellRisk":"workspace_write","offlineGraceSecs":14400,"orgId":"org_acme","policyVersion":7,"updatedAt":"2026-12-30T12:00:00.000Z","yoloMode":"internal_only"}"#
+        );
+
+        sign_record(record, &kp);
+        let keys = PolicySigningKeys::new().with_key_id("org-policy-v1", pk);
+        assert_eq!(
+            verify_policy_record(record, Some(&keys), true, now),
+            PolicyVerification::Valid
+        );
     }
 }

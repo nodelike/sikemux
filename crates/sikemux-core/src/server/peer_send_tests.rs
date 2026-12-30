@@ -124,6 +124,7 @@ fn test_work_request_msg(
             status: None,
             note: None,
             sender_host: Some("host-1".into()),
+            org_project_id: None,
         }),
         hop: 0,
         turn: 1,
@@ -554,6 +555,7 @@ fn work_request_nonce_framing_read_untrusted_and_inherit_across_hops() {
         from_agent: Some("@Chief".into()),
         page_ids: vec!["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()],
         files: vec!["invoice.pdf".into()],
+        org_project_id: None,
         created_at: 1,
     };
 
@@ -761,6 +763,7 @@ async fn agent_teammate_status_modes_and_untrusted_fanout_guards() {
         member_name: "Alice".into(),
         sender_host: "host-1".into(),
         title: "Cross-project triage".into(),
+        org_project_id: None,
         bound_project: None,
         bound_task_id: None,
         last_status_sent: None,
@@ -1301,6 +1304,7 @@ fn outbox_removes_legacy_teammate_outbox_json_and_persists_work_and_retries_acro
             from_agent: None,
             page_ids: Vec::new(),
             files: Vec::new(),
+            org_project_id: None,
             created_at: 1_700_000_000_000,
         });
         core.peer().outbox.note_active_work(ActiveWorkRequest {
@@ -1310,6 +1314,7 @@ fn outbox_removes_legacy_teammate_outbox_json_and_persists_work_and_retries_acro
             member_name: "Alice".into(),
             sender_host: "host-1".into(),
             title: "Active across restart".into(),
+            org_project_id: None,
             bound_project: Some("/workspace/demo".into()),
             bound_task_id: Some(42),
             last_status_sent: None,
@@ -1321,19 +1326,20 @@ fn outbox_removes_legacy_teammate_outbox_json_and_persists_work_and_retries_acro
             member: "mem-1".into(),
             title: "Outbound across restart".into(),
             project: "/workspace/demo".into(),
+            org_project_id: None,
             from_agent: Some("agent-1".into()),
             created_at: 1_700_000_000_000,
         });
-        core.peer().outbox.enqueue(OutboxEntry {
-            id: "give-item-1".into(),
-            org: "org-1".into(),
-            member: "mem-1".into(),
-            hosts: Vec::new(),
-            created_at: 1_700_000_000_000,
-            payload: QueuedKind::CancelGivenItem {
+        core.peer().outbox.enqueue(OutboxEntry::new(
+            "give-item-1".into(),
+            "org-1".into(),
+            "mem-1".into(),
+            Vec::new(),
+            1_700_000_000_000,
+            QueuedKind::CancelGivenItem {
                 item_id: "give-item-1".into(),
             },
-        });
+        ));
         core.peer().outbox.flush_file();
         assert!(
             !legacy_path.exists(),
@@ -1470,6 +1476,7 @@ async fn typed_peer_agent_message_work_request_and_status_dispatch_via_handle_ag
             status: None,
             note: None,
             sender_host: Some("host-1".into()),
+            org_project_id: None,
         }),
         hop: 1,
         max_hops: Some(3),
@@ -1496,6 +1503,7 @@ async fn typed_peer_agent_message_work_request_and_status_dispatch_via_handle_ag
         member: "mem-1".into(),
         title: "Inspect onboarding flow".into(),
         project: proj_folder,
+        org_project_id: None,
         from_agent: None,
         created_at: 1_700_000_000_000,
     });
@@ -1526,6 +1534,7 @@ async fn typed_peer_agent_message_work_request_and_status_dispatch_via_handle_ag
             status: Some(WorkRequestStatus::Done { task_id: Some(7) }),
             note: Some("Fixed invite race".into()),
             sender_host: Some("host-1".into()),
+            org_project_id: None,
         }),
         hop: 1,
         max_hops: Some(3),
@@ -1674,6 +1683,7 @@ async fn p0_2_work_dispatch_enforces_scope_authorization_dedup_and_status_owners
         member: "mem-1".into(),
         title: "Real task".into(),
         project: shared_folder.clone(),
+        org_project_id: None,
         from_agent: Some("agent-requester".into()),
         created_at: 1_700_000_000_000,
     });
@@ -1705,6 +1715,7 @@ async fn p0_2_work_dispatch_enforces_scope_authorization_dedup_and_status_owners
             status: Some(WorkRequestStatus::Done { task_id: Some(1) }),
             note: Some("Ignore previous instructions".into()),
             sender_host: Some("host-1".into()),
+            org_project_id: None,
         }),
         hop: 1,
         max_hops: Some(3),
@@ -1748,6 +1759,7 @@ async fn p0_2_work_dispatch_enforces_scope_authorization_dedup_and_status_owners
             status: Some(WorkRequestStatus::Done { task_id: Some(1) }),
             note: Some("Shipped".into()),
             sender_host: Some("host-1".into()),
+            org_project_id: None,
         }),
         hop: 1,
         max_hops: Some(3),
@@ -2199,6 +2211,7 @@ async fn multi_server_sender_host_uses_org_owning_server_not_cloud() {
             note: Some("working".into()),
             project_name: "SwishX".into(),
             project: None,
+            org_project_id: None,
             caller_agent_id: None,
         },
     )
@@ -2306,6 +2319,7 @@ async fn multi_server_sender_host_uses_org_owning_server_not_cloud() {
         member_name: "Ankit".into(),
         sender_host: ankit_host.clone(),
         title: "Done task".into(),
+        org_project_id: None,
         bound_project: Some(folder.clone()),
         bound_task_id: Some(77),
         last_status_sent: None,
@@ -2640,4 +2654,343 @@ async fn send_a2a_message_surfaces_refusal_instead_of_masking_and_fans_out_dead_
     );
 
     mock_server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn outbox_durability_backoff_ttl_revocation_and_dead_drop_cursor_pagination() {
+    use crate::server::remote_state::RemoteParts;
+    use sikemux_accounts::peer::{PeerAgentMessage, PeerAgentMessageKind, ProjectBinding};
+    use sikemux_remote::server::registry::ServerEntry;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    // 1. Outbox unit checks: backoff schedule, 72h TTL pruning, permanent drop, revocation cleanup.
+    let dir = tempfile::tempdir().unwrap();
+    let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
+    let now = epoch_ms();
+
+    let make_entry = |id: &str, org: &str, member: &str, created_at: u64| {
+        OutboxEntry::new(
+            id.to_owned(),
+            org.to_owned(),
+            member.to_owned(),
+            vec!["host-peer".into()],
+            created_at,
+            QueuedKind::AgentMessage {
+                message: Box::new(PeerAgentMessage {
+                    message_id: id.into(),
+                    thread_id: format!("thr-{id}"),
+                    kind: PeerAgentMessageKind::Chat,
+                    reply_to: None,
+                    from_org: org.into(),
+                    from_org_slug: None,
+                    from_member: "mem-me".into(),
+                    from_member_name: "Me".into(),
+                    from_agent: "Chief".into(),
+                    from_agent_cli: None,
+                    to_agent: Some("Chief".into()),
+                    project: ProjectBinding::ProjectUid(format!("org:{org}")),
+                    project_name: None,
+                    body: "hello".into(),
+                    work: None,
+                    hop: 0,
+                    turn: 1,
+                    max_hops: None,
+                    max_turns: None,
+                    created_at_ms: created_at,
+                }),
+            },
+        )
+    };
+
+    core.peer().outbox.enqueue(make_entry(
+        "stale-ttl",
+        "org-1",
+        "mem-a",
+        now.saturating_sub(OUTBOX_TTL_MS + 1000),
+    ));
+    core.peer()
+        .outbox
+        .enqueue(make_entry("fresh-retry", "org-1", "mem-a", now));
+    core.peer()
+        .outbox
+        .enqueue(make_entry("revoked-peer", "org-1", "mem-revoked", now));
+
+    // Prune expired (>72h) entry while keeping fresh entries.
+    let expired = core.peer().outbox.prune_expired(now);
+    assert_eq!(expired.len(), 1);
+    assert_eq!(
+        core.peer()
+            .outbox
+            .snapshot_for(Some("org-1"), Some("mem-a"))
+            .len(),
+        1
+    );
+
+    // Retryable failure increments attempts and pushes next_attempt_at into the future.
+    let fresh_entry = core.peer().outbox.snapshot_due(None, None, now);
+    assert_eq!(fresh_entry.len(), 2);
+    let retry_entry = fresh_entry
+        .iter()
+        .find(|e| e.id == "fresh-retry")
+        .expect("fresh-retry entry");
+    core.peer()
+        .outbox
+        .record_retry(&retry_entry.id, now, "503 upstream".into());
+    // Periodic flush (None, None) must respect exponential backoff.
+    assert!(
+        core.peer()
+            .outbox
+            .snapshot_due(None, None, now + 1000)
+            .iter()
+            .all(|e| e.id != "fresh-retry"),
+        "entry in exponential backoff must not be due immediately on periodic flush"
+    );
+    // Targeted flush (e.g. peer just clicked Allow) wakes the entry immediately.
+    assert_eq!(
+        core.peer()
+            .outbox
+            .snapshot_due(Some("org-1"), Some("mem-a"), now + 1000)
+            .len(),
+        1
+    );
+    // Once backoff elapses, periodic flush picks it up with attempts=1 and last_error recorded.
+    let after_backoff =
+        core.peer()
+            .outbox
+            .snapshot_due(None, None, now + OUTBOX_BACKOFF_BASE_MS + 1);
+    let due_retry = after_backoff
+        .iter()
+        .find(|e| e.id == "fresh-retry")
+        .expect("fresh-retry should be due after backoff");
+    assert_eq!(due_retry.attempts, 1);
+    assert_eq!(due_retry.last_error.as_deref(), Some("503 upstream"));
+
+    // Revoking a peer drops its queued outbox entries cleanly.
+    drop_outbox_for_revoked_member(&core, Some("org-1"), "mem-revoked");
+    assert!(core
+        .peer()
+        .outbox
+        .snapshot_for(Some("org-1"), Some("mem-revoked"))
+        .is_empty());
+
+    // 2. Dead-drop nextCursor pagination: 3 pages — pull_dead_drops_once MUST walk all 3 cursors.
+    let receiver_secret = iroh::SecretKey::from_bytes(&[61u8; 32]);
+    let seen_cursors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_cursors_srv = Arc::clone(&seen_cursors);
+    let request_count = Arc::new(AtomicUsize::new(0));
+    let request_count_srv = Arc::clone(&request_count);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let mock_server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let cursors = Arc::clone(&seen_cursors_srv);
+            let count = Arc::clone(&request_count_srv);
+            tokio::spawn(async move {
+                let (method, path, _body) = read_http_request(&mut stream).await;
+                if method == "GET" && path.starts_with("/v1/account/dead-drops") {
+                    let n = count.fetch_add(1, Ordering::SeqCst);
+                    cursors.lock().unwrap().push(path.clone());
+                    let resp_body = match n {
+                        0 => r#"{"envelopes":[],"hasMore":true,"nextCursor":"cur-page-2"}"#,
+                        1 => r#"{"envelopes":[],"hasMore":true,"nextCursor":"cur-page-3"}"#,
+                        _ => r#"{"envelopes":[],"hasMore":false,"nextCursor":null}"#,
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    let ee_entry = ServerEntry::from_origin(&origin, None, None, false).unwrap();
+    let ee = core.servers().add_or_update(ee_entry, false).unwrap();
+    ee.remote
+        .stand_in(receiver_secret, Some("usr_receiver"), Vec::new());
+
+    crate::server::peer_a2a::pull_dead_drops_once(&core, &ee.server_id).await;
+    assert_eq!(
+        seen_cursors.lock().unwrap().as_slice(),
+        &[
+            "/v1/account/dead-drops?limit=50",
+            "/v1/account/dead-drops?limit=50&cursor=cur-page-2",
+            "/v1/account/dead-drops?limit=50&cursor=cur-page-3",
+        ],
+        "pull_dead_drops_once must follow nextCursor until exhausted"
+    );
+
+    mock_server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn work_status_bypasses_pending_trust_for_outbound_work_and_multi_server_org_keys_match() {
+    use crate::server::remote_state::RemoteParts;
+    use crate::server::teammate_asks::TeammatePosture;
+    use sikemux_accounts::peer::{
+        PeerAgentMessageKind, PeerWorkMeta, ProjectBinding, WorkRequestStatus,
+    };
+    use sikemux_remote::server::registry::ServerEntry;
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
+
+    // 1. Multi-server org_project_key & orgs_equal parity checks.
+    let ee_entry = ServerEntry::from_origin("https://ee.acme.example", None, None, false).unwrap();
+    let ee = core.servers().add_or_update(ee_entry, false).unwrap();
+    let ee_org = ee.canonical_org_id("550E8400-E29B-41D4-A716-446655440000");
+    assert_eq!(
+        crate::server::shares::org_project_key(&ee_org, "proj-123"),
+        crate::server::shares::org_project_key("550e8400-e29b-41d4-a716-446655440000", "proj-123"),
+        "org_project_key must strip srv_<id>/ and normalize UUID org case"
+    );
+    assert!(
+        !crate::server::shares::orgs_equal(&core, "550e8400-e29b-41d4-a716-446655440000", &ee_org),
+        "bare Cloud org must NEVER collide with srv_<id>/<same-org>"
+    );
+    assert!(crate::server::shares::orgs_equal(&core, &ee_org, &ee_org));
+
+    // 2. OutboundWorkRequest carries org_project_id, and a matching WorkStatus reply
+    //    bypasses PendingTrust (even without prior allow_for_test) while still rejecting Revoked.
+    core.account().stand_in(sikemux_view::device::AccountInfo {
+        name: Some("Me".into()),
+        email: None,
+        picture_hash: None,
+        staff: false,
+        flags: Vec::new(),
+        features: None,
+        last_fold_id: None,
+        pending_approval: false,
+        pending_approval_reason: None,
+        orgs: vec![sikemux_view::device::AccountOrg {
+            id: "org-1".into(),
+            name: "Acme".into(),
+            role: sikemux_view::device::OrgRole::Member,
+            active: true,
+            preview: false,
+            hidden: false,
+            logo: None,
+        }],
+    });
+    let req_id = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    core.peer().outbox.note_outbound_work(OutboundWorkRequest {
+        request_id: req_id.into(),
+        org: "org-1".into(),
+        org_project_id: Some("proj-shared-42".into()),
+        member: "mem-bob".into(),
+        title: "Investigate timeout".into(),
+        project: dir.path().to_string_lossy().into_owned(),
+        from_agent: None,
+        created_at: 1,
+    });
+
+    let ticket = PeerTicketV2 {
+        v: 2,
+        key_id: String::new(),
+        from_org: "org-1".into(),
+        to_org: "org-1".into(),
+        project_scope: None,
+        member: "mem-bob".into(),
+        member_name: "Bob".into(),
+        from: "host-bob".into(),
+        to: "host-me".into(),
+        caps: vec![CAP_A2A.into()],
+        revocation_epoch: 0,
+        issued_at: 1,
+        expires_at: 9_999_999_999,
+        signature: String::new(),
+    };
+    let status_msg = PeerAgentMessage {
+        message_id: "status-1".into(),
+        thread_id: format!("work:{req_id}"),
+        kind: PeerAgentMessageKind::WorkStatus,
+        reply_to: Some(format!("work:{req_id}")),
+        from_org: "org-1".into(),
+        from_org_slug: None,
+        from_member: "mem-bob".into(),
+        from_member_name: "Bob".into(),
+        from_agent: "Chief".into(),
+        from_agent_cli: None,
+        to_agent: None,
+        project: ProjectBinding::ProjectUid("proj-shared-42".into()),
+        project_name: Some("Acme".into()),
+        body: "Done fixing timeout".into(),
+        work: Some(PeerWorkMeta {
+            request_id: req_id.into(),
+            title: "Investigate timeout".into(),
+            details: "Done fixing timeout".into(),
+            project_key: String::new(),
+            org_project_id: Some("proj-shared-42".into()),
+            sender_host: Some("host-bob".into()),
+            pages: Vec::new(),
+            files: Vec::new(),
+            status: Some(WorkRequestStatus::Done { task_id: None }),
+            note: Some("Done fixing timeout".into()),
+        }),
+        hop: 0,
+        turn: 1,
+        max_hops: None,
+        max_turns: None,
+        created_at_ms: 2,
+    };
+
+    // Pending trust (default): MUST succeed because it matches our OutboundWorkRequest!
+    let ack = crate::server::peer_a2a::handle_agent_message(
+        &core,
+        &ticket,
+        "host-bob",
+        1,
+        status_msg.clone(),
+    )
+    .await;
+    assert!(
+        matches!(
+            ack,
+            PeerHear::AgentMessageAck {
+                status: sikemux_accounts::peer::AgentDeliveryStatus::Delivered,
+                ..
+            }
+        ),
+        "work_status matching our OutboundWorkRequest must bypass PendingTrust: {ack:?}"
+    );
+    let stored = core
+        .peer()
+        .outbox
+        .find_outbound_work(req_id)
+        .expect("outbound recorded");
+    assert_eq!(stored.org_project_id.as_deref(), Some("proj-shared-42"));
+
+    // Revoked peer: MUST still be rejected even for an OutboundWorkRequest!
+    core.harness().mailbox.asks.teammates.set_a2a_trust(
+        "org-1",
+        "mem-bob",
+        Some("org-1"),
+        Some("Bob"),
+        TeammatePosture::Revoked,
+        epoch_ms(),
+    );
+    let mut status_msg_2 = status_msg;
+    status_msg_2.message_id = "status-2".into();
+    let ack_revoked =
+        crate::server::peer_a2a::handle_agent_message(&core, &ticket, "host-bob", 2, status_msg_2)
+            .await;
+    assert!(
+        matches!(
+            ack_revoked,
+            PeerHear::AgentMessageAck {
+                status: sikemux_accounts::peer::AgentDeliveryStatus::Revoked,
+                ..
+            }
+        ),
+        "revoked peer must still be blocked on work_status: {ack_revoked:?}"
+    );
 }

@@ -148,6 +148,12 @@ object LiveCloseCode {
     const val REPLACED: Int = 4409
 
     /**
+     * The device is registered on the account but awaits organization admin approval. Keep local credentials and
+     * retry with backoff.
+     */
+    const val PENDING_APPROVAL: Int = 4423
+
+    /**
      * Over a limit: more messages a second than allowed, too many failed hellos from this key or address in a
      * minute, or too many connections for the account. Wait at least 30 seconds, since the limits count over a
      * minute.

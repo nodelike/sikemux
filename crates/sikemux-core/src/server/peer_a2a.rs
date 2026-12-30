@@ -29,7 +29,7 @@ use sikemux_view::peer_a2a::{
 };
 use sikemux_wire::protocol::ChatLaunch;
 
-use crate::accounts::{OrgRef, ServerId};
+use crate::accounts::ServerId;
 use crate::launch::PermissionMode;
 use crate::server::account::a2a;
 use crate::server::changed::{ChangedCore, Topic, What};
@@ -60,7 +60,7 @@ const MAX_SEEN_WORK_MESSAGE_IDS: usize = 512;
 const MAX_RECENT_HASHES_PER_THREAD: usize = 16;
 const MAX_PULL_QUEUE_ITEMS: usize = 128;
 const LOOP_RAPID_MESSAGES: usize = 4;
-const MAX_DEAD_DROP_PAGES: usize = 10;
+const MAX_DEAD_DROP_PAGES: usize = 20;
 const DEAD_DROP_PAGE_LIMIT: usize = 50;
 const DEFAULT_FEED_TURNS: usize = 30;
 const MAX_FEED_TURNS: usize = 100;
@@ -524,22 +524,9 @@ impl PeerA2A {
     }
 }
 
-/// Returns true when two canonical or bare Cloud org identifiers denote the same org.
-pub(crate) fn orgs_match(_core: &Core, a: &str, b: &str) -> bool {
-    let a = a.trim();
-    let b = b.trim();
-    if a.is_empty() || b.is_empty() {
-        return false;
-    }
-    if a == b {
-        return true;
-    }
-    match (OrgRef::parse(a), OrgRef::parse(b)) {
-        (Some(left), Some(right)) => {
-            left.server_id == right.server_id && left.org_id == right.org_id
-        }
-        _ => false,
-    }
+/// Returns true when two canonical or bare org identifiers denote the same org on the same server.
+pub(crate) fn orgs_match(core: &Core, a: &str, b: &str) -> bool {
+    shares::orgs_equal(core, a, b)
 }
 
 fn normalize_folder_key(path: &str) -> &str {
@@ -3033,7 +3020,7 @@ fn should_ack_dead_drop_result(result: &Result<PeerHear, String>) -> bool {
     }
 }
 
-async fn pull_dead_drops_once(core: &Arc<Core>, server_id: &ServerId) {
+pub(crate) async fn pull_dead_drops_once(core: &Arc<Core>, server_id: &ServerId) {
     let Some(server) = core.servers().get(server_id) else {
         return;
     };
@@ -3041,21 +3028,32 @@ async fn pull_dead_drops_once(core: &Arc<Core>, server_id: &ServerId) {
         return;
     }
     let mut seen: HashSet<String> = HashSet::new();
+    let mut cursor: Option<String> = None;
     for _ in 0..MAX_DEAD_DROP_PAGES {
-        let page = match a2a::list_dead_drops_on(&server, DEAD_DROP_PAGE_LIMIT, None).await {
-            Ok(page) => page,
-            Err(error) => {
-                eprintln!(
-                    "sikemux core: dead-drop list failed on {}: {error}",
-                    server.server_id
-                );
-                return;
-            }
-        };
-        if page.envelopes.is_empty() {
+        let page =
+            match a2a::list_dead_drops_on(&server, DEAD_DROP_PAGE_LIMIT, None, cursor.as_deref())
+                .await
+            {
+                Ok(page) => page,
+                Err(error) => {
+                    eprintln!(
+                        "sikemux core: dead-drop list failed on {}: {error}",
+                        server.server_id
+                    );
+                    return;
+                }
+            };
+        let next_cursor = page
+            .next_cursor
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(str::to_owned);
+        if page.envelopes.is_empty() && !(page.has_more && next_cursor.is_some()) {
             return;
         }
         let mut new_on_page = 0usize;
+        let mut acked_on_page = 0usize;
         for envelope in page.envelopes {
             if !seen.insert(envelope.message_id.clone()) {
                 continue;
@@ -3088,15 +3086,27 @@ async fn pull_dead_drops_once(core: &Arc<Core>, server_id: &ServerId) {
                 _ => {}
             }
             if should_ack {
-                if let Err(error) = a2a::ack_dead_drop_on(&server, &envelope.message_id).await {
-                    eprintln!(
-                        "sikemux core: dead-drop ack failed for message {} on {}: {error}",
-                        envelope.message_id, server.server_id
-                    );
+                match a2a::ack_dead_drop_on(&server, &envelope.message_id).await {
+                    Ok(_) => acked_on_page += 1,
+                    Err(error) => {
+                        eprintln!(
+                            "sikemux core: dead-drop ack failed for message {} on {}: {error}",
+                            envelope.message_id, server.server_id
+                        );
+                    }
                 }
             }
         }
-        if !page.has_more || new_on_page == 0 {
+        if !page.has_more {
+            return;
+        }
+        if let Some(next) = next_cursor {
+            if cursor.as_deref() == Some(next.as_str()) {
+                return;
+            }
+            cursor = Some(next);
+        } else if new_on_page == 0 || acked_on_page == 0 {
+            // Older servers without nextCursor only advance the head page when items are acked.
             return;
         }
     }

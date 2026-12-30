@@ -324,6 +324,11 @@
           "description": "A newer connection for the same device took over. Reconnecting at once would push that one off."
         },
         {
+          "const": 4423,
+          "title": "pendingApproval",
+          "description": "The device is registered on the account but awaits organization admin approval. Keep local credentials and retry with backoff."
+        },
+        {
           "const": 4429,
           "title": "overLimit",
           "description": "Over a limit: more messages a second than allowed, too many failed hellos from this key or address in a minute, or too many connections for the account. Wait at least 30 seconds, since the limits count over a minute."

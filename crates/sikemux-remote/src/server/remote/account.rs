@@ -262,12 +262,31 @@ impl live::Account for HostAccount {
         let Some(core) = self.core.upgrade() else {
             return;
         };
-        let reach = match link {
-            Link::Live => ServerReach::Connected,
-            Link::Connecting => ServerReach::Connecting,
-            Link::Offline => ServerReach::Unreachable,
+        let cleared_pending =
+            if link == Link::Live && self.server.account.pending_approval_reason().is_some() {
+                self.server.account.clear_pending_approval();
+                true
+            } else {
+                false
+            };
+        let reach_changed = match link {
+            Link::Live => self.server.set_reach(ServerReach::Connected, None),
+            Link::Connecting => {
+                if self.server.account.pending_approval_reason().is_some() {
+                    false
+                } else {
+                    self.server.set_reach(ServerReach::Connecting, None)
+                }
+            }
+            Link::Offline => {
+                if let Some(reason) = self.server.account.pending_approval_reason() {
+                    self.server
+                        .set_reach(ServerReach::PendingApproval, Some(reason))
+                } else {
+                    self.server.set_reach(ServerReach::Unreachable, None)
+                }
+            }
         };
-        let reach_changed = self.server.set_reach(reach, None);
         let changed = {
             let mut inner = self.server.remote.inner.locked();
             let changed = inner.link.map(|(current, _)| current) != Some(link);
@@ -276,11 +295,18 @@ impl live::Account for HostAccount {
             }
             changed
         };
-        if changed || reach_changed {
+        if changed || reach_changed || cleared_pending {
             if self.server.is_primary() {
                 announce(&core);
             }
             core.changed(What::Read(Topic::Account));
+        }
+        if cleared_pending {
+            let core_show = core.clone();
+            let server_show = self.server.clone();
+            sikemux_base::runtime::spawn_task(async move {
+                crate::server::account::show_on(&core_show, &server_show).await;
+            });
         }
         if link == Link::Live {
             let reconciling = core.clone();
@@ -319,6 +345,7 @@ impl live::Account for HostAccount {
 
     fn removed(&self, reason: Option<RevokeReason>) {
         if let Some(core) = self.core.upgrade() {
+            self.server.account.clear_pending_approval();
             self.server
                 .set_reach(ServerReach::Removed, Some(revoke_reason(reason).to_owned()));
             let_go_on(&core, &self.server, reason);
@@ -327,6 +354,38 @@ impl live::Account for HostAccount {
             }
             core.changed(What::Read(Topic::Account));
         }
+    }
+
+    fn pending_approval(&self, reason: Option<String>) {
+        let Some(core) = self.core.upgrade() else {
+            return;
+        };
+        let message = reason
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "This device is pending organization admin approval.".to_owned());
+        self.server
+            .account
+            .set_pending_approval(Some(message.clone()));
+        self.server
+            .set_reach(ServerReach::PendingApproval, Some(message));
+        {
+            let mut inner = self.server.remote.inner.locked();
+            inner.link = Some((Link::Offline, epoch_ms()));
+        }
+        if self.server.is_primary() {
+            announce(&core);
+        }
+        core.changed(What::Read(Topic::Account));
+        let core_show = core.clone();
+        let server_show = self.server.clone();
+        sikemux_base::runtime::spawn_task(async move {
+            crate::server::account::show_on(&core_show, &server_show).await;
+        });
+    }
+
+    fn is_pending_approval(&self) -> bool {
+        self.server.account.pending_approval_reason().is_some()
     }
 
     fn pushed(&self, push: Push, result: PushResult) {

@@ -2823,6 +2823,12 @@ export const schema = {
             "A newer connection for the same device took over. Reconnecting at once would push that one off.",
         },
         {
+          const: 4423,
+          title: "pendingApproval",
+          description:
+            "The device is registered on the account but awaits organization admin approval. Keep local credentials and retry with backoff.",
+        },
+        {
           const: 4429,
           title: "overLimit",
           description:

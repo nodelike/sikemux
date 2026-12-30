@@ -332,6 +332,8 @@ pub struct PeerWorkMeta {
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_project_id: Option<String>,
 }
 
 /// Bounded agent-to-agent coordination message carried over `PEER_ALPN` or an E2EE dead-drop.
@@ -825,6 +827,7 @@ mod tests {
                 status: None,
                 note: None,
                 sender_host: Some("host-a".into()),
+                org_project_id: None,
             }),
             hop: 1,
             max_hops: Some(3),
@@ -850,6 +853,7 @@ mod tests {
                 status: Some(WorkRequestStatus::Done { task_id: Some(42) }),
                 note: Some("Fixed backoff cap".into()),
                 sender_host: Some("host-b".into()),
+                org_project_id: None,
             }),
             ..work_req.clone()
         };

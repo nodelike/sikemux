@@ -1600,6 +1600,8 @@ pub enum LiveCloseCode {
     HelloTimeout,
     /// A newer connection for the same device took over. Reconnecting at once would push that one off.
     Replaced,
+    /// The device is registered on the account but awaits organization admin approval. Keep local credentials and retry with backoff.
+    PendingApproval,
     /// Over a limit: more messages a second than allowed, too many failed hellos from this key or address in a minute, or too many connections for the account. Wait at least 30 seconds, since the limits count over a minute.
     OverLimit,
     /// Something failed on the server. Reconnect with backoff.
@@ -1618,6 +1620,7 @@ impl LiveCloseCode {
             Self::Revoked => 4403,
             Self::HelloTimeout => 4408,
             Self::Replaced => 4409,
+            Self::PendingApproval => 4423,
             Self::OverLimit => 4429,
             Self::ServerError => 1011,
             Self::Restarting => 1012,
@@ -1632,6 +1635,7 @@ impl LiveCloseCode {
             4403 => Some(Self::Revoked),
             4408 => Some(Self::HelloTimeout),
             4409 => Some(Self::Replaced),
+            4423 => Some(Self::PendingApproval),
             4429 => Some(Self::OverLimit),
             1011 => Some(Self::ServerError),
             1012 => Some(Self::Restarting),

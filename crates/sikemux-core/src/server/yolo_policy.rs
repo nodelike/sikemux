@@ -113,7 +113,11 @@ fn resolve_org_id_for_cwd(core: &Core, cwd: &Path) -> Option<String> {
         .into_iter()
         .find(|space| space.id == space_id)
         .and_then(|space| space.org_id)?;
-    shares::active(core, &org_id).then_some(org_id)
+    if shares::active(core, &org_id) {
+        return Some(org_id);
+    }
+    let (_, _, verification) = account::autonomy_policy_verified(core, &org_id);
+    matches!(verification, PolicyVerification::Tampered { .. }).then_some(org_id)
 }
 
 fn org_display_name(core: &Core, org_id: &str) -> Option<String> {
@@ -2834,5 +2838,94 @@ mod tests {
             "sync policy checks must debounce background refresh to a single HTTP request"
         );
         server_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn missing_orgs_policy_with_pinned_signing_key_fails_closed_on_cold_start() {
+        use sikemux_remote::server::account::PolicyVerification;
+        use sikemux_remote::server::registry::ServerEntry;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let project_dir = dir.path().join("ee-repo");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+        let (_, pk) = test_keypair(88);
+        let ee_entry =
+            ServerEntry::from_origin("https://ee.acme.example", None, None, false).unwrap();
+        let ee = core.servers().add_or_update(ee_entry, false).unwrap();
+        ee.remote.stand_in(
+            iroh::SecretKey::from_bytes(&[12u8; 32]),
+            Some("usr_ee"),
+            Vec::new(),
+        );
+        ee.account
+            .set_policy_signing_keys(Some(PolicySigningKeys::new().with_default_key(pk)));
+        // Deliberately do NOT write orgs-policy.json or call set_autonomy_policies (cold start).
+        ee.account.set_orgs_policy_reachable(false);
+
+        let canonical_org = ee.canonical_org_id("org-acme");
+        let (rec, reachable, verification) =
+            account::autonomy_policy_verified(&core, &canonical_org);
+        assert!(rec.is_none());
+        assert!(!reachable);
+        assert!(
+            matches!(verification, PolicyVerification::Tampered { .. }),
+            "missing orgs-policy.json with pinned key must fail closed: {verification:?}"
+        );
+
+        let project = workspace::add_project(
+            &core,
+            sikemux_calls::workspace::AddProjectParams::at(project_dir.clone()),
+        )
+        .await
+        .unwrap();
+        workspace::set_spaces(
+            &core,
+            SpacesParams {
+                spaces: vec![SpaceInfo {
+                    id: "space-ee".into(),
+                    name: "Acme EE".into(),
+                    icon: String::new(),
+                    browser_profile: None,
+                    org_id: Some(canonical_org.clone()),
+                    chief: None,
+                    overlap_spaces: Vec::new(),
+                }],
+            },
+        )
+        .unwrap();
+        workspace::update_project(
+            &core,
+            sikemux_calls::workspace::UpdateProjectParams::space(
+                project.id,
+                Some("space-ee".into()),
+            ),
+        )
+        .unwrap();
+
+        let (mode, reason) = enforce_launch(&core, &project_dir, PermissionMode::Bypass, "claude");
+        assert_eq!(mode, PermissionMode::WorkspaceWrite);
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|r| r.contains("orgs-policy.json is missing")),
+            "expected fail-closed missing policy reason, got: {reason:?}"
+        );
+
+        // Disconnected non-Cloud org (`<detached_server_id>/org-acme`) must also fail closed.
+        let detached_entry =
+            ServerEntry::from_origin("https://detached.acme.example", None, None, false).unwrap();
+        let detached_org = format!("{}/org-acme", detached_entry.server_id);
+        let (rec_disc, reach_disc, ver_disc) =
+            account::autonomy_policy_verified(&core, &detached_org);
+        assert!(rec_disc.is_none());
+        assert!(!reach_disc);
+        assert!(
+            matches!(ver_disc, PolicyVerification::Tampered { .. }),
+            "disconnected non-Cloud org must fail closed: {ver_disc:?}"
+        );
     }
 }

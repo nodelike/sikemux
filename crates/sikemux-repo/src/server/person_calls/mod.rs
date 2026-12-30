@@ -179,7 +179,7 @@ pub struct Raise {
 }
 
 impl Raise {
-    fn into_entry(self, id: String) -> Entry {
+    fn into_entry(self, id: String, from_person: Option<Teammate>) -> Entry {
         let call = PersonCall {
             id,
             project: self.project,
@@ -188,7 +188,7 @@ impl Raise {
             asker: self.asker,
             joined: Vec::new(),
             about: None,
-            from_person: None,
+            from_person,
             from_note: None,
             forwarded: None,
             returned_by: None,
@@ -1555,6 +1555,20 @@ fn settled_at(call: &PersonCall) -> u64 {
 /// Puts a call to the person, or joins `raise.asker` to the open call of the project with the
 /// same key. Answers the call's id, or why a production call could not be raised.
 pub fn raise(core: &Core, raise: Raise) -> Result<String, String> {
+    raise_inner(core, raise, None)
+}
+
+/// Like [`raise`], attributing the card to a teammate (`from_person`) so Story Deck surfaces it
+/// cleanly even when `raise.asker.agent_id` is empty.
+pub fn raise_with_from_person(
+    core: &Core,
+    raise: Raise,
+    from_person: Teammate,
+) -> Result<String, String> {
+    raise_inner(core, raise, Some(from_person))
+}
+
+fn raise_inner(core: &Core, raise: Raise, from_person: Option<Teammate>) -> Result<String, String> {
     let calls = core.person_calls();
     let (id, newly_raised) = {
         let mut book = calls.book.locked();
@@ -1578,7 +1592,7 @@ pub fn raise(core: &Core, raise: Raise) -> Result<String, String> {
             }
             None => {
                 let id = uuid::Uuid::new_v4().simple().to_string();
-                let raised = raise.into_entry(id.clone());
+                let raised = raise.into_entry(id.clone(), from_person);
                 let call = match &raised {
                     Entry::Raised { call, .. } => Some((**call).clone()),
                     _ => None,
@@ -1600,7 +1614,7 @@ pub fn raise(core: &Core, raise: Raise) -> Result<String, String> {
 /// Puts a call the person is only told of, already settled with `outcome`. It never waits on them.
 pub fn told(core: &Core, raise: Raise, outcome: CallOutcome) -> String {
     let id = uuid::Uuid::new_v4().simple().to_string();
-    let raised = raise.into_entry(id.clone());
+    let raised = raise.into_entry(id.clone(), None);
     {
         let mut book = core.person_calls().book.locked();
         core.person_calls().write(&mut book, raised);

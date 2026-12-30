@@ -351,6 +351,8 @@ enum LiveCloseCode: Int, Sendable {
     case helloTimeout = 4408
     /// A newer connection for the same device took over. Reconnecting at once would push that one off.
     case replaced = 4409
+    /// The device is registered on the account but awaits organization admin approval. Keep local credentials and retry with backoff.
+    case pendingApproval = 4423
     /// Over a limit: more messages a second than allowed, too many failed hellos from this key or address in a minute, or too many connections for the account. Wait at least 30 seconds, since the limits count over a minute.
     case overLimit = 4429
     /// Something failed on the server. Reconnect with backoff.

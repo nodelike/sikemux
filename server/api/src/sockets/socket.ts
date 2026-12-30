@@ -58,6 +58,7 @@ interface CloseCodes {
   badMessage: number;
   unauthenticated: number;
   helloTimeout: number;
+  pendingApproval?: number;
   overLimit: number;
   serverError: number;
   overloaded: number;
@@ -80,7 +81,20 @@ export interface SocketContext {
 }
 
 export class HelloRefused extends Error {}
+export class HelloPendingApproval extends HelloRefused {}
 class HelloLimited extends HelloRefused {}
+
+/** Truncates a WebSocket close reason to <= 120 UTF-8 bytes (RFC 6455 cap is 123). */
+export function trimCloseReason(reason: string): string {
+  const clean = reason.trim();
+  if (Buffer.byteLength(clean, "utf8") <= 120) return clean;
+  let out = "";
+  for (const ch of clean) {
+    if (Buffer.byteLength(out + ch, "utf8") > 120) break;
+    out += ch;
+  }
+  return out;
+}
 
 const protocol = validator();
 
@@ -226,12 +240,12 @@ export abstract class ChallengedSocket<
         { userId: account, key, role: "host" },
       );
       if (!standing.standing) {
-        throw new HelloRefused(
-          standing.message ??
-            (standing.reason === "pending_approval"
-              ? "device pending approval"
-              : "device not permitted"),
-        );
+        if (standing.reason === "pending_approval") {
+          throw new HelloPendingApproval(
+            standing.message ?? "device pending approval",
+          );
+        }
+        throw new HelloRefused(standing.message ?? "device not permitted");
       }
     }
     return account;
@@ -321,6 +335,17 @@ export abstract class ChallengedSocket<
     } catch (error) {
       if (!(error instanceof HelloRefused || error instanceof ApiFailure))
         throw error;
+      if (error instanceof HelloPendingApproval) {
+        this.log.info(
+          { role: hello.role, key: hello.key?.slice(0, 8), why: error.message },
+          `held a ${this.kind.name} hello pending device approval`,
+        );
+        this.close(
+          this.kind.codes.pendingApproval ?? 4423,
+          trimCloseReason(error.message || "device pending approval"),
+        );
+        return;
+      }
       for (const key of failedHelloKeys(this.kind.name, this.ip, hello.key))
         limiter.allow(key, options.failedHellosPerMinute);
       this.log.info(

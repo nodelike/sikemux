@@ -5,6 +5,7 @@ import type { LiveDeviceMessage, LiveServerMessage } from "@sikemux/protocol";
 import WebSocket from "ws";
 
 import type { Database } from "../src/db.ts";
+import type { ServerExtension } from "../src/extension.ts";
 import { RateLimiter } from "../src/limits.ts";
 import type { LiveOptions } from "../src/live/options.ts";
 import { Presence } from "../src/live/hub.ts";
@@ -28,10 +29,11 @@ export async function runApi(
   database: Database,
   options: Partial<LiveOptions> = {},
   push: Partial<Pick<PusherOptions, "providers" | "limits" | "sleep">> = {},
+  extension?: ServerExtension,
 ): Promise<Running> {
   const limiter = new RateLimiter();
   const presence = new Presence();
-  const app = testApp(database, limiter, { presence });
+  const app = testApp(database, limiter, { presence, extension });
   const server = await new Promise<Server>((resolve) => {
     const started = serve(
       { fetch: app.fetch, hostname: "127.0.0.1", port: 0 },
@@ -54,6 +56,7 @@ export async function runApi(
     appOrigin: APP_ORIGIN,
     pusher,
     presence,
+    extension,
     options: { coalesceMs: 10, ...options },
   });
   const { port } = server.address() as AddressInfo;

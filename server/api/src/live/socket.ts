@@ -21,7 +21,9 @@ import type { Logger } from "../log.ts";
 import type { Pusher } from "../push/send.ts";
 import {
   ChallengedSocket,
+  HelloPendingApproval,
   HelloRefused,
+  trimCloseReason,
   type SocketContext,
   type SocketKind,
 } from "../sockets/socket.ts";
@@ -345,12 +347,12 @@ export class LiveSocket extends ChallengedSocket<
           role: hello.role,
         });
         if (!standing.standing) {
-          throw new HelloRefused(
-            standing.message ??
-              (standing.reason === "pending_approval"
-                ? "device pending approval"
-                : "device not permitted"),
-          );
+          if (standing.reason === "pending_approval") {
+            throw new HelloPendingApproval(
+              standing.message ?? "device pending approval",
+            );
+          }
+          throw new HelloRefused(standing.message ?? "device not permitted");
         }
       }
       return {
@@ -382,7 +384,13 @@ export class LiveSocket extends ChallengedSocket<
   }
 
   /** Whether the connection may still read the account, or why it may not. */
-  private async standing(who: Who): Promise<RevokeReason | null> {
+  private async standing(
+    who: Who,
+  ): Promise<
+    | { kind: "revoked"; reason: RevokeReason }
+    | { kind: "pending_approval"; message: string }
+    | null
+  > {
     const { db } = this.context;
     if (who.role === "web") {
       const user = await db
@@ -390,7 +398,9 @@ export class LiveSocket extends ChallengedSocket<
         .select("deleted_at")
         .where("id", "=", who.userId)
         .executeTakeFirst();
-      return user?.deleted_at ? "account_deleted" : null;
+      return user?.deleted_at
+        ? { kind: "revoked", reason: "account_deleted" }
+        : null;
     }
     const device = await db
       .selectFrom("devices")
@@ -404,7 +414,15 @@ export class LiveSocket extends ChallengedSocket<
           key: who.key,
           role: who.role,
         });
-        if (!standing.standing) return "removed";
+        if (!standing.standing) {
+          if (standing.reason === "pending_approval") {
+            return {
+              kind: "pending_approval",
+              message: standing.message ?? "device pending approval",
+            };
+          }
+          return { kind: "revoked", reason: "removed" };
+        }
       }
       return null;
     }
@@ -413,7 +431,7 @@ export class LiveSocket extends ChallengedSocket<
       .select("reason")
       .where("key", "=", who.key)
       .executeTakeFirst();
-    return gone?.reason ?? "removed";
+    return { kind: "revoked", reason: gone?.reason ?? "removed" };
   }
 
   /** The next frame of events after what was sent, or nothing when the device has them all. */
@@ -434,9 +452,20 @@ export class LiveSocket extends ChallengedSocket<
 
   private async deliver(who: Who) {
     if (this.phase !== "open") return;
-    const reason = await this.standing(who);
-    if (reason) {
-      await this.farewell(who, reason);
+    const outcome = await this.standing(who);
+    if (outcome) {
+      if (outcome.kind === "pending_approval") {
+        this.log.info(
+          { role: who.role, key: keyOf(who)?.slice(0, 8) },
+          "paused a live connection pending device approval",
+        );
+        this.close(
+          LiveCloseCode.pendingApproval,
+          trimCloseReason(outcome.message),
+        );
+        return;
+      }
+      await this.farewell(who, outcome.reason);
       return;
     }
     const { options } = this.context;

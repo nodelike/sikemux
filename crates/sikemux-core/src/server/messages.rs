@@ -826,7 +826,9 @@ pub(crate) fn resolve_peer_a2a_target(
                 })
                 .map(sikemux_accounts::peer::ProjectBinding::RepoHash)
                 .unwrap_or_else(|| {
-                    sikemux_accounts::peer::ProjectBinding::ProjectUid(project.to_owned())
+                    sikemux_accounts::peer::ProjectBinding::ProjectUid(
+                        super::shares::org_space_key(&tm.org_id),
+                    )
                 });
             (binding, None)
         };

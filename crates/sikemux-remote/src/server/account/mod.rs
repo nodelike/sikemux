@@ -117,10 +117,20 @@ pub(crate) struct CachedSigVerification {
     pub(crate) outcome: orgs::SigVerification,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PolicyCacheSource {
+    #[default]
+    Unloaded,
+    MissingOnDisk,
+    LoadedFromDisk,
+    FetchedFromServer,
+}
+
 #[derive(Default)]
 struct AutonomyPolicyCache {
     policies: Option<HashMap<String, OrgAutonomyPolicyRecord>>,
     corrupt: bool,
+    source: PolicyCacheSource,
 }
 
 pub struct Account {
@@ -264,6 +274,7 @@ impl Account {
         let generation = {
             let mut guard = self.autonomy_policies.locked();
             guard.policies = Some(policies);
+            guard.source = PolicyCacheSource::FetchedFromServer;
             self.policy_cache_gen.fetch_add(1, Ordering::AcqRel) + 1
         };
         self.verified_signatures.locked().clear();
@@ -280,11 +291,24 @@ impl Account {
             let mut guard = self.autonomy_policies.locked();
             guard.corrupt = corrupt;
             guard.policies = Some(policies);
+            guard.source = PolicyCacheSource::FetchedFromServer;
             self.policy_cache_gen.fetch_add(1, Ordering::AcqRel) + 1
         };
         self.verified_signatures.locked().clear();
         self.notify_policy_renewal();
         generation
+    }
+
+    pub(crate) fn clear_autonomy_policies(&self) {
+        {
+            let mut guard = self.autonomy_policies.locked();
+            guard.corrupt = false;
+            guard.policies = None;
+            guard.source = PolicyCacheSource::Unloaded;
+            self.policy_cache_gen.fetch_add(1, Ordering::AcqRel);
+        }
+        self.verified_signatures.locked().clear();
+        self.notify_policy_renewal();
     }
 
     pub(crate) fn autonomy_policies_unloaded(&self) -> bool {
@@ -295,6 +319,7 @@ impl Account {
         &self,
         policies: HashMap<String, OrgAutonomyPolicyRecord>,
         corrupt: bool,
+        source: PolicyCacheSource,
     ) -> bool {
         let installed = {
             let mut guard = self.autonomy_policies.locked();
@@ -303,6 +328,7 @@ impl Account {
             } else {
                 guard.corrupt = corrupt;
                 guard.policies = Some(policies);
+                guard.source = source;
                 self.policy_cache_gen.fetch_add(1, Ordering::AcqRel);
                 true
             }
@@ -314,15 +340,22 @@ impl Account {
         installed
     }
 
-    /// Installs `(policies, corrupt)` only if the autonomy policy cache is still unloaded, and
-    /// returns the winning `(record, corrupt, generation)` snapshot for `org_id` under the same
-    /// mutex critical section so cold-start disk loads never clobber concurrent network refreshes.
+    /// Installs `(policies, corrupt, source)` only if the autonomy policy cache is still unloaded,
+    /// and returns the winning `(record, corrupt, source, generation)` snapshot for `org_id` under
+    /// the same mutex critical section so cold-start disk loads never clobber concurrent network
+    /// refreshes.
     pub(crate) fn install_autonomy_policies_if_unloaded_and_get(
         &self,
         org_id: &str,
         policies: HashMap<String, OrgAutonomyPolicyRecord>,
         corrupt: bool,
-    ) -> (Option<OrgAutonomyPolicyRecord>, bool, u64) {
+        source: PolicyCacheSource,
+    ) -> (
+        Option<OrgAutonomyPolicyRecord>,
+        bool,
+        PolicyCacheSource,
+        u64,
+    ) {
         let (installed, snapshot) = {
             let mut guard = self.autonomy_policies.locked();
             let (installed, generation) = if guard.policies.is_some() {
@@ -330,6 +363,7 @@ impl Account {
             } else {
                 guard.corrupt = corrupt;
                 guard.policies = Some(policies);
+                guard.source = source;
                 (
                     true,
                     self.policy_cache_gen.fetch_add(1, Ordering::AcqRel) + 1,
@@ -339,7 +373,7 @@ impl Account {
                 .policies
                 .as_ref()
                 .and_then(|map| map.get(org_id).cloned());
-            (installed, (record, guard.corrupt, generation))
+            (installed, (record, guard.corrupt, guard.source, generation))
         };
         if installed {
             self.verified_signatures.locked().clear();
@@ -386,9 +420,13 @@ impl Account {
         self.policy_signing_keys.locked().clone()
     }
 
-    pub(crate) fn autonomy_policy_corrupt_and_gen(&self) -> (bool, u64) {
+    pub(crate) fn autonomy_policy_state_and_gen(&self) -> (bool, PolicyCacheSource, u64) {
         let guard = self.autonomy_policies.locked();
-        (guard.corrupt, self.policy_cache_gen.load(Ordering::Acquire))
+        (
+            guard.corrupt,
+            guard.source,
+            self.policy_cache_gen.load(Ordering::Acquire),
+        )
     }
 
     pub(crate) fn cached_sig_verification(
@@ -441,12 +479,18 @@ impl Account {
     pub(crate) fn cached_autonomy_policy_with_gen(
         &self,
         org_id: &str,
-    ) -> Option<(Option<OrgAutonomyPolicyRecord>, bool, u64)> {
+    ) -> Option<(
+        Option<OrgAutonomyPolicyRecord>,
+        bool,
+        PolicyCacheSource,
+        u64,
+    )> {
         let guard = self.autonomy_policies.locked();
         guard.policies.as_ref().map(|map| {
             (
                 map.get(org_id).cloned(),
                 guard.corrupt,
+                guard.source,
                 self.policy_cache_gen.load(Ordering::Acquire),
             )
         })
@@ -949,9 +993,7 @@ pub async fn sign_out_on(
     *server.account.last_fold_id.locked() = None;
     server.account.clear_pending_approval();
     server.account.set_orgs_policy_reachable(true);
-    let _ = server
-        .account
-        .set_autonomy_policies_with_corrupt(HashMap::new(), false);
+    server.account.clear_autonomy_policies();
     server.account.max_policy_versions.locked().clear();
     (core.remote_above().autonomy_policies_changed)(core);
     remote::set_owner_on(core, server, None, peer).await?;

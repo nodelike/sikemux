@@ -98,10 +98,14 @@ pub async fn register(core: &Core, registration: &ShareRegistration) -> CoreResu
         let response = send_on(&server, Method::PUT, PATH, &outbound).await?;
         let status = response.status();
         if status.is_success() {
+            if server.account.pending_approval_reason().is_some() {
+                server.account.clear_pending_approval();
+                super::show_on(core, &server).await;
+            }
             return Ok(());
         }
         if status != StatusCode::CONFLICT || tries == 2 {
-            return Err(refused(response).await);
+            return Err(refused_on(core, &server, response).await);
         }
     }
 }
@@ -149,10 +153,34 @@ pub async fn rename_share(core: &Core, rename: &ShareRename) -> CoreResult<Renam
         }
         match send_on(&server, Method::POST, &format!("{PATH}/rename"), rename).await {
             Ok(response) => match response.status() {
-                status if status.is_success() => return Ok(Renamed::Moved),
+                status if status.is_success() => {
+                    if server.account.pending_approval_reason().is_some() {
+                        server.account.clear_pending_approval();
+                        super::show_on(core, &server).await;
+                    }
+                    return Ok(Renamed::Moved);
+                }
                 StatusCode::CONFLICT => {}
-                StatusCode::FORBIDDEN => outcome = Renamed::HeldElsewhere,
-                _ => last_error = Some(refused(response).await),
+                StatusCode::FORBIDDEN => {
+                    let said = response.text().await.unwrap_or_default();
+                    if let Some(reason) =
+                        crate::accounts::auth_config::device_pending_approval_reason(
+                            StatusCode::FORBIDDEN.as_u16(),
+                            &said,
+                        )
+                    {
+                        server.account.set_pending_approval(Some(reason.clone()));
+                        server.set_reach(
+                            sikemux_view::device::ServerReach::PendingApproval,
+                            Some(reason.clone()),
+                        );
+                        super::show_on(core, &server).await;
+                        last_error = Some(reason.into());
+                    } else {
+                        outcome = Renamed::HeldElsewhere;
+                    }
+                }
+                _ => last_error = Some(refused_on(core, &server, response).await),
             },
             Err(error) => last_error = Some(error),
         }
@@ -180,9 +208,20 @@ async fn send_on(
     host_send_any_on(server, method, path, Some(body)).await
 }
 
-async fn refused(response: reqwest::Response) -> CoreError {
+async fn refused_on(core: &Core, server: &ServerContext, response: reqwest::Response) -> CoreError {
     let status = response.status();
     let said = response.text().await.unwrap_or_default();
+    if let Some(reason) =
+        crate::accounts::auth_config::device_pending_approval_reason(status.as_u16(), &said)
+    {
+        server.account.set_pending_approval(Some(reason.clone()));
+        server.set_reach(
+            sikemux_view::device::ServerReach::PendingApproval,
+            Some(reason.clone()),
+        );
+        super::show_on(core, server).await;
+        return reason.into();
+    }
     if let Ok(parsed) = sikemux_base::json::from_str::<ApiError>(&said) {
         return parsed.error.message.into();
     }
@@ -205,7 +244,7 @@ pub async fn request_repo_approval(
     };
     let response = send_on(&server, Method::POST, &path, &body).await?;
     if !response.status().is_success() {
-        return Err(refused(response).await);
+        return Err(refused_on(core, &server, response).await);
     }
     let bytes = response
         .bytes()

@@ -213,8 +213,11 @@ async fn send_work_request_inner(
         && shares::space_home_org(core, &project_folder)
             .as_deref()
             .is_some_and(|space_org| peer_a2a::orgs_match(core, space_org, &params.org));
-    let project_binding = if let Some(link) = org_project_link.as_ref() {
-        ProjectBinding::ProjectUid(link.org_project_id.clone())
+    let org_project_id = org_project_link
+        .as_ref()
+        .map(|link| link.org_project_id.clone());
+    let project_binding = if let Some(pid) = org_project_id.as_ref() {
+        ProjectBinding::ProjectUid(pid.clone())
     } else if is_space_home || project_key.is_empty() {
         ProjectBinding::ProjectUid(shares::org_space_key(&params.org))
     } else {
@@ -250,6 +253,7 @@ async fn send_work_request_inner(
             status: None,
             note: None,
             sender_host: Some(sender_host),
+            org_project_id: org_project_id.clone(),
         }),
         hop: 0,
         turn: 1,
@@ -265,13 +269,14 @@ async fn send_work_request_inner(
         member: params.member.clone(),
         title,
         project: project_folder.clone(),
+        org_project_id: org_project_id.clone(),
         from_agent: from_agent_id,
         created_at: now,
     });
 
     let target = A2ATarget {
         org: params.org,
-        local_project_id: org_project_link.map(|link| link.org_project_id),
+        local_project_id: org_project_id,
         member: params.member,
         hosts,
         server_id: None,
@@ -313,6 +318,7 @@ pub(crate) struct WorkStatusOutbound {
     pub(crate) note: Option<String>,
     pub(crate) project_name: String,
     pub(crate) project: Option<String>,
+    pub(crate) org_project_id: Option<String>,
     pub(crate) caller_agent_id: Option<String>,
 }
 
@@ -326,6 +332,7 @@ fn build_work_status_message(
     status: WorkRequestStatus,
     note: Option<String>,
     project_name: String,
+    org_project_id: Option<String>,
     now: u64,
 ) -> PeerAgentMessage {
     let stage = status_stage_tag(&status);
@@ -335,6 +342,16 @@ fn build_work_status_message(
         Some(n) => format!("{headline}: {title} — {n}"),
         None => format!("{headline}: {title}"),
     };
+    let clean_org_project_id = org_project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let project_binding = ProjectBinding::ProjectUid(
+        clean_org_project_id
+            .clone()
+            .unwrap_or_else(|| shares::org_space_key(org)),
+    );
     PeerAgentMessage {
         message_id: format!("work-status:{request_id}:{stage}"),
         thread_id: format!("work:{request_id}"),
@@ -347,7 +364,7 @@ fn build_work_status_message(
         from_agent: String::new(),
         from_agent_cli: None,
         to_agent: None,
-        project: ProjectBinding::ProjectUid(shares::org_space_key(org)),
+        project: project_binding,
         project_name: (!project_name.is_empty()).then_some(project_name),
         body,
         work: Some(PeerWorkMeta {
@@ -360,6 +377,7 @@ fn build_work_status_message(
             status: Some(status),
             note: cleaned_note,
             sender_host: (!sender_host.is_empty()).then_some(sender_host),
+            org_project_id: clean_org_project_id,
         }),
         hop: 0,
         turn: 1,
@@ -378,6 +396,21 @@ pub(crate) async fn send_work_status(
     let (sender_host, member_name) = org_sender_identity(core, &outbound.org);
     let sender_host = sender_host.unwrap_or_default();
     let now = epoch_ms();
+    let org_project_id = outbound
+        .org_project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            outbound
+                .project
+                .as_deref()
+                .filter(|p| !p.trim().is_empty())
+                .and_then(|p| shares::project_org_link(core, p))
+                .filter(|link| peer_a2a::orgs_match(core, &link.org_id, &outbound.org))
+                .map(|link| link.org_project_id)
+        });
     let message = build_work_status_message(
         &outbound.org,
         member_name,
@@ -387,6 +420,7 @@ pub(crate) async fn send_work_status(
         outbound.status,
         outbound.note,
         outbound.project_name,
+        org_project_id.clone(),
         now,
     );
     let fallback_hosts = if outbound.fallback_host.is_empty() {
@@ -395,21 +429,21 @@ pub(crate) async fn send_work_status(
         vec![outbound.fallback_host]
     };
     if sender_host.is_empty() {
-        core.peer().outbox.enqueue(OutboxEntry {
-            id: message.message_id.clone(),
-            org: outbound.org,
-            member: outbound.member,
-            hosts: fallback_hosts,
-            created_at: now,
-            payload: QueuedKind::AgentMessage {
+        core.peer().outbox.enqueue(OutboxEntry::new(
+            message.message_id.clone(),
+            outbound.org,
+            outbound.member,
+            fallback_hosts,
+            now,
+            QueuedKind::AgentMessage {
                 message: Box::new(message),
             },
-        });
+        ));
         return SendOutcome::Unreachable;
     }
     let target = A2ATarget {
         org: outbound.org,
-        local_project_id: None,
+        local_project_id: org_project_id,
         member: outbound.member,
         hosts: fallback_hosts,
         server_id: None,
@@ -705,6 +739,19 @@ pub(crate) async fn handle_a2a_work_request(
         .filter(|f| !f.is_empty())
         .collect();
 
+    let org_project_id = req
+        .org_project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| match &msg.project {
+            ProjectBinding::ProjectUid(uid) if uuid::Uuid::parse_str(uid.trim()).is_ok() => {
+                Some(uid.trim().to_owned())
+            }
+            _ => None,
+        });
+
     let now = epoch_ms();
     let pending = PendingWorkRequest {
         request_id: req.request_id.clone(),
@@ -718,6 +765,7 @@ pub(crate) async fn handle_a2a_work_request(
         from_agent: from_agent.clone(),
         page_ids: saved_page_ids.clone(),
         files: files.clone(),
+        org_project_id: org_project_id.clone(),
         created_at: now,
     };
 
@@ -737,6 +785,7 @@ pub(crate) async fn handle_a2a_work_request(
             member_name: pending.member_name.clone(),
             sender_host: pending.sender_host.clone(),
             title: pending.title.clone(),
+            org_project_id: pending.org_project_id.clone(),
             bound_project: None,
             bound_task_id: None,
             last_status_sent: None,
@@ -829,6 +878,7 @@ pub(crate) async fn work_request_call_answered(
                 note,
                 project_name: String::new(),
                 project: None,
+                org_project_id: pending.org_project_id,
                 caller_agent_id: None,
             },
         )
@@ -850,6 +900,7 @@ pub(crate) async fn work_request_call_answered(
         member_name: pending.member_name.clone(),
         sender_host: pending.sender_host.clone(),
         title: pending.title.clone(),
+        org_project_id: pending.org_project_id.clone(),
         bound_project: None,
         bound_task_id: None,
         last_status_sent: Some("accepted".to_owned()),
@@ -868,6 +919,7 @@ pub(crate) async fn work_request_call_answered(
             note: note.clone(),
             project_name,
             project: (!target_folder.is_empty()).then_some(target_folder.clone()),
+            org_project_id: pending.org_project_id.clone(),
             caller_agent_id: None,
         },
     )
@@ -1071,6 +1123,7 @@ pub(crate) fn on_task_done(core: &Core, project: &str, task_id: u64, result: Opt
                     note,
                     project_name,
                     project: (!project.is_empty()).then_some(project.clone()),
+                    org_project_id: tracked.org_project_id,
                     caller_agent_id: None,
                 },
             )
@@ -1101,22 +1154,23 @@ pub(crate) fn enqueue_task_done_fallback(
         status,
         note,
         String::new(),
+        tracked.org_project_id,
         now,
     );
-    core.peer().outbox.enqueue(OutboxEntry {
-        id: message.message_id.clone(),
-        org: tracked.org,
-        member: tracked.member,
-        hosts: if tracked.sender_host.is_empty() {
+    core.peer().outbox.enqueue(OutboxEntry::new(
+        message.message_id.clone(),
+        tracked.org,
+        tracked.member,
+        if tracked.sender_host.is_empty() {
             Vec::new()
         } else {
             vec![tracked.sender_host]
         },
-        created_at: now,
-        payload: QueuedKind::AgentMessage {
+        now,
+        QueuedKind::AgentMessage {
             message: Box::new(message),
         },
-    });
+    ));
 }
 
 pub(crate) async fn handle_a2a_work_status(
@@ -1198,6 +1252,13 @@ pub(crate) async fn handle_a2a_work_status(
             if !outbound.project.is_empty() {
                 match peer_a2a::authorize_bound_folder(core, &org, &outbound.project, false) {
                     Ok(folder) => folder,
+                    Err(_)
+                        if !shares::paused(core, &outbound.project)
+                            && !teammate_asks::is_project_paused(core, &outbound.project) =>
+                    {
+                        org_space_home_folder(core, &org)
+                            .unwrap_or_else(|| outbound.project.clone())
+                    }
                     Err(auth_err) => {
                         return work_ack(
                             id,
@@ -1207,23 +1268,18 @@ pub(crate) async fn handle_a2a_work_status(
                         );
                     }
                 }
+            } else if let Some(home) = org_space_home_folder(core, &org) {
+                home
             } else {
                 return work_ack(id, message_id, AgentDeliveryStatus::Rejected, Some(reason));
             }
         }
     };
     let sender = sender_teammate_v2(core, ticket);
-    let asker = Asker {
-        org: org.clone(),
-        member: ticket.member.clone(),
-        name: ticket.member_name.clone(),
-        picture: sender.picture.clone(),
-        agent: first_name(&ticket.member_name).to_owned(),
-        agent_cli: None,
-    };
-    if let Err(reason) = teammate_asks::check_peer_send_trust(core, &asker, &project, &work.title) {
-        let status = if is_pending_trust(&reason) {
-            AgentDeliveryStatus::PendingTrust
+    // Reply already matched our own OutboundWorkRequest: bypass PendingTrust while honoring Revoked/Paused.
+    if let Err(reason) = teammate_asks::check_work_status_trust(core, &org, &ticket.member) {
+        let status = if reason.to_ascii_lowercase().contains("revoked") {
+            AgentDeliveryStatus::Revoked
         } else {
             AgentDeliveryStatus::Rejected
         };
@@ -1367,7 +1423,7 @@ pub(crate) fn resolve_agent_teammate(
         if let Some(pref) = preferred_org.as_deref() {
             let in_pref: Vec<_> = matched
                 .iter()
-                .filter(|(org, _, _, _)| org == pref)
+                .filter(|(org, _, _, _)| shares::orgs_equal(core, org, pref))
                 .cloned()
                 .collect();
             if in_pref.len() == 1 {
@@ -1604,9 +1660,10 @@ pub(crate) async fn agent_teammate_tool(
             let explicit_task_id = params.get("taskId").and_then(Value::as_u64);
             let active = core.peer().outbox.find_active_work(&rid);
             if taint_state.read_untrusted {
-                let matches_origin = active
-                    .as_ref()
-                    .is_some_and(|req| req.org == target.org && req.member == target.person.member);
+                let matches_origin = active.as_ref().is_some_and(|req| {
+                    shares::orgs_equal(core, &req.org, &target.org)
+                        && req.member == target.person.member
+                });
                 if !matches_origin {
                     return Err(
                         "Refused: while holding untrusted taint, status updates may only reply to the originating teammate of an active requestId."
@@ -1636,12 +1693,9 @@ pub(crate) async fn agent_teammate_tool(
                 }
             };
             let stage_tag = status_stage_tag(&work_status);
-            if active.is_some()
-                && core
-                    .peer()
-                    .outbox
-                    .record_active_work_status(&rid, stage_tag)
-                    .is_none()
+            if active
+                .as_ref()
+                .is_some_and(|req| req.last_status_sent.as_deref() == Some(stage_tag))
             {
                 return Ok(json!({
                     "kind": "status",
@@ -1661,6 +1715,7 @@ pub(crate) async fn agent_teammate_tool(
                 .as_ref()
                 .map(|req| req.sender_host.clone())
                 .unwrap_or_default();
+            let org_project_id = active.as_ref().and_then(|req| req.org_project_id.clone());
             let (_, project_name) = project_key_and_name(core, &project);
             let outcome = send_work_status(
                 core,
@@ -1674,6 +1729,7 @@ pub(crate) async fn agent_teammate_tool(
                     note: text,
                     project_name,
                     project: (!project.is_empty()).then_some(project.clone()),
+                    org_project_id,
                     caller_agent_id: Some(agent_id.clone()),
                 },
             )
@@ -1684,6 +1740,12 @@ pub(crate) async fn agent_teammate_tool(
                 SendOutcome::Refused(reason) if is_pending_trust(&reason) => (false, true),
                 SendOutcome::Refused(reason) => return Err(reason),
             };
+            if active.is_some() {
+                let _ = core
+                    .peer()
+                    .outbox
+                    .record_active_work_status(&rid, stage_tag);
+            }
             Ok(json!({
                 "kind": "status",
                 "status": stage_tag,

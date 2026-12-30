@@ -59,8 +59,11 @@ afterEach(async () => {
 
 afterAll(() => drop());
 
-async function start(options: Parameters<typeof runApi>[1] = {}) {
-  api = await runApi(database, options);
+async function start(
+  options: Parameters<typeof runApi>[1] = {},
+  extension?: Parameters<typeof runApi>[3],
+) {
+  api = await runApi(database, options, {}, extension);
   return api;
 }
 
@@ -696,5 +699,54 @@ describe("limits", () => {
     expect(
       await upgradeStatus(api.url.replace("/v1/live", "/v1/devices")),
     ).toBe(404);
+  });
+});
+
+describe("device pending approval", () => {
+  it("closes hello with 4423 pendingApproval without counting against failed-hello limits", async () => {
+    await start(
+      {},
+      {
+        isDeviceStanding: async () => ({
+          standing: false,
+          reason: "pending_approval",
+          message: "Waiting for organization admin approval",
+        }),
+      },
+    );
+    const mac = await host("user_a");
+    for (let i = 0; i < 12; i++) {
+      const peer = await hostPeer(api.url, mac, {
+        "x-forwarded-for": "203.0.113.77",
+      });
+      expect(await peer.closed).toBe(LiveCloseCode.pendingApproval);
+      expect(peer.messages.some((m) => m.type === "revoked")).toBe(false);
+    }
+  });
+
+  it("closes a connected host with 4423 pendingApproval instead of revoked when standing pauses", async () => {
+    let pending = false;
+    await start(
+      {},
+      {
+        isDeviceStanding: async () =>
+          pending
+            ? {
+                standing: false,
+                reason: "pending_approval",
+                message: "Device approval required",
+              }
+            : { standing: true },
+      },
+    );
+    const mac = await host("user_a");
+    const iphone = await phone("user_a");
+    const peer = kept(await hostPeer(api.url, mac));
+    await peer.until("ready");
+
+    pending = true;
+    await removeAs("user_a", iphone.key);
+    expect(await peer.closed).toBe(LiveCloseCode.pendingApproval);
+    expect(peer.messages.some((m) => m.type === "revoked")).toBe(false);
   });
 });

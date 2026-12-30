@@ -64,6 +64,13 @@ pub trait Account: Send + Sync + 'static {
     /// The server took this device off the account. `None` when it no longer
     /// knows the key at all.
     fn removed(&self, reason: Option<RevokeReason>);
+    /// The server paused this device pending organization admin approval. Keep local sign-in
+    /// credentials intact and retry with backoff rather than signing out.
+    fn pending_approval(&self, _reason: Option<String>) {}
+    /// True when this host is already flagged as pending organization admin approval.
+    fn is_pending_approval(&self) -> bool {
+        false
+    }
     fn pushed(&self, push: Push, result: PushResult);
     fn presence(&self, _org: String, _member: String, _online: bool) {}
 }
@@ -408,13 +415,39 @@ async fn session<A: Account>(
             Frame::Other => continue,
             Frame::Closed(close) => {
                 let why = close.to_string();
+                let close_reason = close
+                    .reason()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
                 return match close
                     .code()
                     .and_then(|code| LiveCloseCode::from_code(code.into()))
                 {
+                    Some(LiveCloseCode::PendingApproval) => {
+                        account.pending_approval(close_reason);
+                        retry(
+                            socket::wait_after(Closed::PendingApproval, hint),
+                            ready,
+                            &why,
+                        )
+                    }
                     Some(LiveCloseCode::Unauthenticated) if !ready => {
-                        account.removed(None);
-                        Ended::Done
+                        if account.is_pending_approval()
+                            || close_reason
+                                .as_deref()
+                                .is_some_and(is_pending_approval_close_reason)
+                        {
+                            account.pending_approval(close_reason);
+                            retry(
+                                socket::wait_after(Closed::PendingApproval, hint),
+                                ready,
+                                &why,
+                            )
+                        } else {
+                            account.removed(None);
+                            Ended::Done
+                        }
                     }
                     Some(LiveCloseCode::Revoked) => {
                         account.removed(None);
@@ -492,6 +525,11 @@ async fn session<A: Account>(
             return retry(hint, ready, "could not answer the server");
         }
     }
+}
+
+fn is_pending_approval_close_reason(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    lower.contains("pending_approval") || lower.contains("pending approval")
 }
 
 #[cfg(test)]

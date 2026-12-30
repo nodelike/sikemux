@@ -48,6 +48,9 @@ pub async fn refresh_on<T: Serialize + DeserializeOwned>(
             _ => (Ok(()), None),
         },
         status if status.is_success() => {
+            if server.account.pending_approval_reason().is_some() {
+                server.account.clear_pending_approval();
+            }
             let raw = answer.bytes().await.ok()?;
             let answer: T = serde_json::from_slice::<serde_json::Value>(&raw)
                 .and_then(serde_json::from_value)
@@ -64,7 +67,20 @@ pub async fn refresh_on<T: Serialize + DeserializeOwned>(
             .unwrap_or_else(|error| Err(std::io::Error::other(error)));
             (written, Some(kept.answer))
         }
-        _ => return None,
+        status => {
+            let said = answer.text().await.unwrap_or_default();
+            if let Some(reason) =
+                crate::accounts::auth_config::device_pending_approval_reason(status.as_u16(), &said)
+            {
+                server.account.set_pending_approval(Some(reason.clone()));
+                server.set_reach(
+                    sikemux_view::device::ServerReach::PendingApproval,
+                    Some(reason),
+                );
+                show_on(core, server).await;
+            }
+            return None;
+        }
     };
     if let Err(error) = written {
         eprintln!("sikemux core: could not keep the account's answer to {path}: {error}");

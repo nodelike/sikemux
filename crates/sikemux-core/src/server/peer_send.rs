@@ -32,7 +32,7 @@ use crate::accounts::protocol::{PeerTicket, PeerTicketRequest};
 use crate::accounts::ServerId;
 use crate::server::access::Peer as AccessPeer;
 use crate::server::account::a2a::{
-    self, DeadDropPostOutcome, DeadDropPostRequest, PeerTicketV2Request,
+    self, A2AHttpError, DeadDropPostOutcome, DeadDropPostRequest, PeerTicketV2Request,
 };
 use crate::server::account::shares as registry;
 use crate::server::batons;
@@ -56,6 +56,16 @@ const RECEIVED_IMAGES_DIR: &str = "received-images";
 const FORWARDED_PICTURES_DIR: &str = "forwarded-pictures";
 const SEND_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_OUTBOX_ITEMS: usize = 128;
+pub(crate) const OUTBOX_TTL_MS: u64 = 72 * 60 * 60 * 1000;
+const OUTBOX_BACKOFF_BASE_MS: u64 = 30 * 1000;
+const OUTBOX_BACKOFF_MAX_MS: u64 = 15 * 60 * 1000;
+
+pub(crate) fn outbox_backoff_ms(attempts: u32) -> u64 {
+    let shift = attempts.saturating_sub(1).min(8);
+    OUTBOX_BACKOFF_BASE_MS
+        .saturating_mul(1u64 << shift)
+        .min(OUTBOX_BACKOFF_MAX_MS)
+}
 const MAX_NOTE_CHARS: usize = 300;
 const MAX_ARTIFACT_BYTES: usize = 12 * 1024 * 1024;
 const MAX_SCREENSHOT_BYTES: usize = 10 * 1024 * 1024;
@@ -87,7 +97,36 @@ pub(crate) struct OutboxEntry {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) hosts: Vec<String>,
     pub(crate) created_at: u64,
+    #[serde(default)]
+    pub(crate) attempts: u32,
+    #[serde(default)]
+    pub(crate) next_attempt_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_error: Option<String>,
     pub(crate) payload: QueuedKind,
+}
+
+impl OutboxEntry {
+    pub(crate) fn new(
+        id: String,
+        org: String,
+        member: String,
+        hosts: Vec<String>,
+        created_at: u64,
+        payload: QueuedKind,
+    ) -> Self {
+        Self {
+            id,
+            org,
+            member,
+            hosts,
+            created_at,
+            attempts: 0,
+            next_attempt_at: 0,
+            last_error: None,
+            payload,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -108,6 +147,8 @@ pub(crate) struct PendingWorkRequest {
     pub(crate) page_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) org_project_id: Option<String>,
     pub(crate) created_at: u64,
 }
 
@@ -120,6 +161,8 @@ pub(crate) struct ActiveWorkRequest {
     pub(crate) member_name: String,
     pub(crate) sender_host: String,
     pub(crate) title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) org_project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) bound_project: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -138,6 +181,8 @@ pub(crate) struct OutboundWorkRequest {
     pub(crate) title: String,
     #[serde(default)]
     pub(crate) project: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) org_project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) from_agent: Option<String>,
     pub(crate) created_at: u64,
@@ -244,6 +289,54 @@ impl Outbox {
             self.file.save_soon(&*stored);
         }
         removed
+    }
+
+    pub(crate) fn prune_expired(&self, now: u64) -> Vec<OutboxEntry> {
+        let mut stored = self.stored.locked();
+        let mut expired = Vec::new();
+        stored.entries.retain(|entry| {
+            if now.saturating_sub(entry.created_at) >= OUTBOX_TTL_MS {
+                expired.push(entry.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !expired.is_empty() {
+            self.file.save_soon(&*stored);
+        }
+        expired
+    }
+
+    pub(crate) fn record_retry(&self, id: &str, now: u64, error: String) -> Option<(u32, u64)> {
+        let mut stored = self.stored.locked();
+        let entry = stored.entries.iter_mut().find(|entry| entry.id == id)?;
+        entry.attempts = entry.attempts.saturating_add(1);
+        entry.next_attempt_at = now.saturating_add(outbox_backoff_ms(entry.attempts));
+        entry.last_error = Some(error);
+        let result = (entry.attempts, entry.next_attempt_at);
+        self.file.save_soon(&*stored);
+        Some(result)
+    }
+
+    pub(crate) fn drop_matching<F>(&self, mut pred: F) -> Vec<OutboxEntry>
+    where
+        F: FnMut(&OutboxEntry) -> bool,
+    {
+        let mut stored = self.stored.locked();
+        let mut dropped = Vec::new();
+        stored.entries.retain(|entry| {
+            if pred(entry) {
+                dropped.push(entry.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !dropped.is_empty() {
+            self.file.save_soon(&*stored);
+        }
+        dropped
     }
 
     pub(crate) fn note_pending_work(&self, req: PendingWorkRequest) {
@@ -419,13 +512,29 @@ impl Outbox {
             .count()
     }
 
-    fn snapshot_for(&self, org: Option<&str>, member: Option<&str>) -> Vec<OutboxEntry> {
+    #[cfg(test)]
+    pub(crate) fn snapshot_for(&self, org: Option<&str>, member: Option<&str>) -> Vec<OutboxEntry> {
         self.stored
             .locked()
             .entries
             .iter()
             .filter(|entry| {
                 org.is_none_or(|o| entry.org == o) && member.is_none_or(|m| entry.member == m)
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn snapshot_due(&self, org: Option<&str>, member: Option<&str>, now: u64) -> Vec<OutboxEntry> {
+        let targeted = org.is_some() || member.is_some();
+        self.stored
+            .locked()
+            .entries
+            .iter()
+            .filter(|entry| {
+                org.is_none_or(|o| entry.org == o)
+                    && member.is_none_or(|m| entry.member == m)
+                    && (targeted || entry.next_attempt_at <= now)
             })
             .cloned()
             .collect()
@@ -485,6 +594,37 @@ impl A2ADeliveryMethod {
 pub(crate) struct A2ASendResult {
     pub(crate) delivery: A2ADeliveryMethod,
     pub(crate) note: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum A2ASendError {
+    Retryable(String),
+    Permanent(String),
+}
+
+impl A2ASendError {
+    pub(crate) fn into_message(self) -> String {
+        match self {
+            Self::Retryable(msg) | Self::Permanent(msg) => msg,
+        }
+    }
+}
+
+impl std::fmt::Display for A2ASendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Retryable(msg) | Self::Permanent(msg) => f.write_str(msg),
+        }
+    }
+}
+
+fn is_retryable_peer_refusal(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    lower.contains("unknown_key")
+        || lower.contains("stale_key")
+        || lower.contains("clock_skew")
+        || lower.contains("key_refresh")
+        || lower.contains("device_pending_approval")
 }
 
 pub(crate) async fn send_v2_frame_to_host(
@@ -571,7 +711,27 @@ pub(crate) async fn send_a2a_message(
     caller_agent_id: Option<&str>,
     enqueue_on_offline: bool,
 ) -> Result<A2ASendResult, String> {
-    send_a2a_message_with(
+    send_a2a_message_classified(
+        core,
+        target,
+        message,
+        project_root,
+        caller_agent_id,
+        enqueue_on_offline,
+    )
+    .await
+    .map_err(A2ASendError::into_message)
+}
+
+pub(crate) async fn send_a2a_message_classified(
+    core: &Arc<Core>,
+    target: &A2ATarget,
+    message: PeerAgentMessage,
+    project_root: Option<&Path>,
+    caller_agent_id: Option<&str>,
+    enqueue_on_offline: bool,
+) -> Result<A2ASendResult, A2ASendError> {
+    send_a2a_message_with_classified(
         core,
         target,
         message,
@@ -585,7 +745,34 @@ pub(crate) async fn send_a2a_message(
     .await
 }
 
+#[cfg(test)]
 async fn send_a2a_message_with<F, Fut>(
+    core: &Arc<Core>,
+    target: &A2ATarget,
+    message: PeerAgentMessage,
+    project_root: Option<&Path>,
+    caller_agent_id: Option<&str>,
+    enqueue_on_offline: bool,
+    send_direct: F,
+) -> Result<A2ASendResult, String>
+where
+    F: FnMut(Arc<crate::server::registry::ServerContext>, PeerTicketV2, String, PeerSay) -> Fut,
+    Fut: std::future::Future<Output = V2SendOutcome>,
+{
+    send_a2a_message_with_classified(
+        core,
+        target,
+        message,
+        project_root,
+        caller_agent_id,
+        enqueue_on_offline,
+        send_direct,
+    )
+    .await
+    .map_err(A2ASendError::into_message)
+}
+
+async fn send_a2a_message_with_classified<F, Fut>(
     core: &Arc<Core>,
     target: &A2ATarget,
     mut message: PeerAgentMessage,
@@ -593,51 +780,61 @@ async fn send_a2a_message_with<F, Fut>(
     caller_agent_id: Option<&str>,
     enqueue_on_offline: bool,
     mut send_direct: F,
-) -> Result<A2ASendResult, String>
+) -> Result<A2ASendResult, A2ASendError>
 where
     F: FnMut(Arc<crate::server::registry::ServerContext>, PeerTicketV2, String, PeerSay) -> Fut,
     Fut: std::future::Future<Output = V2SendOutcome>,
 {
-    message.body = crate::server::peer_a2a::scrub_outbound_a2a_body(&message.body, project_root)?;
+    message.body = crate::server::peer_a2a::scrub_outbound_a2a_body(&message.body, project_root)
+        .map_err(A2ASendError::Permanent)?;
     message.body = crate::server::peer_a2a::enforce_a2a_summary_egress(
         core,
         caller_agent_id,
         project_root,
         &target.org,
         &message.body,
-    )?;
+    )
+    .map_err(A2ASendError::Permanent)?;
     if let Some(work) = message.work.as_mut() {
         if !work.title.trim().is_empty() {
             work.title =
-                crate::server::peer_a2a::scrub_outbound_a2a_body(&work.title, project_root)?;
+                crate::server::peer_a2a::scrub_outbound_a2a_body(&work.title, project_root)
+                    .map_err(A2ASendError::Permanent)?;
             work.title = crate::server::peer_a2a::enforce_a2a_field_summary_egress(
                 core,
                 caller_agent_id,
                 project_root,
                 &target.org,
                 &work.title,
-            )?;
+            )
+            .map_err(A2ASendError::Permanent)?;
         }
         if !work.details.trim().is_empty() {
             work.details =
-                crate::server::peer_a2a::scrub_outbound_a2a_body(&work.details, project_root)?;
+                crate::server::peer_a2a::scrub_outbound_a2a_body(&work.details, project_root)
+                    .map_err(A2ASendError::Permanent)?;
             work.details = crate::server::peer_a2a::enforce_a2a_summary_egress(
                 core,
                 caller_agent_id,
                 project_root,
                 &target.org,
                 &work.details,
-            )?;
+            )
+            .map_err(A2ASendError::Permanent)?;
         }
         if let Some(note) = work.note.as_deref().filter(|s| !s.trim().is_empty()) {
-            let scrubbed = crate::server::peer_a2a::scrub_outbound_a2a_body(note, project_root)?;
-            work.note = Some(crate::server::peer_a2a::enforce_a2a_summary_egress(
-                core,
-                caller_agent_id,
-                project_root,
-                &target.org,
-                &scrubbed,
-            )?);
+            let scrubbed = crate::server::peer_a2a::scrub_outbound_a2a_body(note, project_root)
+                .map_err(A2ASendError::Permanent)?;
+            work.note = Some(
+                crate::server::peer_a2a::enforce_a2a_summary_egress(
+                    core,
+                    caller_agent_id,
+                    project_root,
+                    &target.org,
+                    &scrubbed,
+                )
+                .map_err(A2ASendError::Permanent)?,
+            );
         }
         if !work.pages.is_empty() {
             let project_str = project_root
@@ -649,7 +846,8 @@ where
                     caller_agent_id,
                     &project_str,
                     Some(&target.org),
-                )?
+                )
+                .map_err(A2ASendError::Permanent)?
             {
                 let excerpt_refs: Vec<&str> = excerpts.iter().map(String::as_str).collect();
                 for page in &work.pages {
@@ -661,10 +859,10 @@ where
                         project_root,
                     )
                     .map_err(|reason| {
-                        format!(
+                        A2ASendError::Permanent(format!(
                             "Outbound A2A work page `{}` blocked by SummaryOnlyEgressGate: {reason}",
                             page.id
-                        )
+                        ))
                     })?;
                 }
             }
@@ -692,16 +890,16 @@ where
         (None, Some((server, raw))) => (server, raw),
         (None, None) => {
             if enqueue_on_offline {
-                core.peer().outbox.enqueue(OutboxEntry {
-                    id: message.message_id.clone(),
-                    org: target.org.clone(),
-                    member: target.member.clone(),
+                core.peer().outbox.enqueue(OutboxEntry::new(
+                    message.message_id.clone(),
+                    target.org.clone(),
+                    target.member.clone(),
                     hosts,
-                    created_at: epoch_ms(),
-                    payload: QueuedKind::AgentMessage {
+                    epoch_ms(),
+                    QueuedKind::AgentMessage {
                         message: Box::new(message),
                     },
-                });
+                ));
                 return Ok(A2ASendResult {
                     delivery: A2ADeliveryMethod::Outbox,
                     note: Some(
@@ -710,22 +908,24 @@ where
                     ),
                 });
             }
-            return Err("no connected server owns the local organization for this A2A send".into());
+            return Err(A2ASendError::Retryable(
+                "no connected server owns the local organization for this A2A send".into(),
+            ));
         }
     };
 
     if hosts.is_empty() {
         if enqueue_on_offline {
-            core.peer().outbox.enqueue(OutboxEntry {
-                id: message.message_id.clone(),
-                org: target.org.clone(),
-                member: target.member.clone(),
+            core.peer().outbox.enqueue(OutboxEntry::new(
+                message.message_id.clone(),
+                target.org.clone(),
+                target.member.clone(),
                 hosts,
-                created_at: epoch_ms(),
-                payload: QueuedKind::AgentMessage {
+                epoch_ms(),
+                QueuedKind::AgentMessage {
                     message: Box::new(message),
                 },
-            });
+            ));
             return Ok(A2ASendResult {
                 delivery: A2ADeliveryMethod::Outbox,
                 note: Some(
@@ -734,14 +934,18 @@ where
                 ),
             });
         }
-        return Err("peer has no connected host registered for this project".into());
+        return Err(A2ASendError::Retryable(
+            "peer has no connected host registered for this project".into(),
+        ));
     }
 
     const MAX_DEAD_DROP_FANOUT_HOSTS: usize = 8;
 
     let mut minted_tickets: Vec<(String, PeerTicketV2)> = Vec::new();
     let mut last_refused: Option<String> = None;
-    let mut last_ticket_err: Option<String> = None;
+    let mut last_retryable_err: Option<String> = None;
+    let mut last_permanent_ticket_err: Option<String> = None;
+    let mut had_transient_host = false;
 
     let project_id = target
         .local_project_id
@@ -760,10 +964,14 @@ where
             caps: vec![CAP_A2A.to_owned()],
             ttl_secs: Some(300),
         };
-        let ticket = match a2a::ticket_v2_on(core, &server, &ticket_req).await {
+        let ticket = match a2a::ticket_v2_on_classified(core, &server, &ticket_req).await {
             Ok(ticket) => ticket,
-            Err(err) => {
-                last_ticket_err = Some(err.to_string());
+            Err(A2AHttpError::Retryable(err)) => {
+                last_retryable_err = Some(err);
+                continue;
+            }
+            Err(A2AHttpError::Permanent(err)) => {
+                last_permanent_ticket_err = Some(err);
                 continue;
             }
         };
@@ -797,16 +1005,16 @@ where
             }
             V2SendOutcome::PendingTrust(reason) => {
                 if enqueue_on_offline {
-                    core.peer().outbox.enqueue(OutboxEntry {
-                        id: message.message_id.clone(),
-                        org: target.org.clone(),
-                        member: target.member.clone(),
-                        hosts: hosts.clone(),
-                        created_at: epoch_ms(),
-                        payload: QueuedKind::AgentMessage {
+                    core.peer().outbox.enqueue(OutboxEntry::new(
+                        message.message_id.clone(),
+                        target.org.clone(),
+                        target.member.clone(),
+                        hosts.clone(),
+                        epoch_ms(),
+                        QueuedKind::AgentMessage {
                             message: Box::new(message),
                         },
-                    });
+                    ));
                 }
                 return Ok(A2ASendResult {
                     delivery: A2ADeliveryMethod::PendingTrust,
@@ -816,22 +1024,32 @@ where
             V2SendOutcome::Refused(reason) => {
                 last_refused = Some(reason);
             }
-            V2SendOutcome::BusyOrRateLimited | V2SendOutcome::Unreachable => {}
+            V2SendOutcome::BusyOrRateLimited => {
+                had_transient_host = true;
+                last_retryable_err = Some("peer host is busy or rate-limited".into());
+            }
+            V2SendOutcome::Unreachable => {
+                had_transient_host = true;
+            }
         }
     }
 
     // Never mask an explicit refusal from a reachable host behind another host being offline.
     if let Some(reason) = last_refused {
-        return Err(reason);
+        return Err(if is_retryable_peer_refusal(&reason) {
+            A2ASendError::Retryable(reason)
+        } else {
+            A2ASendError::Permanent(reason)
+        });
     }
 
     // All peer hosts unreachable or busy (zero refusals) -> seal E2EE 72h dead-drops for each
     // standing host (capped at MAX_DEAD_DROP_FANOUT_HOSTS); receiver deduplicates via dedup_key.
+    let mut last_conflict_err: Option<String> = None;
     if !minted_tickets.is_empty() {
         if let Some(host_key) = server.remote.host_key() {
             let ttl_secs = u64::try_from(MAX_DEAD_DROP_TTL_SECS).unwrap_or(72 * 3600);
             let mut queued_any = false;
-            let mut last_hard_err: Option<String> = None;
             for (fallback_host, fallback_ticket) in minted_tickets {
                 match sikemux_remote::server::dead_drop::seal_dead_drop(
                     &host_key,
@@ -850,21 +1068,32 @@ where
                             project_scope: Some(message.project.scope_key().to_owned()),
                             project_id: project_id.clone(),
                         };
-                        match a2a::post_dead_drop_on(&server, &post_req).await {
+                        match a2a::post_dead_drop_on_classified(Some(core), &server, &post_req)
+                            .await
+                        {
                             Ok(DeadDropPostOutcome::Queued(_)) => {
                                 queued_any = true;
                             }
-                            Ok(DeadDropPostOutcome::Conflict(reason))
-                            | Ok(DeadDropPostOutcome::QuotaExceeded(reason)) => {
-                                last_hard_err = Some(reason);
+                            Ok(DeadDropPostOutcome::Conflict(reason)) => {
+                                last_conflict_err = Some(reason);
                             }
-                            Err(err) => {
-                                last_ticket_err = Some(err.to_string());
+                            Ok(DeadDropPostOutcome::QuotaExceeded(reason))
+                            | Ok(DeadDropPostOutcome::Unsupported(reason))
+                            | Err(A2AHttpError::Retryable(reason)) => {
+                                last_retryable_err = Some(reason);
+                            }
+                            Err(A2AHttpError::Permanent(reason)) => {
+                                if had_transient_host {
+                                    // Direct P2P was merely offline; retain for retry when peer returns.
+                                    last_retryable_err = Some(reason);
+                                } else {
+                                    last_conflict_err = Some(reason);
+                                }
                             }
                         }
                     }
                     Err(err) => {
-                        last_ticket_err = Some(err);
+                        last_retryable_err = Some(err);
                     }
                 }
             }
@@ -878,23 +1107,23 @@ where
                     ),
                 });
             }
-            if let Some(reason) = last_hard_err {
-                return Err(reason);
+            if let Some(reason) = last_conflict_err {
+                return Err(A2ASendError::Permanent(reason));
             }
         }
     }
 
     if enqueue_on_offline {
-        core.peer().outbox.enqueue(OutboxEntry {
-            id: message.message_id.clone(),
-            org: target.org.clone(),
-            member: target.member.clone(),
+        core.peer().outbox.enqueue(OutboxEntry::new(
+            message.message_id.clone(),
+            target.org.clone(),
+            target.member.clone(),
             hosts,
-            created_at: epoch_ms(),
-            payload: QueuedKind::AgentMessage {
+            epoch_ms(),
+            QueuedKind::AgentMessage {
                 message: Box::new(message),
             },
-        });
+        ));
         return Ok(A2ASendResult {
             delivery: A2ADeliveryMethod::Outbox,
             note: Some(
@@ -904,9 +1133,20 @@ where
         });
     }
 
-    Err(last_refused
-        .or(last_ticket_err)
-        .unwrap_or_else(|| "peer host and dead-drop relay are unreachable".into()))
+    if had_transient_host {
+        return Err(A2ASendError::Retryable(last_retryable_err.unwrap_or_else(
+            || "peer host and dead-drop relay are unreachable".into(),
+        )));
+    }
+    if let Some(reason) = last_retryable_err {
+        return Err(A2ASendError::Retryable(reason));
+    }
+    if let Some(reason) = last_permanent_ticket_err {
+        return Err(A2ASendError::Permanent(reason));
+    }
+    Err(A2ASendError::Retryable(
+        "peer host and dead-drop relay are unreachable".into(),
+    ))
 }
 
 pub(crate) async fn send_frame_to_host(
@@ -1018,13 +1258,48 @@ pub(crate) async fn try_deliver_to_member(
     }
 }
 
-/// Attempts to flush queued outbox items for `(org, member)` (or all queued items when `None`).
+pub(crate) fn drop_outbox_for_revoked_member(core: &Core, org: Option<&str>, member: &str) {
+    let dropped = core.peer().outbox.drop_matching(|entry| {
+        entry.member == member
+            && org.is_none_or(|wanted| shares::orgs_equal(core, &entry.org, wanted))
+    });
+    for entry in dropped {
+        if let QueuedKind::ForwardAsk { ask } = &entry.payload {
+            let _ = person_calls::reclaim_forwarded(core, &ask.forward_id);
+        }
+    }
+}
+
+/// Attempts to flush queued outbox items for `(org, member)` (or all due items when `None`).
 pub(crate) async fn flush_outbox(core: &Arc<Core>, org: Option<&str>, member: Option<&str>) {
-    let entries = core.peer().outbox.snapshot_for(org, member);
+    let now = epoch_ms();
+    for expired in core.peer().outbox.prune_expired(now) {
+        eprintln!(
+            "sikemux core: expired outbound outbox item {} after 72h TTL",
+            expired.id
+        );
+        if let QueuedKind::ForwardAsk { ask } = &expired.payload {
+            let _ = person_calls::reclaim_forwarded(core, &ask.forward_id);
+        }
+    }
+    let entries = core.peer().outbox.snapshot_due(org, member, now);
     if entries.is_empty() {
         return;
     }
     for (seq, entry) in (2u64..).zip(entries) {
+        if core
+            .harness()
+            .mailbox
+            .asks
+            .teammates
+            .is_revoked(Some(&entry.org), &entry.member)
+        {
+            core.peer().outbox.remove_by_id(&entry.id);
+            if let QueuedKind::ForwardAsk { ask } = &entry.payload {
+                let _ = person_calls::reclaim_forwarded(core, &ask.forward_id);
+            }
+            continue;
+        }
         let frame = match &entry.payload {
             QueuedKind::ForwardAsk { ask } => PeerSay::ForwardAsk {
                 id: seq,
@@ -1070,22 +1345,28 @@ pub(crate) async fn flush_outbox(core: &Arc<Core>, org: Option<&str>, member: Op
                     hosts: entry.hosts.clone(),
                     server_id: None,
                 };
-                match send_a2a_message(core, &target, msg, None, None, false).await {
+                match send_a2a_message_classified(core, &target, msg, None, None, false).await {
                     Ok(res) if res.delivery != A2ADeliveryMethod::PendingTrust => {
                         core.peer().outbox.remove_by_id(&entry.id);
                     }
-                    Ok(_) => {}
-                    Err(reason) => {
-                        let transient = reason.contains("unreachable")
-                            || reason.contains("timed out")
-                            || reason.contains("busy");
-                        if !transient {
-                            eprintln!(
-                                "sikemux core: dropped outbound A2A outbox message {}: {reason}",
-                                message.message_id
-                            );
-                            core.peer().outbox.remove_by_id(&entry.id);
-                        }
+                    Ok(res) => {
+                        let note = res
+                            .note
+                            .unwrap_or_else(|| "waiting for teammate trust approval".into());
+                        let _ = core.peer().outbox.record_retry(&entry.id, epoch_ms(), note);
+                    }
+                    Err(A2ASendError::Retryable(reason)) => {
+                        let _ = core
+                            .peer()
+                            .outbox
+                            .record_retry(&entry.id, epoch_ms(), reason);
+                    }
+                    Err(A2ASendError::Permanent(reason)) => {
+                        eprintln!(
+                            "sikemux core: dropped outbound A2A outbox message {} (permanent error): {reason}",
+                            message.message_id
+                        );
+                        core.peer().outbox.remove_by_id(&entry.id);
                     }
                 }
                 continue;
@@ -1120,14 +1401,25 @@ pub(crate) async fn flush_outbox(core: &Arc<Core>, org: Option<&str>, member: Op
                 }
             }
             SendOutcome::Refused(reason) => {
-                if !is_pending_trust(&reason) {
+                if is_pending_trust(&reason) || is_retryable_peer_refusal(&reason) {
+                    let _ = core
+                        .peer()
+                        .outbox
+                        .record_retry(&entry.id, epoch_ms(), reason);
+                } else {
                     core.peer().outbox.remove_by_id(&entry.id);
                     if let QueuedKind::ForwardAsk { ask } = &entry.payload {
                         let _ = person_calls::reclaim_forwarded(core, &ask.forward_id);
                     }
                 }
             }
-            SendOutcome::Unreachable => {}
+            SendOutcome::Unreachable => {
+                let _ = core.peer().outbox.record_retry(
+                    &entry.id,
+                    epoch_ms(),
+                    "teammate host unreachable".into(),
+                );
+            }
         }
     }
 }
@@ -1482,16 +1774,16 @@ async fn forward_ask_call(
             })
         }
         SendOutcome::Unreachable => {
-            core.peer().outbox.enqueue(OutboxEntry {
-                id: format!("ask:{}", call.id),
+            core.peer().outbox.enqueue(OutboxEntry::new(
+                format!("ask:{}", call.id),
                 org,
                 member,
                 hosts,
-                created_at: now,
-                payload: QueuedKind::ForwardAsk {
+                now,
+                QueuedKind::ForwardAsk {
                     ask: Box::new(payload),
                 },
-            });
+            ));
             Ok(SendDeliveryResult {
                 delivered: false,
                 queued: true,
@@ -1500,16 +1792,16 @@ async fn forward_ask_call(
             })
         }
         SendOutcome::Refused(reason) if is_pending_trust(&reason) => {
-            core.peer().outbox.enqueue(OutboxEntry {
-                id: format!("ask:{}", call.id),
+            core.peer().outbox.enqueue(OutboxEntry::new(
+                format!("ask:{}", call.id),
                 org,
                 member,
                 hosts,
-                created_at: now,
-                payload: QueuedKind::ForwardAsk {
+                now,
+                QueuedKind::ForwardAsk {
                     ask: Box::new(payload),
                 },
-            });
+            ));
             Ok(SendDeliveryResult {
                 delivered: false,
                 queued: true,
@@ -1867,16 +2159,16 @@ async fn deliver_given_item(
             })
         }
         SendOutcome::Unreachable => {
-            core.peer().outbox.enqueue(OutboxEntry {
-                id: format!("give:{item_id}"),
+            core.peer().outbox.enqueue(OutboxEntry::new(
+                format!("give:{item_id}"),
                 org,
                 member,
                 hosts,
-                created_at: epoch_ms(),
-                payload: QueuedKind::GiveItem {
+                epoch_ms(),
+                QueuedKind::GiveItem {
                     item: Box::new(payload),
                 },
-            });
+            ));
             Ok(SendDeliveryResult {
                 delivered: false,
                 queued: true,
@@ -1885,16 +2177,16 @@ async fn deliver_given_item(
             })
         }
         SendOutcome::Refused(reason) if is_pending_trust(&reason) => {
-            core.peer().outbox.enqueue(OutboxEntry {
-                id: format!("give:{item_id}"),
+            core.peer().outbox.enqueue(OutboxEntry::new(
+                format!("give:{item_id}"),
                 org,
                 member,
                 hosts,
-                created_at: epoch_ms(),
-                payload: QueuedKind::GiveItem {
+                epoch_ms(),
+                QueuedKind::GiveItem {
                     item: Box::new(payload),
                 },
-            });
+            ));
             Ok(SendDeliveryResult {
                 delivered: false,
                 queued: true,
@@ -1930,16 +2222,16 @@ pub(crate) async fn cancel_send(
     match try_deliver_to_member(core, &recent.org, &recent.member, &recent.hosts, &frame).await {
         SendOutcome::Delivered => Ok(true),
         SendOutcome::Unreachable => {
-            core.peer().outbox.enqueue(OutboxEntry {
-                id: format!("cancel-give:{}", recent.item_id),
-                org: recent.org,
-                member: recent.member,
-                hosts: recent.hosts,
-                created_at: epoch_ms(),
-                payload: QueuedKind::CancelGivenItem {
+            core.peer().outbox.enqueue(OutboxEntry::new(
+                format!("cancel-give:{}", recent.item_id),
+                recent.org,
+                recent.member,
+                recent.hosts,
+                epoch_ms(),
+                QueuedKind::CancelGivenItem {
                     item_id: recent.item_id,
                 },
-            });
+            ));
             Ok(true)
         }
         SendOutcome::Refused(_) => Ok(false),
@@ -2021,14 +2313,14 @@ pub(crate) fn cancel_forwarded_ask_async(
             try_deliver_to_member(&core, &org, &member, &hosts, &frame).await,
             SendOutcome::Unreachable
         ) {
-            core.peer().outbox.enqueue(OutboxEntry {
-                id: format!("cancel-ask:{forward_id}"),
+            core.peer().outbox.enqueue(OutboxEntry::new(
+                format!("cancel-ask:{forward_id}"),
                 org,
                 member,
                 hosts,
-                created_at: epoch_ms(),
-                payload: QueuedKind::CancelForwardedAsk { forward_id },
-            });
+                epoch_ms(),
+                QueuedKind::CancelForwardedAsk { forward_id },
+            ));
         }
     });
 }

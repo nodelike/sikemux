@@ -254,6 +254,10 @@ pub async fn host_send_on_with_headers(
             crate::accounts::auth_config::device_pending_approval_reason(status.as_u16(), &said)
         {
             server.account.set_pending_approval(Some(reason.clone()));
+            server.set_reach(
+                sikemux_view::device::ServerReach::PendingApproval,
+                Some(reason.clone()),
+            );
             super::show_on(core, server).await;
             return Err(CoreError::from(reason));
         }

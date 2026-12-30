@@ -64,9 +64,25 @@ pub(crate) fn key(identity: &str) -> String {
     hex
 }
 
-/// Canonical hashed project key for an org catalog project (`sha256("orgproj:<org>:<id>")`).
+fn normalize_raw_org_for_key(org: &str) -> String {
+    let (is_non_cloud, raw_org) = match sikemux_accounts::OrgRef::parse(org) {
+        Some(parsed) => (!parsed.server_id.is_cloud(), parsed.org_id),
+        None => (false, org.trim().to_owned()),
+    };
+    if is_non_cloud || uuid::Uuid::parse_str(&raw_org).is_ok() {
+        raw_org.to_ascii_lowercase()
+    } else {
+        raw_org
+    }
+}
+
+/// Canonical hashed project key for an org catalog project (`sha256("orgproj:<raw_org>:<id>")`).
 pub(crate) fn org_project_key(org_id: &str, org_project_id: &str) -> String {
-    key(&org_project_identity(org_id, org_project_id))
+    let normalized_org = normalize_raw_org_for_key(org_id);
+    key(&org_project_identity(
+        &normalized_org,
+        org_project_id.trim(),
+    ))
 }
 
 /// True when `identity` is a synthetic workspace or org-project identity rather than a git remote.
@@ -88,6 +104,8 @@ pub(crate) fn canonical_org_id(core: &Core, raw: &str) -> String {
 }
 
 /// Canonical org ID equality check across raw and server-prefixed org IDs.
+/// Resolves via connected servers first so a bare EE org ID matches its canonical `srv_<id>/<org>`,
+/// while refusing cross-server collisions between bare Cloud IDs and `srv_<id>/<same-org>`.
 pub(crate) fn orgs_equal(core: &Core, a: &str, b: &str) -> bool {
     let a = a.trim();
     let b = b.trim();
@@ -103,13 +121,10 @@ pub(crate) fn orgs_equal(core: &Core, a: &str, b: &str) -> bool {
         return true;
     }
     match (
-        sikemux_accounts::OrgRef::parse(a),
-        sikemux_accounts::OrgRef::parse(b),
+        sikemux_accounts::OrgRef::parse(&ca),
+        sikemux_accounts::OrgRef::parse(&cb),
     ) {
-        (Some(pa), Some(pb)) => {
-            pa.org_id == pb.org_id
-                && (!a.contains('/') || !b.contains('/') || pa.server_id == pb.server_id)
-        }
+        (Some(pa), Some(pb)) => pa.server_id == pb.server_id && pa.org_id == pb.org_id,
         _ => false,
     }
 }
@@ -180,15 +195,7 @@ pub(crate) fn project_renamed(core: &Core, old_root: &Path, new_root: &Path) {
 }
 
 pub(crate) fn org_space_key(org: &str) -> String {
-    let (is_non_cloud, raw_org) = match sikemux_accounts::OrgRef::parse(org) {
-        Some(parsed) => (!parsed.server_id.is_cloud(), parsed.org_id),
-        None => (false, org.trim().to_owned()),
-    };
-    let normalized = if is_non_cloud || uuid::Uuid::parse_str(&raw_org).is_ok() {
-        raw_org.to_ascii_lowercase()
-    } else {
-        raw_org
-    };
+    let normalized = normalize_raw_org_for_key(org);
     key(&format!("org-space:{normalized}"))
 }
 
