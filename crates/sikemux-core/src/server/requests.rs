@@ -12,10 +12,10 @@ use crate::server::serving::ServeParts;
 use crate::server::workspace_state::WorkspaceCore;
 use crate::server::workspace_state::WorkspaceParts;
 use crate::server::ServerCore;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,7 +31,7 @@ use super::access::{self, Peer, Rule};
 use super::activity_log::Counted;
 use super::calls;
 use super::chat::calls as chat_calls;
-use super::connection::{blocking, ClientConn, SHUTDOWN_FLUSH};
+use super::connection::{blocking, ClientConn, QueuedRequest, RequestQueues, SHUTDOWN_FLUSH};
 use super::launching::spawn;
 use super::{
     account, agent, attachments, chat, host, messages, remote, session, upgrade, window, workspace,
@@ -41,9 +41,8 @@ use super::{
 const SLOW_REQUEST: Duration = Duration::from_millis(250);
 /// Maximum concurrent in-flight or queued data-plane requests per client connection.
 const MAX_IN_FLIGHT_REQUESTS: usize = 64;
-/// Maximum deferred data-plane requests buffered while all permits are saturated so control
-/// and recovery RPCs still drain from the connection queue without head-of-line stalling.
-const MAX_DEFERRED_REQUESTS: usize = 64;
+const CANCELLED_BEFORE_RUNNING: &str = "request cancelled before running";
+const CONNECTION_CLOSING: &str = "this connection is closing";
 
 type BoxedWork = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
@@ -79,8 +78,10 @@ enum LaneTeardown {
 impl LaneKey {
     fn teardown(&self) -> LaneTeardown {
         match self {
-            Self::Terminal(_) | Self::OnScreen | Self::ChatAttach(_) => LaneTeardown::Abort,
-            Self::Chat(_) | Self::Draft(_) | Self::Remote => LaneTeardown::FinishActive,
+            Self::Terminal(_) | Self::OnScreen => LaneTeardown::Abort,
+            Self::Chat(_) | Self::ChatAttach(_) | Self::Draft(_) | Self::Remote => {
+                LaneTeardown::FinishActive
+            }
         }
     }
 }
@@ -267,22 +268,73 @@ fn spawn_core(
     });
 }
 
-/// Lightweight control and recovery RPCs that bypass the data-plane in-flight semaphore so
-/// they can always cancel, stop, detach, answer permissions, or shut down under saturation.
-fn is_control_request(request: &Request) -> bool {
-    matches!(
-        request,
-        Request::SetForeground(_)
-            | Request::WatchView
-            | Request::AcpCancel(_)
-            | Request::AcpStop(_)
-            | Request::AcpStopTask(_)
-            | Request::AcpPermissionReply(_)
-            | Request::Detach(_)
-            | Request::AcpDetach(_)
-            | Request::Shutdown(_)
-            | Request::Unpair
-    )
+/// Returns the agent id for requests serialized on `LaneKey::Chat` so a bypassing
+/// `AcpCancel` or `AcpStop` with a newer arrival sequence supersedes older queued turns.
+fn chat_turn_agent_id(request: &Request) -> Option<&str> {
+    match request {
+        Request::AcpStart(ask::AcpStart { launch }) => Some(&launch.agent_id),
+        Request::AcpWake(ask::AcpWake { agent_id })
+        | Request::AcpPrompt(ask::AcpPrompt { agent_id, .. })
+        | Request::AcpEdit(ask::AcpEdit { agent_id, .. })
+        | Request::AcpSteer(ask::AcpSteer { agent_id, .. }) => Some(agent_id),
+        _ => None,
+    }
+}
+
+/// Per-connection sequence watermarks set by bypassing control RPCs (`AcpCancel`, `AcpStop`,
+/// `Shutdown`, `Unpair`) so older queued data-plane work cannot execute out of order after them.
+#[derive(Clone, Default)]
+struct CancellationState {
+    canceled_before: Arc<Mutex<HashMap<String, u64>>>,
+    shutdown_before: Arc<AtomicU64>,
+}
+
+impl CancellationState {
+    fn note_chat_cancel(&self, agent_id: &str, seq: u64) {
+        self.canceled_before
+            .locked()
+            .entry(agent_id.to_owned())
+            .and_modify(|prev| *prev = (*prev).max(seq))
+            .or_insert(seq);
+    }
+
+    fn note_shutdown(&self, seq: u64) {
+        self.shutdown_before.fetch_max(seq, Ordering::AcqRel);
+    }
+
+    fn is_shutdown_stale(&self, seq: u64) -> bool {
+        let before = self.shutdown_before.load(Ordering::Acquire);
+        before > 0 && seq < before
+    }
+
+    fn is_chat_canceled(&self, agent_id: &str, seq: u64) -> bool {
+        self.canceled_before
+            .locked()
+            .get(agent_id)
+            .is_some_and(|&before| seq < before)
+    }
+
+    fn superseded_chat_reason(&self, agent_id: &str, seq: u64) -> Option<&'static str> {
+        if self.is_shutdown_stale(seq) {
+            return Some(CONNECTION_CLOSING);
+        }
+        if self.is_chat_canceled(agent_id, seq) {
+            return Some(CANCELLED_BEFORE_RUNNING);
+        }
+        None
+    }
+
+    fn superseded_reason(&self, request: &Request, seq: u64) -> Option<&'static str> {
+        if self.is_shutdown_stale(seq) {
+            return Some(CONNECTION_CLOSING);
+        }
+        if let Some(agent_id) = chat_turn_agent_id(request) {
+            if self.is_chat_canceled(agent_id, seq) {
+                return Some(CANCELLED_BEFORE_RUNNING);
+            }
+        }
+        None
+    }
 }
 
 fn request_kind(request: &Request) -> &'static str {
@@ -495,6 +547,7 @@ pub(super) async fn type_in_terminal(
 }
 
 struct PendingRequest {
+    seq: u64,
     request_id: RequestId,
     request: Request,
     received_at: Instant,
@@ -506,11 +559,72 @@ struct Dispatcher<'a> {
     client: &'a Arc<ClientConn>,
     lanes: KeyedLanes,
     tasks: ConnectionTasks,
+    cancel: CancellationState,
 }
 
 impl Dispatcher<'_> {
+    fn superseded_reason(&self, request: &Request, seq: u64) -> Option<&'static str> {
+        self.cancel.superseded_reason(request, seq)
+    }
+
+    fn handle_control(&mut self, queued: QueuedRequest) {
+        let rule = access::rule(&queued.request, super::base::access_of);
+        if let Err(refused) = admit(self.core, self.client, &rule) {
+            self.client.respond(queued.request_id, Err(refused));
+            return;
+        }
+        match &queued.request {
+            Request::AcpCancel(ask::AcpCancel { agent_id })
+            | Request::AcpStop(ask::AcpStop { agent_id }) => {
+                self.cancel.note_chat_cancel(agent_id, queued.seq);
+            }
+            Request::Shutdown(_) => {
+                self.cancel.note_shutdown(queued.seq);
+            }
+            Request::Unpair => {
+                if matches!(self.client.peer, Peer::Device { .. }) {
+                    self.cancel.note_shutdown(queued.seq);
+                }
+            }
+            _ => {}
+        }
+        self.dispatch(
+            PendingRequest {
+                seq: queued.seq,
+                request_id: queued.request_id,
+                request: queued.request,
+                received_at: queued.received_at,
+                signs: rule.signs,
+            },
+            None,
+        );
+    }
+
+    fn handle_data(&mut self, queued: QueuedRequest, permit: OwnedSemaphorePermit) {
+        if let Some(reason) = self.cancel.superseded_reason(&queued.request, queued.seq) {
+            self.client.respond(queued.request_id, Err(reason.into()));
+            return;
+        }
+        let rule = access::rule(&queued.request, super::base::access_of);
+        if let Err(refused) = admit(self.core, self.client, &rule) {
+            self.client.respond(queued.request_id, Err(refused));
+            return;
+        }
+        self.dispatch(
+            PendingRequest {
+                seq: queued.seq,
+                request_id: queued.request_id,
+                request: queued.request,
+                received_at: queued.received_at,
+                signs: rule.signs,
+            },
+            Some(permit),
+        );
+    }
+
     fn dispatch(&mut self, pending: PendingRequest, permit: Option<OwnedSemaphorePermit>) {
         let PendingRequest {
+            seq,
             request_id,
             request,
             received_at,
@@ -801,8 +915,13 @@ impl Dispatcher<'_> {
             }
             Request::AcpStart(ask::AcpStart { mut launch }) => {
                 let agent_id = launch.agent_id.clone();
+                let cancel = self.cancel.clone();
                 self.lanes
                     .enqueue(LaneKey::Chat(agent_id), permit, async move {
+                        if let Some(reason) = cancel.superseded_chat_reason(&launch.agent_id, seq) {
+                            client.respond(request_id, Err(reason.into()));
+                            return;
+                        }
                         let started_at = Instant::now();
                         let project_key = core
                             .workspaces()
@@ -888,8 +1007,13 @@ impl Dispatcher<'_> {
                     });
             }
             Request::AcpWake(ask::AcpWake { agent_id }) => {
+                let cancel = self.cancel.clone();
                 self.lanes
                     .enqueue(LaneKey::Chat(agent_id.clone()), permit, async move {
+                        if let Some(reason) = cancel.superseded_chat_reason(&agent_id, seq) {
+                            client.respond(request_id, Err(reason.into()));
+                            return;
+                        }
                         let started_at = Instant::now();
                         let result = super::launching::wake_chat(&core, agent_id).await;
                         client.answer::<ask::AcpWake>(request_id, result);
@@ -920,8 +1044,13 @@ impl Dispatcher<'_> {
                 paths,
                 context,
             }) => {
+                let cancel = self.cancel.clone();
                 self.lanes
                     .enqueue(LaneKey::Chat(agent_id.clone()), permit, async move {
+                        if let Some(reason) = cancel.superseded_chat_reason(&agent_id, seq) {
+                            client.respond(request_id, Err(reason.into()));
+                            return;
+                        }
                         let started_at = Instant::now();
                         let params = chat_calls::PromptChatParams {
                             agent_id,
@@ -959,8 +1088,13 @@ impl Dispatcher<'_> {
                 paths,
                 context,
             }) => {
+                let cancel = self.cancel.clone();
                 self.lanes
                     .enqueue(LaneKey::Chat(agent_id.clone()), permit, async move {
+                        if let Some(reason) = cancel.superseded_chat_reason(&agent_id, seq) {
+                            client.respond(request_id, Err(reason.into()));
+                            return;
+                        }
                         let started_at = Instant::now();
                         let result = chat_calls::edit_with(
                             &core, agent_id, message_id, text, paths, context,
@@ -976,8 +1110,13 @@ impl Dispatcher<'_> {
                 paths,
                 context,
             }) => {
+                let cancel = self.cancel.clone();
                 self.lanes
                     .enqueue(LaneKey::Chat(agent_id.clone()), permit, async move {
+                        if let Some(reason) = cancel.superseded_chat_reason(&agent_id, seq) {
+                            client.respond(request_id, Err(reason.into()));
+                            return;
+                        }
                         let started_at = Instant::now();
                         let check_core = core.clone();
                         let check_agent = agent_id.clone();
@@ -1443,18 +1582,13 @@ impl Dispatcher<'_> {
 
 /// Dispatches requests from one client without head-of-line blocking: slow or blocking handlers
 /// are offloaded, dependent requests for the same target serialize on a per-target lane, and
-/// control/recovery RPCs bypass data-plane saturation.
-pub(super) async fn run(
-    core: &Arc<Core>,
-    client: &Arc<ClientConn>,
-    queue: mpsc::Receiver<(RequestId, Request)>,
-) {
+/// control/recovery RPCs drain unconditionally from their dedicated queue.
+pub(super) async fn run(core: &Arc<Core>, client: &Arc<ClientConn>, queues: RequestQueues) {
     run_inner(
         core,
         client,
-        queue,
+        queues,
         Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
-        MAX_DEFERRED_REQUESTS,
         KeyedLanes::new(),
         ConnectionTasks::new(),
     )
@@ -1464,56 +1598,55 @@ pub(super) async fn run(
 async fn run_inner(
     core: &Arc<Core>,
     client: &Arc<ClientConn>,
-    mut queue: mpsc::Receiver<(RequestId, Request)>,
+    mut queues: RequestQueues,
     in_flight: Arc<Semaphore>,
-    max_deferred: usize,
     lanes: KeyedLanes,
     tasks: ConnectionTasks,
 ) {
-    let max_deferred = max_deferred.max(1);
     let mut dispatcher = Dispatcher {
         core,
         client,
         lanes,
         tasks,
+        cancel: CancellationState::default(),
     };
-    let mut deferred: VecDeque<PendingRequest> = VecDeque::new();
+    let mut pending_data: Option<QueuedRequest> = None;
     loop {
         tokio::select! {
             biased;
-            permit = Arc::clone(&in_flight).acquire_owned(), if !deferred.is_empty() => {
+            incoming = queues.control.recv() => {
+                let Some(queued) = incoming else {
+                    break;
+                };
+                dispatcher.handle_control(queued);
+                if let Some(reason) = pending_data
+                    .as_ref()
+                    .and_then(|pending| dispatcher.superseded_reason(&pending.request, pending.seq))
+                {
+                    if let Some(pending) = pending_data.take() {
+                        client.respond(pending.request_id, Err(reason.into()));
+                    }
+                }
+            }
+            permit = Arc::clone(&in_flight).acquire_owned(), if pending_data.is_some() => {
                 let Ok(permit) = permit else {
                     break;
                 };
-                if let Some(item) = deferred.pop_front() {
-                    dispatcher.dispatch(item, Some(permit));
+                if let Some(queued) = pending_data.take() {
+                    dispatcher.handle_data(queued, permit);
                 }
             }
-            incoming = queue.recv(), if deferred.len() < max_deferred => {
-                let Some((request_id, request)) = incoming else {
+            incoming = queues.data.recv(), if pending_data.is_none() => {
+                let Some(queued) = incoming else {
                     break;
                 };
-                let received_at = Instant::now();
-                let rule = access::rule(&request, super::base::access_of);
-                if let Err(refused) = admit(core, client, &rule) {
-                    client.respond(request_id, Err(refused));
+                if let Some(reason) = dispatcher.superseded_reason(&queued.request, queued.seq) {
+                    client.respond(queued.request_id, Err(reason.into()));
                     continue;
                 }
-                let item = PendingRequest {
-                    request_id,
-                    request,
-                    received_at,
-                    signs: rule.signs,
-                };
-                if is_control_request(&item.request) {
-                    dispatcher.dispatch(item, None);
-                } else if deferred.is_empty() {
-                    match Arc::clone(&in_flight).try_acquire_owned() {
-                        Ok(permit) => dispatcher.dispatch(item, Some(permit)),
-                        Err(_) => deferred.push_back(item),
-                    }
-                } else {
-                    deferred.push_back(item);
+                match Arc::clone(&in_flight).try_acquire_owned() {
+                    Ok(permit) => dispatcher.handle_data(queued, permit),
+                    Err(_) => pending_data = Some(queued),
                 }
             }
         }
@@ -1551,12 +1684,64 @@ mod tests {
     use sikemux_wire::protocol::ServerMessage;
     use tokio::sync::{oneshot, Notify};
 
-    fn decode_reply_id(frame: &[u8]) -> Option<RequestId> {
+    fn decode_reply(
+        frame: &[u8],
+    ) -> Option<(RequestId, Result<sikemux_wire::protocol::Response, String>)> {
         let payload = frame.get(5..)?;
         match serde_json::from_slice::<ServerMessage>(payload).ok()? {
-            ServerMessage::Response { request_id, .. } => Some(request_id),
-            ServerMessage::Error { request_id, .. } => request_id,
+            ServerMessage::Response {
+                request_id,
+                response,
+            } => Some((request_id, Ok(response))),
+            ServerMessage::Error {
+                request_id: Some(request_id),
+                message,
+                ..
+            } => Some((request_id, Err(message))),
             _ => None,
+        }
+    }
+
+    fn decode_reply_id(frame: &[u8]) -> Option<RequestId> {
+        decode_reply(frame).map(|(id, _)| id)
+    }
+
+    struct TestQueueSenders {
+        control: mpsc::Sender<QueuedRequest>,
+        data: mpsc::Sender<QueuedRequest>,
+        next_seq: u64,
+    }
+
+    impl TestQueueSenders {
+        fn new(capacity: usize) -> (Self, RequestQueues) {
+            let (control, control_rx) = mpsc::channel(capacity);
+            let (data, data_rx) = mpsc::channel(capacity);
+            (
+                Self {
+                    control,
+                    data,
+                    next_seq: 0,
+                },
+                RequestQueues {
+                    control: control_rx,
+                    data: data_rx,
+                },
+            )
+        }
+
+        async fn send(&mut self, request_id: RequestId, request: Request) {
+            self.next_seq += 1;
+            let queued = QueuedRequest {
+                seq: self.next_seq,
+                request_id,
+                request,
+                received_at: Instant::now(),
+            };
+            if crate::server::connection::is_control_request(&queued.request) {
+                self.control.send(queued).await.expect("send control");
+            } else {
+                self.data.send(queued).await.expect("send data");
+            }
         }
     }
 
@@ -1795,16 +1980,15 @@ mod tests {
         }
         started_rx.await.expect("chat lane occupied");
 
-        let (tx, rx) = mpsc::channel(16);
+        let (mut tx, queues) = TestQueueSenders::new(16);
         let runner = sikemux_base::runtime::spawn_task({
             let (core, client) = (core.clone(), client.clone());
             async move {
                 run_inner(
                     &core,
                     &client,
-                    rx,
+                    queues,
                     Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
-                    MAX_DEFERRED_REQUESTS,
                     lanes,
                     ConnectionTasks::new(),
                 )
@@ -1812,27 +1996,26 @@ mod tests {
             }
         });
 
-        tx.send((
+        tx.send(
             10,
             Request::AcpCancel(ask::AcpCancel {
                 agent_id: "agent-stuck".into(),
             }),
-        ))
-        .await
-        .expect("send cancel");
-        tx.send((
+        )
+        .await;
+        tx.send(
             11,
             Request::AcpStop(ask::AcpStop {
                 agent_id: "agent-stuck".into(),
             }),
-        ))
-        .await
-        .expect("send stop");
+        )
+        .await;
 
         let mut replied = Vec::new();
         tokio::time::timeout(Duration::from_secs(2), async {
             while replied.len() < 2 {
                 if let Some(frame) = frames.recv().await {
+                    client.took(frame.len());
                     if let Some(id) = decode_reply_id(&frame) {
                         replied.push(id);
                     }
@@ -1851,7 +2034,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn control_rpcs_execute_immediately_when_data_plane_permits_are_saturated() {
+    async fn control_rpcs_and_eof_never_starve_past_64_queued_data_requests() {
         let core = Core::new(Default::default(), None).expect("core");
         let (client, mut frames) = ClientConn::inside(&core, Peer::App);
         let sem = Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS));
@@ -1859,16 +2042,15 @@ mod tests {
             .map(|_| Arc::clone(&sem).try_acquire_owned().expect("permit"))
             .collect();
 
-        let (tx, rx) = mpsc::channel(16);
+        let (mut tx, queues) = TestQueueSenders::new(256);
         let runner = sikemux_base::runtime::spawn_task({
             let (core, client, sem) = (core.clone(), client.clone(), sem.clone());
             async move {
                 run_inner(
                     &core,
                     &client,
-                    rx,
+                    queues,
                     sem,
-                    MAX_DEFERRED_REQUESTS,
                     KeyedLanes::new(),
                     ConnectionTasks::new(),
                 )
@@ -1876,43 +2058,43 @@ mod tests {
             }
         });
 
-        // Queue a data-plane request first; it must defer while all 64 permits are held.
-        tx.send((1, Request::List)).await.expect("send list");
-        // Follow with control/recovery RPCs on the same queue.
-        tx.send((
-            2,
+        // Saturate well past 64 queued data-plane requests while all 64 permits remain held.
+        for id in 1..=80u64 {
+            tx.send(id, Request::List).await;
+        }
+        // Control RPCs sent behind the 80 queued data requests must execute immediately
+        // while zero data-plane requests run.
+        tx.send(
+            1001,
             Request::SetForeground(ask::SetForeground { foreground: true }),
-        ))
-        .await
-        .expect("send set_foreground");
-        tx.send((3, Request::Detach(ask::Detach { stream: 999 })))
-            .await
-            .expect("send detach");
-        tx.send((
-            4,
+        )
+        .await;
+        tx.send(
+            1002,
             Request::AcpCancel(ask::AcpCancel {
                 agent_id: "missing".into(),
             }),
-        ))
-        .await
-        .expect("send acp_cancel");
-        tx.send((
-            5,
-            Request::AcpStop(ask::AcpStop {
+        )
+        .await;
+        tx.send(
+            1003,
+            Request::AcpPermissionReply(ask::AcpPermissionReply {
                 agent_id: "missing".into(),
+                request_id: "perm-1".into(),
+                option_id: Some("allow".into()),
             }),
-        ))
-        .await
-        .expect("send acp_stop");
+        )
+        .await;
 
         let mut control_replies = Vec::new();
         tokio::time::timeout(Duration::from_secs(2), async {
-            while control_replies.len() < 4 {
+            while control_replies.len() < 3 {
                 if let Some(frame) = frames.recv().await {
-                    if let Some(id) = decode_reply_id(&frame) {
-                        assert_ne!(
-                            id, 1,
-                            "deferred data-plane request must not run while all permits are held"
+                    client.took(frame.len());
+                    if let Some((id, _)) = decode_reply(&frame) {
+                        assert!(
+                            id >= 1001,
+                            "data-plane request {id} must not run while all 64 permits are held"
                         );
                         control_replies.push(id);
                     }
@@ -1920,29 +2102,387 @@ mod tests {
             }
         })
         .await
-        .expect("control RPCs must not starve behind saturated data-plane permits");
+        .expect("control RPCs must drain immediately past >64 queued data requests");
 
         control_replies.sort_unstable();
-        assert_eq!(control_replies, vec![2, 3, 4, 5]);
+        assert_eq!(control_replies, vec![1001, 1002, 1003]);
         assert!(client.foreground.load(Ordering::Acquire));
 
-        // Releasing data-plane permits immediately drains the deferred data-plane request.
-        drop(held);
-        let list_reply = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
+        // Shutdown on the control queue also executes immediately and supersedes stale
+        // queued data-plane requests (seq < shutdown_seq).
+        tx.send(1004, Request::Shutdown(ask::Shutdown { stop_all: false }))
+            .await;
+        let mut got_shutdown = false;
+        let mut stale_data_errors = 0usize;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !got_shutdown || stale_data_errors < 80 {
                 if let Some(frame) = frames.recv().await {
-                    if let Some(id) = decode_reply_id(&frame) {
-                        break id;
+                    client.took(frame.len());
+                    if let Some((id, outcome)) = decode_reply(&frame) {
+                        if id == 1004 {
+                            assert!(outcome.is_ok(), "Shutdown must succeed: {outcome:?}");
+                            got_shutdown = true;
+                        } else {
+                            assert_eq!(
+                                outcome.as_ref().err().map(String::as_str),
+                                Some(CONNECTION_CLOSING),
+                                "stale data request {id} must be rejected after Shutdown: {outcome:?}"
+                            );
+                            stale_data_errors += 1;
+                        }
                     }
                 }
             }
         })
         .await
-        .expect("deferred Request::List drains once a permit is available");
-        assert_eq!(list_reply, 1);
+        .expect("Shutdown drains immediately and rejects stale queued data requests");
+
+        // Queue one more non-stale data request while all 64 permits remain held, then drop
+        // both senders (EOF): run_inner must still exit cleanly without waiting for permits.
+        tx.send(1005, Request::List).await;
+        tokio::task::yield_now().await;
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(2), runner)
+            .await
+            .expect("EOF must exit run_inner cleanly even when all 64 permits are held")
+            .expect("runner join");
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn acp_attach_then_detach_under_saturation_leaves_no_zombie_subscriber() {
+        use sikemux_chat::server::chat::Origin;
+        use sikemux_wire::protocol::{ChatAttachment, ChatLaunch, PermissionMode, Response};
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+
+        let core = Core::new(Default::default(), None).expect("core");
+        let launch = ChatLaunch {
+            agent_id: "agent-fifo".into(),
+            provider: "claude".into(),
+            cwd: PathBuf::from("/tmp"),
+            program: PathBuf::from("claude"),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            mcp_servers: Vec::new(),
+            resume_id: None,
+            permission_mode: PermissionMode::WorkspaceWrite,
+            model: None,
+            model_provider: None,
+            effort: None,
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        let inserted = core
+            .chats()
+            .insert(&core, launch, Origin::default(), None)
+            .expect("insert chat");
+        let feed = inserted.chat.feed.clone();
+        core.chats().rest(&inserted.chat);
+        core.chats().chats.locked().remove("agent-fifo");
+
+        let (client, mut frames) = ClientConn::inside(&core, Peer::App);
+        let sem = Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS));
+        let held: Vec<OwnedSemaphorePermit> = (0..MAX_IN_FLIGHT_REQUESTS)
+            .map(|_| Arc::clone(&sem).try_acquire_owned().expect("permit"))
+            .collect();
+
+        let (mut tx, queues) = TestQueueSenders::new(16);
+        let runner = sikemux_base::runtime::spawn_task({
+            let (core, client, sem) = (core.clone(), client.clone(), sem.clone());
+            async move {
+                run_inner(
+                    &core,
+                    &client,
+                    queues,
+                    sem,
+                    KeyedLanes::new(),
+                    ConnectionTasks::new(),
+                )
+                .await;
+            }
+        });
+
+        tx.send(
+            1,
+            Request::AcpAttach(ask::AcpAttach {
+                agent_id: "agent-fifo".into(),
+                since: None,
+            }),
+        )
+        .await;
+        tx.send(
+            2,
+            Request::AcpDetach(ask::AcpDetach {
+                agent_id: "agent-fifo".into(),
+            }),
+        )
+        .await;
+        // Send a control RPC after both to ensure run_inner has processed its loop while saturated.
+        tx.send(
+            3,
+            Request::SetForeground(ask::SetForeground { foreground: true }),
+        )
+        .await;
+
+        let fg_reply = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(frame) = frames.recv().await {
+                    client.took(frame.len());
+                    if let Some((id, _)) = decode_reply(&frame) {
+                        assert_ne!(
+                            id, 2,
+                            "AcpDetach must not bypass saturation ahead of queued AcpAttach"
+                        );
+                        if id == 3 {
+                            break id;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("control RPC completes while AcpAttach and AcpDetach stay queued");
+        assert_eq!(fg_reply, 3);
+
+        // Release permits so AcpAttach followed by AcpDetach execute in strict FIFO order.
+        drop(held);
+        let mut replies = HashMap::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while replies.len() < 2 {
+                if let Some(frame) = frames.recv().await {
+                    client.took(frame.len());
+                    if let Some((id, outcome)) = decode_reply(&frame) {
+                        replies.insert(id, outcome);
+                    }
+                }
+            }
+        })
+        .await
+        .expect("AcpAttach and AcpDetach complete once permits free");
+
+        assert!(
+            matches!(
+                replies.get(&1),
+                Some(Ok(Response::ChatAttached { attachment }))
+                    if matches!(attachment.as_ref(), ChatAttachment::Live { .. })
+            ),
+            "AcpAttach must subscribe to the resting feed: {:?}",
+            replies.get(&1)
+        );
+        assert!(
+            matches!(replies.get(&2), Some(Ok(Response::Done))),
+            "AcpDetach must succeed: {:?}",
+            replies.get(&2)
+        );
+        assert!(
+            !feed.has_subscriber(client.id),
+            "FIFO AcpAttach then AcpDetach must leave zero zombie subscribers"
+        );
 
         drop(tx);
         let _ = runner.await;
+    }
+
+    #[tokio::test]
+    async fn acp_cancel_and_stop_supersede_older_queued_prompts_without_blocking_newer_ones() {
+        let core = Core::new(Default::default(), None).expect("core");
+        let (client, mut frames) = ClientConn::inside(&core, Peer::App);
+        let sem = Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS));
+        let held: Vec<OwnedSemaphorePermit> = (0..MAX_IN_FLIGHT_REQUESTS)
+            .map(|_| Arc::clone(&sem).try_acquire_owned().expect("permit"))
+            .collect();
+
+        let (mut tx, queues) = TestQueueSenders::new(32);
+        let runner = sikemux_base::runtime::spawn_task({
+            let (core, client, sem) = (core.clone(), client.clone(), sem.clone());
+            async move {
+                run_inner(
+                    &core,
+                    &client,
+                    queues,
+                    sem,
+                    KeyedLanes::new(),
+                    ConnectionTasks::new(),
+                )
+                .await;
+            }
+        });
+
+        // Prompt 1 (agent-a) and Prompt 2 (agent-b) queue behind full permit saturation.
+        tx.send(
+            1,
+            Request::AcpPrompt(ask::AcpPrompt {
+                agent_id: "agent-a".into(),
+                message_id: None,
+                text: "stale-a".into(),
+                paths: Vec::new(),
+                context: Vec::new(),
+            }),
+        )
+        .await;
+        tx.send(
+            2,
+            Request::AcpPrompt(ask::AcpPrompt {
+                agent_id: "agent-b".into(),
+                message_id: None,
+                text: "stale-b".into(),
+                paths: Vec::new(),
+                context: Vec::new(),
+            }),
+        )
+        .await;
+        // Cancel agent-a and Stop agent-b arrive on the control queue with higher seqs.
+        tx.send(
+            3,
+            Request::AcpCancel(ask::AcpCancel {
+                agent_id: "agent-a".into(),
+            }),
+        )
+        .await;
+        tx.send(
+            4,
+            Request::AcpStop(ask::AcpStop {
+                agent_id: "agent-b".into(),
+            }),
+        )
+        .await;
+        // A newer prompt for agent-a (seq > cancel_seq) must NOT be skipped as superseded.
+        tx.send(
+            5,
+            Request::AcpPrompt(ask::AcpPrompt {
+                agent_id: "agent-a".into(),
+                message_id: None,
+                text: "fresh-a".into(),
+                paths: Vec::new(),
+                context: Vec::new(),
+            }),
+        )
+        .await;
+
+        let mut replies = HashMap::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !replies.contains_key(&3) || !replies.contains_key(&4) {
+                if let Some(frame) = frames.recv().await {
+                    client.took(frame.len());
+                    if let Some((id, outcome)) = decode_reply(&frame) {
+                        replies.insert(id, outcome);
+                    }
+                }
+            }
+        })
+        .await
+        .expect("AcpCancel and AcpStop complete immediately under saturation");
+
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while replies.len() < 5 {
+                if let Some(frame) = frames.recv().await {
+                    client.took(frame.len());
+                    if let Some((id, outcome)) = decode_reply(&frame) {
+                        replies.insert(id, outcome);
+                    }
+                }
+            }
+        })
+        .await
+        .expect("all queued prompts settle once permits release");
+
+        assert_eq!(
+            replies
+                .get(&1)
+                .and_then(|r| r.as_ref().err())
+                .map(String::as_str),
+            Some(CANCELLED_BEFORE_RUNNING),
+            "prompt queued before AcpCancel must never execute: {:?}",
+            replies.get(&1)
+        );
+        assert_eq!(
+            replies
+                .get(&2)
+                .and_then(|r| r.as_ref().err())
+                .map(String::as_str),
+            Some(CANCELLED_BEFORE_RUNNING),
+            "prompt queued before AcpStop must never execute: {:?}",
+            replies.get(&2)
+        );
+        assert_ne!(
+            replies
+                .get(&5)
+                .and_then(|r| r.as_ref().err())
+                .map(String::as_str),
+            Some(CANCELLED_BEFORE_RUNNING),
+            "prompt sent after AcpCancel must not be rejected as superseded: {:?}",
+            replies.get(&5)
+        );
+
+        drop(tx);
+        let _ = runner.await;
+    }
+
+    #[tokio::test]
+    async fn chat_attach_lane_finishes_active_work_on_disconnect() {
+        let mut lanes = KeyedLanes::new();
+        let sem = Arc::new(Semaphore::new(2));
+        let release = Arc::new(Notify::new());
+        let ran_queued = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = oneshot::channel();
+        let (done_tx, done_rx) = oneshot::channel();
+
+        {
+            let release = release.clone();
+            let permit = Arc::clone(&sem).acquire_owned().await.expect("p1");
+            lanes.enqueue(
+                LaneKey::ChatAttach("agent-unshelve".into()),
+                Some(permit),
+                async move {
+                    let _ = started_tx.send(());
+                    release.notified().await;
+                    let _ = done_tx.send(());
+                },
+            );
+        }
+        {
+            let ran = ran_queued.clone();
+            let permit = Arc::clone(&sem).acquire_owned().await.expect("p2");
+            lanes.enqueue(
+                LaneKey::ChatAttach("agent-unshelve".into()),
+                Some(permit),
+                async move {
+                    ran.store(true, Ordering::Release);
+                },
+            );
+        }
+
+        started_rx.await.expect("active attach started");
+        assert_eq!(sem.available_permits(), 0);
+
+        // Disconnect must let the in-flight ChatAttach finish unshelve atomically while
+        // discarding any unstarted queued work.
+        drop(lanes);
+        tokio::task::yield_now().await;
+        assert_eq!(
+            sem.available_permits(),
+            0,
+            "active ChatAttach must not be aborted mid-unshelve"
+        );
+
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), done_rx)
+            .await
+            .expect("active ChatAttach completes cleanly after disconnect")
+            .expect("done");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sem.available_permits() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("permits released once active ChatAttach finishes");
+        assert!(
+            !ran_queued.load(Ordering::Acquire),
+            "unstarted queued ChatAttach work must not start after disconnect"
+        );
     }
 
     #[tokio::test]

@@ -33,6 +33,39 @@ const WRITE_BATCH_FRAMES: usize = 64;
 const MAX_PENDING_REQUESTS: usize = 1024;
 pub const SHUTDOWN_FLUSH: Duration = Duration::from_secs(1);
 
+/// One request read from a client connection, tagged with its monotonic arrival sequence.
+pub struct QueuedRequest {
+    pub seq: u64,
+    pub request_id: RequestId,
+    pub request: Request,
+    pub received_at: Instant,
+}
+
+/// Split control and data-plane request queues for a single client connection.
+pub struct RequestQueues {
+    pub control: mpsc::Receiver<QueuedRequest>,
+    pub data: mpsc::Receiver<QueuedRequest>,
+}
+
+/// Lightweight control and recovery RPCs routed to the dedicated control queue so they
+/// bypass data-plane saturation.
+///
+/// `Detach` and `AcpDetach` intentionally remain on the data plane so `Attach`/`Detach`
+/// and `AcpAttach`/`AcpDetach` stay strictly FIFO.
+pub fn is_control_request(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::SetForeground(_)
+            | Request::WatchView
+            | Request::AcpCancel(_)
+            | Request::AcpStop(_)
+            | Request::AcpStopTask(_)
+            | Request::AcpPermissionReply(_)
+            | Request::Shutdown(_)
+            | Request::Unpair
+    )
+}
+
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
@@ -423,11 +456,24 @@ async fn serve_client_with_auth(
             move || send(&core, &client),
         );
     }
-    let (work, work_queue) = mpsc::channel(MAX_PENDING_REQUESTS);
+    let (control_work, control_queue) = mpsc::channel(MAX_PENDING_REQUESTS);
+    let (data_work, data_queue) = mpsc::channel(MAX_PENDING_REQUESTS);
+    let request_queues = RequestQueues {
+        control: control_queue,
+        data: data_queue,
+    };
     let mut reader_task = AbortOnDrop(sikemux_base::runtime::spawn_task({
         let (core, client) = (core.clone(), client.clone());
         async move {
-            read_requests(&core, &client, &mut reader, work, compression).await;
+            read_requests(
+                &core,
+                &client,
+                &mut reader,
+                control_work,
+                data_work,
+                compression,
+            )
+            .await;
         }
     }));
     let mut writer_task = AbortOnDrop(sikemux_base::runtime::spawn_task({
@@ -448,7 +494,7 @@ async fn serve_client_with_auth(
     let mut requests_task = AbortOnDrop(sikemux_base::runtime::spawn_task({
         let (core, client) = (core.clone(), client.clone());
         async move {
-            (core.above().run_requests)(&core, &client, work_queue).await;
+            (core.above().run_requests)(&core, &client, request_queues).await;
         }
     }));
     enum Stopped {
@@ -538,9 +584,11 @@ async fn read_requests(
     core: &Arc<Core>,
     client: &Arc<ClientConn>,
     reader: &mut FrameReader,
-    work: mpsc::Sender<(RequestId, Request)>,
+    control_work: mpsc::Sender<QueuedRequest>,
+    data_work: mpsc::Sender<QueuedRequest>,
     compression: FrameCompression,
 ) {
+    let mut next_seq: u64 = 0;
     loop {
         let frame = match read_frame_with(reader, compression).await {
             Ok(Some(frame)) => frame,
@@ -569,7 +617,19 @@ async fn read_requests(
                     request_id,
                     request,
                 }) => {
-                    if work.send((request_id, request)).await.is_err() {
+                    next_seq = next_seq.wrapping_add(1);
+                    let queued = QueuedRequest {
+                        seq: next_seq,
+                        request_id,
+                        request,
+                        received_at: Instant::now(),
+                    };
+                    let send = if is_control_request(&queued.request) {
+                        control_work.send(queued).await
+                    } else {
+                        data_work.send(queued).await
+                    };
+                    if send.is_err() {
                         return;
                     }
                 }

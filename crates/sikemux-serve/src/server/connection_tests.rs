@@ -350,3 +350,55 @@ async fn abort_on_drop_cancels_spawned_task_cleanly() {
     .await
     .expect("aborted task dropped cleanly");
 }
+
+#[test]
+fn control_request_classification_keeps_detach_on_data_plane() {
+    use sikemux_wire::protocol::{ask, Request};
+
+    assert!(super::is_control_request(&Request::SetForeground(
+        ask::SetForeground { foreground: true },
+    )));
+    assert!(super::is_control_request(&Request::WatchView));
+    assert!(super::is_control_request(&Request::AcpCancel(
+        ask::AcpCancel {
+            agent_id: "a".into(),
+        },
+    )));
+    assert!(super::is_control_request(&Request::AcpStop(ask::AcpStop {
+        agent_id: "a".into(),
+    })));
+    assert!(super::is_control_request(&Request::AcpStopTask(
+        ask::AcpStopTask {
+            agent_id: "a".into(),
+            task_id: "t".into(),
+        },
+    )));
+    assert!(super::is_control_request(&Request::AcpPermissionReply(
+        ask::AcpPermissionReply {
+            agent_id: "a".into(),
+            request_id: "p".into(),
+            option_id: Some("allow".into()),
+        },
+    )));
+    assert!(super::is_control_request(&Request::Shutdown(
+        ask::Shutdown { stop_all: false },
+    )));
+    assert!(super::is_control_request(&Request::Unpair));
+
+    // Attach/Detach and AcpAttach/AcpDetach must stay on the data plane to preserve FIFO order.
+    assert!(!super::is_control_request(&Request::Detach(ask::Detach {
+        stream: 1,
+    })));
+    assert!(!super::is_control_request(&Request::AcpDetach(
+        ask::AcpDetach {
+            agent_id: "a".into(),
+        },
+    )));
+    assert!(!super::is_control_request(&Request::AcpAttach(
+        ask::AcpAttach {
+            agent_id: "a".into(),
+            since: None,
+        },
+    )));
+    assert!(!super::is_control_request(&Request::List));
+}

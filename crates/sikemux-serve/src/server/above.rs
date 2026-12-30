@@ -6,17 +6,16 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use sikemux_grid::TerminalColors;
-use sikemux_wire::protocol::{AgentState, Event, Request, RequestId, SessionId};
-use tokio::sync::mpsc;
+use sikemux_wire::protocol::{AgentState, Event, RequestId, SessionId};
 
 use super::access::{Peer, Rule};
-use super::connection::{ClientConn, ClientId, FrameWriter};
+use super::connection::{ClientConn, ClientId, FrameWriter, RequestQueues};
 use super::session::Session;
 use super::{Core, CoreResult};
 
 type Running<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
-/// What a client asks, in the order it asked.
-type Asked = mpsc::Receiver<(RequestId, Request)>;
+/// What a client asks, split into control and data-plane queues with arrival sequence numbers.
+type Asked = RequestQueues;
 
 pub struct Above {
     /// The terminal theme's colours, which a screen answers a program's colour queries with.
