@@ -877,9 +877,7 @@ pub async fn serve_device_on(core: Arc<Core>, server: Arc<ServerContext>, incomi
         server.server_id
     );
     server.remote.note_connected(&id, true);
-    if server.is_primary() {
-        (core.remote_above().hosts_device_connected)(&core, &id);
-    }
+    (core.remote_above().hosts_device_connected)(&core, &id);
     announce_on(&core, &server);
     serve_client(
         core.clone(),

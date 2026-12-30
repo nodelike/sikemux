@@ -17,7 +17,6 @@ use crate::server::activity::{Activity, ActivityCore};
 use crate::server::board_state::BoardParts;
 use crate::server::changed::{ChangedCore, Topic, What};
 use crate::server::parts::Parts;
-use crate::server::remote_state::RemoteParts;
 use crate::server::workspace_state::WorkspaceParts;
 use crate::server::{Core, CoreError, CoreResult};
 
@@ -352,7 +351,7 @@ pub(crate) async fn answer_approval(
         payment_sign_prompt(&open.view.entry_title, &open.view.domain)
     };
     if params.approved {
-        core.remote().sign(peer, &sign_prompt).await?;
+        crate::server::calls::sign_peer(core, peer, &sign_prompt).await?;
     }
     let open = {
         let mut flows = core.agent_vault().flows.locked();
