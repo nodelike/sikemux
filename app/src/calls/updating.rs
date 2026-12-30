@@ -70,14 +70,12 @@ pub(super) fn status(
 }
 
 /// A list row's `words` and what follows `between` them and its time, `gap` apart. While `call` is
-/// being updated that ends in `updating`, after the dots where the row has no bell for them to
-/// replace, and in the agent at it when that is not the asker.
+/// being updated that ends in `updating`, and in the agent at it when that is not the asker.
 pub(super) fn row_words(
     call: &PersonCall,
     words: gpui_kit::Div,
     between: Vec<AnyElement>,
     gap: f32,
-    dotted: bool,
     pill: impl FnOnce(&CallAsker) -> Option<AnyElement>,
     t: &Tokens,
 ) -> Vec<AnyElement> {
@@ -92,8 +90,8 @@ pub(super) fn row_words(
         .whitespace_nowrap()
         .text_size(theme::ui_text(12.))
         .text_color(t.text_secondary);
-    let notice = (dotted.then(|| part(dots(&call.id, t))).into_iter())
-        .chain([said])
+    let notice = [said]
+        .into_iter()
         .chain(other.then(|| pill(agent)).flatten().map(part))
         .map(IntoElement::into_any_element)
         .collect();
@@ -102,19 +100,18 @@ pub(super) fn row_words(
         between,
         gap: px(gap),
         notice,
-        dotted,
     }
     .into_any_element()]
 }
 
-/// The dots in the room a row's bell takes, so nothing beside them moves.
-pub(super) fn bell_dots(key: &str, t: &Tokens) -> gpui_kit::Div {
-    div()
-        .w(px(12.))
-        .flex_none()
-        .flex()
-        .justify_center()
-        .child(div().flex_none().child(dots(key, t)))
+/// The dots that stand in the place of `call`'s age while its agent is at the update.
+pub(super) fn working(call: &PersonCall, t: &Tokens) -> Option<AnyElement> {
+    (call.is_updating()).then(|| {
+        div()
+            .flex_none()
+            .child(dots(&call.id, t))
+            .into_any_element()
+    })
 }
 
 fn dots(key: &str, t: &Tokens) -> AnyElement {
@@ -136,14 +133,12 @@ fn part(piece: impl IntoElement) -> gpui_kit::Div {
 }
 
 /// A row's `words`, what is `between` them and the row's end, and the pieces of its `notice`, of
-/// which the last leave first once the words would have less than [`WORDS_LEAST`]. The dots a
-/// `dotted` one starts with always stay.
+/// which the last leave first once the words would have less than [`WORDS_LEAST`].
 struct Notice {
     words: AnyElement,
     between: Vec<AnyElement>,
     gap: Pixels,
     notice: Vec<AnyElement>,
-    dotted: bool,
 }
 
 impl IntoElement for Notice {
@@ -198,8 +193,7 @@ impl Element for Notice {
         for piece in &mut self.notice {
             let gap = if shown == 0 { self.gap } else { px(GAP) };
             let piece = piece.layout_as_root(whole, window, cx);
-            let stays = self.dotted && shown == 0;
-            if !stays && room - gap - piece.width < least {
+            if room - gap - piece.width < least {
                 break;
             }
             room -= gap + piece.width;
@@ -379,13 +373,6 @@ pub(super) fn pill(
         face,
         cx,
     ))
-}
-
-/// How long the agent has been at the update of `call`, while it is at it.
-pub(super) fn elapsed(call: &PersonCall) -> Option<String> {
-    (call.updating.as_ref())
-        .filter(|_| call.is_updating())
-        .map(|updating| ui::time::age(updating.at))
 }
 
 /// The tag that stands for `call`'s age once its agent brought a new version.

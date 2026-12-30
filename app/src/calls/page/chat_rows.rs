@@ -13,7 +13,6 @@ pub(crate) fn chat_fold(
 ) -> AnyElement {
     let t = Tokens::get(cx);
     let waits = (calls.iter()).filter(|call| !call.is_updating()).count();
-    let waiting = waits > 0;
     let newest = (calls.iter()).max_by_key(|call| (!call.is_updating(), call.raised_at));
     let Some(newest) = newest else {
         return div().into_any_element();
@@ -46,7 +45,10 @@ pub(crate) fn chat_fold(
                 .text_size(theme::ui_text(11.5))
                 .font_features(theme::tabular())
                 .text_color(t.text_tertiary)
-                .child(prose::age(newest))
+                .child(match updating::working(newest, t) {
+                    Some(dots) => dots,
+                    None => prose::age(newest).into_any_element(),
+                })
                 .into_any_element(),
         ]
     });
@@ -79,12 +81,7 @@ pub(crate) fn chat_fold(
         .text_color(t.text_primary)
         .hover(move |style| style.bg(hover))
         .on_click(move |_, _, cx| toggle(cx))
-        .child(match waiting {
-            true => ui::icon(Icon::Bell, 12.)
-                .text_color(t.warn)
-                .into_any_element(),
-            false => updating::bell_dots("fold", t).into_any_element(),
-        })
+        .child(ui::icon(Icon::Bell, 12.).text_color(t.warn))
         .child(
             div()
                 .flex_none()
@@ -168,20 +165,15 @@ pub(crate) fn chat_row(
         .font_features(theme::tabular())
         .text_color(t.text_tertiary)
         .group_hover(CHAT_ROW, |style| style.opacity(0.))
-        .child(match (tag, updating::elapsed(call)) {
+        .child(match (tag, updating::working(call, t)) {
             (Some(tag), _) => tag.into_any_element(),
-            (None, Some(elapsed)) => elapsed.into_any_element(),
+            (None, Some(dots)) => dots,
             (None, None) => prose::age(call).into_any_element(),
         });
     let alone = matches!(frame, RowFrame::Own | RowFrame::Unnamed);
     let asker = (frame != RowFrame::Unnamed)
         .then(|| list::asker_pill(call, through.target, through.bench, cx));
-    let bell = alone.then(|| match call.is_updating() {
-        true => updating::bell_dots(&call.id, t).into_any_element(),
-        false => ui::icon(Icon::Bell, 12.)
-            .text_color(t.warn)
-            .into_any_element(),
-    });
+    let bell = alone.then(|| ui::icon(Icon::Bell, 12.).text_color(t.warn));
     let face = PillFace::on_raised(11.5);
     let headline = prose::plain_headline(call);
     let (tab_profile, tab_action) =
@@ -198,7 +190,6 @@ pub(crate) fn chat_row(
         div().child(headline.clone()),
         between,
         9.,
-        !alone,
         |_| updating::pill(call, through.target, face, through.bench, cx),
         t,
     );
@@ -234,7 +225,9 @@ pub(crate) fn chat_row(
         .children(asker)
         .children(words)
         .map(|row| match tab_action {
-            Some(action) => row.child(div().flex_none().child(action)),
+            Some(action) => row
+                .child(div().flex_none().child(action))
+                .children(updating::working(call, t)),
             None => row.child(
                 div()
                     .relative()
