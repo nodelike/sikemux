@@ -4,15 +4,19 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::signature::{UnparsedPublicKey, ED25519};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
+use sikemux_accounts::ServerId;
 use sikemux_corekit::join::{TrustedKeys, CLOCK_SKEW_SECS};
-use sikemux_view::device::{AccountOrg, OrgRole};
+use sikemux_process::sync::Locked;
+use sikemux_view::device::{AccountOrg, OrgRole, ServerReach};
+use tokio::sync::watch;
 
 use super::api::host_send_any_on;
 use super::{folder_for, kept, profile, server_config};
@@ -30,6 +34,22 @@ const ENV_POLICY_PUBLIC_KEY: &str = "SIKEMUX_ORG_POLICY_PUBLIC_KEY";
 const ENV_POLICY_PUBLIC_KEYS: &str = "SIKEMUX_ORG_POLICY_PUBLIC_KEYS";
 /// Default offline grace TTL for cached org policies when the server is unreachable (24 hours).
 pub const DEFAULT_OFFLINE_GRACE_SECS: i64 = 24 * 60 * 60;
+/// Bounded timeout for on-demand single-flight policy refreshes before failing closed.
+pub const ON_DEMAND_POLICY_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default proactive renewal lead when `issued_at`/`synced_at` is absent (10 minutes).
+pub const POLICY_RENEW_DEFAULT_LEAD_SECS: i64 = 10 * 60;
+/// Minimum proactive renewal lead for normal TTLs (60 seconds).
+pub const POLICY_RENEW_MIN_LEAD_SECS: i64 = 60;
+/// Maximum proactive renewal lead (15 minutes; 25% of a 1-hour TTL).
+pub const POLICY_RENEW_MAX_LEAD_SECS: i64 = 15 * 60;
+/// Initial retry delay after a failed proactive policy renewal (30 seconds).
+pub const POLICY_RENEW_RETRY_BASE_SECS: i64 = 30;
+/// Maximum retry delay after repeated proactive renewal failures (5 minutes).
+pub const POLICY_RENEW_RETRY_MAX_SECS: i64 = 5 * 60;
+/// Max sleep chunk while waiting for a future renewal so wall-clock jumps are noticed promptly.
+const POLICY_RENEW_WALL_CHECK_SECS: u64 = 60;
+/// Debounce window for background refreshes kicked from synchronous policy checks.
+const STALE_BACKGROUND_REFRESH_DEBOUNCE: Duration = Duration::from_secs(30);
 
 /// Org-supplied autonomy policy fields cached alongside `orgs.json` so policy enforcement stays
 /// O(1), verifies Ed25519 signatures on load, and can fail closed when tampered or stale offline.
@@ -241,12 +261,106 @@ fn decode_fixed_bytes<const N: usize>(raw: &str) -> Option<[u8; N]> {
     None
 }
 
-fn now_unix_secs() -> i64 {
+pub(super) fn now_unix_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
         .and_then(|dur| i64::try_from(dur.as_secs()).ok())
         .unwrap_or(0)
+}
+
+/// Computes the Unix timestamp (seconds) at which a cached policy with `expires_at` should be
+/// proactively renewed, or `None` when the policy carries no `expires_at`.
+///
+/// Targets 75% of TTL (25% lead), clamped to `[min(60s, ttl/2), min(15m, ttl/2)]` so normal
+/// 1-hour TTLs renew 15 minutes before expiry and ultra-short TTLs never immediately tight-loop.
+pub fn policy_renew_at_secs(record: &OrgAutonomyPolicyRecord) -> Option<i64> {
+    let expires_at = record.expires_at?;
+    let lead = match record
+        .issued_at
+        .or(record.synced_at)
+        .and_then(|start| (expires_at > start).then_some(expires_at.saturating_sub(start)))
+    {
+        Some(ttl) => {
+            let quarter = ttl / 4;
+            let max_safe_lead = (ttl / 2).max(1);
+            let min_lead = POLICY_RENEW_MIN_LEAD_SECS.min(max_safe_lead);
+            let max_lead = POLICY_RENEW_MAX_LEAD_SECS.min(max_safe_lead);
+            quarter.clamp(min_lead, max_lead)
+        }
+        None => POLICY_RENEW_DEFAULT_LEAD_SECS,
+    };
+    Some(expires_at.saturating_sub(lead))
+}
+
+/// Whether `record` is past or inside its proactive pre-expiry renewal window at `now_secs`.
+pub fn policy_needs_renewal(record: &OrgAutonomyPolicyRecord, now_secs: i64) -> bool {
+    policy_renew_at_secs(record).is_some_and(|renew_at| now_secs >= renew_at)
+}
+
+/// Whether `record`'s `expires_at` has elapsed past `CLOCK_SKEW_SECS` at `now_secs`.
+pub fn policy_is_expired(record: &OrgAutonomyPolicyRecord, now_secs: i64) -> bool {
+    record
+        .expires_at
+        .is_some_and(|exp| now_secs > exp.saturating_add(CLOCK_SKEW_SECS))
+}
+
+/// Capped exponential retry backoff (seconds) after consecutive proactive renewal failures.
+pub fn policy_retry_backoff_secs(consecutive_failures: u32) -> i64 {
+    if consecutive_failures == 0 {
+        return 0;
+    }
+    let shift = consecutive_failures.saturating_sub(1).min(10);
+    POLICY_RENEW_RETRY_BASE_SECS
+        .saturating_mul(1_i64 << shift)
+        .min(POLICY_RENEW_RETRY_MAX_SECS)
+}
+
+/// Scheduling outcome for one server in the proactive policy renewal loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenewalSchedule {
+    /// Policy renewal should run immediately.
+    DueNow,
+    /// Wait this many seconds before checking/renewing again.
+    WaitSecs(u64),
+    /// No expiring cached policy is scheduled on this server.
+    None,
+}
+
+/// Decides when a server should renew its cached autonomy policies given its earliest renewal
+/// timestamp, optional failure backoff floor, and current wall-clock Unix time.
+pub fn server_renewal_schedule(
+    earliest_renew_at: Option<i64>,
+    retry_not_before: Option<i64>,
+    now_secs: i64,
+) -> RenewalSchedule {
+    let Some(renew_at) = earliest_renew_at else {
+        return RenewalSchedule::None;
+    };
+    let effective_due = match retry_not_before {
+        Some(not_before) => renew_at.max(not_before),
+        None => renew_at,
+    };
+    if now_secs >= effective_due {
+        RenewalSchedule::DueNow
+    } else {
+        RenewalSchedule::WaitSecs((effective_due - now_secs) as u64)
+    }
+}
+
+/// Whether `server` is signed in and eligible to fetch `/v1/account/orgs` for policy refresh.
+pub fn server_eligible_for_policy_refresh(server: &ServerContext) -> bool {
+    if server.remote.owner().is_none() {
+        return false;
+    }
+    let (reach, _) = server.effective_reach();
+    !matches!(reach, ServerReach::Removed | ServerReach::AuthExpired)
+}
+
+/// Wakes the proactive policy renewal loop across all servers, optionally clearing failure
+/// backoffs (used when connectivity returns, `/v1/live` reconnects, or the host wakes).
+pub fn wake_policy_renewal(core: &Core, reset_backoff: bool) {
+    core.servers().wake_policy_renewal(reset_backoff);
 }
 
 /// Cryptographic portion of policy verification, safe to cache across calls while the policy
@@ -977,16 +1091,13 @@ pub fn autonomy_policy(core: &Core, org_id: &str) -> (Option<OrgAutonomyPolicyRe
     (record, reachable)
 }
 
-/// Returns the cached autonomy policy record for `org_id`, whether the owning policy server was
-/// reachable, and the Ed25519 signature + offline staleness verification result.
-pub fn autonomy_policy_verified(
+fn autonomy_policy_verified_inner(
     core: &Core,
-    org_id: &str,
+    server: &Arc<ServerContext>,
+    raw_org_id: &str,
+    kick_background_refresh: bool,
 ) -> (Option<OrgAutonomyPolicyRecord>, bool, PolicyVerification) {
-    let Some((server, raw_org_id)) = core.servers().for_org_str(org_id) else {
-        return (None, true, PolicyVerification::UnsignedAllowed);
-    };
-    let (record, reachable, generation) = autonomy_policy_on(core, &server, &raw_org_id);
+    let (record, reachable, generation) = autonomy_policy_on(core, server, raw_org_id);
     if server.account.orgs_policy_corrupt() {
         return (
             record,
@@ -999,21 +1110,21 @@ pub fn autonomy_policy_verified(
     let Some(record) = record else {
         return (None, reachable, PolicyVerification::UnsignedAllowed);
     };
-    let keys = resolve_signing_keys_on(core, &server);
-    let sig = if let Some(cached) =
-        server
-            .account
-            .cached_sig_verification(&raw_org_id, generation, &keys)
+    let keys = resolve_signing_keys_on(core, server);
+    let sig = if let Some(cached) = server
+        .account
+        .cached_sig_verification(raw_org_id, generation, &keys)
     {
         cached
     } else {
         let computed = verify_policy_signature(&record, keys.as_ref());
         server
             .account
-            .store_sig_verification(&raw_org_id, generation, keys, computed.clone());
+            .store_sig_verification(raw_org_id, generation, keys, computed.clone());
         computed
     };
-    let verification = verify_policy_freshness(&record, sig, reachable, now_unix_secs());
+    let now = now_unix_secs();
+    let verification = verify_policy_freshness(&record, sig, reachable, now);
     if matches!(
         verification,
         PolicyVerification::Valid | PolicyVerification::UnsignedAllowed
@@ -1021,7 +1132,7 @@ pub fn autonomy_policy_verified(
         if let Some(version) = record.policy_version {
             if let Err(previous) = server
                 .account
-                .check_and_record_policy_version(&raw_org_id, version)
+                .check_and_record_policy_version(raw_org_id, version)
             {
                 return (
                     Some(record),
@@ -1034,8 +1145,284 @@ pub fn autonomy_policy_verified(
                 );
             }
         }
+    } else if kick_background_refresh
+        && reachable
+        && matches!(verification, PolicyVerification::Stale { .. })
+        && policy_is_expired(&record, now)
+    {
+        maybe_kick_background_policy_refresh(core, server);
     }
     (Some(record), reachable, verification)
+}
+
+/// Returns the cached autonomy policy record for `org_id`, whether the owning policy server was
+/// reachable, and the Ed25519 signature + offline staleness verification result.
+pub fn autonomy_policy_verified(
+    core: &Core,
+    org_id: &str,
+) -> (Option<OrgAutonomyPolicyRecord>, bool, PolicyVerification) {
+    let Some((server, raw_org_id)) = core.servers().for_org_str(org_id) else {
+        return (None, true, PolicyVerification::UnsignedAllowed);
+    };
+    autonomy_policy_verified_inner(core, &server, &raw_org_id, true)
+}
+
+/// Returns the owning server when `org_id` has a cached autonomy policy that failed freshness
+/// due to `expires_at` (never `Tampered`) and the server is eligible for a policy refresh.
+pub fn stale_expired_server_for_org(core: &Core, org_id: &str) -> Option<Arc<ServerContext>> {
+    let (server, raw_org_id) = core.servers().for_org_str(org_id)?;
+    if !server_eligible_for_policy_refresh(&server) {
+        return None;
+    }
+    let (record, _, verification) =
+        autonomy_policy_verified_inner(core, &server, &raw_org_id, false);
+    let record = record?;
+    if !matches!(verification, PolicyVerification::Stale { .. }) {
+        return None;
+    }
+    policy_is_expired(&record, now_unix_secs()).then_some(server)
+}
+
+struct OrgsRefreshFlightGuard {
+    server: Arc<ServerContext>,
+    done: watch::Sender<bool>,
+}
+
+impl Drop for OrgsRefreshFlightGuard {
+    fn drop(&mut self) {
+        *self.server.account.orgs_refresh_flight.locked() = None;
+        let _ = self.done.send(true);
+    }
+}
+
+/// Coalesced single-flight `/v1/account/orgs` refresh for `server` so concurrent callers share
+/// one HTTP request. When `timeout` is `Some`, bounds how long this caller waits without
+/// cancelling the underlying refresh for sibling waiters. Returns `true` if the flight finished
+/// before `timeout`.
+pub async fn refresh_orgs_single_flight_on(
+    core: &Arc<Core>,
+    server: &Arc<ServerContext>,
+    timeout: Option<Duration>,
+) -> bool {
+    if !server_eligible_for_policy_refresh(server) {
+        return false;
+    }
+    let mut rx = {
+        let mut flight = server.account.orgs_refresh_flight.locked();
+        if let Some(existing) = flight.as_ref().filter(|rx| !*rx.borrow()) {
+            existing.clone()
+        } else {
+            let (tx, rx) = watch::channel(false);
+            *flight = Some(rx.clone());
+            *server.account.stale_refresh_kicked_at.locked() = Some(Instant::now());
+            let core = Arc::clone(core);
+            let server = Arc::clone(server);
+            sikemux_base::runtime::spawn_task(async move {
+                let guard = OrgsRefreshFlightGuard {
+                    server: Arc::clone(&server),
+                    done: tx,
+                };
+                let fresh = read_on(&core, &server).await;
+                drop(guard);
+                if let Some(fresh) = fresh {
+                    fetch_logos_on(&core, &server, fresh).await;
+                }
+            });
+            rx
+        }
+    };
+
+    let wait = async {
+        let _ = rx.wait_for(|done| *done).await;
+    };
+    match timeout {
+        Some(limit) => tokio::time::timeout(limit, wait).await.is_ok(),
+        None => {
+            wait.await;
+            true
+        }
+    }
+}
+
+/// Attempts a bounded single-flight refresh if `org_id`'s cached policy is `Stale` due to
+/// `expires_at` (never `Tampered`) on an eligible signed-in server. Returns `true` when a
+/// refresh attempt was made.
+pub async fn refresh_org_policy_if_expired(core: &Arc<Core>, org_id: &str) -> bool {
+    let Some(server) = stale_expired_server_for_org(core, org_id) else {
+        return false;
+    };
+    let _ =
+        refresh_orgs_single_flight_on(core, &server, Some(ON_DEMAND_POLICY_REFRESH_TIMEOUT)).await;
+    true
+}
+
+fn maybe_kick_background_policy_refresh(core: &Core, server: &Arc<ServerContext>) {
+    if !server_eligible_for_policy_refresh(server) {
+        return;
+    }
+    let Some(core_arc) = core.arc() else {
+        return;
+    };
+    {
+        let mut last = server.account.stale_refresh_kicked_at.locked();
+        if last.is_some_and(|at| at.elapsed() < STALE_BACKGROUND_REFRESH_DEBOUNCE) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    let target = Arc::clone(server);
+    let spawned = sikemux_base::runtime::try_spawn(async move {
+        let _ = refresh_orgs_single_flight_on(&core_arc, &target, None).await;
+    });
+    if !spawned {
+        *server.account.stale_refresh_kicked_at.locked() = None;
+    }
+}
+
+async fn warm_cached_policies_if_unloaded(core: &Core, server: &ServerContext) {
+    if !server.account.autonomy_policies_unloaded() {
+        return;
+    }
+    let (Some(owner), Some(dir)) = (server.remote.owner(), folder_for(core, server)) else {
+        return;
+    };
+    let outcome =
+        sikemux_base::runtime::spawn_blocking(move || read_autonomy_policies_sync(&dir, &owner))
+            .await;
+    let Ok(outcome) = outcome else {
+        return;
+    };
+    match outcome {
+        PolicyReadOutcome::Loaded(map) => {
+            if server.account.set_autonomy_policies_if_unloaded(map) {
+                server.account.set_orgs_policy_corrupt(false);
+            }
+        }
+        PolicyReadOutcome::Missing => {
+            if server
+                .account
+                .set_autonomy_policies_if_unloaded(HashMap::new())
+            {
+                server.account.set_orgs_policy_corrupt(false);
+            }
+        }
+        PolicyReadOutcome::Corrupt => {
+            if server
+                .account
+                .set_autonomy_policies_if_unloaded(HashMap::new())
+            {
+                server.account.set_orgs_policy_corrupt(true);
+            }
+        }
+    }
+}
+
+/// Core-wide background loop that proactively renews signed org policies ahead of `expires_at`
+/// across all eligible signed-in servers, with capped failure backoff and wall-clock jump safety.
+pub(super) fn start_policy_renewal(core: Weak<Core>) {
+    sikemux_base::runtime::spawn_task(async move {
+        let mut backoffs: HashMap<ServerId, (u32, i64)> = HashMap::new();
+        loop {
+            let Some(alive) = core.upgrade() else {
+                return;
+            };
+            let wake = alive.servers().policy_renewal_wake();
+            let notified = wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if alive.servers().take_policy_renewal_backoff_reset() {
+                backoffs.clear();
+            }
+
+            let servers = alive.servers().list();
+            let active_ids: HashSet<ServerId> = servers
+                .iter()
+                .map(|server| server.server_id.clone())
+                .collect();
+            backoffs.retain(|id, _| active_ids.contains(id));
+
+            let now = now_unix_secs();
+            let mut due_servers: Vec<Arc<ServerContext>> = Vec::new();
+            let mut next_wait: Option<u64> = None;
+
+            for server in &servers {
+                if !server_eligible_for_policy_refresh(server) {
+                    backoffs.remove(&server.server_id);
+                    continue;
+                }
+                warm_cached_policies_if_unloaded(&alive, server).await;
+                let earliest = server.account.earliest_policy_renew_at_secs();
+                if earliest.is_none_or(|renew_at| renew_at > now) {
+                    backoffs.remove(&server.server_id);
+                }
+                let retry_not_before = backoffs.get(&server.server_id).map(|(_, at)| *at);
+                match server_renewal_schedule(earliest, retry_not_before, now) {
+                    RenewalSchedule::DueNow => due_servers.push(Arc::clone(server)),
+                    RenewalSchedule::WaitSecs(secs) => {
+                        next_wait = Some(next_wait.map_or(secs, |cur| cur.min(secs)));
+                    }
+                    RenewalSchedule::None => {}
+                }
+            }
+
+            if !due_servers.is_empty() {
+                let mut tasks = Vec::with_capacity(due_servers.len());
+                for server in due_servers {
+                    let core_ref = Arc::clone(&alive);
+                    let target = Arc::clone(&server);
+                    tasks.push((
+                        server,
+                        sikemux_base::runtime::spawn_task(async move {
+                            let _ = refresh_orgs_single_flight_on(&core_ref, &target, None).await;
+                        }),
+                    ));
+                }
+                let mut refreshed = Vec::with_capacity(tasks.len());
+                for (server, handle) in tasks {
+                    let _ = handle.await;
+                    refreshed.push(server);
+                }
+                let after_now = now_unix_secs();
+                for server in refreshed {
+                    let renewed = server.account.orgs_policy_reachable()
+                        && server
+                            .account
+                            .earliest_policy_renew_at_secs()
+                            .is_none_or(|renew_at| renew_at > after_now);
+                    if renewed {
+                        backoffs.remove(&server.server_id);
+                    } else {
+                        let failures = backoffs
+                            .get(&server.server_id)
+                            .map_or(0, |(count, _)| *count)
+                            .saturating_add(1);
+                        let delay = policy_retry_backoff_secs(failures);
+                        backoffs.insert(
+                            server.server_id.clone(),
+                            (failures, after_now.saturating_add(delay)),
+                        );
+                    }
+                }
+                continue;
+            }
+
+            drop(alive);
+            match next_wait {
+                Some(wait_secs) => {
+                    let sleep_for =
+                        Duration::from_secs(wait_secs.min(POLICY_RENEW_WALL_CHECK_SECS));
+                    tokio::select! {
+                        _ = &mut notified => {}
+                        () = tokio::time::sleep(sleep_for) => {}
+                    }
+                }
+                None => {
+                    notified.await;
+                }
+            }
+        }
+    });
 }
 
 /// Reads the primary server's orgs again, then the vaults of the orgs they name.
@@ -1139,9 +1526,9 @@ pub async fn read_on(core: &Core, server: &ServerContext) -> Option<FreshOrgs> {
             server
                 .account
                 .set_org_policies(org_policy_map(&parsed.orgs));
-            server.account.set_autonomy_policies(policy_map);
             server.account.set_orgs_policy_reachable(true);
             server.account.set_orgs_policy_corrupt(false);
+            server.account.set_autonomy_policies(policy_map);
             (core.remote_above().autonomy_policies_changed)(core);
 
             let orgs_bytes = serde_json::to_vec(&KeptOrgsFile {
@@ -1519,5 +1906,112 @@ mod tests {
         assert!(has_missing_logos(dir.path(), &orgs).await);
         std::fs::write(logo_path(dir.path(), logo_id), b"\x89PNG\r\n\x1a\n").expect("write logo");
         assert!(!has_missing_logos(dir.path(), &orgs).await);
+    }
+
+    #[test]
+    fn proactive_renewal_window_and_retry_backoff_handle_short_ttls_and_sleep_jumps() {
+        let base = 1_798_646_228_i64;
+
+        // 1-hour TTL (SwishX default): renew at 75% TTL (15m lead).
+        let one_hour = OrgAutonomyPolicyRecord {
+            org_id: "org_swishx".into(),
+            issued_at: Some(base),
+            expires_at: Some(base + 3600),
+            ..Default::default()
+        };
+        assert_eq!(policy_renew_at_secs(&one_hour), Some(base + 2700));
+        assert!(!policy_needs_renewal(&one_hour, base + 2699));
+        assert!(policy_needs_renewal(&one_hour, base + 2700));
+        assert!(!policy_is_expired(&one_hour, base + 3600 + CLOCK_SKEW_SECS));
+        assert!(policy_is_expired(
+            &one_hour,
+            base + 3600 + CLOCK_SKEW_SECS + 1
+        ));
+
+        // 24-hour TTL: capped at 15m max lead.
+        let one_day = OrgAutonomyPolicyRecord {
+            org_id: "org_swishx".into(),
+            issued_at: Some(base),
+            expires_at: Some(base + 86_400),
+            ..Default::default()
+        };
+        assert_eq!(
+            policy_renew_at_secs(&one_day),
+            Some(base + 86_400 - POLICY_RENEW_MAX_LEAD_SECS)
+        );
+
+        // 3-minute TTL: 25% is 45s, clamped up to 60s min lead.
+        let three_min = OrgAutonomyPolicyRecord {
+            org_id: "org_short".into(),
+            issued_at: Some(base),
+            expires_at: Some(base + 180),
+            ..Default::default()
+        };
+        assert_eq!(
+            policy_renew_at_secs(&three_min),
+            Some(base + 180 - POLICY_RENEW_MIN_LEAD_SECS)
+        );
+
+        // Ultra-short 30s TTL: clamped to half TTL (15s) so it never immediately tight-loops.
+        let thirty_secs = OrgAutonomyPolicyRecord {
+            org_id: "org_tiny".into(),
+            issued_at: Some(base),
+            expires_at: Some(base + 30),
+            ..Default::default()
+        };
+        assert_eq!(policy_renew_at_secs(&thirty_secs), Some(base + 15));
+
+        // Missing issued_at & synced_at falls back to default 10m lead.
+        let no_issued = OrgAutonomyPolicyRecord {
+            org_id: "org_no_issued".into(),
+            expires_at: Some(base + 3600),
+            ..Default::default()
+        };
+        assert_eq!(
+            policy_renew_at_secs(&no_issued),
+            Some(base + 3600 - POLICY_RENEW_DEFAULT_LEAD_SECS)
+        );
+
+        // Policy without expires_at schedules no renewal.
+        let eternal = OrgAutonomyPolicyRecord {
+            org_id: "org_unsigned".into(),
+            ..Default::default()
+        };
+        assert_eq!(policy_renew_at_secs(&eternal), None);
+        assert!(!policy_needs_renewal(&eternal, base + 10_000));
+
+        // Capped exponential retry backoff progression.
+        assert_eq!(policy_retry_backoff_secs(0), 0);
+        assert_eq!(policy_retry_backoff_secs(1), 30);
+        assert_eq!(policy_retry_backoff_secs(2), 60);
+        assert_eq!(policy_retry_backoff_secs(3), 120);
+        assert_eq!(policy_retry_backoff_secs(4), 240);
+        assert_eq!(policy_retry_backoff_secs(5), 300);
+        assert_eq!(policy_retry_backoff_secs(20), 300);
+
+        // Scheduling: normal wait, post-sleep wall-clock jump, and backoff floor.
+        let renew_at = base + 2700;
+        assert_eq!(
+            server_renewal_schedule(Some(renew_at), None, base + 2000),
+            RenewalSchedule::WaitSecs(700)
+        );
+        // Wall clock jumped 2 hours past expiry while the laptop slept -> immediate renewal.
+        assert_eq!(
+            server_renewal_schedule(Some(renew_at), None, base + 10_800),
+            RenewalSchedule::DueNow
+        );
+        // Failure backoff holds back immediate retry until retry_not_before elapses.
+        assert_eq!(
+            server_renewal_schedule(Some(renew_at), Some(base + 2760), base + 2720),
+            RenewalSchedule::WaitSecs(40)
+        );
+        assert_eq!(
+            server_renewal_schedule(Some(renew_at), Some(base + 2760), base + 2760),
+            RenewalSchedule::DueNow
+        );
+        assert_eq!(
+            server_renewal_schedule(None, None, base),
+            RenewalSchedule::None
+        );
     }
 }

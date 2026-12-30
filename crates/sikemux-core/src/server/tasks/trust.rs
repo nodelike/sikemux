@@ -216,6 +216,12 @@ pub(crate) async fn command_allowed(
     dir: &str,
     command: &str,
 ) -> bool {
+    crate::server::yolo_policy::refresh_if_expired_for_cwd_or_agent(
+        core,
+        Path::new(dir),
+        Some(agent_id),
+    )
+    .await;
     let decision = crate::server::yolo_policy::check_shell_command_for_agent(
         core,
         Some(agent_id),

@@ -733,6 +733,12 @@ pub(crate) async fn launch(
         execution_id: execution_id.to_owned(),
     };
     let (mut task, config) = resolved;
+    super::yolo_policy::refresh_if_expired_for_cwd_or_agent(
+        core,
+        &task.cwd,
+        run.agent_id.as_deref(),
+    )
+    .await;
     // Validate uncontained before any trust prompt so hard-blocked requests fail
     // immediately without creating even a command trust ask.
     validate_containment_request(core, &task.cwd, run.agent_id.as_deref(), run.uncontained)?;

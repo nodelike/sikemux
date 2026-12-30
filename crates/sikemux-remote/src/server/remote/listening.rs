@@ -268,6 +268,7 @@ pub async fn network_back(core: &Arc<Core>) {
         server.remote.refresh.notify_one();
         ensure_live_on(core, &server);
     }
+    crate::server::account::wake_policy_renewal(core, true);
     (core.remote_above().hosts_retry_now)(core);
     (core.remote_above().page_shares_retry_now)(core);
     (core.remote_above().triggers_wake)(core);

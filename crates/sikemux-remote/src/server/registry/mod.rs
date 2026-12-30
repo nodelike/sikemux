@@ -9,11 +9,13 @@ pub use migrate::{migrate_legacy_remote_file, PersistedRegistry};
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use sikemux_accounts::{OrgRef, ServerId};
 use sikemux_process::sync::Locked;
 use sikemux_view::device::{AccountOrg, ServerAccountView};
+use tokio::sync::Notify;
 
 use crate::server::{CoreError, CoreResult};
 
@@ -33,6 +35,14 @@ pub struct ServerRegistry {
     primary_id: Mutex<ServerId>,
     runtime: Mutex<Option<RuntimeConfig>>,
     lifecycle_locks: Mutex<BTreeMap<ServerId, Arc<tokio::sync::Mutex<()>>>>,
+    policy_renewal_wake: Arc<Notify>,
+    policy_renewal_reset_backoff: AtomicBool,
+}
+
+impl Drop for ServerRegistry {
+    fn drop(&mut self) {
+        self.policy_renewal_wake.notify_waiters();
+    }
 }
 
 /// Outcome of atomically preparing a server entry for `servers.remove`.
@@ -50,14 +60,19 @@ impl ServerRegistry {
     /// initializes isolated `ServerContext` instances for all configured servers.
     pub fn new(data_dir: Option<&Path>, default_api_override: Option<&str>) -> Self {
         let persisted = migrate::load_or_migrate(data_dir, default_api_override);
+        let policy_renewal_wake = Arc::new(Notify::new());
         let mut map = BTreeMap::new();
         for entry in persisted.servers {
             if let Ok(ctx) = ServerContext::new(entry, data_dir) {
+                ctx.account
+                    .attach_policy_renewal_wake(Arc::clone(&policy_renewal_wake));
                 map.insert(ctx.server_id.clone(), Arc::new(ctx));
             }
         }
         if map.is_empty() {
             let ctx = ServerContext::cloud_default(data_dir);
+            ctx.account
+                .attach_policy_renewal_wake(Arc::clone(&policy_renewal_wake));
             map.insert(ctx.server_id.clone(), Arc::new(ctx));
         }
 
@@ -81,7 +96,26 @@ impl ServerRegistry {
             primary_id: Mutex::new(primary_id),
             runtime: Mutex::new(None),
             lifecycle_locks: Mutex::new(BTreeMap::new()),
+            policy_renewal_wake,
+            policy_renewal_reset_backoff: AtomicBool::new(false),
         }
+    }
+
+    pub fn policy_renewal_wake(&self) -> Arc<Notify> {
+        Arc::clone(&self.policy_renewal_wake)
+    }
+
+    pub fn wake_policy_renewal(&self, reset_backoff: bool) {
+        if reset_backoff {
+            self.policy_renewal_reset_backoff
+                .store(true, Ordering::Release);
+        }
+        self.policy_renewal_wake.notify_one();
+    }
+
+    pub(crate) fn take_policy_renewal_backoff_reset(&self) -> bool {
+        self.policy_renewal_reset_backoff
+            .swap(false, Ordering::AcqRel)
     }
 
     /// Returns the per-server async lifecycle mutex used to serialize `add`/`remove`/`sign_in`/`sign_out`.
@@ -142,6 +176,9 @@ impl ServerRegistry {
             return found.clone();
         }
         let fallback = Arc::new(ServerContext::cloud_default(self.data_dir.as_deref()));
+        fallback
+            .account
+            .attach_policy_renewal_wake(Arc::clone(&self.policy_renewal_wake));
         map.insert(fallback.server_id.clone(), fallback.clone());
         fallback
     }
@@ -241,6 +278,9 @@ impl ServerRegistry {
                 existing.clone()
             } else {
                 let created = Arc::new(ServerContext::new(entry, self.data_dir.as_deref())?);
+                created
+                    .account
+                    .attach_policy_renewal_wake(Arc::clone(&self.policy_renewal_wake));
                 map.insert(server_id.clone(), created.clone());
                 created
             };
@@ -253,6 +293,7 @@ impl ServerRegistry {
             ctx
         };
         self.persist()?;
+        self.wake_policy_renewal(false);
         Ok(ctx)
     }
 
@@ -277,6 +318,9 @@ impl ServerRegistry {
                     crate::accounts::default_app_base().to_owned(),
                 );
                 let created = Arc::new(ServerContext::new(fallback, self.data_dir.as_deref())?);
+                created
+                    .account
+                    .attach_policy_renewal_wake(Arc::clone(&self.policy_renewal_wake));
                 let fallback_id = created.server_id.clone();
                 map.insert(fallback_id.clone(), created);
                 *self.primary_id.locked() = fallback_id;
@@ -314,6 +358,9 @@ impl ServerRegistry {
                     crate::accounts::default_app_base().to_owned(),
                 );
                 let created = Arc::new(ServerContext::new(fallback, self.data_dir.as_deref())?);
+                created
+                    .account
+                    .attach_policy_renewal_wake(Arc::clone(&self.policy_renewal_wake));
                 let fallback_id = created.server_id.clone();
                 map.insert(fallback_id.clone(), created);
                 *self.primary_id.locked() = fallback_id;

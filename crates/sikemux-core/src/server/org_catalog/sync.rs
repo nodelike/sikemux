@@ -589,6 +589,9 @@ fn should_refresh_server_orgs_on_sync(
     if !server.account.orgs_policy_reachable() {
         return true;
     }
+    if server.account.has_policy_due_for_renewal() {
+        return true;
+    }
     if use_etag && server.is_cloud() {
         return false;
     }
@@ -4079,7 +4082,9 @@ pub(crate) async fn sync_all(
         if !targets.is_empty() {
             let unread_flags =
                 futures_util::future::join_all(targets.into_iter().map(|server| async move {
-                    super::super::account::refresh_orgs_on(core, &server).await;
+                    let _ =
+                        super::super::account::refresh_orgs_single_flight_on(core, &server, None)
+                            .await;
                     usize::from(!server.account.orgs_policy_reachable())
                 }))
                 .await;
@@ -9386,6 +9391,151 @@ mod tests {
         );
         assert_eq!(summary.unread, 1);
         assert!(!ee.account.orgs_policy_reachable());
+    }
+
+    #[test]
+    fn should_refresh_server_orgs_on_sync_refreshes_expiring_signed_policies() {
+        use crate::server::registry::{ServerEntry, ServerRegistry};
+        use sikemux_remote::server::account::OrgAutonomyPolicyRecord;
+        use sikemux_view::device::{AccountInfo, AccountOrg, OrgRole, ServerReach};
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let registry = ServerRegistry::new(Some(&data), None);
+
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let fresh_policy = OrgAutonomyPolicyRecord {
+            org_id: "org-swishx".into(),
+            org_name: "SwishX".into(),
+            yolo_mode: Some("allowed".into()),
+            enforce_fail_closed: true,
+            issued_at: Some(now_secs - 60),
+            expires_at: Some(now_secs + 3540),
+            ..Default::default()
+        };
+        let approaching_policy = OrgAutonomyPolicyRecord {
+            issued_at: Some(now_secs - 3000),
+            expires_at: Some(now_secs + 600),
+            ..fresh_policy.clone()
+        };
+        let expired_policy = OrgAutonomyPolicyRecord {
+            issued_at: Some(now_secs - 4200),
+            expires_at: Some(now_secs - 600),
+            ..fresh_policy.clone()
+        };
+
+        let mut swishx_entry =
+            ServerEntry::from_origin("https://swishx.example", None, None, false).unwrap();
+        swishx_entry.server_name = "SwishX".into();
+        let swishx = registry.add_or_update(swishx_entry, false).unwrap();
+        swishx.remote.stand_in(
+            iroh::SecretKey::from_bytes(&[5u8; 32]),
+            Some("user-1"),
+            Vec::new(),
+        );
+        swishx.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: vec![AccountOrg {
+                id: "org-swishx".into(),
+                name: "SwishX".into(),
+                role: OrgRole::Member,
+                active: true,
+                preview: false,
+                hidden: false,
+                logo: None,
+            }],
+        });
+        swishx.account.set_orgs_policy_reachable(true);
+
+        // Well within TTL: stays quiet.
+        swishx
+            .account
+            .set_autonomy_policies(HashMap::from([("org-swishx".into(), fresh_policy.clone())]));
+        assert!(!should_refresh_server_orgs_on_sync(&swishx, true));
+        assert!(!should_refresh_server_orgs_on_sync(&swishx, false));
+
+        // Inside pre-expiry renewal window: triggers refresh even with non-empty orgs & reachable.
+        swishx.account.set_autonomy_policies(HashMap::from([(
+            "org-swishx".into(),
+            approaching_policy.clone(),
+        )]));
+        assert!(should_refresh_server_orgs_on_sync(&swishx, true));
+        assert!(should_refresh_server_orgs_on_sync(&swishx, false));
+
+        // Already expired: triggers refresh.
+        swishx.account.set_autonomy_policies(HashMap::from([(
+            "org-swishx".into(),
+            expired_policy.clone(),
+        )]));
+        assert!(should_refresh_server_orgs_on_sync(&swishx, true));
+        assert!(should_refresh_server_orgs_on_sync(&swishx, false));
+
+        // Removed / AuthExpired stay skipped even when policy is expired.
+        swishx.set_reach(ServerReach::Removed, Some("removed".into()));
+        assert!(!should_refresh_server_orgs_on_sync(&swishx, true));
+        assert!(!should_refresh_server_orgs_on_sync(&swishx, false));
+        swishx.set_reach(ServerReach::AuthExpired, Some("expired".into()));
+        assert!(!should_refresh_server_orgs_on_sync(&swishx, true));
+        assert!(!should_refresh_server_orgs_on_sync(&swishx, false));
+
+        // Cloud server with non-empty orgs + expiring signed policy also refreshes on both
+        // background (`use_etag == true`) and foreground (`use_etag == false`) wakes.
+        let cloud = registry.primary();
+        cloud.remote.stand_in(
+            iroh::SecretKey::from_bytes(&[6u8; 32]),
+            Some("user-1"),
+            Vec::new(),
+        );
+        cloud.account.stand_in(AccountInfo {
+            name: Some("Member".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: vec![AccountOrg {
+                id: "org-cloud".into(),
+                name: "CloudOrg".into(),
+                role: OrgRole::Member,
+                active: true,
+                preview: false,
+                hidden: false,
+                logo: None,
+            }],
+        });
+        cloud.account.set_orgs_policy_reachable(true);
+        cloud
+            .account
+            .set_autonomy_policies(HashMap::from([("org-cloud".into(), fresh_policy)]));
+        assert!(!should_refresh_server_orgs_on_sync(&cloud, true));
+        assert!(!should_refresh_server_orgs_on_sync(&cloud, false));
+
+        cloud
+            .account
+            .set_autonomy_policies(HashMap::from([("org-cloud".into(), approaching_policy)]));
+        assert!(should_refresh_server_orgs_on_sync(&cloud, true));
+        assert!(should_refresh_server_orgs_on_sync(&cloud, false));
+
+        cloud
+            .account
+            .set_autonomy_policies(HashMap::from([("org-cloud".into(), expired_policy)]));
+        assert!(should_refresh_server_orgs_on_sync(&cloud, true));
+        assert!(should_refresh_server_orgs_on_sync(&cloud, false));
     }
 
     #[tokio::test]

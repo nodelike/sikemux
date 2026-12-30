@@ -570,6 +570,23 @@ async fn spawn_inner(
         _ => return Err("prompt must be the new agent's task, as nonempty text".into()),
     };
     super::swarm_safety::check_not_frozen(core)?;
+    if let Some(target_project) = text_param(&request.params, "project", MAX_REPO_BYTES)?
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        super::yolo_policy::refresh_if_expired_for_project_or_cwd(
+            core,
+            Some(target_project),
+            Path::new(&request.project),
+        )
+        .await;
+    }
+    super::yolo_policy::refresh_if_expired_for_cwd_or_agent(
+        core,
+        Path::new(&request.project),
+        request.agent_id.as_deref(),
+    )
+    .await;
     let parsed_group = messages::group::parse_group_spec(&request.params)?;
     let resume_early = text_param(&request.params, "resume", MAX_SESSION_ID_CHARS)?;
     let own = own_checkout(&request.params)?;

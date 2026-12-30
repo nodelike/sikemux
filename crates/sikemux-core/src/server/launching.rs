@@ -265,6 +265,12 @@ async fn launch_terminal(
     if by_hand(&agent.provider) && !first {
         return Err(TERMINAL_FIRST_ONLY.into());
     }
+    super::yolo_policy::refresh_if_expired_for_project_or_cwd(
+        core,
+        Some(&agent.project),
+        &agent.cwd,
+    )
+    .await;
     if let Some(reason) = super::yolo_policy::refuses_agent(core, &agent.cwd, &agent.provider) {
         return Err(CoreError::from(reason));
     }
@@ -577,6 +583,12 @@ pub(crate) async fn start(
     by: Option<&Arc<ClientConn>>,
     mut chosen: Launch,
 ) -> CoreResult<Arc<chat::Chat>> {
+    super::yolo_policy::refresh_if_expired_for_project_or_cwd(
+        core,
+        chosen.project.as_deref(),
+        &chosen.cwd,
+    )
+    .await;
     let provider_kind = LauncherId::parse(&chosen.launcher).kind;
     if let Some(reason) = super::yolo_policy::refuses_agent(core, &chosen.cwd, provider_kind) {
         return Err(CoreError::from(reason));
@@ -810,6 +822,7 @@ pub(crate) async fn start_agent(
         if let Some(why) = super::yolo_policy::kept_elsewhere(core, &launch.cwd) {
             return Err(why.into());
         }
+        super::yolo_policy::refresh_if_expired_for_cwd(core, &launch.cwd).await;
         let (clamped_mode, yolo_denied) = super::yolo_policy::enforce_launch_for_project(
             core,
             None,
@@ -880,6 +893,8 @@ pub(crate) async fn restart_untracked(
     core: &Arc<Core>,
     plan: crate::server::chat_above::RestartChat,
 ) -> CoreResult<()> {
+    super::yolo_policy::refresh_if_expired_for_cwd_or_agent(core, &plan.cwd, Some(&plan.agent_id))
+        .await;
     if let Some(reason) = super::yolo_policy::refuses_agent(core, &plan.cwd, &plan.provider) {
         return Err(CoreError::from(reason));
     }
@@ -1218,6 +1233,8 @@ pub(crate) async fn start_new(
     let (cwd, worktree) = resumed.as_ref().map_or((project, None), |resumed| {
         (resumed.cwd.clone(), resumed.worktree.clone())
     });
+    super::yolo_policy::refresh_if_expired_for_project_or_cwd(core, Some(&choice.project), &cwd)
+        .await;
     if let Some(reason) = super::yolo_policy::refuses_agent(core, &cwd, &kind) {
         return Err(CoreError::from(reason));
     }
@@ -1557,6 +1574,7 @@ async fn prepare_containment(
         return Ok(ContainmentPlan::default());
     };
 
+    super::yolo_policy::refresh_if_expired_for_cwd_or_agent(core, &cwd, Some(&agent_id)).await;
     let org_policy = super::yolo_policy::resolve_for_cwd(core, &cwd)
         .or_else(|| super::yolo_policy::resolve_for_agent(core, &agent_id))
         .unwrap_or_default();

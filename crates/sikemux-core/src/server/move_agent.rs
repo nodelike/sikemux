@@ -43,6 +43,14 @@ pub(crate) async fn move_agent(core: &Arc<Core>, params: MoveParams) -> CoreResu
         .ok_or_else(|| CoreError::from("that project is not on this host"))?;
     let followed = layout::agent_in_front(core, &agent.id, &agent.project);
     if agent.worktree.is_some() {
+        if agent.project != to.id {
+            super::yolo_policy::refresh_if_expired_for_project_or_cwd(
+                core,
+                Some(&to.id),
+                &agent.cwd,
+            )
+            .await;
+        }
         return refile(core, &agent, &to.id, followed);
     }
     if agent.cwd == to.path {
@@ -89,6 +97,7 @@ pub(crate) async fn move_agent(core: &Arc<Core>, params: MoveParams) -> CoreResu
     } else if chat {
         core.chats().stop_and_wait(&agent.id).await;
     }
+    super::yolo_policy::refresh_if_expired_for_project_or_cwd(core, Some(&to.id), &to.path).await;
     let (clamped_mode, _) = super::yolo_policy::enforce_launch_for_project(
         core,
         Some(&to.id),

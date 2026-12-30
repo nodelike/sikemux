@@ -69,6 +69,12 @@ pub(crate) async fn reopen(
     let target_project = (!closed.project.is_empty())
         .then_some(closed.project.as_str())
         .or((!request.project.is_empty()).then_some(request.project.as_str()));
+    crate::server::yolo_policy::refresh_if_expired_for_project_or_cwd(
+        core,
+        target_project,
+        &lead_cwd,
+    )
+    .await;
     let (clamped_mode, _) = crate::server::yolo_policy::enforce_launch_for_project(
         core,
         target_project,

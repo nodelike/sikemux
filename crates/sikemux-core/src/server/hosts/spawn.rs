@@ -337,6 +337,19 @@ pub(crate) async fn spawn_on(
         Ready(Box<ReadySetup<L, N>>),
         AuthExpired(String),
     }
+    if let Some(info) = (!request.project.is_empty())
+        .then(|| core.workspaces().project_info(&request.project))
+        .flatten()
+    {
+        crate::server::yolo_policy::refresh_if_expired_for_project_or_cwd(
+            core,
+            Some(&info.id),
+            &info.path,
+        )
+        .await;
+    } else {
+        crate::server::yolo_policy::refresh_if_expired_for_agent(core, &lead_id).await;
+    }
     let setup = {
         let (core, request, agent_id, lead_id) = (
             core.clone(),
@@ -640,6 +653,12 @@ pub(crate) async fn spawn_on(
     } else {
         named.project.as_str()
     };
+    crate::server::yolo_policy::refresh_if_expired_for_project_or_cwd(
+        core,
+        Some(project_key),
+        &cwd,
+    )
+    .await;
     let clamped_mode = remote_worker_permission_mode(core, &lead, project_key, &cwd, &provider);
     let Handed {
         name,
@@ -1316,6 +1335,7 @@ pub(super) async fn start_here(
         resume: None,
         dynamic_tail: params.dynamic_tail.clone(),
     };
+    crate::server::yolo_policy::refresh_if_expired_for_cwd(core, &plan.cwd).await;
     let started = {
         let core = core.clone();
         blocking(move || local::start_for_host(&core, plan).map_err(Into::into)).await

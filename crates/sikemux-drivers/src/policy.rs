@@ -299,9 +299,15 @@ impl OrgAutonomyPolicy {
                 ));
             }
             Some(PolicyIntegrityFailure::Stale { reason }) if self.enforce_fail_closed => {
-                return Some(format!(
-                    "{subject} is stale offline ({reason}) and requires fail-closed enforcement. Autonomous execution is clamped fail-closed."
-                ));
+                return Some(if self.policy_reachable {
+                    format!(
+                        "{subject} is stale ({reason}) and requires fail-closed enforcement. Autonomous execution is clamped fail-closed."
+                    )
+                } else {
+                    format!(
+                        "{subject} is stale offline ({reason}) and requires fail-closed enforcement. Autonomous execution is clamped fail-closed."
+                    )
+                });
             }
             _ => {}
         }
@@ -1715,5 +1721,51 @@ mod tests {
         assert!(explicit
             .effective_insight_sharing()
             .allows_outbound_telemetry());
+    }
+
+    #[test]
+    fn fail_closed_reason_distinguishes_online_expired_from_offline_stale() {
+        let online_expired = OrgAutonomyPolicy {
+            org_name: Some("SwishX".into()),
+            yolo_mode: YoloMode::Allowed,
+            enforce_fail_closed: true,
+            policy_reachable: true,
+            integrity_failure: Some(PolicyIntegrityFailure::Stale {
+                reason: "signed policy has expired".into(),
+            }),
+            ..Default::default()
+        };
+        let online_reason = online_expired
+            .fail_closed_reason()
+            .expect("online expired fail-closed policy must clamp");
+        assert!(
+            online_reason
+                .contains("Organization policy (SwishX) is stale (signed policy has expired)"),
+            "unexpected online reason: {online_reason}"
+        );
+        assert!(
+            !online_reason.contains("stale offline"),
+            "online expired reason must not claim offline: {online_reason}"
+        );
+
+        let offline_expired = OrgAutonomyPolicy {
+            policy_reachable: false,
+            ..online_expired.clone()
+        };
+        let offline_reason = offline_expired
+            .fail_closed_reason()
+            .expect("offline expired fail-closed policy must clamp");
+        assert!(
+            offline_reason.contains(
+                "Organization policy (SwishX) is stale offline (signed policy has expired)"
+            ),
+            "unexpected offline reason: {offline_reason}"
+        );
+
+        let soft_expired = OrgAutonomyPolicy {
+            enforce_fail_closed: false,
+            ..online_expired
+        };
+        assert!(soft_expired.fail_closed_reason().is_none());
     }
 }

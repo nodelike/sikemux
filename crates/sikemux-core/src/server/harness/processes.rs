@@ -512,6 +512,12 @@ pub(super) async fn process_start(
         }
         (key, text(&request.params, "readyWhen")?.map(str::to_owned))
     };
+    crate::server::yolo_policy::refresh_if_expired_for_cwd_or_agent(
+        core,
+        Path::new(&request.project),
+        request.agent_id.as_deref(),
+    )
+    .await;
     let begun = begin_start(
         core,
         &request.project,

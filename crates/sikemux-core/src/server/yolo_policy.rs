@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::json;
 use sikemux_chat::server::chat::ChatCommand;
@@ -440,6 +441,101 @@ pub(crate) fn resolve_for_agent(core: &Core, agent_id: &str) -> Option<OrgAutono
     }
     let (project, cwd) = agent_project_and_cwd(core, agent_id)?;
     resolve_for_project_or_cwd(core, project.as_deref(), &cwd)
+}
+
+/// Whether `org_id` has a cached signed policy that expired past `CLOCK_SKEW_SECS` (never
+/// `Tampered`) on an eligible signed-in server and should attempt an on-demand refresh before
+/// failing closed.
+pub(crate) fn needs_on_demand_refresh_for_org(core: &Core, org_id: &str) -> bool {
+    if env_policy_override().is_some() {
+        return false;
+    }
+    account::stale_expired_server_for_org(core, org_id).is_some()
+}
+
+/// Whether the org governing `(project_key, cwd)` needs an on-demand refresh for an expired
+/// signed policy before failing closed.
+pub(crate) fn needs_on_demand_refresh_for_project_or_cwd(
+    core: &Core,
+    project_key: Option<&str>,
+    cwd: &Path,
+) -> bool {
+    if env_policy_override().is_some() {
+        return false;
+    }
+    resolve_org_id_for_project_or_cwd(core, project_key, cwd)
+        .is_some_and(|org_id| needs_on_demand_refresh_for_org(core, &org_id))
+}
+
+/// Whether the org governing `agent_id` needs an on-demand refresh for an expired signed policy
+/// before failing closed.
+pub(crate) fn needs_on_demand_refresh_for_agent(core: &Core, agent_id: &str) -> bool {
+    if env_policy_override().is_some() {
+        return false;
+    }
+    let Some((project, cwd)) = agent_project_and_cwd(core, agent_id) else {
+        return false;
+    };
+    needs_on_demand_refresh_for_project_or_cwd(core, project.as_deref(), &cwd)
+}
+
+/// If `org_id`'s cached policy is `Stale` due to `expires_at` (never `Tampered`) on an eligible
+/// signed-in server, awaits one bounded single-flight refresh before callers re-evaluate policy.
+pub(crate) async fn refresh_if_expired_for_org(core: &Arc<Core>, org_id: &str) -> bool {
+    if env_policy_override().is_some() {
+        return false;
+    }
+    account::refresh_org_policy_if_expired(core, org_id).await
+}
+
+/// Bounded single-flight refresh when the org governing `(project_key, cwd)` has an expired
+/// cached policy. Fast O(1) no-op when the policy is fresh or non-org.
+pub(crate) async fn refresh_if_expired_for_project_or_cwd(
+    core: &Arc<Core>,
+    project_key: Option<&str>,
+    cwd: &Path,
+) -> bool {
+    if env_policy_override().is_some() {
+        return false;
+    }
+    let Some(org_id) = resolve_org_id_for_project_or_cwd(core, project_key, cwd) else {
+        return false;
+    };
+    refresh_if_expired_for_org(core, &org_id).await
+}
+
+/// Bounded single-flight refresh when the org governing `cwd` has an expired cached policy.
+pub(crate) async fn refresh_if_expired_for_cwd(core: &Arc<Core>, cwd: &Path) -> bool {
+    refresh_if_expired_for_project_or_cwd(core, None, cwd).await
+}
+
+/// Bounded single-flight refresh when the org governing `agent_id` has an expired cached policy.
+pub(crate) async fn refresh_if_expired_for_agent(core: &Arc<Core>, agent_id: &str) -> bool {
+    if env_policy_override().is_some() {
+        return false;
+    }
+    let Some((project, cwd)) = agent_project_and_cwd(core, agent_id) else {
+        return false;
+    };
+    refresh_if_expired_for_project_or_cwd(core, project.as_deref(), &cwd).await
+}
+
+/// Bounded single-flight refresh checking `cwd` first, then falling back to `agent_id`'s project.
+pub(crate) async fn refresh_if_expired_for_cwd_or_agent(
+    core: &Arc<Core>,
+    cwd: &Path,
+    agent_id: Option<&str>,
+) -> bool {
+    if env_policy_override().is_some() {
+        return false;
+    }
+    if let Some(org_id) = resolve_org_id_for_cwd(core, cwd) {
+        return refresh_if_expired_for_org(core, &org_id).await;
+    }
+    if let Some(agent_id) = agent_id {
+        return refresh_if_expired_for_agent(core, agent_id).await;
+    }
+    false
 }
 
 /// Clamps `mode` on agent launch when the project's org policy forbids autonomous bypass,
@@ -2364,5 +2460,354 @@ mod tests {
         assert!(!chat.approves());
 
         handle.abort();
+    }
+
+    fn signed_orgs_http_body(record: &OrgAutonomyPolicyRecord) -> String {
+        serde_json::json!({
+            "orgs": [
+                {
+                    "id": record.org_id,
+                    "name": record.org_name,
+                    "role": "member",
+                    "plan": "active",
+                    "policy": {
+                        "ruleAdding": "every_member",
+                        "asking": true,
+                        "dailyQuestions": 30,
+                        "yoloMode": record.yolo_mode,
+                        "enforceFailClosed": record.enforce_fail_closed,
+                        "maxAutonomousShellRisk": record.max_autonomous_shell_risk,
+                        "allowedCliProviders": record.allowed_cli_providers,
+                        "autoModePolicy": record.auto_mode_policy,
+                        "egressMode": record.egress_mode,
+                        "allowedEgressDomains": record.allowed_egress_domains,
+                        "insightSharingLevel": record.insight_sharing_level,
+                        "policyVersion": record.policy_version,
+                        "updatedAt": record.updated_at,
+                        "issuedAt": record.issued_at,
+                        "expiresAt": record.expires_at,
+                        "offlineGraceSecs": record.offline_grace_secs,
+                        "policyKeyId": record.policy_key_id,
+                        "policySignature": record.policy_signature,
+                    }
+                }
+            ]
+        })
+        .to_string()
+    }
+
+    fn build_signed_policy_record(
+        kp: &aws_lc_rs::signature::Ed25519KeyPair,
+        yolo_mode: &str,
+        version: u64,
+        issued_at: i64,
+        expires_at: i64,
+    ) -> OrgAutonomyPolicyRecord {
+        let mut record = OrgAutonomyPolicyRecord {
+            org_id: "org-acme".into(),
+            org_name: "Acme".into(),
+            yolo_mode: Some(yolo_mode.into()),
+            enforce_fail_closed: true,
+            max_autonomous_shell_risk: Some("unrestricted".into()),
+            policy_version: Some(version),
+            issued_at: Some(issued_at),
+            expires_at: Some(expires_at),
+            offline_grace_secs: Some(86_400),
+            policy_key_id: Some("acme-k1".into()),
+            synced_at: Some(issued_at),
+            ..OrgAutonomyPolicyRecord::default()
+        };
+        sign_record(&mut record, kp);
+        record
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn on_demand_single_flight_refresh_unblocks_expired_online_policy() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let now = test_now_secs();
+        let (kp, pk) = test_keypair(41);
+        let expired = build_signed_policy_record(&kp, "allowed", 4, now - 4200, now - 600);
+        let fresh = build_signed_policy_record(&kp, "allowed", 4, now - 5, now + 3595);
+        let fresh_body = signed_orgs_http_body(&fresh);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            let mut entered_tx = Some(entered_tx);
+            let mut release_rx = Some(release_rx);
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                if let Some(tx) = entered_tx.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.take() {
+                    let _ = rx.await;
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    fresh_body.len(),
+                    fresh_body
+                );
+                let _ = sock.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let (_dir, core, project_path) = setup_org_project(Some(expired), true).await;
+        core.account()
+            .set_policy_signing_keys(Some(PolicySigningKeys::new().with_key_id("acme-k1", pk)));
+
+        // Before signing in the remote owner, confirm sync check fails closed with online wording
+        // (not "stale offline").
+        let (before_mode, before_reason) =
+            enforce_launch(&core, &project_path, PermissionMode::Bypass, "claude");
+        assert_eq!(before_mode, PermissionMode::WorkspaceWrite);
+        let before_reason = before_reason.expect("expired policy must clamp fail-closed");
+        assert!(
+            before_reason.contains("is stale (signed policy has expired)"),
+            "unexpected before_reason: {before_reason}"
+        );
+        assert!(
+            !before_reason.contains("stale offline"),
+            "online expired policy must not say stale offline: {before_reason}"
+        );
+
+        // Attach signed-in remote owner pointing at the mock server and fire 4 concurrent
+        // on-demand refreshes — they must coalesce into exactly 1 HTTP request.
+        let primary = core.servers().primary();
+        primary.remote.stand_in(
+            iroh::SecretKey::from_bytes(&[7u8; 32]),
+            Some("user-1"),
+            Vec::new(),
+        );
+        primary.remote.set_accounts_api(&origin);
+
+        let mut waiters = Vec::new();
+        for _ in 0..4 {
+            let core_ref = Arc::clone(&core);
+            let path = project_path.clone();
+            waiters.push(tokio::spawn(async move {
+                refresh_if_expired_for_cwd(&core_ref, &path).await
+            }));
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx)
+            .await
+            .expect("mock /v1/account/orgs hit")
+            .unwrap();
+        // Give sibling tasks a brief moment to attach to the single-flight waiter before releasing.
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let _ = release_tx.send(());
+
+        let mut attempted = 0usize;
+        for waiter in waiters {
+            if waiter.await.unwrap() {
+                attempted += 1;
+            }
+        }
+        assert_eq!(attempted, 4);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "concurrent callers must coalesce onto a single /v1/account/orgs refresh"
+        );
+
+        // Fresh signed policy unblocks Bypass mode immediately.
+        let (after_mode, after_reason) =
+            enforce_launch(&core, &project_path, PermissionMode::Bypass, "claude");
+        assert_eq!(after_mode, PermissionMode::Bypass);
+        assert!(after_reason.is_none());
+
+        server_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn on_demand_refresh_still_fails_closed_on_failure_expired_tampered_or_disallowed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let now = test_now_secs();
+        let (kp, pk) = test_keypair(43);
+        let expired = build_signed_policy_record(&kp, "allowed", 4, now - 4200, now - 600);
+        let still_expired = build_signed_policy_record(&kp, "allowed", 4, now - 4100, now - 500);
+        let disallowed = build_signed_policy_record(&kp, "disabled", 5, now - 5, now + 3595);
+
+        let responses: Arc<std::sync::Mutex<std::collections::VecDeque<String>>> =
+            Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_owned(),
+                {
+                    let body = signed_orgs_http_body(&still_expired);
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                },
+                {
+                    let body = signed_orgs_http_body(&disallowed);
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                },
+            ])));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let responses_srv = Arc::clone(&responses);
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let reply = responses_srv
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| {
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_owned()
+                    });
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+
+        let (_dir, core, project_path) = setup_org_project(Some(expired.clone()), true).await;
+        core.account()
+            .set_policy_signing_keys(Some(PolicySigningKeys::new().with_key_id("acme-k1", pk)));
+        let primary = core.servers().primary();
+        primary.remote.stand_in(
+            iroh::SecretKey::from_bytes(&[8u8; 32]),
+            Some("user-1"),
+            Vec::new(),
+        );
+        primary.remote.set_accounts_api(&origin);
+
+        // 1. Server returns 503 -> refresh fails, marks unreachable, STILL fails closed offline.
+        assert!(refresh_if_expired_for_cwd(&core, &project_path).await);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let (mode, reason) = enforce_launch(&core, &project_path, PermissionMode::Bypass, "claude");
+        assert_eq!(mode, PermissionMode::WorkspaceWrite);
+        assert!(
+            reason.as_deref().unwrap().contains("stale offline"),
+            "unreachable failed refresh must report stale offline: {reason:?}"
+        );
+
+        // 2. Server returns 200 OK with a still-expired policy -> STILL fails closed online.
+        assert!(refresh_if_expired_for_cwd(&core, &project_path).await);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        let (mode, reason) = enforce_launch(&core, &project_path, PermissionMode::Bypass, "claude");
+        assert_eq!(mode, PermissionMode::WorkspaceWrite);
+        let reason = reason.expect("still-expired policy must remain fail-closed");
+        assert!(reason.contains("is stale (signed policy has expired)"));
+        assert!(!reason.contains("stale offline"));
+
+        // 3. Tampered cached signature must NEVER trigger refresh and must clamp fail-closed.
+        let mut tampered = expired.clone();
+        tampered.enforce_fail_closed = false;
+        core.account()
+            .set_autonomy_policies(HashMap::from([("org-acme".into(), tampered)]));
+        assert!(!refresh_if_expired_for_cwd(&core, &project_path).await);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "tampered policy must never trigger on-demand refresh"
+        );
+        let (mode, reason) = enforce_launch(&core, &project_path, PermissionMode::Bypass, "claude");
+        assert_eq!(mode, PermissionMode::WorkspaceWrite);
+        assert!(reason.as_deref().unwrap().contains("integrity"));
+
+        // 4. Server refreshes with a fresh signed policy that forbids Bypass -> STILL denies Bypass.
+        core.account()
+            .set_autonomy_policies(HashMap::from([("org-acme".into(), expired)]));
+        assert!(refresh_if_expired_for_cwd(&core, &project_path).await);
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        let (mode, reason) = enforce_launch(&core, &project_path, PermissionMode::Bypass, "claude");
+        assert_eq!(mode, PermissionMode::Auto);
+        assert!(reason.as_deref().unwrap().contains("Acme"));
+
+        server_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sync_policy_check_kicks_debounced_background_refresh_when_reachable_expired() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let now = test_now_secs();
+        let (kp, pk) = test_keypair(47);
+        let expired = build_signed_policy_record(&kp, "allowed", 4, now - 4200, now - 600);
+        let fresh = build_signed_policy_record(&kp, "allowed", 4, now - 5, now + 3595);
+        let fresh_body = signed_orgs_http_body(&fresh);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let server_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    fresh_body.len(),
+                    fresh_body
+                );
+                let _ = sock.write_all(response.as_bytes()).await;
+            }
+        });
+
+        let (_dir, core, project_path) = setup_org_project(Some(expired), true).await;
+        core.account()
+            .set_policy_signing_keys(Some(PolicySigningKeys::new().with_key_id("acme-k1", pk)));
+        let primary = core.servers().primary();
+        primary.remote.stand_in(
+            iroh::SecretKey::from_bytes(&[9u8; 32]),
+            Some("user-1"),
+            Vec::new(),
+        );
+        primary.remote.set_accounts_api(&origin);
+
+        // Multiple synchronous checks while expired+reachable kick only one debounced background refresh.
+        let (initial_mode, _) =
+            enforce_launch(&core, &project_path, PermissionMode::Bypass, "claude");
+        assert_eq!(initial_mode, PermissionMode::WorkspaceWrite);
+        for _ in 0..4 {
+            let _ = enforce_launch(&core, &project_path, PermissionMode::Bypass, "claude");
+        }
+
+        // Wait for the background refresh to self-heal the cached policy.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let (mode, _) =
+                    enforce_launch(&core, &project_path, PermissionMode::Bypass, "claude");
+                if mode == PermissionMode::Bypass {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("debounced background refresh should self-heal expired reachable policy");
+
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "sync policy checks must debounce background refresh to a single HTTP request"
+        );
+        server_task.abort();
     }
 }

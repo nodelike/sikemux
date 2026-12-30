@@ -359,35 +359,74 @@ pub(super) async fn run(
                 client.answer::<ask::List>(request_id, Ok(core.session_infos()));
             }
             Request::AcpStart(ask::AcpStart { mut launch }) => {
-                let provider = launch.model_provider.as_deref();
-                let model = launch.model.as_deref();
-                let cli_refused =
-                    super::yolo_policy::refuses_agent(&core, &launch.cwd, &launch.provider);
-                let refused = cli_refused
-                    .or_else(|| super::org_routes::refused(&core, &launch.cwd, provider, model));
                 let project_key = core
                     .workspaces()
                     .agent(&launch.agent_id)
                     .map(|agent| agent.project);
-                let (clamped_mode, _) = super::yolo_policy::enforce_launch_for_project(
+                if super::yolo_policy::needs_on_demand_refresh_for_project_or_cwd(
                     &core,
                     project_key.as_deref(),
                     &launch.cwd,
-                    launch.permission_mode,
-                    &launch.provider,
-                );
-                launch.permission_mode = clamped_mode;
-                match refused.map_or_else(
-                    || chat::begin(&core, *launch, Some(&client), None, false, false),
-                    |why| Err(why.into()),
                 ) {
-                    Ok(started) => {
-                        sikemux_base::runtime::spawn_task(async move {
-                            let result = chat::until_started(&core, started).await;
-                            client.answer::<ask::AcpStart>(request_id, result);
+                    sikemux_base::runtime::spawn_task(async move {
+                        super::yolo_policy::refresh_if_expired_for_project_or_cwd(
+                            &core,
+                            project_key.as_deref(),
+                            &launch.cwd,
+                        )
+                        .await;
+                        let provider = launch.model_provider.as_deref();
+                        let model = launch.model.as_deref();
+                        let cli_refused =
+                            super::yolo_policy::refuses_agent(&core, &launch.cwd, &launch.provider);
+                        let refused = cli_refused.or_else(|| {
+                            super::org_routes::refused(&core, &launch.cwd, provider, model)
                         });
+                        let (clamped_mode, _) = super::yolo_policy::enforce_launch_for_project(
+                            &core,
+                            project_key.as_deref(),
+                            &launch.cwd,
+                            launch.permission_mode,
+                            &launch.provider,
+                        );
+                        launch.permission_mode = clamped_mode;
+                        let result = match refused.map_or_else(
+                            || chat::begin(&core, *launch, Some(&client), None, false, false),
+                            |why| Err(why.into()),
+                        ) {
+                            Ok(started) => chat::until_started(&core, started).await,
+                            Err(error) => Err(error),
+                        };
+                        client.answer::<ask::AcpStart>(request_id, result);
+                    });
+                } else {
+                    let provider = launch.model_provider.as_deref();
+                    let model = launch.model.as_deref();
+                    let cli_refused =
+                        super::yolo_policy::refuses_agent(&core, &launch.cwd, &launch.provider);
+                    let refused = cli_refused.or_else(|| {
+                        super::org_routes::refused(&core, &launch.cwd, provider, model)
+                    });
+                    let (clamped_mode, _) = super::yolo_policy::enforce_launch_for_project(
+                        &core,
+                        project_key.as_deref(),
+                        &launch.cwd,
+                        launch.permission_mode,
+                        &launch.provider,
+                    );
+                    launch.permission_mode = clamped_mode;
+                    match refused.map_or_else(
+                        || chat::begin(&core, *launch, Some(&client), None, false, false),
+                        |why| Err(why.into()),
+                    ) {
+                        Ok(started) => {
+                            sikemux_base::runtime::spawn_task(async move {
+                                let result = chat::until_started(&core, started).await;
+                                client.answer::<ask::AcpStart>(request_id, result);
+                            });
+                        }
+                        Err(error) => client.respond(request_id, Err(error)),
                     }
-                    Err(error) => client.respond(request_id, Err(error)),
                 }
             }
             Request::AcpAttach(ask::AcpAttach { agent_id, since }) => {
@@ -556,27 +595,51 @@ pub(super) async fn run(
                 client.answer::<ask::AcpStop>(request_id, Ok(()));
             }
             Request::AcpSetPermissionMode(ask::AcpSetPermissionMode { agent_id, mode }) => {
-                let pending = match super::yolo_policy::enforce_mode_switch(&core, &agent_id, mode)
-                {
+                match super::yolo_policy::enforce_mode_switch(&core, &agent_id, mode) {
                     sikemux_drivers::policy::YoloDecision::Allowed => {
-                        chat::start_permission_mode_switch(&core, &agent_id, mode)
+                        match chat::start_permission_mode_switch(&core, &agent_id, mode) {
+                            Ok(chat::PendingPermissionMode::Done(result)) => {
+                                client.answer::<ask::AcpSetPermissionMode>(request_id, result);
+                            }
+                            Ok(pending @ chat::PendingPermissionMode::Waiting { .. }) => {
+                                sikemux_base::runtime::spawn_task(async move {
+                                    let result = pending.finish().await;
+                                    client.answer::<ask::AcpSetPermissionMode>(request_id, result);
+                                });
+                            }
+                            Err(error) => {
+                                client.answer::<ask::AcpSetPermissionMode>(request_id, Err(error));
+                            }
+                        }
                     }
                     sikemux_drivers::policy::YoloDecision::Denied { reason } => {
-                        Err(CoreError::from(reason))
-                    }
-                };
-                match pending {
-                    Ok(chat::PendingPermissionMode::Done(result)) => {
-                        client.answer::<ask::AcpSetPermissionMode>(request_id, result);
-                    }
-                    Ok(pending @ chat::PendingPermissionMode::Waiting { .. }) => {
-                        sikemux_base::runtime::spawn_task(async move {
-                            let result = pending.finish().await;
-                            client.answer::<ask::AcpSetPermissionMode>(request_id, result);
-                        });
-                    }
-                    Err(error) => {
-                        client.answer::<ask::AcpSetPermissionMode>(request_id, Err(error));
+                        if super::yolo_policy::needs_on_demand_refresh_for_agent(&core, &agent_id) {
+                            sikemux_base::runtime::spawn_task(async move {
+                                super::yolo_policy::refresh_if_expired_for_agent(&core, &agent_id)
+                                    .await;
+                                let result = match super::yolo_policy::enforce_mode_switch(
+                                    &core, &agent_id, mode,
+                                ) {
+                                    sikemux_drivers::policy::YoloDecision::Allowed => {
+                                        match chat::start_permission_mode_switch(
+                                            &core, &agent_id, mode,
+                                        ) {
+                                            Ok(pending) => pending.finish().await,
+                                            Err(error) => Err(error),
+                                        }
+                                    }
+                                    sikemux_drivers::policy::YoloDecision::Denied { reason } => {
+                                        Err(CoreError::from(reason))
+                                    }
+                                };
+                                client.answer::<ask::AcpSetPermissionMode>(request_id, result);
+                            });
+                        } else {
+                            client.answer::<ask::AcpSetPermissionMode>(
+                                request_id,
+                                Err(CoreError::from(reason)),
+                            );
+                        }
                     }
                 }
             }
@@ -783,6 +846,7 @@ pub(super) async fn run(
                 value,
             }) => {
                 sikemux_base::runtime::spawn_task(async move {
+                    super::yolo_policy::refresh_if_expired_for_agent(&core, &agent_id).await;
                     let result = chat::set_config(&core, &agent_id, config_id, value).await;
                     client.answer::<ask::AcpSetConfig>(request_id, result);
                 });

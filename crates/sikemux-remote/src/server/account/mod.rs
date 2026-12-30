@@ -29,9 +29,13 @@ pub use code::{sign_in_by_code, sign_in_by_code_on};
 pub use orgs::{
     autonomy_policy, autonomy_policy_verified, canonical_policy_payload,
     fetch_logos_on as fetch_org_logos_on, policy as org_policy, policy_cached as org_policy_cached,
+    policy_is_expired, policy_needs_renewal, policy_renew_at_secs, policy_retry_backoff_secs,
     read_on as read_orgs_on, refresh as refresh_orgs, refresh_on as refresh_orgs_on,
-    verify_policy_record, OrgAutonomyPolicyRecord, OrgPolicy, PolicySigningKeys,
-    PolicyVerification, DEFAULT_OFFLINE_GRACE_SECS,
+    refresh_org_policy_if_expired, refresh_orgs_single_flight_on,
+    server_eligible_for_policy_refresh, server_renewal_schedule, stale_expired_server_for_org,
+    verify_policy_record, wake_policy_renewal, OrgAutonomyPolicyRecord, OrgPolicy,
+    PolicySigningKeys, PolicyVerification, RenewalSchedule, DEFAULT_OFFLINE_GRACE_SECS,
+    ON_DEMAND_POLICY_REFRESH_TIMEOUT,
 };
 pub use server_config::load_and_apply as load_server_config;
 pub use sikemux_calls::account::AccountPictureParams;
@@ -49,7 +53,7 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use sikemux_loopback::{challenge, Callback, Finish, LoopbackError};
 use sikemux_process::sync::Locked;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{oneshot, watch, Notify};
 
 use crate::accounts::protocol::{
     AccountProfile, Device, FoldIntent, FoldStart, FoldWhy, MacSignIn, MacSignInFinish,
@@ -144,6 +148,12 @@ pub struct Account {
     last_fold_id: Mutex<Option<String>>,
     flight: Mutex<Option<Flight>>,
     profile_tried: Mutex<Option<Instant>>,
+    /// Active single-flight `/v1/account/orgs` refresh coalescing concurrent callers per server.
+    pub(crate) orgs_refresh_flight: Mutex<Option<watch::Receiver<bool>>>,
+    /// Last time a sync policy check kicked a debounced background refresh for an expired cache.
+    pub(crate) stale_refresh_kicked_at: Mutex<Option<Instant>>,
+    /// Shared wake signal into the core-wide proactive policy renewal loop.
+    policy_renewal_wake: Mutex<Option<Arc<Notify>>>,
 }
 
 impl Default for Account {
@@ -165,6 +175,9 @@ impl Default for Account {
             last_fold_id: Mutex::new(None),
             flight: Mutex::new(None),
             profile_tried: Mutex::new(None),
+            orgs_refresh_flight: Mutex::new(None),
+            stale_refresh_kicked_at: Mutex::new(None),
+            policy_renewal_wake: Mutex::new(None),
         }
     }
 }
@@ -222,6 +235,16 @@ impl Account {
             .map(|map| map.get(org_id).copied().unwrap_or_default())
     }
 
+    pub(crate) fn attach_policy_renewal_wake(&self, wake: Arc<Notify>) {
+        *self.policy_renewal_wake.locked() = Some(wake);
+    }
+
+    fn notify_policy_renewal(&self) {
+        if let Some(wake) = self.policy_renewal_wake.locked().as_ref() {
+            wake.notify_one();
+        }
+    }
+
     pub fn set_autonomy_policies(&self, policies: HashMap<String, OrgAutonomyPolicyRecord>) {
         let _ = self.set_autonomy_policies_with_gen(policies);
     }
@@ -236,7 +259,57 @@ impl Account {
             self.policy_cache_gen.fetch_add(1, Ordering::AcqRel) + 1
         };
         self.verified_signatures.locked().clear();
+        self.notify_policy_renewal();
         generation
+    }
+
+    pub(crate) fn autonomy_policies_unloaded(&self) -> bool {
+        self.autonomy_policies.locked().is_none()
+    }
+
+    pub(crate) fn set_autonomy_policies_if_unloaded(
+        &self,
+        policies: HashMap<String, OrgAutonomyPolicyRecord>,
+    ) -> bool {
+        let installed = {
+            let mut guard = self.autonomy_policies.locked();
+            if guard.is_some() {
+                false
+            } else {
+                *guard = Some(policies);
+                self.policy_cache_gen.fetch_add(1, Ordering::AcqRel);
+                true
+            }
+        };
+        if installed {
+            self.verified_signatures.locked().clear();
+            self.notify_policy_renewal();
+        }
+        installed
+    }
+
+    /// Earliest proactive renewal timestamp (Unix seconds) across cached autonomy policies that
+    /// carry an `expires_at`, or `None` when no cached policy expires.
+    pub fn earliest_policy_renew_at_secs(&self) -> Option<i64> {
+        let guard = self.autonomy_policies.locked();
+        guard
+            .as_ref()?
+            .values()
+            .filter_map(orgs::policy_renew_at_secs)
+            .min()
+    }
+
+    /// Whether any cached autonomy policy on this account is expired or inside its pre-expiry
+    /// renewal window at `now_secs`.
+    pub fn has_policy_due_for_renewal_at(&self, now_secs: i64) -> bool {
+        self.earliest_policy_renew_at_secs()
+            .is_some_and(|renew_at| now_secs >= renew_at)
+    }
+
+    /// Whether any cached autonomy policy on this account is expired or inside its pre-expiry
+    /// renewal window right now.
+    pub fn has_policy_due_for_renewal(&self) -> bool {
+        self.has_policy_due_for_renewal_at(orgs::now_unix_secs())
     }
 
     pub fn set_policy_signing_keys(&self, keys: Option<PolicySigningKeys>) {
@@ -506,6 +579,7 @@ pub async fn show_on(core: &Core, server: &ServerContext) {
 pub fn start(core: &Arc<Core>) {
     let core = Arc::downgrade(core);
     follow_renames(core.clone());
+    orgs::start_policy_renewal(core.clone());
     sikemux_base::runtime::spawn_task(async move {
         loop {
             let Some(alive) = core.upgrade() else {

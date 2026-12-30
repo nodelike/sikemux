@@ -371,6 +371,7 @@ pub(crate) fn evaluate_driver_permission(
     let core = core.clone();
     let agent_id = agent_id.to_owned();
     handle.spawn(async move {
+        yolo_policy::refresh_if_expired_for_agent(&core, &agent_id).await;
         let mode = chat.feed.permission_mode();
         if mode != PermissionMode::Auto {
             let has_ext_chat = core.space().taint().external_chat(&agent_id).is_some();

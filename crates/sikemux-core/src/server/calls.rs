@@ -351,9 +351,15 @@ calls! { core, client, method, params;
     "updateAgent" = UpdateAgent: Owner => {
         let mode_changed = params.patch.permission_mode;
         if let Some(mode) = mode_changed {
-            if let sikemux_drivers::policy::YoloDecision::Denied { reason } =
-                super::yolo_policy::enforce_mode_switch(&core, &params.agent_id, mode)
+            let mut decision =
+                super::yolo_policy::enforce_mode_switch(&core, &params.agent_id, mode);
+            if !decision.is_allowed()
+                && super::yolo_policy::needs_on_demand_refresh_for_agent(&core, &params.agent_id)
             {
+                super::yolo_policy::refresh_if_expired_for_agent(&core, &params.agent_id).await;
+                decision = super::yolo_policy::enforce_mode_switch(&core, &params.agent_id, mode);
+            }
+            if let sikemux_drivers::policy::YoloDecision::Denied { reason } = decision {
                 return Err(CoreError::from(reason));
             }
         }
