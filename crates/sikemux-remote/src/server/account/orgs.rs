@@ -34,6 +34,8 @@ const ENV_POLICY_PUBLIC_KEY: &str = "SIKEMUX_ORG_POLICY_PUBLIC_KEY";
 const ENV_POLICY_PUBLIC_KEYS: &str = "SIKEMUX_ORG_POLICY_PUBLIC_KEYS";
 /// Default offline grace TTL for cached org policies when the server is unreachable (24 hours).
 pub const DEFAULT_OFFLINE_GRACE_SECS: i64 = 24 * 60 * 60;
+/// Maximum offline grace TTL accepted for cached org policies (7 days), matching TS/EE.
+pub const MAX_OFFLINE_GRACE_SECS: i64 = 7 * 24 * 60 * 60;
 /// Bounded timeout for on-demand single-flight policy refreshes before failing closed.
 pub const ON_DEMAND_POLICY_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default proactive renewal lead when `issued_at`/`synced_at` is absent (10 minutes).
@@ -458,6 +460,13 @@ fn verify_policy_freshness(
             };
         }
     }
+    if let (Some(issued_at), Some(expires_at)) = (record.issued_at, record.expires_at) {
+        if expires_at <= issued_at {
+            return PolicyVerification::Stale {
+                reason: "policy expiresAt is not after issuedAt".into(),
+            };
+        }
+    }
     if let Some(expires_at) = record.expires_at {
         if now_secs > expires_at.saturating_add(CLOCK_SKEW_SECS) {
             return PolicyVerification::Stale {
@@ -470,6 +479,7 @@ fn verify_policy_freshness(
         let grace = record
             .offline_grace_secs
             .filter(|secs| *secs >= 0)
+            .map(|secs| secs.min(MAX_OFFLINE_GRACE_SECS))
             .unwrap_or(DEFAULT_OFFLINE_GRACE_SECS);
         if signed {
             if let Some(anchor) = record.synced_at.or(record.issued_at) {
@@ -1191,21 +1201,23 @@ fn autonomy_policy_verified_inner(
         verification,
         PolicyVerification::Valid | PolicyVerification::UnsignedAllowed
     ) {
-        if let Some(version) = record.policy_version {
-            if let Err(previous) = server
-                .account
-                .check_and_record_policy_version(raw_org_id, version)
-            {
-                return (
-                    Some(record),
-                    reachable,
-                    PolicyVerification::Tampered {
-                        reason: format!(
-                            "policy version rollback detected (got v{version}, previously verified v{previous})"
-                        ),
-                    },
-                );
-            }
+        if let Err(previous) = server
+            .account
+            .check_and_record_policy_version(raw_org_id, record.policy_version)
+        {
+            let reason = match record.policy_version {
+                Some(version) => format!(
+                    "policy version rollback detected (got v{version}, previously verified v{previous})"
+                ),
+                None => format!(
+                    "policy version missing (previously verified v{previous})"
+                ),
+            };
+            return (
+                Some(record),
+                reachable,
+                PolicyVerification::Tampered { reason },
+            );
         }
     } else if kick_background_refresh
         && reachable
@@ -1392,7 +1404,7 @@ async fn warm_cached_policies_if_unloaded(core: &Core, server: &ServerContext) {
 
 /// Core-wide background loop that proactively renews signed org policies ahead of `expires_at`
 /// across all eligible signed-in servers, with capped failure backoff and wall-clock jump safety.
-pub(super) fn start_policy_renewal(core: Weak<Core>) {
+pub fn start_policy_renewal(core: Weak<Core>) {
     sikemux_base::runtime::spawn_task(async move {
         let mut backoffs: HashMap<ServerId, (u32, i64)> = HashMap::new();
         loop {
@@ -2481,12 +2493,19 @@ mod tests {
                     .get("minPolicyVersion")
                     .and_then(serde_json::Value::as_u64)
                 {
-                    if let Some(ver) = record.policy_version {
-                        if ver < min_ver {
-                            result = PolicyVerification::Tampered {
-                                reason: format!("rollback v{ver} < v{min_ver}"),
-                            };
-                        }
+                    let account = super::super::Account::default();
+                    assert_eq!(
+                        account.check_and_record_policy_version(&record.org_id, Some(min_ver)),
+                        Ok(()),
+                        "case {name}: seed previously verified policy version"
+                    );
+                    if let Err(previous) = account
+                        .check_and_record_policy_version(&record.org_id, record.policy_version)
+                    {
+                        assert_eq!(previous, min_ver, "case {name}: rollback previous version");
+                        result = PolicyVerification::Tampered {
+                            reason: format!("rollback {:?} < v{previous}", record.policy_version),
+                        };
                     }
                 }
             }

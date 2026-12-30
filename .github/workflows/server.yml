@@ -11,6 +11,7 @@ on:
       - "crates/sikemux-remote/src/server/cloud_state/blob.rs"
       - "crates/sikemux-remote/src/server/dead_drop.rs"
       - "crates/sikemux-remote/src/server/vault/org.rs"
+      - "crates/sikemux-core/src/server/org_catalog/shed_auth.rs"
       - "crates/sikemux-core/src/server/shares.rs"
       - "crates/sikemux-wire/src/accounts/**"
       # A shared chat's page draws with shared/ and its fonts, the core's themes and markdown, and the mark.

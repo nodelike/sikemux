@@ -69,7 +69,9 @@ fn normalize_raw_org_for_key(org: &str) -> String {
         Some(parsed) => (!parsed.server_id.is_cloud(), parsed.org_id),
         None => (false, org.trim().to_owned()),
     };
-    if is_non_cloud || uuid::Uuid::parse_str(&raw_org).is_ok() {
+    if let Ok(parsed) = uuid::Uuid::parse_str(&raw_org) {
+        parsed.hyphenated().to_string()
+    } else if is_non_cloud {
         raw_org.to_ascii_lowercase()
     } else {
         raw_org

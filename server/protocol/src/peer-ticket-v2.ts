@@ -62,6 +62,25 @@ export type PeerTicketV2Check =
   | { readonly ok: true }
   | { readonly ok: false; readonly refusal: PeerTicketV2Refusal };
 
+const FORBIDDEN_FIELD_CHARS = /[\r\n\0|]/;
+const FORBIDDEN_CAP_CHARS = /[\r\n\0|,]/;
+
+function hasInvalidTicketV2Delimiters(ticket: PeerTicketV2Unsigned): boolean {
+  const preMemberFields = [
+    ticket.keyId,
+    ticket.fromOrg,
+    ticket.toOrg,
+    ticket.projectScope ?? "",
+    ticket.member,
+    ticket.from,
+    ticket.to,
+  ];
+  if (preMemberFields.some((value) => FORBIDDEN_FIELD_CHARS.test(value))) {
+    return true;
+  }
+  return ticket.caps.some((cap) => FORBIDDEN_CAP_CHARS.test(cap));
+}
+
 /**
  * Exact 14-field canonical payload signed by MIT accounts, EE server, and verified by
  * `crates/sikemux-accounts/src/peer.rs::ticket_v2_message`.
@@ -120,6 +139,11 @@ export function signPeerTicketV2(
   ticket: PeerTicketV2Unsigned,
   seedHex: string,
 ): PeerTicketV2 {
+  if (hasInvalidTicketV2Delimiters(ticket)) {
+    throw new Error(
+      "PeerTicketV2 contains forbidden delimiter or control character in pre-memberName field or caps",
+    );
+  }
   const priv = ed25519PrivateKeyFromSeed(hexToBytes(seedHex));
   const payload = Buffer.from(peerTicketV2Message(ticket), "utf8");
   const signature = cryptoSign(null, payload, priv).toString("hex");
@@ -137,7 +161,11 @@ export function verifyPeerTicketV2(
   if (ticket.v !== PEER_TICKET_V2_VERSION) {
     return { ok: false, refusal: "unsupported_version" };
   }
-  if (ticket.fromOrg.trim().length === 0 || ticket.fromOrg !== ticket.toOrg) {
+  if (
+    ticket.fromOrg.trim().length === 0 ||
+    ticket.fromOrg !== ticket.toOrg ||
+    hasInvalidTicketV2Delimiters(ticket)
+  ) {
     return { ok: false, refusal: "unreadable" };
   }
   const key = trustedKeys.get(ticket.keyId);

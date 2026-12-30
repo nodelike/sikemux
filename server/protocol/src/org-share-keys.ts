@@ -22,11 +22,15 @@ const X25519_PKCS8_PREFIX = Buffer.from(
 );
 const X25519_SPKI_PREFIX = Buffer.from("302a300506032b656e032100", "hex");
 
-const UUID_RE =
+const UUID_HYPHENATED_RE =
   /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const UUID_SIMPLE_RE = /^[0-9a-fA-F]{32}$/;
 const SELF_HOSTED_SERVER_ID_RE = /^srv_[0-9a-f]{16}$/;
 
 const CURVE25519_P = (1n << 255n) - 19n;
+const EDWARDS_D = modP(
+  -121665n * powMod(121666n, CURVE25519_P - 2n, CURVE25519_P),
+);
 
 function modP(n: bigint): bigint {
   const r = n % CURVE25519_P;
@@ -63,6 +67,23 @@ function bigIntToLe32(value: bigint): Uint8Array {
   return out;
 }
 
+function parseCanonicalUuid(raw: string): string | null {
+  let candidate = raw;
+  if (candidate.toLowerCase().startsWith("urn:uuid:")) {
+    candidate = candidate.slice("urn:uuid:".length);
+  } else if (candidate.startsWith("{") && candidate.endsWith("}")) {
+    candidate = candidate.slice(1, -1);
+  }
+  if (UUID_HYPHENATED_RE.test(candidate)) {
+    return candidate.toLowerCase();
+  }
+  if (UUID_SIMPLE_RE.test(candidate)) {
+    const h = candidate.toLowerCase();
+    return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+  }
+  return null;
+}
+
 /**
  * Normalizes an org ID for `orgproj:<orgId>:<projectId>` hashing, matching
  * `crates/sikemux-core/src/server/shares.rs::normalize_raw_org_for_key` 1:1.
@@ -82,7 +103,11 @@ export function normalizeOrgForShareKey(orgId: string): string {
       isNonCloud = serverId !== "cloud";
     }
   }
-  if (isNonCloud || UUID_RE.test(rawOrg)) {
+  const canonicalUuid = parseCanonicalUuid(rawOrg);
+  if (canonicalUuid !== null) {
+    return canonicalUuid;
+  }
+  if (isNonCloud) {
     return rawOrg.toLowerCase();
   }
   return rawOrg;
@@ -173,6 +198,7 @@ export function x25519PublicFromEd25519Hex(edPublicHex: string): Uint8Array {
   if (bytes.byteLength !== 32) {
     throw new Error("Ed25519 public key must be 32 bytes");
   }
+  const signBit = ((bytes[31] ?? 0) >> 7) & 1;
   const copy = new Uint8Array(bytes);
   copy[31] = (copy[31] ?? 0) & 0x7f;
   const y = leBytesToBigInt(copy);
@@ -181,6 +207,20 @@ export function x25519PublicFromEd25519Hex(edPublicHex: string): Uint8Array {
   }
   const num = modP(1n + y);
   const den = modP(1n - y);
+  if (den === 0n || num === 0n) {
+    throw new Error("Ed25519 low-order identity/order-2 point is invalid");
+  }
+  const y2 = modP(y * y);
+  const uEd = modP(y2 - 1n);
+  const vEd = modP(EDWARDS_D * y2 + 1n);
+  const x2 = modP(uEd * powMod(vEd, CURVE25519_P - 2n, CURVE25519_P));
+  const onCurve =
+    x2 === 0n
+      ? signBit === 0
+      : powMod(x2, (CURVE25519_P - 1n) / 2n, CURVE25519_P) === 1n;
+  if (!onCurve) {
+    throw new Error("Ed25519 compressed point is not on curve");
+  }
   const u = modP(num * powMod(den, CURVE25519_P - 2n, CURVE25519_P));
   return bigIntToLe32(u);
 }

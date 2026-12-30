@@ -152,6 +152,25 @@ describe("golden vector: peer-ticket-v2.json", () => {
       const res = verifyPeerTicketV2(tc.ticket, keys, tc.expected);
       expect(res, tc.name).toEqual({ ok: false, refusal: tc.expectedRefusal });
     }
+    // Signer also rejects forbidden delimiters / control chars in pre-memberName fields and caps.
+    expect(() =>
+      signPeerTicketV2(
+        { ...vec.valid.ticket, projectScope: "proj|injected" },
+        vec.signingKey.testFixtureSeedHex,
+      ),
+    ).toThrow();
+    expect(() =>
+      signPeerTicketV2(
+        { ...vec.valid.ticket, member: "usr_alice\n01" },
+        vec.signingKey.testFixtureSeedHex,
+      ),
+    ).toThrow();
+    expect(() =>
+      signPeerTicketV2(
+        { ...vec.valid.ticket, caps: ["a2a,admin"] },
+        vec.signingKey.testFixtureSeedHex,
+      ),
+    ).toThrow();
   });
 });
 
@@ -269,6 +288,19 @@ describe("golden vector: shed-ticket-v1.json", () => {
       method: string;
       path: string;
       timestampSecs: number;
+      rawBodyUtf8: string;
+      bodySha256Hex: string;
+      canonicalMessage: string;
+      signatureBase64Url: string;
+    };
+    requestSignatureNormalized: {
+      testFixtureSeedHex: string;
+      publicKeyHex: string;
+      publicKeyBase64Url: string;
+      method: string;
+      path: string;
+      timestampSecs: number;
+      rawBodyUtf8: string;
       bodySha256Hex: string;
       canonicalMessage: string;
       signatureBase64Url: string;
@@ -322,30 +354,35 @@ describe("golden vector: shed-ticket-v1.json", () => {
       ),
     ).toBe(true);
 
-    const reqMsg = shedRequestSignatureMessage(
-      vec.requestSignature.method,
-      vec.requestSignature.path,
-      vec.requestSignature.timestampSecs,
-      vec.requestSignature.bodySha256Hex,
-    );
-    expect(reqMsg).toBe(vec.requestSignature.canonicalMessage);
-    expect(
-      signShedMessage(reqMsg, vec.requestSignature.testFixtureSeedHex),
-    ).toBe(vec.requestSignature.signatureBase64Url);
-    expect(
-      verifyShedMessage(
-        reqMsg,
-        vec.requestSignature.signatureBase64Url,
-        hexToBytes(vec.requestSignature.publicKeyHex),
-      ),
-    ).toBe(true);
-    expect(
-      verifyShedMessage(
-        `${reqMsg}|tampered`,
-        vec.requestSignature.signatureBase64Url,
-        hexToBytes(vec.requestSignature.publicKeyHex),
-      ),
-    ).toBe(false);
+    for (const reqCase of [
+      vec.requestSignature,
+      vec.requestSignatureNormalized,
+    ]) {
+      const reqMsg = shedRequestSignatureMessage(
+        reqCase.method,
+        reqCase.path,
+        reqCase.timestampSecs,
+        reqCase.bodySha256Hex,
+      );
+      expect(reqMsg).toBe(reqCase.canonicalMessage);
+      expect(signShedMessage(reqMsg, reqCase.testFixtureSeedHex)).toBe(
+        reqCase.signatureBase64Url,
+      );
+      expect(
+        verifyShedMessage(
+          reqMsg,
+          reqCase.signatureBase64Url,
+          hexToBytes(reqCase.publicKeyHex),
+        ),
+      ).toBe(true);
+      expect(
+        verifyShedMessage(
+          `${reqMsg}|tampered`,
+          reqCase.signatureBase64Url,
+          hexToBytes(reqCase.publicKeyHex),
+        ),
+      ).toBe(false);
+    }
   });
 
   it("rejects every negative shed ticket case", () => {
@@ -376,6 +413,10 @@ describe("golden vector: org-share-keys.json", () => {
         ed25519PublicKeyHex: string;
       };
     };
+    invalidEd25519PublicKeys: {
+      name: string;
+      ed25519PublicKeyHex: string;
+    }[];
     ticketSigner: {
       keyId: string;
       publicKeyHex: string;
@@ -481,6 +522,13 @@ describe("golden vector: org-share-keys.json", () => {
         x25519PublicFromEd25519Hex(vec.hosts.recipient.ed25519PublicKeyHex),
       ),
     ).toBe(vec.hosts.recipient.x25519PublicKeyHex);
+
+    for (const bad of vec.invalidEd25519PublicKeys) {
+      expect(
+        () => x25519PublicFromEd25519Hex(bad.ed25519PublicKeyHex),
+        bad.name,
+      ).toThrow();
+    }
 
     const w = vec.orgVaultKeyWrap;
     expect(

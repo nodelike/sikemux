@@ -391,6 +391,87 @@
         "offlineGraceSecs": 0
       },
       "expectedRefusal": "wrong_phone"
+    },
+    {
+      "name": "pipe_in_project_scope_unreadable",
+      "ticket": {
+        "v": 2,
+        "keyId": "test-fixture-k1",
+        "fromOrg": "org_acme_golden",
+        "toOrg": "org_acme_golden",
+        "projectScope": "proj|injected",
+        "member": "usr_alice_01",
+        "memberName": "Alice | Staff Eng",
+        "from": "e7f162a10bec559afea195e4dce84b69568d5d2cb0963eb446c0685e2b17f2f0",
+        "to": "6c28fd058c18c88c6cce2af981d2d11c851b123ed5b69b7876773ed099ea3f83",
+        "caps": ["read", "ask", "a2a"],
+        "revocationEpoch": 7,
+        "issuedAt": 1760000000,
+        "expiresAt": 1760000900,
+        "signature": "3ceb4b016c8d4e997a5d87bd45f20a5847f7af1258fc6234af24b434918e5a7a48bf4c792a02bded1e829bfc4ffb9eb3efafdaa750062f49cbd6f267e7903109"
+      },
+      "expected": {
+        "from": "e7f162a10bec559afea195e4dce84b69568d5d2cb0963eb446c0685e2b17f2f0",
+        "to": "6c28fd058c18c88c6cce2af981d2d11c851b123ed5b69b7876773ed099ea3f83",
+        "now": 1760000300,
+        "minRevocationEpoch": 7,
+        "offlineGraceSecs": 0
+      },
+      "expectedRefusal": "unreadable"
+    },
+    {
+      "name": "newline_in_member_unreadable",
+      "ticket": {
+        "v": 2,
+        "keyId": "test-fixture-k1",
+        "fromOrg": "org_acme_golden",
+        "toOrg": "org_acme_golden",
+        "projectScope": "proj:01JABCDEF0123456789ABCDEF",
+        "member": "usr_alice\n01",
+        "memberName": "Alice | Staff Eng",
+        "from": "e7f162a10bec559afea195e4dce84b69568d5d2cb0963eb446c0685e2b17f2f0",
+        "to": "6c28fd058c18c88c6cce2af981d2d11c851b123ed5b69b7876773ed099ea3f83",
+        "caps": ["read", "ask", "a2a"],
+        "revocationEpoch": 7,
+        "issuedAt": 1760000000,
+        "expiresAt": 1760000900,
+        "signature": "3ceb4b016c8d4e997a5d87bd45f20a5847f7af1258fc6234af24b434918e5a7a48bf4c792a02bded1e829bfc4ffb9eb3efafdaa750062f49cbd6f267e7903109"
+      },
+      "expected": {
+        "from": "e7f162a10bec559afea195e4dce84b69568d5d2cb0963eb446c0685e2b17f2f0",
+        "to": "6c28fd058c18c88c6cce2af981d2d11c851b123ed5b69b7876773ed099ea3f83",
+        "now": 1760000300,
+        "minRevocationEpoch": 7,
+        "offlineGraceSecs": 0
+      },
+      "expectedRefusal": "unreadable"
+    },
+    {
+      "name": "comma_in_caps_unreadable",
+      "ticket": {
+        "v": 2,
+        "keyId": "test-fixture-k1",
+        "fromOrg": "org_acme_golden",
+        "toOrg": "org_acme_golden",
+        "projectScope": "proj:01JABCDEF0123456789ABCDEF",
+        "member": "usr_alice_01",
+        "memberName": "Alice | Staff Eng",
+        "from": "e7f162a10bec559afea195e4dce84b69568d5d2cb0963eb446c0685e2b17f2f0",
+        "to": "6c28fd058c18c88c6cce2af981d2d11c851b123ed5b69b7876773ed099ea3f83",
+        "caps": ["a2a,admin"],
+        "revocationEpoch": 7,
+        "issuedAt": 1760000000,
+        "expiresAt": 1760000900,
+        "signature": "3ceb4b016c8d4e997a5d87bd45f20a5847f7af1258fc6234af24b434918e5a7a48bf4c792a02bded1e829bfc4ffb9eb3efafdaa750062f49cbd6f267e7903109"
+      },
+      "expected": {
+        "from": "e7f162a10bec559afea195e4dce84b69568d5d2cb0963eb446c0685e2b17f2f0",
+        "to": "6c28fd058c18c88c6cce2af981d2d11c851b123ed5b69b7876773ed099ea3f83",
+        "now": 1760000300,
+        "minRevocationEpoch": 7,
+        "offlineGraceSecs": 0
+      },
+      "expectedRefusal": "unreadable"
     }
   ]
 }

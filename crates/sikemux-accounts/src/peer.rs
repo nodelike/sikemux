@@ -104,6 +104,18 @@ pub struct ExpectedV2<'a> {
     pub offline_grace_secs: i64,
 }
 
+fn has_forbidden_ticket_v2_field_char(value: &str) -> bool {
+    value
+        .bytes()
+        .any(|b| matches!(b, b'\r' | b'\n' | b'\0' | b'|'))
+}
+
+fn has_forbidden_ticket_v2_cap_char(value: &str) -> bool {
+    value
+        .bytes()
+        .any(|b| matches!(b, b'\r' | b'\n' | b'\0' | b'|' | b','))
+}
+
 /// Verifies a same-org `PeerTicketV2` signature, lifetime, revocation epoch, and host bindings.
 pub fn check_v2(
     ticket: &PeerTicketV2,
@@ -114,6 +126,24 @@ pub fn check_v2(
         return Err(Refusal::UnsupportedVersion);
     }
     if ticket.from_org.trim().is_empty() || ticket.from_org != ticket.to_org {
+        return Err(Refusal::Unreadable);
+    }
+    if [
+        ticket.key_id.as_str(),
+        ticket.from_org.as_str(),
+        ticket.to_org.as_str(),
+        ticket.project_scope.as_deref().unwrap_or(""),
+        ticket.member.as_str(),
+        ticket.from.as_str(),
+        ticket.to.as_str(),
+    ]
+    .into_iter()
+    .any(has_forbidden_ticket_v2_field_char)
+        || ticket
+            .caps
+            .iter()
+            .any(|cap| has_forbidden_ticket_v2_cap_char(cap))
+    {
         return Err(Refusal::Unreadable);
     }
     let key = keys.get(&ticket.key_id).ok_or(Refusal::UnknownKey)?;

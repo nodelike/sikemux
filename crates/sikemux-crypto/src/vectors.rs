@@ -254,6 +254,16 @@ fn org_share_keys_x25519_wrap_and_aead_match_shared_vectors() {
             .unwrap()
     );
 
+    // Negative: off-curve, identity (y=1), order-2 (y=p-1), and out-of-range Ed25519 keys.
+    for bad in disk["invalidEd25519PublicKeys"].as_array().unwrap() {
+        let name = bad["name"].as_str().unwrap();
+        let hex_key = bad["ed25519PublicKeyHex"].as_str().unwrap();
+        assert!(
+            x25519_public(hex_key).is_none(),
+            "expected x25519_public to reject invalid Ed25519 key {name}"
+        );
+    }
+
     // 1. Org vault key wrap (wrap_from / unwrap_from_holder)
     let wrap = &disk["orgVaultKeyWrap"];
     let wrapped = wrap["wrappedBase64Url"].as_str().unwrap();

@@ -90,6 +90,22 @@ pub fn shed_enroll_pop_message(
     format!("enroll|{org_id}|{token_hash_hex}|{timestamp_secs}|{public_key_encoded}")
 }
 
+/// Normalizes a request path to match EE `normalizePath` (strip trailing slash except `/`).
+pub fn normalize_shed_request_path(raw_path: &str) -> String {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        return "/".to_owned();
+    }
+    let stripped = trimmed.trim_end_matches('/');
+    if stripped.is_empty() {
+        "/".to_owned()
+    } else if stripped.starts_with('/') {
+        stripped.to_owned()
+    } else {
+        format!("/{stripped}")
+    }
+}
+
 pub fn shed_request_signature_message(
     method: &str,
     path: &str,
@@ -98,8 +114,8 @@ pub fn shed_request_signature_message(
 ) -> String {
     format!(
         "{}|{}|{}|{}",
-        method.to_ascii_uppercase(),
-        path,
+        method.trim().to_ascii_uppercase(),
+        normalize_shed_request_path(path),
         timestamp_secs,
         body_sha256_hex
     )
@@ -152,6 +168,7 @@ mod tests {
         valid_ticket: ValidTicketCase,
         enroll_pop: EnrollPopCase,
         request_signature: RequestSigCase,
+        request_signature_normalized: RequestSigCase,
         negative_cases: Vec<NegativeCase>,
     }
 
@@ -261,25 +278,27 @@ mod tests {
             &enroll_pub
         ));
 
-        // Signed request parity
-        let req_msg = shed_request_signature_message(
-            &vec.request_signature.method,
-            &vec.request_signature.path,
-            vec.request_signature.timestamp_secs,
-            &vec.request_signature.body_sha256_hex,
-        );
-        assert_eq!(req_msg, vec.request_signature.canonical_message);
-        let req_pub = decode_pub(&vec.request_signature.public_key_hex);
-        assert!(verify_shed_message(
-            &req_msg,
-            &vec.request_signature.signature_base64_url,
-            &req_pub
-        ));
-        assert!(!verify_shed_message(
-            &format!("{req_msg}|tampered"),
-            &vec.request_signature.signature_base64_url,
-            &req_pub
-        ));
+        // Signed request parity (standard + whitespace/trailing-slash normalized)
+        for req_case in [&vec.request_signature, &vec.request_signature_normalized] {
+            let req_msg = shed_request_signature_message(
+                &req_case.method,
+                &req_case.path,
+                req_case.timestamp_secs,
+                &req_case.body_sha256_hex,
+            );
+            assert_eq!(req_msg, req_case.canonical_message);
+            let req_pub = decode_pub(&req_case.public_key_hex);
+            assert!(verify_shed_message(
+                &req_msg,
+                &req_case.signature_base64_url,
+                &req_pub
+            ));
+            assert!(!verify_shed_message(
+                &format!("{req_msg}|tampered"),
+                &req_case.signature_base64_url,
+                &req_pub
+            ));
+        }
 
         // Negative cases
         for tc in &vec.negative_cases {

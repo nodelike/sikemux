@@ -88,13 +88,30 @@ export function shedEnrollPopMessage(
   return `enroll|${orgId}|${tokenHashHex}|${timestampSecs}|${publicKeyEncoded}`;
 }
 
+/**
+ * Normalizes a request path to match `crates/sikemux-accounts/src/shed.rs::normalize_shed_request_path`
+ * and EE `normalizePath` (trim whitespace, collapse empty/root to `/`, strip trailing slashes,
+ * ensure leading `/`).
+ */
+export function normalizeShedRequestPath(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (trimmed.length === 0 || trimmed === "/") {
+    return "/";
+  }
+  const stripped = trimmed.replace(/\/+$/, "");
+  if (stripped.length === 0) {
+    return "/";
+  }
+  return stripped.startsWith("/") ? stripped : `/${stripped}`;
+}
+
 export function shedRequestSignatureMessage(
   method: string,
   path: string,
   timestampSecs: number,
   bodySha256Hex: string,
 ): string {
-  return `${method.toUpperCase()}|${path}|${timestampSecs}|${bodySha256Hex}`;
+  return `${method.trim().toUpperCase()}|${normalizeShedRequestPath(path)}|${timestampSecs}|${bodySha256Hex}`;
 }
 
 export function signShedMessage(message: string, seedHex: string): string {

@@ -6287,7 +6287,10 @@ mod tests {
         let acked_ids: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
 
         let policy_v1_expired = sign_policy_json(1, now_secs - 3600, now_secs - 300);
-        let policy_v2_fresh = sign_policy_json(2, now_secs - 10, now_secs + 3600);
+        // Valid right now (`expires_at > now_secs`), yet inside the 60s proactive renewal window
+        // so `start_policy_renewal` fetches v3 BEFORE `expires_at` without ever becoming `Stale`.
+        let policy_v2_near_expiry = sign_policy_json(2, now_secs - 45, now_secs + 15);
+        let policy_v3_fresh = sign_policy_json(3, now_secs - 5, now_secs + 3600);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -6295,6 +6298,7 @@ mod tests {
 
         let srv_origin = origin.clone();
         let srv_rotated = rotated.clone();
+        let (release_rotation_tx, release_rotation_rx) = tokio::sync::watch::channel(false);
         let srv_auth_fetches = auth_config_fetches.clone();
         let srv_orgs_fetches = orgs_fetches.clone();
         let srv_mailbox = mailbox.clone();
@@ -6310,6 +6314,7 @@ mod tests {
                 };
                 let origin = srv_origin.clone();
                 let rotated = srv_rotated.clone();
+                let release_rotation_rx = release_rotation_rx.clone();
                 let auth_fetches = srv_auth_fetches.clone();
                 let orgs_fetches = srv_orgs_fetches.clone();
                 let mailbox = srv_mailbox.clone();
@@ -6318,7 +6323,8 @@ mod tests {
                 let k2_hex = srv_k2_hex.clone();
                 let pol_hex = srv_pol_hex.clone();
                 let pol_v1 = policy_v1_expired.clone();
-                let pol_v2 = policy_v2_fresh.clone();
+                let pol_v2 = policy_v2_near_expiry.clone();
+                let pol_v3 = policy_v3_fresh.clone();
 
                 tokio::spawn(async move {
                     let mut req_bytes = Vec::with_capacity(1024);
@@ -6342,7 +6348,11 @@ mod tests {
                     let path = parts.next().unwrap_or("");
 
                     let (status, body) = if method == "GET" && path == "/v1/auth/config" {
-                        auth_fetches.fetch_add(1, Ordering::SeqCst);
+                        let fetch_num = auth_fetches.fetch_add(1, Ordering::SeqCst);
+                        if fetch_num >= 1 {
+                            let mut rx = release_rotation_rx.clone();
+                            let _ = rx.wait_for(|ready| *ready).await;
+                        }
                         let (kid, pub_hex) = if rotated.load(Ordering::SeqCst) {
                             ("selfhost-k2", k2_hex.as_str())
                         } else {
@@ -6393,7 +6403,11 @@ mod tests {
                         )
                     } else if method == "GET" && path == "/v1/account/orgs" {
                         let fetch_num = orgs_fetches.fetch_add(1, Ordering::SeqCst);
-                        let policy = if fetch_num == 0 { pol_v1 } else { pol_v2 };
+                        let policy = match fetch_num {
+                            0 => pol_v1,
+                            1 => pol_v2,
+                            _ => pol_v3,
+                        };
                         (
                             "200 OK",
                             serde_json::json!({
@@ -6528,7 +6542,7 @@ mod tests {
             "expired signed org policy must fail closed on A2A until refreshed"
         );
 
-        // Auto-refresh before lockout fetches policyVersion 2 with fresh TTL.
+        // On-demand recovery fetches policyVersion 2 (valid now, inside proactive renewal window).
         assert!(refresh_org_policy_if_expired(&core, &qualified_org_id).await);
         assert_eq!(orgs_fetches.load(Ordering::SeqCst), 2);
 
@@ -6538,12 +6552,40 @@ mod tests {
         assert_eq!(
             ver2,
             PolicyVerification::Valid,
-            "auto-refreshed policy must verify cleanly without fail-closed lockout"
+            "recovered near-expiry policy must verify as Valid before proactive renewal"
         );
+        let resolved_v2 =
+            yolo_policy::resolve_for_org(&core, &qualified_org_id).expect("resolved v2 org policy");
+        assert_eq!(resolved_v2.integrity_failure, None);
+        assert_eq!(resolved_v2.policy_version, Some(2));
+        assert!(resolved_v2.effective_a2a_enabled());
+
+        // Proactive pre-TTL auto-refresh via `start_policy_renewal` renews v2 -> v3 BEFORE
+        // `expires_at` while `PolicyVerification::Valid` never drops to `Stale`.
+        sikemux_remote::server::account::start_policy_renewal(Arc::downgrade(&core));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let (pol, reachable, ver) = autonomy_policy_verified(&core, &qualified_org_id);
+                assert!(reachable);
+                assert_eq!(
+                    ver,
+                    PolicyVerification::Valid,
+                    "policy must remain Valid throughout proactive pre-TTL renewal"
+                );
+                if pol.as_ref().and_then(|p| p.policy_version) == Some(3) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("start_policy_renewal should proactively renew policy v2 -> v3 before TTL expiry");
+        assert_eq!(orgs_fetches.load(Ordering::SeqCst), 3);
+
         let resolved_after = yolo_policy::resolve_for_org(&core, &qualified_org_id)
             .expect("resolved refreshed org policy");
         assert_eq!(resolved_after.integrity_failure, None);
-        assert_eq!(resolved_after.policy_version, Some(2));
+        assert_eq!(resolved_after.policy_version, Some(3));
         assert!(resolved_after.effective_a2a_enabled());
 
         // (c) Offline dead-drop pull before key rotation preserves both `unknown_key` and `bad_signature`.
@@ -6555,8 +6597,8 @@ mod tests {
         );
         assert!(core.peer().a2a.pull_queue_for(&folder).is_empty());
 
-        // `Refusal::UnknownKey` schedules a background `/v1/auth/config` probe; wait for that
-        // pre-rotation probe to finish before flipping the server key so rotation is deterministic.
+        // `Refusal::UnknownKey` schedules a background `/v1/auth/config` refresh, which pauses at
+        // the mock server until `release_rotation_tx` fires so pre-rotation assertions are race-free.
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while auth_config_fetches.load(Ordering::SeqCst) < 2 {
                 tokio::task::yield_now().await;
@@ -6565,16 +6607,32 @@ mod tests {
         .await
         .expect("unknown_key should trigger background /v1/auth/config refresh");
 
-        // Rotate self-hosted server join key `selfhost-k1` -> `selfhost-k2` and refresh config.
+        // Release the paused background refresh with rotated join key `selfhost-k2`.
+        // `trigger_auth_config_refresh_on_unknown_key` updates `ee` and triggers `dead_drop_ready`
+        // automatically so the queued `msg-k2-rotated` envelope delivers and ACKs with zero manual retry.
         rotated.store(true, Ordering::SeqCst);
-        assert!(refresh_auth_config_on(&core, &ee).await);
-        assert_eq!(
-            ee.join_signing_key(),
-            Some((
-                "selfhost-k2".to_owned(),
-                *join_signer_k2.public().as_bytes()
-            ))
-        );
+        let _ = release_rotation_tx.send(true);
+
+        let expected_k2_key = Some((
+            "selfhost-k2".to_owned(),
+            *join_signer_k2.public().as_bytes(),
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if ee.join_signing_key() == expected_k2_key
+                    && !acked_ids.lock().unwrap().is_empty()
+                    && !core.peer().a2a.pull_queue_for(&folder).is_empty()
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("rotated key refresh should auto-deliver and ack msg-k2-rotated");
+
+        assert_eq!(auth_config_fetches.load(Ordering::SeqCst), 2);
+        assert_eq!(ee.join_signing_key(), expected_k2_key);
         assert_eq!(
             check_v2(&ticket_k1, &ee.remote.join_keys(), &expected_v2),
             Err(Refusal::UnknownKey)
@@ -6583,9 +6641,6 @@ mod tests {
             check_v2(&ticket_k2, &ee.remote.join_keys(), &expected_v2),
             Ok(())
         );
-
-        // Retry dead-drop pull: rotated-key envelope delivers to pull_queue and ACKs; bad_sig stays preserved.
-        pull_dead_drops_once(&core, &ee.server_id).await;
         assert_eq!(
             acked_ids.lock().unwrap().clone(),
             vec!["msg-k2-rotated".to_owned()],

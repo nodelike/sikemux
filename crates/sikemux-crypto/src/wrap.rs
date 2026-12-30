@@ -34,7 +34,12 @@ pub fn x25519_secret(seed: &Key) -> Key {
 /// An Ed25519 key's X25519 public key, from the Ed25519 key in lowercase hex.
 pub fn x25519_public(key: &str) -> Option<MontgomeryPoint> {
     let bytes: Key = hex::decode(key).ok()?.try_into().ok()?;
-    Some(CompressedEdwardsY(bytes).decompress()?.to_montgomery())
+    let edwards = CompressedEdwardsY(bytes).decompress()?;
+    if edwards.compress().to_bytes() != bytes {
+        return None;
+    }
+    let mont = edwards.to_montgomery();
+    (mont.0 != [0u8; 32]).then_some(mont)
 }
 
 pub fn public_of(secret: &Key) -> MontgomeryPoint {

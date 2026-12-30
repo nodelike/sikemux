@@ -3,22 +3,25 @@ name: CI
 on:
   push:
     branches: [main]
-    # README.md and CONTRIBUTING.md stay out of this list because format:check covers them.
-    paths-ignore:
-      - "docs/**"
-      - AGENTS.md
-      - CLAUDE.md
-      - DESIGN.md
-      - RELEASE_NOTES.md
+    # README.md and CONTRIBUTING.md stay out of the exclusions because format:check covers them.
+    # GitHub Actions ignores `!` negations inside `paths-ignore`, so use `paths` starting with `**`
+    # and re-include shared cross-language vectors/fixtures after excluding `server/**`.
+    paths:
+      - "**"
+      - "!docs/**"
+      - "!AGENTS.md"
+      - "!CLAUDE.md"
+      - "!DESIGN.md"
+      - "!RELEASE_NOTES.md"
       # server.yml checks and deploys the backend, except shared cross-language vectors/fixtures
       # which Rust parity tests read directly and must always trigger CI on main pushes.
-      - "server/**"
-      - "!server/protocol/vectors/**"
-      - "!server/protocol/fixtures/**"
-      - "!server/protocol/fixtures-core/**"
+      - "!server/**"
+      - "server/protocol/vectors/**"
+      - "server/protocol/fixtures/**"
+      - "server/protocol/fixtures-core/**"
       # The phone workflows check the phone app.
-      - "mobile/**"
-      - ".github/workflows/mobile-*.yml"
+      - "!mobile/**"
+      - "!.github/workflows/mobile-*.yml"
   # A PR that skipped the whole workflow would leave its required checks waiting forever,
   # so PRs always start it and the changes job skips what they don't touch.
   pull_request:

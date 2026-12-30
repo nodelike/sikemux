@@ -48,9 +48,10 @@
     "method": "post",
     "path": "/ee/v1/sheds/shed_01JABCDEF0123456789/heartbeat",
     "timestampSecs": 1760000150,
-    "bodySha256Hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "canonicalMessage": "POST|/ee/v1/sheds/shed_01JABCDEF0123456789/heartbeat|1760000150|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "signatureBase64Url": "jC7qqhGaF9tbRuVAVyx66xIbBdXVCgRelBx6fMSNZq4EtYsUDdHeFQi-nSZpJhySUkm8P-DvX0CcN_0MO8biCg"
+    "bodySha256Hex": "cfbb8495cbcf282a460d1d90243119de45443cd54e8f51f64dfb43d3c632f07c",
+    "canonicalMessage": "POST|/ee/v1/sheds/shed_01JABCDEF0123456789/heartbeat|1760000150|cfbb8495cbcf282a460d1d90243119de45443cd54e8f51f64dfb43d3c632f07c",
+    "signatureBase64Url": "XSJ7NJlMZoo5va9meChaLZa1BQ5TbnZTTqdcOY_L5Gx8UQjDyzLzehUSMsNcqcEZimAGa9G2Ds6biWOt3KVeBg",
+    "rawBodyUtf8": "{\"deliveryPath\":\"shed\",\"orgId\":\"org_acme_golden\"}"
   },
   "negativeCases": [
     {
@@ -197,5 +198,17 @@
       },
       "expectedCode": "ticket_expired"
     }
-  ]
+  ],
+  "requestSignatureNormalized": {
+    "testFixtureSeedHex": "65666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f8081828384",
+    "publicKeyHex": "da29e95b02e00ffa15645775fb1d2ba222a1943395eea06b94e2c057b7be69d0",
+    "publicKeyBase64Url": "2inpWwLgD_oVZFd1-x0roiKhlDOV7qBrlOLAV7e-adA",
+    "method": "  post  ",
+    "path": "/ee/v1/orgs/org_acme_golden/projects/proj_alpha/git-token///",
+    "timestampSecs": 1760000456,
+    "rawBodyUtf8": "{\"deliveryPath\":\"shed\",\"projectId\":\"proj_alpha\"}",
+    "bodySha256Hex": "4694579cc3ad0ac31e7ebb899e88938551b55a246d0008a8752eb3eae8ec6f62",
+    "canonicalMessage": "POST|/ee/v1/orgs/org_acme_golden/projects/proj_alpha/git-token|1760000456|4694579cc3ad0ac31e7ebb899e88938551b55a246d0008a8752eb3eae8ec6f62",
+    "signatureBase64Url": "HAEvYXQCazTToOWdSTuHDZ9rQenvryZRBJJ8CJmJ-sKiG_rAfjtWpun8SXN8ggmc7XGDYSWcjhyrJh3ZYRCZBw"
+  }
 }

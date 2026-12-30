@@ -204,15 +204,19 @@ export function verifyOrgPolicy(
     sigVerified = true;
   }
 
-  if (
-    options.minPolicyVersion !== undefined &&
-    record.policyVersion !== null &&
-    record.policyVersion < options.minPolicyVersion
-  ) {
-    return {
-      status: "tampered",
-      reason: `policy version rollback detected (got v${record.policyVersion}, previously verified v${options.minPolicyVersion})`,
-    };
+  if (options.minPolicyVersion !== undefined) {
+    if (record.policyVersion === null) {
+      return {
+        status: "tampered",
+        reason: `policy version missing (previously verified v${options.minPolicyVersion})`,
+      };
+    }
+    if (record.policyVersion < options.minPolicyVersion) {
+      return {
+        status: "tampered",
+        reason: `policy version rollback detected (got v${record.policyVersion}, previously verified v${options.minPolicyVersion})`,
+      };
+    }
   }
 
   if (

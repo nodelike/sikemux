@@ -33,8 +33,8 @@ pub use orgs::{
     read_on as read_orgs_on, refresh as refresh_orgs, refresh_on as refresh_orgs_on,
     refresh_org_policy_if_expired, refresh_orgs_single_flight_on,
     server_eligible_for_policy_refresh, server_renewal_schedule, stale_expired_server_for_org,
-    verify_policy_record, wake_policy_renewal, OrgAutonomyPolicyRecord, OrgPolicy,
-    PolicySigningKeys, PolicyVerification, RenewalSchedule, DEFAULT_OFFLINE_GRACE_SECS,
+    start_policy_renewal, verify_policy_record, wake_policy_renewal, OrgAutonomyPolicyRecord,
+    OrgPolicy, PolicySigningKeys, PolicyVerification, RenewalSchedule, DEFAULT_OFFLINE_GRACE_SECS,
     ON_DEMAND_POLICY_REFRESH_TIMEOUT,
 };
 pub use server_config::load_and_apply as load_server_config;
@@ -464,16 +464,26 @@ impl Account {
     pub(crate) fn check_and_record_policy_version(
         &self,
         org_id: &str,
-        version: u64,
+        version: Option<u64>,
     ) -> Result<(), u64> {
         let mut versions = self.max_policy_versions.locked();
-        if let Some(&previous) = versions.get(org_id) {
-            if version < previous {
-                return Err(previous);
+        match version {
+            Some(ver) => {
+                if let Some(&previous) = versions.get(org_id) {
+                    if ver < previous {
+                        return Err(previous);
+                    }
+                }
+                versions.insert(org_id.to_owned(), ver);
+                Ok(())
+            }
+            None => {
+                if let Some(&previous) = versions.get(org_id) {
+                    return Err(previous);
+                }
+                Ok(())
             }
         }
-        versions.insert(org_id.to_owned(), version);
-        Ok(())
     }
 
     pub(crate) fn cached_autonomy_policy_with_gen(
