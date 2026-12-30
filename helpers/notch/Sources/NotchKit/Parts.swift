@@ -281,7 +281,6 @@ final class TwinkleGridView: NSView {
         super.init(frame: CGRect(x: 0, y: 0, width: Self.side, height: Self.side))
         wantsLayer = true
         for (index, cell) in cellLayers.enumerated() {
-            cell.cornerRadius = 0.75
             cell.backgroundColor = colour
             cell.opacity = Float(Self.stillOpacity(index))
             layer?.addSublayer(cell)
@@ -305,6 +304,10 @@ final class TwinkleGridView: NSView {
         super.layout()
         let grid = Self.cellSide * 3 + Self.spacing * 2
         let inset = (Self.side - grid) / 2
+        // Whole pixels at 1x would swell cells to 4px, 1px apart, and square off corners this small,
+        // so there only the grid's own corner is snapped and the cells keep their half points.
+        let sharp = (window?.backingScaleFactor ?? 2) >= 2
+        let origin = backingAlignedRect(bounds, options: .alignAllEdgesNearest).origin
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for (index, cell) in cellLayers.enumerated() {
@@ -315,7 +318,10 @@ final class TwinkleGridView: NSView {
                 width: Self.cellSide,
                 height: Self.cellSide
             )
-            cell.frame = backingAlignedRect(rect, options: .alignAllEdgesNearest)
+            cell.cornerRadius = sharp ? 0.75 : 1.5
+            cell.frame = sharp
+                ? backingAlignedRect(rect, options: .alignAllEdgesNearest)
+                : rect.offsetBy(dx: origin.x, dy: origin.y)
         }
         CATransaction.commit()
     }
