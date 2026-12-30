@@ -28,11 +28,11 @@ import {
   type SocketKind,
 } from "../sockets/socket.ts";
 import type { Hub, Member } from "./hub.ts";
-import type { LiveOptions } from "./options.ts";
+import { LAST_SEEN_HEARTBEAT_MS, type LiveOptions } from "./options.ts";
+
+export { LAST_SEEN_HEARTBEAT_MS };
 
 const LAST_SEEN_MAX = 50_000;
-/** Periodic DB heartbeat for long-lived connections so devices.last_seen_at stays fresh across pods/restarts. */
-export const LAST_SEEN_HEARTBEAT_MS = 15 * 60_000;
 
 export class LastSeenBatcher {
   private pending = new Map<string, Date>();
@@ -182,16 +182,18 @@ export class LiveSocket extends ChallengedSocket<
     this.wakeOnce(() => this.deliver(who));
   }
 
+  protected override onPong(who: Who) {
+    if (who.role === "web") return;
+    const now = Date.now();
+    if (now - this.lastSeenTouch >= this.context.options.lastSeenHeartbeatMs) {
+      this.lastSeenTouch = now;
+      this.context.lastSeen.touch(who.key, new Date(now));
+    }
+  }
+
   protected handle(message: Exclude<LiveDeviceMessage, LiveHello>, who: Who) {
     switch (message.type) {
       case "pong":
-        if (who.role !== "web") {
-          const now = Date.now();
-          if (now - this.lastSeenTouch >= LAST_SEEN_HEARTBEAT_MS) {
-            this.lastSeenTouch = now;
-            this.context.lastSeen.touch(who.key, new Date(now));
-          }
-        }
         return;
       case "ack":
         this.onAck(message.id, who);

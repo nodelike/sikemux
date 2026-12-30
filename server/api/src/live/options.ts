@@ -1,5 +1,8 @@
 import { SOCKET_DEFAULTS, type SocketOptions } from "../sockets/socket.ts";
 
+/** Periodic DB heartbeat for long-lived connections so devices.last_seen_at stays fresh across pods/restarts. */
+export const LAST_SEEN_HEARTBEAT_MS = 15 * 60_000;
+
 /** Every limit and timer of the live connection, so tests can shorten them. */
 export interface LiveOptions extends SocketOptions {
   /** Every connection is closed after this, so each proof is fresh at least this often. */
@@ -12,6 +15,8 @@ export interface LiveOptions extends SocketOptions {
   cursorFlushMs: number;
   /** How often buffered devices.last_seen_at timestamps flush in a batch. */
   lastSeenFlushMs: number;
+  /** Minimum interval between DB last_seen_at heartbeat touches on pong. */
+  lastSeenHeartbeatMs: number;
   maxSockets: number;
   socketsPerUser: number;
   messagesPerSecond: number;
@@ -36,6 +41,7 @@ export const LIVE_OPTIONS: LiveOptions = {
   sweepMs: 60_000,
   cursorFlushMs: 1_000,
   lastSeenFlushMs: 30_000,
+  lastSeenHeartbeatMs: LAST_SEEN_HEARTBEAT_MS,
   socketsPerUser: 20,
   messagesPerSecond: 20,
   maxPayloadBytes: 8 * 1024,

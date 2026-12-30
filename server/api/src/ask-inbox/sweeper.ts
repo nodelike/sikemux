@@ -18,7 +18,7 @@ import type { Logger } from "../log.ts";
 const DEFAULT_SWEEP_BATCH_LIMIT = 200;
 
 export type AskInboxPresence = Pick<Presence, "mayBeOnline"> &
-  Partial<Pick<Presence, "online" | "onlineKeys">>;
+  Partial<Pick<Presence, "online" | "onlineHostKeys">>;
 
 export interface AskInboxSweepOptions {
   /** Override current clock (for deterministic tests). */
@@ -180,7 +180,9 @@ async function sweepStaleHostAsks(
   batchLimit: number,
   presence?: AskInboxPresence,
 ): Promise<number> {
-  const onlineKeys = presence?.onlineKeys ? [...presence.onlineKeys()] : [];
+  const onlineHostKeys = presence?.onlineHostKeys
+    ? [...presence.onlineHostKeys()]
+    : [];
   const nowMs = now.getTime();
 
   return db.transaction().execute(async (trx) => {
@@ -202,8 +204,10 @@ async function sweepStaleHostAsks(
         sql<boolean>`coalesce(devices.last_seen_at, devices.created_at) <= ${staleCutoff}`,
       );
 
-    if (onlineKeys.length > 0) {
-      query = query.where("ask_inbox.origin_host_id", "not in", onlineKeys);
+    if (onlineHostKeys.length > 0) {
+      query = query.where(
+        sql<boolean>`not (ask_inbox.origin_host_id = any(${onlineHostKeys}::text[]))`,
+      );
     }
 
     const candidates = await query

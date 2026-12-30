@@ -170,6 +170,7 @@ export abstract class ChallengedSocket<
     message: Exclude<Incoming, Hello>,
     proven: Proven,
   ): void;
+  protected onPong?(_proven: Proven): void;
   protected abstract closed(
     code: number,
     proven: Proven | undefined,
@@ -309,7 +310,10 @@ export abstract class ChallengedSocket<
     }
     if (this.phase !== "open" || !this.proven)
       return this.refuse("hello first");
-    if (message.type === "pong") return;
+    if (message.type === "pong") {
+      this.onPong?.(this.proven);
+      return;
+    }
     this.handle(message, this.proven);
   }
 

@@ -1415,7 +1415,7 @@ describe("ask-inbox 3-tier ghost-host sweeper", () => {
     const onlinePass = await sweepAskInbox(database.db, log, {
       presence: {
         online: (key) => key === staleHost.key,
-        onlineKeys: () => [staleHost.key],
+        onlineHostKeys: () => [staleHost.key],
         mayBeOnline: (key) => key === staleHost.key,
       },
     });
@@ -1428,7 +1428,7 @@ describe("ask-inbox 3-tier ghost-host sweeper", () => {
     const offlinePass = await sweepAskInbox(database.db, log, {
       presence: {
         online: () => false,
-        onlineKeys: () => [],
+        onlineHostKeys: () => [],
         mayBeOnline: () => false,
       },
     });
@@ -2365,7 +2365,7 @@ describe("ask-inbox Tier 2 security, crypto, and SQL audit regressions", () => {
     freshPresence.attach(
       {
         online: (k) => k === onlineHost.key,
-        onlineKeys: () => [onlineHost.key],
+        onlineHostKeys: () => [onlineHost.key],
       },
       now.getTime(),
     );
@@ -2381,10 +2381,14 @@ describe("ask-inbox Tier 2 security, crypto, and SQL audit regressions", () => {
 
     // After reconnect window passes, batchLimit=1 excludes onlineHost in SQL and immediately expires offlineHost.
     const steadyPresence = new Presence({ reconnectMs: 0, seenMs: 60_000 });
+    const paddedOnlineHosts = [
+      ...Array.from({ length: 500 }, (_, i) => `online_pad_${i}`),
+      onlineHost.key,
+    ];
     steadyPresence.attach(
       {
         online: (k) => k === onlineHost.key,
-        onlineKeys: () => [onlineHost.key],
+        onlineHostKeys: () => paddedOnlineHosts,
       },
       now.getTime() - 10_000,
     );
@@ -2587,5 +2591,357 @@ describe("ask-inbox Tier 2 security, crypto, and SQL audit regressions", () => {
       },
     );
     expect(overflowSlots.status).toBe(400);
+  });
+
+  it("Re-audit P1-1 & P1-3: LiveSocket pong invokes onPong to refresh devices.last_seen_at and Hub.onlineHostKeys excludes non-hosts", async () => {
+    api = await runApi(database, {
+      lastSeenHeartbeatMs: 60,
+      lastSeenFlushMs: 0,
+    });
+    const host = await registered(api.app, ALICE, "host");
+    const phone = await registered(api.app, ALICE, "client");
+
+    const liveHost = await hostPeer(api.url, host);
+    const livePhone = await clientPeer(api.url, phone, ALICE);
+    const liveWeb = await webPeer(api.url, ALICE);
+    peers.push(liveHost, livePhone, liveWeb);
+
+    await Promise.all([
+      liveHost.until("ready"),
+      livePhone.until("ready"),
+      liveWeb.until("ready"),
+    ]);
+
+    // P1-3: Hub.onlineHostKeys() includes only connected hosts, never phones or web sessions.
+    expect(api.live.hub.onlineHostKeys()).toEqual([host.key]);
+
+    await api.live.flush();
+    const initialRow = await database.pool.query<{ last_seen_at: Date }>(
+      "select last_seen_at from devices where key = $1",
+      [host.key],
+    );
+    const t0 = initialRow.rows[0]?.last_seen_at;
+    expect(t0).toBeInstanceOf(Date);
+
+    // Immediate pong inside the 60ms heartbeat throttle does not advance last_seen_at.
+    liveHost.send({ type: "pong" });
+    liveWeb.send({ type: "pong" });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    await api.live.flush();
+    const throttledRow = await database.pool.query<{ last_seen_at: Date }>(
+      "select last_seen_at from devices where key = $1",
+      [host.key],
+    );
+    expect(throttledRow.rows[0]?.last_seen_at.getTime()).toBe(t0?.getTime());
+
+    // After the heartbeat interval elapses, pong triggers ChallengedSocket -> LiveSocket.onPong -> lastSeen.touch.
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    liveHost.send({ type: "pong" });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    await api.live.flush();
+    const refreshedRow = await database.pool.query<{ last_seen_at: Date }>(
+      "select last_seen_at from devices where key = $1",
+      [host.key],
+    );
+    const t1 = refreshedRow.rows[0]?.last_seen_at;
+    expect(t1).toBeInstanceOf(Date);
+    if (!t0 || !t1) throw new Error("expected last_seen_at timestamps");
+    expect(t1.getTime()).toBeGreaterThan(t0.getTime());
+  });
+
+  it("Re-audit P1-2: concurrent PATCH CAS races return 409 Conflict instead of 400 or 403", async () => {
+    const originHost = await registered(app, ALICE, "host");
+    const phone = await registered(app, ALICE, "client");
+    const slots: AskInboxKeySlotInput[] = [
+      {
+        recipientDeviceId: originHost.key,
+        envelopeVersion: 1,
+        wrappedDek: makeWrappedDek(1, 0xd1),
+      },
+      {
+        recipientDeviceId: phone.key,
+        envelopeVersion: 1,
+        wrappedDek: makeWrappedDek(1, 0xd2),
+      },
+    ];
+
+    // Race 1a: Origin host edits ciphertext/expiresAt after phone answered -> 409 Conflict.
+    const ask1a = await createSampleAsk(app, {
+      userId: ALICE,
+      originHost,
+      askId: "question-race-1a",
+      keySlots: slots,
+    });
+    const ansAad1a = buildAskInboxAnswerAad({
+      userId: ALICE,
+      askId: ask1a.askId,
+      originHostId: originHost.key,
+      version: 2,
+      answeredByDeviceId: phone.key,
+    });
+    const ans1a = await sealAskJson(ask1a.dek, ansAad1a, { choice: "Yes" });
+    expect(
+      (
+        await deviceRequest(
+          app,
+          phone,
+          "PATCH",
+          `/v1/ask-inbox/${ask1a.askId}`,
+          {
+            expectedVersion: 1,
+            status: "answered",
+            answerCiphertext: ans1a.ciphertext,
+            answerNonce: ans1a.nonce,
+            answerAad: ansAad1a,
+          },
+        )
+      ).status,
+    ).toBe(200);
+
+    const editAad1a = buildAskInboxAad({
+      userId: ALICE,
+      askId: ask1a.askId,
+      originHostId: originHost.key,
+      version: 2,
+    });
+    const edited1a = await sealAskJson(ask1a.dek, editAad1a, {
+      question: "Updated prompt",
+    });
+    const staleEditRes = await hostRequest(
+      app,
+      originHost,
+      "PATCH",
+      `/v1/ask-inbox/${ask1a.askId}`,
+      {
+        expectedVersion: 1,
+        ciphertext: edited1a.ciphertext,
+        nonce: edited1a.nonce,
+        aad: editAad1a,
+      },
+    );
+    expect(staleEditRes.status).toBe(409);
+    const staleEditConflict = await body(staleEditRes, "AskInboxConflictError");
+    expect(staleEditConflict.conflict).toMatchObject({
+      askId: ask1a.askId,
+      expectedVersion: 1,
+      currentVersion: 2,
+      currentStatus: "answered",
+    });
+
+    // Race 1b: Origin host edits expiresAt after sweeper expired -> 409 Conflict.
+    const ask1b = await createSampleAsk(app, {
+      userId: ALICE,
+      originHost,
+      askId: "question-race-1b",
+      keySlots: slots,
+    });
+    await database.pool.query(
+      "update ask_inbox set expires_at = now() - interval '1 minute' where ask_id = $1",
+      [ask1b.askId],
+    );
+    const sweep1b = await sweepAskInbox(database.db, log);
+    expect(sweep1b.ttlExpired).toBe(1);
+
+    const staleExpiryRes = await hostRequest(
+      app,
+      originHost,
+      "PATCH",
+      `/v1/ask-inbox/${ask1b.askId}`,
+      {
+        expectedVersion: 1,
+        expiresAt: futureIso(60 * 60 * 1000),
+      },
+    );
+    expect(staleExpiryRes.status).toBe(409);
+    const staleExpiryConflict = await body(
+      staleExpiryRes,
+      "AskInboxConflictError",
+    );
+    expect(staleExpiryConflict.conflict).toMatchObject({
+      askId: ask1b.askId,
+      expectedVersion: 1,
+      currentVersion: 2,
+      currentStatus: "expired",
+    });
+
+    // Race 2: Phone sends unsnooze (status: "open") after sweeper woke or another device answered -> 409 Conflict.
+    const ask2 = await createSampleAsk(app, {
+      userId: ALICE,
+      originHost,
+      askId: "question-race-2",
+      keySlots: slots,
+    });
+    // Matching-version status: "open" on an already-open ask is still 400.
+    const noopOpenRes = await deviceRequest(
+      app,
+      phone,
+      "PATCH",
+      `/v1/ask-inbox/${ask2.askId}`,
+      { expectedVersion: 1, status: "open" },
+    );
+    expect(noopOpenRes.status).toBe(400);
+
+    // Snooze to v2, then let sweeper wake to v3.
+    expect(
+      (
+        await deviceRequest(
+          app,
+          phone,
+          "PATCH",
+          `/v1/ask-inbox/${ask2.askId}`,
+          {
+            expectedVersion: 1,
+            status: "snoozed",
+            snoozedUntil: futureIso(5 * 60 * 1000),
+          },
+        )
+      ).status,
+    ).toBe(200);
+    await database.pool.query(
+      "update ask_inbox set snoozed_until = now() - interval '1 minute' where ask_id = $1",
+      [ask2.askId],
+    );
+    const sweep2 = await sweepAskInbox(database.db, log);
+    expect(sweep2.snoozedWoken).toBe(1);
+
+    const staleUnsnoozeRes = await deviceRequest(
+      app,
+      phone,
+      "PATCH",
+      `/v1/ask-inbox/${ask2.askId}`,
+      { expectedVersion: 2, status: "open" },
+    );
+    expect(staleUnsnoozeRes.status).toBe(409);
+    const staleUnsnoozeConflict = await body(
+      staleUnsnoozeRes,
+      "AskInboxConflictError",
+    );
+    expect(staleUnsnoozeConflict.conflict).toMatchObject({
+      askId: ask2.askId,
+      expectedVersion: 2,
+      currentVersion: 3,
+      currentStatus: "open",
+    });
+
+    // Race 3: Phone sends snoozedUntil reschedule after unsnooze, after answer, or after withdraw -> 409 Conflict (never 400 or 403).
+    // Matching-version snoozedUntil without status: "snoozed" on an open ask is still 400.
+    const badSnoozedUntilOpen = await deviceRequest(
+      app,
+      phone,
+      "PATCH",
+      `/v1/ask-inbox/${ask2.askId}`,
+      { expectedVersion: 3, snoozedUntil: futureIso(10 * 60 * 1000) },
+    );
+    expect(badSnoozedUntilOpen.status).toBe(400);
+
+    // Stale snoozedUntil (expectedVersion 2 vs current v3 open) -> 409 Conflict.
+    const staleRescheduleAfterWake = await deviceRequest(
+      app,
+      phone,
+      "PATCH",
+      `/v1/ask-inbox/${ask2.askId}`,
+      { expectedVersion: 2, snoozedUntil: futureIso(10 * 60 * 1000) },
+    );
+    expect(staleRescheduleAfterWake.status).toBe(409);
+    const wakeConflict = await body(
+      staleRescheduleAfterWake,
+      "AskInboxConflictError",
+    );
+    expect(wakeConflict.conflict).toMatchObject({
+      askId: ask2.askId,
+      expectedVersion: 2,
+      currentVersion: 3,
+      currentStatus: "open",
+    });
+
+    // Origin host withdraws ask2 to v4; phone's stale snoozedUntil gets 409 Conflict (not 403).
+    expect(
+      (
+        await hostRequest(
+          app,
+          originHost,
+          "PATCH",
+          `/v1/ask-inbox/${ask2.askId}`,
+          { expectedVersion: 3, status: "withdrawn" },
+        )
+      ).status,
+    ).toBe(200);
+    const staleRescheduleAfterWithdraw = await deviceRequest(
+      app,
+      phone,
+      "PATCH",
+      `/v1/ask-inbox/${ask2.askId}`,
+      { expectedVersion: 2, snoozedUntil: futureIso(10 * 60 * 1000) },
+    );
+    expect(staleRescheduleAfterWithdraw.status).toBe(409);
+    const withdrawConflict = await body(
+      staleRescheduleAfterWithdraw,
+      "AskInboxConflictError",
+    );
+    expect(withdrawConflict.conflict).toMatchObject({
+      askId: ask2.askId,
+      expectedVersion: 2,
+      currentVersion: 4,
+      currentStatus: "withdrawn",
+    });
+  });
+
+  it("Re-audit P2-1: concurrent POST /:id/keys serializes via FOR UPDATE and enforces the 128-slot cap", async () => {
+    const originHost = await registered(app, ALICE, "host");
+    const phoneA = await registered(app, ALICE, "client");
+    const phoneB = await registered(app, ALICE, "client");
+
+    const ask = await createSampleAsk(app, {
+      userId: ALICE,
+      originHost,
+      askId: "question-concurrent-key-cap",
+      keySlots: [
+        {
+          recipientDeviceId: originHost.key,
+          envelopeVersion: 1,
+          wrappedDek: makeWrappedDek(1, 0xe1),
+        },
+      ],
+    });
+    expect(ask.response.status).toBe(201);
+
+    // Pre-populate 126 more slots so total is 127 (1 remaining before cap of 128).
+    for (let i = 0; i < 126; i += 1) {
+      const devKey = randomBytes(32).toString("hex");
+      await database.pool.query(
+        "insert into ask_inbox_keys (user_id, ask_id, recipient_device_id, recipient_role, envelope_version, wrapped_dek) values ($1, $2, $3, 'client', 1, $4)",
+        [ALICE, ask.askId, devKey, makeWrappedDek(1, 0xe2)],
+      );
+    }
+
+    const [resA, resB] = await Promise.all([
+      hostRequest(app, originHost, "POST", `/v1/ask-inbox/${ask.askId}/keys`, {
+        keySlots: [
+          {
+            recipientDeviceId: phoneA.key,
+            envelopeVersion: 1,
+            wrappedDek: makeWrappedDek(1, 0xe3),
+          },
+        ],
+      }),
+      hostRequest(app, originHost, "POST", `/v1/ask-inbox/${ask.askId}/keys`, {
+        keySlots: [
+          {
+            recipientDeviceId: phoneB.key,
+            envelopeVersion: 1,
+            wrappedDek: makeWrappedDek(1, 0xe4),
+          },
+        ],
+      }),
+    ]);
+
+    const statuses = [resA.status, resB.status].sort((a, b) => a - b);
+    expect(statuses).toEqual([200, 400]);
+
+    const countRow = await database.pool.query<{ count: string }>(
+      "select count(*)::text as count from ask_inbox_keys where user_id = $1 and ask_id = $2",
+      [ALICE, ask.askId],
+    );
+    expect(Number(countRow.rows[0]?.count ?? 0)).toBe(128);
   });
 });

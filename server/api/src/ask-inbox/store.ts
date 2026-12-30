@@ -1061,6 +1061,7 @@ export async function upsertAskInboxKeys(
       .selectAll()
       .where("user_id", "=", caller.userId)
       .where("ask_id", "=", askId)
+      .forUpdate()
       .executeTakeFirst();
     if (!row) {
       throw notFound("Ask not found.");
@@ -1136,7 +1137,6 @@ export async function upsertAskInboxKeys(
 }
 
 function resolveTransitionActions(
-  current: AskInboxRow,
   body: AskInboxTransitionRequest,
   hasCiphertextUpdate: boolean,
 ): AskInboxAction[] {
@@ -1151,37 +1151,27 @@ function resolveTransitionActions(
     throw badRequest("PATCH must specify a state transition or edit.");
   }
 
-  const nextStatus: AskInboxStatus = body.status ?? current.status;
-  const isUnsnooze = current.status === "snoozed" && body.status === "open";
-  const isSnoozeUpdate =
-    nextStatus === "snoozed" &&
-    (body.status === "snoozed" || body.snoozedUntil !== undefined);
-  const isTerminalTransition = isAskInboxTerminal(nextStatus);
-
-  if (
-    hasMetaEdit &&
-    (isTerminalTransition ||
-      isSnoozeUpdate ||
-      isUnsnooze ||
-      body.snoozedUntil !== undefined)
-  ) {
+  if (hasMetaEdit && hasLifecycleChange) {
     throw badRequest(
       "Cannot combine ciphertext, expiry, or key slot edits with lifecycle status transitions.",
     );
   }
 
-  if (nextStatus === "answered") return ["answer"];
-  if (nextStatus === "withdrawn" || nextStatus === "expired") {
+  if (
+    body.status !== undefined &&
+    body.status !== "snoozed" &&
+    body.snoozedUntil !== undefined
+  ) {
+    throw badRequest("snoozedUntil is only allowed when status is snoozed.");
+  }
+
+  if (body.status === "answered") return ["answer"];
+  if (body.status === "withdrawn" || body.status === "expired") {
     return ["withdraw"];
   }
-  if (isUnsnooze) return ["unsnooze"];
-  if (isSnoozeUpdate) return ["snooze"];
-
-  if (!hasMetaEdit) {
-    if (body.snoozedUntil !== undefined && current.status === "open") {
-      throw badRequest("snoozedUntil is only allowed when status is snoozed.");
-    }
-    throw badRequest("PATCH must specify a state transition or edit.");
+  if (body.status === "open") return ["unsnooze"];
+  if (body.status === "snoozed" || body.snoozedUntil !== undefined) {
+    return ["snooze"];
   }
 
   const actions: AskInboxAction[] = [];
@@ -1280,11 +1270,7 @@ export async function transitionAskInboxItem(
       const isOriginHost =
         caller.via === "host" && caller.deviceKey === current.origin_host_id;
 
-      const actions = resolveTransitionActions(
-        current,
-        body,
-        hasCiphertextUpdate,
-      );
+      const actions = resolveTransitionActions(body, hasCiphertextUpdate);
 
       for (const action of actions) {
         await authorizeInboxAccess(trx, extension, {
@@ -1305,13 +1291,12 @@ export async function transitionAskInboxItem(
         });
       }
 
-      const nextStatus: AskInboxStatus = body.status ?? current.status;
       const requiresOriginHost =
         hasCiphertextUpdate ||
         body.expiresAt !== undefined ||
         body.keySlots !== undefined ||
-        nextStatus === "withdrawn" ||
-        nextStatus === "expired";
+        body.status === "withdrawn" ||
+        body.status === "expired";
 
       if (requiresOriginHost && !isOriginHost) {
         throw forbidden(
@@ -1329,6 +1314,21 @@ export async function transitionAskInboxItem(
           detail: conflictDetailFrom(current, body.expectedVersion),
         };
       }
+
+      if (body.status === "open" && current.status === "open") {
+        throw badRequest("Ask is already open.");
+      }
+      if (
+        body.snoozedUntil !== undefined &&
+        body.status === undefined &&
+        current.status === "open"
+      ) {
+        throw badRequest(
+          "snoozedUntil is only allowed when status is snoozed.",
+        );
+      }
+
+      const nextStatus: AskInboxStatus = body.status ?? current.status;
 
       const nowMs = Date.now();
       const nextCloseReason = resolveCloseReason(nextStatus, body.closeReason);
