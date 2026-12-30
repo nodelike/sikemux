@@ -723,10 +723,6 @@ pub struct WorkFold {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub took: Option<u64>,
     pub thought: bool,
-    /// Only thinking, with a visible reply below it, from a turn that did not act, stop, or
-    /// get split or cut off mid-turn: stays open in Quiet mode under a plain line.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub stays_open: bool,
     /// What the folded calls did, the most telling kind first, for the line to say in a phrase
     /// each. A stretch counts its own in `stretch.did`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

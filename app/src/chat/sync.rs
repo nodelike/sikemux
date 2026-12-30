@@ -1403,7 +1403,7 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    fn cut_off_thinking_fold_stays_shut_with_chevron_while_pure_thought_reply_stays_open(
+    fn completed_zero_tool_thinking_turn_and_cut_off_thinking_fold_shut_with_chevron(
         cx: &mut gpui::TestAppContext,
     ) {
         let (bench, updates, _asked, window) = chatting(cx);
@@ -1422,6 +1422,16 @@ pub(crate) mod tests {
                     .any(|found| found == id)
             })
         };
+        let has_more_clamp = |window: &mut VisualTestContext| {
+            settle(window);
+            window.update(|window, _| {
+                gpui_base::test_support::snapshots(window)
+                    .iter()
+                    .filter(|element| element.visible())
+                    .filter_map(|element| Some(element.path().last()?.to_string()))
+                    .any(|found| found.starts_with("trace-more:"))
+            })
+        };
         let scroll_max = |bench: &Entity<Workbench>, window: &mut VisualTestContext| {
             settle(window);
             window.update(|_, cx| {
@@ -1436,13 +1446,13 @@ pub(crate) mod tests {
                     "kind": "thought",
                     "id": format!("th-{i}"),
                     "text": format!(
-                        "Step {i}: Auditing recent commit history and checking mid-turn steering state across every active session."
+                        "Step {i}: Target validation shows successful execution on CIQ-1655 and CIQ-1656. Scheduled triggers remain pending for the upcoming verification window."
                     ),
                 })
             })
             .collect();
 
-        // 1. Cut-off thinking run (thought: true, staysOpen: false / omitted, shown: []):
+        // 1. Cut-off thinking run (mid-turn steer, thought: true, shown: []):
         // must render a chevron fold toggle (`work:m1`) and keep all thinking shut until opened.
         let cut_rows = vec![
             json!({
@@ -1494,22 +1504,32 @@ pub(crate) mod tests {
         });
         assert!(
             scroll_max(&bench, window) > px(100.),
-            "opening the chevron toggle reveals the folded thinking trace"
+            "opening the chevron toggle reveals the full folded thinking trace"
+        );
+        assert!(
+            !has_more_clamp(window),
+            "expanded thinking trace must render unclipped without more/less clamps"
         );
 
-        // 2. Genuine pure thinking turn over a visible reply (staysOpen: true):
-        // renders without a chevron toggle and keeps thinking open over the reply.
-        let mut pure_parts = thoughts;
+        // 2. Completed 0-tool-call thinking + reply turn (reproduces Task #4527 / 17:10 IST):
+        // must start folded shut with a chevron toggle (`work:m11`), hide all thinking rows while
+        // shut (even if legacy wire JSON includes `staysOpen: true`), and expand to full unclipped
+        // thinking tokens when clicked.
+        let mut pure_parts = thoughts.clone();
         pure_parts.push(json!({
             "kind": "text",
             "id": "reply-1",
-            "text": "No. The cart stays in the browser.",
+            "text": "Holding for Rundeck #10084 (marketingiq-worker DEV deploy check at 17:11 IST) before waking @Shigeru.",
         }));
         let pure_rows = vec![
             json!({
                 "id": "m10",
-                "role": "user",
-                "parts": [{ "kind": "text", "id": "u10", "text": "Will it lose its cart?" }],
+                "role": "assistant",
+                "parts": [{
+                    "kind": "text",
+                    "id": "prev-1",
+                    "text": "Compacted. Waiting on Trigger 12317.",
+                }],
                 "fromEvent": 10,
             }),
             json!({
@@ -1522,7 +1542,7 @@ pub(crate) mod tests {
                     "from": 25,
                     "shown": [25],
                     "calls": 0,
-                    "took": 4000,
+                    "took": 14375,
                     "thought": true,
                     "staysOpen": true,
                 },
@@ -1531,12 +1551,82 @@ pub(crate) mod tests {
         ];
         attach(&updates, None, pure_rows, None, window);
         assert!(
-            !has_toggle(window, "work:m11"),
-            "pure thinking-only turn over reply stays plain without a chevron toggle"
+            has_toggle(window, "work:m11"),
+            "completed 0-tool-call thinking turn must render a chevron toggle"
         );
+        assert_eq!(
+            scroll_max(&bench, window),
+            px(0.),
+            "completed 0-tool-call thinking turn must hide its thinking rows while shut"
+        );
+        reader.update(window, |reading, cx| {
+            reading.opened.insert("m11".into());
+            cx.notify();
+        });
         assert!(
             scroll_max(&bench, window) > px(100.),
-            "pure thinking-only turn over reply shows its thinking open"
+            "clicking the chevron expands full thinking rows on a 0-tool-call turn"
+        );
+        assert!(
+            !has_more_clamp(window),
+            "expanded 0-tool-call thinking trace must render unclipped without more/less clamps"
+        );
+
+        // 3. Mid-turn trigger cut-off thinking run folds shut with a chevron and opens cleanly.
+        let trigger_rows = vec![
+            json!({
+                "id": "m20",
+                "role": "user",
+                "parts": [{ "kind": "text", "id": "u20", "text": "Watch deploy" }],
+                "fromEvent": 20,
+            }),
+            json!({
+                "id": "m21",
+                "role": "assistant",
+                "parts": thoughts,
+                "fold": {
+                    "id": "m21",
+                    "last": "m21",
+                    "from": 25,
+                    "shown": [],
+                    "calls": 0,
+                    "took": 9000,
+                    "thought": true,
+                },
+                "fromEvent": 21,
+            }),
+            json!({
+                "id": "m22",
+                "role": "user",
+                "parts": [{ "kind": "text", "id": "u22", "text": "Rundeck #10084 finished" }],
+                "letters": [{
+                    "agentId": "sikemux",
+                    "name": "Sikemux",
+                    "cli": "sikemux",
+                    "text": "Rundeck #10084 finished",
+                    "kind": "trigger",
+                    "trigger": { "title": "Rundeck #10084", "prompt": "Check deploy" },
+                }],
+                "fromEvent": 22,
+            }),
+        ];
+        attach(&updates, None, trigger_rows, None, window);
+        assert!(
+            has_toggle(window, "work:m21"),
+            "trigger-cut thinking fold must render a chevron toggle"
+        );
+        assert_eq!(
+            scroll_max(&bench, window),
+            px(0.),
+            "trigger-cut thinking fold must hide its thinking rows while shut"
+        );
+        reader.update(window, |reading, cx| {
+            reading.opened.insert("m21".into());
+            cx.notify();
+        });
+        assert!(
+            scroll_max(&bench, window) > px(100.),
+            "clicking the chevron expands trigger-cut thinking rows"
         );
     }
 

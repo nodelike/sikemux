@@ -7552,22 +7552,12 @@ fn assert_no_leaked_unfolded_work(view: &ChatView) {
             view.head.live_work,
         );
         if let Some(fold) = &row.fold {
-            if fold.stays_open {
-                let any_shown = view
-                    .rows
-                    .iter()
-                    .filter(|other| other.fold.as_ref().is_some_and(|f| f.id == fold.id))
-                    .any(|other| !other.fold.as_ref().unwrap().shown.is_empty());
-                assert!(
-                    fold.thought
-                        && fold.calls == 0
-                        && !fold.stopped
-                        && fold.stretch.is_none()
-                        && any_shown,
-                    "assistant row {idx} ({}) marked stays_open on a non-reply or non-thinking fold: {fold:?}",
-                    row.id,
-                );
-            }
+            let wire = serde_json::to_value(fold).expect("serialize WorkFold");
+            assert!(
+                wire.get("staysOpen").is_none(),
+                "assistant row {idx} ({}) emitted unexpected staysOpen field: {wire}",
+                row.id,
+            );
         }
     }
 }
@@ -8714,7 +8704,6 @@ fn mid_turn_steer_cutting_off_thinking_folds_shut_and_never_stays_open() {
         assert_eq!(first.calls, 1, "{label}");
         assert_eq!(first.took, Some(12_452), "{label}");
         assert!(!first.thought, "{label}");
-        assert!(!first.stays_open, "{label}");
 
         let cut_thinking = view.rows[4]
             .fold
@@ -8724,10 +8713,6 @@ fn mid_turn_steer_cutting_off_thinking_folds_shut_and_never_stays_open() {
         assert_eq!(cut_thinking.took, Some(14_988), "{label}");
         assert!(cut_thinking.shown.is_empty(), "{label}");
         assert!(cut_thinking.thought, "{label}");
-        assert!(
-            !cut_thinking.stays_open,
-            "{label}: cut-off thinking run must NOT stay open unfolded",
-        );
     };
 
     assert_chief_rows(&fold.view(false), "live mid-turn");
@@ -8799,9 +8784,289 @@ fn mid_turn_steer_cutting_off_thinking_folds_shut_and_never_stays_open() {
 }
 
 #[test]
-fn stays_open_is_true_only_for_pure_thinking_turn_over_reply() {
-    // 1. Genuine single-segment thinking-only turn: stays_open while streaming its reply
-    // and once completed with EndTurn.
+fn completed_zero_tool_thinking_turn_folds_shut_over_reply() {
+    // Reproduces Task #4527 (Kishore's 2026-12-30 17:10 IST Work Space @Chief transcript,
+    // 4d12430d-93bb-4d8d-9344-657c6470ba6b.jsonl L29514-L29530):
+    // Previous turn (@Shigeru wake + 2 tool calls + thought + "Compacted...") folded cleanly,
+    // followed by a completed 0-tool-call turn (TurnStarted -> 3 thought chunks -> final reply ->
+    // TurnCompleted(end_turn), 14,375 ms). That turn must fold shut behind `Worked for 14s >`
+    // with thinking hidden (excluded from `shown`) and zero `staysOpen` bypass.
+    let mut recorded: Vec<(u64, u64, ChatEventKind, Value, u64)> = Vec::new();
+    let mut fold = Fold::new(PermissionMode::WorkspaceWrite);
+    let mut idx = 0u64;
+    let mut seq = 0u64;
+    let mut push = |fold: &mut Fold, kind: ChatEventKind, payload: Value, at: u64| -> u64 {
+        seq += 1;
+        fold.number(seq);
+        fold.apply(idx, kind, &payload, at);
+        recorded.push((idx, seq, kind, payload, at));
+        idx += 1;
+        seq
+    };
+
+    // Turn 1: @Shigeru message -> 2 tool calls -> thought -> "Compacted..."
+    push(
+        &mut fold,
+        ChatEventKind::Prompt,
+        json!({
+            "text": "<agent-message from=\"@Shigeru\" agent-id=\"agent-8ff254526f7f423da615a5edba43420e\" cli=\"claude\">\nCIQ-1654 is held until your #10084 ping. CIQ-1655 and CIQ-1656 pass every check.\n</agent-message>",
+            "paths": [],
+            "at": 1_798_630_696_000u64,
+            "startsTurn": true,
+        }),
+        1_798_630_696_000,
+    );
+    push(
+        &mut fold,
+        ChatEventKind::SessionUpdate,
+        json!({
+            "sessionId": ROOT,
+            "at": 1_798_630_716_257u64,
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_agent_list",
+                "name": "mcp_sikemux-tools_agent",
+                "title": "mcp__sikemux-tools__agent",
+                "kind": "other",
+                "status": "in_progress",
+                "args": { "action": "list" },
+                "rawInput": { "action": "list" },
+            }
+        }),
+        1_798_630_716_257,
+    );
+    push(
+        &mut fold,
+        ChatEventKind::SessionUpdate,
+        json!({
+            "sessionId": ROOT,
+            "at": 1_798_630_716_309u64,
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call_agent_list",
+                "title": "mcp__sikemux-tools__agent",
+                "status": "completed",
+            }
+        }),
+        1_798_630_716_309,
+    );
+    push(
+        &mut fold,
+        ChatEventKind::SessionUpdate,
+        json!({
+            "sessionId": ROOT,
+            "at": 1_798_630_716_310u64,
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_trigger_list",
+                "name": "mcp_sikemux-tools_trigger",
+                "title": "mcp__sikemux-tools__trigger",
+                "kind": "other",
+                "status": "in_progress",
+                "args": { "action": "list" },
+                "rawInput": { "action": "list" },
+            }
+        }),
+        1_798_630_716_310,
+    );
+    push(
+        &mut fold,
+        ChatEventKind::SessionUpdate,
+        json!({
+            "sessionId": ROOT,
+            "at": 1_798_630_716_316u64,
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call_trigger_list",
+                "title": "mcp__sikemux-tools__trigger",
+                "status": "completed",
+            }
+        }),
+        1_798_630_716_316,
+    );
+    push(
+        &mut fold,
+        ChatEventKind::SessionUpdate,
+        json!({
+            "sessionId": ROOT,
+            "at": 1_798_630_722_477u64,
+            "update": {
+                "sessionUpdate": "agent_thought_chunk",
+                "messageId": "step-15183",
+                "content": { "type": "text", "text": "Task execution aligns with the timeline.\n\n" },
+            }
+        }),
+        1_798_630_722_477,
+    );
+    push(
+        &mut fold,
+        ChatEventKind::SessionUpdate,
+        json!({
+            "sessionId": ROOT,
+            "at": 1_798_630_723_002u64,
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "step-15183",
+                "content": {
+                    "type": "text",
+                    "text": "Compacted. Waiting on Trigger `12317` (Rundeck `#10084` `marketingiq-worker` DEV rollout at `17:11 IST`).",
+                },
+            }
+        }),
+        1_798_630_723_002,
+    );
+
+    // Turn 2 (17:10 IST leak): TurnStarted -> 3 thought chunks -> final reply -> TurnCompleted.
+    push(
+        &mut fold,
+        ChatEventKind::TurnStarted,
+        json!({ "at": 1_798_630_723_553u64 }),
+        1_798_630_723_553,
+    );
+    let mut seq_mid_thought = 0;
+    for (at, thought) in [
+        (
+            1_798_630_729_923u64,
+            "Target validation shows successful execution on CIQ-1655 and CIQ-1656. The web app generation for CIQ-1654 properly renders the artwork without redundant text or duplicate headings.\n\n",
+        ),
+        (
+            1_798_630_732_870u64,
+            "Reviewing the flagged heading implementation reveals a stylized bold table cell lacking explicit semantic roles. Deferring the final acceptance notice until the scheduled validation trigger fires.\n\n",
+        ),
+        (
+            1_798_630_735_834u64,
+            "Scheduled triggers remain pending for the upcoming verification window. Output suppressed to avoid redundant updates while awaiting the automated build cycle.\n\n",
+        ),
+    ] {
+        seq_mid_thought = push(
+            &mut fold,
+            ChatEventKind::SessionUpdate,
+            json!({
+                "sessionId": ROOT,
+                "at": at,
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "messageId": "step-15185",
+                    "content": { "type": "text", "text": thought },
+                }
+            }),
+            at,
+        );
+    }
+    fold.flush();
+    let mid_thought_snapshot = fold.view(false);
+    let zero_tool_row_idx = mid_thought_snapshot.rows.len() - 1;
+    assert!(
+        mid_thought_snapshot.rows[zero_tool_row_idx].fold.is_none(),
+        "live thinking before reply streams through live_work, not a settled fold",
+    );
+
+    // Reply streams: pre-text thinking folds above the reply with thought excluded from `shown`.
+    push(
+        &mut fold,
+        ChatEventKind::SessionUpdate,
+        json!({
+            "sessionId": ROOT,
+            "at": 1_798_630_737_243u64,
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "step-15185",
+                "content": {
+                    "type": "text",
+                    "text": "Holding for Rundeck `#10084` (`marketingiq-worker` DEV deploy check at `17:11 IST`) before waking `@Shigeru` to finish the `CIQ-1654` worker-path hero check.",
+                },
+            }
+        }),
+        1_798_630_737_243,
+    );
+    fold.flush();
+    let streaming_view = fold.view(false);
+    assert_no_leaked_unfolded_work(&streaming_view);
+    let streaming_fold = streaming_view.rows[zero_tool_row_idx]
+        .fold
+        .as_ref()
+        .expect("streaming 0-tool reply folds pre-text thinking");
+    assert_eq!(streaming_fold.calls, 0);
+    assert!(streaming_fold.thought);
+    assert_eq!(streaming_fold.from, 1);
+    assert_eq!(streaming_fold.shown, vec![1]);
+
+    // Turn completes after 14,375 ms (~14s).
+    push(
+        &mut fold,
+        ChatEventKind::TurnCompleted,
+        json!({ "stopReason": "end_turn", "at": 1_798_630_737_928u64 }),
+        1_798_630_737_928,
+    );
+    fold.flush();
+
+    let assert_1710_view = |view: &ChatView, label: &str| {
+        assert_no_leaked_unfolded_work(view);
+        assert!(
+            view.head.live_work.is_none(),
+            "{label}: completed turn has no live_work"
+        );
+        let prev_fold = view.rows[zero_tool_row_idx - 1]
+            .fold
+            .as_ref()
+            .unwrap_or_else(|| panic!("{label}: previous 2-tool turn must fold"));
+        assert_eq!(prev_fold.calls, 2, "{label}");
+        assert!(!prev_fold.thought, "{label}");
+
+        let zero_row = &view.rows[zero_tool_row_idx];
+        assert_eq!(zero_row.parts.len(), 2, "{label}: [Thought, Text]");
+        assert!(matches!(zero_row.parts[0], ChatPart::Thought { .. }));
+        assert!(matches!(zero_row.parts[1], ChatPart::Text { .. }));
+        let done_fold = zero_row
+            .fold
+            .as_ref()
+            .unwrap_or_else(|| panic!("{label}: completed 0-tool turn must carry WorkFold"));
+        assert_eq!(done_fold.id, zero_row.id, "{label}");
+        assert_eq!(done_fold.calls, 0, "{label}");
+        assert_eq!(done_fold.took, Some(14_375), "{label}");
+        assert!(done_fold.thought, "{label}");
+        assert!(!done_fold.stopped, "{label}");
+        assert!(done_fold.stretch.is_none(), "{label}");
+        assert_eq!(done_fold.from, 1, "{label}");
+        assert_eq!(
+            done_fold.shown,
+            vec![1],
+            "{label}: only the reply is shown while folded; thinking at index 0 stays tucked",
+        );
+        let wire = serde_json::to_value(done_fold).expect("serialize done_fold");
+        assert!(
+            wire.get("staysOpen").is_none(),
+            "{label}: WorkFold wire JSON must never emit staysOpen",
+        );
+    };
+
+    assert_1710_view(&fold.view(false), "live completed");
+
+    let mut caught_up = mid_thought_snapshot.clone();
+    let changes = fold
+        .catch_up(seq_mid_thought)
+        .expect("catch_up from mid-thought to completed 0-tool turn");
+    apply_catch_up(&mut caught_up, &changes);
+    assert_1710_view(&caught_up, "live catch_up");
+
+    let mut rebuilt = Fold::new(PermissionMode::WorkspaceWrite);
+    for (event_idx, event_seq, kind, payload, at) in &recorded {
+        rebuilt.number(*event_seq);
+        rebuilt.apply(*event_idx, *kind, payload, *at);
+    }
+    rebuilt.rebuilt();
+    assert_1710_view(&rebuilt.view(false), "rebuilt");
+
+    let mut rebuilt_caught = mid_thought_snapshot;
+    let rebuilt_changes = rebuilt.catch_up(seq_mid_thought).expect("rebuilt catch_up");
+    apply_catch_up(&mut rebuilt_caught, &rebuilt_changes);
+    assert_1710_view(&rebuilt_caught, "rebuilt catch_up");
+}
+
+#[test]
+fn zero_tool_thinking_variants_fold_shut() {
+    // 1. Single-segment thinking-only turn over a user prompt folds shut while streaming and
+    // once completed with EndTurn.
     let mut pure = Chat::new();
     pure.at(1_000)
         .prompt(json!({ "text": "Will the shop lose its cart?", "paths": [], "at": 1_000 }))
@@ -8822,21 +9087,20 @@ fn stays_open_is_true_only_for_pure_thinking_turn_over_reply() {
         .clone()
         .expect("streaming reply folds pre-text thinking");
     assert!(streaming_fold.thought);
-    assert!(
-        streaming_fold.stays_open,
-        "live single-segment thinking-only reply stays open",
-    );
+    assert_eq!(streaming_fold.calls, 0);
+    assert_eq!(streaming_fold.shown, vec![1]);
     pure.at(4_000).turn_completed(Some("end_turn"));
     let done_fold = pure.rows()[1]
         .fold
         .clone()
         .expect("completed thinking-only turn carries WorkFold");
     assert!(done_fold.thought);
-    assert!(done_fold.stays_open);
+    assert_eq!(done_fold.calls, 0);
+    assert_eq!(done_fold.shown, vec![1]);
     assert_eq!(done_fold.took, Some(3_000));
 
-    // 2. Live [Thought, interim Text] followed by a second segment (Tool row) flips
-    // stays_open from true to false and bumps row.v for catch_up.
+    // 2. Live [Thought, interim Text] followed by a second segment (Tool row) stays folded
+    // above its interim text while live_work moves to the trailing tool segment.
     let mut multi = Fold::new(PermissionMode::WorkspaceWrite);
     multi.number(1);
     multi.apply(
@@ -8884,12 +9148,10 @@ fn stays_open_is_true_only_for_pure_thinking_turn_over_reply() {
     );
     multi.flush();
     let mut client = multi.view(false);
-    assert!(
-        client.rows[1]
-            .fold
-            .as_ref()
-            .expect("pre-text fold")
-            .stays_open
+    assert_no_leaked_unfolded_work(&client);
+    assert_eq!(
+        client.rows[1].fold.as_ref().expect("pre-text fold").shown,
+        vec![1],
     );
 
     multi.number(5);
@@ -8927,12 +9189,13 @@ fn stays_open_is_true_only_for_pure_thinking_turn_over_reply() {
     multi.flush();
     let delta = multi.catch_up(4).expect("catch_up after segment 2");
     apply_catch_up(&mut client, &delta);
-    assert!(
-        !client.rows[1].fold.as_ref().expect("seg 0 fold").stays_open,
-        "interim thinking before a tool segment must collapse shut",
+    assert_no_leaked_unfolded_work(&client);
+    assert_eq!(
+        client.rows[1].fold.as_ref().expect("seg 0 fold").shown,
+        vec![1],
     );
 
-    // 3. Live [Thought, interim Text] cut off by a mid-turn steer flips stays_open -> false.
+    // 3. Live [Thought, interim Text] cut off by a mid-turn steer remains folded shut.
     let mut steered = Fold::new(PermissionMode::WorkspaceWrite);
     steered.number(1);
     steered.apply(
@@ -8980,7 +9243,7 @@ fn stays_open_is_true_only_for_pure_thinking_turn_over_reply() {
     );
     steered.flush();
     let mut steered_client = steered.view(false);
-    assert!(steered_client.rows[1].fold.as_ref().unwrap().stays_open);
+    assert_no_leaked_unfolded_work(&steered_client);
 
     steered.number(5);
     steered.apply(
@@ -8992,13 +9255,13 @@ fn stays_open_is_true_only_for_pure_thinking_turn_over_reply() {
     steered.flush();
     let steer_delta = steered.catch_up(4).expect("catch_up after steer");
     apply_catch_up(&mut steered_client, &steer_delta);
-    assert!(
-        !steered_client.rows[1].fold.as_ref().unwrap().stays_open,
-        "interim reply cut off by mid-turn steer must fold shut",
-    );
+    assert_no_leaked_unfolded_work(&steered_client);
+    let steered_fold = steered_client.rows[1].fold.as_ref().expect("steered fold");
+    assert!(steered_fold.thought);
+    assert_eq!(steered_fold.shown, vec![1]);
 
     // 4. Cancelled thinking turn, silent `-` thinking turn, mid-turn trigger cutoff,
-    // agent_send-only turn, and Thought + page_show + Reply must all have stays_open == false.
+    // agent_send-only turn, and Thought + page_show + Reply all fold shut cleanly.
     let mut stopped = Chat::running();
     stopped
         .at(2_000)
@@ -9006,7 +9269,7 @@ fn stays_open_is_true_only_for_pure_thinking_turn_over_reply() {
         .at(5_000)
         .turn_completed(Some("cancelled"));
     let stopped_fold = stopped.rows()[0].fold.clone().expect("stopped fold");
-    assert!(stopped_fold.stopped && stopped_fold.thought && !stopped_fold.stays_open);
+    assert!(stopped_fold.stopped && stopped_fold.thought && stopped_fold.shown.is_empty());
 
     let mut silent = Chat::running();
     silent
@@ -9016,7 +9279,7 @@ fn stays_open_is_true_only_for_pure_thinking_turn_over_reply() {
         .at(5_000)
         .turn_completed(Some("end_turn"));
     let silent_fold = silent.rows()[0].fold.clone().expect("silent fold");
-    assert!(silent_fold.thought && !silent_fold.stays_open);
+    assert!(silent_fold.thought && silent_fold.shown.is_empty());
 
     let mut triggered = Chat::new();
     triggered
@@ -9043,7 +9306,7 @@ fn stays_open_is_true_only_for_pure_thinking_turn_over_reply() {
         .fold
         .clone()
         .expect("trigger-cut thinking fold");
-    assert!(trig_fold.thought && !trig_fold.stays_open);
+    assert!(trig_fold.thought && trig_fold.shown.is_empty());
 
     let mut sent_only = Chat::running();
     let input = json!({ "text": "Done", "to": "agent-1", "toolSummary": "Send" });
@@ -9072,7 +9335,7 @@ fn stays_open_is_true_only_for_pure_thinking_turn_over_reply() {
         .turn_completed(Some("end_turn"));
     let sent_fold = sent_only.rows()[0].fold.clone().expect("agent_send fold");
     assert_eq!((sent_fold.calls, sent_fold.thought), (0, true));
-    assert!(!sent_fold.stays_open);
+    assert_eq!(sent_fold.shown, vec![1]);
 
     let mut with_page = Chat::running();
     let page_out = json!({
@@ -9098,12 +9361,9 @@ fn stays_open_is_true_only_for_pure_thinking_turn_over_reply() {
         .update(say("agent_message_chunk", "Here is the report."))
         .turn_completed(Some("end_turn"));
     let page_fold = with_page.rows()[0].fold.clone().expect("page_show fold");
-    assert!(
-        !page_fold.stays_open,
-        "a turn that called page_show acted and must fold its thinking",
-    );
+    assert_eq!(page_fold.shown, vec![1, 2]);
 
-    // 5. Mid-turn PageOf::Before cut after thinking before later tools must have stays_open == false.
+    // 5. Mid-turn PageOf::Before cut after thinking before later tools folds shut.
     let page_events: Vec<(u64, ChatEvent)> = vec![
         (
             10,
@@ -9197,5 +9457,5 @@ fn stays_open_is_true_only_for_pure_thinking_turn_over_reply() {
         .fold
         .as_ref()
         .expect("cut-off thinking page row folds");
-    assert!(cut_fold.thought && !cut_fold.stays_open);
+    assert!(cut_fold.thought && cut_fold.shown.is_empty());
 }
