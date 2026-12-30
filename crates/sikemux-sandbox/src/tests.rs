@@ -1186,24 +1186,89 @@ print('UNIX_IPC_OK')
 
 #[test]
 fn sbpl_allows_kernel_scoped_pty_without_unscoped_ttys_wildcard() {
-    for mode in [SandboxMode::ReadOnly, SandboxMode::WorkspaceWrite] {
-        let policy = sample_policy(mode, NetworkPolicy::DenyAll);
+    let deny_read = "(deny file-read-data (regex #\"^/dev/ttys[0-9]+$\"))";
+    let scoped_read = "(allow file-read-data (require-all (regex #\"^/dev/ttys[0-9]+$\") (extension \"com.apple.sandbox.pty\")))";
+    let scoped_write = "(allow file-write* (require-all (regex #\"^/dev/ttys[0-9]+$\") (extension \"com.apple.sandbox.pty\")))";
+
+    // WorkspaceWrite with `allow_scoped_pty: true` emits both denies before scoped allows.
+    let enabled = sample_policy(SandboxMode::WorkspaceWrite, NetworkPolicy::DenyAll)
+        .with_allow_scoped_pty(true);
+    let sbpl = generate_sbpl_profile(&enabled).expect("SBPL generation failed");
+    let deny_read_idx = sbpl
+        .find(deny_read)
+        .expect("missing unconditional /dev/ttys* file-read-data deny");
+    let deny_write_idx = sbpl
+        .find("(deny file-write*)")
+        .expect("missing file-write* deny");
+    let scoped_read_idx = sbpl
+        .find(scoped_read)
+        .expect("missing kernel-scoped /dev/ttys* file-read-data allow");
+    let scoped_write_idx = sbpl
+        .find(scoped_write)
+        .expect("missing kernel-scoped /dev/ttys* file-write* allow");
+    assert!(
+        scoped_read_idx > deny_read_idx,
+        "scoped /dev/ttys* read allow must follow unconditional deny:\n{sbpl}"
+    );
+    assert!(
+        scoped_write_idx > deny_write_idx,
+        "scoped /dev/ttys* write allow must follow file-write* deny:\n{sbpl}"
+    );
+    assert!(
+        sbpl.contains("(allow pseudo-tty)"),
+        "missing pseudo-tty allow:\n{sbpl}"
+    );
+    assert!(
+        sbpl.contains("(allow file-write* (literal \"/dev/ptmx\"))"),
+        "missing /dev/ptmx write allow:\n{sbpl}"
+    );
+    assert!(
+        !sbpl.contains("(allow file-write* (regex #\"^/dev/ttys")
+            && !sbpl.contains("(allow file-read-data (regex #\"^/dev/ttys"),
+        "must never grant unscoped /dev/ttys access:\n{sbpl}"
+    );
+
+    // Default WorkspaceWrite (e.g. ExternalChatTaint), ReadOnly (even if flag set), and Off must
+    // deny PTY allocation and deny external /dev/ttys* reads unconditionally.
+    for (label, policy) in [
+        (
+            "workspace_write_default_no_pty",
+            sample_policy(SandboxMode::WorkspaceWrite, NetworkPolicy::DenyAll),
+        ),
+        (
+            "read_only_default",
+            sample_policy(SandboxMode::ReadOnly, NetworkPolicy::DenyAll),
+        ),
+        (
+            "read_only_ignores_allow_scoped_pty",
+            sample_policy(SandboxMode::ReadOnly, NetworkPolicy::DenyAll)
+                .with_allow_scoped_pty(true),
+        ),
+        (
+            "off_network_denied",
+            sample_policy(SandboxMode::Off, NetworkPolicy::DenyAll).with_allow_scoped_pty(true),
+        ),
+    ] {
         let sbpl = generate_sbpl_profile(&policy).expect("SBPL generation failed");
         assert!(
-            sbpl.contains("(allow pseudo-tty)"),
-            "missing pseudo-tty allow for {mode:?}:\n{sbpl}"
+            sbpl.contains(deny_read),
+            "{label}: missing unconditional /dev/ttys* file-read-data deny:\n{sbpl}"
         );
         assert!(
-            sbpl.contains("(allow file-write* (literal \"/dev/ptmx\"))"),
-            "missing /dev/ptmx write allow for {mode:?}:\n{sbpl}"
+            sbpl.contains("(deny pseudo-tty)"),
+            "{label}: missing pseudo-tty deny:\n{sbpl}"
         );
         assert!(
-            sbpl.contains("(allow file-write* (require-all (regex #\"^/dev/ttys[0-9]+$\") (extension \"com.apple.sandbox.pty\")))"),
-            "missing kernel-scoped com.apple.sandbox.pty rule for {mode:?}:\n{sbpl}"
+            !sbpl.contains("(allow pseudo-tty)"),
+            "{label}: must not allow pseudo-tty:\n{sbpl}"
         );
         assert!(
-            !sbpl.contains("(allow file-write* (regex #\"^/dev/ttys"),
-            "must never grant unscoped /dev/ttys write access:\n{sbpl}"
+            !sbpl.contains("/dev/ptmx"),
+            "{label}: must not allow /dev/ptmx:\n{sbpl}"
+        );
+        assert!(
+            !sbpl.contains("com.apple.sandbox.pty"),
+            "{label}: must not allow com.apple.sandbox.pty:\n{sbpl}"
         );
     }
 }
@@ -1223,8 +1288,9 @@ fn macos_seatbelt_allows_own_pty_allocation_while_blocking_external_ttys() {
     let workspace = base.join("workspace");
     std::fs::create_dir_all(&workspace).expect("create workspace");
 
-    // Allocate an external PTY outside the sandbox and hold it open while the sandboxed child
-    // proves it can allocate/use its own PTY yet gets EPERM on our external slave device.
+    // Allocate an external PTY outside the sandbox and hold it open while sandboxed children
+    // verify inherited stdio works, external `/dev/ttys*` is EPERM for both O_RDONLY and O_RDWR,
+    // and own PTY allocation succeeds only when `allow_scoped_pty` is enabled in WorkspaceWrite.
     let mut external_holder = Command::new("/usr/bin/python3")
         .args([
             "-c",
@@ -1249,59 +1315,144 @@ fn macos_seatbelt_allows_own_pty_allocation_while_blocking_external_ttys() {
         "expected /dev/ttys* path, got {external_tty:?}"
     );
 
-    let py = format!(
-        "\
-import errno, os, pty, subprocess, sys
-master, slave = pty.openpty()
-slave_name = os.ttyname(slave)
-proc = subprocess.Popen(
-    [sys.executable, '-c', 'import os; fd = os.open(' + repr(slave_name) + ', os.O_RDWR); os.write(fd, b\"pty-ok\\\\n\"); os.close(fd)'],
-    stdin=subprocess.DEVNULL,
-    stdout=subprocess.DEVNULL,
-    stderr=subprocess.PIPE,
-)
-out = os.read(master, 64)
-_, err = proc.communicate(timeout=5)
-os.close(master)
-os.close(slave)
-assert proc.returncode == 0, f'child open own PTY failed: {{err}}'
-assert b'pty-ok' in out, f'expected pty-ok, got {{out!r}}'
+    let build_probe = |expect_pty_ok: bool| {
+        format!(
+            "\
+import errno, fcntl, os, pty, subprocess, sys, termios
 
-blocked = False
-detail = None
-try:
-    fd = os.open({external_tty:?}, os.O_RDWR | os.O_NOCTTY)
-    os.close(fd)
-except OSError as e:
-    detail = repr(e)
-    blocked = (e.errno == errno.EPERM)
-assert blocked, f'opening external PTY ({external_tty:?}) must fail with EPERM, got {{detail}}'
+# Inherited stdio PTY fd must keep working for ttyname/tcgetattr/TIOCGWINSZ.
+assert os.isatty(0), 'expected inherited PTY on stdin'
+assert os.ttyname(0).startswith('/dev/ttys'), f'unexpected stdin ttyname: {{os.ttyname(0)!r}}'
+termios.tcgetattr(0)
+fcntl.ioctl(0, termios.TIOCGWINSZ, b'\\x00' * 8)
+
+# External /dev/ttys* must fail with EPERM for BOTH O_RDONLY and O_RDWR.
+for label, flags in [
+    ('O_RDONLY', os.O_RDONLY | os.O_NOCTTY),
+    ('O_RDWR', os.O_RDWR | os.O_NOCTTY),
+]:
+    blocked = False
+    detail = None
+    try:
+        fd = os.open({external_tty:?}, flags)
+        os.close(fd)
+    except OSError as e:
+        detail = repr(e)
+        blocked = (e.errno == errno.EPERM)
+    assert blocked, f'opening external PTY ({external_tty:?}) with {{label}} must fail with EPERM, got {{detail}}'
+
+if {expect_pty_ok}:
+    master, slave = pty.openpty()
+    slave_name = os.ttyname(slave)
+    proc = subprocess.Popen(
+        [sys.executable, '-c', 'import os; fd = os.open(' + repr(slave_name) + ', os.O_RDWR); os.write(fd, b\"pty-ok\\\\n\"); os.close(fd)'],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    out = os.read(master, 64)
+    _, err = proc.communicate(timeout=5)
+    rd_fd = os.open(slave_name, os.O_RDONLY | os.O_NOCTTY)
+    os.close(rd_fd)
+    os.close(master)
+    os.close(slave)
+    assert proc.returncode == 0, f'child open own PTY failed: {{err}}'
+    assert b'pty-ok' in out, f'expected pty-ok, got {{out!r}}'
+else:
+    for op_label, fn in [
+        ('os.openpty', lambda: os.openpty()),
+        ('open(/dev/ptmx)', lambda: os.open('/dev/ptmx', os.O_RDWR)),
+    ]:
+        pty_blocked = False
+        detail = None
+        try:
+            res = fn()
+            if isinstance(res, tuple):
+                os.close(res[0])
+                os.close(res[1])
+            else:
+                os.close(res)
+        except OSError as e:
+            detail = repr(e)
+            pty_blocked = (e.errno == errno.EPERM)
+        assert pty_blocked, f'{{op_label}} must fail with EPERM when scoped PTY is disabled, got {{detail}}'
 print('SCOPED_PTY_OK')
-"
-    );
+",
+            expect_pty_ok = if expect_pty_ok { "True" } else { "False" },
+        )
+    };
 
-    for mode in [SandboxMode::WorkspaceWrite, SandboxMode::ReadOnly] {
-        let policy = SandboxPolicy::with_defaults(mode, workspace.clone(), None, None)
+    // Launch each wrapped command with a real parent-allocated PTY on stdin so inherited stdio
+    // TTY metadata and ioctls are exercised alongside the sandboxed probe.
+    let runner = "\
+import os, pty, subprocess, sys
+m, s = pty.openpty()
+try:
+    res = subprocess.run(sys.argv[1:], stdin=s, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+finally:
+    os.close(m)
+    os.close(s)
+sys.stdout.buffer.write(res.stdout)
+sys.stderr.buffer.write(res.stderr)
+sys.exit(res.returncode)
+";
+
+    for (label, policy, expect_pty_ok) in [
+        (
+            "workspace_write_scoped_pty_enabled",
+            SandboxPolicy::with_defaults(
+                SandboxMode::WorkspaceWrite,
+                workspace.clone(),
+                None,
+                None,
+            )
+            .with_allow_scoped_pty(true)
             .with_network(NetworkPolicy::DenyAll)
-            .with_require_enforced(true);
+            .with_require_enforced(true),
+            true,
+        ),
+        (
+            "workspace_write_scoped_pty_disabled",
+            SandboxPolicy::with_defaults(
+                SandboxMode::WorkspaceWrite,
+                workspace.clone(),
+                None,
+                None,
+            )
+            .with_network(NetworkPolicy::DenyAll)
+            .with_require_enforced(true),
+            false,
+        ),
+        (
+            "read_only_no_pty",
+            SandboxPolicy::with_defaults(SandboxMode::ReadOnly, workspace.clone(), None, None)
+                .with_allow_scoped_pty(true)
+                .with_network(NetworkPolicy::DenyAll)
+                .with_require_enforced(true),
+            false,
+        ),
+    ] {
+        let py = build_probe(expect_pty_ok);
         let wrapped = wrap_command(
             &policy,
             CommandSpec::new("/usr/bin/python3").args(["-c", &py]),
         )
         .expect("wrap PTY probe");
-        let out = Command::new(&wrapped.program)
+        let out = Command::new("/usr/bin/python3")
+            .args(["-c", runner])
+            .arg(&wrapped.program)
             .args(&wrapped.args)
             .output()
             .expect("run PTY probe");
         assert!(
             out.status.success(),
-            "scoped PTY probe failed for {mode:?}:\nstdout: {}\nstderr: {}",
+            "scoped PTY probe failed for {label}:\nstdout: {}\nstderr: {}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(
             String::from_utf8_lossy(&out.stdout).contains("SCOPED_PTY_OK"),
-            "missing SCOPED_PTY_OK for {mode:?}"
+            "missing SCOPED_PTY_OK for {label}"
         );
     }
 

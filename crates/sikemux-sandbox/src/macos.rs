@@ -147,20 +147,28 @@ fn push_unique_path_variants(out: &mut Vec<String>, path: &Path) -> Result<(), S
     Ok(())
 }
 
-fn push_dev_and_scoped_pty_allows(lines: &mut Vec<String>) {
+fn push_dev_and_pty_rules(lines: &mut Vec<String>, allow_scoped_pty: bool) {
     lines.push(
         "(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))"
             .to_owned(),
     );
-    // Allow allocating in-kernel PTYs inside the sandbox while keeping external host/sibling
-    // `/dev/ttys*` devices blocked via macOS Seatbelt's per-allocation `com.apple.sandbox.pty`
-    // kernel extension.
-    lines.push("(allow pseudo-tty)".to_owned());
-    lines.push("(allow file-write* (literal \"/dev/ptmx\"))".to_owned());
-    lines.push(
-        "(allow file-write* (require-all (regex #\"^/dev/ttys[0-9]+$\") (extension \"com.apple.sandbox.pty\")))"
-            .to_owned(),
-    );
+    if allow_scoped_pty {
+        // Allow allocating in-kernel PTYs inside the sandbox while keeping external host/sibling
+        // `/dev/ttys*` devices blocked via macOS Seatbelt's per-allocation `com.apple.sandbox.pty`
+        // kernel extension.
+        lines.push("(allow pseudo-tty)".to_owned());
+        lines.push("(allow file-write* (literal \"/dev/ptmx\"))".to_owned());
+        lines.push(
+            "(allow file-read-data (require-all (regex #\"^/dev/ttys[0-9]+$\") (extension \"com.apple.sandbox.pty\")))"
+                .to_owned(),
+        );
+        lines.push(
+            "(allow file-write* (require-all (regex #\"^/dev/ttys[0-9]+$\") (extension \"com.apple.sandbox.pty\")))"
+                .to_owned(),
+        );
+    } else {
+        lines.push("(deny pseudo-tty)".to_owned());
+    }
 }
 
 /// Deterministically generates a macOS Seatbelt SBPL profile for `policy`.
@@ -171,17 +179,22 @@ pub fn generate_sbpl_profile(policy: &SandboxPolicy) -> Result<String, SandboxEr
     let mut lines = Vec::new();
     lines.push("(version 1)".to_owned());
     lines.push("(allow default)".to_owned());
+    // Deny opening external host/sibling `/dev/ttys*` devices for reading across every sandbox
+    // mode (leaving `file-read-metadata` allowed for `ttyname()` and inherited stdio fds).
+    lines.push("(deny file-read-data (regex #\"^/dev/ttys[0-9]+$\"))".to_owned());
 
     // 1. Filesystem write containment (deny-by-default whenever mode != Off).
     match policy.mode {
-        SandboxMode::Off => {}
+        SandboxMode::Off => {
+            lines.push("(deny pseudo-tty)".to_owned());
+        }
         SandboxMode::ReadOnly => {
             lines.push("(deny file-write*)".to_owned());
-            push_dev_and_scoped_pty_allows(&mut lines);
+            push_dev_and_pty_rules(&mut lines, false);
         }
         SandboxMode::WorkspaceWrite => {
             lines.push("(deny file-write*)".to_owned());
-            push_dev_and_scoped_pty_allows(&mut lines);
+            push_dev_and_pty_rules(&mut lines, policy.allow_scoped_pty);
 
             let mut writable = Vec::new();
             push_unique_path_variants(&mut writable, &policy.workspace_root)?;

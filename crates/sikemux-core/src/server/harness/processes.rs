@@ -3645,9 +3645,16 @@ sys.exit(1)
             &probe_path,
             format!(
                 "\
-import errno, os, pty, socket, subprocess, sys, threading
+import errno, fcntl, os, pty, socket, subprocess, sys, termios, threading
 
-# 1. Own PTY allocation + slave child I/O must succeed; external host PTY must fail with EPERM.
+# 0. Inherited stdio PTY fd must keep working for ttyname/tcgetattr/TIOCGWINSZ.
+assert os.isatty(0), 'expected inherited PTY on stdin'
+assert os.ttyname(0).startswith('/dev/ttys'), f'unexpected stdin ttyname: {{os.ttyname(0)!r}}'
+termios.tcgetattr(0)
+fcntl.ioctl(0, termios.TIOCGWINSZ, b'\\x00' * 8)
+
+# 1. Own PTY allocation + slave child I/O must succeed; external host PTY must fail with EPERM
+#    for BOTH O_RDONLY and O_RDWR.
 master, slave = pty.openpty()
 slave_name = os.ttyname(slave)
 child = subprocess.Popen(
@@ -3658,18 +3665,26 @@ child = subprocess.Popen(
 )
 pty_bytes = os.read(master, 64)
 _, child_err = child.communicate(timeout=5)
+rd_fd = os.open(slave_name, os.O_RDONLY | os.O_NOCTTY)
+os.close(rd_fd)
 os.close(master)
 os.close(slave)
 assert child.returncode == 0, f'own PTY child failed: {{child_err}}'
 assert b'own-pty-ok' in pty_bytes, f'unexpected PTY bytes: {{pty_bytes!r}}'
 
-ext_pty_blocked = False
-try:
-    fd = os.open({external_tty:?}, os.O_RDWR | os.O_NOCTTY)
-    os.close(fd)
-except OSError as e:
-    ext_pty_blocked = (e.errno == errno.EPERM)
-assert ext_pty_blocked, 'external /dev/ttys must remain EPERM-blocked'
+for label, flags in [
+    ('O_RDONLY', os.O_RDONLY | os.O_NOCTTY),
+    ('O_RDWR', os.O_RDWR | os.O_NOCTTY),
+]:
+    ext_pty_blocked = False
+    detail = None
+    try:
+        fd = os.open({external_tty:?}, flags)
+        os.close(fd)
+    except OSError as e:
+        detail = repr(e)
+        ext_pty_blocked = (e.errno == errno.EPERM)
+    assert ext_pty_blocked, f'external /dev/ttys ({{label}}) must remain EPERM-blocked, got {{detail}}'
 
 # 2. Self-bind + self-connect using SIKEMUX_SANDBOX_LOOPBACK_PORTS must succeed.
 raw_ports = os.environ.get('SIKEMUX_SANDBOX_LOOPBACK_PORTS', '')
@@ -3757,7 +3772,8 @@ print('PTY_AND_SELF_LOOPBACK_PASS', flush=True)
         }
         let _ = stop_run(&core, &exec_id).await;
 
-        // 4. ExternalChatTaint must never receive SIKEMUX_SANDBOX_LOOPBACK_PORTS.
+        // 4. ExternalChatTaint must never receive SIKEMUX_SANDBOX_LOOPBACK_PORTS, must not be
+        //    allowed to allocate PTYs, and must still get EPERM on external `/dev/ttys*` reads/writes.
         let ext_agent = "agent-sandbox-ext-no-self-ports";
         core.space().taint().mark_external_chat(
             ext_agent,
@@ -3776,11 +3792,41 @@ print('PTY_AND_SELF_LOOPBACK_PASS', flush=True)
         let ext_probe = project_dir.path().join("ext_no_self_ports.py");
         std::fs::write(
             &ext_probe,
-            "\
-import os
-assert 'SIKEMUX_SANDBOX_LOOPBACK_PORTS' not in os.environ, f\"ExternalChatTaint leaked env: {os.environ.get('SIKEMUX_SANDBOX_LOOPBACK_PORTS')!r}\"
+            format!(
+                "\
+import errno, os
+assert 'SIKEMUX_SANDBOX_LOOPBACK_PORTS' not in os.environ, f'ExternalChatTaint leaked env: {{os.environ.get(\"SIKEMUX_SANDBOX_LOOPBACK_PORTS\")!r}}'
+for op_label, fn in [
+    ('os.openpty', lambda: os.openpty()),
+    ('open(/dev/ptmx)', lambda: os.open('/dev/ptmx', os.O_RDWR)),
+]:
+    pty_blocked = False
+    detail = None
+    try:
+        res = fn()
+        if isinstance(res, tuple):
+            os.close(res[0])
+            os.close(res[1])
+        else:
+            os.close(res)
+    except OSError as e:
+        detail = repr(e)
+        pty_blocked = (e.errno == errno.EPERM)
+    assert pty_blocked, f'ExternalChatTaint {{op_label}} must fail with EPERM, got {{detail}}'
+for label, flags in [
+    ('O_RDONLY', os.O_RDONLY | os.O_NOCTTY),
+    ('O_RDWR', os.O_RDWR | os.O_NOCTTY),
+]:
+    blocked = False
+    try:
+        fd = os.open({external_tty:?}, flags)
+        os.close(fd)
+    except OSError as e:
+        blocked = (e.errno == errno.EPERM)
+    assert blocked, f'ExternalChatTaint external /dev/ttys ({{label}}) must fail with EPERM'
 print('EXT_NO_SELF_PORTS_OK', flush=True)
-",
+"
+            ),
         )
         .unwrap();
         let ext_start = process_start(

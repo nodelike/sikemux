@@ -69,6 +69,10 @@ pub struct SandboxPolicy {
     pub deny_write_paths: Vec<PathBuf>,
     pub deny_unix_sockets: Vec<PathBuf>,
     pub deny_mach_services: Vec<String>,
+    /// When true in `WorkspaceWrite` mode, allows allocating in-sandbox PTYs scoped by the OS
+    /// kernel (`com.apple.sandbox.pty` on macOS) while keeping external `/dev/ttys*` blocked.
+    #[serde(default)]
+    pub allow_scoped_pty: bool,
     /// When true, refusing to run unsandboxed if the host OS lacks a usable containment backend.
     pub require_enforced: bool,
 }
@@ -88,6 +92,7 @@ impl SandboxPolicy {
             deny_write_paths: Vec::new(),
             deny_unix_sockets: Vec::new(),
             deny_mach_services: Vec::new(),
+            allow_scoped_pty: false,
             require_enforced: false,
         }
     }
@@ -134,12 +139,18 @@ impl SandboxPolicy {
             extra_readable_roots: Vec::new(),
             isolated_readable_parents: Vec::new(),
             runtime_readonly_dirs: Vec::new(),
+            allow_scoped_pty: false,
             require_enforced: false,
         }
     }
 
     pub fn with_network(mut self, network: NetworkPolicy) -> Self {
         self.network = network;
+        self
+    }
+
+    pub fn with_allow_scoped_pty(mut self, allow_scoped_pty: bool) -> Self {
+        self.allow_scoped_pty = allow_scoped_pty;
         self
     }
 

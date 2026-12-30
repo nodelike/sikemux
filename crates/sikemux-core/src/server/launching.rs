@@ -1509,8 +1509,7 @@ pub(crate) const SANDBOX_LOOPBACK_PORTS_ENV: &str = "SIKEMUX_SANDBOX_LOOPBACK_PO
 const SANDBOX_SELF_LOOPBACK_FIRST: u16 = 31_000;
 const SANDBOX_SELF_LOOPBACK_LAST: u16 = 39_999;
 const SANDBOX_SELF_LOOPBACK_COUNT: usize = 4;
-static NEXT_SANDBOX_SELF_PORT_OFFSET: std::sync::atomic::AtomicU16 =
-    std::sync::atomic::AtomicU16::new(0);
+static NEXT_SANDBOX_SELF_PORT_OFFSET: std::sync::Mutex<u16> = std::sync::Mutex::new(0);
 
 #[derive(Default)]
 struct ContainmentPlan {
@@ -1725,7 +1724,9 @@ async fn prepare_containment(
     if let Some(writable_leaf) = shots_home_grant {
         policy = policy.with_extra_writable_root(writable_leaf);
     }
+    let allow_scoped_pty = allow_scoped_pty_for_containment(mode, &taint);
     policy = policy
+        .with_allow_scoped_pty(allow_scoped_pty)
         .with_network(network)
         .with_require_enforced(org_policy.enforce_fail_closed)
         .with_isolated_readable_parent(super::memory::mirror::mirrors_root());
@@ -2034,22 +2035,29 @@ fn workspace_loopback_ports_with_own_ports(
     }
 }
 
-fn allocate_unused_self_loopback_ports(
+fn allow_scoped_pty_for_containment(
+    mode: sikemux_sandbox::SandboxMode,
+    taint: &super::space::taint::TaintState,
+) -> bool {
+    mode == sikemux_sandbox::SandboxMode::WorkspaceWrite && taint.external_chat.is_none()
+}
+
+fn allocate_unused_self_loopback_ports_from(
+    start_offset: u16,
     core_ports: &std::collections::HashSet<u16>,
     listening_ports: &std::collections::HashSet<u16>,
     count: usize,
-) -> Vec<u16> {
-    let span = (SANDBOX_SELF_LOOPBACK_LAST - SANDBOX_SELF_LOOPBACK_FIRST + 1) as usize;
-    let start_offset = (NEXT_SANDBOX_SELF_PORT_OFFSET
-        .fetch_add(count as u16, std::sync::atomic::Ordering::Relaxed)
-        as usize)
-        % span;
+) -> (Vec<u16>, u16) {
+    let span = usize::from(SANDBOX_SELF_LOOPBACK_LAST - SANDBOX_SELF_LOOPBACK_FIRST + 1);
+    let start = usize::from(start_offset) % span;
     let mut picked = Vec::with_capacity(count);
+    let mut next_offset = start;
     for step in 0..span {
         if picked.len() >= count {
             break;
         }
-        let port = SANDBOX_SELF_LOOPBACK_FIRST + ((start_offset + step) % span) as u16;
+        let offset = (start + step) % span;
+        let port = SANDBOX_SELF_LOOPBACK_FIRST + offset as u16;
         if core_ports.contains(&port) || listening_ports.contains(&port) {
             continue;
         }
@@ -2060,7 +2068,22 @@ fn allocate_unused_self_loopback_ports(
             continue;
         }
         picked.push(port);
+        next_offset = (offset + 1) % span;
     }
+    (picked, next_offset as u16)
+}
+
+fn allocate_unused_self_loopback_ports(
+    core_ports: &std::collections::HashSet<u16>,
+    listening_ports: &std::collections::HashSet<u16>,
+    count: usize,
+) -> Vec<u16> {
+    let mut cursor = NEXT_SANDBOX_SELF_PORT_OFFSET
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (picked, next_offset) =
+        allocate_unused_self_loopback_ports_from(*cursor, core_ports, listening_ports, count);
+    *cursor = next_offset;
     picked
 }
 
@@ -2378,33 +2401,119 @@ mod workspace_loopback_tests {
             );
         }
 
-        // Passing those exact ports in `core_ports` forces the allocator to skip them.
-        let core_set: std::collections::HashSet<u16> =
-            ports.self_bindable.iter().copied().collect();
-        let next = allocate_unused_self_loopback_ports(
-            &core_set,
-            &std::collections::HashSet::new(),
+        // Re-running from the exact starting offset with the first candidate port in `core_ports`
+        // forces the allocator to visit and skip it, advancing `next_offset` past the last pick.
+        let empty = std::collections::HashSet::new();
+        let (baseline, baseline_next) = allocate_unused_self_loopback_ports_from(
+            0,
+            &empty,
+            &empty,
             SANDBOX_SELF_LOOPBACK_COUNT,
         );
-        assert_eq!(next.len(), SANDBOX_SELF_LOOPBACK_COUNT);
+        assert_eq!(baseline.len(), SANDBOX_SELF_LOOPBACK_COUNT);
+        let first_offset = baseline[0] - SANDBOX_SELF_LOOPBACK_FIRST;
+        let span = SANDBOX_SELF_LOOPBACK_LAST - SANDBOX_SELF_LOOPBACK_FIRST + 1;
+
+        let core_set = std::collections::HashSet::from([baseline[0]]);
+        let (after_core, next_after_core) = allocate_unused_self_loopback_ports_from(
+            first_offset,
+            &core_set,
+            &empty,
+            SANDBOX_SELF_LOOPBACK_COUNT,
+        );
+        assert_eq!(after_core.len(), SANDBOX_SELF_LOOPBACK_COUNT);
         assert!(
-            next.iter().all(|port| !core_set.contains(port)),
-            "allocated ports must never overlap core_ports"
+            !after_core.contains(&baseline[0]),
+            "core_ports candidate {} must be skipped: {after_core:?}",
+            baseline[0]
+        );
+        let expected_after_core_next =
+            (*after_core.last().unwrap() - SANDBOX_SELF_LOOPBACK_FIRST + 1) % span;
+        assert_eq!(next_after_core, expected_after_core_next);
+        assert_ne!(
+            next_after_core, baseline_next,
+            "cursor must advance past skipped port instead of fixed step"
         );
 
-        // Live bound listener on a candidate port must also be skipped.
-        let bound = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, next[0])).unwrap();
+        // Live bound listener at the exact starting offset must also be visited and skipped.
+        let bound = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, baseline[0]))
+            .unwrap_or_else(|_| {
+                std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, after_core[0]))
+                    .expect("bind candidate port in 31k self-loopback range")
+            });
         let bound_port = bound.local_addr().unwrap().port();
-        let after_bind = allocate_unused_self_loopback_ports(
-            &std::collections::HashSet::new(),
-            &std::collections::HashSet::new(),
+        let bound_offset = bound_port - SANDBOX_SELF_LOOPBACK_FIRST;
+        let (after_bind, next_after_bind) = allocate_unused_self_loopback_ports_from(
+            bound_offset,
+            &empty,
+            &empty,
             SANDBOX_SELF_LOOPBACK_COUNT,
         );
+        assert_eq!(after_bind.len(), SANDBOX_SELF_LOOPBACK_COUNT);
         assert!(
             !after_bind.contains(&bound_port),
-            "bound port {bound_port} must never be allocated"
+            "bound port {bound_port} must be visited and skipped: {after_bind:?}"
+        );
+        let expected_after_bind_next =
+            (*after_bind.last().unwrap() - SANDBOX_SELF_LOOPBACK_FIRST + 1) % span;
+        assert_eq!(next_after_bind, expected_after_bind_next);
+
+        // Sequential global allocator calls must advance past skipped ports with zero overlap.
+        let first_batch =
+            allocate_unused_self_loopback_ports(&empty, &empty, SANDBOX_SELF_LOOPBACK_COUNT);
+        let second_batch =
+            allocate_unused_self_loopback_ports(&empty, &empty, SANDBOX_SELF_LOOPBACK_COUNT);
+        assert_eq!(first_batch.len(), SANDBOX_SELF_LOOPBACK_COUNT);
+        assert_eq!(second_batch.len(), SANDBOX_SELF_LOOPBACK_COUNT);
+        assert!(
+            first_batch.iter().all(|port| !second_batch.contains(port)),
+            "sequential self-loopback allocations must be disjoint: {first_batch:?} vs {second_batch:?}"
         );
         drop(bound);
+    }
+
+    #[test]
+    fn scoped_pty_containment_only_enabled_for_non_external_chat_workspace_write() {
+        let clean = super::super::space::taint::TaintState::default();
+        let private = super::super::space::taint::TaintState {
+            read_private: true,
+            ..Default::default()
+        };
+        let ext_chat = super::super::space::taint::TaintState {
+            external_chat: Some(super::super::space::taint::ExternalChatTaint {
+                scope: super::super::space::taint::ExternalTaintScope::SameOrg,
+                org_id: "org-test".into(),
+                project_scope: "/workspace".into(),
+                bound_folder: "/workspace".into(),
+                thread_id: "thread-1".into(),
+                peer_member: "peer@example".into(),
+                marked_at: 1,
+                permanent: true,
+                trust_level: None,
+            }),
+            ..Default::default()
+        };
+
+        assert!(allow_scoped_pty_for_containment(
+            sikemux_sandbox::SandboxMode::WorkspaceWrite,
+            &clean
+        ));
+        assert!(allow_scoped_pty_for_containment(
+            sikemux_sandbox::SandboxMode::WorkspaceWrite,
+            &private
+        ));
+        assert!(!allow_scoped_pty_for_containment(
+            sikemux_sandbox::SandboxMode::WorkspaceWrite,
+            &ext_chat
+        ));
+        assert!(!allow_scoped_pty_for_containment(
+            sikemux_sandbox::SandboxMode::ReadOnly,
+            &clean
+        ));
+        assert!(!allow_scoped_pty_for_containment(
+            sikemux_sandbox::SandboxMode::Off,
+            &clean
+        ));
     }
 }
 
