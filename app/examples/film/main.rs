@@ -106,7 +106,8 @@
 //!                               NAME reports the request TITLE the person sent them as research,
 //!                               build, declined or done, as their task TASK or `-` for none
 //!   wait S / mark KIND / still NAME / end [HOLD]
-//!   snap NAME                   saves the window alone as drawn, without the stage or cursor
+//!   snap NAME [1x]              saves the window alone as drawn, without the stage or cursor;
+//!                               1x also saves NAME-1x, as a display that is not Retina shows it
 //!   opens NAME KEY S            presses KEY to open a chat and watches its composer for S real
 //!                               seconds: says when it is first drawn and saves each look it has
 //!                               as NAME and the milliseconds it took, failing if its placeholder,
