@@ -236,7 +236,9 @@ final class NotchStore {
         let draftsChanged = openIds != Set(drafts.keys)
         let voiceCallChanged = view.voiceCall != voiceCall
         if entriesChanged || callsChanged || rollupsChanged || draftsChanged || voiceCallChanged {
-            withAnimation(Motion.open) {
+            let moves = callsChanged || rollupsChanged || entryCountChanged
+                || !Self.standAlike(nextEntries, entries) || !Self.standAlike(view.voiceCall, voiceCall)
+            withAnimation(moves ? Motion.open : nil) {
                 if entriesChanged { entries = nextEntries }
                 if closedFacesChanged { closedFaces = nextClosedFaces }
                 if entryCountChanged { entryCount = nextEntryCount }
@@ -263,6 +265,20 @@ final class NotchStore {
         if let peek = Self.peek(items: view.inbox.items, before: before, entries: entries, calls: calls, waited: waited) {
             onPeek?(peek)
         }
+    }
+
+    /// Whether the rows stand where they did, so an update to their words needs no spring.
+    static func standAlike(_ next: [Entry], _ shown: [Entry]) -> Bool {
+        next.count == shown.count && zip(next, shown).allSatisfy { $0.standsLike($1) }
+    }
+
+    /// Whether the voice call's card keeps its lines, so new captions land without a spring.
+    private static func standAlike(_ next: VoiceCallSnapshot?, _ shown: VoiceCallSnapshot?) -> Bool {
+        guard let next, let shown else { return next == nil && shown == nil }
+        return next.sessionId == shown.sessionId && next.phase == shown.phase && next.muted == shown.muted
+            && (next.statusText == nil) == (shown.statusText == nil)
+            && (next.captionPrev == nil) == (shown.captionPrev == nil)
+            && (next.captionNow == nil) == (shown.captionNow == nil)
     }
 
     private static func computeClosedFaces(_ entries: [Entry]) -> [ClosedFace] {
@@ -329,7 +345,8 @@ final class NotchStore {
         let entryCountChanged = nextEntryCount != entryCount
         let rollupsChanged = nextRollups != rollups
         guard entriesChanged || rollupsChanged else { return }
-        withAnimation(Motion.open) {
+        let moves = rollupsChanged || !Self.standAlike(nextEntries, entries)
+        withAnimation(moves ? Motion.open : nil) {
             if entriesChanged { entries = nextEntries }
             if closedFacesChanged { closedFaces = nextClosedFaces }
             if entryCountChanged { entryCount = nextEntryCount }

@@ -40,9 +40,7 @@ final class CoreLink {
     private var closed = false
     private var lastViewPayload: Data?
     private var lastDecodedView: DeviceView?
-    private let pendingViewLock = NSLock()
-    private var pendingView: DeviceView?
-    private var viewFlushScheduled = false
+    private lazy var views = ViewThrottle { [weak self] view in self?.onEvent?(.deviceView(view: view)) }
 
     init(socket: String) {
         socketPath = socket
@@ -207,34 +205,15 @@ final class CoreLink {
             guard let event = message.event else { return }
             if case .deviceView(let view) = event {
                 lastViewPayload = payload
-                if let last = lastDecodedView, DeviceView.sameNotchContent(view, last) { return }
+                let last = lastDecodedView
+                if let last, DeviceView.sameNotchContent(view, last) { return }
                 lastDecodedView = view
-                enqueueView(view)
+                views.send(view, now: last.map { view.isUrgent(after: $0) } ?? true)
             } else {
                 DispatchQueue.main.async { self.onEvent?(event) }
             }
         default:
             break
-        }
-    }
-
-    /// Keeps only the newest snapshot until the main queue catches up, so burst
-    /// updates from streaming agents or wake do not replay stale views back-to-back.
-    private func enqueueView(_ view: DeviceView) {
-        pendingViewLock.lock()
-        pendingView = view
-        let shouldSchedule = !viewFlushScheduled
-        if shouldSchedule { viewFlushScheduled = true }
-        pendingViewLock.unlock()
-        guard shouldSchedule else { return }
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.pendingViewLock.lock()
-            let latest = self.pendingView
-            self.pendingView = nil
-            self.viewFlushScheduled = false
-            self.pendingViewLock.unlock()
-            if let latest { self.onEvent?(.deviceView(view: latest)) }
         }
     }
 
@@ -245,9 +224,7 @@ final class CoreLink {
         lastDecodedView = nil
         buffer.removeAll()
         readOffset = 0
-        pendingViewLock.lock()
-        pendingView = nil
-        pendingViewLock.unlock()
+        views.drop()
         source?.cancel()
         source = nil
         if fd >= 0 {
@@ -262,6 +239,64 @@ final class CoreLink {
 
     private static func log(_ message: String) {
         FileHandle.standardError.write(Data("sikemux-notch: \(message)\n".utf8))
+    }
+}
+
+/// Hands the newest view to the main queue, at most one each `interval` while agents stream, so
+/// a burst never replays stale views back to back. A view sent `now` skips the wait.
+final class ViewThrottle: @unchecked Sendable {
+    private enum Flush { case none, later, now }
+
+    private let interval: TimeInterval
+    private let deliver: (DeviceView) -> Void
+    private let lock = NSLock()
+    private var pending: DeviceView?
+    private var flush = Flush.none
+    private var later: DispatchWorkItem?
+    private var lastDelivered: DispatchTime?
+
+    init(interval: TimeInterval = 0.175, deliver: @escaping (DeviceView) -> Void) {
+        self.interval = interval
+        self.deliver = deliver
+    }
+
+    func send(_ view: DeviceView, now urgent: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        pending = view
+        let due = lastDelivered.map { $0 + interval } ?? .now()
+        if urgent || due <= .now() {
+            guard flush != .now else { return }
+            later?.cancel()
+            later = nil
+            flush = .now
+            DispatchQueue.main.async { [weak self] in self?.deliverPending() }
+        } else if flush == .none {
+            let work = DispatchWorkItem { [weak self] in self?.deliverPending() }
+            later = work
+            flush = .later
+            DispatchQueue.main.asyncAfter(deadline: due, execute: work)
+        }
+    }
+
+    func drop() {
+        lock.lock()
+        pending = nil
+        lock.unlock()
+    }
+
+    private func deliverPending() {
+        lock.lock()
+        let latest = pending
+        pending = nil
+        later = nil
+        flush = .none
+        lock.unlock()
+        guard let latest else { return }
+        deliver(latest)
+        lock.lock()
+        lastDelivered = .now()
+        lock.unlock()
     }
 }
 

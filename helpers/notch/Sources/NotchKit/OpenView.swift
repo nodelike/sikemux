@@ -115,6 +115,11 @@ struct AgentList: View {
         return max(Self.rows, island.canvas.height - island.geometry.height - Self.chrome)
     }
 
+    /// The rows whose marks fly between here and the closed island, or the peek it opened from.
+    private var flying: Set<String> {
+        Set(store.closedFaces.map(\.id) + [island.peeked].compactMap { $0 })
+    }
+
     private static let rows: CGFloat = 330
     /// The island's header, its padding and its shadow, above and below the list.
     private static let chrome: CGFloat = 110
@@ -144,6 +149,7 @@ struct AgentList: View {
                 .onAppear { island.listScrolls = false }
             }
         } else {
+            let flying = flying
             ScrollViewReader { scroller in
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 0) {
@@ -151,11 +157,16 @@ struct AgentList: View {
                     if let busy = store.busy {
                         BusyRow(store: store, busy: busy)
                     }
-                    ForEach(store.entries) { entry in
-                        if entry.mark == .needs, entry.ask != nil {
-                            AskCard(store: store, island: island, entry: entry, marks: marks)
-                        } else {
-                            EntryRow(store: store, entry: entry, marks: marks)
+                    ListRuler(store: store, island: island).overlay(alignment: .top) {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(store.entries) { entry in
+                                let marks = flying.contains(entry.id) ? marks : nil
+                                if entry.showsAsk {
+                                    AskCard(store: store, island: island, entry: entry, marks: marks)
+                                } else {
+                                    EntryRow(store: store, entry: entry, marks: marks)
+                                }
+                            }
                         }
                     }
                 }
@@ -174,10 +185,27 @@ struct AgentList: View {
     }
 }
 
+/// The list's true height. A lazy stack guesses its own from the first rows, wrong once a taller card is among them.
+private struct ListRuler: View {
+    let store: NotchStore
+    let island: IslandModel
+
+    var body: some View {
+        let asks = store.entries.filter(\.showsAsk)
+        VStack(spacing: 0) {
+            Color.clear.frame(height: CGFloat(store.entries.count - asks.count) * EntryRow.height)
+            ForEach(asks) { AskCard(store: store, island: island, entry: $0, marks: nil) }
+        }
+        .hidden()
+    }
+}
+
 struct EntryRow: View {
+    static let height: CGFloat = 36
+
     let store: NotchStore
     let entry: Entry
-    let marks: Namespace.ID
+    let marks: Namespace.ID?
     @State private var hovering = false
 
     var body: some View {
@@ -186,11 +214,17 @@ struct EntryRow: View {
         } label: {
             RowLine(entry: entry, marks: marks)
                 .padding(.horizontal, 12)
-                .frame(height: 36)
+                .frame(height: Self.height)
                 .background(alignment: .topLeading) {
-                    TreePath(depth: entry.depth, lines: entry.lines, open: entry.open).stroke(Theme.treeSpine, lineWidth: 1)
+                    if entry.depth > 0 || !entry.lines.isEmpty || entry.open {
+                        TreePath(depth: entry.depth, lines: entry.lines, open: entry.open)
+                            .stroke(Theme.treeSpine, lineWidth: 1)
+                            .transition(.identity)
+                    }
                 }
-                .background(RoundedRectangle(cornerRadius: 12).fill(hovering ? Theme.hover : .clear))
+                .background {
+                    if hovering { RoundedRectangle(cornerRadius: 12).fill(Theme.hover).transition(.identity) }
+                }
                 .modifier(CalledWave(calledAt: entry.calledAt))
                 .contentShape(RoundedRectangle(cornerRadius: 12))
         }
@@ -274,19 +308,19 @@ struct CalledWave: ViewModifier {
 /// Laid out as the app's tab rail row: mark, task with how long ago, project, then the name, counts and state together at the end.
 struct RowLine: View {
     let entry: Entry
-    let marks: Namespace.ID
+    /// Set on the rows whose marks fly to and from the closed island.
+    let marks: Namespace.ID?
 
     var body: some View {
         HStack(spacing: 10) {
             Group {
-                if entry.isChief {
-                    IconView(icon: Icons.brand, size: 15).foregroundStyle(Theme.accent).frame(width: 20, height: 20)
+                if let marks {
+                    look.matchedGeometryEffect(id: entry.id, in: marks).transition(.identity)
                 } else {
-                    AgentLook(entry: entry, size: 20)
+                    look.transition(.identity)
                 }
             }
-            .opacity(entry.reachable ? 1 : 0.55)
-            .matchedGeometryEffect(id: entry.id, in: marks)
+            .geometryGroup()
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 if entry.isChief {
                     Text("@Chief").font(Theme.ui(13, .medium)).foregroundStyle(Theme.ink).lineLimit(1).fixedSize()
@@ -329,6 +363,17 @@ struct RowLine: View {
         }
         .padding(.leading, CGFloat(entry.depth) * TreePath.indent)
         .help(entry.host.map { entry.reachable ? "Runs on \($0)" : "Runs on \($0), out of reach" } ?? "")
+    }
+
+    private var look: some View {
+        Group {
+            if entry.isChief {
+                IconView(icon: Icons.brand, size: 15).foregroundStyle(Theme.accent).frame(width: 20, height: 20)
+            } else {
+                AgentLook(entry: entry, size: 20)
+            }
+        }
+        .opacity(entry.reachable ? 1 : 0.55)
     }
 }
 
@@ -378,7 +423,7 @@ struct AskCard: View {
     let store: NotchStore
     let island: IslandModel
     let entry: Entry
-    let marks: Namespace.ID
+    let marks: Namespace.ID?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
