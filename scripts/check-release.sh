@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-bash -n scripts/release-shape.sh scripts/build-mac.sh scripts/release.sh scripts/stamp-nightly.sh scripts/sign-helper.sh scripts/sign-mac.sh scripts/mac-entitlements.sh scripts/verify-release.sh scripts/publish-release.sh scripts/publish-windows.sh scripts/ship-release.sh scripts/ship-gate.sh scripts/sign-host.sh scripts/icons.sh scripts/check-release.sh scripts/check-rust.sh scripts/sentry-release.sh scripts/keep-linux-symbols.sh scripts/is-runner-shortage.sh scripts/inspect-ci-run.sh scripts/dispatch-mac-release.sh scripts/probe-mac-runner.sh scripts/prune-rust-caches.sh scripts/report-binary-sizes.sh
+bash -n scripts/release-shape.sh scripts/build-mac.sh scripts/release.sh scripts/stamp-nightly.sh scripts/sign-helper.sh scripts/sign-mac.sh scripts/mac-entitlements.sh scripts/verify-release.sh scripts/publish-release.sh scripts/publish-windows.sh scripts/ship-release.sh scripts/ship-gate.sh scripts/sign-host.sh scripts/icons.sh scripts/check-release.sh scripts/check-rust.sh scripts/sentry-release.sh scripts/keep-linux-symbols.sh scripts/is-runner-shortage.sh scripts/inspect-ci-run.sh scripts/check-orchestrator-macos.sh scripts/dispatch-mac-release.sh scripts/probe-mac-runner.sh scripts/prune-rust-caches.sh scripts/report-binary-sizes.sh
 bash -n packaging/arch/PKGBUILD packaging/arch/prepare.sh packaging/arch/build-release.sh packaging/homebrew/push-cask.sh
 node --check scripts/verify-updater-signature.mjs
 node --check scripts/app-metadata.mjs
@@ -73,6 +73,17 @@ for (const half of ["core-unit-tests", "other-tests"]) {
   if (!ciWorkflow.includes(`run: scripts/check-rust.sh ${half}\n`)) fail(`CI does not run the ${half} half of the Rust tests`);
 }
 if (!ciWorkflow.includes("run: pnpm check:helpers\n")) fail("CI does not build the helpers pnpm check builds");
+if (ciWorkflow.includes("RELEASE_ORCHESTRATOR_TOKEN")) {
+  for (const needle of [
+    "github.repository == 'nodelike/sikemux'",
+    "github.ref == 'refs/heads/main'",
+    "(github.event_name == 'push' || github.event_name == 'workflow_dispatch')",
+  ]) {
+    if ((ciWorkflow.split(needle).length - 1) < 2) {
+      fail(`CI orchestrator macOS routing must gate both probe and dispatch steps with ${needle}`);
+    }
+  }
+}
 for (const crate of ["sikemux-app", "sikemux-gpui", ...fs.readdirSync("app/crates")]) {
   if (!hakari.includes(`"${crate}"`)) fail(`.config/hakari.toml lets workspace-hack traverse ${crate}, which would bring GPUI's dependencies into the core's builds`);
 }

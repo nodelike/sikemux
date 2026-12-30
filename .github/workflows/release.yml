@@ -198,6 +198,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          MAC_ROUTE: ${{ needs.plan.outputs.mac_route }}
+          RELEASE_ORCHESTRATOR_TOKEN: ${{ secrets.RELEASE_ORCHESTRATOR_TOKEN }}
           CI_CONCLUSION: ${{ steps.wait.outputs.conclusion }}
           CI_RUN_ID: ${{ steps.wait.outputs.run_id }}
           CI_RUN_ATTEMPT: ${{ steps.wait.outputs.run_attempt }}
@@ -241,6 +243,26 @@ jobs:
                 esac
               done < <(scripts/inspect-ci-run.sh "$CI_RUN_ID" "$CI_RUN_ATTEMPT" 2>/dev/null || true)
               msg="CI run $CI_RUN_ID (attempt $CI_RUN_ATTEMPT) ended $CI_CONCLUSION only from unacquired runners (linux_passed=$linux_passed, macos_passed=$macos_passed, need_gpui=$need_gpui, need_helpers=$need_helpers, need_simulator=$need_simulator)"
+              echo "$msg"
+              echo "$msg" >>"$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
+          if [[ "$MAC_ROUTE" == "orchestrator" && "$macos_passed" != "true" && ("$GITHUB_EVENT_NAME" == "push" || "$runner_shortage" == "true") ]]; then
+            matched_runs=""
+            while IFS='=' read -r key val; do
+              case "$key" in
+                macos_passed) macos_passed="$val" ;;
+                need_gpui) need_gpui="$val" ;;
+                need_backdrop) need_backdrop="$val" ;;
+                need_helpers) need_helpers="$val" ;;
+                need_simulator) need_simulator="$val" ;;
+                matched_runs) matched_runs="$val" ;;
+              esac
+            done < <(GH_TOKEN="$RELEASE_ORCHESTRATOR_TOKEN" scripts/check-orchestrator-macos.sh \
+              "$RELEASE_SHA" "$need_gpui" "$need_backdrop" "$need_helpers" "$need_simulator" 2>/dev/null || true)
+            if [[ -n "$matched_runs" ]]; then
+              msg="Recognized green sikemux/sikemux-release Checks macOS for $RELEASE_SHA ($matched_runs) -> macos_passed=$macos_passed, need_gpui=$need_gpui, need_backdrop=$need_backdrop, need_helpers=$need_helpers, need_simulator=$need_simulator"
               echo "$msg"
               echo "$msg" >>"$GITHUB_STEP_SUMMARY"
             fi
@@ -323,15 +345,15 @@ jobs:
       ref: ${{ inputs.sha || github.sha }}
       skip_macos: ${{ needs.plan.outputs.mac_route == 'orchestrator' }}
 
-  # Runs after mac-orchestrate so sikemux-mac-host finishes building without slot contention
-  # and immediately reuses its warm target/ and local sccache for macOS checks.
+  # Dispatches remaining macOS checks immediately once pushed-checks resolves (in parallel
+  # with mac-orchestrate). Reuses sikemux-mac-host if idle or routes straight to Blacksmith
+  # if own Mac is busy building the release.
   mac-checks:
     name: macOS checks (sikemux-release)
-    needs: [plan, pushed-checks, mac-orchestrate]
+    needs: [plan, pushed-checks]
     if: >-
       ${{ !cancelled() && needs.plan.result == 'success' &&
       needs.plan.outputs.mac_route == 'orchestrator' &&
-      needs.mac-orchestrate.result == 'success' &&
       (github.event_name == 'push' || needs.pushed-checks.outputs.runner_shortage == 'true') &&
       needs.pushed-checks.outputs.passed != 'true' &&
       needs.pushed-checks.outputs.promotion_fast != 'true' &&
@@ -344,6 +366,7 @@ jobs:
       - name: Checkout orchestrator helper
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          sparse-checkout: scripts
           persist-credentials: false
 
       - name: Run macOS checks on sikemux/sikemux-release

@@ -76,9 +76,22 @@ else
   PLAN_ASSET_NAME=""
 fi
 
-CORRELATION_ID="${KIND}-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-$(date -u +%s)-$RANDOM"
+if [[ "$KIND" == "checks" ]]; then
+  CORRELATION_ID="checks-${SOURCE_SHA}-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-$(date -u +%s)-$RANDOM"
+else
+  CORRELATION_ID="${KIND}-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-$(date -u +%s)-$RANDOM"
+fi
 HANDOFF_TAG="handoff-${CORRELATION_ID}"
 HANDOFF_RELEASE_ID=""
+ACTIVE_RUN_ID=""
+
+cancel_active_run() {
+  if [[ -n "$ACTIVE_RUN_ID" ]]; then
+    echo "::warning::Interrupted while waiting on $ORCHESTRATOR_REPO run $ACTIVE_RUN_ID; cancelling remote run" >&2
+    gh run cancel "$ACTIVE_RUN_ID" -R "$ORCHESTRATOR_REPO" >/dev/null 2>&1 || true
+    ACTIVE_RUN_ID=""
+  fi
+}
 
 cleanup() {
   if [[ -n "$HANDOFF_RELEASE_ID" ]]; then
@@ -86,6 +99,8 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
+trap 'cancel_active_run; exit 130' INT
+trap 'cancel_active_run; exit 143' TERM
 
 if [[ -n "$PLAN_ASSET_NAME" ]]; then
   echo "Creating ephemeral draft handoff release $HANDOFF_TAG on $ORCHESTRATOR_REPO"
@@ -166,6 +181,7 @@ dispatch_and_wait() {
     return 1
   fi
   PREV_RUN_ID="$run_id"
+  ACTIVE_RUN_ID="$run_id"
   echo "Tracking orchestrator run $run_id: $run_url"
   if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
     echo "- Orchestrator run ($mode): [$ORCHESTRATOR_REPO #$run_id]($run_url)" >>"$GITHUB_STEP_SUMMARY"
@@ -179,6 +195,7 @@ dispatch_and_wait() {
     IFS='|' read -r run_status run_conclusion <<<"$state_row"
 
     if [[ "$run_status" == "completed" ]]; then
+      ACTIVE_RUN_ID=""
       echo "Orchestrator run $run_id finished: conclusion=$run_conclusion ($run_url)"
       gh api "repos/$ORCHESTRATOR_REPO/actions/runs/$run_id/jobs?per_page=50" \
         --jq '.jobs[] | "  - \(.name): \(.status) / \(.conclusion // "running") (runner: \(.runner_name // "none"))"' || true
@@ -245,6 +262,7 @@ dispatch_and_wait() {
         elif (( now - host_queued_since >= HOST_QUEUE_TIMEOUT_SECONDS )); then
           echo "::warning::Job '$queued_host_job' stayed queued on sikemux-mac-host for ${HOST_QUEUE_TIMEOUT_SECONDS}s; cancelling run $run_id and failing over to $CLOUD_RUNNER"
           gh run cancel "$run_id" -R "$ORCHESTRATOR_REPO" || true
+          ACTIVE_RUN_ID=""
           return 42
         fi
       else
