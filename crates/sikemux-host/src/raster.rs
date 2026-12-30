@@ -7,7 +7,22 @@ use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 
 const MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DIMENSION: u32 = 16_384;
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+fn checked_rgba_len(width: u32, height: u32) -> Option<(usize, usize)> {
+    if width == 0 || height == 0 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+        return None;
+    }
+    let pixel_count = usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)?;
+    let expected_rgba = pixel_count.checked_mul(4)?;
+    if expected_rgba > MAX_DECODED_BYTES {
+        return None;
+    }
+    Some((pixel_count, expected_rgba))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -61,6 +76,8 @@ pub fn decode_png(bytes: &[u8]) -> Option<Raster> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
+    let (header_w, header_h) = reader.info().size();
+    checked_rgba_len(header_w, header_h)?;
     let buf_size = reader.output_buffer_size()?;
     if buf_size == 0 || buf_size > MAX_DECODED_BYTES {
         return None;
@@ -69,13 +86,7 @@ pub fn decode_png(bytes: &[u8]) -> Option<Raster> {
     let info = reader.next_frame(&mut buf).ok()?;
     let width = info.width;
     let height = info.height;
-    let pixel_count = usize::try_from(width)
-        .ok()?
-        .checked_mul(usize::try_from(height).ok()?)?;
-    let expected_rgba = pixel_count.checked_mul(4)?;
-    if pixel_count == 0 || expected_rgba > MAX_DECODED_BYTES {
-        return None;
-    }
+    let (pixel_count, expected_rgba) = checked_rgba_len(width, height)?;
     let raw = buf.get(..info.buffer_size())?;
     let rgba = match info.color_type {
         png::ColorType::Rgba => {
@@ -124,77 +135,21 @@ pub fn decode_png(bytes: &[u8]) -> Option<Raster> {
 }
 
 pub fn decode_jpeg(bytes: &[u8]) -> Option<Raster> {
-    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
     let mut decoder = zune_jpeg::JpegDecoder::new_with_options(Cursor::new(bytes), options);
     decoder.decode_headers().ok()?;
     let info = decoder.info()?;
     let width = u32::from(info.width);
     let height = u32::from(info.height);
-    let pixel_count = usize::try_from(width)
-        .ok()?
-        .checked_mul(usize::try_from(height).ok()?)?;
-    let expected_rgba = pixel_count.checked_mul(4)?;
-    if pixel_count == 0 || expected_rgba > MAX_DECODED_BYTES {
+    let (pixel_count, expected_rgba) = checked_rgba_len(width, height)?;
+    let decoded = decoder.decode().ok()?;
+    if decoded.len() != pixel_count.checked_mul(3)? {
         return None;
     }
-    let decoded = decoder.decode().ok()?;
-    let colorspace = decoder.output_colorspace()?;
-    let rgba = match colorspace {
-        ColorSpace::RGBA => {
-            if decoded.len() != expected_rgba {
-                return None;
-            }
-            decoded
-        }
-        ColorSpace::RGB => {
-            if decoded.len() != pixel_count.checked_mul(3)? {
-                return None;
-            }
-            let mut out = Vec::with_capacity(expected_rgba);
-            for &[r, g, b] in decoded.as_chunks::<3>().0 {
-                out.extend_from_slice(&[r, g, b, 255]);
-            }
-            out
-        }
-        ColorSpace::Luma => {
-            if decoded.len() != pixel_count {
-                return None;
-            }
-            let mut out = Vec::with_capacity(expected_rgba);
-            for &l in &decoded {
-                out.extend_from_slice(&[l, l, l, 255]);
-            }
-            out
-        }
-        ColorSpace::LumaA => {
-            if decoded.len() != pixel_count.checked_mul(2)? {
-                return None;
-            }
-            let mut out = Vec::with_capacity(expected_rgba);
-            for &[l, a] in decoded.as_chunks::<2>().0 {
-                out.extend_from_slice(&[l, l, l, a]);
-            }
-            out
-        }
-        ColorSpace::CMYK => {
-            if decoded.len() != expected_rgba {
-                return None;
-            }
-            let mut out = Vec::with_capacity(expected_rgba);
-            for &[c, m, y, k] in decoded.as_chunks::<4>().0 {
-                let c = f32::from(c) / 255.0;
-                let m = f32::from(m) / 255.0;
-                let y = f32::from(y) / 255.0;
-                let k = f32::from(k) / 255.0;
-                let r = (255.0 * c * k).round().clamp(0.0, 255.0) as u8;
-                let g = (255.0 * m * k).round().clamp(0.0, 255.0) as u8;
-                let b = (255.0 * y * k).round().clamp(0.0, 255.0) as u8;
-                out.extend_from_slice(&[r, g, b, 255]);
-            }
-            out
-        }
-        _ => return None,
-    };
+    let mut rgba = Vec::with_capacity(expected_rgba);
+    for &[r, g, b] in decoded.as_chunks::<3>().0 {
+        rgba.extend_from_slice(&[r, g, b, 255]);
+    }
     Some(Raster {
         width,
         height,
@@ -239,22 +194,44 @@ pub fn encode_jpeg_rgb(width: u32, height: u32, rgb: &[u8], quality: u8) -> Opti
 /// Resizes `src` to fit inside `max_side x max_side` while preserving aspect ratio,
 /// using a 2-pass separable Catmull-Rom filter, and returns `(width, height, rgb8)`.
 pub fn resize_fit_rgb(src: &Raster, max_side: u32) -> Option<(u32, u32, Vec<u8>)> {
-    if src.width == 0 || src.height == 0 || max_side == 0 {
+    if src.width == 0
+        || src.height == 0
+        || max_side == 0
+        || src.width > MAX_DIMENSION
+        || src.height > MAX_DIMENSION
+        || max_side > MAX_DIMENSION
+    {
         return None;
     }
+    let src_w = usize::try_from(src.width).ok()?;
+    let src_h = usize::try_from(src.height).ok()?;
+    let required_src_bytes = src_w.checked_mul(src_h)?.checked_mul(4)?;
+    if src.rgba.len() < required_src_bytes {
+        return None;
+    }
+
     let ratio = (f64::from(max_side) / f64::from(src.width))
         .min(f64::from(max_side) / f64::from(src.height));
     let dst_w = (f64::from(src.width) * ratio).round().max(1.0) as u32;
     let dst_h = (f64::from(src.height) * ratio).round().max(1.0) as u32;
+    if dst_w > MAX_DIMENSION || dst_h > MAX_DIMENSION {
+        return None;
+    }
 
-    let src_w = usize::try_from(src.width).ok()?;
-    let src_h = usize::try_from(src.height).ok()?;
     let dw = usize::try_from(dst_w).ok()?;
     let dh = usize::try_from(dst_h).ok()?;
+    let tmp_pixels = dw.checked_mul(src_h)?;
+    if tmp_pixels.checked_mul(std::mem::size_of::<[f32; 3]>())? > MAX_DECODED_BYTES * 3 {
+        return None;
+    }
+    let out_bytes = dw.checked_mul(dh)?.checked_mul(3)?;
+    if out_bytes > MAX_DECODED_BYTES {
+        return None;
+    }
 
     // Horizontal pass: (src_w, src_h) RGBA8 -> (dw, src_h) linear RGB f32.
     let horiz_weights = axis_weights(src_w, dw);
-    let mut tmp = vec![[0.0f32; 3]; dw.checked_mul(src_h)?];
+    let mut tmp = vec![[0.0f32; 3]; tmp_pixels];
     for y in 0..src_h {
         let src_row_off = y.checked_mul(src_w)?.checked_mul(4)?;
         let dst_row_off = y.checked_mul(dw)?;
@@ -276,7 +253,7 @@ pub fn resize_fit_rgb(src: &Raster, max_side: u32) -> Option<(u32, u32, Vec<u8>)
 
     // Vertical pass: (dw, src_h) RGB f32 -> (dw, dh) RGB8.
     let vert_weights = axis_weights(src_h, dh);
-    let mut rgb = Vec::with_capacity(dw.checked_mul(dh)?.checked_mul(3)?);
+    let mut rgb = Vec::with_capacity(out_bytes);
     for tap in &vert_weights {
         for x in 0..dw {
             let mut acc = [0.0f32; 3];
@@ -342,4 +319,127 @@ fn axis_weights(src_len: usize, dst_len: usize) -> Vec<AxisTap> {
             AxisTap { weights }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_grayscale_png(width: u32, height: u32, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(Cursor::new(&mut out), width, height);
+            encoder.set_color(png::ColorType::Grayscale);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("png header");
+            writer.write_image_data(data).expect("png data");
+        }
+        out
+    }
+
+    #[test]
+    fn decode_png_rejects_oversized_single_axis_dimensions() {
+        let wide = encode_grayscale_png(
+            MAX_DIMENSION + 1,
+            1,
+            &vec![0u8; (MAX_DIMENSION + 1) as usize],
+        );
+        assert!(decode_png(&wide).is_none());
+
+        let tall = encode_grayscale_png(
+            1,
+            MAX_DIMENSION + 1,
+            &vec![0u8; (MAX_DIMENSION + 1) as usize],
+        );
+        assert!(decode_png(&tall).is_none());
+    }
+
+    #[test]
+    fn decode_png_rejects_oversized_header_before_frame_decode() {
+        // Minimal PNG with valid 8192x8192 grayscale IHDR (64 MiB raw grayscale, 256 MiB RGBA)
+        // and an empty IDAT chunk so `read_info()` succeeds and `decode_png` must reject on the
+        // header check before allocating the 64 MiB frame buffer.
+        let mut out = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(Cursor::new(&mut out), 8192, 8192);
+            encoder.set_color(png::ColorType::Grayscale);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("png header");
+            writer
+                .write_chunk(png::chunk::IDAT, &[])
+                .expect("idat chunk");
+        }
+        assert!(
+            png::Decoder::new(Cursor::new(&out)).read_info().is_ok(),
+            "test fixture must parse past IHDR"
+        );
+        assert!(decode_png(&out).is_none());
+    }
+
+    #[test]
+    fn resize_fit_rgb_rejects_oversized_and_truncated_inputs() {
+        let oversized = Raster {
+            width: MAX_DIMENSION + 1,
+            height: 1,
+            rgba: vec![0u8; ((MAX_DIMENSION + 1) as usize) * 4],
+        };
+        assert!(resize_fit_rgb(&oversized, 128).is_none());
+
+        let valid = Raster {
+            width: 4,
+            height: 4,
+            rgba: vec![128u8; 4 * 4 * 4],
+        };
+        assert!(resize_fit_rgb(&valid, MAX_DIMENSION + 1).is_none());
+
+        let truncated = Raster {
+            width: 4,
+            height: 4,
+            rgba: vec![128u8; 8],
+        };
+        assert!(resize_fit_rgb(&truncated, 2).is_none());
+    }
+
+    #[test]
+    fn decode_jpeg_roundtrips_rgb_and_grayscale() {
+        let width = 8u32;
+        let height = 6u32;
+        let mut rgb = Vec::with_capacity((width * height * 3) as usize);
+        for _ in 0..(width * height) {
+            rgb.extend_from_slice(&[200, 40, 20]);
+        }
+        let jpeg = encode_jpeg_rgb(width, height, &rgb, 95).expect("encode rgb jpeg");
+        let decoded = decode(&jpeg).expect("decode rgb jpeg");
+        assert_eq!(decoded.width, width);
+        assert_eq!(decoded.height, height);
+        assert_eq!(decoded.rgba.len(), (width * height * 4) as usize);
+        assert!(!decoded.has_transparency());
+        for &[r, g, b, a] in decoded.rgba.as_chunks::<4>().0 {
+            assert!(
+                r > 180 && g < 60 && b < 40,
+                "unexpected pixel ({r},{g},{b})"
+            );
+            assert_eq!(a, 255);
+        }
+
+        let mut gray_jpeg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut gray_jpeg, 95)
+            .encode(
+                &vec![120u8; (width * height) as usize],
+                width as u16,
+                height as u16,
+                jpeg_encoder::ColorType::Luma,
+            )
+            .expect("encode luma jpeg");
+        let decoded_gray = decode_jpeg(&gray_jpeg).expect("decode luma jpeg");
+        assert_eq!(decoded_gray.width, width);
+        assert_eq!(decoded_gray.height, height);
+        for &[r, g, b, a] in decoded_gray.rgba.as_chunks::<4>().0 {
+            assert!(
+                (110..=130).contains(&r) && r == g && g == b,
+                "unexpected gray ({r},{g},{b})"
+            );
+            assert_eq!(a, 255);
+        }
+    }
 }
