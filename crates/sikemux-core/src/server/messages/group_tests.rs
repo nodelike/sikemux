@@ -1021,7 +1021,7 @@ async fn antigravity_real_auth_401_and_sign_in_required_turns_classify_as_auth_f
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn remote_grouped_workers_aggregate_through_from_host_into_one_digest() {
     let mut h = setup_core_and_chief().await;
     let group_spec = spec("remote-sweep", GroupPolicy::BestEffort, 60_000);
@@ -1082,6 +1082,7 @@ async fn remote_grouped_workers_aggregate_through_from_host_into_one_digest() {
             answered: None,
             question: None,
             run_on: None,
+            from_boundary: None,
         },
         None,
     )
@@ -1096,8 +1097,11 @@ async fn remote_grouped_workers_aggregate_through_from_host_into_one_digest() {
     );
 
     // Remote worker 2 finishes via from_host: barrier settles and wakes chief once.
-    let res2 = crate::server::messages::from_host(
-        &h.core,
+    // Drive `from_host` and `recv_letter` concurrently because `deliver` awaits the
+    // `ChatCommand::Letter` reply channel answered by `recv_letter`.
+    let core_for_report = h.core.clone();
+    let report_fut = crate::server::messages::from_host(
+        &core_for_report,
         Some("peer-1"),
         crate::server::messages::Carried {
             kind: MessageKind::Report,
@@ -1110,16 +1114,19 @@ async fn remote_grouped_workers_aggregate_through_from_host_into_one_digest() {
             answered: None,
             question: None,
             run_on: None,
+            from_boundary: None,
         },
         None,
-    )
-    .await
-    .expect("from_host report 2");
+    );
+    let (res2, digest) = tokio::join!(
+        report_fut,
+        recv_letter(&mut h.chief, Duration::from_secs(3))
+    );
+    let res2 = res2.expect("from_host report 2");
     assert_eq!(res2["delivery"], "grouped");
 
-    let digest = recv_letter(&mut h.chief, Duration::from_secs(3))
-        .await
-        .expect("chief must receive consolidated digest once both remote workers finish");
+    let digest =
+        digest.expect("chief must receive consolidated digest once both remote workers finish");
     assert!(
         digest.contains("Group \"remote-sweep\" settled (2/2 done):"),
         "{digest}"

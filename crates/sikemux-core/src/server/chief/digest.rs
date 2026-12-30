@@ -263,7 +263,7 @@ fn hosts_untold(core: &Core, chief: &str) -> Option<ChatContext> {
         if let Some(hint) = status.pressure_hint() {
             let qualified =
                 if status.pressure.disk > super::super::hosts::machine::PressureLevel::None {
-                    format!("{hint} [disk applies to builds/own checkouts; shared read-only ok]")
+                    format!("{hint} [disk applies to builds/own checkouts, shared read-only ok]")
                 } else {
                     hint
                 };

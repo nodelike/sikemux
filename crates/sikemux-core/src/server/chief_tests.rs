@@ -21,7 +21,7 @@ fn can_start_key_ignores_stale_and_volatile_room_tags_but_tracks_catalog_changes
 fn hosts_key_ignores_volatile_pressure_hints_but_tracks_host_and_cli_changes() {
     let busy_a = "this (darwin/arm64, 14c, 48GB, tools:cargo/node, clis:antigravity:ok,claude:ok, pressure:cpu:elevated · heaviest @Gero (4GB)); nexus (away)";
     let busy_b = "this (darwin/arm64, 14c, 48GB, tools:cargo/node, clis:antigravity:ok,claude:ok, pressure:mem:high · heaviest @Sora (9GB)); nexus (away)";
-    let busy_disk = "this (darwin/arm64, 14c, 48GB, tools:cargo/node, clis:antigravity:ok,claude:ok, pressure:disk:elevated [disk applies to builds/own checkouts; shared read-only ok]); nexus (away)";
+    let busy_disk = "this (darwin/arm64, 14c, 48GB, tools:cargo/node, clis:antigravity:ok,claude:ok, pressure:disk:elevated [disk applies to builds/own checkouts, shared read-only ok]); nexus (away)";
     let calm = "this (darwin/arm64, 14c, 48GB, tools:cargo/node, clis:antigravity:ok,claude:ok); nexus (away)";
     assert_eq!(hosts_key(busy_a), hosts_key(busy_b));
     assert_eq!(hosts_key(busy_a), hosts_key(busy_disk));
