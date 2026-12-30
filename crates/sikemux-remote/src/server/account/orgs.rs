@@ -1053,35 +1053,26 @@ fn autonomy_policy_on(
     core: &Core,
     server: &ServerContext,
     raw_org_id: &str,
-) -> (Option<OrgAutonomyPolicyRecord>, bool, u64) {
+) -> (Option<OrgAutonomyPolicyRecord>, bool, bool, u64) {
     let reachable = server.account.orgs_policy_reachable();
-    if let Some((record, generation)) = server.account.cached_autonomy_policy_with_gen(raw_org_id) {
-        return (record, reachable, generation);
+    if let Some((record, corrupt, generation)) =
+        server.account.cached_autonomy_policy_with_gen(raw_org_id)
+    {
+        return (record, reachable, corrupt, generation);
     }
     if let (Some(owner), Some(dir)) = (server.remote.owner(), folder_for(core, server)) {
-        match read_autonomy_policies_sync(&dir, &owner) {
-            PolicyReadOutcome::Loaded(map) => {
-                let found = map.get(raw_org_id).cloned();
-                let generation = server
-                    .account
-                    .set_autonomy_policies_with_corrupt(map, false);
-                return (found, reachable, generation);
-            }
-            PolicyReadOutcome::Missing => {
-                let generation = server
-                    .account
-                    .set_autonomy_policies_with_corrupt(HashMap::new(), false);
-                return (None, reachable, generation);
-            }
-            PolicyReadOutcome::Corrupt => {
-                let generation = server
-                    .account
-                    .set_autonomy_policies_with_corrupt(HashMap::new(), true);
-                return (None, reachable, generation);
-            }
-        }
+        let (map, corrupt) = match read_autonomy_policies_sync(&dir, &owner) {
+            PolicyReadOutcome::Loaded(map) => (map, false),
+            PolicyReadOutcome::Missing => (HashMap::new(), false),
+            PolicyReadOutcome::Corrupt => (HashMap::new(), true),
+        };
+        let (record, winning_corrupt, generation) = server
+            .account
+            .install_autonomy_policies_if_unloaded_and_get(raw_org_id, map, corrupt);
+        return (record, reachable, winning_corrupt, generation);
     }
-    (None, reachable, server.account.policy_cache_gen())
+    let (corrupt, generation) = server.account.autonomy_policy_corrupt_and_gen();
+    (None, reachable, corrupt, generation)
 }
 
 /// Returns the cached autonomy policy record for `org_id` and whether the last org policy fetch
@@ -1090,7 +1081,7 @@ pub fn autonomy_policy(core: &Core, org_id: &str) -> (Option<OrgAutonomyPolicyRe
     let Some((server, raw_org_id)) = core.servers().for_org_str(org_id) else {
         return (None, true);
     };
-    let (record, reachable, _) = autonomy_policy_on(core, &server, &raw_org_id);
+    let (record, reachable, _, _) = autonomy_policy_on(core, &server, &raw_org_id);
     (record, reachable)
 }
 
@@ -1100,8 +1091,8 @@ fn autonomy_policy_verified_inner(
     raw_org_id: &str,
     kick_background_refresh: bool,
 ) -> (Option<OrgAutonomyPolicyRecord>, bool, PolicyVerification) {
-    let (record, reachable, generation) = autonomy_policy_on(core, server, raw_org_id);
-    if server.account.orgs_policy_corrupt() {
+    let (record, reachable, corrupt, generation) = autonomy_policy_on(core, server, raw_org_id);
+    if corrupt {
         return (
             record,
             reachable,
@@ -1815,7 +1806,7 @@ mod tests {
         // Deterministic TOCTOU reproduction: Thread A snapshots (valid, gen1), Thread B swaps in
         // tampered (bumping gen1 -> gen2 and clearing cache), then Thread A tries to store
         // SignedValid under gen1.
-        let (snap_record, gen1) = account
+        let (snap_record, _, gen1) = account
             .cached_autonomy_policy_with_gen("org_acme")
             .expect("cached policy");
         let snap_record = snap_record.expect("valid record");
@@ -1866,7 +1857,8 @@ mod tests {
 
         barrier.wait();
         for _ in 0..400 {
-            let Some((Some(rec), gen)) = account.cached_autonomy_policy_with_gen("org_acme") else {
+            let Some((Some(rec), _, gen)) = account.cached_autonomy_policy_with_gen("org_acme")
+            else {
                 continue;
             };
             let key_opt = Some(keys.clone());
@@ -2037,44 +2029,132 @@ mod tests {
         let valid = OrgAutonomyPolicyRecord {
             org_id: "org_swishx".into(),
             enforce_fail_closed: true,
+            issued_at: Some(1_798_646_228),
+            expires_at: Some(1_798_649_828),
             ..Default::default()
         };
-        let _ = account.set_autonomy_policies_with_corrupt(
+        let fresh_gen = account.set_autonomy_policies_with_corrupt(
             HashMap::from([("org_swishx".into(), valid.clone())]),
             false,
         );
         assert!(!account.set_autonomy_policies_if_unloaded(HashMap::new(), true));
         assert!(!account.orgs_policy_corrupt());
-        let (cached, _) = account
+        let (cached, corrupt, gen) = account
             .cached_autonomy_policy_with_gen("org_swishx")
             .expect("cache populated");
+        assert!(!corrupt);
+        assert_eq!(gen, fresh_gen);
         assert_eq!(cached.expect("policy retained").org_id, "org_swishx");
 
-        // 2. Concurrent cold-load of corrupt cache: no reader that sees Some({}) may observe
-        //    orgs_policy_corrupt() == false (zero fail-open window).
-        for _ in 0..200 {
-            let shared = Arc::new(super::super::Account::default());
-            let barrier = Arc::new(std::sync::Barrier::new(2));
-            let writer_acct = Arc::clone(&shared);
-            let writer_barrier = Arc::clone(&barrier);
-            let writer = std::thread::spawn(move || {
-                writer_barrier.wait();
-                assert!(writer_acct.set_autonomy_policies_if_unloaded(HashMap::new(), true));
-            });
+        // 2. Cold-start install_autonomy_policies_if_unloaded_and_get never clobbers policies
+        //    already installed by read_on (neither with empty Missing nor with Corrupt), and
+        //    returns the winning fresh snapshot.
+        let (rec_missing, corrupt_missing, gen_missing) = account
+            .install_autonomy_policies_if_unloaded_and_get("org_swishx", HashMap::new(), false);
+        assert!(!corrupt_missing);
+        assert_eq!(gen_missing, fresh_gen);
+        assert_eq!(rec_missing.expect("fresh policy wins").org_id, "org_swishx");
 
-            barrier.wait();
-            loop {
-                if let Some((record, _)) = shared.cached_autonomy_policy_with_gen("org_swishx") {
-                    assert!(record.is_none());
-                    assert!(
-                        shared.orgs_policy_corrupt(),
-                        "corrupt flag must be visible before empty map is published"
+        let (rec_corrupt, corrupt_flag, gen_corrupt) = account
+            .install_autonomy_policies_if_unloaded_and_get("org_swishx", HashMap::new(), true);
+        assert!(!corrupt_flag);
+        assert_eq!(gen_corrupt, fresh_gen);
+        assert_eq!(rec_corrupt.expect("fresh policy wins").org_id, "org_swishx");
+        assert!(account.earliest_policy_renew_at_secs().is_some());
+
+        // On an unloaded account, install_autonomy_policies_if_unloaded_and_get installs atomically.
+        let cold = super::super::Account::default();
+        let (cold_rec, cold_corrupt, _) =
+            cold.install_autonomy_policies_if_unloaded_and_get("org_swishx", HashMap::new(), true);
+        assert!(cold_rec.is_none());
+        assert!(cold_corrupt);
+        assert!(cold.orgs_policy_corrupt());
+
+        // 3. Concurrent corrupt <-> valid recovery transitions never expose a torn
+        //    (None, corrupt = false) fail-open snapshot or (Some(_), corrupt = true) snapshot.
+        let shared = Arc::new(super::super::Account::default());
+        let _ = shared.set_autonomy_policies_with_corrupt(HashMap::new(), true);
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let writer_acct = Arc::clone(&shared);
+        let writer_barrier = Arc::clone(&barrier);
+        let valid_w = valid.clone();
+        let writer = std::thread::spawn(move || {
+            writer_barrier.wait();
+            for i in 0..600 {
+                if i % 2 == 0 {
+                    let _ = writer_acct.set_autonomy_policies_with_corrupt(
+                        HashMap::from([("org_swishx".into(), valid_w.clone())]),
+                        false,
                     );
-                    break;
+                } else {
+                    let _ = writer_acct.set_autonomy_policies_with_corrupt(HashMap::new(), true);
                 }
-                std::hint::spin_loop();
             }
-            writer.join().expect("writer thread");
+        });
+
+        barrier.wait();
+        for _ in 0..1200 {
+            let (record, corrupt, _) = shared
+                .cached_autonomy_policy_with_gen("org_swishx")
+                .expect("cache populated");
+            match (record, corrupt) {
+                (None, true) => {}
+                (Some(rec), false) => assert_eq!(rec.org_id, "org_swishx"),
+                (None, false) => panic!(
+                    "torn read observed (None, corrupt=false) during corrupt->valid recovery"
+                ),
+                (Some(_), true) => {
+                    panic!("torn read observed (Some(policy), corrupt=true)")
+                }
+            }
+        }
+        writer.join().expect("writer thread");
+
+        // 4. Concurrent cold-start disk load vs network read_on: regardless of thread ordering,
+        //    fresh network policy always wins in final state and no torn snapshot is seen.
+        for cold_corrupt_disk in [false, true] {
+            for _ in 0..100 {
+                let raced = Arc::new(super::super::Account::default());
+                let race_barrier = Arc::new(std::sync::Barrier::new(2));
+                let cold_acct = Arc::clone(&raced);
+                let cold_barrier = Arc::clone(&race_barrier);
+                let cold_reader = std::thread::spawn(move || {
+                    cold_barrier.wait();
+                    let (rec, corrupt, _) = cold_acct
+                        .install_autonomy_policies_if_unloaded_and_get(
+                            "org_swishx",
+                            HashMap::new(),
+                            cold_corrupt_disk,
+                        );
+                    if cold_corrupt_disk {
+                        assert!(
+                            !(rec.is_none() && !corrupt),
+                            "cold corrupt load must never observe (None, corrupt=false)"
+                        );
+                    }
+                });
+
+                race_barrier.wait();
+                let _ = raced.set_autonomy_policies_with_corrupt(
+                    HashMap::from([("org_swishx".into(), valid.clone())]),
+                    false,
+                );
+                cold_reader.join().expect("cold reader thread");
+
+                let (final_rec, final_corrupt, _) = raced
+                    .cached_autonomy_policy_with_gen("org_swishx")
+                    .expect("final cache populated");
+                assert!(
+                    !final_corrupt,
+                    "fresh read_on must not be clobbered to corrupt"
+                );
+                assert_eq!(
+                    final_rec
+                        .expect("fresh read_on policy must survive cold-start race")
+                        .org_id,
+                    "org_swishx"
+                );
+            }
         }
     }
 }

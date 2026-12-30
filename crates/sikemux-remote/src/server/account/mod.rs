@@ -117,6 +117,12 @@ pub(crate) struct CachedSigVerification {
     pub(crate) outcome: orgs::SigVerification,
 }
 
+#[derive(Default)]
+struct AutonomyPolicyCache {
+    policies: Option<HashMap<String, OrgAutonomyPolicyRecord>>,
+    corrupt: bool,
+}
+
 pub struct Account {
     /// Who signed in, as the keychain keeps it, once read; the core is the
     /// only one that writes it.
@@ -129,12 +135,11 @@ pub struct Account {
     stood_in: AtomicBool,
     /// Whether the most recent org policy sync reached the server.
     orgs_policy_reachable: AtomicBool,
-    /// True when the persisted `orgs-policy.json` file was unreadable or corrupt on disk.
-    orgs_policy_corrupt: AtomicBool,
     /// Cached org collaboration policies indexed by org ID (`None` until first load).
     org_policies: Mutex<Option<HashMap<String, OrgPolicy>>>,
-    /// Cached org autonomy policies indexed by org ID (`None` until first load).
-    autonomy_policies: Mutex<Option<HashMap<String, OrgAutonomyPolicyRecord>>>,
+    /// Cached org autonomy policies and disk-corruption flag guarded by one mutex so readers
+    /// never observe a torn `(policies, corrupt)` snapshot.
+    autonomy_policies: Mutex<AutonomyPolicyCache>,
     /// Generation bumped whenever autonomy policies, signing keys, or corrupt state mutate.
     policy_cache_gen: AtomicU64,
     /// Cached Ed25519 signature verification outcomes per org ID to avoid re-verifying on every view.
@@ -164,9 +169,8 @@ impl Default for Account {
             orgs_heard: AtomicBool::new(false),
             stood_in: AtomicBool::new(false),
             orgs_policy_reachable: AtomicBool::new(true),
-            orgs_policy_corrupt: AtomicBool::new(false),
             org_policies: Mutex::new(None),
-            autonomy_policies: Mutex::new(None),
+            autonomy_policies: Mutex::new(AutonomyPolicyCache::default()),
             policy_cache_gen: AtomicU64::new(0),
             verified_signatures: Mutex::new(HashMap::new()),
             max_policy_versions: Mutex::new(HashMap::new()),
@@ -216,15 +220,16 @@ impl Account {
     }
 
     pub fn orgs_policy_corrupt(&self) -> bool {
-        self.orgs_policy_corrupt.load(Ordering::Acquire)
+        self.autonomy_policies.locked().corrupt
     }
 
     pub fn set_orgs_policy_corrupt(&self, corrupt: bool) {
         {
-            let _guard = self.autonomy_policies.locked();
-            self.orgs_policy_corrupt.store(corrupt, Ordering::Release);
+            let mut guard = self.autonomy_policies.locked();
+            guard.corrupt = corrupt;
+            self.policy_cache_gen.fetch_add(1, Ordering::AcqRel);
         }
-        self.invalidate_policy_sig_cache();
+        self.verified_signatures.locked().clear();
     }
 
     pub fn set_org_policies(&self, policies: HashMap<String, OrgPolicy>) {
@@ -258,7 +263,7 @@ impl Account {
     ) -> u64 {
         let generation = {
             let mut guard = self.autonomy_policies.locked();
-            *guard = Some(policies);
+            guard.policies = Some(policies);
             self.policy_cache_gen.fetch_add(1, Ordering::AcqRel) + 1
         };
         self.verified_signatures.locked().clear();
@@ -273,8 +278,8 @@ impl Account {
     ) -> u64 {
         let generation = {
             let mut guard = self.autonomy_policies.locked();
-            self.orgs_policy_corrupt.store(corrupt, Ordering::Release);
-            *guard = Some(policies);
+            guard.corrupt = corrupt;
+            guard.policies = Some(policies);
             self.policy_cache_gen.fetch_add(1, Ordering::AcqRel) + 1
         };
         self.verified_signatures.locked().clear();
@@ -283,7 +288,7 @@ impl Account {
     }
 
     pub(crate) fn autonomy_policies_unloaded(&self) -> bool {
-        self.autonomy_policies.locked().is_none()
+        self.autonomy_policies.locked().policies.is_none()
     }
 
     pub(crate) fn set_autonomy_policies_if_unloaded(
@@ -293,11 +298,11 @@ impl Account {
     ) -> bool {
         let installed = {
             let mut guard = self.autonomy_policies.locked();
-            if guard.is_some() {
+            if guard.policies.is_some() {
                 false
             } else {
-                self.orgs_policy_corrupt.store(corrupt, Ordering::Release);
-                *guard = Some(policies);
+                guard.corrupt = corrupt;
+                guard.policies = Some(policies);
                 self.policy_cache_gen.fetch_add(1, Ordering::AcqRel);
                 true
             }
@@ -309,11 +314,46 @@ impl Account {
         installed
     }
 
+    /// Installs `(policies, corrupt)` only if the autonomy policy cache is still unloaded, and
+    /// returns the winning `(record, corrupt, generation)` snapshot for `org_id` under the same
+    /// mutex critical section so cold-start disk loads never clobber concurrent network refreshes.
+    pub(crate) fn install_autonomy_policies_if_unloaded_and_get(
+        &self,
+        org_id: &str,
+        policies: HashMap<String, OrgAutonomyPolicyRecord>,
+        corrupt: bool,
+    ) -> (Option<OrgAutonomyPolicyRecord>, bool, u64) {
+        let (installed, snapshot) = {
+            let mut guard = self.autonomy_policies.locked();
+            let (installed, generation) = if guard.policies.is_some() {
+                (false, self.policy_cache_gen.load(Ordering::Acquire))
+            } else {
+                guard.corrupt = corrupt;
+                guard.policies = Some(policies);
+                (
+                    true,
+                    self.policy_cache_gen.fetch_add(1, Ordering::AcqRel) + 1,
+                )
+            };
+            let record = guard
+                .policies
+                .as_ref()
+                .and_then(|map| map.get(org_id).cloned());
+            (installed, (record, guard.corrupt, generation))
+        };
+        if installed {
+            self.verified_signatures.locked().clear();
+            self.notify_policy_renewal();
+        }
+        snapshot
+    }
+
     /// Earliest proactive renewal timestamp (Unix seconds) across cached autonomy policies that
     /// carry an `expires_at`, or `None` when no cached policy expires.
     pub fn earliest_policy_renew_at_secs(&self) -> Option<i64> {
         let guard = self.autonomy_policies.locked();
         guard
+            .policies
             .as_ref()?
             .values()
             .filter_map(orgs::policy_renew_at_secs)
@@ -346,13 +386,9 @@ impl Account {
         self.policy_signing_keys.locked().clone()
     }
 
-    fn invalidate_policy_sig_cache(&self) {
-        self.policy_cache_gen.fetch_add(1, Ordering::AcqRel);
-        self.verified_signatures.locked().clear();
-    }
-
-    pub(crate) fn policy_cache_gen(&self) -> u64 {
-        self.policy_cache_gen.load(Ordering::Acquire)
+    pub(crate) fn autonomy_policy_corrupt_and_gen(&self) -> (bool, u64) {
+        let guard = self.autonomy_policies.locked();
+        (guard.corrupt, self.policy_cache_gen.load(Ordering::Acquire))
     }
 
     pub(crate) fn cached_sig_verification(
@@ -405,11 +441,12 @@ impl Account {
     pub(crate) fn cached_autonomy_policy_with_gen(
         &self,
         org_id: &str,
-    ) -> Option<(Option<OrgAutonomyPolicyRecord>, u64)> {
+    ) -> Option<(Option<OrgAutonomyPolicyRecord>, bool, u64)> {
         let guard = self.autonomy_policies.locked();
-        guard.as_ref().map(|map| {
+        guard.policies.as_ref().map(|map| {
             (
                 map.get(org_id).cloned(),
+                guard.corrupt,
                 self.policy_cache_gen.load(Ordering::Acquire),
             )
         })
