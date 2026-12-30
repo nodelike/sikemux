@@ -12,10 +12,10 @@ use crate::server::serving::ServeParts;
 use crate::server::workspace_state::WorkspaceCore;
 use crate::server::workspace_state::WorkspaceParts;
 use crate::server::ServerCore;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -39,9 +39,11 @@ use super::{
 };
 
 const SLOW_REQUEST: Duration = Duration::from_millis(250);
-/// Maximum concurrent in-flight or queued requests per client connection. Backpressures
-/// `read_requests` via the bounded work queue before spawning unbounded tasks or lanes.
+/// Maximum concurrent in-flight or queued data-plane requests per client connection.
 const MAX_IN_FLIGHT_REQUESTS: usize = 64;
+/// Maximum deferred data-plane requests buffered while all permits are saturated so control
+/// and recovery RPCs still drain from the connection queue without head-of-line stalling.
+const MAX_DEFERRED_REQUESTS: usize = 64;
 
 type BoxedWork = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
@@ -57,7 +59,8 @@ enum LaneKey {
     /// Window registration, focus, and screen visibility updates for this connection.
     OnScreen,
     /// Per-agent chat lifecycle and turn mutations (`AcpStart`, `AcpWake`, `AcpPrompt`,
-    /// `AcpEdit`, `AcpSteer`, `AcpCancel`, `AcpStop`).
+    /// `AcpEdit`, `AcpSteer`). `AcpCancel` and `AcpStop` intentionally bypass this lane so
+    /// they can interrupt a slow start, wake, or turn immediately.
     Chat(String),
     /// Chat subscription lifecycle (`AcpAttach`, `AcpDetach`) for the same chat.
     ChatAttach(String),
@@ -65,15 +68,34 @@ enum LaneKey {
     Remote,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LaneTeardown {
+    /// Connection-scoped lane: abort active work and drop queued work on disconnect.
+    Abort,
+    /// Core-owned lane: let any active mutation finish cleanly, but stop draining queued work.
+    FinishActive,
+}
+
+impl LaneKey {
+    fn teardown(&self) -> LaneTeardown {
+        match self {
+            Self::Terminal(_) | Self::OnScreen | Self::ChatAttach(_) => LaneTeardown::Abort,
+            Self::Chat(_) | Self::Draft(_) | Self::Remote => LaneTeardown::FinishActive,
+        }
+    }
+}
+
 struct LaneEntry {
     gen_id: u64,
     tx: mpsc::UnboundedSender<BoxedWork>,
+    teardown: LaneTeardown,
     abort: tokio::task::AbortHandle,
+    stop_queued: Arc<AtomicBool>,
 }
 
 type LaneMap = HashMap<LaneKey, LaneEntry>;
 
-/// Per-connection keyed FIFO lanes with self-pruning idle workers and abort-on-drop teardown.
+/// Per-connection keyed FIFO lanes with self-pruning idle workers and teardown policy per lane.
 struct KeyedLanes {
     lanes: Arc<Mutex<LaneMap>>,
     next_gen: u64,
@@ -90,7 +112,7 @@ impl KeyedLanes {
     fn enqueue(
         &mut self,
         key: LaneKey,
-        permit: OwnedSemaphorePermit,
+        permit: Option<OwnedSemaphorePermit>,
         work: impl Future<Output = ()> + Send + 'static,
     ) {
         let boxed: BoxedWork = Box::pin(async move {
@@ -111,9 +133,18 @@ impl KeyedLanes {
         let gen_id = self.next_gen;
         let lanes = self.lanes.clone();
         let worker_key = key.clone();
+        let teardown = key.teardown();
+        let stop_queued = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop_queued.clone();
         let handle = sikemux_base::runtime::spawn_task(async move {
             while let Some(work) = rx.recv().await {
+                if worker_stop.load(Ordering::Acquire) {
+                    break;
+                }
                 work.await;
+                if worker_stop.load(Ordering::Acquire) {
+                    break;
+                }
                 let mut map = lanes.locked();
                 if rx.is_empty()
                     && map
@@ -130,7 +161,9 @@ impl KeyedLanes {
             LaneEntry {
                 gen_id,
                 tx,
+                teardown,
                 abort: handle.abort_handle(),
+                stop_queued,
             },
         );
     }
@@ -150,7 +183,12 @@ impl Drop for KeyedLanes {
             .map(|(_, entry)| entry)
             .collect();
         for entry in entries {
-            entry.abort.abort();
+            match entry.teardown {
+                LaneTeardown::Abort => entry.abort.abort(),
+                LaneTeardown::FinishActive => {
+                    entry.stop_queued.store(true, Ordering::Release);
+                }
+            }
         }
     }
 }
@@ -182,7 +220,7 @@ impl ConnectionTasks {
 
     fn spawn(
         &mut self,
-        permit: OwnedSemaphorePermit,
+        permit: Option<OwnedSemaphorePermit>,
         work: impl Future<Output = ()> + Send + 'static,
     ) {
         self.next_id = self.next_id.wrapping_add(1);
@@ -215,6 +253,36 @@ impl Drop for ConnectionTasks {
             handle.abort();
         }
     }
+}
+
+/// Spawns a core-owned mutation that must finish cleanly even if the requesting client
+/// disconnects mid-await, holding its semaphore permit (if any) until completion.
+fn spawn_core(
+    permit: Option<OwnedSemaphorePermit>,
+    work: impl Future<Output = ()> + Send + 'static,
+) {
+    sikemux_base::runtime::spawn_task(async move {
+        let _permit = permit;
+        work.await;
+    });
+}
+
+/// Lightweight control and recovery RPCs that bypass the data-plane in-flight semaphore so
+/// they can always cancel, stop, detach, answer permissions, or shut down under saturation.
+fn is_control_request(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::SetForeground(_)
+            | Request::WatchView
+            | Request::AcpCancel(_)
+            | Request::AcpStop(_)
+            | Request::AcpStopTask(_)
+            | Request::AcpPermissionReply(_)
+            | Request::Detach(_)
+            | Request::AcpDetach(_)
+            | Request::Shutdown(_)
+            | Request::Unpair
+    )
 }
 
 fn request_kind(request: &Request) -> &'static str {
@@ -426,1000 +494,1028 @@ pub(super) async fn type_in_terminal(
     Ok(())
 }
 
-/// Dispatches requests from one client without head-of-line blocking: slow or blocking handlers
-/// are offloaded, while requests that depend on order for the same target serialize on a
-/// per-target lane.
-pub(super) async fn run(
-    core: &Arc<Core>,
-    client: &Arc<ClientConn>,
-    mut queue: mpsc::Receiver<(RequestId, Request)>,
-) {
-    let mut lanes = KeyedLanes::new();
-    let mut tasks = ConnectionTasks::new();
-    let in_flight = Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS));
-    while let Some((request_id, request)) = queue.recv().await {
-        let received_at = Instant::now();
+struct PendingRequest {
+    request_id: RequestId,
+    request: Request,
+    received_at: Instant,
+    signs: Option<&'static str>,
+}
+
+struct Dispatcher<'a> {
+    core: &'a Arc<Core>,
+    client: &'a Arc<ClientConn>,
+    lanes: KeyedLanes,
+    tasks: ConnectionTasks,
+}
+
+impl Dispatcher<'_> {
+    fn dispatch(&mut self, pending: PendingRequest, permit: Option<OwnedSemaphorePermit>) {
+        let PendingRequest {
+            request_id,
+            request,
+            received_at,
+            signs,
+        } = pending;
         let kind = request_kind(&request);
-        let client_id = client.id;
-        let core = core.clone();
-        let client = client.clone();
-        let rule = access::rule(&request, super::base::access_of);
-        if let Err(refused) = admit(&core, &client, &rule) {
-            client.respond(request_id, Err(refused));
-            continue;
-        }
-        let signs = rule.signs;
+        let core = self.core.clone();
+        let client = self.client.clone();
         match request {
             Request::SetForeground(ask::SetForeground { foreground }) => {
+                let started_at = Instant::now();
                 let was = client.foreground.swap(foreground, Ordering::AcqRel);
                 if foreground && !was {
                     core.device_view().mark_due();
                 }
                 client.answer::<ask::SetForeground>(request_id, Ok(()));
-                continue;
+                log_slow_request(kind, client.id, request_id, received_at, started_at);
             }
             Request::WatchView => {
+                let started_at = Instant::now();
                 client.watches_view.store(true, Ordering::Release);
                 core.view_watched();
                 client.answer::<ask::WatchView>(request_id, Ok(()));
+                log_slow_request(kind, client.id, request_id, received_at, started_at);
                 sikemux_process::lanes::spawn(
                     sikemux_process::lanes::Lane::View,
                     "requests.watch_view",
                     move || core.send_device_view(&client),
                 );
-                continue;
             }
-            request => {
-                let Ok(permit) = Arc::clone(&in_flight).acquire_owned().await else {
-                    break;
+            Request::Spawn(ask::Spawn { launch, target }) => {
+                spawn_core(permit, async move {
+                    let started_at = Instant::now();
+                    let started_by = client.peer.device_id();
+                    let launch = match started_by {
+                        Some(_) => core.launch_identity(),
+                        None => launch,
+                    };
+                    match spawn(core.clone(), launch, target, started_by).await {
+                        Ok(pending) => {
+                            let id = pending.id();
+                            client.answer::<ask::Spawn>(request_id, Ok(id));
+                            let stopped = pending
+                                .task()
+                                .is_some_and(|task| core.harness().session_started(id, task));
+                            pending.start(&core);
+                            if stopped {
+                                if let Some(target) = core.take_session_for_kill(id) {
+                                    let killing = core.clone();
+                                    let _ = blocking(move || {
+                                        session::kill(&killing, &target);
+                                        Ok(())
+                                    })
+                                    .await;
+                                }
+                            }
+                        }
+                        Err(error) => client.respond(request_id, Err(error)),
+                    }
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
+                });
+            }
+            Request::Kill(ask::Kill { id }) => {
+                spawn_core(permit, async move {
+                    let started_at = Instant::now();
+                    let result = match core.take_session_for_kill(id) {
+                        Some(target) => {
+                            let core = core.clone();
+                            blocking(move || {
+                                session::kill(&core, &target);
+                                Ok(())
+                            })
+                            .await
+                        }
+                        None => Ok(()),
+                    };
+                    client.answer::<ask::Kill>(request_id, result);
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
+                });
+            }
+            Request::Shutdown(ask::Shutdown { stop_all }) => {
+                spawn_core(permit, async move {
+                    let started_at = Instant::now();
+                    let client_id = client.id;
+                    shutdown(core, client, request_id, stop_all).await;
+                    log_slow_request(kind, client_id, request_id, received_at, started_at);
+                });
+            }
+            Request::RegisterWindow => {
+                self.lanes.enqueue(LaneKey::OnScreen, permit, async move {
+                    let started_at = Instant::now();
+                    let registering = core.clone();
+                    let registering_client = client.clone();
+                    let _ = blocking(move || {
+                        registering.window().register(registering_client);
+                        registering.hosts().wake.now();
+                        super::notch::window_registered(&registering);
+                        registering.usage_wake().notify_one();
+                        crate::waiting::wake(&registering.config().socket);
+                        registering.changed(What::Agents);
+                        Ok(())
+                    })
+                    .await;
+                    client.answer::<ask::RegisterWindow>(request_id, Ok(()));
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
+                });
+            }
+            Request::Attach(ask::Attach { id }) => {
+                self.lanes
+                    .enqueue(LaneKey::Terminal(id), permit, async move {
+                        let started_at = Instant::now();
+                        let result = match session_or_missing(&core, id) {
+                            Ok(target) => {
+                                let subscriber = client.clone();
+                                blocking(move || session::attach(&target, &subscriber, request_id))
+                                    .await
+                            }
+                            Err(error) => Err(error),
+                        };
+                        match result {
+                            Ok(()) => core.changed(What::View),
+                            Err(error) => client.respond(request_id, Err(error)),
+                        }
+                        log_slow_request(kind, client.id, request_id, received_at, started_at);
+                    });
+            }
+            Request::ResetModes(ask::ResetModes { id }) => {
+                self.lanes
+                    .enqueue(LaneKey::Terminal(id), permit, async move {
+                        let started_at = Instant::now();
+                        let result = match session_or_missing(&core, id) {
+                            Ok(target) => {
+                                let resetting = core.clone();
+                                blocking(move || session::reset_modes(&resetting, &target)).await
+                            }
+                            Err(error) => Err(error),
+                        };
+                        client.answer::<ask::ResetModes>(request_id, result);
+                        log_slow_request(kind, client.id, request_id, received_at, started_at);
+                    });
+            }
+            Request::TerminalInput(ask::TerminalInput { id, input }) => {
+                self.lanes
+                    .enqueue(LaneKey::Terminal(id), permit, async move {
+                        let started_at = Instant::now();
+                        match session_or_missing(&core, id) {
+                            Ok(target) => {
+                                let bytes = session::encode(&target, &input);
+                                write_to_program(&core, &client, request_id, &target, bytes);
+                            }
+                            Err(error) => client.respond(request_id, Err(error)),
+                        }
+                        log_slow_request(kind, client.id, request_id, received_at, started_at);
+                    });
+            }
+            Request::TerminalLines(ask::TerminalLines { id, start, count }) => {
+                self.tasks.spawn(permit, async move {
+                    let started_at = Instant::now();
+                    match session_or_missing(&core, id) {
+                        Ok(target) => {
+                            let lines =
+                                blocking(move || Ok(session::lines(&target, start, count))).await;
+                            match lines {
+                                Ok(lines) => {
+                                    client.send(encode_lines(request_id, &lines).into());
+                                }
+                                Err(error) => client.respond(request_id, Err(error)),
+                            }
+                        }
+                        Err(error) => client.respond(request_id, Err(error)),
+                    }
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
+                });
+            }
+            Request::TerminalText(ask::TerminalText { id, range }) => {
+                self.tasks.spawn(permit, async move {
+                    let started_at = Instant::now();
+                    let result = match session_or_missing(&core, id) {
+                        Ok(target) => blocking(move || Ok(session::text(&target, range))).await,
+                        Err(error) => Err(error),
+                    };
+                    client.answer::<ask::TerminalText>(request_id, result);
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
+                });
+            }
+            Request::TerminalFind(ask::TerminalFind {
+                id,
+                query,
+                options,
+                from,
+                backwards,
+                inclusive,
+            }) => {
+                self.tasks.spawn(permit, async move {
+                    let started_at = Instant::now();
+                    let result = match session_or_missing(&core, id) {
+                        Ok(target) => {
+                            blocking(move || {
+                                session::find(&target, &query, &options, from, backwards, inclusive)
+                            })
+                            .await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    client.answer::<ask::TerminalFind>(request_id, result);
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
+                });
+            }
+            Request::TerminalClear(ask::TerminalClear { id }) => {
+                self.lanes
+                    .enqueue(LaneKey::Terminal(id), permit, async move {
+                        let started_at = Instant::now();
+                        let result = match session_or_missing(&core, id) {
+                            Ok(target) => {
+                                let clearing = core.clone();
+                                blocking(move || {
+                                    session::clear(&clearing, &target);
+                                    Ok(())
+                                })
+                                .await
+                            }
+                            Err(error) => Err(error),
+                        };
+                        client.answer::<ask::TerminalClear>(request_id, result);
+                        log_slow_request(kind, client.id, request_id, received_at, started_at);
+                    });
+            }
+            Request::Detach(ask::Detach { stream }) => {
+                let terminal = client.stream_session(stream);
+                let run_detach = async move {
+                    let started_at = Instant::now();
+                    if let Some(target) = client
+                        .stream_session(stream)
+                        .and_then(|id| core.session(id))
+                    {
+                        let _ = blocking(move || {
+                            session::detach(&target, stream);
+                            Ok(())
+                        })
+                        .await;
+                    }
+                    client.forget_stream(stream);
+                    core.changed(What::View);
+                    client.answer::<ask::Detach>(request_id, Ok(()));
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
                 };
-                match request {
-                    Request::Spawn(ask::Spawn { launch, target }) => {
-                        tasks.spawn(permit, async move {
-                            let started_at = Instant::now();
-                            let started_by = client.peer.device_id();
-                            let launch = match started_by {
-                                Some(_) => core.launch_identity(),
-                                None => launch,
-                            };
-                            match spawn(core.clone(), launch, target, started_by).await {
-                                Ok(pending) => {
-                                    let id = pending.id();
-                                    client.answer::<ask::Spawn>(request_id, Ok(id));
-                                    let stopped = pending.task().is_some_and(|task| {
-                                        core.harness().session_started(id, task)
-                                    });
-                                    pending.start(&core);
-                                    if stopped {
-                                        if let Some(target) = core.take_session_for_kill(id) {
-                                            let killing = core.clone();
-                                            let _ = blocking(move || {
-                                                session::kill(&killing, &target);
-                                                Ok(())
-                                            })
-                                            .await;
-                                        }
-                                    }
-                                }
-                                Err(error) => client.respond(request_id, Err(error)),
-                            }
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::Kill(ask::Kill { id }) => {
-                        tasks.spawn(permit, async move {
-                            let started_at = Instant::now();
-                            let result = match core.take_session_for_kill(id) {
-                                Some(target) => {
-                                    let core = core.clone();
-                                    blocking(move || {
-                                        session::kill(&core, &target);
-                                        Ok(())
-                                    })
-                                    .await
-                                }
-                                None => Ok(()),
-                            };
-                            client.answer::<ask::Kill>(request_id, result);
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::Shutdown(ask::Shutdown { stop_all }) => {
-                        sikemux_base::runtime::spawn_task(async move {
-                            let _permit = permit;
-                            let started_at = Instant::now();
-                            let client_id = client.id;
-                            shutdown(core, client, request_id, stop_all).await;
-                            log_slow_request(kind, client_id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::RegisterWindow => {
-                        lanes.enqueue(LaneKey::OnScreen, permit, async move {
-                            let started_at = Instant::now();
-                            let registering = core.clone();
-                            let registering_client = client.clone();
-                            let _ = blocking(move || {
-                                registering.window().register(registering_client);
-                                registering.hosts().wake.now();
-                                super::notch::window_registered(&registering);
-                                registering.usage_wake().notify_one();
-                                crate::waiting::wake(&registering.config().socket);
-                                registering.changed(What::Agents);
-                                Ok(())
-                            })
-                            .await;
-                            client.answer::<ask::RegisterWindow>(request_id, Ok(()));
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::Attach(ask::Attach { id }) => {
-                        lanes.enqueue(LaneKey::Terminal(id), permit, async move {
-                            let started_at = Instant::now();
-                            let result = match session_or_missing(&core, id) {
-                                Ok(target) => {
-                                    let subscriber = client.clone();
-                                    blocking(move || {
-                                        session::attach(&target, &subscriber, request_id)
-                                    })
-                                    .await
-                                }
-                                Err(error) => Err(error),
-                            };
-                            match result {
-                                Ok(()) => core.changed(What::View),
-                                Err(error) => client.respond(request_id, Err(error)),
-                            }
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::ResetModes(ask::ResetModes { id }) => {
-                        lanes.enqueue(LaneKey::Terminal(id), permit, async move {
-                            let started_at = Instant::now();
-                            let result = match session_or_missing(&core, id) {
-                                Ok(target) => {
-                                    let resetting = core.clone();
-                                    blocking(move || session::reset_modes(&resetting, &target))
-                                        .await
-                                }
-                                Err(error) => Err(error),
-                            };
-                            client.answer::<ask::ResetModes>(request_id, result);
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::TerminalInput(ask::TerminalInput { id, input }) => {
-                        lanes.enqueue(LaneKey::Terminal(id), permit, async move {
-                            let started_at = Instant::now();
-                            match session_or_missing(&core, id) {
-                                Ok(target) => {
-                                    let bytes = session::encode(&target, &input);
-                                    write_to_program(&core, &client, request_id, &target, bytes);
-                                }
-                                Err(error) => client.respond(request_id, Err(error)),
-                            }
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::TerminalLines(ask::TerminalLines { id, start, count }) => {
-                        tasks.spawn(permit, async move {
-                            let started_at = Instant::now();
-                            match session_or_missing(&core, id) {
-                                Ok(target) => {
-                                    let lines =
-                                        blocking(move || Ok(session::lines(&target, start, count)))
-                                            .await;
-                                    match lines {
-                                        Ok(lines) => {
-                                            client.send(encode_lines(request_id, &lines).into());
-                                        }
-                                        Err(error) => client.respond(request_id, Err(error)),
-                                    }
-                                }
-                                Err(error) => client.respond(request_id, Err(error)),
-                            }
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::TerminalText(ask::TerminalText { id, range }) => {
-                        tasks.spawn(permit, async move {
-                            let started_at = Instant::now();
-                            let result = match session_or_missing(&core, id) {
-                                Ok(target) => {
-                                    blocking(move || Ok(session::text(&target, range))).await
-                                }
-                                Err(error) => Err(error),
-                            };
-                            client.answer::<ask::TerminalText>(request_id, result);
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::TerminalFind(ask::TerminalFind {
-                        id,
-                        query,
-                        options,
-                        from,
-                        backwards,
-                        inclusive,
-                    }) => {
-                        tasks.spawn(permit, async move {
-                            let started_at = Instant::now();
-                            let result = match session_or_missing(&core, id) {
-                                Ok(target) => {
-                                    blocking(move || {
-                                        session::find(
-                                            &target, &query, &options, from, backwards, inclusive,
-                                        )
-                                    })
-                                    .await
-                                }
-                                Err(error) => Err(error),
-                            };
-                            client.answer::<ask::TerminalFind>(request_id, result);
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::TerminalClear(ask::TerminalClear { id }) => {
-                        lanes.enqueue(LaneKey::Terminal(id), permit, async move {
-                            let started_at = Instant::now();
-                            let result = match session_or_missing(&core, id) {
-                                Ok(target) => {
-                                    let clearing = core.clone();
-                                    blocking(move || {
-                                        session::clear(&clearing, &target);
-                                        Ok(())
-                                    })
-                                    .await
-                                }
-                                Err(error) => Err(error),
-                            };
-                            client.answer::<ask::TerminalClear>(request_id, result);
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::Detach(ask::Detach { stream }) => {
-                        let terminal = client.stream_session(stream);
-                        let run_detach = async move {
-                            let started_at = Instant::now();
-                            if let Some(target) = client
-                                .stream_session(stream)
-                                .and_then(|id| core.session(id))
-                            {
-                                let _ = blocking(move || {
-                                    session::detach(&target, stream);
-                                    Ok(())
-                                })
-                                .await;
-                            }
-                            client.forget_stream(stream);
-                            core.changed(What::View);
-                            client.answer::<ask::Detach>(request_id, Ok(()));
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        };
-                        match terminal {
-                            Some(id) => lanes.enqueue(LaneKey::Terminal(id), permit, run_detach),
-                            None => tasks.spawn(permit, run_detach),
-                        }
-                    }
-                    Request::Resize(ask::Resize { id, cols, rows }) => {
-                        lanes.enqueue(LaneKey::Terminal(id), permit, async move {
-                            let started_at = Instant::now();
-                            if cols < sikemux_grid::MIN_TERMINAL_COLUMNS {
-                                eprintln!(
-                                    "sikemux core: a client asked for {cols} columns in terminal {id}"
-                                );
-                            } else {
-                                core.spares().note_size(cols, rows);
-                            }
-                            let result = match validate_pty_dimensions(cols, rows) {
-                                Ok(()) => match session_or_missing(&core, id) {
-                                    Ok(target) => {
-                                        blocking(move || session::resize(&target, cols, rows)).await
-                                    }
-                                    Err(error) => Err(error),
-                                },
-                                Err(error) => Err(error.into()),
-                            };
-                            if result.is_ok() {
-                                core.changed(What::View);
-                            }
-                            client.answer::<ask::Resize>(request_id, result);
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::List => {
-                        tasks.spawn(permit, async move {
-                            let started_at = Instant::now();
-                            let list = blocking(move || Ok(core.session_infos())).await;
-                            client.answer::<ask::List>(request_id, list);
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::AcpStart(ask::AcpStart { mut launch }) => {
-                        let agent_id = launch.agent_id.clone();
-                        lanes.enqueue(LaneKey::Chat(agent_id), permit, async move {
-                            let started_at = Instant::now();
-                            let project_key = core
-                                .workspaces()
-                                .agent(&launch.agent_id)
-                                .map(|agent| agent.project);
-                            if super::yolo_policy::needs_on_demand_refresh_for_project_or_cwd(
-                                &core,
-                                project_key.as_deref(),
-                                &launch.cwd,
-                            ) {
-                                super::yolo_policy::refresh_if_expired_for_project_or_cwd(
-                                    &core,
-                                    project_key.as_deref(),
-                                    &launch.cwd,
-                                )
-                                .await;
-                            }
-                            let provider = launch.model_provider.as_deref();
-                            let model = launch.model.as_deref();
-                            let cli_refused = super::yolo_policy::refuses_agent(
-                                &core,
-                                &launch.cwd,
-                                &launch.provider,
-                            );
-                            let refused = cli_refused.or_else(|| {
-                                super::org_routes::refused(&core, &launch.cwd, provider, model)
-                            });
-                            let (clamped_mode, _) = super::yolo_policy::enforce_launch_for_project(
-                                &core,
-                                project_key.as_deref(),
-                                &launch.cwd,
-                                launch.permission_mode,
-                                &launch.provider,
-                            );
-                            launch.permission_mode = clamped_mode;
-                            let result = match refused.map_or_else(
-                                || chat::begin(&core, *launch, Some(&client), None, false, false),
-                                |why| Err(why.into()),
-                            ) {
-                                Ok(started) => chat::until_started(&core, started).await,
-                                Err(error) => Err(error),
-                            };
-                            client.answer::<ask::AcpStart>(request_id, result);
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::AcpAttach(ask::AcpAttach { agent_id, since }) => {
-                        lanes.enqueue(LaneKey::ChatAttach(agent_id.clone()), permit, async move {
-                            let started_at = Instant::now();
-                            chat::attach(&core, &client, request_id, &agent_id, since).await;
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::AcpHistory(ask::AcpHistory {
-                        agent_id,
-                        feed,
-                        before,
-                        turns,
-                    }) => {
-                        tasks.spawn(permit, async move {
-                            let started_at = Instant::now();
-                            let reading = core.clone();
-                            let page = blocking(move || {
-                                let page =
-                                    chat::history(&reading, &agent_id, &feed, before, turns)?;
-                                Ok(serde_json::to_value(page)?)
-                            })
-                            .await;
-                            client.answer::<ask::AcpHistory>(request_id, page);
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::AcpDetach(ask::AcpDetach { agent_id }) => {
-                        lanes.enqueue(LaneKey::ChatAttach(agent_id.clone()), permit, async move {
-                            let started_at = Instant::now();
-                            let detaching = core.clone();
-                            let client_id = client.id;
-                            let _ = blocking(move || {
-                                chat::detach(&detaching, client_id, &agent_id);
-                                Ok(())
-                            })
-                            .await;
-                            client.answer::<ask::AcpDetach>(request_id, Ok(()));
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::AcpWake(ask::AcpWake { agent_id }) => {
-                        lanes.enqueue(LaneKey::Chat(agent_id.clone()), permit, async move {
-                            let started_at = Instant::now();
-                            let result = super::launching::wake_chat(&core, agent_id).await;
-                            client.answer::<ask::AcpWake>(request_id, result);
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::AcpList => {
-                        tasks.spawn(permit, async move {
-                            let started_at = Instant::now();
-                            let local = client.peer.is_local();
-                            let chats = blocking(move || {
-                                let chats = if local {
-                                    core.chats().list()
-                                } else {
-                                    core.workspaces().listed(core.chats().list())
-                                };
-                                Ok(chats)
-                            })
-                            .await;
-                            client.answer::<ask::AcpList>(request_id, chats);
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::AcpPrompt(ask::AcpPrompt {
-                        agent_id,
-                        message_id,
-                        text,
-                        paths,
-                        context,
-                    }) => {
-                        lanes.enqueue(LaneKey::Chat(agent_id.clone()), permit, async move {
-                            let started_at = Instant::now();
-                            let params = chat_calls::PromptChatParams {
-                                agent_id,
-                                message_id,
-                                text,
-                                paths,
-                                context,
-                                steer: false,
-                            };
-                            let check_core = core.clone();
-                            let prep = blocking(move || {
-                                check_core.seen().person_wrote(&params.agent_id);
-                                super::usage::reach(&check_core, super::usage::Step::FirstMessage);
-                                let must_wake = chat_calls::must_wake(&check_core, &params);
-                                Ok((must_wake, params))
-                            })
-                            .await;
-                            let result = match prep {
-                                Ok((true, params)) => chat_calls::prompt_chat(&core, params).await,
-                                Ok((false, params)) => {
-                                    let prompt_core = core.clone();
-                                    blocking(move || chat_calls::prompt_awake(&prompt_core, params))
-                                        .await
-                                }
-                                Err(error) => Err(error),
-                            };
-                            client.answer::<ask::AcpPrompt>(request_id, result);
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::AcpEdit(ask::AcpEdit {
-                        agent_id,
-                        message_id,
-                        text,
-                        paths,
-                        context,
-                    }) => {
-                        lanes.enqueue(LaneKey::Chat(agent_id.clone()), permit, async move {
-                            let started_at = Instant::now();
-                            let result = chat_calls::edit_with(
-                                &core, agent_id, message_id, text, paths, context,
-                            )
-                            .await;
-                            client.answer::<ask::AcpEdit>(request_id, result);
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::AcpSteer(ask::AcpSteer {
-                        agent_id,
-                        text,
-                        paths,
-                        context,
-                    }) => {
-                        lanes.enqueue(LaneKey::Chat(agent_id.clone()), permit, async move {
-                            let started_at = Instant::now();
-                            let check_core = core.clone();
-                            let check_agent = agent_id.clone();
-                            let in_terminal = blocking(move || {
-                                Ok(check_core.workspaces().in_terminal(&check_agent))
-                            })
-                            .await;
-                            let result = match in_terminal {
-                                Ok(true) => {
-                                    let steer_core = core.clone();
-                                    blocking(move || {
-                                        chat_calls::steer_terminal(&steer_core, &agent_id, text)
-                                    })
-                                    .await
-                                }
-                                Ok(false) => {
-                                    chat_calls::steer_chat(&core, &agent_id, text, paths, context)
-                                        .await
-                                }
-                                Err(error) => Err(error),
-                            };
-                            client.answer::<ask::AcpSteer>(request_id, result);
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::AttachFile(ask::AttachFile {
-                        agent_id,
-                        name,
-                        mime,
-                        data,
-                    }) => {
-                        tasks.spawn(permit, async move {
-                            let started_at = Instant::now();
-                            let result = blocking(move || {
-                                let dir =
-                                    core.config().attachment_dir.clone().ok_or_else(|| {
-                                        CoreError::from("this host has nowhere to keep files")
-                                    })?;
-                                core.chats().running(&agent_id).map(drop).or_else(|error| {
-                                    (agent_id == THOUGHTS_OWNER
-                                        || core.open_agents().contains(&agent_id))
-                                    .then_some(())
-                                    .ok_or(error)
-                                })?;
-                                attachments::save(&dir, &name, &mime, &data)
-                            })
-                            .await;
-                            client.answer::<ask::AttachFile>(request_id, result);
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::Call(ask::Call { method, params }) => {
-                        let counted = calls::row(&method).counted;
-                        let draft_key = (method == "setDraft").then(|| {
-                            params
-                                .get("key")
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or_default()
-                                .to_owned()
-                        });
-                        let is_on_screen = method == "onScreen";
-                        let device = client.peer.device_id();
-                        let run_call = super::layout::asked_by(device, async move {
-                            let started_at = Instant::now();
-                            if !matches!(counted, Counted::No) {
-                                let activity_core = core.clone();
-                                let activity_method = method.clone();
-                                let activity_params = params.clone();
-                                let activity_peer = client.peer.clone();
-                                let _ = blocking(move || {
-                                    activity_core.activity_log().call_used(
-                                        counted,
-                                        &activity_method,
-                                        &activity_params,
-                                        &activity_peer,
-                                    );
-                                    Ok(())
-                                })
-                                .await;
-                            }
-                            let result = calls::call(core, &client, &method, params).await;
-                            client.answer::<ask::Call>(request_id, result);
-                            if received_at.elapsed() > SLOW_REQUEST {
-                                let label = format!("Call({method})");
-                                log_slow_request(
-                                    &label,
-                                    client.id,
-                                    request_id,
-                                    received_at,
-                                    started_at,
-                                );
-                            }
-                        });
-                        if let Some(key) = draft_key {
-                            lanes.enqueue(LaneKey::Draft(key), permit, run_call);
-                        } else if is_on_screen {
-                            lanes.enqueue(LaneKey::OnScreen, permit, run_call);
-                        } else {
-                            tasks.spawn(permit, run_call);
-                        }
-                    }
-                    Request::AcpCancel(ask::AcpCancel { agent_id }) => {
-                        lanes.enqueue(LaneKey::Chat(agent_id.clone()), permit, async move {
-                            let started_at = Instant::now();
-                            let result = blocking(move || chat::cancel(&core, &agent_id)).await;
-                            client.answer::<ask::AcpCancel>(request_id, result);
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::AcpStopTask(ask::AcpStopTask { agent_id, task_id }) => {
-                        tasks.spawn(permit, async move {
-                            let started_at = Instant::now();
-                            let result =
-                                blocking(move || chat::stop_task(&core, &agent_id, task_id)).await;
-                            client.answer::<ask::AcpStopTask>(request_id, result);
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::AcpPermissionReply(ask::AcpPermissionReply {
-                        agent_id,
-                        request_id: permission,
-                        option_id,
-                    }) => {
-                        tasks.spawn(permit, async move {
-                            let started_at = Instant::now();
-                            let peer = client.peer.clone();
-                            let result = blocking(move || {
-                                chat::reply_permission(
-                                    &core,
-                                    &agent_id,
-                                    &permission,
-                                    option_id,
-                                    &peer,
-                                )
-                            })
-                            .await;
-                            client.answer::<ask::AcpPermissionReply>(request_id, result);
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::AcpStop(ask::AcpStop { agent_id }) => {
-                        lanes.enqueue(LaneKey::Chat(agent_id.clone()), permit, async move {
-                            let started_at = Instant::now();
-                            let _ = blocking(move || {
-                                if let Some(chat) = core.chats().get(&agent_id) {
-                                    core.workspaces()
-                                        .note_stopping(chat.agent_id(), chat.current_now());
-                                }
-                                if core.chats().stop(&agent_id) {
-                                    core.note_agent_gone(&agent_id);
-                                }
-                                Ok(())
-                            })
-                            .await;
-                            client.answer::<ask::AcpStop>(request_id, Ok(()));
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::AcpSetPermissionMode(ask::AcpSetPermissionMode { agent_id, mode }) => {
-                        tasks.spawn(permit, async move {
-                            let started_at = Instant::now();
-                            let result = match super::yolo_policy::enforce_mode_switch(
-                                &core, &agent_id, mode,
-                            ) {
-                                sikemux_drivers::policy::YoloDecision::Allowed => {
-                                    match chat::start_permission_mode_switch(&core, &agent_id, mode)
-                                    {
-                                        Ok(chat::PendingPermissionMode::Done(result)) => result,
-                                        Ok(
-                                            pending @ chat::PendingPermissionMode::Waiting {
-                                                ..
-                                            },
-                                        ) => pending.finish().await,
-                                        Err(error) => Err(error),
-                                    }
-                                }
-                                sikemux_drivers::policy::YoloDecision::Denied { reason } => {
-                                    if super::yolo_policy::needs_on_demand_refresh_for_agent(
-                                        &core, &agent_id,
-                                    ) {
-                                        super::yolo_policy::refresh_if_expired_for_agent(
-                                            &core, &agent_id,
-                                        )
-                                        .await;
-                                        match super::yolo_policy::enforce_mode_switch(
-                                            &core, &agent_id, mode,
-                                        ) {
-                                            sikemux_drivers::policy::YoloDecision::Allowed => {
-                                                match chat::start_permission_mode_switch(
-                                                    &core, &agent_id, mode,
-                                                ) {
-                                                    Ok(pending) => pending.finish().await,
-                                                    Err(error) => Err(error),
-                                                }
-                                            }
-                                            sikemux_drivers::policy::YoloDecision::Denied {
-                                                reason,
-                                            } => Err(CoreError::from(reason)),
-                                        }
-                                    } else {
-                                        Err(CoreError::from(reason))
-                                    }
-                                }
-                            };
-                            client.answer::<ask::AcpSetPermissionMode>(request_id, result);
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::RemoteStatus => {
-                        tasks.spawn(permit, async move {
-                            let started_at = Instant::now();
-                            let status =
-                                blocking(move || Ok(Box::new(core.remote().status()))).await;
-                            client.answer::<ask::RemoteStatus>(request_id, status);
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::SetRemoteAccess(ask::SetRemoteAccess { enabled }) => {
-                        tasks.spawn(permit, async move {
-                            let started_at = Instant::now();
-                            let result = match sign(&core, &client, signs).await {
-                                Ok(()) => remote::set_enabled(&core, enabled).await,
-                                Err(refused) => Err(refused),
-                            };
-                            client.answer::<ask::SetRemoteAccess>(request_id, result.map(Box::new));
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::SetDeviceAccess(ask::SetDeviceAccess { id, access }) => {
-                        tasks.spawn(permit, async move {
-                            let started_at = Instant::now();
-                            let result = sign(&core, &client, signs)
-                                .await
-                                .and_then(|()| remote::set_access(&core, &id, access));
-                            client.answer::<ask::SetDeviceAccess>(request_id, result.map(Box::new));
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::BackdropImage => {
-                        tasks.spawn(permit, async move {
-                            let started_at = Instant::now();
-                            let result =
-                                blocking(move || Ok(core.workspaces().backdrop_image())).await;
-                            client.answer::<ask::BackdropImage>(request_id, result);
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::PublishOnScreen(ask::PublishOnScreen { agent_ids, focused }) => {
-                        lanes.enqueue(LaneKey::OnScreen, permit, async move {
-                            let started_at = Instant::now();
-                            let screen_client = client.clone();
-                            let _ = blocking(move || {
-                                if !core.seen().window_in_front_if_open(&screen_client, focused) {
-                                    return Ok(());
-                                }
-                                if focused {
-                                    super::notch::poke(&core);
-                                }
-                                super::seen::on_screen(
-                                    &core,
-                                    &screen_client,
-                                    agent_ids,
-                                    focused,
-                                    true,
-                                );
-                                Ok(())
-                            })
-                            .await;
-                            client.answer::<ask::PublishOnScreen>(request_id, Ok(()));
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::FocusAgent(ask::FocusAgent { agent_id }) => {
-                        lanes.enqueue(LaneKey::OnScreen, permit, async move {
-                            let started_at = Instant::now();
-                            let result = blocking(move || {
-                                if core.window().focus(agent_id) {
-                                    Ok(())
-                                } else {
-                                    Err(window::not_open("show that agent").into())
-                                }
-                            })
-                            .await;
-                            client.answer::<ask::FocusAgent>(request_id, result);
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::SetNotifications(ask::SetNotifications { key_id, key, prefs }) => {
-                        lanes.enqueue(LaneKey::Remote, permit, async move {
-                            let started_at = Instant::now();
-                            let peer = client.peer.clone();
-                            let result = blocking(move || {
-                                let result = match &peer {
-                                    Peer::Device { id } => {
-                                        core.remote().set_notifications(id, key_id, &key, prefs)
-                                    }
-                                    Peer::App | Peer::Local | Peer::Share { .. } => {
-                                        Err("only a paired phone can ask for notifications".into())
-                                    }
-                                };
-                                if result.is_ok() {
-                                    remote::announce(&core);
-                                }
-                                result
-                            })
-                            .await;
-                            client.answer::<ask::SetNotifications>(request_id, result);
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::ClearNotifications => {
-                        lanes.enqueue(LaneKey::Remote, permit, async move {
-                            let started_at = Instant::now();
-                            let peer = client.peer.clone();
-                            let result = blocking(move || {
-                                let result = match &peer {
-                                    Peer::Device { id } => core.remote().clear_notifications(id),
-                                    Peer::App | Peer::Local | Peer::Share { .. } => {
-                                        Err("only a paired phone has notifications to stop".into())
-                                    }
-                                };
-                                if result.is_ok() {
-                                    remote::announce(&core);
-                                }
-                                result
-                            })
-                            .await;
-                            client.answer::<ask::ClearNotifications>(request_id, result);
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::Host => {
-                        tasks.spawn(permit, async move {
-                            let started_at = Instant::now();
-                            let access = match &client.peer {
-                                Peer::Device { id } => {
-                                    core.remote().standing_of(id).map(|it| it.access)
-                                }
-                                _ => None,
-                            };
-                            let host = blocking(move || {
-                                let base = host::info();
-                                Ok(serde_json::to_value(sikemux_view::device::HostInfo {
-                                    kind: core.host_mode().host_kind(),
-                                    access,
-                                    shed: core.host_mode().shed_meta(),
-                                    ..base
-                                })?)
-                            })
-                            .await;
-                            client.answer::<ask::Host>(request_id, host);
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::StartChat(ask::StartChat {
-                        launcher,
-                        project,
-                        permission_mode,
-                        model,
-                        effort,
-                    }) => {
-                        let choice = workspace::ChatChoice {
-                            launcher,
-                            project,
-                            permission_mode,
-                            model,
-                            effort,
-                            resume_id: None,
-                            cwd: None,
-                            title: None,
-                            terminal: false,
-                        };
-                        tasks.spawn(permit, async move {
-                            let started_at = Instant::now();
-                            super::launching::start_chat(&core, &client, request_id, choice).await;
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::ResumeChat(ask::ResumeChat {
-                        recent,
-                        permission_mode,
-                        model,
-                        effort,
-                    }) => {
-                        let choice = workspace::ResumeChoice {
-                            recent,
-                            permission_mode,
-                            model,
-                            effort,
-                        };
-                        tasks.spawn(permit, async move {
-                            let started_at = Instant::now();
-                            super::launching::resume_chat(&core, &client, request_id, choice).await;
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::AnswerPairing(ask::AnswerPairing { id, allow, access }) => {
-                        tasks.spawn(permit, async move {
-                            let started_at = Instant::now();
-                            let result = sign(&core, &client, signs)
-                                .await
-                                .and_then(|()| core.remote().answer(&id, allow.then_some(access)))
-                                .map(|()| remote::announce(&core));
-                            client.answer::<ask::AnswerPairing>(request_id, result.map(Box::new));
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::AllowDevices(ask::AllowDevices { devices }) => {
-                        tasks.spawn(permit, async move {
-                            let started_at = Instant::now();
-                            let result = sign(&core, &client, signs)
-                                .await
-                                .and_then(|()| core.remote().allow(devices))
-                                .map(|()| remote::announce(&core));
-                            client.answer::<ask::AllowDevices>(request_id, result.map(Box::new));
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::Unpair => {
-                        let Peer::Device { id } = &client.peer else {
-                            client.respond(
-                                request_id,
-                                Err("only a paired device can unpair itself".into()),
-                            );
-                            continue;
-                        };
-                        let id = id.clone();
-                        sikemux_base::runtime::spawn_task(async move {
-                            let _permit = permit;
-                            let started_at = Instant::now();
-                            client.answer::<ask::Unpair>(request_id, Ok(()));
-                            client.wait_flushed(SHUTDOWN_FLUSH).await;
-                            if let Err(error) = remote::forget_leaving(&core, &id) {
-                                eprintln!("sikemux core: could not unpair {id}: {error}");
-                            }
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::SignRegistration(ask::SignRegistration { nonce, user_id }) => {
-                        tasks.spawn(permit, async move {
-                            let started_at = Instant::now();
-                            let result = match sign(&core, &client, signs).await {
-                                Ok(()) => {
-                                    account::host_registration(
-                                        &core,
-                                        &nonce,
-                                        &user_id,
-                                        &client.peer,
-                                    )
-                                    .await
-                                }
-                                Err(refused) => Err(refused),
-                            };
-                            client.answer::<ask::SignRegistration>(request_id, result);
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::SetOwner(ask::SetOwner { owner }) => {
-                        tasks.spawn(permit, async move {
-                            let started_at = Instant::now();
-                            let result = match sign(&core, &client, signs).await {
-                                Ok(()) => remote::set_owner(&core, owner, &client.peer).await,
-                                Err(refused) => Err(refused),
-                            };
-                            client.answer::<ask::SetOwner>(request_id, result.map(Box::new));
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::RevokeDevice(ask::RevokeDevice { id }) => {
-                        lanes.enqueue(LaneKey::Remote, permit, async move {
-                            let started_at = Instant::now();
-                            let result = blocking(move || remote::revoke(&core, &id)).await;
-                            client.answer::<ask::RevokeDevice>(request_id, result.map(Box::new));
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::AcpSetConfig(ask::AcpSetConfig {
-                        agent_id,
-                        config_id,
-                        value,
-                    }) => {
-                        tasks.spawn(permit, async move {
-                            let started_at = Instant::now();
-                            super::yolo_policy::refresh_if_expired_for_agent(&core, &agent_id)
-                                .await;
-                            let result = chat::set_config(&core, &agent_id, config_id, value).await;
-                            client.answer::<ask::AcpSetConfig>(request_id, result);
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::AcpSwitchAccount(ask::AcpSwitchAccount { agent_id, account }) => {
-                        tasks.spawn(permit, async move {
-                            let started_at = Instant::now();
-                            let result = chat::move_chat(&core, &agent_id, account).await;
-                            client.answer::<ask::AcpSwitchAccount>(request_id, result);
-                            log_slow_request(kind, client.id, request_id, received_at, started_at);
-                        });
-                    }
-                    Request::SetForeground(_) | Request::WatchView => {}
+                match terminal {
+                    Some(id) => self
+                        .lanes
+                        .enqueue(LaneKey::Terminal(id), permit, run_detach),
+                    None => self.tasks.spawn(permit, run_detach),
                 }
             }
+            Request::Resize(ask::Resize { id, cols, rows }) => {
+                self.lanes
+                    .enqueue(LaneKey::Terminal(id), permit, async move {
+                        let started_at = Instant::now();
+                        if cols < sikemux_grid::MIN_TERMINAL_COLUMNS {
+                            eprintln!(
+                                "sikemux core: a client asked for {cols} columns in terminal {id}"
+                            );
+                        } else {
+                            core.spares().note_size(cols, rows);
+                        }
+                        let result = match validate_pty_dimensions(cols, rows) {
+                            Ok(()) => match session_or_missing(&core, id) {
+                                Ok(target) => {
+                                    blocking(move || session::resize(&target, cols, rows)).await
+                                }
+                                Err(error) => Err(error),
+                            },
+                            Err(error) => Err(error.into()),
+                        };
+                        if result.is_ok() {
+                            core.changed(What::View);
+                        }
+                        client.answer::<ask::Resize>(request_id, result);
+                        log_slow_request(kind, client.id, request_id, received_at, started_at);
+                    });
+            }
+            Request::List => {
+                self.tasks.spawn(permit, async move {
+                    let started_at = Instant::now();
+                    let list = blocking(move || Ok(core.session_infos())).await;
+                    client.answer::<ask::List>(request_id, list);
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
+                });
+            }
+            Request::AcpStart(ask::AcpStart { mut launch }) => {
+                let agent_id = launch.agent_id.clone();
+                self.lanes
+                    .enqueue(LaneKey::Chat(agent_id), permit, async move {
+                        let started_at = Instant::now();
+                        let project_key = core
+                            .workspaces()
+                            .agent(&launch.agent_id)
+                            .map(|agent| agent.project);
+                        if super::yolo_policy::needs_on_demand_refresh_for_project_or_cwd(
+                            &core,
+                            project_key.as_deref(),
+                            &launch.cwd,
+                        ) {
+                            super::yolo_policy::refresh_if_expired_for_project_or_cwd(
+                                &core,
+                                project_key.as_deref(),
+                                &launch.cwd,
+                            )
+                            .await;
+                        }
+                        let provider = launch.model_provider.as_deref();
+                        let model = launch.model.as_deref();
+                        let cli_refused =
+                            super::yolo_policy::refuses_agent(&core, &launch.cwd, &launch.provider);
+                        let refused = cli_refused.or_else(|| {
+                            super::org_routes::refused(&core, &launch.cwd, provider, model)
+                        });
+                        let (clamped_mode, _) = super::yolo_policy::enforce_launch_for_project(
+                            &core,
+                            project_key.as_deref(),
+                            &launch.cwd,
+                            launch.permission_mode,
+                            &launch.provider,
+                        );
+                        launch.permission_mode = clamped_mode;
+                        let result = match refused.map_or_else(
+                            || chat::begin(&core, *launch, Some(&client), None, false, false),
+                            |why| Err(why.into()),
+                        ) {
+                            Ok(started) => chat::until_started(&core, started).await,
+                            Err(error) => Err(error),
+                        };
+                        client.answer::<ask::AcpStart>(request_id, result);
+                        log_slow_request(kind, client.id, request_id, received_at, started_at);
+                    });
+            }
+            Request::AcpAttach(ask::AcpAttach { agent_id, since }) => {
+                self.lanes
+                    .enqueue(LaneKey::ChatAttach(agent_id.clone()), permit, async move {
+                        let started_at = Instant::now();
+                        chat::attach(&core, &client, request_id, &agent_id, since).await;
+                        log_slow_request(kind, client.id, request_id, received_at, started_at);
+                    });
+            }
+            Request::AcpHistory(ask::AcpHistory {
+                agent_id,
+                feed,
+                before,
+                turns,
+            }) => {
+                self.tasks.spawn(permit, async move {
+                    let started_at = Instant::now();
+                    let reading = core.clone();
+                    let page = blocking(move || {
+                        let page = chat::history(&reading, &agent_id, &feed, before, turns)?;
+                        Ok(serde_json::to_value(page)?)
+                    })
+                    .await;
+                    client.answer::<ask::AcpHistory>(request_id, page);
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
+                });
+            }
+            Request::AcpDetach(ask::AcpDetach { agent_id }) => {
+                self.lanes
+                    .enqueue(LaneKey::ChatAttach(agent_id.clone()), permit, async move {
+                        let started_at = Instant::now();
+                        let detaching = core.clone();
+                        let client_id = client.id;
+                        let _ = blocking(move || {
+                            chat::detach(&detaching, client_id, &agent_id);
+                            Ok(())
+                        })
+                        .await;
+                        client.answer::<ask::AcpDetach>(request_id, Ok(()));
+                        log_slow_request(kind, client.id, request_id, received_at, started_at);
+                    });
+            }
+            Request::AcpWake(ask::AcpWake { agent_id }) => {
+                self.lanes
+                    .enqueue(LaneKey::Chat(agent_id.clone()), permit, async move {
+                        let started_at = Instant::now();
+                        let result = super::launching::wake_chat(&core, agent_id).await;
+                        client.answer::<ask::AcpWake>(request_id, result);
+                        log_slow_request(kind, client.id, request_id, received_at, started_at);
+                    });
+            }
+            Request::AcpList => {
+                self.tasks.spawn(permit, async move {
+                    let started_at = Instant::now();
+                    let local = client.peer.is_local();
+                    let chats = blocking(move || {
+                        let chats = if local {
+                            core.chats().list()
+                        } else {
+                            core.workspaces().listed(core.chats().list())
+                        };
+                        Ok(chats)
+                    })
+                    .await;
+                    client.answer::<ask::AcpList>(request_id, chats);
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
+                });
+            }
+            Request::AcpPrompt(ask::AcpPrompt {
+                agent_id,
+                message_id,
+                text,
+                paths,
+                context,
+            }) => {
+                self.lanes
+                    .enqueue(LaneKey::Chat(agent_id.clone()), permit, async move {
+                        let started_at = Instant::now();
+                        let params = chat_calls::PromptChatParams {
+                            agent_id,
+                            message_id,
+                            text,
+                            paths,
+                            context,
+                            steer: false,
+                        };
+                        let check_core = core.clone();
+                        let prep = blocking(move || {
+                            check_core.seen().person_wrote(&params.agent_id);
+                            super::usage::reach(&check_core, super::usage::Step::FirstMessage);
+                            let must_wake = chat_calls::must_wake(&check_core, &params);
+                            Ok((must_wake, params))
+                        })
+                        .await;
+                        let result = match prep {
+                            Ok((true, params)) => chat_calls::prompt_chat(&core, params).await,
+                            Ok((false, params)) => {
+                                let prompt_core = core.clone();
+                                blocking(move || chat_calls::prompt_awake(&prompt_core, params))
+                                    .await
+                            }
+                            Err(error) => Err(error),
+                        };
+                        client.answer::<ask::AcpPrompt>(request_id, result);
+                        log_slow_request(kind, client.id, request_id, received_at, started_at);
+                    });
+            }
+            Request::AcpEdit(ask::AcpEdit {
+                agent_id,
+                message_id,
+                text,
+                paths,
+                context,
+            }) => {
+                self.lanes
+                    .enqueue(LaneKey::Chat(agent_id.clone()), permit, async move {
+                        let started_at = Instant::now();
+                        let result = chat_calls::edit_with(
+                            &core, agent_id, message_id, text, paths, context,
+                        )
+                        .await;
+                        client.answer::<ask::AcpEdit>(request_id, result);
+                        log_slow_request(kind, client.id, request_id, received_at, started_at);
+                    });
+            }
+            Request::AcpSteer(ask::AcpSteer {
+                agent_id,
+                text,
+                paths,
+                context,
+            }) => {
+                self.lanes
+                    .enqueue(LaneKey::Chat(agent_id.clone()), permit, async move {
+                        let started_at = Instant::now();
+                        let check_core = core.clone();
+                        let check_agent = agent_id.clone();
+                        let in_terminal =
+                            blocking(move || Ok(check_core.workspaces().in_terminal(&check_agent)))
+                                .await;
+                        let result = match in_terminal {
+                            Ok(true) => {
+                                let steer_core = core.clone();
+                                blocking(move || {
+                                    chat_calls::steer_terminal(&steer_core, &agent_id, text)
+                                })
+                                .await
+                            }
+                            Ok(false) => {
+                                chat_calls::steer_chat(&core, &agent_id, text, paths, context).await
+                            }
+                            Err(error) => Err(error),
+                        };
+                        client.answer::<ask::AcpSteer>(request_id, result);
+                        log_slow_request(kind, client.id, request_id, received_at, started_at);
+                    });
+            }
+            Request::AttachFile(ask::AttachFile {
+                agent_id,
+                name,
+                mime,
+                data,
+            }) => {
+                spawn_core(permit, async move {
+                    let started_at = Instant::now();
+                    let result = blocking(move || {
+                        let dir = core.config().attachment_dir.clone().ok_or_else(|| {
+                            CoreError::from("this host has nowhere to keep files")
+                        })?;
+                        core.chats().running(&agent_id).map(drop).or_else(|error| {
+                            (agent_id == THOUGHTS_OWNER || core.open_agents().contains(&agent_id))
+                                .then_some(())
+                                .ok_or(error)
+                        })?;
+                        attachments::save(&dir, &name, &mime, &data)
+                    })
+                    .await;
+                    client.answer::<ask::AttachFile>(request_id, result);
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
+                });
+            }
+            Request::Call(ask::Call { method, params }) => {
+                let counted = calls::row(&method).counted;
+                let draft_key = (method == "setDraft").then(|| {
+                    params
+                        .get("key")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned()
+                });
+                let is_on_screen = method == "onScreen";
+                let device = client.peer.device_id();
+                let run_call = super::layout::asked_by(device, async move {
+                    let started_at = Instant::now();
+                    if !matches!(counted, Counted::No) {
+                        let activity_core = core.clone();
+                        let activity_method = method.clone();
+                        let activity_params = params.clone();
+                        let activity_peer = client.peer.clone();
+                        let _ = blocking(move || {
+                            activity_core.activity_log().call_used(
+                                counted,
+                                &activity_method,
+                                &activity_params,
+                                &activity_peer,
+                            );
+                            Ok(())
+                        })
+                        .await;
+                    }
+                    let result = calls::call(core, &client, &method, params).await;
+                    client.answer::<ask::Call>(request_id, result);
+                    if received_at.elapsed() > SLOW_REQUEST {
+                        let label = format!("Call({method})");
+                        log_slow_request(&label, client.id, request_id, received_at, started_at);
+                    }
+                });
+                if let Some(key) = draft_key {
+                    self.lanes.enqueue(LaneKey::Draft(key), permit, run_call);
+                } else if is_on_screen {
+                    self.lanes.enqueue(LaneKey::OnScreen, permit, run_call);
+                } else {
+                    spawn_core(permit, run_call);
+                }
+            }
+            Request::AcpCancel(ask::AcpCancel { agent_id }) => {
+                spawn_core(permit, async move {
+                    let started_at = Instant::now();
+                    let result = blocking(move || chat::cancel(&core, &agent_id)).await;
+                    client.answer::<ask::AcpCancel>(request_id, result);
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
+                });
+            }
+            Request::AcpStopTask(ask::AcpStopTask { agent_id, task_id }) => {
+                spawn_core(permit, async move {
+                    let started_at = Instant::now();
+                    let result = blocking(move || chat::stop_task(&core, &agent_id, task_id)).await;
+                    client.answer::<ask::AcpStopTask>(request_id, result);
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
+                });
+            }
+            Request::AcpPermissionReply(ask::AcpPermissionReply {
+                agent_id,
+                request_id: permission,
+                option_id,
+            }) => {
+                spawn_core(permit, async move {
+                    let started_at = Instant::now();
+                    let peer = client.peer.clone();
+                    let result = blocking(move || {
+                        chat::reply_permission(&core, &agent_id, &permission, option_id, &peer)
+                    })
+                    .await;
+                    client.answer::<ask::AcpPermissionReply>(request_id, result);
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
+                });
+            }
+            Request::AcpStop(ask::AcpStop { agent_id }) => {
+                spawn_core(permit, async move {
+                    let started_at = Instant::now();
+                    let _ = blocking(move || {
+                        if let Some(chat) = core.chats().get(&agent_id) {
+                            core.workspaces()
+                                .note_stopping(chat.agent_id(), chat.current_now());
+                        }
+                        if core.chats().stop(&agent_id) {
+                            core.note_agent_gone(&agent_id);
+                        }
+                        Ok(())
+                    })
+                    .await;
+                    client.answer::<ask::AcpStop>(request_id, Ok(()));
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
+                });
+            }
+            Request::AcpSetPermissionMode(ask::AcpSetPermissionMode { agent_id, mode }) => {
+                spawn_core(permit, async move {
+                    let started_at = Instant::now();
+                    let result =
+                        match super::yolo_policy::enforce_mode_switch(&core, &agent_id, mode) {
+                            sikemux_drivers::policy::YoloDecision::Allowed => {
+                                match chat::start_permission_mode_switch(&core, &agent_id, mode) {
+                                    Ok(chat::PendingPermissionMode::Done(result)) => result,
+                                    Ok(pending @ chat::PendingPermissionMode::Waiting { .. }) => {
+                                        pending.finish().await
+                                    }
+                                    Err(error) => Err(error),
+                                }
+                            }
+                            sikemux_drivers::policy::YoloDecision::Denied { reason } => {
+                                if super::yolo_policy::needs_on_demand_refresh_for_agent(
+                                    &core, &agent_id,
+                                ) {
+                                    super::yolo_policy::refresh_if_expired_for_agent(
+                                        &core, &agent_id,
+                                    )
+                                    .await;
+                                    match super::yolo_policy::enforce_mode_switch(
+                                        &core, &agent_id, mode,
+                                    ) {
+                                        sikemux_drivers::policy::YoloDecision::Allowed => {
+                                            match chat::start_permission_mode_switch(
+                                                &core, &agent_id, mode,
+                                            ) {
+                                                Ok(pending) => pending.finish().await,
+                                                Err(error) => Err(error),
+                                            }
+                                        }
+                                        sikemux_drivers::policy::YoloDecision::Denied {
+                                            reason,
+                                        } => Err(CoreError::from(reason)),
+                                    }
+                                } else {
+                                    Err(CoreError::from(reason))
+                                }
+                            }
+                        };
+                    client.answer::<ask::AcpSetPermissionMode>(request_id, result);
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
+                });
+            }
+            Request::RemoteStatus => {
+                self.tasks.spawn(permit, async move {
+                    let started_at = Instant::now();
+                    let status = blocking(move || Ok(Box::new(core.remote().status()))).await;
+                    client.answer::<ask::RemoteStatus>(request_id, status);
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
+                });
+            }
+            Request::SetRemoteAccess(ask::SetRemoteAccess { enabled }) => {
+                spawn_core(permit, async move {
+                    let started_at = Instant::now();
+                    let result = match sign(&core, &client, signs).await {
+                        Ok(()) => remote::set_enabled(&core, enabled).await,
+                        Err(refused) => Err(refused),
+                    };
+                    client.answer::<ask::SetRemoteAccess>(request_id, result.map(Box::new));
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
+                });
+            }
+            Request::SetDeviceAccess(ask::SetDeviceAccess { id, access }) => {
+                spawn_core(permit, async move {
+                    let started_at = Instant::now();
+                    let result = sign(&core, &client, signs)
+                        .await
+                        .and_then(|()| remote::set_access(&core, &id, access));
+                    client.answer::<ask::SetDeviceAccess>(request_id, result.map(Box::new));
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
+                });
+            }
+            Request::BackdropImage => {
+                self.tasks.spawn(permit, async move {
+                    let started_at = Instant::now();
+                    let result = blocking(move || Ok(core.workspaces().backdrop_image())).await;
+                    client.answer::<ask::BackdropImage>(request_id, result);
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
+                });
+            }
+            Request::PublishOnScreen(ask::PublishOnScreen { agent_ids, focused }) => {
+                self.lanes.enqueue(LaneKey::OnScreen, permit, async move {
+                    let started_at = Instant::now();
+                    let screen_client = client.clone();
+                    let _ = blocking(move || {
+                        if !core.seen().window_in_front_if_open(&screen_client, focused) {
+                            return Ok(());
+                        }
+                        if focused {
+                            super::notch::poke(&core);
+                        }
+                        super::seen::on_screen(&core, &screen_client, agent_ids, focused, true);
+                        Ok(())
+                    })
+                    .await;
+                    client.answer::<ask::PublishOnScreen>(request_id, Ok(()));
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
+                });
+            }
+            Request::FocusAgent(ask::FocusAgent { agent_id }) => {
+                self.lanes.enqueue(LaneKey::OnScreen, permit, async move {
+                    let started_at = Instant::now();
+                    let result = blocking(move || {
+                        if core.window().focus(agent_id) {
+                            Ok(())
+                        } else {
+                            Err(window::not_open("show that agent").into())
+                        }
+                    })
+                    .await;
+                    client.answer::<ask::FocusAgent>(request_id, result);
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
+                });
+            }
+            Request::SetNotifications(ask::SetNotifications { key_id, key, prefs }) => {
+                self.lanes.enqueue(LaneKey::Remote, permit, async move {
+                    let started_at = Instant::now();
+                    let peer = client.peer.clone();
+                    let result = blocking(move || {
+                        let result = match &peer {
+                            Peer::Device { id } => {
+                                core.remote().set_notifications(id, key_id, &key, prefs)
+                            }
+                            Peer::App | Peer::Local | Peer::Share { .. } => {
+                                Err("only a paired phone can ask for notifications".into())
+                            }
+                        };
+                        if result.is_ok() {
+                            remote::announce(&core);
+                        }
+                        result
+                    })
+                    .await;
+                    client.answer::<ask::SetNotifications>(request_id, result);
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
+                });
+            }
+            Request::ClearNotifications => {
+                self.lanes.enqueue(LaneKey::Remote, permit, async move {
+                    let started_at = Instant::now();
+                    let peer = client.peer.clone();
+                    let result = blocking(move || {
+                        let result = match &peer {
+                            Peer::Device { id } => core.remote().clear_notifications(id),
+                            Peer::App | Peer::Local | Peer::Share { .. } => {
+                                Err("only a paired phone has notifications to stop".into())
+                            }
+                        };
+                        if result.is_ok() {
+                            remote::announce(&core);
+                        }
+                        result
+                    })
+                    .await;
+                    client.answer::<ask::ClearNotifications>(request_id, result);
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
+                });
+            }
+            Request::Host => {
+                self.tasks.spawn(permit, async move {
+                    let started_at = Instant::now();
+                    let access = match &client.peer {
+                        Peer::Device { id } => core.remote().standing_of(id).map(|it| it.access),
+                        _ => None,
+                    };
+                    let host = blocking(move || {
+                        let base = host::info();
+                        Ok(serde_json::to_value(sikemux_view::device::HostInfo {
+                            kind: core.host_mode().host_kind(),
+                            access,
+                            shed: core.host_mode().shed_meta(),
+                            ..base
+                        })?)
+                    })
+                    .await;
+                    client.answer::<ask::Host>(request_id, host);
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
+                });
+            }
+            Request::StartChat(ask::StartChat {
+                launcher,
+                project,
+                permission_mode,
+                model,
+                effort,
+            }) => {
+                let choice = workspace::ChatChoice {
+                    launcher,
+                    project,
+                    permission_mode,
+                    model,
+                    effort,
+                    resume_id: None,
+                    cwd: None,
+                    title: None,
+                    terminal: false,
+                };
+                spawn_core(permit, async move {
+                    let started_at = Instant::now();
+                    super::launching::start_chat(&core, &client, request_id, choice).await;
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
+                });
+            }
+            Request::ResumeChat(ask::ResumeChat {
+                recent,
+                permission_mode,
+                model,
+                effort,
+            }) => {
+                let choice = workspace::ResumeChoice {
+                    recent,
+                    permission_mode,
+                    model,
+                    effort,
+                };
+                spawn_core(permit, async move {
+                    let started_at = Instant::now();
+                    super::launching::resume_chat(&core, &client, request_id, choice).await;
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
+                });
+            }
+            Request::AnswerPairing(ask::AnswerPairing { id, allow, access }) => {
+                spawn_core(permit, async move {
+                    let started_at = Instant::now();
+                    let result = sign(&core, &client, signs)
+                        .await
+                        .and_then(|()| core.remote().answer(&id, allow.then_some(access)))
+                        .map(|()| remote::announce(&core));
+                    client.answer::<ask::AnswerPairing>(request_id, result.map(Box::new));
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
+                });
+            }
+            Request::AllowDevices(ask::AllowDevices { devices }) => {
+                spawn_core(permit, async move {
+                    let started_at = Instant::now();
+                    let result = sign(&core, &client, signs)
+                        .await
+                        .and_then(|()| core.remote().allow(devices))
+                        .map(|()| remote::announce(&core));
+                    client.answer::<ask::AllowDevices>(request_id, result.map(Box::new));
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
+                });
+            }
+            Request::Unpair => {
+                let Peer::Device { id } = &client.peer else {
+                    client.respond(
+                        request_id,
+                        Err("only a paired device can unpair itself".into()),
+                    );
+                    return;
+                };
+                let id = id.clone();
+                spawn_core(permit, async move {
+                    let started_at = Instant::now();
+                    client.answer::<ask::Unpair>(request_id, Ok(()));
+                    client.wait_flushed(SHUTDOWN_FLUSH).await;
+                    if let Err(error) = remote::forget_leaving(&core, &id) {
+                        eprintln!("sikemux core: could not unpair {id}: {error}");
+                    }
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
+                });
+            }
+            Request::SignRegistration(ask::SignRegistration { nonce, user_id }) => {
+                spawn_core(permit, async move {
+                    let started_at = Instant::now();
+                    let result = match sign(&core, &client, signs).await {
+                        Ok(()) => {
+                            account::host_registration(&core, &nonce, &user_id, &client.peer).await
+                        }
+                        Err(refused) => Err(refused),
+                    };
+                    client.answer::<ask::SignRegistration>(request_id, result);
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
+                });
+            }
+            Request::SetOwner(ask::SetOwner { owner }) => {
+                spawn_core(permit, async move {
+                    let started_at = Instant::now();
+                    let result = match sign(&core, &client, signs).await {
+                        Ok(()) => remote::set_owner(&core, owner, &client.peer).await,
+                        Err(refused) => Err(refused),
+                    };
+                    client.answer::<ask::SetOwner>(request_id, result.map(Box::new));
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
+                });
+            }
+            Request::RevokeDevice(ask::RevokeDevice { id }) => {
+                self.lanes.enqueue(LaneKey::Remote, permit, async move {
+                    let started_at = Instant::now();
+                    let result = blocking(move || remote::revoke(&core, &id)).await;
+                    client.answer::<ask::RevokeDevice>(request_id, result.map(Box::new));
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
+                });
+            }
+            Request::AcpSetConfig(ask::AcpSetConfig {
+                agent_id,
+                config_id,
+                value,
+            }) => {
+                spawn_core(permit, async move {
+                    let started_at = Instant::now();
+                    super::yolo_policy::refresh_if_expired_for_agent(&core, &agent_id).await;
+                    let result = chat::set_config(&core, &agent_id, config_id, value).await;
+                    client.answer::<ask::AcpSetConfig>(request_id, result);
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
+                });
+            }
+            Request::AcpSwitchAccount(ask::AcpSwitchAccount { agent_id, account }) => {
+                spawn_core(permit, async move {
+                    let started_at = Instant::now();
+                    let result = chat::move_chat(&core, &agent_id, account).await;
+                    client.answer::<ask::AcpSwitchAccount>(request_id, result);
+                    log_slow_request(kind, client.id, request_id, received_at, started_at);
+                });
+            }
         }
-        let dispatch_elapsed = received_at.elapsed();
-        if dispatch_elapsed > SLOW_REQUEST {
-            eprintln!(
-                "sikemux core: slow request dispatch {kind} took {}ms (client {}, request {})",
-                dispatch_elapsed.as_millis(),
-                client_id,
-                request_id
-            );
+    }
+}
+
+/// Dispatches requests from one client without head-of-line blocking: slow or blocking handlers
+/// are offloaded, dependent requests for the same target serialize on a per-target lane, and
+/// control/recovery RPCs bypass data-plane saturation.
+pub(super) async fn run(
+    core: &Arc<Core>,
+    client: &Arc<ClientConn>,
+    queue: mpsc::Receiver<(RequestId, Request)>,
+) {
+    run_inner(
+        core,
+        client,
+        queue,
+        Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
+        MAX_DEFERRED_REQUESTS,
+        KeyedLanes::new(),
+        ConnectionTasks::new(),
+    )
+    .await;
+}
+
+async fn run_inner(
+    core: &Arc<Core>,
+    client: &Arc<ClientConn>,
+    mut queue: mpsc::Receiver<(RequestId, Request)>,
+    in_flight: Arc<Semaphore>,
+    max_deferred: usize,
+    lanes: KeyedLanes,
+    tasks: ConnectionTasks,
+) {
+    let max_deferred = max_deferred.max(1);
+    let mut dispatcher = Dispatcher {
+        core,
+        client,
+        lanes,
+        tasks,
+    };
+    let mut deferred: VecDeque<PendingRequest> = VecDeque::new();
+    loop {
+        tokio::select! {
+            biased;
+            permit = Arc::clone(&in_flight).acquire_owned(), if !deferred.is_empty() => {
+                let Ok(permit) = permit else {
+                    break;
+                };
+                if let Some(item) = deferred.pop_front() {
+                    dispatcher.dispatch(item, Some(permit));
+                }
+            }
+            incoming = queue.recv(), if deferred.len() < max_deferred => {
+                let Some((request_id, request)) = incoming else {
+                    break;
+                };
+                let received_at = Instant::now();
+                let rule = access::rule(&request, super::base::access_of);
+                if let Err(refused) = admit(core, client, &rule) {
+                    client.respond(request_id, Err(refused));
+                    continue;
+                }
+                let item = PendingRequest {
+                    request_id,
+                    request,
+                    received_at,
+                    signs: rule.signs,
+                };
+                if is_control_request(&item.request) {
+                    dispatcher.dispatch(item, None);
+                } else if deferred.is_empty() {
+                    match Arc::clone(&in_flight).try_acquire_owned() {
+                        Ok(permit) => dispatcher.dispatch(item, Some(permit)),
+                        Err(_) => deferred.push_back(item),
+                    }
+                } else {
+                    deferred.push_back(item);
+                }
+            }
         }
     }
 }
@@ -1452,7 +1548,17 @@ async fn shutdown(core: Arc<Core>, client: Arc<ClientConn>, request_id: RequestI
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sikemux_wire::protocol::ServerMessage;
     use tokio::sync::{oneshot, Notify};
+
+    fn decode_reply_id(frame: &[u8]) -> Option<RequestId> {
+        let payload = frame.get(5..)?;
+        match serde_json::from_slice::<ServerMessage>(payload).ok()? {
+            ServerMessage::Response { request_id, .. } => Some(request_id),
+            ServerMessage::Error { request_id, .. } => request_id,
+            _ => None,
+        }
+    }
 
     #[tokio::test]
     async fn keyed_lanes_preserve_same_key_order_without_blocking_other_keys() {
@@ -1469,7 +1575,7 @@ mod tests {
             let order = order.clone();
             let release = release_a.clone();
             let permit = Arc::clone(&sem).acquire_owned().await.expect("permit");
-            lanes.enqueue(LaneKey::Terminal(1), permit, async move {
+            lanes.enqueue(LaneKey::Terminal(1), Some(permit), async move {
                 let _ = a_started_tx.send(());
                 release.notified().await;
                 order.locked().push("t1-first");
@@ -1479,7 +1585,7 @@ mod tests {
         {
             let order = order.clone();
             let permit = Arc::clone(&sem).acquire_owned().await.expect("permit");
-            lanes.enqueue(LaneKey::Terminal(1), permit, async move {
+            lanes.enqueue(LaneKey::Terminal(1), Some(permit), async move {
                 order.locked().push("t1-second");
                 let _ = a_all_done_tx.send(());
             });
@@ -1491,7 +1597,7 @@ mod tests {
         {
             let order = order.clone();
             let permit = Arc::clone(&sem).acquire_owned().await.expect("permit");
-            lanes.enqueue(LaneKey::Draft("chat:a".into()), permit, async move {
+            lanes.enqueue(LaneKey::Draft("chat:a".into()), Some(permit), async move {
                 order.locked().push("draft-a");
                 let _ = b_done_tx.send(());
             });
@@ -1525,24 +1631,24 @@ mod tests {
         let mut lanes = KeyedLanes::new();
         let mut tasks = ConnectionTasks::new();
         let sem = Arc::new(Semaphore::new(4));
-        let ran_queued = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_queued = Arc::new(AtomicBool::new(false));
         let (lane_started_tx, lane_started_rx) = oneshot::channel();
         let (task_started_tx, task_started_rx) = oneshot::channel();
 
         let p1 = Arc::clone(&sem).acquire_owned().await.expect("p1");
-        lanes.enqueue(LaneKey::OnScreen, p1, async move {
+        lanes.enqueue(LaneKey::OnScreen, Some(p1), async move {
             let _ = lane_started_tx.send(());
             std::future::pending::<()>().await;
         });
 
         let p2 = Arc::clone(&sem).acquire_owned().await.expect("p2");
         let ran_queued_flag = ran_queued.clone();
-        lanes.enqueue(LaneKey::OnScreen, p2, async move {
+        lanes.enqueue(LaneKey::OnScreen, Some(p2), async move {
             ran_queued_flag.store(true, Ordering::Release);
         });
 
         let p3 = Arc::clone(&sem).acquire_owned().await.expect("p3");
-        tasks.spawn(p3, async move {
+        tasks.spawn(Some(p3), async move {
             let _ = task_started_tx.send(());
             std::future::pending::<()>().await;
         });
@@ -1552,8 +1658,8 @@ mod tests {
         assert_eq!(tasks.active_tasks(), 1);
         assert_eq!(sem.available_permits(), 1);
 
-        // Simulating disconnect teardown aborts both the lane worker (discarding queued work)
-        // and tracked unkeyed tasks, releasing all permits.
+        // Simulating disconnect teardown aborts both the connection-scoped lane worker
+        // (discarding queued work) and tracked unkeyed tasks, releasing all permits.
         drop(lanes);
         drop(tasks);
 
@@ -1571,6 +1677,275 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disconnect_lets_core_mutations_finish_while_aborting_connection_work() {
+        let mut lanes = KeyedLanes::new();
+        let mut tasks = ConnectionTasks::new();
+        let sem = Arc::new(Semaphore::new(5));
+        let release_core = Arc::new(Notify::new());
+        let ran_queued_chat = Arc::new(AtomicBool::new(false));
+        let (chat_started_tx, chat_started_rx) = oneshot::channel();
+        let (chat_done_tx, chat_done_rx) = oneshot::channel();
+        let (core_started_tx, core_started_rx) = oneshot::channel();
+        let (core_done_tx, core_done_rx) = oneshot::channel();
+        let (screen_started_tx, screen_started_rx) = oneshot::channel();
+        let (conn_started_tx, conn_started_rx) = oneshot::channel();
+
+        // Active core-owned chat lane mutation plus one unstarted queued mutation behind it.
+        {
+            let release = release_core.clone();
+            let permit = Arc::clone(&sem).acquire_owned().await.expect("chat active");
+            lanes.enqueue(LaneKey::Chat("agent-1".into()), Some(permit), async move {
+                let _ = chat_started_tx.send(());
+                release.notified().await;
+                let _ = chat_done_tx.send(());
+            });
+        }
+        {
+            let ran = ran_queued_chat.clone();
+            let permit = Arc::clone(&sem).acquire_owned().await.expect("chat queued");
+            lanes.enqueue(LaneKey::Chat("agent-1".into()), Some(permit), async move {
+                ran.store(true, Ordering::Release);
+            });
+        }
+
+        // Unkeyed core-owned mutation (e.g., Spawn / StartChat / Call).
+        {
+            let release = release_core.clone();
+            let permit = Arc::clone(&sem).acquire_owned().await.expect("core");
+            spawn_core(Some(permit), async move {
+                let _ = core_started_tx.send(());
+                release.notified().await;
+                let _ = core_done_tx.send(());
+            });
+        }
+
+        // Connection-scoped lane + unkeyed query tasks that should abort on disconnect.
+        {
+            let permit = Arc::clone(&sem).acquire_owned().await.expect("screen");
+            lanes.enqueue(LaneKey::OnScreen, Some(permit), async move {
+                let _ = screen_started_tx.send(());
+                std::future::pending::<()>().await;
+            });
+        }
+        {
+            let permit = Arc::clone(&sem).acquire_owned().await.expect("conn");
+            tasks.spawn(Some(permit), async move {
+                let _ = conn_started_tx.send(());
+                std::future::pending::<()>().await;
+            });
+        }
+
+        chat_started_rx.await.expect("chat mutation started");
+        core_started_rx.await.expect("core mutation started");
+        screen_started_rx.await.expect("screen task started");
+        conn_started_rx.await.expect("conn task started");
+        assert_eq!(sem.available_permits(), 0);
+
+        // Disconnect drops lanes and tasks: connection-scoped tasks abort right away,
+        // while active core-owned mutations continue running.
+        drop(lanes);
+        drop(tasks);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sem.available_permits() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("connection-scoped tasks abort and release permits");
+
+        release_core.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(2), chat_done_rx)
+            .await
+            .expect("active chat lane mutation completes after disconnect")
+            .expect("chat done");
+        tokio::time::timeout(Duration::from_secs(2), core_done_rx)
+            .await
+            .expect("active detached core mutation completes after disconnect")
+            .expect("core done");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sem.available_permits() < 5 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("all permits released once active core mutations finish");
+        assert!(
+            !ran_queued_chat.load(Ordering::Acquire),
+            "unstarted queued chat lane work must not start after disconnect"
+        );
+    }
+
+    #[tokio::test]
+    async fn acp_cancel_and_stop_do_not_block_behind_chat_lane() {
+        let core = Core::new(Default::default(), None).expect("core");
+        let (client, mut frames) = ClientConn::inside(&core, Peer::App);
+        let mut lanes = KeyedLanes::new();
+        let release_lane = Arc::new(Notify::new());
+        let (started_tx, started_rx) = oneshot::channel();
+
+        // Simulate a wedged AcpStart / AcpPrompt holding LaneKey::Chat("agent-stuck").
+        {
+            let release = release_lane.clone();
+            lanes.enqueue(LaneKey::Chat("agent-stuck".into()), None, async move {
+                let _ = started_tx.send(());
+                release.notified().await;
+            });
+        }
+        started_rx.await.expect("chat lane occupied");
+
+        let (tx, rx) = mpsc::channel(16);
+        let runner = sikemux_base::runtime::spawn_task({
+            let (core, client) = (core.clone(), client.clone());
+            async move {
+                run_inner(
+                    &core,
+                    &client,
+                    rx,
+                    Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
+                    MAX_DEFERRED_REQUESTS,
+                    lanes,
+                    ConnectionTasks::new(),
+                )
+                .await;
+            }
+        });
+
+        tx.send((
+            10,
+            Request::AcpCancel(ask::AcpCancel {
+                agent_id: "agent-stuck".into(),
+            }),
+        ))
+        .await
+        .expect("send cancel");
+        tx.send((
+            11,
+            Request::AcpStop(ask::AcpStop {
+                agent_id: "agent-stuck".into(),
+            }),
+        ))
+        .await
+        .expect("send stop");
+
+        let mut replied = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while replied.len() < 2 {
+                if let Some(frame) = frames.recv().await {
+                    if let Some(id) = decode_reply_id(&frame) {
+                        replied.push(id);
+                    }
+                }
+            }
+        })
+        .await
+        .expect("AcpCancel and AcpStop must complete while LaneKey::Chat is blocked");
+
+        replied.sort_unstable();
+        assert_eq!(replied, vec![10, 11]);
+
+        drop(tx);
+        release_lane.notify_one();
+        let _ = runner.await;
+    }
+
+    #[tokio::test]
+    async fn control_rpcs_execute_immediately_when_data_plane_permits_are_saturated() {
+        let core = Core::new(Default::default(), None).expect("core");
+        let (client, mut frames) = ClientConn::inside(&core, Peer::App);
+        let sem = Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS));
+        let held: Vec<OwnedSemaphorePermit> = (0..MAX_IN_FLIGHT_REQUESTS)
+            .map(|_| Arc::clone(&sem).try_acquire_owned().expect("permit"))
+            .collect();
+
+        let (tx, rx) = mpsc::channel(16);
+        let runner = sikemux_base::runtime::spawn_task({
+            let (core, client, sem) = (core.clone(), client.clone(), sem.clone());
+            async move {
+                run_inner(
+                    &core,
+                    &client,
+                    rx,
+                    sem,
+                    MAX_DEFERRED_REQUESTS,
+                    KeyedLanes::new(),
+                    ConnectionTasks::new(),
+                )
+                .await;
+            }
+        });
+
+        // Queue a data-plane request first; it must defer while all 64 permits are held.
+        tx.send((1, Request::List)).await.expect("send list");
+        // Follow with control/recovery RPCs on the same queue.
+        tx.send((
+            2,
+            Request::SetForeground(ask::SetForeground { foreground: true }),
+        ))
+        .await
+        .expect("send set_foreground");
+        tx.send((3, Request::Detach(ask::Detach { stream: 999 })))
+            .await
+            .expect("send detach");
+        tx.send((
+            4,
+            Request::AcpCancel(ask::AcpCancel {
+                agent_id: "missing".into(),
+            }),
+        ))
+        .await
+        .expect("send acp_cancel");
+        tx.send((
+            5,
+            Request::AcpStop(ask::AcpStop {
+                agent_id: "missing".into(),
+            }),
+        ))
+        .await
+        .expect("send acp_stop");
+
+        let mut control_replies = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while control_replies.len() < 4 {
+                if let Some(frame) = frames.recv().await {
+                    if let Some(id) = decode_reply_id(&frame) {
+                        assert_ne!(
+                            id, 1,
+                            "deferred data-plane request must not run while all permits are held"
+                        );
+                        control_replies.push(id);
+                    }
+                }
+            }
+        })
+        .await
+        .expect("control RPCs must not starve behind saturated data-plane permits");
+
+        control_replies.sort_unstable();
+        assert_eq!(control_replies, vec![2, 3, 4, 5]);
+        assert!(client.foreground.load(Ordering::Acquire));
+
+        // Releasing data-plane permits immediately drains the deferred data-plane request.
+        drop(held);
+        let list_reply = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(frame) = frames.recv().await {
+                    if let Some(id) = decode_reply_id(&frame) {
+                        break id;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("deferred Request::List drains once a permit is available");
+        assert_eq!(list_reply, 1);
+
+        drop(tx);
+        let _ = runner.await;
+    }
+
+    #[tokio::test]
     async fn semaphore_bounds_in_flight_requests_and_applies_backpressure() {
         let mut tasks = ConnectionTasks::new();
         let sem = Arc::new(Semaphore::new(2));
@@ -1580,14 +1955,14 @@ mod tests {
 
         let p1 = Arc::clone(&sem).acquire_owned().await.expect("p1");
         let r1 = release.clone();
-        tasks.spawn(p1, async move {
+        tasks.spawn(Some(p1), async move {
             let _ = started1_tx.send(());
             r1.notified().await;
         });
 
         let p2 = Arc::clone(&sem).acquire_owned().await.expect("p2");
         let r2 = release.clone();
-        tasks.spawn(p2, async move {
+        tasks.spawn(Some(p2), async move {
             let _ = started2_tx.send(());
             r2.notified().await;
         });
