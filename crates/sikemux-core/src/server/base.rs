@@ -1428,7 +1428,6 @@ mod tests {
             ready_when: None,
             launch_spec: None,
             error: None,
-            loopback_ports: Vec::new(),
             uncontained: false,
         };
         core.harness().insert_test_run(run);
@@ -1503,7 +1502,6 @@ mod tests {
             ready_when: None,
             launch_spec: None,
             error: None,
-            loopback_ports: Vec::new(),
             uncontained: false,
         });
         task_ended(&core, pty_id, Some(0), None);

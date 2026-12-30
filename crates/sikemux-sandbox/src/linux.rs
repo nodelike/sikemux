@@ -200,6 +200,9 @@ pub fn build_bwrap_args(
     args.push(OsString::from("--unshare-pid"));
     args.push(OsString::from("--new-session"));
 
+    // Only DenyAll isolates the network namespace; LoopbackProxyOnly shares the host netns so
+    // the child can reach Sikemux's loopback EgressProxy (and local dev services) via env proxy
+    // routing because Linux bwrap lacks per-port loopback filtering without a netns proxy bridge.
     if matches!(policy.network, NetworkPolicy::DenyAll) {
         args.push(OsString::from("--unshare-net"));
     }

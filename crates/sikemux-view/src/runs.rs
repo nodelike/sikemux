@@ -89,9 +89,6 @@ pub struct Run {
     pub launch_spec: Option<CommandLaunch>,
     #[serde(skip)]
     pub launch: Launch,
-    /// Host localhost TCP ports requested for this sandboxed run.
-    #[serde(skip)]
-    pub loopback_ports: Vec<u16>,
     /// One-shot request to run outside the OS sandbox (never inherited by restart).
     #[serde(skip)]
     pub uncontained: bool,
@@ -117,7 +114,6 @@ impl Run {
             agent_id: None,
             launch_spec: None,
             launch: Launch::Pending,
-            loopback_ports: Vec::new(),
             uncontained: false,
         }
     }

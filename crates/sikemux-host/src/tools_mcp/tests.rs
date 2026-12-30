@@ -3485,24 +3485,29 @@ fn repo_free_manifest_omits_git_instructions_and_git_only_tool_parameters() {
 }
 
 #[test]
-fn process_guide_warns_loopback_ports_is_outbound_only_never_listen_port() {
+fn process_guide_omits_removed_loopback_ports_and_keeps_uncontained() {
     let manifest = Manifest::load().offering(true);
     let family_guide = manifest
         .tool_schema_text(&[], false, "process")
         .expect("process family guide");
     assert!(
-        family_guide.contains(
-            "loopbackPorts (integer[], outbound host/Docker services only, never own listen port; prompts once)"
-        ),
-        "guide(tool: \"process\") must warn agents not to pass a server's own listen port in loopbackPorts: {family_guide}"
+        !family_guide.contains("loopbackPorts"),
+        "guide(tool: \"process\") must not expose removed loopbackPorts parameter: {family_guide}"
+    );
+    assert!(
+        family_guide.contains("uncontained"),
+        "guide(tool: \"process\") must keep uncontained parameter: {family_guide}"
     );
     let action_guide = manifest
         .tool_schema_text(&[], false, "process_start")
         .expect("process_start guide");
     assert!(
-        action_guide.contains("ONLY for outbound connections to existing host/Docker services")
-            && action_guide.contains("never pass a dev/preview server's own listen port"),
-        "guide(tool: \"process_start\") must explain loopbackPorts is outbound-only: {action_guide}"
+        !action_guide.contains("loopbackPorts"),
+        "guide(tool: \"process_start\") must not expose removed loopbackPorts parameter: {action_guide}"
+    );
+    assert!(
+        action_guide.contains("uncontained"),
+        "guide(tool: \"process_start\") must keep uncontained parameter: {action_guide}"
     );
 }
 

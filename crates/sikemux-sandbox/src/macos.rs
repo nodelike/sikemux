@@ -296,37 +296,53 @@ pub fn generate_sbpl_profile(policy: &SandboxPolicy) -> Result<String, SandboxEr
             lines.push("(deny network-inbound)".to_owned());
             lines.push("(deny network-bind)".to_owned());
         }
-        NetworkPolicy::LoopbackProxyOnly { allowed_ports } => {
-            lines.push("(deny network-outbound)".to_owned());
+        NetworkPolicy::LoopbackProxyOnly {
+            allowed_ports,
+            allow_localhost_except,
+        } => {
             lines.push("(deny network-inbound)".to_owned());
             lines.push("(deny network-bind)".to_owned());
-            // Allow local TCP listeners for dev/test servers while keeping external egress, UDP
-            // binds, and non-proxy outbound connections denied. Note: Seatbelt's `"localhost:*"`
-            // predicate also admits `0.0.0.0` / `::` wildcard listeners since macOS lacks network
-            // namespace isolation.
+            // Allow local TCP listeners for dev/test servers while keeping external egress and UDP
+            // binds denied. Seatbelt's `"localhost:*"` predicate admits local interfaces since
+            // macOS lacks network namespace isolation.
             lines.push("(allow network-bind (local tcp \"localhost:*\"))".to_owned());
             lines.push("(allow network-inbound (local tcp \"localhost:*\"))".to_owned());
             // Allow local Unix IPC (binding/accepting is still confined to writable roots by
             // `file-write*`), except container sockets denied explicitly below.
             lines.push("(allow network-bind (local unix-socket))".to_owned());
             lines.push("(allow network-inbound (local unix-socket))".to_owned());
-            lines.push("(allow network-outbound (remote unix-socket))".to_owned());
-            let mut ports: Vec<u16> = allowed_ports
-                .iter()
-                .copied()
-                .filter(|port| *port != 0)
-                .collect();
-            ports.sort_unstable();
-            ports.dedup();
-            for port in ports {
-                // Seatbelt only accepts `*` or `localhost` as host; `localhost` matches 127.0.0.0/8 (including aliases like 127.0.0.11) and ::1.
-                lines.push(format!(
-                    "(allow network-outbound (remote tcp \"localhost:{port}\"))"
-                ));
+
+            if policy.mode == SandboxMode::WorkspaceWrite {
+                if let Some(denied_ports) = allow_localhost_except {
+                    // Seatbelt's SBPL compiler does not let later port-specific denies override an
+                    // explicit `(allow network-outbound (remote tcp "localhost:*"))`. Under
+                    // `(allow default)`, denying everything outside localhost TCP and Unix sockets
+                    // and stacking per-port denies enforces EPERM on every denied port.
+                    lines.push(
+                        "(deny network-outbound (require-all (require-not (remote tcp \"localhost:*\")) (require-not (remote unix-socket))))"
+                            .to_owned(),
+                    );
+                    let mut denied: Vec<u16> = denied_ports
+                        .iter()
+                        .copied()
+                        .filter(|port| *port != 0 && *port != 53)
+                        .collect();
+                    denied.sort_unstable();
+                    denied.dedup();
+                    for port in denied {
+                        lines.push(format!(
+                            "(deny network-outbound (remote tcp \"localhost:{port}\"))"
+                        ));
+                    }
+                    lines.push("(deny network-outbound (remote tcp \"localhost:53\"))".to_owned());
+                    lines.push("(deny network-outbound (remote udp \"*:53\"))".to_owned());
+                    lines.push("(deny network-outbound (remote tcp \"*:53\"))".to_owned());
+                } else {
+                    emit_strict_loopback_outbound(&mut lines, allowed_ports);
+                }
+            } else {
+                emit_strict_loopback_outbound(&mut lines, allowed_ports);
             }
-            // Block direct DNS exfiltration even on loopback.
-            lines.push("(deny network-outbound (remote udp \"*:53\"))".to_owned());
-            lines.push("(deny network-outbound (remote tcp \"*:53\"))".to_owned());
         }
     }
 
@@ -359,4 +375,26 @@ pub fn generate_sbpl_profile(policy: &SandboxPolicy) -> Result<String, SandboxEr
     }
 
     Ok(lines.join("\n"))
+}
+
+fn emit_strict_loopback_outbound(lines: &mut Vec<String>, allowed_ports: &[u16]) {
+    lines.push("(deny network-outbound)".to_owned());
+    lines.push("(allow network-outbound (remote unix-socket))".to_owned());
+    let mut ports: Vec<u16> = allowed_ports
+        .iter()
+        .copied()
+        .filter(|port| *port != 0 && *port != 53)
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    for port in ports {
+        // Seatbelt only accepts `*` or `localhost` as host; `localhost` matches 127.0.0.0/8 (including aliases like 127.0.0.11) and ::1.
+        lines.push(format!(
+            "(allow network-outbound (remote tcp \"localhost:{port}\"))"
+        ));
+    }
+    // Block direct DNS exfiltration even on loopback.
+    lines.push("(deny network-outbound (remote tcp \"localhost:53\"))".to_owned());
+    lines.push("(deny network-outbound (remote udp \"*:53\"))".to_owned());
+    lines.push("(deny network-outbound (remote tcp \"*:53\"))".to_owned());
 }

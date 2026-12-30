@@ -51,12 +51,8 @@ mod writing;
 
 pub(crate) use test_results::module_tests;
 use test_results::*;
-#[cfg(all(test, target_os = "macos"))]
-pub(crate) use trust::validate_loopback_ports_with_own_ports;
 use trust::*;
-pub(crate) use trust::{
-    answer_trust, asks, command_allowed, validate_containment_request, MAX_LOOPBACK_PORTS,
-};
+pub(crate) use trust::{answer_trust, asks, command_allowed, validate_containment_request};
 pub use writing::*;
 
 const TRUST_FILE: &str = "task-trust.json";
@@ -69,14 +65,12 @@ const MAX_RERUNS: usize = 16;
 const INSTALL_WAIT: Duration = Duration::from_secs(10 * 60);
 const INSTALL_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 
-/// Commands and project loopback ports the person allowed on this host, newest last.
+/// Commands the person allowed on this host, newest last.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TrustRecord {
     #[serde(default)]
     personal: Vec<Granted<TrustedTask>>,
-    #[serde(default)]
-    loopback_ports: Vec<Granted<TrustedLoopbackPort>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -142,41 +136,10 @@ impl Tasks {
                 .personal
                 .iter()
                 .any(|known| known.trusted == *task),
-            TrustGrant::LoopbackPorts { project, ports } => {
-                !ports.is_empty()
-                    && ports.iter().all(|port| {
-                        state.trust.loopback_ports.iter().any(|known| {
-                            known.trusted.project == *project && known.trusted.port == *port
-                        })
-                    })
-            }
             TrustGrant::UncontainedOnce { execution_id } => {
                 state.uncontained_once.contains(execution_id)
             }
         }
-    }
-
-    pub(crate) fn trusts_loopback_port(&self, project: &str, port: u16) -> bool {
-        let state = self.state.locked();
-        state
-            .trust
-            .loopback_ports
-            .iter()
-            .any(|known| known.trusted.project == project && known.trusted.port == port)
-    }
-
-    pub(crate) fn trusted_loopback_ports(&self, project: &str) -> Vec<u16> {
-        let state = self.state.locked();
-        let mut ports: Vec<u16> = state
-            .trust
-            .loopback_ports
-            .iter()
-            .filter(|known| known.trusted.project == project)
-            .map(|known| known.trusted.port)
-            .collect();
-        ports.sort_unstable();
-        ports.dedup();
-        ports
     }
 
     pub(crate) fn take_uncontained_once(&self, execution_id: &str) -> bool {
@@ -209,28 +172,6 @@ impl Tasks {
                 });
                 let over = trust.personal.len().saturating_sub(MAX_TRUSTED);
                 trust.personal.drain(..over);
-                self.kept.prepare(&state.trust)
-            }
-            TrustGrant::LoopbackPorts { project, ports } => {
-                if let Some(device) = &answered_by {
-                    eprintln!(
-                        "sikemux core: trusted loopback ports {ports:?} in {project}, from {device}"
-                    );
-                }
-                let trust = &mut state.trust;
-                for port in ports {
-                    let entry = TrustedLoopbackPort {
-                        project: project.clone(),
-                        port,
-                    };
-                    trust.loopback_ports.retain(|known| known.trusted != entry);
-                    trust.loopback_ports.push(Granted {
-                        trusted: entry,
-                        answered_by: answered_by.clone(),
-                    });
-                }
-                let over = trust.loopback_ports.len().saturating_sub(MAX_TRUSTED);
-                trust.loopback_ports.drain(..over);
                 self.kept.prepare(&state.trust)
             }
             TrustGrant::UncontainedOnce { .. } => None,
@@ -267,12 +208,6 @@ impl Tasks {
                     trust_changed = true;
                 }
             }
-            for granted in &mut state.trust.loopback_ports {
-                if let Some(next) = rebase(&granted.trusted.project) {
-                    granted.trusted.project = next;
-                    trust_changed = true;
-                }
-            }
             for asked in state.asking.values_mut() {
                 if let Some(next) = rebase(&asked.project) {
                     asked.project = next;
@@ -284,11 +219,6 @@ impl Tasks {
                         }
                         if let Some(next) = rebase(&task.cwd) {
                             task.cwd = next;
-                        }
-                    }
-                    TrustGrant::LoopbackPorts { project, .. } => {
-                        if let Some(next) = rebase(project) {
-                            *project = next;
                         }
                     }
                     TrustGrant::UncontainedOnce { .. } => {}
@@ -336,31 +266,6 @@ impl Tasks {
         state.tests.retain(|id, _| known(id));
         state.uncontained_once.retain(|id| known(id));
     }
-}
-
-/// Canonical main project root for scoping host-owned trusted loopback ports across attached
-/// repos, subdirectories, and linked worktrees while keeping separate projects isolated.
-pub(crate) fn main_project_root(core: &Core, project_dir: &Path, cwd: &Path) -> String {
-    let target = if cwd.as_os_str().is_empty() {
-        project_dir
-    } else {
-        cwd
-    };
-    let from_target = core.workspaces().project_of(target);
-    if core
-        .workspaces()
-        .project_by_path_or_id(&from_target)
-        .is_some()
-    {
-        return from_target;
-    }
-    if !project_dir.as_os_str().is_empty() && target != project_dir {
-        let from_project = core.workspaces().project_of(project_dir);
-        if Path::new(&from_target).starts_with(Path::new(&from_project)) {
-            return from_project;
-        }
-    }
-    from_target
 }
 
 struct UncontainedGuard {
@@ -828,16 +733,9 @@ pub(crate) async fn launch(
         execution_id: execution_id.to_owned(),
     };
     let (mut task, config) = resolved;
-    // Validate loopbackPorts / uncontained before any trust prompt so hard-blocked requests fail
+    // Validate uncontained before any trust prompt so hard-blocked requests fail
     // immediately without creating even a command trust ask.
-    validate_containment_request(
-        core,
-        &task.cwd,
-        run.agent_id.as_deref(),
-        Some(task.command.as_str()),
-        &run.loopback_ports,
-        run.uncontained,
-    )?;
+    validate_containment_request(core, &task.cwd, run.agent_id.as_deref(), run.uncontained)?;
     if let Some((ask, reason)) = policy_trust_for(core, &project, &task, run.agent_id.as_deref()) {
         if !ask_person(core, &run.project, ask, Some(execution_id)).await {
             return Err(reason);
@@ -849,9 +747,8 @@ pub(crate) async fn launch(
             }
         }
     }
-    if let Some(ask) = containment_trust_for(core, &project, &task, &run)? {
+    if let Some(ask) = containment_trust_for(core, &task, &run)? {
         let denied = match &ask.grant {
-            TrustGrant::LoopbackPorts { .. } => "Localhost port access was not approved",
             TrustGrant::UncontainedOnce { .. } => "Uncontained launch was not approved",
             TrustGrant::Command(_) => "The person did not approve it",
         };

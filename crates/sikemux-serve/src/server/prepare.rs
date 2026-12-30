@@ -29,9 +29,9 @@ use super::CoreResult;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LoopbackContainment {
-    /// Loopback bind/inbound allowed; outbound TCP restricted to proxy + workspace-owned ports.
+    /// Loopback bind/inbound and safe outbound localhost TCP allowed (excluding DNS 53 and Sikemux own ports).
     LoopbackProxyOnly,
-    /// Loopback bind/inbound allowed; outbound TCP restricted strictly to proxy (no workspace ports).
+    /// Loopback bind/inbound allowed; outbound TCP restricted strictly to proxy ports only.
     LoopbackProxyOnlyStrict,
     /// All network access denied (offline org policy).
     DenyAll,

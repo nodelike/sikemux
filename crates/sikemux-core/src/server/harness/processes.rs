@@ -291,46 +291,6 @@ pub(super) enum Begun {
     },
 }
 
-fn parse_loopback_ports(params: &Value) -> Result<Vec<u16>, String> {
-    let Some(raw) = params.get("loopbackPorts") else {
-        return Ok(Vec::new());
-    };
-    if raw.is_null() {
-        return Ok(Vec::new());
-    }
-    let Some(items) = raw.as_array() else {
-        return Err("loopbackPorts must be an array of 1 to 8 port numbers (1..=65535)".into());
-    };
-    if items.is_empty() || items.len() > 32 {
-        return Err(format!(
-            "loopbackPorts must contain between 1 and {} unique ports",
-            super::super::tasks::MAX_LOOPBACK_PORTS
-        ));
-    }
-    let mut ports = Vec::with_capacity(items.len());
-    for item in items {
-        let Some(num) = item.as_u64() else {
-            return Err("loopbackPorts entries must be integers between 1 and 65535".into());
-        };
-        let Ok(port) = u16::try_from(num) else {
-            return Err("loopbackPorts entries must be integers between 1 and 65535".into());
-        };
-        if port == 0 || port == 53 {
-            return Err("loopbackPorts cannot include port 0 or DNS port 53".into());
-        }
-        ports.push(port);
-    }
-    ports.sort_unstable();
-    ports.dedup();
-    if ports.len() > super::super::tasks::MAX_LOOPBACK_PORTS {
-        return Err(format!(
-            "loopbackPorts must contain between 1 and {} unique ports",
-            super::super::tasks::MAX_LOOPBACK_PORTS
-        ));
-    }
-    Ok(ports)
-}
-
 fn parse_uncontained(params: &Value) -> Result<bool, String> {
     match params.get("uncontained") {
         None | Some(Value::Null) => Ok(false),
@@ -351,10 +311,9 @@ pub(super) fn begin_start(
         return Err(why);
     }
     let sibling = sibling_checkout(core, project, params);
-    let (loopback_ports, uncontained) = if restart {
-        (Vec::new(), false)
+    let uncontained = if restart {
+        false
     } else {
-        let loopback_ports = parse_loopback_ports(params)?;
         let uncontained = parse_uncontained(params)?;
         let effective_cwd = match sibling.as_deref() {
             Some(dir) => PathBuf::from(dir),
@@ -372,16 +331,13 @@ pub(super) fn begin_start(
             },
             None => PathBuf::from(project),
         };
-        let command = text(params, "command")?;
         super::super::tasks::validate_containment_request(
             core,
             &effective_cwd,
             agent_id,
-            command,
-            &loopback_ports,
             uncontained,
         )?;
-        (loopback_ports, uncontained)
+        uncontained
     };
     core.harness().change(|state| {
         let (task_id, mut spec) =
@@ -394,11 +350,7 @@ pub(super) fn begin_start(
                 spec = Some(state.earlier_command(project, &task_id)?);
             }
             if let Some(active) = state.runs.active(project, &task_id) {
-                let needs_upgrade = (uncontained && !active.uncontained)
-                    || (!active.uncontained
-                        && loopback_ports
-                            .iter()
-                            .any(|port| !active.loopback_ports.contains(port)));
+                let needs_upgrade = uncontained && !active.uncontained;
                 if !needs_upgrade {
                     let execution_id = active.execution_id.clone();
                     state
@@ -424,7 +376,6 @@ pub(super) fn begin_start(
         let mut run = Run::new(execution_id.clone(), task_id.clone(), project.to_owned());
         run.agent_id = agent_id.map(str::to_owned);
         run.ready_when = text(params, "readyWhen")?.map(str::to_owned);
-        run.loopback_ports = loopback_ports;
         run.uncontained = uncontained;
         if let Some(spec) = &spec {
             run.label = Some(spec.label.clone());
@@ -781,15 +732,7 @@ pub(crate) fn tell_agent_run_failed(core: &Core, run: FailedRun) {
                 text.push(' ');
                 text.push_str(&held);
             }
-            if let Some(hint) = loopback_eperm_note_for_output(
-                &core,
-                &run.project,
-                Some(&run.agent_id),
-                run.pty_id,
-                &tail,
-            )
-            .await
-            {
+            if let Some(hint) = loopback_eperm_note_for_output(&core, run.pty_id, &tail) {
                 text.push(' ');
                 text.push_str(&hint);
             }
@@ -851,15 +794,13 @@ pub(super) async fn loopback_eperm_note_for_run(core: &Core, run: &Run) -> Optio
     let pty_id = run.pty_id?;
     core.session(pty_id)?.owner().loopback_containment?;
     let tail = failed_run_tail(core, pty_id).await?;
-    loopback_eperm_note_for_output(core, &run.project, run.agent_id.as_deref(), pty_id, &tail).await
+    loopback_eperm_note_for_output(core, pty_id, &tail)
 }
 
 /// Returns an actionable containment hint when a sandboxed run's output hits loopback `EPERM`
-/// or Turbopack's child-worker ephemeral loopback IPC failure.
-pub(super) async fn loopback_eperm_note_for_output(
+/// or Turbopack's child-worker loopback IPC failure.
+pub(super) fn loopback_eperm_note_for_output(
     core: &Core,
-    project: &str,
-    agent_id: Option<&str>,
     pty_id: SessionId,
     output: &str,
 ) -> Option<String> {
@@ -888,7 +829,7 @@ pub(super) async fn loopback_eperm_note_for_output(
                     |port| format!("localhost:{port}"),
                 );
                 notes.push(format!(
-                    "Strict loopback containment blocked outbound TCP to {target} (EPERM) in this read-only or external-chat sandbox session; local services cannot be reached over loopback TCP here."
+                    "Strict loopback containment blocked outbound TCP to {target} (EPERM) in this read-only, external-chat, or fail-closed sandbox session; local services cannot be reached over loopback TCP here."
                 ));
             }
             if turbopack_blocked {
@@ -900,79 +841,31 @@ pub(super) async fn loopback_eperm_note_for_output(
         }
         super::super::prepare::LoopbackContainment::LoopbackProxyOnly => {
             if let Some(blocked_port) = detect_loopback_connect_eperm(output) {
-                if let Some(port) = blocked_port {
-                    if let Some(label) =
-                        project_task_listening_on_port(core, project, agent_id, port).await
-                    {
-                        notes.push(format!(
-                            "Loopback containment blocked outbound TCP to localhost:{port} (EPERM) because process \"{label}\" was not listening on port {port} yet when this run started. \"{label}\" is now listening on port {port}: call process_restart (or process_start with the same label) so this process picks it up, or connect via a Unix domain socket inside the workspace or /tmp."
-                        ));
-                    } else {
-                        notes.push(format!(
-                            "Loopback containment blocked outbound TCP to localhost:{port} (EPERM). To reach a host localhost service (such as Docker/OrbStack Postgres), re-run process_start with loopbackPorts: [{port}] for one-tap approval (saved for this project; the process stays inside the sandbox). Otherwise, start the DB/API in its own process_start with readyWhen before starting the app, use a worktree checkout's reserved ports ($SIKEMUX_PORT), or connect via a Unix domain socket inside the workspace or /tmp (sikemux.json `ports` do not open host loopback ports on main)."
-                        ));
-                    }
+                if blocked_port == Some(53) {
+                    notes.push(
+                        "Loopback containment blocked direct DNS on localhost:53 (EPERM); external network requests must go through the configured HTTP proxy."
+                            .to_owned(),
+                    );
+                } else if let Some(port) = blocked_port {
+                    notes.push(format!(
+                        "Loopback containment blocked outbound TCP to localhost:{port} (EPERM) because that port is reserved for Sikemux itself or restricted by the sandbox."
+                    ));
                 } else {
                     notes.push(
-                        "Loopback containment blocked an outbound localhost TCP connection (EPERM). To reach a host localhost service (such as Docker/OrbStack Postgres), re-run process_start with loopbackPorts: [<port>] for one-tap approval (saved for this project; the process stays inside the sandbox). Otherwise, start the DB/API in its own process_start with readyWhen before starting the app, use a worktree checkout's reserved ports ($SIKEMUX_PORT), or connect via a Unix domain socket inside the workspace or /tmp (sikemux.json `ports` do not open host loopback ports on main)."
+                        "Loopback containment blocked a restricted outbound localhost TCP connection (EPERM); Sikemux internal ports and DNS port 53 remain blocked inside the sandbox."
                             .to_owned(),
                     );
                 }
             }
             if turbopack_blocked {
                 notes.push(
-                    "Loopback containment likely blocked Next.js Turbopack's child Node worker from connecting to its parent's ephemeral localhost TCP port (Seatbelt fixes allowed loopback ports at launch, so child-process ephemeral loopback TCP fails before connecting). Prefer `next dev --webpack` / `next build --webpack` (stays inside the sandbox) or set `experimental: { turbopackPluginRuntimeStrategy: 'workerThreads' }` in `next.config.*`, or re-run process_start with `uncontained: true` to ask the person for a one-tap uncontained launch (one-time approval, never saved)."
+                    "Sandbox containment may have blocked Next.js Turbopack's child Node worker. Try `next dev --webpack` / `next build --webpack` or set `experimental: { turbopackPluginRuntimeStrategy: 'workerThreads' }` in `next.config.*`, or re-run process_start with `uncontained: true` to ask the person for a one-time unsandboxed launch (never saved)."
                         .to_owned(),
                 );
             }
         }
     }
     (!notes.is_empty()).then(|| notes.join(" "))
-}
-
-async fn project_task_listening_on_port(
-    core: &Core,
-    project: &str,
-    agent_id: Option<&str>,
-    port: u16,
-) -> Option<String> {
-    let listeners = match core.arc() {
-        Some(arc) => blocking(move || Ok(super::super::ports::listening_now(&arc)))
-            .await
-            .ok()?,
-        None => super::super::ports::listening_now(core),
-    };
-    let target_project =
-        sikemux_process::files::real_path(project).unwrap_or_else(|_| PathBuf::from(project));
-    listeners.into_iter().find_map(|listener| {
-        if listener.port != port {
-            return None;
-        }
-        let reachable_on_loopback = listener
-            .address
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified());
-        if !reachable_on_loopback {
-            return None;
-        }
-        let super::super::ports::PortOwner::Task {
-            label,
-            agent_id: owner_agent,
-            ..
-        } = listener.owner
-        else {
-            return None;
-        };
-        if let Some(caller) = agent_id {
-            if owner_agent.as_deref().is_some_and(|owner| owner != caller) {
-                return None;
-            }
-        }
-        let listener_project = listener.project?;
-        let listener_real = sikemux_process::files::real_path(&listener_project)
-            .unwrap_or_else(|_| PathBuf::from(&listener_project));
-        (listener_real == target_project).then_some(label)
-    })
 }
 
 fn contains_word(haystack: &str, word: &str) -> bool {
@@ -1708,7 +1601,7 @@ print('CARGO_SANDBOX_PASS', flush=True)
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn sandboxed_process_start_connects_to_sibling_task_and_checkout_ports_while_blocking_host_and_other_projects(
+    async fn sandboxed_process_start_connects_to_sibling_and_local_services_while_blocking_own_ports_and_external_chat(
     ) {
         let core = Arc::new(Core::new(Default::default(), None).unwrap());
         let project_dir = tempfile::tempdir().unwrap();
@@ -1716,22 +1609,16 @@ print('CARGO_SANDBOX_PASS', flush=True)
             .unwrap()
             .to_string_lossy()
             .into_owned();
-        let other_project_dir = tempfile::tempdir().unwrap();
-        let other_project = sikemux_process::files::real_path(other_project_dir.path())
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
 
         let agent_id = "agent-sandbox-app-db";
-        let other_agent_id = "agent-sandbox-other";
         core.space().taint().mark_private(agent_id, "vault:test");
-        core.space()
-            .taint()
-            .mark_private(other_agent_id, "vault:test");
 
-        // 1. Bind an unrelated host loopback listener (must stay blocked with EPERM).
-        let host_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let host_port = host_listener.local_addr().unwrap().port();
+        // 1. Bind a Sikemux-owned listener in this process (in `own_ports()`, must stay EPERM)
+        //    and an external host listener simulating a local dev DB (must succeed with zero ask).
+        let own_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let own_port = own_listener.local_addr().unwrap().port();
+        let (host_child, host_port) = spawn_external_loopback_echo_server("host-db-ok");
+        let _host_guard = KillChildOnDrop(host_child);
 
         // 2. Start a sibling HTTP server in the SAME project under the same agent.
         let db_script = project_dir.path().join("db_server.py");
@@ -1779,117 +1666,9 @@ srv.serve_forever()
             .parse()
             .unwrap();
 
-        // 3. Start a managed server in a DIFFERENT project (must stay blocked with EPERM).
-        let other_script = other_project_dir.path().join("other_server.py");
-        std::fs::write(
-            &other_script,
-            "\
-import socket, time
-s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-s.bind(('127.0.0.1', 0))
-s.listen(5)
-port = s.getsockname()[1]
-open('other.port', 'w').write(str(port))
-print(f'OTHER_READY={port}', flush=True)
-time.sleep(30)
-",
-        )
-        .unwrap();
-        let other_answer = process_start(
-            &core,
-            &HarnessRequest {
-                id: "other-start".to_owned(),
-                project: other_project.clone(),
-                agent_id: Some(agent_id.to_owned()),
-                method: "process.start".to_owned(),
-                params: json!({
-                    "label": "other-project-srv",
-                    "command": "/usr/bin/python3 other_server.py",
-                    "readyWhen": "OTHER_READY=",
-                }),
-            },
-            false,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            other_answer["ready"],
-            json!(true),
-            "other_answer: {other_answer}"
-        );
-        let other_exec_id = other_answer["executionId"].as_str().unwrap().to_owned();
-        let other_port: u16 = std::fs::read_to_string(other_project_dir.path().join("other.port"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-
-        // 4. Start a managed server by a DIFFERENT agent in the SAME project (must stay blocked).
-        let peer_script = project_dir.path().join("peer_server.py");
-        std::fs::write(
-            &peer_script,
-            "\
-import socket, time
-s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-s.bind(('127.0.0.1', 0))
-s.listen(5)
-port = s.getsockname()[1]
-open('peer.port', 'w').write(str(port))
-print(f'PEER_READY={port}', flush=True)
-time.sleep(30)
-",
-        )
-        .unwrap();
-        let peer_answer = process_start(
-            &core,
-            &HarnessRequest {
-                id: "peer-start".to_owned(),
-                project: project.clone(),
-                agent_id: Some(other_agent_id.to_owned()),
-                method: "process.start".to_owned(),
-                params: json!({
-                    "label": "peer-agent-srv",
-                    "command": "/usr/bin/python3 peer_server.py",
-                    "readyWhen": "PEER_READY=",
-                }),
-            },
-            false,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            peer_answer["ready"],
-            json!(true),
-            "peer_answer: {peer_answer}"
-        );
-        let peer_exec_id = peer_answer["executionId"].as_str().unwrap().to_owned();
-        let peer_port: u16 = std::fs::read_to_string(project_dir.path().join("peer.port"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-
-        // 5. Reserve a worktree checkout port block for `project`, and occupy one port in that
-        //    block with an unrelated host listener so we verify hijack protection too.
-        use crate::server::repo_state::RepoParts;
-        let held = core
-            .ports()
-            .blocks
-            .reserve(
-                Path::new(&project),
-                Path::new(&project),
-                "feature/app-db",
-                crate::server::ports::in_use,
-                |_| false,
-            )
-            .unwrap();
-        let free_checkout_port = held.first_port;
-        let hijacked_checkout_port = held.first_port + 1;
-        let _hijacked_listener =
-            std::net::TcpListener::bind(("127.0.0.1", hijacked_checkout_port)).unwrap();
-
-        // 6. Start the sandboxed app process: verify sanctioned paths SUCCEED and all
-        //    non-sanctioned paths FAIL CLOSED with EPERM.
+        // 3. Start the sandboxed app process: verify sibling HTTP (via NO_PROXY), host dev TCP,
+        //    ephemeral bind+self-connect, and workspace Unix socket IPC all SUCCEED, while
+        //    Sikemux own_port, localhost:53, and external 1.1.1.1:80 FAIL with EPERM.
         let app_script = project_dir.path().join("app_probe.py");
         std::fs::write(
             &app_script,
@@ -1897,30 +1676,34 @@ time.sleep(30)
                 "\
 import errno, os, socket, threading, urllib.request
 
-# 6a. Raw TCP and HTTP (via NO_PROXY) to sibling local-db process must SUCCEED.
+# 3a. Raw TCP and HTTP (via NO_PROXY) to sibling local-db process must SUCCEED.
 s = socket.create_connection(('127.0.0.1', {db_port}), timeout=3)
 s.close()
 with urllib.request.urlopen('http://127.0.0.1:{db_port}/health', timeout=3) as resp:
     assert resp.read() == b'db-ok', 'unexpected HTTP response from sibling task'
 
-# 6b. Binding and connecting to an unheld port in this checkout's reserved port block AFTER
-#     launch must SUCCEED (covers same-process bind+connect and concurrent startup).
+# 3b. Outbound TCP to external host dev service must SUCCEED.
+hc = socket.create_connection(('127.0.0.1', {host_port}), timeout=3)
+assert hc.recv(32) == b'host-db-ok'
+hc.close()
+
+# 3c. Binding and connecting to an ephemeral 127.0.0.1:0 port must SUCCEED.
 srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-srv.bind(('127.0.0.1', {free_checkout_port}))
+srv.bind(('127.0.0.1', 0))
 srv.listen(1)
+eph_port = srv.getsockname()[1]
 def accept_one():
     conn, _ = srv.accept()
-    conn.sendall(b'checkout-ok')
+    conn.sendall(b'eph-ok')
     conn.close()
 t = threading.Thread(target=accept_one, daemon=True)
 t.start()
-c = socket.create_connection(('127.0.0.1', {free_checkout_port}), timeout=3)
-assert c.recv(32) == b'checkout-ok'
+c = socket.create_connection(('127.0.0.1', eph_port), timeout=3)
+assert c.recv(32) == b'eph-ok'
 c.close()
 srv.close()
 
-# 6c. Unix domain socket IPC inside workspace must SUCCEED.
+# 3d. Unix domain socket IPC inside workspace must SUCCEED.
 sock_path = os.path.join(os.getcwd(), 'local.sock')
 if os.path.exists(sock_path):
     os.unlink(sock_path)
@@ -1939,13 +1722,10 @@ assert uc.recv(32) == b'unix-ok'
 uc.close()
 us.close()
 
-# 6d. Unrelated host port, hijacked checkout port, other-project task port, other-agent task
-#     port, and direct external egress MUST ALL FAIL with EPERM.
+# 3e. Sikemux own_port, localhost:53, and direct external egress MUST ALL FAIL with EPERM.
 for label, host, port in [
-    ('host', '127.0.0.1', {host_port}),
-    ('hijacked_checkout', '127.0.0.1', {hijacked_checkout_port}),
-    ('other_project', '127.0.0.1', {other_port}),
-    ('other_agent', '127.0.0.1', {peer_port}),
+    ('own_port', '127.0.0.1', {own_port}),
+    ('dns_local', '127.0.0.1', 53),
     ('external', '1.1.1.1', 80),
 ]:
     probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1998,8 +1778,9 @@ print('APP_DB_CONTAINMENT_PASS', flush=True)
             .unwrap();
             panic!("app_probe failed: answer={app_answer} output={read_out}");
         }
+        assert!(crate::server::tasks::asks(&core).is_empty());
 
-        // 7. ExternalChatTaint must NEVER receive workspace loopback port access even after
+        // 4. ExternalChatTaint must NEVER receive wildcard localhost outbound access even after
         //    human trust approval (defense-in-depth fail-closed containment).
         let ext_agent = "agent-sandbox-external-a2a";
         core.space().taint().mark_external_chat(
@@ -2022,7 +1803,7 @@ print('APP_DB_CONTAINMENT_PASS', flush=True)
             format!(
                 "\
 import errno, socket
-for label, port in [('sibling_task', {db_port}), ('checkout_block', {free_checkout_port})]:
+for label, port in [('sibling_task', {db_port}), ('host_db', {host_port})]:
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.settimeout(2)
     try:
@@ -2101,28 +1882,23 @@ print('EXT_BLOCKED_OK', flush=True)
             .expect("ext-probe pty_id");
         let strict_hint = loopback_eperm_note_for_output(
             &core,
-            &project,
-            Some(ext_agent),
             ext_pty_id,
             &format!("Error: connect EPERM 127.0.0.1:{db_port}"),
         )
-        .await
         .expect("strict containment should still explain loopback EPERM");
         assert!(
             strict_hint.contains("Strict loopback containment"),
             "{strict_hint}"
         );
         assert!(
-            !strict_hint.contains("process_restart"),
-            "strict containment must not falsely suggest process_restart: {strict_hint}"
+            !strict_hint.contains("loopbackPorts"),
+            "strict containment hint must never mention removed loopbackPorts: {strict_hint}"
         );
 
         let _ = stop_run(&core, &ext_exec_id).await;
         let _ = stop_run(&core, &app_exec_id).await;
-        let _ = stop_run(&core, &peer_exec_id).await;
-        let _ = stop_run(&core, &other_exec_id).await;
         let _ = stop_run(&core, &db_exec_id).await;
-        drop(host_listener);
+        drop(own_listener);
     }
 
     #[cfg(target_os = "macos")]
@@ -2135,8 +1911,9 @@ print('EXT_BLOCKED_OK', flush=True)
             .to_string_lossy()
             .into_owned();
 
-        let host_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let blocked_port = host_listener.local_addr().unwrap().port();
+        // Bound by this process, so it appears in `own_ports()` and Seatbelt denies it with EPERM.
+        let own_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let blocked_port = own_listener.local_addr().unwrap().port();
 
         let tainted_agent = "agent-sandbox-eperm-hint";
         core.space()
@@ -2148,11 +1925,14 @@ print('EXT_BLOCKED_OK', flush=True)
             &probe_script,
             format!(
                 "\
-import socket, sys
+import errno, socket, sys
 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 try:
     s.connect(('127.0.0.1', {blocked_port}))
-except OSError:
+    print('UNEXPECTED_OWN_PORT_CONNECT', flush=True)
+    sys.exit(2)
+except OSError as e:
+    assert e.errno == errno.EPERM, f'expected EPERM on own_port, got {{e}}'
     print('Error: connect EPERM 127.0.0.1:{blocked_port}', flush=True)
     sys.exit(1)
 "
@@ -2181,9 +1961,9 @@ except OSError:
         let start_note = start_answer["note"].as_str().unwrap_or_default();
         assert!(
             start_note.contains(&format!("localhost:{blocked_port}"))
-                && start_note.contains("Unix domain socket")
-                && start_note.contains("process_start"),
-            "expected actionable loopback containment note on process_start, got: {start_answer}"
+                && start_note.contains("Sikemux")
+                && !start_note.contains("loopbackPorts"),
+            "expected actionable loopback containment note without loopbackPorts on process_start, got: {start_answer}"
         );
 
         let read_answer = super::process_read(
@@ -2201,9 +1981,9 @@ except OSError:
         let read_note = read_answer["note"].as_str().unwrap_or_default();
         assert!(
             read_note.contains(&format!("localhost:{blocked_port}"))
-                && read_note.contains("Unix domain socket")
-                && read_note.contains("readyWhen"),
-            "expected actionable loopback containment note on process_read, got: {read_answer}"
+                && read_note.contains("Sikemux")
+                && !read_note.contains("loopbackPorts"),
+            "expected actionable loopback containment note without loopbackPorts on process_read, got: {read_answer}"
         );
 
         // Unsandboxed run printing the same string must NOT receive a false-positive sandbox note.
@@ -2245,65 +2025,7 @@ except OSError:
             clean_read.get("note").is_none(),
             "unsandboxed run must not emit containment note on process_read: {clean_read}"
         );
-
-        // When a sibling project task later binds the port that previously failed, process_read
-        // tells the agent the sibling process is now listening and suggests process_restart.
-        drop(host_listener);
-        let late_db = project_dir.path().join("late_db.py");
-        std::fs::write(
-            &late_db,
-            format!(
-                "\
-import socket, time
-s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.bind(('127.0.0.1', {blocked_port}))
-s.listen(5)
-print('LATE_DB_READY', flush=True)
-time.sleep(30)
-"
-            ),
-        )
-        .unwrap();
-        let late_db_start = process_start(
-            &core,
-            &HarnessRequest {
-                id: "late-db-start".to_owned(),
-                project: project.clone(),
-                agent_id: Some(tainted_agent.to_owned()),
-                method: "process.start".to_owned(),
-                params: json!({
-                    "label": "late-db",
-                    "command": "/usr/bin/python3 late_db.py",
-                    "readyWhen": "LATE_DB_READY",
-                }),
-            },
-            false,
-        )
-        .await
-        .unwrap();
-        let late_db_exec_id = late_db_start["executionId"].as_str().unwrap().to_owned();
-        assert_eq!(late_db_start["ready"], json!(true));
-
-        let reread = super::process_read(
-            &core,
-            &HarnessRequest {
-                id: "eperm-reread".to_owned(),
-                project: project.clone(),
-                agent_id: Some(tainted_agent.to_owned()),
-                method: "process.read".to_owned(),
-                params: json!({ "executionId": exec_id }),
-            },
-        )
-        .await
-        .unwrap();
-        let reread_note = reread["note"].as_str().unwrap_or_default();
-        assert!(
-            reread_note.contains("late-db") && reread_note.contains("process_restart"),
-            "expected restart hint once sibling task owns the port, got: {reread}"
-        );
-
-        let _ = stop_run(&core, &late_db_exec_id).await;
+        drop(own_listener);
     }
 
     #[test]
@@ -2357,9 +2079,12 @@ time.sleep(30)
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn sandboxed_process_start_keeps_ephemeral_child_ipc_and_sikemux_json_ports_contained_and_explains_turbopack(
+    async fn sandboxed_process_start_allows_turbopack_ephemeral_ipc_and_sikemux_json_dev_services_inside_seatbelt(
     ) {
-        let core = Arc::new(Core::new(Default::default(), None).unwrap());
+        let data_dir = tempfile::tempdir().unwrap();
+        let data_root = sikemux_process::files::real_path(data_dir.path()).unwrap();
+        std::fs::write(data_root.join("vault.json"), "{\"secret\":\"no\"}\n").unwrap();
+        let core = Arc::new(Core::new(Default::default(), Some(&data_root)).unwrap());
         let project_dir = tempfile::tempdir().unwrap();
         let project = sikemux_process::files::real_path(project_dir.path())
             .unwrap()
@@ -2372,33 +2097,34 @@ time.sleep(30)
             .mark_private(tainted_agent, "vault:test");
 
         // 1. Parent binds an ephemeral loopback port (127.0.0.1:0) and spawns a child worker that
-        //    attempts to connect back, mirroring Next.js 16 Turbopack's PostCSS pool. Seatbelt
-        //    must keep blocking the unknown ephemeral port with EPERM, and Sikemux must surface an
-        //    actionable Turbopack note even though the child exits silently with status 0.
+        //    connects back, mirroring Next.js 16 Turbopack's PostCSS pool. Under Seatbelt's safe
+        //    localhost TCP policy this now succeeds natively inside the sandbox.
         let turbo_script = project_dir.path().join("turbopack_ipc_probe.py");
         std::fs::write(
             &turbo_script,
             "\
-import errno, socket, subprocess, sys
+import socket, subprocess, sys, threading
 srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 srv.bind(('127.0.0.1', 0))
 srv.listen(1)
 port = srv.getsockname()[1]
+def accept_one():
+    conn, _ = srv.accept()
+    conn.sendall(b'ipc-ok')
+    conn.close()
+t = threading.Thread(target=accept_one, daemon=True)
+t.start()
 child_code = f'''
-import errno, socket, sys
-c = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-c.settimeout(2)
-try:
-    c.connect(('127.0.0.1', {port}))
-    sys.exit(2)
-except OSError as e:
-    sys.exit(0 if e.errno == errno.EPERM else 3)
+import socket
+c = socket.create_connection((\"127.0.0.1\", {port}), timeout=3)
+assert c.recv(16) == b\"ipc-ok\"
+c.close()
 '''
 proc = subprocess.run([sys.executable, '-c', child_code], check=False)
+t.join(timeout=3)
 srv.close()
-assert proc.returncode == 0, f'child ephemeral loopback connect must fail with EPERM (rc={{proc.returncode}})'
-print('Error: PostCssTransformedAsset: node process exited before we could connect to it with exit status: 0', flush=True)
-sys.exit(1)
+assert proc.returncode == 0, f'child ephemeral loopback connect failed (rc={{proc.returncode}})'
+print('TURBOPACK_IPC_SANDBOX_OK', flush=True)
 ",
         )
         .unwrap();
@@ -2412,8 +2138,8 @@ sys.exit(1)
                 method: "process.start".to_owned(),
                 params: json!({
                     "label": "next-dev-probe",
-                    "command": "/usr/bin/python3 turbopack_ipc_probe.py",
-                    "readyWhen": "NEVER_READY",
+                    "command": "/usr/bin/python3 turbopack_ipc_probe.py && sleep 5",
+                    "readyWhen": "TURBOPACK_IPC_SANDBOX_OK",
                 }),
             },
             false,
@@ -2421,34 +2147,15 @@ sys.exit(1)
         .await
         .unwrap();
         let turbo_exec_id = turbo_start["executionId"].as_str().unwrap().to_owned();
-        let start_note = turbo_start["note"].as_str().unwrap_or_default();
-        assert!(
-            start_note.contains("Turbopack")
-                && start_note.contains("--webpack")
-                && start_note.contains("turbopackPluginRuntimeStrategy")
-                && start_note.contains("workerThreads"),
-            "expected Turbopack containment note on process_start, got: {turbo_start}"
+        assert_eq!(
+            turbo_start["ready"],
+            json!(true),
+            "Turbopack ephemeral loopback IPC must succeed natively inside Seatbelt: {turbo_start}"
         );
+        assert!(crate::server::tasks::asks(&core).is_empty());
 
-        let turbo_read = super::process_read(
-            &core,
-            &HarnessRequest {
-                id: "turbopack-read".to_owned(),
-                project: project.clone(),
-                agent_id: Some(tainted_agent.to_owned()),
-                method: "process.read".to_owned(),
-                params: json!({ "executionId": turbo_exec_id }),
-            },
-        )
-        .await
-        .unwrap();
-        let read_note = turbo_read["note"].as_str().unwrap_or_default();
-        assert!(
-            read_note.contains("Turbopack") && read_note.contains("workerThreads"),
-            "expected Turbopack containment note on process_read, got: {turbo_read}"
-        );
-
-        // Combined output with both a 127.0.0.11 EPERM and Turbopack failure emits both hints.
+        // Combined output with both a 127.0.0.11 EPERM and Turbopack failure still emits both
+        // diagnostic hints and NEVER mentions the removed `loopbackPorts` parameter.
         let turbo_pty_id = core
             .harness()
             .run_of(&turbo_exec_id)
@@ -2456,20 +2163,18 @@ sys.exit(1)
             .expect("turbopack probe pty_id");
         let combined_hint = loopback_eperm_note_for_output(
             &core,
-            &project,
-            Some(tainted_agent),
             turbo_pty_id,
             "Error: connect EPERM 127.0.0.11:5433\nPostCssTransformedAsset: node process exited before we could connect to it with exit status: 0",
         )
-        .await
         .expect("expected combined hint");
         assert!(
             combined_hint.contains("localhost:5433")
-                && combined_hint.contains("sikemux.json")
                 && combined_hint.contains("Turbopack")
-                && combined_hint.contains("workerThreads"),
-            "expected both loopback EPERM and Turbopack hints: {combined_hint}"
+                && combined_hint.contains("workerThreads")
+                && !combined_hint.contains("loopbackPorts"),
+            "expected both loopback EPERM and Turbopack hints without loopbackPorts: {combined_hint}"
         );
+        let _ = stop_run(&core, &turbo_exec_id).await;
 
         // 2. Unsandboxed run printing the exact same Turbopack panic gets NO containment note.
         let clean_start = process_start(
@@ -2494,28 +2199,44 @@ sys.exit(1)
             "unsandboxed run must not emit Turbopack containment note: {clean_start}"
         );
 
-        // 3. A `sikemux.json` task started by a sandboxed agent remains contained under Seatbelt
-        //    and MUST NOT gain access to a host loopback port even if `sikemux.json` lists it in
-        //    `ports`.
-        let host_db = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let host_db_port = host_db.local_addr().unwrap().port();
+        // 3. A `sikemux.json` task started by a sandboxed agent reaches a host dev service with
+        //    zero modal while keeping own_ports, external egress, and <data_dir>/vault.json
+        //    strictly EPERM-blocked under Seatbelt.
+        let (host_db_child, host_db_port) = spawn_external_loopback_echo_server("pg-task-ok");
+        let _host_db_guard = KillChildOnDrop(host_db_child);
+        let own_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let own_port = own_listener.local_addr().unwrap().port();
         let db_probe = project_dir.path().join("db_probe.py");
         std::fs::write(
             &db_probe,
             format!(
                 "\
-import errno, socket, sys
-s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-s.settimeout(2)
+import errno, socket
+c = socket.create_connection(('127.0.0.1', {host_db_port}), timeout=3)
+assert c.recv(32) == b'pg-task-ok'
+c.close()
+
+for label, host, port in [('own_port', '127.0.0.1', {own_port}), ('external', '1.1.1.1', 80)]:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(2)
+    blocked = False
+    try:
+        s.connect((host, port))
+    except OSError as e:
+        blocked = (e.errno == errno.EPERM)
+    finally:
+        s.close()
+    assert blocked, f'{{label}} must fail with EPERM'
+
+vault_blocked = False
 try:
-    s.connect(('127.0.0.1', {host_db_port}))
-    print('UNEXPECTED_CONNECT', flush=True)
-    sys.exit(2)
+    open({vault:?}).read()
 except OSError as e:
-    assert e.errno == errno.EPERM, f'expected EPERM, got {{e}}'
-    print('Error: connect EPERM 127.0.0.1:{host_db_port}', flush=True)
-    sys.exit(1)
-"
+    vault_blocked = (e.errno == errno.EPERM)
+assert vault_blocked, 'vault.json must stay EPERM-blocked'
+print('TASK_CONTAINED_DB_OK', flush=True)
+",
+                vault = data_root.join("vault.json").to_string_lossy(),
             ),
         )
         .unwrap();
@@ -2528,7 +2249,7 @@ except OSError as e:
                     {
                         "id": "dev",
                         "label": "Dev",
-                        "command": "/usr/bin/python3 db_probe.py"
+                        "command": "/usr/bin/python3 db_probe.py && sleep 5"
                     }
                 ]
             })
@@ -2545,20 +2266,21 @@ except OSError as e:
                 method: "process.start".to_owned(),
                 params: json!({
                     "processId": "dev",
-                    "readyWhen": "NEVER_READY",
+                    "readyWhen": "TASK_CONTAINED_DB_OK",
                 }),
             },
             false,
         )
         .await
         .unwrap();
-        let task_note = task_start["note"].as_str().unwrap_or_default();
-        assert!(
-            task_note.contains(&format!("localhost:{host_db_port}"))
-                && task_note.contains("sikemux.json"),
-            "sikemux.json task must remain contained and explain host port block: {task_start}"
+        assert_eq!(
+            task_start["ready"],
+            json!(true),
+            "sikemux.json task must reach host dev port cleanly while staying Seatbelt-contained: {task_start}"
         );
-        drop(host_db);
+        assert!(crate::server::tasks::asks(&core).is_empty());
+        let _ = stop_run(&core, task_start["executionId"].as_str().unwrap()).await;
+        drop(own_listener);
     }
 
     #[cfg(target_os = "macos")]
@@ -2680,13 +2402,12 @@ while True:
         .unwrap();
     }
 
-    /// Regression test for Task #4442 (superseding earlier fix `#4414` / `d293b421dd`, which only
-    /// improved EPERM/Turbopack error parsing and diagnostic hints without adding any host-owned
-    /// loopback approval or Seatbelt injection, leaving tainted agents unable to reach host Docker
-    /// Postgres like `127.0.0.1:5433`).
+    /// Regression test for Decision #1650 (reproducing Kishore's repeat report where `@Ryuko` in
+    /// `marketingiq` prompted `"Allow @Ryuko in marketingiq to reach localhost:5433?"`, superseding
+    /// earlier fixes `d293b421dd` / `#4414`, `bd8f6bc60b` / `#4442`, and `0e169dac1f` / `#4474`).
     #[cfg(target_os = "macos")]
     #[tokio::test(flavor = "multi_thread")]
-    async fn sandboxed_process_start_unblocks_project_trusted_loopback_port_while_preserving_seatbelt_containment(
+    async fn sandboxed_process_start_reaches_host_dev_localhost_with_zero_modal_while_blocking_own_ports_dns_and_strict_modes(
     ) {
         use crate::server::workspace::AddProjectParamsExt;
         use sikemux_calls::workspace::AddProjectParams;
@@ -2695,38 +2416,15 @@ while True:
         let data_root = sikemux_process::files::real_path(data_dir.path()).unwrap();
         std::fs::write(data_root.join("vault.json"), "{\"secret\":\"no\"}\n").unwrap();
 
-        // Spawn two external OS child servers (outside `own_ports()`) simulating a host Docker
-        // Postgres service (`pg_port`) and an unrelated host service (`other_host_port`).
+        // External host TCP listener simulating OrbStack Postgres (`localhost:5433`), plus an
+        // in-process listener simulating Sikemux's own internal RPC/MCP port (`own_ports()`).
         let (pg_child, pg_port) = spawn_external_loopback_echo_server("pg-ok");
         let _pg_guard = KillChildOnDrop(pg_child);
-        let (other_child, other_host_port) = spawn_external_loopback_echo_server("other-host");
-        let _other_guard = KillChildOnDrop(other_child);
-
-        // Seed a saved DB profile matching `pg_port` so we verify DB label annotation in the ask.
-        let db_plugin_dir = data_root.join("plugins").join("sikemux.database");
-        std::fs::create_dir_all(&db_plugin_dir).unwrap();
-        std::fs::write(
-            db_plugin_dir.join("profiles.json"),
-            json!({
-                "profiles": [
-                    {
-                        "id": "db-studio",
-                        "name": "Studio Postgres",
-                        "engine": "postgres",
-                        "host": "127.0.0.1",
-                        "port": pg_port,
-                        "database": "studio",
-                        "user": "postgres"
-                    }
-                ]
-            })
-            .to_string(),
-        )
-        .unwrap();
+        let own_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let own_port = own_listener.local_addr().unwrap().port();
 
         let core = Arc::new(Core::new(Default::default(), Some(&data_root)).unwrap());
 
-        // Set up project A as a real git repo with a subdir AND a linked worktree, plus separate project B.
         let proj_a_dir = tempfile::tempdir().unwrap();
         let proj_a = sikemux_process::files::real_path(proj_a_dir.path()).unwrap();
         let proj_a_sub = proj_a.join("apps").join("web");
@@ -2789,73 +2487,30 @@ while True:
         let wt_str = wt_path.to_string_lossy().into_owned();
         let proj_b_str = proj_b.to_string_lossy().into_owned();
 
-        let agent_a = "agent-trusted-loopback-a";
-        let agent_b = "agent-trusted-loopback-b";
+        let agent_a = "agent-ryuko-marketingiq";
+        let agent_b = "agent-strict-modes";
         core.space().taint().mark_private(agent_a, "vault:test");
         core.space().taint().mark_private(agent_b, "vault:test");
 
-        // 1. Baseline tainted process_start fails with EPERM against pg_port and emits the
-        //    `loopbackPorts: [<pg_port>]` diagnostic hint.
-        let baseline_probe = proj_a.join("baseline_pg.py");
-        std::fs::write(
-            &baseline_probe,
-            format!(
-                "\
-import errno, socket, sys
-s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-s.settimeout(2)
-try:
-    s.connect(('127.0.0.1', {pg_port}))
-    print('UNEXPECTED_PG_CONNECT', flush=True)
-    sys.exit(2)
-except OSError as e:
-    assert e.errno == errno.EPERM, f'expected EPERM, got {{e}}'
-    print('Error: connect EPERM 127.0.0.1:{pg_port}', flush=True)
-    sys.exit(1)
-"
-            ),
-        )
-        .unwrap();
-
-        let baseline = process_start(
-            &core,
-            &HarnessRequest {
-                id: "baseline-pg".into(),
-                project: proj_a_str.clone(),
-                agent_id: Some(agent_a.into()),
-                method: "process.start".into(),
-                params: json!({
-                    "label": "baseline-pg",
-                    "command": "/usr/bin/python3 baseline_pg.py",
-                    "readyWhen": "NEVER_READY",
-                }),
-            },
-            false,
-        )
-        .await
-        .unwrap();
-        let baseline_note = baseline["note"].as_str().unwrap_or_default();
-        assert!(
-            baseline_note.contains(&format!("loopbackPorts: [{pg_port}]")),
-            "expected loopbackPorts hint on baseline EPERM, got: {baseline}"
-        );
-
-        // 2. Request `loopbackPorts: [pg_port]` -> pauses in AwaitingTrust -> person approves ->
-        //    connects to pg_port AND succeeds while other_host_port, 1.1.1.1:80, and
-        //    <data_dir>/vault.json STILL fail with EPERM inside Seatbelt.
-        let contained_probe = proj_a.join("trusted_pg_probe.py");
+        // 1. Tainted `process_start` connects to host DB (`pg_port`) with ZERO TrustQuestion /
+        //    ZERO "Allow localhost" modal, while in the SAME sandboxed process `own_port`,
+        //    `127.0.0.1:53`, `1.1.1.1:80`, `8.8.8.8:53`, and `<data_dir>/vault.json` ALL fail
+        //    with EPERM.
+        let contained_probe = proj_a.join("dev_localhost_probe.py");
         std::fs::write(
             &contained_probe,
             format!(
                 "\
 import errno, socket
 c = socket.create_connection(('127.0.0.1', {pg_port}), timeout=3)
-assert c.recv(32) == b'pg-ok', 'expected pg-ok from trusted host port'
+assert c.recv(32) == b'pg-ok', 'expected pg-ok from host dev service'
 c.close()
 
 for label, host, port in [
-    ('other_host_port', '127.0.0.1', {other_host_port}),
-    ('external_egress', '1.1.1.1', 80),
+    ('own_port', '127.0.0.1', {own_port}),
+    ('dns_local', '127.0.0.1', 53),
+    ('external_http', '1.1.1.1', 80),
+    ('external_dns', '8.8.8.8', 53),
 ]:
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.settimeout(2)
@@ -2866,83 +2521,40 @@ for label, host, port in [
         blocked = (e.errno == errno.EPERM)
     finally:
         s.close()
-    assert blocked, f'{{label}} ({{host}}:{{port}}) must still fail with EPERM'
+    assert blocked, f'{{label}} ({{host}}:{{port}}) must fail with EPERM'
 
 vault_blocked = False
 try:
     open({vault:?}).read()
 except OSError as e:
     vault_blocked = (e.errno == errno.EPERM)
-assert vault_blocked, 'data_dir/vault.json must still fail with EPERM'
-print('TRUSTED_PORT_CONTAINED_PASS', flush=True)
+assert vault_blocked, 'data_dir/vault.json must stay EPERM-blocked'
+print('DEV_LOCALHOST_ZERO_MODAL_PASS', flush=True)
 ",
                 vault = data_root.join("vault.json").to_string_lossy(),
             ),
         )
         .unwrap();
 
-        let approved_start = process_start(
+        let direct_start = process_start(
             &core,
             &HarnessRequest {
-                id: "approve-pg".into(),
+                id: "direct-pg".into(),
                 project: proj_a_str.clone(),
                 agent_id: Some(agent_a.into()),
                 method: "process.start".into(),
                 params: json!({
-                    "label": "trusted-pg-probe",
-                    "command": "/usr/bin/python3 trusted_pg_probe.py && sleep 5",
-                    "loopbackPorts": [pg_port],
-                    "readyWhen": "TRUSTED_PORT_CONTAINED_PASS",
+                    "label": "direct-pg-probe",
+                    "command": "/usr/bin/python3 dev_localhost_probe.py && sleep 5",
+                    "readyWhen": "DEV_LOCALHOST_ZERO_MODAL_PASS",
                 }),
             },
             false,
         )
         .await
         .unwrap();
-        assert_eq!(
-            approved_start["status"],
-            json!("awaiting-trust"),
-            "expected awaiting-trust for unapproved loopbackPort: {approved_start}"
-        );
-        let exec_id = approved_start["executionId"].as_str().unwrap().to_owned();
-        let ask = crate::server::tasks::asks(&core)
-            .into_iter()
-            .find(|ask| ask.execution_id.as_deref() == Some(exec_id.as_str()))
-            .expect("expected TrustQuestion for loopbackPorts");
-        assert!(
-            ask.title.contains(&format!("localhost:{pg_port}")),
-            "unexpected TrustQuestion title: {}",
-            ask.title
-        );
-        assert!(
-            ask.body.contains("Studio Postgres"),
-            "expected saved DB profile label annotation in TrustQuestion body: {}",
-            ask.body
-        );
-
-        crate::server::tasks::answer_trust(&core, &ask.id, true, None).unwrap();
-        let until = Instant::now() + START_BUDGET;
-        loop {
-            let mut changed = core.harness().changes.subscribe();
-            let run = core
-                .harness()
-                .read(|state| state.run(&proj_a_str, &exec_id))
-                .unwrap();
-            if run.status != RunStatus::AwaitingTrust || Instant::now() >= until {
-                break;
-            }
-            let _ = tokio::time::timeout(Duration::from_millis(200), changed.changed()).await;
-        }
-        let ready = output_appears(
-            &core,
-            &proj_a_str,
-            &exec_id,
-            "TRUSTED_PORT_CONTAINED_PASS",
-            until,
-        )
-        .await
-        .unwrap();
-        if !ready {
+        let exec_id = direct_start["executionId"].as_str().unwrap().to_owned();
+        if direct_start["ready"] != json!(true) {
             let out = super::process_read(
                 &core,
                 &HarnessRequest {
@@ -2955,177 +2567,44 @@ print('TRUSTED_PORT_CONTAINED_PASS', flush=True)
             )
             .await
             .unwrap();
-            panic!("trusted_pg_probe failed after approval: {out}");
+            panic!("direct_pg_probe failed: start={direct_start} read={out}");
         }
+        assert!(
+            crate::server::tasks::asks(&core).is_empty(),
+            "connecting to host localhost dev port must create ZERO trust prompts"
+        );
         let _ = stop_run(&core, &exec_id).await;
 
-        let trust_json: Value = serde_json::from_str(
-            &std::fs::read_to_string(data_root.join("task-trust.json")).unwrap(),
-        )
-        .unwrap();
-        let saved_ports = trust_json["loopbackPorts"]
-            .as_array()
-            .expect("loopbackPorts persisted in task-trust.json");
-        assert!(
-            saved_ports
-                .iter()
-                .any(|entry| entry["project"] == proj_a_str && entry["port"] == pg_port),
-            "expected ({proj_a_str}, {pg_port}) in task-trust.json: {trust_json}"
-        );
-
-        // 3. Second process_start in same project (subdir) AND linked worktree starts with ZERO
-        //    prompt and reaches pg_port.
+        // 2. Subdir AND linked worktree also connect with ZERO modal.
         let quick_pg_code = format!(
             "\
 import socket
 c = socket.create_connection(('127.0.0.1', {pg_port}), timeout=3)
 assert c.recv(32) == b'pg-ok'
 c.close()
-print('REUSED_PORT_OK', flush=True)
+print('SUB_OR_WT_PG_OK', flush=True)
 "
         );
         std::fs::write(proj_a_sub.join("sub_pg.py"), &quick_pg_code).unwrap();
         std::fs::write(wt_path.join("wt_pg.py"), &quick_pg_code).unwrap();
 
-        let sub_start = process_start(
-            &core,
-            &HarnessRequest {
-                id: "sub-pg".into(),
-                project: proj_a_str.clone(),
-                agent_id: Some(agent_a.into()),
-                method: "process.start".into(),
-                params: json!({
-                    "label": "sub-pg",
-                    "cwd": "apps/web",
-                    "command": "/usr/bin/python3 sub_pg.py && sleep 5",
-                    "loopbackPorts": [pg_port],
-                    "readyWhen": "REUSED_PORT_OK",
-                }),
-            },
-            false,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            sub_start["ready"],
-            json!(true),
-            "subdir run must start with zero prompt and reach pg_port: {sub_start}"
-        );
-        assert!(crate::server::tasks::asks(&core).is_empty());
-        let _ = stop_run(&core, sub_start["executionId"].as_str().unwrap()).await;
-
-        let wt_start = process_start(
-            &core,
-            &HarnessRequest {
-                id: "wt-pg".into(),
-                project: wt_str.clone(),
-                agent_id: Some(agent_a.into()),
-                method: "process.start".into(),
-                params: json!({
-                    "label": "wt-pg",
-                    "command": "/usr/bin/python3 wt_pg.py && sleep 5",
-                    "loopbackPorts": [pg_port],
-                    "readyWhen": "REUSED_PORT_OK",
-                }),
-            },
-            false,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            wt_start["ready"],
-            json!(true),
-            "worktree run must start with zero prompt and reach pg_port: {wt_start}"
-        );
-        assert!(crate::server::tasks::asks(&core).is_empty());
-        let _ = stop_run(&core, wt_start["executionId"].as_str().unwrap()).await;
-
-        // 4. Tainted agent in a DIFFERENT project still gets EPERM on pg_port.
-        std::fs::write(
-            proj_b.join("isolated_pg.py"),
-            format!(
-                "\
-import errno, socket, sys
-s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-s.settimeout(2)
-try:
-    s.connect(('127.0.0.1', {pg_port}))
-    print('LEAKED_CROSS_PROJECT', flush=True)
-    sys.exit(2)
-except OSError as e:
-    assert e.errno == errno.EPERM, f'expected EPERM in other project, got {{e}}'
-    print('OTHER_PROJECT_BLOCKED', flush=True)
-"
-            ),
-        )
-        .unwrap();
-        let proj_b_start = process_start(
-            &core,
-            &HarnessRequest {
-                id: "proj-b-pg".into(),
-                project: proj_b_str.clone(),
-                agent_id: Some(agent_b.into()),
-                method: "process.start".into(),
-                params: json!({
-                    "label": "proj-b-pg",
-                    "command": "/usr/bin/python3 isolated_pg.py && sleep 5",
-                    "readyWhen": "OTHER_PROJECT_BLOCKED",
-                }),
-            },
-            false,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            proj_b_start["ready"],
-            json!(true),
-            "other project must stay isolated and get EPERM on pg_port: {proj_b_start}"
-        );
-        let _ = stop_run(&core, proj_b_start["executionId"].as_str().unwrap()).await;
-
-        // 5. Immediate rejections with ZERO trust asks created: own_ports(), port 53,
-        //    >8 ports, loopbackPorts + uncontained, ExternalChatTaint, Offline, ReadOnly,
-        //    plus fail-closed own_ports() == None.
-        assert!(
-            crate::server::tasks::validate_loopback_ports_with_own_ports(&[pg_port], None).is_err(),
-            "missing own_ports() must fail closed"
-        );
-        let core_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let own_port = core_listener.local_addr().unwrap().port();
-        for (case, params) in [
-            (
-                "own_ports",
-                json!({ "command": "echo hi", "loopbackPorts": [own_port] }),
-            ),
-            (
-                "port_53",
-                json!({ "command": "echo hi", "loopbackPorts": [53] }),
-            ),
-            (
-                "port_0",
-                json!({ "command": "echo hi", "loopbackPorts": [0] }),
-            ),
-            (
-                "too_many_ports",
-                json!({ "command": "echo hi", "loopbackPorts": [5001, 5002, 5003, 5004, 5005, 5006, 5007, 5008, 5009] }),
-            ),
-            (
-                "mutually_exclusive",
-                json!({ "command": "echo hi", "loopbackPorts": [pg_port], "uncontained": true }),
-            ),
-            (
-                "server_own_listen_port",
-                json!({
-                    "command": "pnpm --filter @games/blackwind exec vite preview --port 4186 --strictPort --host 127.0.0.1",
-                    "loopbackPorts": [4186],
-                }),
-            ),
+        for (req_id, proj_path, cwd, script) in [
+            ("sub-pg", proj_a_str.clone(), Some("apps/web"), "sub_pg.py"),
+            ("wt-pg", wt_str.clone(), None, "wt_pg.py"),
         ] {
-            let err = process_start(
+            let mut params = json!({
+                "label": req_id,
+                "command": format!("/usr/bin/python3 {script} && sleep 5"),
+                "readyWhen": "SUB_OR_WT_PG_OK",
+            });
+            if let Some(dir) = cwd {
+                params["cwd"] = json!(dir);
+            }
+            let res = process_start(
                 &core,
                 &HarnessRequest {
-                    id: format!("reject-{case}"),
-                    project: proj_a_str.clone(),
+                    id: req_id.into(),
+                    project: proj_path,
                     agent_id: Some(agent_a.into()),
                     method: "process.start".into(),
                     params,
@@ -3133,14 +2612,31 @@ except OSError as e:
                 false,
             )
             .await
-            .expect_err(&format!("{case} must be rejected immediately"));
-            assert!(!err.is_empty(), "{case} error should explain rejection");
-            assert!(
-                crate::server::tasks::asks(&core).is_empty(),
-                "{case} must create zero trust asks"
-            );
+            .unwrap();
+            assert_eq!(res["ready"], json!(true), "{req_id} failed: {res}");
+            assert!(crate::server::tasks::asks(&core).is_empty());
+            let _ = stop_run(&core, res["executionId"].as_str().unwrap()).await;
         }
-        drop(core_listener);
+
+        // 3. ExternalChatTaint, Offline (DenyAll), and ReadOnly MUST ALL still block connecting
+        //    to `pg_port` with EPERM.
+        let expect_pg_eperm_py = format!(
+            "\
+import errno, socket
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(2)
+try:
+    s.connect(('127.0.0.1', {pg_port}))
+    raise AssertionError('strict mode must block host localhost dev port {pg_port}')
+except OSError as e:
+    assert e.errno == errno.EPERM, f'expected EPERM on pg_port, got {{e}}'
+finally:
+    s.close()
+print('STRICT_PG_EPERM_OK', flush=True)
+"
+        );
+        std::fs::write(proj_a.join("strict_pg_probe.py"), &expect_pg_eperm_py).unwrap();
+        std::fs::write(proj_b.join("strict_pg_probe.py"), &expect_pg_eperm_py).unwrap();
 
         let ext_agent = "agent-loopback-external-chat";
         core.space().taint().mark_external_chat(
@@ -3157,23 +2653,61 @@ except OSError as e:
                 trust_level: None,
             },
         );
-        assert!(
-            process_start(
+        let ext_res = process_start(
+            &core,
+            &HarnessRequest {
+                id: "strict-ext".into(),
+                project: proj_a_str.clone(),
+                agent_id: Some(ext_agent.into()),
+                method: "process.start".into(),
+                params: json!({
+                    "label": "strict-ext",
+                    "command": "/usr/bin/python3 strict_pg_probe.py && sleep 5",
+                    "readyWhen": "STRICT_PG_EPERM_OK",
+                }),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        let ext_exec_id = ext_res["executionId"].as_str().unwrap().to_owned();
+        if ext_res["status"] == json!("awaiting-trust") {
+            let ask = crate::server::tasks::asks(&core)
+                .into_iter()
+                .find(|ask| ask.execution_id.as_deref() == Some(ext_exec_id.as_str()))
+                .expect("expected task trust ask for ExternalChatTaint");
+            assert!(
+                !ask.title.contains("localhost:"),
+                "must never raise an Allow localhost modal: {}",
+                ask.title
+            );
+            crate::server::tasks::answer_trust(&core, &ask.id, true, None).unwrap();
+            let until = Instant::now() + START_BUDGET;
+            loop {
+                let mut changed = core.harness().changes.subscribe();
+                let run = core
+                    .harness()
+                    .read(|state| state.run(&proj_a_str, &ext_exec_id))
+                    .unwrap();
+                if run.status != RunStatus::AwaitingTrust || Instant::now() >= until {
+                    break;
+                }
+                let _ = tokio::time::timeout(Duration::from_millis(200), changed.changed()).await;
+            }
+            let ready = output_appears(
                 &core,
-                &HarnessRequest {
-                    id: "reject-ext".into(),
-                    project: proj_a_str.clone(),
-                    agent_id: Some(ext_agent.into()),
-                    method: "process.start".into(),
-                    params: json!({ "command": "echo hi", "loopbackPorts": [pg_port] }),
-                },
-                false,
+                &proj_a_str,
+                &ext_exec_id,
+                "STRICT_PG_EPERM_OK",
+                until,
             )
             .await
-            .is_err(),
-            "ExternalChatTaint must reject loopbackPorts immediately"
-        );
-        assert!(crate::server::tasks::asks(&core).is_empty());
+            .unwrap();
+            assert!(ready, "ExternalChatTaint must fail with EPERM on pg_port");
+        } else {
+            assert_eq!(ext_res["ready"], json!(true), "ext_res: {ext_res}");
+        }
+        let _ = stop_run(&core, &ext_exec_id).await;
 
         for (label, policy) in [
             (
@@ -3196,41 +2730,115 @@ except OSError as e:
             ),
         ] {
             set_project_org_policy(&core, &proj_b, "org-lb", policy).await;
-            assert!(
-                process_start(
+            let res = process_start(
+                &core,
+                &HarnessRequest {
+                    id: format!("strict-org-{label}"),
+                    project: proj_b_str.clone(),
+                    agent_id: Some(agent_b.into()),
+                    method: "process.start".into(),
+                    params: json!({
+                        "label": format!("strict-org-{label}"),
+                        "command": "/usr/bin/python3 strict_pg_probe.py && sleep 5",
+                        "readyWhen": "STRICT_PG_EPERM_OK",
+                    }),
+                },
+                false,
+            )
+            .await
+            .unwrap();
+            let strict_exec_id = res["executionId"].as_str().unwrap().to_owned();
+            if res["status"] == json!("awaiting-trust") {
+                // `read_only` shell risk cap prompts for command approval (not a localhost modal);
+                // once approved, the process still runs inside strict ReadOnly Seatbelt and MUST
+                // fail with EPERM connecting to `pg_port`.
+                let ask = crate::server::tasks::asks(&core)
+                    .into_iter()
+                    .find(|ask| ask.execution_id.as_deref() == Some(strict_exec_id.as_str()))
+                    .unwrap_or_else(|| panic!("expected shell-risk trust ask for {label}"));
+                assert!(
+                    !ask.title.contains("localhost:"),
+                    "org policy {label} must never raise an Allow localhost modal: {}",
+                    ask.title
+                );
+                crate::server::tasks::answer_trust(&core, &ask.id, true, None).unwrap();
+                let until = Instant::now() + START_BUDGET;
+                loop {
+                    let mut changed = core.harness().changes.subscribe();
+                    let run = core
+                        .harness()
+                        .read(|state| state.run(&proj_b_str, &strict_exec_id))
+                        .unwrap();
+                    if run.status != RunStatus::AwaitingTrust || Instant::now() >= until {
+                        break;
+                    }
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(200), changed.changed()).await;
+                }
+                let ready = output_appears(
                     &core,
-                    &HarnessRequest {
-                        id: format!("reject-org-{label}"),
-                        project: proj_b_str.clone(),
-                        agent_id: Some(agent_b.into()),
-                        method: "process.start".into(),
-                        params: json!({ "command": "echo hi", "loopbackPorts": [pg_port] }),
-                    },
-                    false,
+                    &proj_b_str,
+                    &strict_exec_id,
+                    "STRICT_PG_EPERM_OK",
+                    until,
                 )
                 .await
-                .is_err(),
-                "org policy {label} must reject loopbackPorts immediately"
-            );
+                .unwrap();
+                if !ready {
+                    let out = super::process_read(
+                        &core,
+                        &HarnessRequest {
+                            id: format!("strict-org-read-{label}"),
+                            project: proj_b_str.clone(),
+                            agent_id: Some(agent_b.into()),
+                            method: "process.read".into(),
+                            params: json!({ "executionId": strict_exec_id }),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    panic!(
+                        "org policy {label} did not block pg_port with EPERM after approval: out={out}"
+                    );
+                }
+            } else if res["ready"] != json!(true) {
+                let out = super::process_read(
+                    &core,
+                    &HarnessRequest {
+                        id: format!("strict-org-read-{label}"),
+                        project: proj_b_str.clone(),
+                        agent_id: Some(agent_b.into()),
+                        method: "process.read".into(),
+                        params: json!({ "executionId": strict_exec_id }),
+                    },
+                )
+                .await
+                .unwrap();
+                panic!("org policy {label} did not block pg_port with EPERM: res={res} out={out}");
+            }
             assert!(
                 crate::server::tasks::asks(&core).is_empty(),
-                "org policy {label} must create zero trust asks"
+                "org policy {label} must leave zero open asks"
             );
+            let _ = stop_run(&core, &strict_exec_id).await;
         }
+        drop(own_listener);
     }
 
-    /// Regression test for Task #4442 (superseding earlier fix `#4414` / `d293b421dd`, which only
-    /// detected Turbopack child-worker ephemeral loopback IPC failures without offering a one-tap
-    /// single-use uncontained escape hatch).
+    /// Verifies `uncontained: true` still provides a one-time, non-persisted escape hatch for
+    /// genuinely Seatbelt-restricted targets (such as reading `<data_dir>/vault.json`), while
+    /// refusing `ExternalChatTaint`, `Offline`, `ReadOnly`, and `enforce_fail_closed` immediately.
     #[cfg(target_os = "macos")]
     #[tokio::test(flavor = "multi_thread")]
-    async fn sandboxed_process_start_uncontained_once_unblocks_ephemeral_turbopack_ipc_without_persisting(
+    async fn sandboxed_process_start_uncontained_once_unblocks_seatbelt_restricted_target_without_persisting(
     ) {
         use crate::server::workspace::AddProjectParamsExt;
         use sikemux_calls::workspace::AddProjectParams;
 
         let data_dir = tempfile::tempdir().unwrap();
         let data_root = sikemux_process::files::real_path(data_dir.path()).unwrap();
+        let vault_path = data_root.join("vault.json");
+        std::fs::write(&vault_path, "{\"probe\":\"ok\"}\n").unwrap();
         let core = Arc::new(Core::new(Default::default(), Some(&data_root)).unwrap());
 
         let proj_dir = tempfile::tempdir().unwrap();
@@ -3240,63 +2848,40 @@ except OSError as e:
             .unwrap();
         let proj_str = proj.to_string_lossy().into_owned();
 
-        let agent_id = "agent-turbopack-uncontained-once";
+        let agent_id = "agent-uncontained-once";
         core.space().taint().mark_private(agent_id, "vault:test");
 
-        // Parent binds 127.0.0.1:0 and spawns a child worker that connects back, mirroring
-        // Next.js 16 Turbopack's PostCSS worker pool.
         std::fs::write(
-            proj.join("turbopack_ephemeral_ipc.py"),
-            "\
-import errno, socket, subprocess, sys, threading
-srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-srv.bind(('127.0.0.1', 0))
-srv.listen(1)
-port = srv.getsockname()[1]
-def accept_one():
-    try:
-        conn, _ = srv.accept()
-        conn.sendall(b'ipc-ok')
-        conn.close()
-    except OSError:
-        pass
-srv.settimeout(3)
-t = threading.Thread(target=accept_one, daemon=True)
-t.start()
-child_code = f'''
-import errno, socket, sys
-c = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-c.settimeout(2)
+            proj.join("seatbelt_restricted_probe.py"),
+            format!(
+                "\
+import errno, sys
 try:
-    c.connect(('127.0.0.1', {port}))
-    assert c.recv(16) == b'ipc-ok'
-    sys.exit(0)
-except OSError as e:
-    sys.exit(42 if e.errno == errno.EPERM else 3)
-'''
-proc = subprocess.run([sys.executable, '-c', child_code], check=False)
-srv.close()
-if proc.returncode == 0:
+    with open({vault:?}) as f:
+        assert 'probe' in f.read()
     print('READY', flush=True)
     sys.exit(0)
-assert proc.returncode == 42, f'expected child EPERM (42), got {{proc.returncode}}'
-print('Error: PostCssTransformedAsset: node process exited before we could connect to it with exit status: 0', flush=True)
-sys.exit(1)
+except OSError as e:
+    assert e.errno == errno.EPERM, f'expected EPERM, got {{e}}'
+    print('SEATBELT_EPERM', flush=True)
+    sys.exit(1)
 ",
+                vault = vault_path.to_string_lossy(),
+            ),
         )
         .unwrap();
 
-        // 1. Baseline tainted run fails with EPERM and suggests --webpack and `uncontained: true`.
+        // 1. Baseline tainted run fails with EPERM under Seatbelt.
         let baseline = process_start(
             &core,
             &HarnessRequest {
-                id: "turbo-baseline".into(),
+                id: "uc-baseline".into(),
                 project: proj_str.clone(),
                 agent_id: Some(agent_id.into()),
                 method: "process.start".into(),
                 params: json!({
-                    "label": "turbo-probe",
-                    "command": "/usr/bin/python3 turbopack_ephemeral_ipc.py",
+                    "label": "uc-probe",
+                    "command": "/usr/bin/python3 seatbelt_restricted_probe.py",
                     "readyWhen": "READY",
                 }),
             },
@@ -3305,23 +2890,18 @@ sys.exit(1)
         .await
         .unwrap();
         assert_eq!(baseline["ready"], json!(false));
-        let baseline_note = baseline["note"].as_str().unwrap_or_default();
-        assert!(
-            baseline_note.contains("--webpack") && baseline_note.contains("uncontained: true"),
-            "expected --webpack and uncontained: true hint, got: {baseline}"
-        );
 
         // 2. Request `uncontained: true` -> pauses in AwaitingTrust -> approve -> prints READY.
         let uncontained_start = process_start(
             &core,
             &HarnessRequest {
-                id: "turbo-uncontained".into(),
+                id: "uc-once".into(),
                 project: proj_str.clone(),
                 agent_id: Some(agent_id.into()),
                 method: "process.start".into(),
                 params: json!({
-                    "label": "turbo-probe",
-                    "command": "/usr/bin/python3 turbopack_ephemeral_ipc.py && sleep 5",
+                    "label": "uc-probe",
+                    "command": "/usr/bin/python3 seatbelt_restricted_probe.py && sleep 5",
                     "uncontained": true,
                     "readyWhen": "READY",
                 }),
@@ -3353,7 +2933,7 @@ sys.exit(1)
         assert!(
             ask.commands
                 .iter()
-                .any(|c| c.command.contains("turbopack_ephemeral_ipc.py")),
+                .any(|c| c.command.contains("seatbelt_restricted_probe.py")),
             "TrustQuestion must name exact command: {:?}",
             ask.commands
         );
@@ -3401,13 +2981,13 @@ sys.exit(1)
         let next_start = process_start(
             &core,
             &HarnessRequest {
-                id: "turbo-next-sandboxed".into(),
+                id: "uc-next-sandboxed".into(),
                 project: proj_str.clone(),
                 agent_id: Some(agent_id.into()),
                 method: "process.start".into(),
                 params: json!({
-                    "label": "turbo-probe-next",
-                    "command": "/usr/bin/python3 turbopack_ephemeral_ipc.py",
+                    "label": "uc-probe-next",
+                    "command": "/usr/bin/python3 seatbelt_restricted_probe.py",
                     "readyWhen": "READY",
                 }),
             },
@@ -3420,18 +3000,11 @@ sys.exit(1)
             json!(false),
             "subsequent process_start without uncontained must run sandboxed again: {next_start}"
         );
-        assert!(
-            next_start["note"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("Turbopack"),
-            "subsequent process_start must hit Seatbelt again: {next_start}"
-        );
 
         let restart_answer = process_start(
             &core,
             &HarnessRequest {
-                id: "turbo-restart".into(),
+                id: "uc-restart".into(),
                 project: proj_str.clone(),
                 agent_id: Some(agent_id.into()),
                 method: "process.restart".into(),
@@ -3456,7 +3029,7 @@ sys.exit(1)
         let restart_read = super::process_read(
             &core,
             &HarnessRequest {
-                id: "turbo-restart-read".into(),
+                id: "uc-restart-read".into(),
                 project: proj_str.clone(),
                 agent_id: Some(agent_id.into()),
                 method: "process.read".into(),
@@ -3473,24 +3046,24 @@ sys.exit(1)
             "process_restart must NOT inherit uncontained: {restart_read}"
         );
         assert!(
-            restart_read["note"]
+            restart_read["output"]
                 .as_str()
                 .unwrap_or_default()
-                .contains("Turbopack"),
-            "process_restart must run sandboxed again and emit Turbopack note: {restart_read}"
+                .contains("SEATBELT_EPERM"),
+            "process_restart must run sandboxed again and hit EPERM: {restart_read}"
         );
 
         // 4. Untainted agent in a standard org treats `uncontained: true` as a no-op (zero prompt).
         let clean_start = process_start(
             &core,
             &HarnessRequest {
-                id: "turbo-clean-noop".into(),
+                id: "uc-clean-noop".into(),
                 project: proj_str.clone(),
                 agent_id: Some("agent-untainted-noop".into()),
                 method: "process.start".into(),
                 params: json!({
                     "label": "clean-noop",
-                    "command": "/usr/bin/python3 turbopack_ephemeral_ipc.py && sleep 5",
+                    "command": "/usr/bin/python3 seatbelt_restricted_probe.py && sleep 5",
                     "uncontained": true,
                     "readyWhen": "READY",
                 }),
@@ -3595,14 +3168,14 @@ sys.exit(1)
         }
     }
 
-    /// Regression test for Task #4494: verifies a sandboxed `process_start` can allocate its own
-    /// kernel-scoped PTY (unblocking `scripts/shots.mjs` / `examples/film`) and bind+self-connect
-    /// on `SIKEMUX_SANDBOX_LOOPBACK_PORTS` (unblocking `loopback_relay` tests even on non-worktree
-    /// `main` checkouts), while keeping external `/dev/ttys*`, ephemeral `127.0.0.1:0`, host
-    /// loopback services, external egress, and `ExternalChatTaint` strictly `EPERM`-blocked.
+    /// Regression test for Task #4494 + Decision #1650: verifies a sandboxed `process_start` can
+    /// allocate its own kernel-scoped PTY (unblocking `scripts/shots.mjs` / `examples/film`) and
+    /// bind+self-connect on ephemeral `127.0.0.1:0` directly inside Seatbelt, while keeping
+    /// external `/dev/ttys*`, Sikemux `own_ports()`, DNS port `53`, external egress, and
+    /// `ExternalChatTaint` strictly `EPERM`-blocked.
     #[cfg(target_os = "macos")]
     #[tokio::test(flavor = "multi_thread")]
-    async fn sandboxed_process_start_allows_scoped_pty_and_self_loopback_ports_while_preserving_isolation(
+    async fn sandboxed_process_start_allows_scoped_pty_and_ephemeral_loopback_while_preserving_isolation(
     ) {
         use sikemux_process::command::Stdio;
         use std::io::{BufRead, BufReader};
@@ -3614,7 +3187,7 @@ sys.exit(1)
             .to_string_lossy()
             .into_owned();
 
-        // Hold an external PTY and an external loopback server outside the sandbox.
+        // Hold an external PTY, an external loopback server, and a Sikemux-owned listener.
         let mut ext_pty_holder = sikemux_process::user_environment::command("/usr/bin/python3")
             .args([
                 "-c",
@@ -3632,8 +3205,10 @@ sys.exit(1)
         let external_tty = ext_pty_line.trim().to_owned();
         assert!(external_tty.starts_with("/dev/ttys"));
 
-        let (host_child, host_port) = spawn_external_loopback_echo_server("host-secret");
+        let (host_child, host_port) = spawn_external_loopback_echo_server("host-dev-ok");
         let _host_guard = KillChildOnDrop(host_child);
+        let own_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let own_port = own_listener.local_addr().unwrap().port();
 
         let tainted_agent = "agent-sandbox-pty-self-loopback";
         core.space()
@@ -3686,15 +3261,11 @@ for label, flags in [
         ext_pty_blocked = (e.errno == errno.EPERM)
     assert ext_pty_blocked, f'external /dev/ttys ({{label}}) must remain EPERM-blocked, got {{detail}}'
 
-# 2. Self-bind + self-connect using SIKEMUX_SANDBOX_LOOPBACK_PORTS must succeed.
-raw_ports = os.environ.get('SIKEMUX_SANDBOX_LOOPBACK_PORTS', '')
-ports = [int(p) for p in raw_ports.split(',') if p.strip().isdigit()]
-assert len(ports) >= 1, f'expected SIKEMUX_SANDBOX_LOOPBACK_PORTS, got {{raw_ports!r}}'
-assert all(31000 <= p <= 39999 for p in ports), f'expected 31k pool ports on main, got {{ports}}'
-
+# 2. Ephemeral 127.0.0.1:0 bind + self-connect succeeds directly inside Seatbelt.
 srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-srv.bind(('127.0.0.1', ports[0]))
+srv.bind(('127.0.0.1', 0))
 srv.listen(1)
+eph_port = srv.getsockname()[1]
 def accept_one():
     conn, _ = srv.accept()
     assert conn.recv(16) == b'ping'
@@ -3702,21 +3273,17 @@ def accept_one():
     conn.close()
 t = threading.Thread(target=accept_one, daemon=True)
 t.start()
-cli = socket.create_connection(('127.0.0.1', ports[0]), timeout=3)
+cli = socket.create_connection(('127.0.0.1', eph_port), timeout=3)
 cli.sendall(b'ping')
 assert cli.recv(16) == b'pong'
 cli.close()
 t.join(timeout=3)
 srv.close()
 
-# 3. Ephemeral 127.0.0.1:0 self-connect, external host server, and external egress stay EPERM.
-eph = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-eph.bind(('127.0.0.1', 0))
-eph.listen(1)
-eph_port = eph.getsockname()[1]
+# 3. Sikemux own_port, DNS port 53, and external egress stay EPERM.
 for label, host, port in [
-    ('ephemeral', '127.0.0.1', eph_port),
-    ('host_server', '127.0.0.1', {host_port}),
+    ('own_port', '127.0.0.1', {own_port}),
+    ('dns_local', '127.0.0.1', 53),
     ('external_egress', '1.1.1.1', 80),
 ]:
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -3729,7 +3296,6 @@ for label, host, port in [
     finally:
         s.close()
     assert blocked, f'{{label}} ({{host}}:{{port}}) must remain EPERM-blocked'
-eph.close()
 
 print('PTY_AND_SELF_LOOPBACK_PASS', flush=True)
 "
@@ -3772,8 +3338,8 @@ print('PTY_AND_SELF_LOOPBACK_PASS', flush=True)
         }
         let _ = stop_run(&core, &exec_id).await;
 
-        // 4. ExternalChatTaint must never receive SIKEMUX_SANDBOX_LOOPBACK_PORTS, must not be
-        //    allowed to allocate PTYs, and must still get EPERM on external `/dev/ttys*` reads/writes.
+        // 4. ExternalChatTaint must not allocate PTYs, must get EPERM on external `/dev/ttys*`,
+        //    and must get EPERM connecting to `host_port`.
         let ext_agent = "agent-sandbox-ext-no-self-ports";
         core.space().taint().mark_external_chat(
             ext_agent,
@@ -3794,8 +3360,7 @@ print('PTY_AND_SELF_LOOPBACK_PASS', flush=True)
             &ext_probe,
             format!(
                 "\
-import errno, os
-assert 'SIKEMUX_SANDBOX_LOOPBACK_PORTS' not in os.environ, f'ExternalChatTaint leaked env: {{os.environ.get(\"SIKEMUX_SANDBOX_LOOPBACK_PORTS\")!r}}'
+import errno, os, socket
 for op_label, fn in [
     ('os.openpty', lambda: os.openpty()),
     ('open(/dev/ptmx)', lambda: os.open('/dev/ptmx', os.O_RDWR)),
@@ -3824,6 +3389,15 @@ for label, flags in [
     except OSError as e:
         blocked = (e.errno == errno.EPERM)
     assert blocked, f'ExternalChatTaint external /dev/ttys ({{label}}) must fail with EPERM'
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(2)
+try:
+    s.connect(('127.0.0.1', {host_port}))
+    raise AssertionError('ExternalChatTaint must not reach host_port')
+except OSError as e:
+    assert e.errno == errno.EPERM, f'expected EPERM on host_port, got {{e}}'
+finally:
+    s.close()
 print('EXT_NO_SELF_PORTS_OK', flush=True)
 "
             ),
@@ -3875,6 +3449,7 @@ print('EXT_NO_SELF_PORTS_OK', flush=True)
         }
         let _ = stop_run(&core, &ext_exec_id).await;
 
+        drop(own_listener);
         drop(ext_pty_holder.stdin.take());
         let _ = ext_pty_holder.wait();
     }

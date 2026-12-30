@@ -1696,9 +1696,6 @@ fn variant_note(tool_name: &str, prop: &str) -> Option<&'static str> {
         ("memory_add", "goal") => Some("only with kind: \"rule\""),
         ("agent_spawn", "checkout") => Some("omit with resume"),
         ("process_start", "label" | "cwd" | "needs") => Some("only with command"),
-        ("process_start", "loopbackPorts") => {
-            Some("outbound host/Docker services only, never own listen port; prompts once")
-        }
         ("process_start", "uncontained") => Some("one-time unsandboxed launch; prompts person"),
         ("ask", "withdraw") => Some("only with edit"),
         ("vault_request", "fields") => Some(

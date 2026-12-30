@@ -7,7 +7,6 @@ use crate::server::changed::ChangedCore;
 use crate::server::changed::What;
 use crate::server::chat_state::ChatParts;
 use crate::server::parts::Parts;
-use crate::server::repo_state::RepoParts;
 use crate::server::serving::{ServeCore, ServeParts};
 use crate::server::workspace_state::WorkspaceCore;
 use crate::server::workspace_state::WorkspaceParts;
@@ -1481,15 +1480,17 @@ pub(crate) async fn spawn(
                 prepare_task(&launch, request)?
             }
         };
-        if containment.clear_sandbox_loopback_env {
-            prepared.command.env_remove(SANDBOX_LOOPBACK_PORTS_ENV);
-        }
         if let Some(policy) = containment.sandbox_policy.as_ref() {
             let enforced = apply_sandbox_to_command(&mut prepared.command, policy)?;
             if enforced {
                 prepared.owner.loopback_containment = match &policy.network {
-                    sikemux_sandbox::NetworkPolicy::LoopbackProxyOnly { .. } => {
-                        if containment.workspace_loopback_allowed {
+                    sikemux_sandbox::NetworkPolicy::LoopbackProxyOnly {
+                        allow_localhost_except,
+                        ..
+                    } => {
+                        if allow_localhost_except.is_some()
+                            && policy.mode == sikemux_sandbox::SandboxMode::WorkspaceWrite
+                        {
                             Some(super::prepare::LoopbackContainment::LoopbackProxyOnly)
                         } else {
                             Some(super::prepare::LoopbackContainment::LoopbackProxyOnlyStrict)
@@ -1513,27 +1514,10 @@ pub(crate) async fn spawn(
     .await
 }
 
-pub(crate) const SANDBOX_LOOPBACK_PORTS_ENV: &str = "SIKEMUX_SANDBOX_LOOPBACK_PORTS";
-/// Dedicated non-ephemeral, non-checkout-block port pool for per-process Seatbelt self-loopback
-/// bind+connect (e.g. unit tests or film stand-in servers on `main`). Disjoint from standard
-/// services (`1..=20_999`), worktree blocks (`21_000..=30_999`), and macOS ephemerals (`49_152+`).
-const SANDBOX_SELF_LOOPBACK_FIRST: u16 = 31_000;
-const SANDBOX_SELF_LOOPBACK_LAST: u16 = 39_999;
-const SANDBOX_SELF_LOOPBACK_COUNT: usize = 4;
-static NEXT_SANDBOX_SELF_PORT_OFFSET: std::sync::Mutex<u16> = std::sync::Mutex::new(0);
-
 #[derive(Default)]
 struct ContainmentPlan {
     egress_grant: Option<EgressGrant>,
     sandbox_policy: Option<sikemux_sandbox::SandboxPolicy>,
-    workspace_loopback_allowed: bool,
-    clear_sandbox_loopback_env: bool,
-}
-
-#[derive(Default, Debug, PartialEq, Eq)]
-struct WorkspaceLoopbackPorts {
-    allowed: Vec<u16>,
-    self_bindable: Vec<u16>,
 }
 
 async fn prepare_containment(
@@ -1594,99 +1578,65 @@ async fn prepare_containment(
 
     let workspace_loopback_allowed = mode == sikemux_sandbox::SandboxMode::WorkspaceWrite
         && taint.external_chat.is_none()
+        && org_policy.effective_shell_risk_cap() != sikemux_drivers::policy::ShellRiskCap::ReadOnly
         && !project_dir.as_os_str().is_empty();
     let macos_per_port_loopback =
         cfg!(target_os = "macos") && sikemux_sandbox::probe_capability().network_enforced;
 
-    let (grant, network, self_bindable_ports) =
-        if org_policy.egress_mode == sikemux_drivers::policy::EgressMode::Offline {
-            (None, sikemux_sandbox::NetworkPolicy::DenyAll, Vec::new())
-        } else {
-            let grant = core
-                .egress_proxy()
-                .issue_grant(core, &agent_id, cwd.clone())
-                .await
-                .map_err(|err| CoreError::from(format!("failed to start EgressProxy: {err}")))?;
-            let workspace_ports = if workspace_loopback_allowed {
-                let core_for_ports = core.clone();
-                let project_for_ports = project_dir.clone();
-                let cwd_for_ports = cwd.clone();
-                let agent_for_ports = agent_id.clone();
-                blocking(move || {
-                    Ok(workspace_loopback_ports(
-                        &core_for_ports,
-                        &project_for_ports,
-                        &cwd_for_ports,
-                        &agent_for_ports,
-                        macos_per_port_loopback,
-                    ))
-                })
-                .await
-                .unwrap_or_default()
-            } else {
-                WorkspaceLoopbackPorts::default()
-            };
-            // On macOS, Seatbelt enforces exact per-port loopback rules at the kernel level, so
-            // setting NO_PROXY for loopback lets proxy-aware HTTP clients reach allowed workspace
-            // ports while every unallowed localhost port still fails closed with EPERM.
-            let allow_loopback_no_proxy =
-                has_model_proxy || (macos_per_port_loopback && !workspace_ports.allowed.is_empty());
-            let env_vars = grant.env_vars(allow_loopback_no_proxy);
-            match target {
-                SpawnTarget::Task { request } => {
-                    for (k, v) in env_vars {
-                        request.env.insert(k, v);
-                    }
-                }
-                SpawnTarget::Terminal(spawn) => {
-                    for (k, v) in env_vars {
-                        spawn.env.insert(k, v);
-                    }
-                }
-            }
-            let mut allowed_ports = vec![grant.port()];
-            if has_model_proxy {
-                if let Some(model_port) = core.model_proxy().port() {
-                    allowed_ports.push(model_port);
-                }
-            }
-            allowed_ports.extend(workspace_ports.allowed);
-            (
-                Some(grant),
-                sikemux_sandbox::NetworkPolicy::LoopbackProxyOnly { allowed_ports },
-                workspace_ports.self_bindable,
-            )
-        };
-
-    let clear_sandbox_loopback_env = if macos_per_port_loopback && !self_bindable_ports.is_empty() {
-        let joined = self_bindable_ports
-            .iter()
-            .map(u16::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        match target {
-            SpawnTarget::Task { request } => {
-                request
-                    .env
-                    .insert(SANDBOX_LOOPBACK_PORTS_ENV.to_owned(), joined);
-            }
-            SpawnTarget::Terminal(spawn) => {
-                spawn
-                    .env
-                    .insert(SANDBOX_LOOPBACK_PORTS_ENV.to_owned(), joined);
-            }
-        }
-        false
+    let (grant, network) = if org_policy.egress_mode == sikemux_drivers::policy::EgressMode::Offline
+    {
+        (None, sikemux_sandbox::NetworkPolicy::DenyAll)
     } else {
-        match target {
-            SpawnTarget::Task { request } => {
-                request.env.remove(SANDBOX_LOOPBACK_PORTS_ENV);
-            }
-            SpawnTarget::Terminal(spawn) => {
-                spawn.env.remove(SANDBOX_LOOPBACK_PORTS_ENV);
+        let grant = core
+            .egress_proxy()
+            .issue_grant(core, &agent_id, cwd.clone())
+            .await
+            .map_err(|err| CoreError::from(format!("failed to start EgressProxy: {err}")))?;
+        let mut allowed_ports = vec![grant.port()];
+        if has_model_proxy {
+            if let Some(model_port) = core.model_proxy().port() {
+                allowed_ports.push(model_port);
             }
         }
-        true
+        let allow_localhost_except = if workspace_loopback_allowed {
+            let proxy_ports = allowed_ports.clone();
+            blocking(move || {
+                Ok(localhost_denied_ports(
+                    super::ports::own_ports(),
+                    &proxy_ports,
+                ))
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+        // On macOS, Seatbelt enforces per-port loopback rules at the kernel level, so setting
+        // NO_PROXY for loopback lets proxy-aware HTTP clients reach local dev services directly
+        // while Sikemux own ports, DNS port 53, and external IPs still fail closed with EPERM.
+        let allow_loopback_no_proxy =
+            has_model_proxy || (macos_per_port_loopback && allow_localhost_except.is_some());
+        let env_vars = grant.env_vars(allow_loopback_no_proxy);
+        match target {
+            SpawnTarget::Task { request } => {
+                for (k, v) in env_vars {
+                    request.env.insert(k, v);
+                }
+            }
+            SpawnTarget::Terminal(spawn) => {
+                for (k, v) in env_vars {
+                    spawn.env.insert(k, v);
+                }
+            }
+        }
+        (
+            Some(grant),
+            sikemux_sandbox::NetworkPolicy::LoopbackProxyOnly {
+                allowed_ports,
+                allow_localhost_except,
+            },
+        )
     };
 
     let workspace_root = if cwd.as_os_str().is_empty() {
@@ -1756,8 +1706,6 @@ async fn prepare_containment(
     Ok(ContainmentPlan {
         egress_grant: grant,
         sandbox_policy: Some(policy),
-        workspace_loopback_allowed,
-        clear_sandbox_loopback_env,
     })
 }
 
@@ -1845,18 +1793,6 @@ fn ensure_private_non_symlink_dir(path: &Path) -> Option<PathBuf> {
     }
 }
 
-pub(crate) fn org_blocks_loopback_ports(
-    org_policy: &sikemux_drivers::policy::OrgAutonomyPolicy,
-) -> Option<&'static str> {
-    if org_policy.egress_mode == sikemux_drivers::policy::EgressMode::Offline {
-        return Some("Offline organization policy forbids loopbackPorts");
-    }
-    if org_policy.effective_shell_risk_cap() == sikemux_drivers::policy::ShellRiskCap::ReadOnly {
-        return Some("Read-only organization shell risk policy forbids loopbackPorts");
-    }
-    None
-}
-
 pub(crate) fn org_blocks_uncontained(
     org_policy: &sikemux_drivers::policy::OrgAutonomyPolicy,
 ) -> Option<&'static str> {
@@ -1909,141 +1845,20 @@ pub(crate) fn desired_sandbox_mode(
     }
 }
 
-/// Loopback ports owned by this checkout's own managed processes, its core-reserved worktree
-/// port block, or verified-unused self-loopback ports for non-worktree runs on macOS Seatbelt —
-/// never host services, Sikemux core listeners, or `sikemux.json` ports.
-fn workspace_loopback_ports(
-    core: &Core,
-    project_dir: &Path,
-    cwd: &Path,
-    agent_id: &str,
-    allocate_self_loopback_ports: bool,
-) -> WorkspaceLoopbackPorts {
-    workspace_loopback_ports_with_own_ports(
-        core,
-        project_dir,
-        cwd,
-        agent_id,
-        super::ports::own_ports(),
-        allocate_self_loopback_ports,
-    )
-}
-
-fn workspace_loopback_ports_with_own_ports(
-    core: &Core,
-    project_dir: &Path,
-    cwd: &Path,
-    agent_id: &str,
+/// Returns Sikemux internal ports to deny when allowing wildcard localhost TCP outbound.
+/// Returns `None` when `own_ports` is unavailable so the sandbox fails closed to proxy-only mode.
+fn localhost_denied_ports(
     own_ports: Option<std::collections::HashSet<u16>>,
-    allocate_self_loopback_ports: bool,
-) -> WorkspaceLoopbackPorts {
-    // Fail closed if core socket enumeration failed so core-owned ports can never leak.
-    let Some(core_ports) = own_ports else {
-        return WorkspaceLoopbackPorts::default();
-    };
-    let target_project = sikemux_process::files::real_path(project_dir)
-        .unwrap_or_else(|_| project_dir.to_path_buf());
-    let listeners = super::ports::listening_now(core);
-    let mut allowed = Vec::new();
-    let mut self_bindable = Vec::new();
-    let mut owned_task_ports = std::collections::HashSet::new();
-    let mut all_listening_ports = std::collections::HashSet::new();
-
-    for listener in listeners {
-        if listener.port == 0 {
-            continue;
-        }
-        all_listening_ports.insert(listener.port);
-        if listener.port == 53 || core_ports.contains(&listener.port) {
-            continue;
-        }
-        let reachable_on_loopback = listener
-            .address
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified());
-        if !reachable_on_loopback {
-            continue;
-        }
-        let super::ports::PortOwner::Task {
-            agent_id: owner_agent,
-            ..
-        } = &listener.owner
-        else {
-            continue;
-        };
-        if owner_agent
-            .as_deref()
-            .is_some_and(|owner| owner != agent_id)
-        {
-            continue;
-        }
-        let Some(listener_project) = listener.project.as_deref() else {
-            continue;
-        };
-        let listener_real = sikemux_process::files::real_path(listener_project)
-            .unwrap_or_else(|_| PathBuf::from(listener_project));
-        if listener_real != target_project {
-            continue;
-        }
-        owned_task_ports.insert(listener.port);
-        allowed.push(listener.port);
-    }
-
-    // Isolated worktree checkouts get a core-reserved 10-port block (lazily reserved via
-    // `checkout::here`); admit unheld ports in that block so sibling processes started in any
-    // order can bind and connect immediately.
-    let checkout_first_port = (!cwd.as_os_str().is_empty())
-        .then(|| super::ports::checkout::here(core, cwd).and_then(|here| here.first_port))
-        .flatten()
-        .or_else(|| {
-            core.ports()
-                .blocks
-                .of(&target_project)
-                .or_else(|| core.ports().blocks.of(project_dir))
-                .map(|held| held.first_port)
-        });
-    if let Some(first_port) = checkout_first_port {
-        let end = first_port.saturating_add(super::ports::blocks::BLOCK);
-        for port in first_port..end {
-            if port == 0 || port == 53 || core_ports.contains(&port) {
-                continue;
-            }
-            if owned_task_ports.contains(&port) {
-                allowed.push(port);
-            } else if !super::ports::in_use(port) {
-                allowed.push(port);
-                self_bindable.push(port);
-            }
-        }
-    } else if allocate_self_loopback_ports {
-        for port in allocate_unused_self_loopback_ports(
-            &core_ports,
-            &all_listening_ports,
-            SANDBOX_SELF_LOOPBACK_COUNT,
-        ) {
-            allowed.push(port);
-            self_bindable.push(port);
-        }
-    }
-
-    // Merge host-owned per-project trusted loopback ports (from task-trust.json) through the same
-    // fail-closed filter.
-    let main_project = super::tasks::main_project_root(core, project_dir, cwd);
-    for port in core.tasks().trusted_loopback_ports(&main_project) {
-        if port == 0 || port == 53 || core_ports.contains(&port) {
-            continue;
-        }
-        allowed.push(port);
-    }
-
-    allowed.sort_unstable();
-    allowed.dedup();
-    self_bindable.sort_unstable();
-    self_bindable.dedup();
-    WorkspaceLoopbackPorts {
-        allowed,
-        self_bindable,
-    }
+    allowed_proxy_ports: &[u16],
+) -> Option<Vec<u16>> {
+    let core_ports = own_ports?;
+    let mut denied: Vec<u16> = core_ports
+        .into_iter()
+        .filter(|port| *port != 0 && *port != 53 && !allowed_proxy_ports.contains(port))
+        .collect();
+    denied.sort_unstable();
+    denied.dedup();
+    Some(denied)
 }
 
 fn allow_scoped_pty_for_containment(
@@ -2051,51 +1866,6 @@ fn allow_scoped_pty_for_containment(
     taint: &super::space::taint::TaintState,
 ) -> bool {
     mode == sikemux_sandbox::SandboxMode::WorkspaceWrite && taint.external_chat.is_none()
-}
-
-fn allocate_unused_self_loopback_ports_from(
-    start_offset: u16,
-    core_ports: &std::collections::HashSet<u16>,
-    listening_ports: &std::collections::HashSet<u16>,
-    count: usize,
-) -> (Vec<u16>, u16) {
-    let span = usize::from(SANDBOX_SELF_LOOPBACK_LAST - SANDBOX_SELF_LOOPBACK_FIRST + 1);
-    let start = usize::from(start_offset) % span;
-    let mut picked = Vec::with_capacity(count);
-    let mut next_offset = start;
-    for step in 0..span {
-        if picked.len() >= count {
-            break;
-        }
-        let offset = (start + step) % span;
-        let port = SANDBOX_SELF_LOOPBACK_FIRST + offset as u16;
-        if core_ports.contains(&port) || listening_ports.contains(&port) {
-            continue;
-        }
-        if super::ports::in_use(port) {
-            continue;
-        }
-        if std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_err() {
-            continue;
-        }
-        picked.push(port);
-        next_offset = (offset + 1) % span;
-    }
-    (picked, next_offset as u16)
-}
-
-fn allocate_unused_self_loopback_ports(
-    core_ports: &std::collections::HashSet<u16>,
-    listening_ports: &std::collections::HashSet<u16>,
-    count: usize,
-) -> Vec<u16> {
-    let mut cursor = NEXT_SANDBOX_SELF_PORT_OFFSET
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (picked, next_offset) =
-        allocate_unused_self_loopback_ports_from(*cursor, core_ports, listening_ports, count);
-    *cursor = next_offset;
-    picked
 }
 
 fn apply_sandbox_to_command(
@@ -2334,153 +2104,19 @@ mod workspace_loopback_tests {
     use super::*;
 
     #[test]
-    fn workspace_loopback_ports_fails_closed_when_own_ports_unavailable_and_excludes_core_ports() {
-        let core = Core::new(Default::default(), None).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let project = sikemux_process::files::real_path(dir.path()).unwrap();
-        let held = core
-            .ports()
-            .blocks
-            .reserve(
-                &project,
-                &project,
-                "feature/fail-closed",
-                super::super::ports::in_use,
-                |_| false,
-            )
-            .unwrap();
-
-        assert!(
-            workspace_loopback_ports_with_own_ports(
-                &core, &project, &project, "agent-1", None, true
-            ) == WorkspaceLoopbackPorts::default(),
-            "missing own_ports must fail closed and admit zero loopback ports"
+    fn localhost_denied_ports_fails_closed_when_own_ports_unavailable_and_excludes_proxy_ports() {
+        assert_eq!(
+            localhost_denied_ports(None, &[3128]),
+            None,
+            "missing own_ports must fail closed and disable wildcard localhost outbound"
         );
 
-        let core_port = held.first_port;
-        let ports = workspace_loopback_ports_with_own_ports(
-            &core,
-            &project,
-            &project,
-            "agent-1",
-            Some(std::collections::HashSet::from([core_port])),
-            true,
+        let own = std::collections::HashSet::from([0, 53, 3128, 4100, 4200, 9090]);
+        assert_eq!(
+            localhost_denied_ports(Some(own), &[3128, 4200]),
+            Some(vec![4100, 9090]),
+            "proxy ports (egress/model) must be excluded while all other own_ports stay denied"
         );
-        assert!(
-            !ports.allowed.contains(&core_port) && !ports.self_bindable.contains(&core_port),
-            "core-owned port {core_port} must be excluded: {ports:?}"
-        );
-        assert!(
-            ports.allowed.contains(&(held.first_port + 1))
-                && ports.self_bindable.contains(&(held.first_port + 1)),
-            "unheld checkout port should be admitted and exported as self-bindable: {ports:?}"
-        );
-        assert!(
-            ports
-                .self_bindable
-                .iter()
-                .all(|port| !(SANDBOX_SELF_LOOPBACK_FIRST..=SANDBOX_SELF_LOOPBACK_LAST)
-                    .contains(port)),
-            "worktree checkout should reuse its reserved block without opening extra 31k ports: {ports:?}"
-        );
-    }
-
-    #[test]
-    fn non_worktree_workspace_loopback_ports_allocates_unused_non_ephemeral_ports_and_skips_bound()
-    {
-        let core = Core::new(Default::default(), None).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let project = sikemux_process::files::real_path(dir.path()).unwrap();
-
-        let ports = workspace_loopback_ports_with_own_ports(
-            &core,
-            &project,
-            &project,
-            "agent-main",
-            Some(std::collections::HashSet::new()),
-            true,
-        );
-        assert_eq!(ports.self_bindable.len(), SANDBOX_SELF_LOOPBACK_COUNT);
-        for port in &ports.self_bindable {
-            assert!(
-                (SANDBOX_SELF_LOOPBACK_FIRST..=SANDBOX_SELF_LOOPBACK_LAST).contains(port),
-                "port {port} must lie in dedicated 31k self-loopback pool"
-            );
-            assert!(
-                ports.allowed.contains(port),
-                "self-bindable port {port} must also be in Seatbelt allowed list"
-            );
-        }
-
-        // Re-running from the exact starting offset with the first candidate port in `core_ports`
-        // forces the allocator to visit and skip it, advancing `next_offset` past the last pick.
-        let empty = std::collections::HashSet::new();
-        let (baseline, baseline_next) = allocate_unused_self_loopback_ports_from(
-            0,
-            &empty,
-            &empty,
-            SANDBOX_SELF_LOOPBACK_COUNT,
-        );
-        assert_eq!(baseline.len(), SANDBOX_SELF_LOOPBACK_COUNT);
-        let first_offset = baseline[0] - SANDBOX_SELF_LOOPBACK_FIRST;
-        let span = SANDBOX_SELF_LOOPBACK_LAST - SANDBOX_SELF_LOOPBACK_FIRST + 1;
-
-        let core_set = std::collections::HashSet::from([baseline[0]]);
-        let (after_core, next_after_core) = allocate_unused_self_loopback_ports_from(
-            first_offset,
-            &core_set,
-            &empty,
-            SANDBOX_SELF_LOOPBACK_COUNT,
-        );
-        assert_eq!(after_core.len(), SANDBOX_SELF_LOOPBACK_COUNT);
-        assert!(
-            !after_core.contains(&baseline[0]),
-            "core_ports candidate {} must be skipped: {after_core:?}",
-            baseline[0]
-        );
-        let expected_after_core_next =
-            (*after_core.last().unwrap() - SANDBOX_SELF_LOOPBACK_FIRST + 1) % span;
-        assert_eq!(next_after_core, expected_after_core_next);
-        assert_ne!(
-            next_after_core, baseline_next,
-            "cursor must advance past skipped port instead of fixed step"
-        );
-
-        // Live bound listener at the exact starting offset must also be visited and skipped.
-        let bound = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, baseline[0]))
-            .unwrap_or_else(|_| {
-                std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, after_core[0]))
-                    .expect("bind candidate port in 31k self-loopback range")
-            });
-        let bound_port = bound.local_addr().unwrap().port();
-        let bound_offset = bound_port - SANDBOX_SELF_LOOPBACK_FIRST;
-        let (after_bind, next_after_bind) = allocate_unused_self_loopback_ports_from(
-            bound_offset,
-            &empty,
-            &empty,
-            SANDBOX_SELF_LOOPBACK_COUNT,
-        );
-        assert_eq!(after_bind.len(), SANDBOX_SELF_LOOPBACK_COUNT);
-        assert!(
-            !after_bind.contains(&bound_port),
-            "bound port {bound_port} must be visited and skipped: {after_bind:?}"
-        );
-        let expected_after_bind_next =
-            (*after_bind.last().unwrap() - SANDBOX_SELF_LOOPBACK_FIRST + 1) % span;
-        assert_eq!(next_after_bind, expected_after_bind_next);
-
-        // Sequential global allocator calls must advance past skipped ports with zero overlap.
-        let first_batch =
-            allocate_unused_self_loopback_ports(&empty, &empty, SANDBOX_SELF_LOOPBACK_COUNT);
-        let second_batch =
-            allocate_unused_self_loopback_ports(&empty, &empty, SANDBOX_SELF_LOOPBACK_COUNT);
-        assert_eq!(first_batch.len(), SANDBOX_SELF_LOOPBACK_COUNT);
-        assert_eq!(second_batch.len(), SANDBOX_SELF_LOOPBACK_COUNT);
-        assert!(
-            first_batch.iter().all(|port| !second_batch.contains(port)),
-            "sequential self-loopback allocations must be disjoint: {first_batch:?} vs {second_batch:?}"
-        );
-        drop(bound);
     }
 
     #[test]

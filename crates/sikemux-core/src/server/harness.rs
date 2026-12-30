@@ -2435,15 +2435,7 @@ async fn process_read(core: &Core, request: &HarnessRequest) -> Result<Value, St
     let page = read_output(core, pty_id, query).await?;
     let output_text = String::from_utf8_lossy(&page.bytes).into_owned();
     let mut fields = page_fields(page);
-    if let Some(hint) = loopback_eperm_note_for_output(
-        core,
-        &run.project,
-        run.agent_id.as_deref(),
-        pty_id,
-        &output_text,
-    )
-    .await
-    {
+    if let Some(hint) = loopback_eperm_note_for_output(core, pty_id, &output_text) {
         set_param(&mut fields, "note", hint.into());
     }
     Ok(with_fields(core, &run, fields))

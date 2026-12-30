@@ -37,9 +37,18 @@ pub enum NetworkPolicy {
     /// Outbound and inbound networking are not restricted by the OS sandbox.
     #[default]
     Unrestricted,
-    /// Direct internet and DNS access are denied; outbound TCP is permitted only to listed
-    /// localhost proxy ports, while local loopback TCP listeners remain permitted for dev/test servers.
-    LoopbackProxyOnly { allowed_ports: Vec<u16> },
+    /// Direct internet and DNS access are denied; local loopback TCP listeners remain permitted
+    /// for dev/test servers. Outbound TCP is permitted to `allowed_ports` (e.g. local egress and
+    /// model proxies), and when `allow_localhost_except` is `Some(denied_ports)` in
+    /// `WorkspaceWrite` mode, to all other localhost TCP ports except DNS port 53 and
+    /// `denied_ports` (e.g. Sikemux internal `own_ports()`). When `allow_localhost_except` is
+    /// `None` (strict mode for `ExternalChatTaint`/`ReadOnly`, or fail-closed when `own_ports()`
+    /// is unavailable), outbound localhost TCP is restricted strictly to `allowed_ports`.
+    LoopbackProxyOnly {
+        allowed_ports: Vec<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_localhost_except: Option<Vec<u16>>,
+    },
     /// All network access is denied (offline mode).
     DenyAll,
 }

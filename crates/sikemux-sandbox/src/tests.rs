@@ -45,6 +45,7 @@ fn sbpl_workspace_write_profile_contains_all_required_guards() {
         SandboxMode::WorkspaceWrite,
         NetworkPolicy::LoopbackProxyOnly {
             allowed_ports: vec![41234, 41234, 0],
+            allow_localhost_except: None,
         },
     )
     .with_extra_writable_root("/var/cache/acme-reports");
@@ -114,6 +115,79 @@ fn sbpl_workspace_write_profile_contains_all_required_guards() {
     assert!(unix_allow_idx.is_some());
     assert!(docker_sock_idx > unix_allow_idx);
     assert!(orbstack_idx > unix_allow_idx);
+}
+
+#[test]
+fn sbpl_workspace_write_wildcard_localhost_uses_deny_rules_and_read_only_stays_strict() {
+    let wildcard = sample_policy(
+        SandboxMode::WorkspaceWrite,
+        NetworkPolicy::LoopbackProxyOnly {
+            allowed_ports: vec![41234],
+            allow_localhost_except: Some(vec![43001, 43002, 43001, 0, 53]),
+        },
+    );
+    let sbpl = generate_sbpl_profile(&wildcard).expect("wildcard SBPL generation failed");
+
+    // Wildcard localhost mode must NOT emit `(allow network-outbound (remote tcp "localhost:*"))`,
+    // which prevents Seatbelt from honoring later per-port denies. Instead it denies everything
+    // except localhost TCP and unix sockets, then denies each Sikemux own port and DNS 53.
+    assert!(
+        !sbpl.contains("(allow network-outbound (remote tcp \"localhost:*\"))"),
+        "wildcard SBPL must use pure deny rules under (allow default):\n{sbpl}"
+    );
+    let non_local_deny = sbpl
+        .find("(deny network-outbound (require-all (require-not (remote tcp \"localhost:*\")) (require-not (remote unix-socket))))")
+        .expect("missing non-localhost outbound deny");
+    let own1_deny = sbpl
+        .find("(deny network-outbound (remote tcp \"localhost:43001\"))")
+        .expect("missing own port 43001 deny");
+    let own2_deny = sbpl
+        .find("(deny network-outbound (remote tcp \"localhost:43002\"))")
+        .expect("missing own port 43002 deny");
+    let dns_local_deny = sbpl
+        .find("(deny network-outbound (remote tcp \"localhost:53\"))")
+        .expect("missing localhost:53 deny");
+    let docker_deny = sbpl
+        .find(
+            "(deny network-outbound (remote unix-socket (path-literal \"/var/run/docker.sock\")))",
+        )
+        .expect("missing docker.sock deny");
+    assert!(own1_deny > non_local_deny && own2_deny > non_local_deny);
+    assert!(dns_local_deny > non_local_deny);
+    assert!(docker_deny > non_local_deny);
+    assert!(!sbpl.contains("localhost:0"));
+    assert_eq!(
+        sbpl.matches("(deny network-outbound (remote tcp \"localhost:43001\"))")
+            .count(),
+        1,
+        "denied ports must be deduplicated"
+    );
+    assert_eq!(
+        sbpl.matches("(deny network-outbound (remote tcp \"localhost:53\"))")
+            .count(),
+        1,
+        "localhost:53 must be emitted once"
+    );
+
+    // ReadOnly must ignore `allow_localhost_except: Some(...)` and stay strictly proxy-port-only.
+    let read_only = sample_policy(
+        SandboxMode::ReadOnly,
+        NetworkPolicy::LoopbackProxyOnly {
+            allowed_ports: vec![41234, 53],
+            allow_localhost_except: Some(vec![43001]),
+        },
+    );
+    let ro_sbpl = generate_sbpl_profile(&read_only).expect("ReadOnly SBPL generation failed");
+    assert!(ro_sbpl.contains("(deny network-outbound)\n"));
+    assert!(ro_sbpl.contains("(allow network-outbound (remote tcp \"localhost:41234\"))"));
+    assert!(
+        !ro_sbpl.contains("(allow network-outbound (remote tcp \"localhost:53\"))"),
+        "port 53 must never be allowlisted in strict mode"
+    );
+    assert!(
+        !ro_sbpl.contains("(require-not (remote tcp \"localhost:*\"))"),
+        "ReadOnly must never enable wildcard localhost outbound:\n{ro_sbpl}"
+    );
 }
 
 #[test]
@@ -224,6 +298,7 @@ fn windows_plan_and_fail_closed_behavior() {
         SandboxMode::ReadOnly,
         NetworkPolicy::LoopbackProxyOnly {
             allowed_ports: vec![9999],
+            allow_localhost_except: Some(vec![43001]),
         },
     )
     .with_runtime_readonly_dir(
@@ -243,6 +318,17 @@ fn windows_plan_and_fail_closed_behavior() {
         )]
     );
     assert_eq!(plan.loopback_proxy_ports, vec![9999]);
+    assert_eq!(plan.allow_localhost_except, None);
+
+    let writable = sample_policy(
+        SandboxMode::WorkspaceWrite,
+        NetworkPolicy::LoopbackProxyOnly {
+            allowed_ports: vec![9999],
+            allow_localhost_except: Some(vec![43001]),
+        },
+    );
+    let writable_plan = WindowsSandboxPlan::from_policy(&writable);
+    assert_eq!(writable_plan.allow_localhost_except, Some(vec![43001]));
 
     let cmd = CommandSpec::new("cmd.exe").args(["/C", "dir"]);
     let err = WindowsSandboxBackend.wrap(&strict, cmd.clone());
@@ -358,6 +444,7 @@ fn macos_sandbox_exec_accepts_all_generated_profiles() {
                 SandboxMode::Off,
                 NetworkPolicy::LoopbackProxyOnly {
                     allowed_ports: vec![41234],
+                    allow_localhost_except: None,
                 },
             ),
         ),
@@ -375,6 +462,7 @@ fn macos_sandbox_exec_accepts_all_generated_profiles() {
                 SandboxMode::ReadOnly,
                 NetworkPolicy::LoopbackProxyOnly {
                     allowed_ports: vec![41234, 41235],
+                    allow_localhost_except: None,
                 },
             ),
         ),
@@ -392,6 +480,7 @@ fn macos_sandbox_exec_accepts_all_generated_profiles() {
                 SandboxMode::WorkspaceWrite,
                 NetworkPolicy::LoopbackProxyOnly {
                     allowed_ports: vec![],
+                    allow_localhost_except: None,
                 },
             ),
         ),
@@ -401,9 +490,20 @@ fn macos_sandbox_exec_accepts_all_generated_profiles() {
                 SandboxMode::WorkspaceWrite,
                 NetworkPolicy::LoopbackProxyOnly {
                     allowed_ports: vec![41234, 41234, 0, 51234],
+                    allow_localhost_except: None,
                 },
             )
             .with_extra_writable_root("/var/cache/acme-reports"),
+        ),
+        (
+            "workspace_write_wildcard_localhost_with_denies",
+            sample_policy(
+                SandboxMode::WorkspaceWrite,
+                NetworkPolicy::LoopbackProxyOnly {
+                    allowed_ports: vec![41234],
+                    allow_localhost_except: Some(vec![43001, 43002, 53]),
+                },
+            ),
         ),
     ];
 
@@ -680,6 +780,104 @@ fn macos_seatbelt_loopback_probe_helper() {
             let (mut accepted, _) = v4_listener.accept().expect("accept loopback client");
             accepted.write_all(b"loopback-ok").expect("write reply");
         }
+        "wildcard_localhost" => {
+            let proxy_port: u16 = parts
+                .next()
+                .expect("proxy port")
+                .parse()
+                .expect("valid proxy port");
+            let db_port: u16 = parts
+                .next()
+                .expect("db port")
+                .parse()
+                .expect("valid db port");
+            let own_port: u16 = parts
+                .next()
+                .expect("own port")
+                .parse()
+                .expect("valid own port");
+            let own_v6_port: u16 = parts
+                .next()
+                .expect("own v6 port")
+                .parse()
+                .expect("valid own v6 port");
+
+            // 1. Outbound connect to proxy port AND host dev DB port must succeed.
+            let mut proxy_stream = TcpStream::connect(("127.0.0.1", proxy_port))
+                .expect("outbound connect to proxy port must succeed");
+            let mut proxy_buf = String::new();
+            proxy_stream
+                .read_to_string(&mut proxy_buf)
+                .expect("read proxy response");
+            assert_eq!(proxy_buf, "proxy-ok");
+
+            let mut db_stream = TcpStream::connect(("127.0.0.1", db_port))
+                .expect("outbound connect to host localhost dev port must succeed");
+            let mut db_buf = String::new();
+            db_stream
+                .read_to_string(&mut db_buf)
+                .expect("read db response");
+            assert_eq!(db_buf, "db-ok");
+
+            // 2. Ephemeral 127.0.0.1:0 bind + self-connect (Turbopack-style IPC) must succeed.
+            let eph = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral loopback");
+            let eph_port = eph.local_addr().expect("eph addr").port();
+            let accept_thread = std::thread::spawn(move || {
+                let (mut s, _) = eph.accept().expect("accept ephemeral");
+                s.write_all(b"eph-ok").expect("write eph-ok");
+            });
+            let mut eph_client = TcpStream::connect(("127.0.0.1", eph_port))
+                .expect("connect to own ephemeral loopback port must succeed");
+            let mut eph_buf = String::new();
+            eph_client
+                .read_to_string(&mut eph_buf)
+                .expect("read eph-ok");
+            assert_eq!(eph_buf, "eph-ok");
+            accept_thread.join().expect("join ephemeral accept");
+
+            // 3. Sikemux own_ports MUST fail with EPERM over 127.0.0.1, 0.0.0.0, and ::1.
+            for (label, addr) in [
+                ("own_v4", SocketAddr::from(([127, 0, 0, 1], own_port))),
+                ("own_any", SocketAddr::from(([0, 0, 0, 0], own_port))),
+            ] {
+                let err = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+                    .expect_err("connect to Sikemux own_port must fail");
+                assert_eq!(
+                    err.kind(),
+                    ErrorKind::PermissionDenied,
+                    "expected EPERM on {label} ({addr}), got: {err}"
+                );
+            }
+            if own_v6_port != 0 {
+                let addr = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], own_v6_port));
+                let err = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+                    .expect_err("IPv6 connect to Sikemux own_port must fail");
+                assert_eq!(
+                    err.kind(),
+                    ErrorKind::PermissionDenied,
+                    "expected EPERM on own_v6 ({addr}), got: {err}"
+                );
+            }
+
+            // 4. Local DNS port 53 (TCP and UDP) and external egress MUST fail with EPERM.
+            for target in ["127.0.0.1:53", "1.1.1.1:80", "8.8.8.8:53"] {
+                let addr: SocketAddr = target.parse().expect("parse addr");
+                let err = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+                    .expect_err("restricted target must be denied by Seatbelt");
+                assert_eq!(
+                    err.kind(),
+                    ErrorKind::PermissionDenied,
+                    "expected EPERM connecting to {target}, got: {err}"
+                );
+            }
+            let udp_err = UdpSocket::bind("127.0.0.1:0")
+                .expect_err("UDP bind must remain denied under wildcard localhost");
+            assert_eq!(
+                udp_err.kind(),
+                ErrorKind::PermissionDenied,
+                "expected EPERM on UDP bind, got: {udp_err}"
+            );
+        }
         "deny_all" => {
             let err = TcpListener::bind("127.0.0.1:0")
                 .expect_err("DenyAll must still refuse loopback bind/listen");
@@ -739,6 +937,7 @@ fn macos_seatbelt_loopback_proxy_only_allows_loopback_listen_and_blocks_external
     let policy = SandboxPolicy::workspace_write(&workspace)
         .with_network(NetworkPolicy::LoopbackProxyOnly {
             allowed_ports: vec![proxy_port],
+            allow_localhost_except: None,
         })
         .with_require_enforced(true);
 
@@ -838,6 +1037,160 @@ fn macos_seatbelt_loopback_proxy_only_allows_loopback_listen_and_blocks_external
         String::from_utf8_lossy(&deny_all_out.stderr),
     );
 
+    let _ = std::fs::remove_dir_all(&workspace);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn macos_seatbelt_wildcard_localhost_allows_dev_ports_and_blocks_own_ports_dns_and_strict_modes() {
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::process::Command;
+
+    let exe = std::env::current_exe().expect("current test executable");
+    let workspace = std::env::temp_dir().join(format!(
+        "sikemux-seatbelt-wildcard-localhost-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&workspace);
+    std::fs::create_dir_all(&workspace).expect("create workspace");
+
+    let spawn_echo = |reply: &'static [u8]| {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind echo listener");
+        listener.set_nonblocking(true).expect("set nonblocking");
+        let port = listener.local_addr().expect("addr").port();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let handle = std::thread::spawn(move || {
+            while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.write_all(reply);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (port, stop, handle)
+    };
+
+    let (proxy_port, proxy_stop, proxy_handle) = spawn_echo(b"proxy-ok");
+    let (db_port, db_stop, db_handle) = spawn_echo(b"db-ok");
+    let own_v4_listener = TcpListener::bind("127.0.0.1:0").expect("bind own v4");
+    let own_v4_port = own_v4_listener.local_addr().expect("own v4 addr").port();
+    let own_v6_listener = TcpListener::bind("[::1]:0").ok();
+    let own_v6_port = own_v6_listener
+        .as_ref()
+        .map_or(0, |l| l.local_addr().expect("own v6 addr").port());
+
+    let mut denied_ports = vec![own_v4_port];
+    if own_v6_port != 0 {
+        denied_ports.push(own_v6_port);
+    }
+
+    // 1. WorkspaceWrite + allow_localhost_except: Some(own_ports) reaches proxy + db_port,
+    //    succeeds on ephemeral self-connect, and fails with EPERM on own_ports, port 53,
+    //    external IPs, and UDP.
+    let wildcard_policy = SandboxPolicy::workspace_write(&workspace)
+        .with_network(NetworkPolicy::LoopbackProxyOnly {
+            allowed_ports: vec![proxy_port],
+            allow_localhost_except: Some(denied_ports.clone()),
+        })
+        .with_require_enforced(true);
+    let wrapped = wrap_command(
+        &wildcard_policy,
+        CommandSpec::new(&exe).args([
+            "--exact",
+            "tests::macos_seatbelt_loopback_probe_helper",
+            "--ignored",
+            "--nocapture",
+        ]),
+    )
+    .expect("wrap wildcard probe");
+    let out = Command::new(&wrapped.program)
+        .args(&wrapped.args)
+        .env(
+            "SIKEMUX_SANDBOX_LOOPBACK_PROBE",
+            format!("wildcard_localhost:{proxy_port}:{db_port}:{own_v4_port}:{own_v6_port}"),
+        )
+        .output()
+        .expect("run wildcard probe");
+    assert!(
+        out.status.success(),
+        "wildcard_localhost probe failed (status {:?})\nstdout:\n{}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+
+    // 2. Fail-closed (`allow_localhost_except: None`) and `ReadOnly` (even with `Some(...)`)
+    //    must BOTH block `db_port` with EPERM while still allowing `proxy_port`.
+    let strict_probe_py = format!(
+        "\
+import errno, socket
+c = socket.create_connection(('127.0.0.1', {proxy_port}), timeout=2)
+assert c.recv(16) == b'proxy-ok'
+c.close()
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(2)
+try:
+    s.connect(('127.0.0.1', {db_port}))
+    raise AssertionError('strict mode must block db_port')
+except OSError as e:
+    assert e.errno == errno.EPERM, f'expected EPERM on db_port, got {{e}}'
+finally:
+    s.close()
+print('STRICT_OK')
+"
+    );
+    for (label, policy) in [
+        (
+            "fail_closed_none",
+            SandboxPolicy::workspace_write(&workspace)
+                .with_network(NetworkPolicy::LoopbackProxyOnly {
+                    allowed_ports: vec![proxy_port],
+                    allow_localhost_except: None,
+                })
+                .with_require_enforced(true),
+        ),
+        (
+            "read_only_ignores_wildcard",
+            SandboxPolicy::with_defaults(SandboxMode::ReadOnly, workspace.clone(), None, None)
+                .with_network(NetworkPolicy::LoopbackProxyOnly {
+                    allowed_ports: vec![proxy_port],
+                    allow_localhost_except: Some(denied_ports),
+                })
+                .with_require_enforced(true),
+        ),
+    ] {
+        let strict_wrapped = wrap_command(
+            &policy,
+            CommandSpec::new("/usr/bin/python3").args(["-c", &strict_probe_py]),
+        )
+        .expect("wrap strict probe");
+        let strict_out = Command::new(&strict_wrapped.program)
+            .args(&strict_wrapped.args)
+            .output()
+            .expect("run strict probe");
+        assert!(
+            strict_out.status.success(),
+            "{label} failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&strict_out.stdout),
+            String::from_utf8_lossy(&strict_out.stderr),
+        );
+        assert!(String::from_utf8_lossy(&strict_out.stdout).contains("STRICT_OK"));
+    }
+
+    proxy_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    db_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = proxy_handle.join();
+    let _ = db_handle.join();
+    drop(own_v4_listener);
+    drop(own_v6_listener);
     let _ = std::fs::remove_dir_all(&workspace);
 }
 
@@ -1051,6 +1404,7 @@ fn sbpl_loopback_proxy_only_allows_local_unix_socket_bind_before_container_denie
         SandboxMode::WorkspaceWrite,
         NetworkPolicy::LoopbackProxyOnly {
             allowed_ports: vec![3128],
+            allow_localhost_except: None,
         },
     );
     let sbpl = generate_sbpl_profile(&policy).expect("SBPL generation failed");
@@ -1100,6 +1454,7 @@ fn macos_seatbelt_allows_unix_socket_ipc_inside_writable_roots_while_blocking_ou
     let policy = SandboxPolicy::workspace_write(&workspace)
         .with_network(NetworkPolicy::LoopbackProxyOnly {
             allowed_ports: vec![],
+            allow_localhost_except: None,
         })
         .with_require_enforced(true);
 
