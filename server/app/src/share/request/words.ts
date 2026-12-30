@@ -82,7 +82,7 @@ export function questionOf(view: DecryptedExternalRequestView): string {
     return "Request changes if anything should be different.";
   if (may.takesFiles) return "Send a file with this link.";
   if (may.replies) return "Reply in the thread.";
-  return "Pass this to the right person.";
+  return "Forward this to the right person.";
 }
 
 export function dueLine(view: DecryptedExternalRequestView): string {
@@ -109,6 +109,13 @@ export function lastDecision(view: DecryptedExternalRequestView) {
   return view.responses?.findLast(
     ({ action }) => action === "approve" || action === "request_changes",
   );
+}
+
+/** `Approved by Dana Whitfield`, once this has been answered. */
+export function outcomeOf(view: DecryptedExternalRequestView): string | null {
+  const decision = lastDecision(view);
+  if (!decision || view.status === "pending") return null;
+  return `${view.status === "approved" ? "Approved" : "Changes requested"} by ${decision.actorName ?? "a guest"}`;
 }
 
 /** Who this link was meant for. Under encryption a forwarded one still opens on the first person's name. */

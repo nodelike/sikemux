@@ -1,9 +1,12 @@
 import type { ShareLink } from "@shared/share/link";
 import {
+  IconCheck,
   IconClock,
   IconClose,
+  IconForward,
   IconMessage,
   IconPanelRight,
+  IconPencil,
 } from "@shared/ui/Icons";
 import {
   lazy,
@@ -28,7 +31,14 @@ import {
   useCountdown,
 } from "./request/PasscodeGate.tsx";
 import { type RequestFile, Thread } from "./request/Thread.tsx";
-import { countdown, dueLine, invited, questionOf } from "./request/words.ts";
+import {
+  afterDecision,
+  countdown,
+  dueLine,
+  invited,
+  outcomeOf,
+  questionOf,
+} from "./request/words.ts";
 import {
   type DecryptedExternalRequestUpload,
   type DecryptedExternalRequestView,
@@ -36,6 +46,7 @@ import {
   ExternalRequestClientError,
   fetchExternalRequest,
   parseRequestLink,
+  parseRequestToken,
 } from "./requestClient.ts";
 import { SandboxFrame } from "./SandboxFrame.tsx";
 import { saveFile } from "./saveFile.ts";
@@ -54,7 +65,7 @@ const POLL_WORKING = 5_000;
 const POLL_FAILED = 30_000;
 
 type Ending = "expired" | "withdrawn" | "forwarded" | "missing";
-type Link = { token: string; key: string | null };
+type Link = { token: string; key: string };
 
 type State =
   | { kind: "loading" }
@@ -73,17 +84,22 @@ const ENDINGS = {
   withdrawn: {
     icon: "link",
     title: "This link was withdrawn",
-    lede: "The sender turned it off. If you were expecting to use it, get in touch with them.",
+    lede: "The sender turned it off. If you still need it, contact the sender.",
   },
   forwarded: {
     icon: "message",
-    title: "This was passed to someone else",
+    title: "This was forwarded to someone else",
     lede: "They have their own link now, and only that one works.",
   },
   missing: {
     icon: "link",
     title: "This link doesn’t work",
     lede: "Part of the address may be missing. Open it again from the original message, or ask the sender for a new link.",
+  },
+  incomplete: {
+    icon: "link",
+    title: "This link is incomplete",
+    lede: "Ask the sender to copy and resend the full link.",
   },
 } as const;
 
@@ -245,7 +261,11 @@ function TooManyTries({ until, onEnd }: { until: number; onEnd: () => void }) {
  */
 export default function RequestPage() {
   const { isSignedIn } = useAppAuth();
-  const link = useMemo(() => parseRequestLink(restoreStashedPageKeyHref()), []);
+  const { link, incomplete } = useMemo(() => {
+    const href = restoreStashedPageKeyHref();
+    const link = parseRequestLink(href);
+    return { link, incomplete: !link && parseRequestToken(href) !== null };
+  }, []);
   const request = useRequest(link);
   const { state, load, clearLock } = request;
   const [forwarded, setForwarded] = useState<Forwarded | null>(null);
@@ -272,23 +292,19 @@ export default function RequestPage() {
   }, [title]);
 
   const home = homeAction(Boolean(isSignedIn));
-  if (!link || (state.kind === "ended" && state.ending !== "missing"))
+  if (!link)
     return (
       <ShareGate
-        {...ENDINGS[state.kind === "ended" ? state.ending : "missing"]}
-        tone={link ? "waiting" : "failed"}
+        {...ENDINGS[incomplete ? "incomplete" : "missing"]}
+        tone="failed"
         action={home}
       />
     );
   if (state.kind === "ended")
-    return link.key ? (
-      <ShareGate {...ENDINGS.missing} tone="failed" action={home} />
-    ) : (
+    return (
       <ShareGate
-        title="This link is missing part of itself"
-        lede="Ask whoever shared it to send the whole link, including the part after #."
-        icon="link"
-        tone="failed"
+        {...ENDINGS[state.ending]}
+        tone={state.ending === "missing" ? "failed" : "waiting"}
         action={home}
       />
     );
@@ -386,8 +402,8 @@ function ArtifactNotice({
       </h2>
       <p>
         {gone
-          ? `The sharer stopped sharing it. Ask whoever shared it for a new link.${rest}`
-          : `Something went wrong fetching it. Reload the page, or ask whoever shared it if this keeps happening.${rest}`}
+          ? `The sender stopped sharing this. Ask them for a new link.${rest}`
+          : `Something went wrong fetching it. Reload the page, or ask the sender if this keeps happening.${rest}`}
       </p>
       {gone ? null : (
         <button
@@ -399,6 +415,51 @@ function ArtifactNotice({
         </button>
       )}
     </div>
+  );
+}
+
+/** What the phone's bottom bar says: the question, or how it was settled. */
+function DockLines({
+  view,
+  forwardedTo,
+}: {
+  view: DecryptedExternalRequestView;
+  forwardedTo?: string;
+}) {
+  if (forwardedTo)
+    return (
+      <p className="rq-dock-question">
+        <IconForward size={16} />
+        Forwarded to {forwardedTo}
+      </p>
+    );
+  const outcome = outcomeOf(view);
+  if (outcome) {
+    const after = afterDecision(view);
+    return (
+      <>
+        <p className="rq-dock-question">
+          {view.status === "approved" ? (
+            <IconCheck size={16} className="ok" />
+          ) : (
+            <IconPencil size={16} className="chg" />
+          )}
+          {outcome}
+        </p>
+        {after ? <p className="rq-due">{after}</p> : null}
+      </>
+    );
+  }
+  return (
+    <>
+      <p className="rq-dock-question">{questionOf(view)}</p>
+      {view.status === "pending" ? (
+        <p className="rq-due">
+          <IconClock size={13} />
+          {dueLine(view)}
+        </p>
+      ) : null}
+    </>
   );
 }
 
@@ -607,13 +668,7 @@ function OpenRequest({
         )}
         {phone && !lone ? (
           <div className="rq-dock" inert={sheetUp}>
-            <p className="rq-dock-question">{questionOf(view)}</p>
-            {view.status === "pending" && !forwarded ? (
-              <p className="rq-due">
-                <IconClock size={13} />
-                {dueLine(view)}
-              </p>
-            ) : null}
+            <DockLines view={view} forwardedTo={forwarded?.to} />
             <button
               ref={opener}
               type="button"

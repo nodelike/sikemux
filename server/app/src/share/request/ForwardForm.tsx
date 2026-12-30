@@ -31,7 +31,7 @@ export function ForwardForm({
   /** What was written but not sent, which making the link leaves behind. */
   draft: { text: boolean; files: number };
   onCancel?: () => void;
-  /** The server says this link can no longer be passed on. */
+  /** The server says this link can no longer be forwarded. */
   onGone: () => Promise<void>;
   onForwarded: (forwarded: Forwarded) => void;
 }) {

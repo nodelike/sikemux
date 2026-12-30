@@ -359,11 +359,11 @@
   vertical-align: -2px;
 }
 
-.rq-verb .ok {
+:is(.rq-verb, .rq-dock-question) .ok {
   color: var(--live);
 }
 
-.rq-verb .chg {
+:is(.rq-verb, .rq-dock-question) .chg {
   color: var(--warn);
 }
 
@@ -404,6 +404,11 @@
 .rq-text + .rq-due,
 .rq-files + .rq-due {
   margin-top: 7px;
+}
+
+.rq-files > .rq-unopened {
+  flex-basis: 100%;
+  margin-top: 0;
 }
 
 .rq-text {
@@ -843,17 +848,17 @@ button.rq-chip:hover {
 .rq .rq-url input {
   flex: 1;
   height: 32px;
-  padding: 0 10px;
+  padding: 0 9px;
+  border: 1px solid var(--rq-strong);
   border-radius: 7px;
   background: var(--surface-sunken);
-  box-shadow: inset 0 0 0 1px var(--rq-strong);
   color: var(--text-secondary);
   font-size: 13px;
   text-overflow: ellipsis;
 }
 
 .rq .rq-url input:focus {
-  box-shadow: inset 0 0 0 1px var(--rq-field);
+  border-color: var(--acc);
   color: var(--ink);
 }
 
@@ -899,26 +904,28 @@ button.rq-chip:hover {
   min-width: 0;
 }
 
+/* Borders and not shadows: the app's own sheet takes the shadow off any focused input. */
 .rq-pass-field input {
+  box-sizing: border-box;
   width: 100%;
   height: 42px;
-  padding: 0 44px 0 14px;
-  border: 0;
+  padding: 0 43px 0 13px;
+  border: 1px solid var(--rq-field);
   border-radius: 9px;
-  outline: none;
   background: var(--rq-composer);
-  box-shadow: inset 0 0 0 1px var(--rq-field);
   color: var(--ink);
   font: inherit;
   font-size: 15px;
 }
 
 .rq-pass-field input:focus {
-  box-shadow: inset 0 0 0 2px var(--acc);
+  padding: 0 42px 0 12px;
+  border: 2px solid var(--acc);
 }
 
 .rq-pass-field input[aria-invalid] {
-  box-shadow: inset 0 0 0 1.5px var(--danger);
+  padding: 0 42px 0 12px;
+  border: 2px solid var(--danger);
 }
 
 .rq-pass-field input:disabled {
@@ -996,6 +1003,11 @@ button.rq-chip:hover {
     line-height: 22px;
     -webkit-box-orient: vertical;
     -webkit-line-clamp: 3;
+  }
+
+  .rq-dock-question svg {
+    margin-right: 7px;
+    vertical-align: -2.5px;
   }
 
   .rq-dock .rq-due {
@@ -1135,6 +1147,8 @@ button.rq-chip:hover {
   .rq-pass-field .rq-icon {
     top: 1px;
     right: 1px;
+    width: 44px;
+    height: 44px;
   }
 }
 
