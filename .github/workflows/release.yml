@@ -895,6 +895,11 @@ jobs:
           restore-keys: |
             notch-build-v1-${{ runner.os }}-${{ runner.arch }}-
 
+      - name: Install libdeflate for exact pre-upload updater size check
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: command -v libdeflate-gzip >/dev/null || brew install libdeflate
+
       - name: Pack the app around the core and the signed helpers
         env:
           PREBUILT_CORE: ${{ runner.temp }}/core/sikemux-host

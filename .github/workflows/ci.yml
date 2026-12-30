@@ -687,6 +687,36 @@ jobs:
         run: cargo build --locked --features drive --bin sikemux --example fake_chat
         working-directory: app
 
+      - name: Restore binary size baseline
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/binary-size-baseline
+          key: binary-size-baseline-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            binary-size-baseline-v1-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Report binary sizes
+        continue-on-error: true
+        env:
+          CURRENT_SHA: ${{ inputs.ref || github.event.pull_request.head.sha || github.sha }}
+        run: |
+          scripts/report-binary-sizes.sh \
+            --baseline "$RUNNER_TEMP/binary-size-baseline/linux-window.json" \
+            --write-baseline "$RUNNER_TEMP/binary-size-baseline/linux-window.json" \
+            --sha "$CURRENT_SHA" \
+            --title "Binary sizes (Linux debug=0)" \
+            "sikemux=target/debug/sikemux" \
+            "sikemux-core=target/debug/sikemux-core"
+
+      - name: Save binary size baseline
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/binary-size-baseline
+          key: binary-size-baseline-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+
       - *sccache_stats
 
       - name: Open the app in a real window and check it

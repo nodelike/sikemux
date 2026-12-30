@@ -108,7 +108,7 @@ jobs:
             fi
           }
 
-          release_runs="$(gh api "repos/$GH_REPO/actions/workflows/release.yml/runs?per_page=20")"
+          release_runs="$(gh api "repos/$GH_REPO/actions/workflows/release.yml/runs?per_page=30")"
           stable_building="$(jq -r '[.workflow_runs[] | select(.event == "push" and .status != "completed")][0] // empty | "\(.id) \(.head_sha)"' <<<"$release_runs")"
           if [[ -n "$stable_building" ]]; then
             read -r stable_id stable_sha <<<"$stable_building"
@@ -186,6 +186,31 @@ jobs:
           if ! is_newer "$newest" "$last" || ! is_newer "$newest" "$building_sha"; then
             echo "Nothing newer than ${last_tag:-the last nightly} or the build in progress: $newest" >>"$GITHUB_STEP_SUMMARY"
             exit 0
+          fi
+
+          # Never loop automatically on a SHA whose latest non-cancelled nightly Release run
+          # already failed. Manual workflow_dispatch (scripts/nightly.sh now) or a new green
+          # commit on main always triggers the next run.
+          if [[ "$EVENT_NAME" != workflow_dispatch ]]; then
+            failed_same_row="$(jq -r --arg sha "$newest" '
+              [.workflow_runs[] |
+                select(
+                  .event == "workflow_dispatch" and
+                  .status == "completed" and
+                  .conclusion != "cancelled" and
+                  (((.display_title | try (capture("(?<sha>[0-9a-f]{40})").sha) catch null) // .head_sha) == $sha)
+                )
+              ] | sort_by(.created_at) | last // empty |
+              select(.conclusion == "failure" or .conclusion == "timed_out") |
+              "\(.id) \(.run_attempt) \(.conclusion) \(.html_url // "")"
+            ' <<<"$release_runs")"
+            if [[ -n "$failed_same_row" ]]; then
+              read -r failed_same_id failed_same_attempt failed_same_conclusion failed_same_url <<<"$failed_same_row"
+              msg="Skipping automatic nightly for $newest: Release run $failed_same_id (attempt $failed_same_attempt, $failed_same_conclusion${failed_same_url:+, $failed_same_url}) already failed on this exact SHA. Push a new green commit to main or trigger workflow_dispatch (scripts/nightly.sh now) to retry."
+              echo "::notice::$msg"
+              echo "$msg" >>"$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
           fi
 
           gh workflow run release.yml --ref main -f "sha=$newest"

@@ -84,10 +84,9 @@ fi
 [[ -s "$DMG" ]] || fail "DMG is empty"
 /usr/bin/hdiutil verify "$DMG" >/dev/null || fail "DMG verification failed"
 node "$ROOT/scripts/verify-updater-signature.mjs" "$TAR" "$SIG" "$VERSION"
-UPDATE_BUDGET_BYTES=$((40 * 1024 * 1024))
-TAR_BYTES="$(stat -f %z "$TAR")"
-echo "→ Updater archive is $TAR_BYTES bytes (budget $UPDATE_BUDGET_BYTES)"
-((TAR_BYTES <= UPDATE_BUDGET_BYTES)) || fail "updater archive is $TAR_BYTES bytes, over the $UPDATE_BUDGET_BYTES byte budget"
+TAR_BYTES="$(file_size_bytes "$TAR")"
+check_update_size_budget "Updater archive ($(basename "$TAR"))" "$TAR_BYTES" ||
+  fail "updater archive exceeds hard cap"
 if grep -Eqv "^${APP_NAME}\.app(/|\$)" <<<"$(/usr/bin/tar -tzf "$TAR")"; then
   fail "updater archive holds more than ${APP_NAME}.app"
 fi
@@ -208,8 +207,9 @@ DMG_PLIST="$DMG_APP/Contents/Info.plist"
 [[ "$(/usr/bin/lipo -archs "$DMG_APP/Contents/MacOS/$EXECUTABLE_NAME")" == "$ARCHS" ]] || fail "DMG app architectures differ from updater app"
 /usr/bin/hdiutil detach "$DMG_MOUNT" -quiet
 DMG_ATTACHED=0
-DMG_BYTES="$(stat -f %z "$DMG")"
-((DMG_BYTES <= DMG_BUDGET_BYTES)) || fail "$DMG is $DMG_BYTES bytes, over the $DMG_BUDGET_BYTES byte budget"
+DMG_BYTES="$(file_size_bytes "$DMG")"
+check_dmg_size_budget "ULMO DMG ($(basename "$DMG"))" "$DMG_BYTES" ||
+  fail "$DMG exceeds hard cap"
 
 [[ "$ARCHS" == "arm64" ]] || fail "unsupported executable architecture: $ARCHS"
 
