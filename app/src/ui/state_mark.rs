@@ -5,8 +5,9 @@
 //! first in a state just shows it, so a list drawing itself again replays nothing.
 
 use gpui::{
-    div, px, AnyElement, App, Context, Div, ElementId, Hsla, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, Stateful, StatefulInteractiveElement, Styled, Window,
+    canvas, div, fill, point, px, size, AnyElement, App, Bounds, Context, Div, ElementId, Hsla,
+    InteractiveElement, IntoElement, ParentElement, Render, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Window,
 };
 use sikemux_view::turn::{TurnPhase, TurnState};
 use sikemux_wire::protocol::AgentStatus;
@@ -224,28 +225,59 @@ impl Render for Twinkle {
         let now = clock::seconds();
         let ease = motion::Ease::new(0, Curve::Bezier(0.42, 0., 0.58, 1.));
         let (tint, scale) = (self.tint, self.scale);
+        let lit = BEATS.map(|(beat, ahead)| match moving {
+            false => 1.,
+            true => {
+                let phase = ((now + ahead) / beat).fract();
+                let rise = match phase < BRIGHTEN {
+                    true => ease.at(phase / BRIGHTEN),
+                    false => 1. - ease.at((phase - BRIGHTEN) / (1. - BRIGHTEN)),
+                };
+                DIMMEST + (1. - DIMMEST) * rise
+            }
+        });
+        if window.scale_factor() <= 1. {
+            return whole_pixel_cells(tint, scale, lit).into_any_element();
+        }
         div()
             .w(px(13.5 * scale))
             .flex()
             .flex_wrap()
             .gap(px(1.5 * scale))
-            .children(BEATS.iter().map(move |&(beat, ahead)| {
-                let lit = match moving {
-                    false => 1.,
-                    true => {
-                        let phase = ((now + ahead) / beat).fract();
-                        let rise = match phase < BRIGHTEN {
-                            true => ease.at(phase / BRIGHTEN),
-                            false => 1. - ease.at((phase - BRIGHTEN) / (1. - BRIGHTEN)),
-                        };
-                        DIMMEST + (1. - DIMMEST) * rise
-                    }
-                };
+            .children(lit.map(|lit| {
                 div()
                     .size(px(3.5 * scale))
                     .rounded(px(0.75 * scale))
                     .bg(tint)
                     .opacity(lit)
             }))
+            .into_any_element()
     }
+}
+
+/// The nine cells on a screen with one pixel to a point, where a 3.5pt cell would be cut to a
+/// 3px square 1px from the next. Each is 4px with a fainter edge instead, which reads as 3.5.
+fn whole_pixel_cells(tint: Hsla, scale: f32, lit: [f32; 9]) -> impl IntoElement {
+    const EDGE: f32 = 0.75;
+    let step = (5. * scale).round();
+    let side = step - 1.;
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            for (at, lit) in lit.into_iter().enumerate() {
+                let (column, row) = ((at % 3) as f32, (at / 3) as f32);
+                let cell = Bounds::new(
+                    bounds.origin + point(px(column * step), px(row * step)),
+                    size(px(side), px(side)),
+                );
+                let edge = EDGE * lit;
+                // Over the edge's ink, just enough more to bring the middle up to `lit`.
+                let middle = (lit - edge) / (1. - edge);
+                window.paint_quad(fill(cell, tint.opacity(edge)).corner_radii(px(side / 2.)));
+                window.paint_quad(fill(cell.inset(px(1.)), tint.opacity(middle)));
+            }
+        },
+    )
+    .size(px(step * 3. - 1.))
+    .flex_none()
 }
