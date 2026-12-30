@@ -885,6 +885,103 @@ fn build_identity_to_path(
     lookup
 }
 
+/// Like [`build_identity_to_path`], excluding paths owned by unlinked projects outside the org
+/// Space so read-only Viewer org projects never auto-bind a user's personal checkout.
+fn build_viewer_identity_to_path(
+    projects: &[ProjectInfo],
+    known_identities: &HashMap<PathBuf, Vec<String>>,
+    is_managed: &impl Fn(&Path) -> bool,
+    is_excluded_project: &impl Fn(&ProjectInfo) -> bool,
+) -> HashMap<String, PathBuf> {
+    let mut lookup: HashMap<String, PathBuf> = HashMap::new();
+    let mut allowed_roots: Vec<&Path> = Vec::new();
+    let mut excluded_roots: Vec<&Path> = Vec::new();
+    let mut allowed_repo_paths: HashSet<&Path> = HashSet::new();
+    let mut excluded_repo_paths: HashSet<&Path> = HashSet::new();
+
+    for project in projects {
+        if is_excluded_project(project) {
+            if !is_managed(&project.path) {
+                excluded_roots.push(project.path.as_path());
+            }
+            for repo in &project.repos {
+                if let Some(path) = repo.path.as_deref() {
+                    excluded_repo_paths.insert(path);
+                    if !is_managed(path) {
+                        excluded_roots.push(path);
+                    }
+                }
+            }
+            continue;
+        }
+        if !is_managed(&project.path) {
+            allowed_roots.push(project.path.as_path());
+            if let Some(id) = project.identity.as_deref() {
+                if !is_synthetic_project_identity(id) {
+                    lookup
+                        .entry(id.to_ascii_lowercase())
+                        .or_insert_with(|| project.path.clone());
+                }
+            }
+        }
+        for repo in &project.repos {
+            let Some(path) = repo.path.as_ref() else {
+                continue;
+            };
+            allowed_repo_paths.insert(path.as_path());
+            if !is_managed(path) {
+                allowed_roots.push(path.as_path());
+            }
+            if let Some(id) = repo.identity.as_deref() {
+                lookup
+                    .entry(id.to_ascii_lowercase())
+                    .or_insert_with(|| path.clone());
+            }
+            if let Some(url) = repo.remote_url.as_deref() {
+                let norm = fast_normalized_remote(url);
+                if !norm.is_empty() {
+                    lookup.entry(norm).or_insert_with(|| path.clone());
+                }
+            }
+        }
+    }
+
+    for (path, ids) in known_identities {
+        if is_managed(path) {
+            continue;
+        }
+        let path_ref = path.as_path();
+        let allowed = if allowed_repo_paths.contains(path_ref) {
+            true
+        } else if excluded_repo_paths.contains(path_ref) {
+            false
+        } else {
+            let best_allowed = allowed_roots
+                .iter()
+                .filter(|root| path_ref.starts_with(root))
+                .map(|root| root.components().count())
+                .max()
+                .unwrap_or(0);
+            let best_excluded = excluded_roots
+                .iter()
+                .filter(|root| path_ref.starts_with(root))
+                .map(|root| root.components().count())
+                .max()
+                .unwrap_or(0);
+            best_allowed > best_excluded
+        };
+        if !allowed {
+            continue;
+        }
+        for id in ids {
+            lookup
+                .entry(id.to_ascii_lowercase())
+                .or_insert_with(|| path.clone());
+        }
+    }
+    lookup
+}
+
 /// A folder attached before its remote was known sits beside the org's own row for it; once both
 /// point at that folder, only the org's row stays.
 fn fold_repos_sharing_a_folder(repos: &mut Vec<AttachedRepo>) {
@@ -1685,6 +1782,16 @@ pub(crate) fn reconcile_org_catalog_with_hints(
     };
     let mut outcome = ReconcileOutcome::default();
     let identity_to_path = build_identity_to_path(projects, known_identities, &is_managed);
+    let is_unlinked_outside_org_space = |project: &ProjectInfo| -> bool {
+        project.org_project.is_none()
+            && !org_space_id.is_some_and(|space_id| is_in_space(project, space_id))
+    };
+    let viewer_identity_to_path = build_viewer_identity_to_path(
+        projects,
+        known_identities,
+        &is_managed,
+        &is_unlinked_outside_org_space,
+    );
     let mut seen_ids: HashSet<&str> = HashSet::new();
     let mut hinted_indices: HashMap<usize, (u8, OrgMatchHint)> = HashMap::new();
     let mut absorbed_source_ids: HashSet<String> = HashSet::new();
@@ -1710,6 +1817,11 @@ pub(crate) fn reconcile_org_catalog_with_hints(
     for cproj in &catalog.projects {
         seen_ids.insert(cproj.id.as_str());
         let mut link = build_org_link(canonical_org, cproj, now_ms);
+        let repo_identity_to_path = if link.is_viewer() {
+            &viewer_identity_to_path
+        } else {
+            &identity_to_path
+        };
         let stable_identity = org_project_identity(canonical_org, &cproj.id);
         let catalog_repo_ids: HashSet<String> = cproj
             .repos
@@ -1781,7 +1893,7 @@ pub(crate) fn reconcile_org_catalog_with_hints(
                         rebind_project_across_org(
                             real_project,
                             known_identities,
-                            &identity_to_path,
+                            repo_identity_to_path,
                             canonical_org,
                             org_space_id,
                             cproj,
@@ -1800,9 +1912,13 @@ pub(crate) fn reconcile_org_catalog_with_hints(
 
             // Step 1.5 — Repo Absorption: if a standalone unlinked local project matches a repo
             // uniquely owned by this active catalog project (and was not marked `kept_separate`),
-            // bind its local path into this project and absorb the duplicate rail row.
+            // bind its local path into this project and absorb the duplicate rail row. Never absorb
+            // standalone writable projects into a read-only Viewer org project.
             let mut to_absorb: Vec<(String, PathBuf, String)> = Vec::new();
-            if cproj.status == OrgProjectStatus::Active && !cproj.repos.is_empty() {
+            if cproj.status == OrgProjectStatus::Active
+                && !link.is_viewer()
+                && !cproj.repos.is_empty()
+            {
                 let unique_repo_ids: HashSet<String> = cproj
                     .repos
                     .iter()
@@ -1869,7 +1985,7 @@ pub(crate) fn reconcile_org_catalog_with_hints(
             let matched = merge_catalog_repos(
                 &mut existing.repos,
                 &cproj.repos,
-                &identity_to_path,
+                repo_identity_to_path,
                 fallback_path
                     .as_deref()
                     .map(|p| (p, fallback_id.as_deref())),
@@ -1963,6 +2079,11 @@ pub(crate) fn reconcile_org_catalog_with_hints(
                 {
                     continue;
                 }
+                if link.is_viewer()
+                    && !org_space_id.is_some_and(|space_id| is_in_space(project, space_id))
+                {
+                    continue;
+                }
                 let local_ids =
                     project_identities_in_memory(project, known_identities, &is_managed);
                 if let Some(shared) = cproj
@@ -2048,7 +2169,7 @@ pub(crate) fn reconcile_org_catalog_with_hints(
                 let matched = merge_catalog_repos(
                     &mut existing.repos,
                     &cproj.repos,
-                    &identity_to_path,
+                    repo_identity_to_path,
                     fallback_path
                         .as_deref()
                         .map(|p| (p, fallback_id.as_deref())),
@@ -2127,7 +2248,7 @@ pub(crate) fn reconcile_org_catalog_with_hints(
                     rebind_project_across_org(
                         existing,
                         known_identities,
-                        &identity_to_path,
+                        repo_identity_to_path,
                         canonical_org,
                         org_space_id,
                         cproj,
@@ -2200,7 +2321,7 @@ pub(crate) fn reconcile_org_catalog_with_hints(
         let new_id = uuid::Uuid::new_v4().to_string();
         let managed_path = managed_dir_for(&new_id);
         let mut repos = Vec::new();
-        let matched = merge_catalog_repos(&mut repos, &cproj.repos, &identity_to_path, None);
+        let matched = merge_catalog_repos(&mut repos, &cproj.repos, repo_identity_to_path, None);
         outcome.repos_matched_in_memory += matched;
         outcome.created_dirs.push(managed_path.clone());
         projects.push(ProjectInfo {
@@ -2729,7 +2850,16 @@ pub(crate) fn connect_local_project_with_context(
         }
     }
 
-    let identity_to_path = build_identity_to_path(projects, known_identities, &is_managed);
+    let target_link = build_org_link(canonical_org, cproj, epoch_ms());
+    let identity_to_path = if target_link.is_viewer() {
+        build_viewer_identity_to_path(projects, known_identities, &is_managed, &|project| {
+            project.id != local_project_id
+                && project.org_project.is_none()
+                && !org_space_id.is_some_and(|space_id| project.space.as_deref() == Some(space_id))
+        })
+    } else {
+        build_identity_to_path(projects, known_identities, &is_managed)
+    };
     let Some(target) = projects.iter_mut().find(|p| p.id == local_project_id) else {
         return Err(CoreError::from(format!(
             "local project {local_project_id} not found"
@@ -2802,7 +2932,7 @@ pub(crate) fn connect_local_project_with_context(
         *kept != identity && *kept != org_kept_away(canonical_org)
     });
     target.identity = Some(identity);
-    target.org_project = Some(build_org_link(canonical_org, cproj, epoch_ms()));
+    target.org_project = Some(target_link);
     target.org_match_hint = None;
     // Enforce Space invariant: every active org project lives in its Org Space.
     if let Some(space_id) = org_space_id {
@@ -10170,5 +10300,638 @@ mod tests {
             "slug match with disjoint non-empty repos must not auto-rebind"
         );
         assert_eq!(beta_link_after.org_sync_state, OrgSyncState::Revoked);
+    }
+
+    #[test]
+    fn viewer_org_project_never_auto_adopts_or_absorbs_personal_project_across_sync_ticks() {
+        let managed_root = PathBuf::from("/data/projects");
+        let personal_dir = PathBuf::from("/code/personal/payments");
+        let org_viewer = catalog_project(
+            "op-payments",
+            "payments",
+            "Payments",
+            OrgProjectStatus::Active,
+            ProjectRole::Viewer,
+            ProjectAccessSource::DefaultAccess,
+            vec![(
+                "r-pay",
+                "acme/payments",
+                "https://github.com/acme/payments.git",
+            )],
+        );
+        let catalog = catalog_response(1, vec![org_viewer.clone()]);
+
+        let mut known_identities: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        known_identities.insert(
+            personal_dir.clone(),
+            vec!["github.com/acme/payments".into()],
+        );
+
+        // 1. Pre-existing unlinked Personal-space project matching an active Viewer org project.
+        //    Run reconciliation TWICE: Tick 1 (Step 2 -> Step 3) and Tick 2 (Step 1 + Step 1.5).
+        let mut projects = vec![ProjectInfo {
+            id: "local-personal-pay".into(),
+            name: "payments".into(),
+            path: personal_dir.clone(),
+            space: Some("space-personal".into()),
+            identity: Some("github.com/acme/payments".into()),
+            ..ProjectInfo::default()
+        }];
+
+        let tick1 = reconcile_org_catalog(
+            &mut projects,
+            &known_identities,
+            "org-acme",
+            Some("space-acme"),
+            &catalog,
+            1_000,
+            |p| p.starts_with(&managed_root),
+            |id| managed_root.join(id),
+        );
+        assert_eq!(tick1.projects_materialized, 1);
+        assert_eq!(tick1.projects_updated, 0);
+        assert_eq!(tick1.repos_matched_in_memory, 0);
+        assert_eq!(tick1.repos_absorbed, 0);
+        assert_eq!(projects.len(), 2);
+
+        let tick2 = reconcile_org_catalog(
+            &mut projects,
+            &known_identities,
+            "org-acme",
+            Some("space-acme"),
+            &catalog,
+            2_000,
+            |p| p.starts_with(&managed_root),
+            |id| managed_root.join(id),
+        );
+        assert_eq!(tick2.projects_materialized, 0);
+        assert_eq!(tick2.projects_updated, 1);
+        assert_eq!(tick2.repos_matched_in_memory, 0);
+        assert_eq!(tick2.repos_absorbed, 0);
+        assert_eq!(projects.len(), 2);
+
+        let personal = projects
+            .iter()
+            .find(|p| p.id == "local-personal-pay")
+            .expect("personal project untouched");
+        assert!(personal.org_project.is_none());
+        assert!(personal.org_match_hint.is_none());
+        assert_eq!(personal.space.as_deref(), Some("space-personal"));
+
+        let stub = projects
+            .iter()
+            .find(|p| p.id != "local-personal-pay")
+            .expect("managed viewer stub materialized");
+        assert!(stub.path.starts_with(&managed_root));
+        assert_eq!(stub.space.as_deref(), Some("space-acme"));
+        let stub_link = stub.org_project.as_ref().expect("viewer link");
+        assert!(stub_link.is_viewer());
+        assert_eq!(stub.repos.len(), 1);
+        assert!(
+            stub.repos.first().and_then(|r| r.path.as_ref()).is_none(),
+            "managed Viewer stub must remain uncloned across both tick 1 and tick 2"
+        );
+        let stub_id = stub.id.clone();
+
+        // 2. Explicit opt-in via connect_local_project_with_context links the Personal project and
+        //    cleanly absorbs the untouched empty Viewer stub.
+        let connected = connect_local_project_with_context(
+            &mut projects,
+            &known_identities,
+            "local-personal-pay",
+            "org-acme",
+            Some("space-acme"),
+            &org_viewer,
+            1,
+            &StubCheckContext::default(),
+            |p| p.starts_with(&managed_root),
+        )
+        .expect("explicit connect succeeds and absorbs empty viewer stub");
+        assert_eq!(connected.absorbed_stubs.len(), 1);
+        assert_eq!(
+            connected.absorbed_stubs.first().map(|(id, _)| id.as_str()),
+            Some(stub_id.as_str())
+        );
+        assert_eq!(projects.len(), 1);
+        assert_eq!(connected.project.id, "local-personal-pay");
+        assert_eq!(connected.project.space.as_deref(), Some("space-acme"));
+        assert!(connected
+            .project
+            .org_project
+            .as_ref()
+            .is_some_and(OrgProjectLink::is_viewer));
+        assert_eq!(
+            connected
+                .project
+                .repos
+                .first()
+                .and_then(|r| r.path.as_deref()),
+            Some(personal_dir.as_path())
+        );
+
+        // 3. When org_space_id is None, Personal projects are still protected from Viewer adoption.
+        let mut projects_no_space = vec![ProjectInfo {
+            id: "local-personal-only".into(),
+            name: "payments".into(),
+            path: personal_dir.clone(),
+            space: None,
+            identity: Some("github.com/acme/payments".into()),
+            ..ProjectInfo::default()
+        }];
+        let out_no_space = reconcile_org_catalog(
+            &mut projects_no_space,
+            &known_identities,
+            "org-acme",
+            None,
+            &catalog,
+            3_000,
+            |p| p.starts_with(&managed_root),
+            |id| managed_root.join(id),
+        );
+        assert_eq!(out_no_space.projects_materialized, 1);
+        assert_eq!(out_no_space.repos_matched_in_memory, 0);
+        let kept_personal = projects_no_space
+            .iter()
+            .find(|p| p.id == "local-personal-only")
+            .expect("personal kept");
+        assert!(kept_personal.org_project.is_none());
+
+        // 4. With 1 Personal match + 1 Org-Space match, Viewer auto-links the Org-Space project
+        //    and leaves the Personal project completely untouched.
+        let org_space_dir = PathBuf::from("/code/acme/payments");
+        known_identities.insert(
+            org_space_dir.clone(),
+            vec!["github.com/acme/payments".into()],
+        );
+        let mut mixed_projects = vec![
+            ProjectInfo {
+                id: "local-personal-mixed".into(),
+                name: "payments".into(),
+                path: personal_dir.clone(),
+                space: Some("space-personal".into()),
+                identity: Some("github.com/acme/payments".into()),
+                ..ProjectInfo::default()
+            },
+            ProjectInfo {
+                id: "local-org-space-mixed".into(),
+                name: "payments".into(),
+                path: org_space_dir.clone(),
+                space: Some("space-acme".into()),
+                identity: Some("github.com/acme/payments".into()),
+                ..ProjectInfo::default()
+            },
+        ];
+        let mixed_out = reconcile_org_catalog(
+            &mut mixed_projects,
+            &known_identities,
+            "org-acme",
+            Some("space-acme"),
+            &catalog,
+            4_000,
+            |p| p.starts_with(&managed_root),
+            |id| managed_root.join(id),
+        );
+        assert_eq!(mixed_out.projects_materialized, 0);
+        assert_eq!(mixed_out.projects_updated, 1);
+        assert_eq!(mixed_projects.len(), 2);
+        let personal_mixed = mixed_projects
+            .iter()
+            .find(|p| p.id == "local-personal-mixed")
+            .expect("personal remains");
+        assert!(personal_mixed.org_project.is_none());
+        assert!(personal_mixed.org_match_hint.is_none());
+        assert_eq!(personal_mixed.space.as_deref(), Some("space-personal"));
+        let org_mixed = mixed_projects
+            .iter()
+            .find(|p| p.id == "local-org-space-mixed")
+            .expect("org space project linked");
+        assert!(org_mixed
+            .org_project
+            .as_ref()
+            .is_some_and(OrgProjectLink::is_viewer));
+        assert_eq!(
+            org_mixed.repos.first().and_then(|r| r.path.as_deref()),
+            Some(org_space_dir.as_path())
+        );
+
+        // 5. Step 1.5 must never absorb a standalone unlinked project into an already-linked
+        //    read-only Viewer org project (neither in org_space_id nor in Personal), and a
+        //    standalone Personal repo outside org_space_id must not be path-bound onto the
+        //    active Viewer org project's repos.
+        let billing_dir = PathBuf::from("/code/acme/billing");
+        let personal_ledger_dir = PathBuf::from("/code/personal/ledger");
+        known_identities.insert(billing_dir.clone(), vec!["github.com/acme/billing".into()]);
+        known_identities.insert(
+            personal_ledger_dir.clone(),
+            vec!["github.com/acme/ledger".into()],
+        );
+        let three_repo_viewer = catalog_project(
+            "op-payments",
+            "payments",
+            "Payments",
+            OrgProjectStatus::Active,
+            ProjectRole::Viewer,
+            ProjectAccessSource::DefaultAccess,
+            vec![
+                (
+                    "r-pay",
+                    "acme/payments",
+                    "https://github.com/acme/payments.git",
+                ),
+                (
+                    "r-bill",
+                    "acme/billing",
+                    "https://github.com/acme/billing.git",
+                ),
+                (
+                    "r-ledger",
+                    "acme/ledger",
+                    "https://github.com/acme/ledger.git",
+                ),
+            ],
+        );
+        mixed_projects.push(ProjectInfo {
+            id: "local-standalone-billing".into(),
+            name: "billing".into(),
+            path: billing_dir,
+            space: Some("space-acme".into()),
+            identity: Some("github.com/acme/billing".into()),
+            ..ProjectInfo::default()
+        });
+        mixed_projects.push(ProjectInfo {
+            id: "local-personal-ledger".into(),
+            name: "ledger".into(),
+            path: personal_ledger_dir,
+            space: Some("space-personal".into()),
+            identity: Some("github.com/acme/ledger".into()),
+            ..ProjectInfo::default()
+        });
+        let three_repo_catalog = catalog_response(2, vec![three_repo_viewer]);
+        let step15_out = reconcile_org_catalog(
+            &mut mixed_projects,
+            &known_identities,
+            "org-acme",
+            Some("space-acme"),
+            &three_repo_catalog,
+            5_000,
+            |p| p.starts_with(&managed_root),
+            |id| managed_root.join(id),
+        );
+        assert_eq!(step15_out.repos_absorbed, 0);
+        assert!(step15_out.absorbed_repos.is_empty());
+        let billing = mixed_projects
+            .iter()
+            .find(|p| p.id == "local-standalone-billing")
+            .expect("standalone billing project must not be absorbed into Viewer org project");
+        assert!(billing.org_project.is_none());
+        let personal_ledger = mixed_projects
+            .iter()
+            .find(|p| p.id == "local-personal-ledger")
+            .expect(
+                "standalone Personal ledger project must not be absorbed into Viewer org project",
+            );
+        assert!(personal_ledger.org_project.is_none());
+        assert_eq!(personal_ledger.space.as_deref(), Some("space-personal"));
+        let active_viewer = mixed_projects
+            .iter()
+            .find(|p| p.id == "local-org-space-mixed")
+            .expect("active Viewer org project present");
+        let ledger_repo = active_viewer
+            .repos
+            .iter()
+            .find(|r| r.org_repo_id.as_deref() == Some("r-ledger"))
+            .expect("ledger catalog repo present on active Viewer project");
+        assert!(
+            ledger_repo.path.is_none(),
+            "standalone Personal repo outside org_space_id must not be path-bound onto active Viewer project"
+        );
+
+        // 6. Explicit opt-in of Personal project A into a multi-repo Viewer org project must bind
+        //    only A and never silently path-bind a separate unlinked Personal project B.
+        let personal_a_dir = PathBuf::from("/code/personal/alpha");
+        let personal_b_dir = PathBuf::from("/code/personal/beta");
+        let mut opt_in_identities: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        opt_in_identities.insert(personal_a_dir.clone(), vec!["github.com/acme/alpha".into()]);
+        opt_in_identities.insert(personal_b_dir.clone(), vec!["github.com/acme/beta".into()]);
+        let multi_repo_viewer = catalog_project(
+            "op-suite",
+            "suite",
+            "Suite",
+            OrgProjectStatus::Active,
+            ProjectRole::Viewer,
+            ProjectAccessSource::DefaultAccess,
+            vec![
+                ("r-alpha", "acme/alpha", "https://github.com/acme/alpha.git"),
+                ("r-beta", "acme/beta", "https://github.com/acme/beta.git"),
+            ],
+        );
+        let mut opt_in_projects = vec![
+            ProjectInfo {
+                id: "local-personal-a".into(),
+                name: "alpha".into(),
+                path: personal_a_dir.clone(),
+                space: Some("space-personal".into()),
+                identity: Some("github.com/acme/alpha".into()),
+                ..ProjectInfo::default()
+            },
+            ProjectInfo {
+                id: "local-personal-b".into(),
+                name: "beta".into(),
+                path: personal_b_dir,
+                space: Some("space-personal".into()),
+                identity: Some("github.com/acme/beta".into()),
+                ..ProjectInfo::default()
+            },
+        ];
+        let opt_in_outcome = connect_local_project_with_context(
+            &mut opt_in_projects,
+            &opt_in_identities,
+            "local-personal-a",
+            "org-acme",
+            Some("space-acme"),
+            &multi_repo_viewer,
+            1,
+            &StubCheckContext::default(),
+            |p| p.starts_with(&managed_root),
+        )
+        .expect("explicit connect of Personal project A succeeds");
+        let alpha_repo = opt_in_outcome
+            .project
+            .repos
+            .iter()
+            .find(|r| r.org_repo_id.as_deref() == Some("r-alpha"))
+            .expect("alpha repo present");
+        assert_eq!(alpha_repo.path.as_deref(), Some(personal_a_dir.as_path()));
+        let beta_repo = opt_in_outcome
+            .project
+            .repos
+            .iter()
+            .find(|r| r.org_repo_id.as_deref() == Some("r-beta"))
+            .expect("beta repo present");
+        assert!(
+            beta_repo.path.is_none(),
+            "explicit opt-in of Personal project A must not bind unlinked Personal project B"
+        );
+        let personal_b = opt_in_projects
+            .iter()
+            .find(|p| p.id == "local-personal-b")
+            .expect("Personal project B untouched");
+        assert!(personal_b.org_project.is_none());
+        assert_eq!(personal_b.space.as_deref(), Some("space-personal"));
+
+        // 7. A nested sub-repo under an excluded managed multi-repo Personal project must not
+        //    leak through an ancestor allowed root.
+        let allowed_ancestor = PathBuf::from("/code/monorepo");
+        let excluded_subrepo = PathBuf::from("/code/monorepo/personal-sub");
+        let nested_under_excluded = PathBuf::from("/code/monorepo/personal-sub/secret");
+        let mut nested_identities: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        nested_identities.insert(nested_under_excluded, vec!["github.com/acme/secret".into()]);
+        let secret_viewer = catalog_project(
+            "op-secret",
+            "secret",
+            "Secret",
+            OrgProjectStatus::Active,
+            ProjectRole::Viewer,
+            ProjectAccessSource::DefaultAccess,
+            vec![(
+                "r-secret",
+                "acme/secret",
+                "https://github.com/acme/secret.git",
+            )],
+        );
+        let mut nested_projects = vec![
+            ProjectInfo {
+                id: "allowed-monorepo".into(),
+                name: "monorepo".into(),
+                path: allowed_ancestor,
+                space: Some("space-acme".into()),
+                ..ProjectInfo::default()
+            },
+            ProjectInfo {
+                id: "excluded-managed-personal".into(),
+                name: "personal-multi".into(),
+                path: managed_root.join("personal-multi"),
+                space: Some("space-personal".into()),
+                repos: vec![AttachedRepo {
+                    id: "ar-sub".into(),
+                    name: "personal-sub".into(),
+                    path: Some(excluded_subrepo),
+                    primary: true,
+                    identity: None,
+                    git: None,
+                    code_host: None,
+                    org_repo_id: None,
+                    remote_url: None,
+                    repo_slug: None,
+                    provider: None,
+                    default_branch: None,
+                    suggested_local_path: None,
+                    existing_project: None,
+                }],
+                ..ProjectInfo::default()
+            },
+        ];
+        let nested_catalog = catalog_response(3, vec![secret_viewer]);
+        let nested_out = reconcile_org_catalog(
+            &mut nested_projects,
+            &nested_identities,
+            "org-acme",
+            Some("space-acme"),
+            &nested_catalog,
+            6_000,
+            |p| p.starts_with(&managed_root),
+            |id| managed_root.join(id),
+        );
+        assert_eq!(nested_out.projects_materialized, 1);
+        assert_eq!(nested_out.repos_matched_in_memory, 0);
+        let secret_stub = nested_projects
+            .iter()
+            .find(|p| {
+                p.org_project
+                    .as_ref()
+                    .is_some_and(|l| l.org_project_id == "op-secret")
+            })
+            .expect("secret viewer stub materialized");
+        assert!(
+            secret_stub
+                .repos
+                .first()
+                .and_then(|r| r.path.as_ref())
+                .is_none(),
+            "nested sub-repo under excluded managed Personal repo must not leak via ancestor root"
+        );
+
+        // 8. An already-linked Contributor project demoted to Viewer stays linked in Step 1 with
+        //    role == Viewer and can_write == false (no RBAC downgrade bypass).
+        let contrib_dir = PathBuf::from("/code/acme/core");
+        let mut demote_identities: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        demote_identities.insert(contrib_dir.clone(), vec!["github.com/acme/core".into()]);
+        let contrib_catalog_proj = catalog_project(
+            "op-core",
+            "core",
+            "Core",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![("r-core", "acme/core", "https://github.com/acme/core.git")],
+        );
+        let mut demote_projects = vec![ProjectInfo {
+            id: "linked-core".into(),
+            name: "Core".into(),
+            path: contrib_dir,
+            space: Some("space-acme".into()),
+            identity: Some(org_project_identity("org-acme", "op-core")),
+            org_project: Some(build_org_link("org-acme", &contrib_catalog_proj, 1_000)),
+            ..ProjectInfo::default()
+        }];
+        let demoted_catalog_proj = catalog_project(
+            "op-core",
+            "core",
+            "Core",
+            OrgProjectStatus::Active,
+            ProjectRole::Viewer,
+            ProjectAccessSource::Direct,
+            vec![("r-core", "acme/core", "https://github.com/acme/core.git")],
+        );
+        let demote_out = reconcile_org_catalog(
+            &mut demote_projects,
+            &demote_identities,
+            "org-acme",
+            Some("space-acme"),
+            &catalog_response(4, vec![demoted_catalog_proj]),
+            7_000,
+            |p| p.starts_with(&managed_root),
+            |id| managed_root.join(id),
+        );
+        assert_eq!(demote_out.projects_materialized, 0);
+        assert_eq!(demote_out.projects_updated, 1);
+        let demoted = demote_projects
+            .iter()
+            .find(|p| p.id == "linked-core")
+            .expect("already-linked project remains linked after downgrade");
+        let demoted_link = demoted.org_project.as_ref().expect("link preserved");
+        assert_eq!(demoted_link.role, ProjectRole::Viewer);
+        assert!(!demoted_link.can_write);
+        assert!(demoted_link.is_viewer());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connect_and_keep_local_refresh_live_chat_permission_policy() {
+        use crate::server::workspace::{
+            add_project, new_agent, set_spaces, AddProjectParams, AddProjectParamsExt, SpacesParams,
+        };
+        use crate::server::ServerCore;
+        use sikemux_view::workspace::SpaceInfo;
+        use sikemux_wire::protocol::{ChatLaunch, PermissionMode};
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let proj_dir = dir.path().join("payments");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&proj_dir).unwrap();
+
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+        set_spaces(
+            &core,
+            SpacesParams {
+                spaces: vec![SpaceInfo {
+                    id: "space-acme".into(),
+                    name: "Acme".into(),
+                    icon: "briefcase".into(),
+                    browser_profile: None,
+                    org_id: Some("org-acme".into()),
+                    chief: None,
+                    overlap_spaces: Vec::new(),
+                }],
+            },
+        )
+        .unwrap();
+
+        let proj = add_project(&core, AddProjectParams::at(proj_dir.clone()))
+            .await
+            .unwrap();
+        let agent_id = "ag-live-policy".to_owned();
+        core.workspaces()
+            .put_agent(new_agent(
+                agent_id.clone(),
+                "claude".into(),
+                proj.id.clone(),
+                proj.path.clone(),
+                PermissionMode::Bypass,
+            ))
+            .unwrap();
+        let launch = ChatLaunch {
+            agent_id: agent_id.clone(),
+            provider: "claude".into(),
+            program: PathBuf::from("/usr/bin/true"),
+            args: Vec::new(),
+            cwd: proj.path.clone(),
+            env: Default::default(),
+            mcp_servers: Vec::new(),
+            permission_mode: PermissionMode::Bypass,
+            resume_id: None,
+            model: None,
+            model_provider: None,
+            effort: None,
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        core.chats()
+            .insert(&core, launch, Default::default(), None)
+            .unwrap();
+
+        let chat = core.chats().get(&agent_id).expect("live chat");
+        assert!(chat.feed.snapshot_view().head.permission_policy.is_none());
+
+        // Connecting to a Viewer org project immediately clamps the live chat and broadcasts
+        // `ChatHead.permissionPolicy`.
+        let viewer_proj = catalog_project(
+            "op-payments",
+            "payments",
+            "Payments",
+            OrgProjectStatus::Active,
+            ProjectRole::Viewer,
+            ProjectAccessSource::Direct,
+            vec![(
+                "r-pay",
+                "acme/payments",
+                "https://github.com/acme/payments.git",
+            )],
+        );
+        let catalog = catalog_response(1, vec![viewer_proj]);
+        crate::server::org_catalog::connect_project_with_catalog(
+            &core,
+            "org-acme",
+            "org-acme",
+            &proj.id,
+            "op-payments",
+            catalog,
+        )
+        .await
+        .expect("connect to viewer org project");
+
+        assert_eq!(chat.feed.permission_mode(), PermissionMode::WorkspaceWrite);
+        let lock = chat
+            .feed
+            .snapshot_view()
+            .head
+            .permission_policy
+            .expect("viewer policy lock broadcast on connect");
+        assert_eq!(lock.max_mode, PermissionMode::WorkspaceWrite);
+        assert!(lock
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("Viewer")));
+
+        // Disconnecting back to Personal via `keep_local_inner` immediately clears
+        // `ChatHead.permissionPolicy`.
+        crate::server::org_catalog::keep_local_inner(&core, &proj.id, true)
+            .await
+            .expect("disconnect back to personal");
+
+        assert!(
+            chat.feed.snapshot_view().head.permission_policy.is_none(),
+            "disconnecting to Personal must immediately clear ChatHead.permissionPolicy"
+        );
     }
 }
