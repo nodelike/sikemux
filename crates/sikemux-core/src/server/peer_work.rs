@@ -192,10 +192,20 @@ async fn send_work_request_inner(
         Some((id, name)) => (Some(id), Some(name)),
         None => (None, None),
     };
-    let project_binding = if !project_key.is_empty() {
-        ProjectBinding::RepoHash(project_key.clone())
-    } else {
+    let org_project_link = (!project_folder.is_empty())
+        .then(|| shares::project_org_link(core, &project_folder))
+        .flatten()
+        .filter(|link| peer_a2a::orgs_match(core, &link.org_id, &params.org));
+    let is_space_home = !project_folder.is_empty()
+        && shares::space_home_org(core, &project_folder)
+            .as_deref()
+            .is_some_and(|space_org| peer_a2a::orgs_match(core, space_org, &params.org));
+    let project_binding = if let Some(link) = org_project_link.as_ref() {
+        ProjectBinding::ProjectUid(link.org_project_id.clone())
+    } else if is_space_home || project_key.is_empty() {
         ProjectBinding::ProjectUid(shares::org_space_key(&params.org))
+    } else {
+        ProjectBinding::RepoHash(project_key.clone())
     };
     let body = if details.is_empty() {
         title.clone()
@@ -252,14 +262,7 @@ async fn send_work_request_inner(
 
     let target = A2ATarget {
         org: params.org,
-        local_project_id: (!project_folder.is_empty()).then(|| {
-            core.workspaces()
-                .projects()
-                .into_iter()
-                .find(|p| p.path.to_string_lossy() == project_folder)
-                .map(|p| p.id)
-                .unwrap_or_default()
-        }),
+        local_project_id: org_project_link.map(|link| link.org_project_id),
         member: params.member,
         hosts,
         server_id: None,
@@ -1365,7 +1368,7 @@ pub(crate) fn resolve_agent_teammate(
         )),
         1 => {
             let (org, org_name, person, has_host) = matched.remove(0);
-            if !shares::active(core, &org) {
+            if shares::hidden(core, &org) || !shares::active(core, &org) {
                 return Err("This org's Team plan is not active".into());
             }
             if core

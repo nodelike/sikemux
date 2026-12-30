@@ -416,7 +416,16 @@ pub(crate) fn teammate_of_host(core: &Core, host: &str) -> Option<Teammate> {
 }
 
 pub(crate) fn hosts_for_member(core: &Core, org: &str, member: &str) -> Vec<String> {
+    if shares::hidden(core, org) || !shares::active(core, org) {
+        return Vec::new();
+    }
     let mut hosts: Vec<String> = Vec::new();
+    let mut push_host = |raw: &str| {
+        let host = raw.trim();
+        if !host.is_empty() && !hosts.iter().any(|existing| existing == host) {
+            hosts.push(host.to_owned());
+        }
+    };
     {
         let reading = core.peer().reading.locked();
         for (open, session) in reading.iter() {
@@ -424,28 +433,34 @@ pub(crate) fn hosts_for_member(core: &Core, org: &str, member: &str) -> Vec<Stri
                 && session.member == member
                 && !session.task.is_finished()
                 && session.connected.load(Ordering::Acquire)
-                && !hosts.contains(&open.host)
             {
-                hosts.push(open.host.clone());
+                push_host(&open.host);
             }
         }
         for (open, session) in reading.iter() {
-            if shares::orgs_equal(core, &open.org, org)
-                && session.member == member
-                && !hosts.contains(&open.host)
-            {
-                hosts.push(open.host.clone());
+            if shares::orgs_equal(core, &open.org, org) && session.member == member {
+                push_host(&open.host);
             }
         }
     }
     if let Some(registry) = core.peer().registry.locked().as_ref() {
         for list in &registry.orgs {
-            if !shares::orgs_equal(core, &list.org, org) {
+            if !shares::orgs_equal(core, &list.org, org)
+                || shares::hidden(core, &list.org)
+                || !shares::active(core, &list.org)
+            {
                 continue;
             }
             for share in &list.shares {
-                if share.member == member && !hosts.contains(&share.host) {
-                    hosts.push(share.host.clone());
+                if share.member == member {
+                    push_host(&share.host);
+                }
+            }
+            for entry in &list.members {
+                if !entry.you && entry.id == member {
+                    for host in entry.hosts.as_deref().unwrap_or(&[]) {
+                        push_host(host);
+                    }
                 }
             }
         }
@@ -496,6 +511,24 @@ pub(crate) fn online_members(core: &Core) -> HashSet<(String, String)> {
         .collect()
 }
 
+pub(crate) fn registry_online_members(core: &Core) -> HashSet<(String, String)> {
+    let Some(registry) = core.peer().registry.locked().clone() else {
+        return HashSet::new();
+    };
+    let mut out = HashSet::new();
+    for list in &registry.orgs {
+        if shares::hidden(core, &list.org) || !shares::active(core, &list.org) {
+            continue;
+        }
+        for member in list.members.iter().filter(|m| !m.you) {
+            if member.online == Some(true) {
+                out.insert((list.org.clone(), member.id.clone()));
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn registry_teammates(core: &Core) -> Vec<(String, String, Teammate, bool)> {
     let Some(registry) = core.peer().registry.locked().clone() else {
         return Vec::new();
@@ -507,7 +540,16 @@ pub(crate) fn registry_teammates(core: &Core) -> Vec<(String, String, Teammate, 
         }
         let org_name = shares::org_name(core, &list.org).unwrap_or_default();
         for member in list.members.iter().filter(|m| !m.you) {
-            let has_host = list.shares.iter().any(|s| s.member == member.id);
+            let has_host = list
+                .shares
+                .iter()
+                .any(|s| s.member == member.id && !s.host.trim().is_empty())
+                || member
+                    .hosts
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .any(|h| !h.trim().is_empty());
             out.push((
                 list.org.clone(),
                 org_name.clone(),

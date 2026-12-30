@@ -713,13 +713,20 @@ pub(crate) async fn send_a2a_message(
     let mut last_ticket_err: Option<String> = None;
     let mut saw_unreachable_or_busy = false;
 
+    let project_id = target
+        .local_project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+
     for host in &hosts {
         let ticket_req = PeerTicketV2Request {
             from_org: raw_org.clone(),
             to_org: Some(raw_org.clone()),
             to: host.clone(),
             project_scope: Some(message.project.scope_key().to_owned()),
-            project_id: target.local_project_id.clone(),
+            project_id: project_id.clone(),
             caps: vec![CAP_A2A.to_owned()],
             ttl_secs: Some(300),
         };
@@ -812,7 +819,7 @@ pub(crate) async fn send_a2a_message(
                     from_org: Some(raw_org.clone()),
                     to_org: Some(raw_org),
                     project_scope: Some(message.project.scope_key().to_owned()),
-                    project_id: target.local_project_id.clone(),
+                    project_id: project_id.clone(),
                 };
                 match a2a::post_dead_drop_on(&server, &post_req).await {
                     Ok(DeadDropPostOutcome::Queued(_)) => {
@@ -1011,9 +1018,14 @@ pub(crate) async fn flush_outbox(core: &Arc<Core>, org: Option<&str>, member: Op
                         }
                     }
                 }
+                let org_space = shares::org_space_key(&entry.org);
                 let local_project_id = match &msg.project {
-                    sikemux_accounts::peer::ProjectBinding::ProjectUid(uid) => Some(uid.clone()),
-                    sikemux_accounts::peer::ProjectBinding::RepoHash(_) => None,
+                    sikemux_accounts::peer::ProjectBinding::ProjectUid(uid)
+                        if !uid.trim().is_empty() && uid != &org_space =>
+                    {
+                        Some(uid.clone())
+                    }
+                    _ => None,
                 };
                 let target = A2ATarget {
                     org: entry.org.clone(),
@@ -1123,6 +1135,7 @@ pub(crate) fn first_name(name: &str) -> &str {
 pub(crate) fn send_targets(core: &Core, params: SendTargetsParams) -> Vec<SendTeammateTarget> {
     let mut by_key: BTreeMap<(String, String), SendTeammateTarget> = BTreeMap::new();
     let online = peer::online_members(core);
+    let registry_online = peer::registry_online_members(core);
 
     let folders: Vec<String> = match params.project.as_deref().filter(|p| !p.trim().is_empty()) {
         Some(project) => {
@@ -1146,8 +1159,10 @@ pub(crate) fn send_targets(core: &Core, params: SendTargetsParams) -> Vec<SendTe
     for folder in folders {
         for info in peer::teammates_of(core, &folder) {
             let is_online = info.status == TeammateStatus::Online
+                || info.org_online
                 || online.contains(&(info.org_id.clone(), info.person.member.clone()));
             let connected = info.status != TeammateStatus::NotSharing
+                || info.has_host
                 || !peer::hosts_for_member(core, &info.org_id, &info.person.member).is_empty();
             let queued_count = core
                 .peer()
@@ -1172,10 +1187,12 @@ pub(crate) fn send_targets(core: &Core, params: SendTargetsParams) -> Vec<SendTe
 
     // Also include active org members from registry even if no specific project matched.
     for (org, org_name, person, has_host) in peer::registry_teammates(core) {
-        let is_online = online.contains(&(org.clone(), person.member.clone()));
+        let member_key = (org.clone(), person.member.clone());
+        let is_online =
+            online.contains(&member_key) || (has_host && registry_online.contains(&member_key));
         let queued_count = core.peer().outbox.queued_count(&org, &person.member);
         by_key
-            .entry((org.clone(), person.member.clone()))
+            .entry(member_key)
             .and_modify(|existing| {
                 existing.online |= is_online;
                 existing.connected |= has_host;
@@ -1210,7 +1227,7 @@ pub(crate) fn require_connected_teammate(
     org: &str,
     member: &str,
 ) -> CoreResult<(Teammate, Vec<String>)> {
-    if !shares::active(core, org) {
+    if shares::hidden(core, org) || !shares::active(core, org) {
         return Err("This org's Team plan is not active".into());
     }
     if core

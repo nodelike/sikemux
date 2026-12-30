@@ -130,6 +130,7 @@ async fn setup_polyrepo_with_alex() -> (Arc<Core>, tempfile::TempDir, String, St
                     image_url: None,
                     you: true,
                     online: None,
+                    hosts: None,
                 },
                 ShareMember {
                     id: "member-alex".into(),
@@ -137,6 +138,7 @@ async fn setup_polyrepo_with_alex() -> (Arc<Core>, tempfile::TempDir, String, St
                     image_url: None,
                     you: false,
                     online: None,
+                    hosts: None,
                 },
             ],
             shares: vec![SharedProject {
@@ -555,6 +557,7 @@ async fn note_registry_emits_boards_topic_when_a_new_member_joins() {
                 image_url: None,
                 you: true,
                 online: None,
+                hosts: None,
             }],
             shares: vec![],
             mine: vec![],
@@ -595,6 +598,7 @@ async fn note_registry_emits_boards_topic_when_a_new_member_joins() {
         image_url: None,
         you: false,
         online: None,
+        hosts: None,
     });
     note_registry(&core, with_sam);
 
@@ -762,6 +766,7 @@ async fn setup_fernhill_polyrepo_with_vikas(
                     image_url: None,
                     you: true,
                     online: None,
+                    hosts: None,
                 },
                 ShareMember {
                     id: "member-vikas".into(),
@@ -769,6 +774,7 @@ async fn setup_fernhill_polyrepo_with_vikas(
                     image_url: None,
                     you: false,
                     online: Some(true),
+                    hosts: None,
                 },
             ],
             shares: vec![
@@ -1240,6 +1246,7 @@ async fn decision_1092_bare_teammate_prefers_workspace_match_even_when_unrelated
                     image_url: None,
                     you: true,
                     online: Some(true),
+                    hosts: None,
                 },
                 ShareMember {
                     id: "member-maya".into(),
@@ -1247,6 +1254,7 @@ async fn decision_1092_bare_teammate_prefers_workspace_match_even_when_unrelated
                     image_url: None,
                     you: false,
                     online: Some(true),
+                    hosts: None,
                 },
             ],
             shares: vec![SharedProject {
@@ -1268,4 +1276,495 @@ async fn decision_1092_bare_teammate_prefers_workspace_match_even_when_unrelated
         }
         _ => panic!("expected clear overlapping-repository error for unshared teammate"),
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn online_org_teammate_with_member_hosts_and_zero_shares_resolves_cleanly() {
+    use crate::server::workspace::{self, AddProjectParamsExt};
+    use sikemux_calls::send_teammate::SendTargetsParams;
+    use sikemux_calls::workspace::AddProjectParams;
+    use sikemux_view::device::{AccountInfo, AccountOrg, OrgRole};
+    use sikemux_view::org_catalog::{GitPermission, OrgProjectLink, OrgSyncState, ProjectRole};
+
+    // 1. Backward-compat deserialization: older servers omitting `hosts` parse cleanly.
+    let legacy_registry: ShareRegistry = serde_json::from_str(
+        r#"{
+            "orgs": [{
+                "org": "org-swishx",
+                "members": [{
+                    "id": "member-kishore",
+                    "name": "Kishore",
+                    "imageUrl": null,
+                    "you": false,
+                    "online": true
+                }],
+                "shares": [],
+                "mine": []
+            }]
+        }"#,
+    )
+    .expect("ShareRegistry without member.hosts must deserialize");
+    assert_eq!(legacy_registry.orgs[0].members[0].hosts, None);
+
+    // 2. Online org teammate with `member.hosts` and zero `list.shares`.
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let academy_dir = dir.path().join("academy");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&academy_dir).unwrap();
+
+    let core = Arc::new(Core::new(Default::default(), Some(&data)).unwrap());
+    let project = workspace::add_project(&core, AddProjectParams::at(academy_dir))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+    let org_id = "org-swishx".to_owned();
+    core.account().stand_in(AccountInfo {
+        name: Some("Ankit".into()),
+        email: None,
+        picture_hash: None,
+        staff: false,
+        flags: Vec::new(),
+        features: None,
+        last_fold_id: None,
+        pending_approval: false,
+        pending_approval_reason: None,
+        orgs: vec![AccountOrg {
+            id: org_id.clone(),
+            name: "SwishX".into(),
+            role: OrgRole::Member,
+            active: true,
+            preview: false,
+            hidden: false,
+            logo: None,
+        }],
+    });
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            if let Some(p) = projects.iter_mut().find(|p| p.id == project.id) {
+                p.org_project = Some(OrgProjectLink {
+                    org_id: org_id.clone(),
+                    org_name: Some("SwishX".into()),
+                    org_logo: None,
+                    org_project_id: "org-proj-academy".into(),
+                    slug: "academy".into(),
+                    role: ProjectRole::Contributor,
+                    can_write: true,
+                    can_manage: false,
+                    can_approve_production: false,
+                    git_permission: GitPermission::Write,
+                    org_sync_state: OrgSyncState::Active,
+                    execution_policy: None,
+                    access_source: None,
+                    via_break_glass: false,
+                    vault_epoch: None,
+                    last_synced_at: None,
+                    paused: false,
+                    discoverable: false,
+                    pending_server_move: None,
+                });
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let host_k = "1398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca".to_owned();
+    core.peer().set_registry_for_test(ShareRegistry {
+        orgs: vec![OrgShareList {
+            org: org_id.clone(),
+            members: vec![
+                ShareMember {
+                    id: "member-ankit".into(),
+                    name: "Ankit".into(),
+                    image_url: None,
+                    you: true,
+                    online: Some(true),
+                    hosts: Some(vec![
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                    ]),
+                },
+                ShareMember {
+                    id: "member-kishore".into(),
+                    name: "Kishore".into(),
+                    image_url: None,
+                    you: false,
+                    online: Some(true),
+                    hosts: Some(vec![host_k.clone()]),
+                },
+            ],
+            shares: vec![],
+            mine: vec![],
+            allowed_repos: None,
+            pending_repo_requests: None,
+        }],
+    });
+
+    assert_eq!(
+        hosts_for_member(&core, &org_id, "member-kishore"),
+        vec![host_k.clone()]
+    );
+
+    let reg = registry_teammates(&core);
+    assert_eq!(reg.len(), 1);
+    assert_eq!(reg[0].2.name, "Kishore");
+    assert!(
+        reg[0].3,
+        "registry_teammates must report has_host=true from member.hosts"
+    );
+
+    let resolved = crate::server::peer_work::resolve_agent_teammate(&core, &folder, "Kishore")
+        .expect("online org teammate with member.hosts must not fail with no connected host");
+    assert_eq!(resolved.org, org_id);
+    assert_eq!(resolved.person.member, "member-kishore");
+
+    let (_, required_hosts) =
+        crate::server::peer_send::require_connected_teammate(&core, &org_id, "member-kishore")
+            .expect("require_connected_teammate must succeed via member.hosts");
+    assert_eq!(required_hosts, vec![host_k.clone()]);
+
+    let a2a = crate::server::messages::resolve_peer_a2a_target(
+        &core,
+        &folder,
+        "agent-chief",
+        "Kishore#@Chief",
+    )
+    .expect("Kishore#@Chief must match")
+    .expect("Kishore#@Chief must resolve cleanly");
+    assert_eq!(a2a.target.hosts, vec![host_k]);
+    assert_eq!(
+        a2a.target.local_project_id.as_deref(),
+        Some("org-proj-academy")
+    );
+
+    let targets = crate::server::peer_send::send_targets(
+        &core,
+        SendTargetsParams {
+            project: Some(folder.clone()),
+        },
+    );
+    assert_eq!(targets.len(), 1);
+    assert!(targets[0].online);
+    assert!(targets[0].connected);
+
+    let listed = roster::list(&core, &req(&folder, "agent.list", json!({})))
+        .await
+        .unwrap();
+    let line = listed["teammates"][0].as_str().unwrap();
+    assert!(line.contains("Kishore (ask: \"Kishore\")"), "{line}");
+    assert!(
+        line.contains("online (not sharing this project yet)"),
+        "{line}"
+    );
+    assert!(listed["teammatesHint"]
+        .as_str()
+        .unwrap()
+        .contains("Kishore#@Chief"));
+
+    // TeammateStatus stays NotSharing for project-specific board reads.
+    let listed_full = roster::list(&core, &req(&folder, "agent.list", json!({ "full": true })))
+        .await
+        .unwrap();
+    assert_eq!(listed_full["teammates"][0]["status"], "not_sharing");
+    assert_eq!(listed_full["teammates"][0]["hasHost"], true);
+    assert_eq!(listed_full["teammates"][0]["online"], true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hosts_for_member_orders_dedups_and_ignores_blank_hosts() {
+    use sikemux_view::device::{AccountInfo, AccountOrg, OrgRole};
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
+    let org_id = "org-swishx".to_owned();
+    core.account().stand_in(AccountInfo {
+        name: Some("Ankit".into()),
+        email: None,
+        picture_hash: None,
+        staff: false,
+        flags: Vec::new(),
+        features: None,
+        last_fold_id: None,
+        pending_approval: false,
+        pending_approval_reason: None,
+        orgs: vec![AccountOrg {
+            id: org_id.clone(),
+            name: "SwishX".into(),
+            role: OrgRole::Member,
+            active: true,
+            preview: false,
+            hidden: false,
+            logo: None,
+        }],
+    });
+
+    attach_mock_session(
+        &core,
+        &org_id,
+        "host-reading-offline",
+        "proj-a",
+        "member-k",
+        false,
+    );
+    attach_mock_session(&core, &org_id, "host-connected", "proj-b", "member-k", true);
+
+    core.peer().set_registry_for_test(ShareRegistry {
+        orgs: vec![OrgShareList {
+            org: org_id.clone(),
+            members: vec![ShareMember {
+                id: "member-k".into(),
+                name: "Kishore".into(),
+                image_url: None,
+                you: false,
+                online: Some(true),
+                hosts: Some(vec![
+                    "".into(),
+                    "   ".into(),
+                    "host-share".into(),
+                    "host-member-1".into(),
+                    "host-connected".into(),
+                    "host-member-2".into(),
+                    "host-member-1".into(),
+                ]),
+            }],
+            shares: vec![
+                SharedProject {
+                    project: "proj-c".into(),
+                    member: "member-k".into(),
+                    host: "  ".into(),
+                },
+                SharedProject {
+                    project: "proj-d".into(),
+                    member: "member-k".into(),
+                    host: "host-connected".into(),
+                },
+                SharedProject {
+                    project: "proj-e".into(),
+                    member: "member-k".into(),
+                    host: "host-share".into(),
+                },
+            ],
+            mine: vec![],
+            allowed_repos: None,
+            pending_repo_requests: None,
+        }],
+    });
+
+    assert_eq!(
+        hosts_for_member(&core, &org_id, "member-k"),
+        vec![
+            "host-connected".to_owned(),
+            "host-reading-offline".to_owned(),
+            "host-share".to_owned(),
+            "host-member-1".to_owned(),
+            "host-member-2".to_owned(),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn member_hosts_respects_revocation_inactive_plan_and_hidden_org() {
+    use sikemux_view::device::{AccountInfo, AccountOrg, OrgRole};
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
+    let org_id = "org-swishx".to_owned();
+    let set_org = |active: bool, hidden: bool| {
+        core.account().stand_in(AccountInfo {
+            name: Some("Ankit".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: vec![AccountOrg {
+                id: org_id.clone(),
+                name: "SwishX".into(),
+                role: OrgRole::Member,
+                active,
+                preview: false,
+                hidden,
+                logo: None,
+            }],
+        });
+    };
+    set_org(true, false);
+
+    core.peer().set_registry_for_test(ShareRegistry {
+        orgs: vec![OrgShareList {
+            org: org_id.clone(),
+            members: vec![ShareMember {
+                id: "member-k".into(),
+                name: "Kishore".into(),
+                image_url: None,
+                you: false,
+                online: Some(true),
+                hosts: Some(vec!["host-k".into()]),
+            }],
+            shares: vec![],
+            mine: vec![],
+            allowed_repos: None,
+            pending_repo_requests: None,
+        }],
+    });
+
+    // 1. Revoked teammate with member.hosts is strictly refused.
+    core.harness()
+        .mailbox
+        .asks
+        .teammates
+        .revoke_a2a(&org_id, "member-k", epoch_ms());
+    let err = crate::server::peer_work::resolve_agent_teammate(&core, "", "Kishore")
+        .err()
+        .expect("revoked teammate must be refused");
+    assert!(err.contains("revoked"), "{err}");
+    let err = crate::server::peer_send::require_connected_teammate(&core, &org_id, "member-k")
+        .expect_err("revoked teammate must be refused by require_connected_teammate");
+    assert!(err.message.contains("revoked"), "{}", err.message);
+
+    // Clear revocation for plan/hidden checks.
+    core.harness()
+        .mailbox
+        .asks
+        .teammates
+        .allow_for_test(&org_id, "member-k");
+
+    // 2. Inactive Team plan refuses host discovery and resolution.
+    set_org(false, false);
+    assert!(hosts_for_member(&core, &org_id, "member-k").is_empty());
+    assert!(registry_teammates(&core).is_empty());
+    assert!(
+        crate::server::peer_send::require_connected_teammate(&core, &org_id, "member-k").is_err()
+    );
+
+    // 3. Hidden org refuses host discovery and resolution.
+    set_org(true, true);
+    assert!(hosts_for_member(&core, &org_id, "member-k").is_empty());
+    assert!(registry_teammates(&core).is_empty());
+    assert!(
+        crate::server::peer_send::require_connected_teammate(&core, &org_id, "member-k").is_err()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resolve_bound_folder_routes_uncloned_org_project_to_org_space_but_respects_local_pause() {
+    use crate::server::workspace::{self, AddProjectParamsExt};
+    use sikemux_accounts::peer::{PeerTicketV2, ProjectBinding, CAP_A2A};
+    use sikemux_calls::workspace::{AddProjectParams, SpacesParams};
+    use sikemux_view::device::{AccountInfo, AccountOrg, OrgRole};
+    use sikemux_view::org_catalog::{GitPermission, OrgProjectLink, OrgSyncState, ProjectRole};
+    use sikemux_view::workspace::SpaceInfo;
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let academy_dir = dir.path().join("academy");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&academy_dir).unwrap();
+
+    let core = Arc::new(Core::new(Default::default(), Some(&data)).unwrap());
+    let org_id = "org-swishx".to_owned();
+    core.account().stand_in(AccountInfo {
+        name: Some("Kishore".into()),
+        email: None,
+        picture_hash: None,
+        staff: false,
+        flags: Vec::new(),
+        features: None,
+        last_fold_id: None,
+        pending_approval: false,
+        pending_approval_reason: None,
+        orgs: vec![AccountOrg {
+            id: org_id.clone(),
+            name: "SwishX".into(),
+            role: OrgRole::Owner,
+            active: true,
+            preview: false,
+            hidden: false,
+            logo: None,
+        }],
+    });
+
+    let ticket = PeerTicketV2 {
+        v: 2,
+        key_id: "k1".into(),
+        from_org: org_id.clone(),
+        to_org: org_id.clone(),
+        project_scope: Some("org-proj-academy".into()),
+        member: "member-ankit".into(),
+        member_name: "Ankit".into(),
+        from: "host-ankit".into(),
+        to: "host-kishore".into(),
+        caps: vec![CAP_A2A.into()],
+        revocation_epoch: 1,
+        issued_at: 1,
+        expires_at: i64::MAX,
+        signature: "00".repeat(64),
+    };
+    let binding = ProjectBinding::ProjectUid("org-proj-academy".into());
+
+    // Without an org space or matching local project, fails closed.
+    assert!(crate::server::peer_a2a::resolve_bound_folder(&core, &ticket, &binding).is_err());
+
+    // With an active org space (no local Academy clone), routes to the org space home.
+    workspace::set_spaces(
+        &core,
+        SpacesParams {
+            spaces: vec![SpaceInfo {
+                id: "space-org-swishx".into(),
+                name: "SwishX".into(),
+                icon: "building".into(),
+                browser_profile: None,
+                org_id: Some(org_id.clone()),
+                chief: None,
+                overlap_spaces: Vec::new(),
+            }],
+        },
+    )
+    .unwrap();
+    let space_home = crate::server::peer_a2a::resolve_bound_folder(&core, &ticket, &binding)
+        .expect("should route uncloned org project A2A to org space home");
+    assert!(
+        shares::space_home_org(&core, &space_home).as_deref() == Some(org_id.as_str()),
+        "expected org space home, got {space_home}"
+    );
+
+    // Once Academy IS linked locally and paused, MUST reject instead of falling back to org space.
+    let local = workspace::add_project(&core, AddProjectParams::at(academy_dir))
+        .await
+        .unwrap();
+    let local_folder = local.path.to_string_lossy().into_owned();
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            if let Some(p) = projects.iter_mut().find(|p| p.id == local.id) {
+                p.org_project = Some(OrgProjectLink {
+                    org_id: org_id.clone(),
+                    org_name: Some("SwishX".into()),
+                    org_logo: None,
+                    org_project_id: "org-proj-academy".into(),
+                    slug: "academy".into(),
+                    role: ProjectRole::Lead,
+                    can_write: true,
+                    can_manage: true,
+                    can_approve_production: true,
+                    git_permission: GitPermission::Write,
+                    org_sync_state: OrgSyncState::Active,
+                    execution_policy: None,
+                    access_source: None,
+                    via_break_glass: false,
+                    vault_epoch: None,
+                    last_synced_at: None,
+                    paused: true,
+                    discoverable: false,
+                    pending_server_move: None,
+                });
+            }
+            Ok(())
+        })
+        .unwrap();
+    let err = crate::server::peer_a2a::resolve_bound_folder(&core, &ticket, &binding)
+        .expect_err("paused local org project must reject instead of falling back");
+    assert!(err.contains("paused"), "{err}");
+    let _ = local_folder;
 }

@@ -3454,6 +3454,8 @@ export interface ShareMember {
   you: boolean;
   /** Whether this member currently has a live host connected. */
   online?: boolean;
+  /** Reachable org host device keys belonging to this member, so teammates can reach them via A2A even without a mutually shared repository. */
+  hosts?: DeviceKey[];
 }
 
 /** Moves the account's registration of `project` with the org to `host`, the project's home. Refused when the account no longer shares `project` with the org, so a move never brings back a share the person ended. */

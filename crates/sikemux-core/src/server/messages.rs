@@ -696,7 +696,7 @@ fn peer_first_word(name: &str) -> &str {
 }
 
 pub(crate) struct ResolvedPeerA2A {
-    target: super::peer_send::A2ATarget,
+    pub(crate) target: super::peer_send::A2ATarget,
     scope_id: String,
     bound_folder: String,
     project_binding: sikemux_accounts::peer::ProjectBinding,
@@ -793,6 +793,18 @@ pub(crate) fn resolve_peer_a2a_target(
             (
                 sikemux_accounts::peer::ProjectBinding::ProjectUid(link.org_project_id.clone()),
                 Some(link.org_project_id.clone()),
+            )
+        } else if let Some(space_org) = super::shares::space_home_org(core, project) {
+            if !super::peer_a2a::orgs_match(core, &space_org, &tm.org_id) {
+                return Some(Err(
+                    "space belongs to a different organization than the selected teammate".into(),
+                ));
+            }
+            (
+                sikemux_accounts::peer::ProjectBinding::ProjectUid(super::shares::org_space_key(
+                    &tm.org_id,
+                )),
+                None,
             )
         } else {
             let shared_matches = super::shares::shared_with(core, project)

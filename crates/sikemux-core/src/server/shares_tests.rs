@@ -136,6 +136,7 @@ async fn uncataloged_revoked_and_archived_org_repos_never_auto_connect_or_share(
                 image_url: None,
                 you: false,
                 online: Some(true),
+                hosts: None,
             }],
             shares: vec![
                 SharedProject {
@@ -242,6 +243,7 @@ async fn boundary_org_and_project_org_link_stay_strictly_separated() {
                 image_url: None,
                 you: false,
                 online: Some(true),
+                hosts: None,
             }],
             shares: vec![SharedProject {
                 project: org_project_key("org-acme", "op-studio"),

@@ -582,6 +582,9 @@ pub(crate) fn authorize_bound_folder(
         || shares::shared_with(core, folder)
             .as_deref()
             .is_some_and(|shared| orgs_match(core, shared, ticket_org))
+        || shares::space_home_org(core, folder)
+            .as_deref()
+            .is_some_and(|space_org| orgs_match(core, space_org, ticket_org))
     {
         return Ok(folder.to_owned());
     }
@@ -1793,6 +1796,11 @@ pub(crate) fn resolve_bound_folder(
                     return authorize_bound_folder(core, &ticket.to_org, &folder, false);
                 }
             }
+            if let Some(folder) =
+                crate::server::peer_work::org_space_home_folder(core, &ticket.to_org)
+            {
+                return authorize_bound_folder(core, &ticket.to_org, &folder, true);
+            }
             Err("no local project is bound to this repository hash".into())
         }
         ProjectBinding::ProjectUid(uid) => {
@@ -1807,7 +1815,7 @@ pub(crate) fn resolve_bound_folder(
                 }
             }
             for known in core.workspaces().projects() {
-                if core.hosts().copies.home_of(core, &known).is_some() {
+                if core.hosts().copies.home_of(core, &known).is_some() || known.space_home {
                     continue;
                 }
                 let matches_org_project = known
@@ -1821,6 +1829,11 @@ pub(crate) fn resolve_bound_folder(
                 }
                 let folder = known.path.to_string_lossy().into_owned();
                 return authorize_bound_folder(core, &ticket.to_org, &folder, false);
+            }
+            if let Some(folder) =
+                crate::server::peer_work::org_space_home_folder(core, &ticket.to_org)
+            {
+                return authorize_bound_folder(core, &ticket.to_org, &folder, true);
             }
             Err("no local project is bound to this project UID".into())
         }
@@ -3946,6 +3959,7 @@ mod tests {
                         image_url: None,
                         you: true,
                         online: Some(true),
+                        hosts: None,
                     },
                     ShareMember {
                         id: "member-kishore".into(),
@@ -3953,6 +3967,7 @@ mod tests {
                         image_url: None,
                         you: false,
                         online: Some(true),
+                        hosts: None,
                     },
                 ],
                 shares: vec![],

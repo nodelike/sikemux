@@ -208,6 +208,7 @@ mod tests {
                     image_url: None,
                     you: true,
                     online: Some(true),
+                    hosts: None,
                 }],
                 shares: vec![SharedProject {
                     project: key,

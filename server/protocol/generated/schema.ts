@@ -6410,6 +6410,12 @@ export const schema = {
             "Whether this member currently has a live host connected.",
           type: "boolean",
         },
+        hosts: {
+          description:
+            "Reachable org host device keys belonging to this member, so teammates can reach them via A2A even without a mutually shared repository.",
+          type: "array",
+          items: { $ref: "#/$defs/DeviceKey" },
+        },
       },
       required: ["id", "name", "imageUrl", "you"],
       additionalProperties: false,

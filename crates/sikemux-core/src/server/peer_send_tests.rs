@@ -739,6 +739,7 @@ async fn agent_teammate_status_modes_and_untrusted_fanout_guards() {
                     image_url: None,
                     you: false,
                     online: Some(true),
+                    hosts: None,
                 }],
                 shares: vec![SharedProject {
                     project: shares::org_space_key("org-1"),
@@ -1214,6 +1215,7 @@ async fn folderless_org_space_unblocks_discovery_and_org_routes_without_leaking_
                         image_url: None,
                         you: true,
                         online: Some(true),
+                        hosts: None,
                     },
                     ShareMember {
                         id: "mem-dushyant".into(),
@@ -1221,6 +1223,7 @@ async fn folderless_org_space_unblocks_discovery_and_org_routes_without_leaking_
                         image_url: None,
                         you: false,
                         online: Some(true),
+                        hosts: None,
                     },
                 ],
                 shares: vec![SharedProject {
@@ -1914,6 +1917,7 @@ async fn agent_teammate_work_request_wires_cleans_and_scans_files() {
                     image_url: None,
                     you: false,
                     online: Some(true),
+                    hosts: None,
                 }],
                 shares: vec![SharedProject {
                     project: shares::org_space_key("org-1"),

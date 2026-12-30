@@ -3228,6 +3228,9 @@ pub struct ShareMember {
     /// Whether this member currently has a live host connected.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub online: Option<bool>,
+    /// Reachable org host device keys belonging to this member, so teammates can reach them via A2A even without a mutually shared repository.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hosts: Option<Vec<DeviceKey>>,
 }
 
 /// Moves the account's registration of `project` with the org to `host`, the project's home. Refused when the account no longer shares `project` with the org, so a move never brings back a share the person ended.
