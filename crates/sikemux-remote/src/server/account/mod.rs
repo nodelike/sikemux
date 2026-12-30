@@ -822,6 +822,37 @@ pub async fn sign_in_on(
     Ok(SignInPage { url })
 }
 
+/// Refreshes `GET /v1/auth/config` for an already-signed-in non-Cloud server when its persisted
+/// `ServerEntry` is missing a valid `joinPublicKey`/`joinKeyId`, so existing self-hosted installs
+/// acquire the server's peer/join signing key automatically on startup or reconnect.
+pub async fn refresh_missing_join_keys_on(core: &Core, server: &ServerContext) {
+    if server.is_cloud() || server.join_signing_key().is_some() {
+        return;
+    }
+    let api_base = server.api_origin();
+    let ca_path = server.extra_ca_certs();
+    match crate::accounts::auth_config::fetch_auth_config_for(
+        &api_base,
+        ca_path.as_deref().map(Path::new),
+    )
+    .await
+    {
+        Ok(config) => {
+            server.update_from_auth_config(&config);
+            let _ = core.servers().persist();
+            if server.is_primary() {
+                server_config::record_discovery(core, &config).await;
+            }
+        }
+        Err(error) => {
+            eprintln!(
+                "sikemux core: could not refresh auth config for {}: {error}",
+                server.server_id
+            );
+        }
+    }
+}
+
 /// Runs `signing` as the sign-in under way on `server`, in place of any other, until it ends, is
 /// cancelled or runs out of time.
 fn take_off_on(

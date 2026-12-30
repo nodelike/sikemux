@@ -12,6 +12,7 @@ import {
   APP_ORIGIN,
   body,
   joinKeyFile,
+  joinSigner,
   testApp,
   unreachableDatabase,
 } from "./support.ts";
@@ -49,6 +50,8 @@ describe("GET /v1/auth/config", () => {
         macAuthorizeUrl: "https://clerk.sikemux.com/oauth/authorize",
         scopes: ["profile", "email"],
       },
+      joinPublicKey: joinSigner.publicKey,
+      joinKeyId: joinSigner.keyId,
       network,
       push: {
         mode: "cloud",
@@ -179,6 +182,8 @@ describe("GET /v1/auth/config", () => {
     expect(parsed.provider).toBe("oidc");
     expect(parsed.authMode).toBe("oidc");
     expect(parsed.serverName).toBe("Acme Corp");
+    expect(parsed.joinPublicKey).toBe(joinSigner.publicKey);
+    expect(parsed.joinKeyId).toBe(joinSigner.keyId);
     expect(parsed.network).toEqual(network);
     expect(parsed.push).toEqual({ mode: "none", relayAllowed: false });
   });

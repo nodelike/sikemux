@@ -603,8 +603,11 @@ pub struct Inner {
     pub relink_failures: HashMap<String, (u32, u64)>,
     /// When the person was last asked about each host, by its key.
     pub asked_about: HashMap<String, u64>,
-    #[cfg(any(test, feature = "testing"))]
+    /// Per-server trusted join/peer ticket signing keys for non-Cloud servers.
+    /// Ignored for Cloud servers, which remain pinned to `TrustedKeys::for_this_build()`.
     pub join_keys: Option<TrustedKeys>,
+    #[cfg(any(test, feature = "testing"))]
+    pub test_join_keys: Option<TrustedKeys>,
     /// What a test's stand-in for the core's own window answers, so none opens.
     #[cfg(any(test, feature = "testing"))]
     pub window_answer: Option<bool>,
@@ -641,8 +644,9 @@ impl Default for Inner {
             held: None,
             relink_failures: HashMap::new(),
             asked_about: HashMap::new(),
-            #[cfg(any(test, feature = "testing"))]
             join_keys: None,
+            #[cfg(any(test, feature = "testing"))]
+            test_join_keys: None,
             #[cfg(any(test, feature = "testing"))]
             window_answer: None,
         }
@@ -1240,11 +1244,21 @@ impl Remote {
         self.inner.locked().window_answer = Some(yes);
     }
 
+    /// Sets per-server trusted join/peer ticket signing keys for non-Cloud servers.
+    /// Cloud servers stay strictly pinned to compile-time `TrustedKeys::for_this_build()`.
+    pub fn set_join_keys(&self, keys: Option<TrustedKeys>) {
+        let mut inner = self.inner.locked();
+        if inner.server_id.is_cloud() {
+            return;
+        }
+        inner.join_keys = keys;
+    }
+
     #[cfg(any(test, feature = "testing"))]
     pub fn trust_join_key(&self, id: &str, key: [u8; 32]) {
         let mut keys = TrustedKeys::default();
         keys.insert(id, key);
-        self.inner.locked().join_keys = Some(keys);
+        self.inner.locked().test_join_keys = Some(keys);
     }
 
     pub fn forget_pending(&self, id: &str) {

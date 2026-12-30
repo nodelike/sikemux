@@ -151,9 +151,15 @@ pub fn announce(core: &Core) -> RemoteStatus {
 
 impl Remote {
     pub fn join_keys(&self) -> TrustedKeys {
+        let inner = self.inner.locked();
         #[cfg(any(test, feature = "testing"))]
-        if let Some(keys) = self.inner.locked().join_keys.clone() {
+        if let Some(keys) = inner.test_join_keys.clone() {
             return keys;
+        }
+        if !inner.server_id.is_cloud() {
+            if let Some(keys) = inner.join_keys.clone() {
+                return keys;
+            }
         }
         TrustedKeys::for_this_build()
     }

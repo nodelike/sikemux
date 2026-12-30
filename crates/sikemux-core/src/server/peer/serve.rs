@@ -50,7 +50,15 @@ pub(crate) async fn serve(
                 let mut said = frames::<PeerSay>(reader);
                 answer(&core, &server, &from, ticket, &mut said, &mut writer).await
             }
-            Err(refusal) => Some(refused(refusal.reason())),
+            Err(refusal) => {
+                eprintln!(
+                    "sikemux core: refused peer v1 ticket on {} from {from} (key_id={}): {}",
+                    server.server_id,
+                    ticket.key_id,
+                    refusal.reason()
+                );
+                Some(refused(refusal.reason()))
+            }
         },
         Ok(PeerSay::TicketV2 { mut ticket }) => {
             let min_epoch = core
@@ -64,13 +72,25 @@ pub(crate) async fn serve(
                     if let Err(reason) =
                         super::super::peer_a2a::verify_same_org_ticket(&core, &ticket)
                     {
+                        eprintln!(
+                            "sikemux core: refused peer v2 ticket on {} from {from}: {reason}",
+                            server.server_id
+                        );
                         Some(refused(reason))
                     } else {
                         let mut said = frames::<PeerSay>(reader);
                         answer_v2(&core, &server, &from, ticket, &mut said, &mut writer).await
                     }
                 }
-                Err(refusal) => Some(refused(refusal.reason())),
+                Err(refusal) => {
+                    eprintln!(
+                        "sikemux core: refused peer v2 ticket on {} from {from} (key_id={}): {}",
+                        server.server_id,
+                        ticket.key_id,
+                        refusal.reason()
+                    );
+                    Some(refused(refusal.reason()))
+                }
             }
         }
         _ => Some(refused("a session opens with a ticket")),
@@ -256,6 +276,10 @@ async fn answer_v2(
                             if let Err(reason) =
                                 super::super::peer_a2a::verify_same_org_ticket(core, &next)
                             {
+                                eprintln!(
+                                    "sikemux core: refused renewed peer v2 ticket on {} from {from}: {reason}",
+                                    server.server_id
+                                );
                                 return Some(refused(reason));
                             }
                             let same = next.scope_id() == ticket.scope_id()
@@ -269,7 +293,15 @@ async fn answer_v2(
                                 return Some(refused("a v2 session keeps one scope and one person"));
                             }
                         }
-                        Err(refusal) => return Some(refused(refusal.reason())),
+                        Err(refusal) => {
+                            eprintln!(
+                                "sikemux core: refused renewed peer v2 ticket on {} from {from} (key_id={}): {}",
+                                server.server_id,
+                                next.key_id,
+                                refusal.reason()
+                            );
+                            return Some(refused(refusal.reason()));
+                        }
                     }
                 }
                 PeerSay::AgentMessage { id, mut message } => {

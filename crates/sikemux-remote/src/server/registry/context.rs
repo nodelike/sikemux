@@ -40,6 +40,10 @@ pub struct ServerEntry {
     pub policy_public_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_key_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_domains: Vec<String>,
 }
@@ -65,6 +69,8 @@ impl ServerEntry {
             primary: true,
             policy_public_key: None,
             policy_key_id: None,
+            join_public_key: None,
+            join_key_id: None,
             allowed_domains: Vec::new(),
         }
     }
@@ -100,6 +106,8 @@ impl ServerEntry {
             primary,
             policy_public_key: None,
             policy_key_id: None,
+            join_public_key: None,
+            join_key_id: None,
             allowed_domains: Vec::new(),
         };
         if let Some(config) = config {
@@ -122,6 +130,10 @@ impl ServerEntry {
         if let Some(key) = config.policy_public_key() {
             self.policy_public_key = Some(key.to_owned());
             self.policy_key_id = config.policy_key_id().map(str::to_owned);
+        }
+        if config.join_public_key().is_some() || config.join_key_id().is_some() {
+            self.join_public_key = config.join_public_key().map(str::to_owned);
+            self.join_key_id = config.join_key_id().map(str::to_owned);
         }
         if !config.allowed_domains().is_empty() {
             self.allowed_domains = config.allowed_domains().to_vec();
@@ -184,7 +196,7 @@ impl ServerContext {
         let remote_path = root_dir.as_ref().map(|root| root.join("remote.json"));
         let remote = remote::Remote::new_for_server(server_id.clone());
         remote.set_accounts_api(&entry.api_origin);
-        Self {
+        let ctx = Self {
             server_id,
             entry: Mutex::new(entry),
             reach: Mutex::new((ServerReach::SignedOut, None)),
@@ -194,7 +206,9 @@ impl ServerContext {
             remote,
             account: account::Account::default(),
             shares: share::Shares::default(),
-        }
+        };
+        ctx.sync_join_keys();
+        ctx
     }
 
     pub fn is_cloud(&self) -> bool {
@@ -245,6 +259,59 @@ impl ServerContext {
             .map(|key| (entry.policy_key_id.clone(), key))
     }
 
+    /// Returns validated `(join_key_id, key_bytes)` for a non-Cloud server, or `None` if Cloud,
+    /// missing, or malformed.
+    pub fn join_signing_key(&self) -> Option<(String, [u8; 32])> {
+        let entry = self.entry.locked();
+        if self.server_id.is_cloud()
+            || ServerId::from_origin(&entry.api_origin).is_ok_and(|id| id.is_cloud())
+        {
+            return None;
+        }
+        parse_valid_join_key(
+            entry.join_key_id.as_deref(),
+            entry.join_public_key.as_deref(),
+        )
+    }
+
+    /// Syncs non-Cloud `joinPublicKey`/`joinKeyId` from `ServerEntry` into `self.remote`.
+    /// Cloud servers stay strictly pinned to compile-time `TrustedKeys::for_this_build()`.
+    /// Malformed non-Cloud key metadata fails closed with an empty `TrustedKeys`.
+    pub fn sync_join_keys(&self) {
+        let (api_origin, key_id, public_key) = {
+            let entry = self.entry.locked();
+            (
+                entry.api_origin.clone(),
+                entry.join_key_id.clone(),
+                entry.join_public_key.clone(),
+            )
+        };
+        if self.server_id.is_cloud()
+            || ServerId::from_origin(&api_origin).is_ok_and(|id| id.is_cloud())
+        {
+            return;
+        }
+        if key_id.is_none() && public_key.is_none() {
+            self.remote.set_join_keys(None);
+            return;
+        }
+        match parse_valid_join_key(key_id.as_deref(), public_key.as_deref()) {
+            Some((id, bytes)) => {
+                let mut keys = sikemux_corekit::join::TrustedKeys::default();
+                keys.insert(&id, bytes);
+                self.remote.set_join_keys(Some(keys));
+            }
+            None => {
+                eprintln!(
+                    "sikemux core: ignoring malformed joinPublicKey/joinKeyId for {}; failing closed",
+                    self.server_id
+                );
+                self.remote
+                    .set_join_keys(Some(sikemux_corekit::join::TrustedKeys::default()));
+            }
+        }
+    }
+
     pub fn is_primary(&self) -> bool {
         self.entry.locked().primary
     }
@@ -259,10 +326,12 @@ impl ServerContext {
         let api_origin = entry.api_origin.clone();
         drop(entry);
         self.remote.set_accounts_api(&api_origin);
+        self.sync_join_keys();
     }
 
     pub fn update_from_auth_config(&self, config: &AuthConfig) {
         self.entry.locked().apply_auth_config(config);
+        self.sync_join_keys();
     }
 
     /// Builds a rustls `ClientConfig` using the OS trust store plus this server's optional custom
@@ -446,4 +515,41 @@ impl ServerContext {
             server_reach,
         }
     }
+}
+
+fn parse_valid_join_key(
+    key_id: Option<&str>,
+    public_key: Option<&str>,
+) -> Option<(String, [u8; 32])> {
+    let id = key_id?.trim();
+    if id.is_empty() || id.len() > 64 || id.bytes().any(|b| b.is_ascii_control() || b == b'|') {
+        return None;
+    }
+    let raw = public_key?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let bytes = decode_ed25519_public_key(raw)?;
+    Some((id.to_owned(), bytes))
+}
+
+fn decode_ed25519_public_key(raw: &str) -> Option<[u8; 32]> {
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+    use base64::Engine as _;
+
+    if raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if let Ok(decoded) = hex::decode(raw) {
+            if let Ok(arr) = decoded.try_into() {
+                return Some(arr);
+            }
+        }
+    }
+    for engine in [&STANDARD, &STANDARD_NO_PAD, &URL_SAFE, &URL_SAFE_NO_PAD] {
+        if let Ok(decoded) = engine.decode(raw) {
+            if let Ok(arr) = decoded.try_into() {
+                return Some(arr);
+            }
+        }
+    }
+    None
 }

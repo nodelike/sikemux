@@ -394,4 +394,47 @@ describe("what each device may read from the log", () => {
     expect(rest).toHaveLength(4);
     expect(rest.every((event) => event.id > cursor)).toBe(true);
   });
+
+  it("delivers dead_drop.ready only to the host matching subject", async () => {
+    const hostA = await registered(app, "user_a", "host");
+    const hostB = await registered(app, "user_a", "host");
+    const phone = await registered(app, "user_a", "client", {
+      sessionId: "sess_dead_drop_phone",
+    });
+    const before = await latestEventId(database.db, "user_a");
+
+    await database.db.transaction().execute(async (trx) => {
+      await appendEvent(trx, {
+        userId: "user_a",
+        type: "dead_drop.ready",
+        subject: hostA.key,
+      });
+    });
+
+    const visibleToTarget = await backlog(database.db, {
+      userId: "user_a",
+      role: "host",
+      key: hostA.key,
+      after: before,
+      limit: 200,
+    });
+    const visibleToOtherHost = await backlog(database.db, {
+      userId: "user_a",
+      role: "host",
+      key: hostB.key,
+      after: before,
+      limit: 200,
+    });
+    const visibleToPhone = await backlog(database.db, {
+      userId: "user_a",
+      role: "client",
+      key: phone.key,
+      after: before,
+      limit: 200,
+    });
+
+    expect(seen(visibleToTarget)).toEqual([`dead_drop.ready ${hostA.key}`]);
+    expect(seen(visibleToOtherHost)).toEqual([]);
+    expect(seen(visibleToPhone)).toEqual([]);
+  });
 });

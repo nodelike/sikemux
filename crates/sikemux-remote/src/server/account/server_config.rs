@@ -29,6 +29,10 @@ pub struct StoredServerConfig {
     pub policy_public_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_key_id: Option<String>,
 }
 
 fn path_in(dir: &Path) -> PathBuf {
@@ -104,6 +108,10 @@ pub async fn record_discovery(core: &Core, config: &AuthConfig) {
     if let Some(key) = config.policy_public_key() {
         stored.policy_public_key = Some(key.to_owned());
         stored.policy_key_id = config.policy_key_id().map(str::to_owned);
+    }
+    if config.join_public_key().is_some() || config.join_key_id().is_some() {
+        stored.join_public_key = config.join_public_key().map(str::to_owned);
+        stored.join_key_id = config.join_key_id().map(str::to_owned);
     }
     if let Err(error) = save(&dir, &stored).await {
         eprintln!("sikemux core: could not save discovered auth config: {error}");

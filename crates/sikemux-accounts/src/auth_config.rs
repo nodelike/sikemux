@@ -136,6 +136,10 @@ struct AuthConfigWire {
     policy_public_key: Option<String>,
     #[serde(default)]
     policy_key_id: Option<String>,
+    #[serde(default)]
+    join_public_key: Option<String>,
+    #[serde(default)]
+    join_key_id: Option<String>,
     #[serde(flatten)]
     meta: AuthConfigMeta,
 }
@@ -164,6 +168,14 @@ pub enum AuthConfig {
             skip_serializing_if = "Option::is_none"
         )]
         policy_key_id: Option<String>,
+        #[serde(
+            default,
+            rename = "joinPublicKey",
+            skip_serializing_if = "Option::is_none"
+        )]
+        join_public_key: Option<String>,
+        #[serde(default, rename = "joinKeyId", skip_serializing_if = "Option::is_none")]
+        join_key_id: Option<String>,
         #[serde(flatten)]
         meta: AuthConfigMeta,
     },
@@ -185,6 +197,14 @@ pub enum AuthConfig {
             skip_serializing_if = "Option::is_none"
         )]
         policy_key_id: Option<String>,
+        #[serde(
+            default,
+            rename = "joinPublicKey",
+            skip_serializing_if = "Option::is_none"
+        )]
+        join_public_key: Option<String>,
+        #[serde(default, rename = "joinKeyId", skip_serializing_if = "Option::is_none")]
+        join_key_id: Option<String>,
         #[serde(flatten)]
         meta: AuthConfigMeta,
     },
@@ -205,6 +225,8 @@ impl<'de> Deserialize<'de> for AuthConfig {
                 clerk: wire.clerk.unwrap_or_default(),
                 policy_public_key: wire.policy_public_key,
                 policy_key_id: wire.policy_key_id,
+                join_public_key: wire.join_public_key,
+                join_key_id: wire.join_key_id,
                 meta: wire.meta,
             }),
             Some("oidc") => {
@@ -217,6 +239,8 @@ impl<'de> Deserialize<'de> for AuthConfig {
                     oidc,
                     policy_public_key: wire.policy_public_key,
                     policy_key_id: wire.policy_key_id,
+                    join_public_key: wire.join_public_key,
+                    join_key_id: wire.join_key_id,
                     meta: wire.meta,
                 })
             }
@@ -321,6 +345,29 @@ impl AuthConfig {
     pub fn policy_key_id(&self) -> Option<&str> {
         match self {
             Self::Clerk { policy_key_id, .. } | Self::Oidc { policy_key_id, .. } => policy_key_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty()),
+        }
+    }
+
+    pub fn join_public_key(&self) -> Option<&str> {
+        match self {
+            Self::Clerk {
+                join_public_key, ..
+            }
+            | Self::Oidc {
+                join_public_key, ..
+            } => join_public_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty()),
+        }
+    }
+
+    pub fn join_key_id(&self) -> Option<&str> {
+        match self {
+            Self::Clerk { join_key_id, .. } | Self::Oidc { join_key_id, .. } => join_key_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|v| !v.is_empty()),
@@ -623,5 +670,40 @@ mod tests {
         );
         assert!(device_pending_approval_reason(401, body).is_none());
         assert!(device_pending_approval_reason(403, r#"{"error":{"code":"forbidden"}}"#).is_none());
+    }
+
+    #[test]
+    fn parses_join_public_key_and_key_id_on_clerk_and_oidc() {
+        let pub_hex = "ab".repeat(32);
+        let oidc_json = format!(
+            r#"{{
+                "provider": "oidc",
+                "apiOrigin": "https://sikemux.swishx.example",
+                "appOrigin": "https://sikemux.swishx.example",
+                "joinPublicKey": "{pub_hex}",
+                "joinKeyId": "swishx-1",
+                "oidc": {{
+                    "providerKind": "microsoft",
+                    "label": "Entra ID",
+                    "authorizeUrl": "https://sikemux.swishx.example/v1/auth/oidc/start"
+                }}
+            }}"#
+        );
+        let oidc: AuthConfig = serde_json::from_str(&oidc_json).expect("oidc config");
+        assert_eq!(oidc.join_public_key(), Some(pub_hex.as_str()));
+        assert_eq!(oidc.join_key_id(), Some("swishx-1"));
+
+        let clerk_json = format!(
+            r#"{{
+                "provider": "clerk",
+                "apiOrigin": "https://api.sikemux.com",
+                "appOrigin": "https://app.sikemux.com",
+                "joinPublicKey": "  {pub_hex}  ",
+                "joinKeyId": "  prod-1  "
+            }}"#
+        );
+        let clerk: AuthConfig = serde_json::from_str(&clerk_json).expect("clerk config");
+        assert_eq!(clerk.join_public_key(), Some(pub_hex.as_str()));
+        assert_eq!(clerk.join_key_id(), Some("prod-1"));
     }
 }

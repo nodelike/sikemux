@@ -369,6 +369,19 @@ export const schema = {
         },
         clerk: { $ref: "#/$defs/ClerkAuthConfig" },
         oidc: { $ref: "#/$defs/OidcAuthConfig" },
+        joinPublicKey: {
+          description:
+            "Ed25519 public key (64-char lowercase hex) that signs join and peer tickets for this server.",
+          type: "string",
+          pattern: "^[0-9a-f]{64}$",
+        },
+        joinKeyId: {
+          description:
+            "Identifier of the Ed25519 join/peer ticket signing key.",
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+        },
         network: { $ref: "#/$defs/Network" },
         push: { $ref: "#/$defs/PushConfig" },
         features: {

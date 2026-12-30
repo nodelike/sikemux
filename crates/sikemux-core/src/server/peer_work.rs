@@ -151,6 +151,20 @@ struct SendWorkRequestParams {
     files: Vec<String>,
 }
 
+fn org_sender_identity(core: &Core, org: &str) -> (Option<String>, String) {
+    match core.servers().for_org_str(org) {
+        Some((server, _)) => (
+            server.remote.core_id(),
+            server
+                .account
+                .shown()
+                .and_then(|a| a.name)
+                .unwrap_or_default(),
+        ),
+        None => (None, String::new()),
+    }
+}
+
 async fn send_work_request_inner(
     core: &Arc<Core>,
     params: SendWorkRequestParams,
@@ -160,10 +174,9 @@ async fn send_work_request_inner(
     let details = clean_details(&params.details)?;
     let files = clean_files(params.files)?;
     let (teammate, hosts) = require_connected_teammate(core, &params.org, &params.member)?;
-    let sender_host = core
-        .remote()
-        .core_id()
-        .ok_or_else(|| CoreError::from("This host's peer identity is not ready yet"))?;
+    let (sender_host, from_member_name) = org_sender_identity(core, &params.org);
+    let sender_host =
+        sender_host.ok_or_else(|| CoreError::from("This host's peer identity is not ready yet"))?;
 
     let project_folder = params
         .project
@@ -220,11 +233,7 @@ async fn send_work_request_inner(
         from_org: params.org.clone(),
         from_org_slug: None,
         from_member: String::new(),
-        from_member_name: core
-            .account()
-            .shown()
-            .and_then(|a| a.name)
-            .unwrap_or_default(),
+        from_member_name,
         from_agent: from_agent_name.clone().unwrap_or_default(),
         from_agent_cli: None,
         to_agent: None,
@@ -366,14 +375,12 @@ pub(crate) async fn send_work_status(
     core: &Arc<Core>,
     outbound: WorkStatusOutbound,
 ) -> SendOutcome {
-    let sender_host = core.remote().core_id().unwrap_or_default();
+    let (sender_host, member_name) = org_sender_identity(core, &outbound.org);
+    let sender_host = sender_host.unwrap_or_default();
     let now = epoch_ms();
     let message = build_work_status_message(
         &outbound.org,
-        core.account()
-            .shown()
-            .and_then(|a| a.name)
-            .unwrap_or_default(),
+        member_name,
         sender_host.clone(),
         &outbound.request_id,
         outbound.title,
@@ -1070,39 +1077,46 @@ pub(crate) fn on_task_done(core: &Core, project: &str, task_id: u64, result: Opt
             .await;
         });
     } else {
-        let now = epoch_ms();
-        let status = WorkRequestStatus::Done {
-            task_id: Some(done_task_id),
-        };
-        let message = build_work_status_message(
-            &tracked.org,
-            core.account()
-                .shown()
-                .and_then(|a| a.name)
-                .unwrap_or_default(),
-            core.remote().core_id().unwrap_or_default(),
-            &tracked.request_id,
-            tracked.title,
-            status,
-            note,
-            String::new(),
-            now,
-        );
-        core.peer().outbox.enqueue(OutboxEntry {
-            id: message.message_id.clone(),
-            org: tracked.org,
-            member: tracked.member,
-            hosts: if tracked.sender_host.is_empty() {
-                Vec::new()
-            } else {
-                vec![tracked.sender_host]
-            },
-            created_at: now,
-            payload: QueuedKind::AgentMessage {
-                message: Box::new(message),
-            },
-        });
+        enqueue_task_done_fallback(core, tracked, done_task_id, note);
     }
+}
+
+pub(crate) fn enqueue_task_done_fallback(
+    core: &Core,
+    tracked: ActiveWorkRequest,
+    done_task_id: u64,
+    note: Option<String>,
+) {
+    let now = epoch_ms();
+    let status = WorkRequestStatus::Done {
+        task_id: Some(done_task_id),
+    };
+    let (sender_host, member_name) = org_sender_identity(core, &tracked.org);
+    let message = build_work_status_message(
+        &tracked.org,
+        member_name,
+        sender_host.unwrap_or_default(),
+        &tracked.request_id,
+        tracked.title,
+        status,
+        note,
+        String::new(),
+        now,
+    );
+    core.peer().outbox.enqueue(OutboxEntry {
+        id: message.message_id.clone(),
+        org: tracked.org,
+        member: tracked.member,
+        hosts: if tracked.sender_host.is_empty() {
+            Vec::new()
+        } else {
+            vec![tracked.sender_host]
+        },
+        created_at: now,
+        payload: QueuedKind::AgentMessage {
+            message: Box::new(message),
+        },
+    });
 }
 
 pub(crate) async fn handle_a2a_work_status(

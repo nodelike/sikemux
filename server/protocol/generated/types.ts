@@ -205,6 +205,10 @@ export interface AuthConfig {
   allowedDomains?: string[];
   clerk?: ClerkAuthConfig;
   oidc?: OidcAuthConfig;
+  /** Ed25519 public key (64-char lowercase hex) that signs join and peer tickets for this server. */
+  joinPublicKey?: string;
+  /** Identifier of the Ed25519 join/peer ticket signing key. */
+  joinKeyId?: string;
   network?: Network;
   push?: PushConfig;
   /** Capabilities enabled on this server. */

@@ -286,6 +286,7 @@ impl live::Account for HostAccount {
             let reconciling = core.clone();
             let server = self.server.clone();
             sikemux_base::runtime::spawn_task(async move {
+                crate::server::account::refresh_missing_join_keys_on(&reconciling, &server).await;
                 let forgotten = crate::server::account::devices::forget_phones_off_account_on(
                     &reconciling,
                     &server,

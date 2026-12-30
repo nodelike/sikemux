@@ -2917,7 +2917,17 @@ pub(crate) async fn ingest_dead_drop_envelope(
             min_epoch,
             MAX_DEAD_DROP_TTL_SECS,
         )
-        .map_err(|refusal| format!("dead-drop ticket refused: {}", refusal.reason()))?;
+        .map_err(|refusal| {
+            eprintln!(
+                "sikemux core: refused dead-drop peer v2 ticket on {} for message {} from {} (key_id={}): {}",
+                server.server_id,
+                envelope.message_id,
+                envelope.from_host,
+                payload.ticket.key_id,
+                refusal.reason()
+            );
+            format!("dead-drop ticket refused: {}", refusal.reason())
+        })?;
     payload.ticket.to_org = server.canonical_org_id(&payload.ticket.to_org);
     payload.ticket.from_org = server.canonical_org_id(&payload.ticket.from_org);
     payload.message.from_org = payload.ticket.from_org.clone();
@@ -2970,6 +2980,47 @@ pub(crate) async fn pull_dead_drops_all(core: &Arc<Core>) {
     }
 }
 
+fn should_ack_dead_drop_result(result: &Result<PeerHear, String>) -> bool {
+    match result {
+        Ok(PeerHear::AgentMessageAck {
+            status,
+            retry_after_secs,
+            ..
+        }) => match status {
+            AgentDeliveryStatus::Delivered
+            | AgentDeliveryStatus::QueuedPullOnly
+            | AgentDeliveryStatus::Revoked
+            | AgentDeliveryStatus::Rejected => true,
+            AgentDeliveryStatus::CapReached => retry_after_secs.is_none(),
+            AgentDeliveryStatus::PendingTrust
+            | AgentDeliveryStatus::HostBusy
+            | AgentDeliveryStatus::RateLimited => false,
+        },
+        Ok(_) => false,
+        Err(reason) => {
+            // Only ack permanently terminal/corrupt envelopes; never delete on transient,
+            // missing-key, unknown_key, bad_signature, clock-skew, or upgrade errors.
+            reason == "dead-drop envelope expired"
+                || reason.starts_with("corrupt dead-drop plaintext payload:")
+                || reason == "dead-drop plaintext headers do not match envelope routing metadata"
+                || reason == "dead-drop envelope scopeId does not match signed ticket"
+                || reason == "dead-drop envelope metadata does not match decrypted payload"
+                || (reason.contains("exceeds the ") && reason.contains("byte limit"))
+                || matches!(
+                    reason.as_str(),
+                    "dead-drop ticket refused: expired"
+                        | "dead-drop ticket refused: revoked"
+                        | "dead-drop ticket refused: too_long"
+                        | "dead-drop ticket refused: unreadable"
+                        | "dead-drop ticket refused: wrong_host"
+                        | "dead-drop ticket refused: wrong_account"
+                        | "dead-drop ticket refused: wrong_phone"
+                        | "dead-drop ticket refused: look_only"
+                )
+        }
+    }
+}
+
 async fn pull_dead_drops_once(core: &Arc<Core>, server_id: &ServerId) {
     let Some(server) = core.servers().get(server_id) else {
         return;
@@ -2979,8 +3030,15 @@ async fn pull_dead_drops_once(core: &Arc<Core>, server_id: &ServerId) {
     }
     let mut seen: HashSet<String> = HashSet::new();
     for _ in 0..MAX_DEAD_DROP_PAGES {
-        let Ok(page) = a2a::list_dead_drops_on(&server, DEAD_DROP_PAGE_LIMIT, None).await else {
-            return;
+        let page = match a2a::list_dead_drops_on(&server, DEAD_DROP_PAGE_LIMIT, None).await {
+            Ok(page) => page,
+            Err(error) => {
+                eprintln!(
+                    "sikemux core: dead-drop list failed on {}: {error}",
+                    server.server_id
+                );
+                return;
+            }
         };
         if page.envelopes.is_empty() {
             return;
@@ -2992,26 +3050,38 @@ async fn pull_dead_drops_once(core: &Arc<Core>, server_id: &ServerId) {
             }
             new_on_page += 1;
             let result = ingest_dead_drop_envelope(core, &server, &envelope, epoch_ms()).await;
-            let should_ack = match result {
+            let should_ack = should_ack_dead_drop_result(&result);
+            match &result {
                 Ok(PeerHear::AgentMessageAck {
-                    status,
-                    retry_after_secs,
+                    status:
+                        status @ (AgentDeliveryStatus::Rejected
+                        | AgentDeliveryStatus::Revoked
+                        | AgentDeliveryStatus::CapReached),
+                    reason,
                     ..
-                }) => match status {
-                    AgentDeliveryStatus::Delivered
-                    | AgentDeliveryStatus::QueuedPullOnly
-                    | AgentDeliveryStatus::Revoked
-                    | AgentDeliveryStatus::Rejected => true,
-                    AgentDeliveryStatus::CapReached => retry_after_secs.is_none(),
-                    AgentDeliveryStatus::PendingTrust
-                    | AgentDeliveryStatus::HostBusy
-                    | AgentDeliveryStatus::RateLimited => false,
-                },
-                Ok(_) => false,
-                Err(reason) => !reason.contains("host key unavailable"),
-            };
+                }) => {
+                    eprintln!(
+                        "sikemux core: dead-drop message {} on {} was {status:?} (ack={should_ack}): {}",
+                        envelope.message_id,
+                        server.server_id,
+                        reason.as_deref().unwrap_or("no reason")
+                    );
+                }
+                Err(reason) => {
+                    eprintln!(
+                        "sikemux core: dead-drop ingest failed for message {} on {} (ack={should_ack}): {reason}",
+                        envelope.message_id, server.server_id
+                    );
+                }
+                _ => {}
+            }
             if should_ack {
-                let _ = a2a::ack_dead_drop_on(&server, &envelope.message_id).await;
+                if let Err(error) = a2a::ack_dead_drop_on(&server, &envelope.message_id).await {
+                    eprintln!(
+                        "sikemux core: dead-drop ack failed for message {} on {}: {error}",
+                        envelope.message_id, server.server_id
+                    );
+                }
             }
         }
         if !page.has_more || new_on_page == 0 {
@@ -5686,5 +5756,241 @@ mod tests {
             !is_verified_same_org_a2a_consult(&core, &inactive_org_taint),
             "inactive/unpaid org must fail shares::active in verified same-org A2A check"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pull_dead_drops_once_preserves_unknown_key_and_bad_signature_envelopes() {
+        use sikemux_remote::server::registry::ServerEntry;
+        use std::sync::Mutex as StdMutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Direct unit coverage of ack classification.
+        assert!(!should_ack_dead_drop_result(&Err(
+            "dead-drop ticket refused: unknown_key".into()
+        )));
+        assert!(!should_ack_dead_drop_result(&Err(
+            "dead-drop ticket refused: bad_signature".into()
+        )));
+        assert!(!should_ack_dead_drop_result(&Err(
+            "host key unavailable for dead-drop decryption".into()
+        )));
+        assert!(!should_ack_dead_drop_result(&Err(
+            "dead-drop ticket refused: not_yet_valid".into()
+        )));
+        assert!(should_ack_dead_drop_result(&Err(
+            "dead-drop envelope expired".into()
+        )));
+        assert!(should_ack_dead_drop_result(&Err(
+            "corrupt dead-drop plaintext payload: trailing characters".into()
+        )));
+        assert!(should_ack_dead_drop_result(&Ok(
+            PeerHear::AgentMessageAck {
+                id: 0,
+                message_id: "m1".into(),
+                status: AgentDeliveryStatus::Delivered,
+                reason: None,
+                retry_after_secs: None,
+            }
+        )));
+        assert!(should_ack_dead_drop_result(&Ok(
+            PeerHear::AgentMessageAck {
+                id: 0,
+                message_id: "m2".into(),
+                status: AgentDeliveryStatus::Rejected,
+                reason: Some("rejected".into()),
+                retry_after_secs: None,
+            }
+        )));
+        assert!(!should_ack_dead_drop_result(&Ok(
+            PeerHear::AgentMessageAck {
+                id: 0,
+                message_id: "m3".into(),
+                status: AgentDeliveryStatus::PendingTrust,
+                reason: None,
+                retry_after_secs: None,
+            }
+        )));
+
+        // End-to-end pull_dead_drops_once against a local mock accounts server:
+        // - msg_unknown_key: signed by an unknown key_id -> MUST NOT be acked/deleted
+        // - msg_bad_sig: trusted key_id but corrupt signature -> MUST NOT be acked/deleted
+        // - msg_expired: expired envelope -> MUST be acked/deleted
+        let sender_secret = SecretKey::from_bytes(&[51u8; 32]);
+        let recipient_secret = SecretKey::from_bytes(&[52u8; 32]);
+        let trusted_signer = SecretKey::from_bytes(&[53u8; 32]);
+        let untrusted_signer = SecretKey::from_bytes(&[54u8; 32]);
+        let from_host = sender_secret.public().to_string();
+        let to_host = recipient_secret.public().to_string();
+        let now_ms = epoch_ms();
+
+        let make_msg = |id: &str| PeerAgentMessage {
+            message_id: id.into(),
+            thread_id: format!("thr-{id}"),
+            kind: PeerAgentMessageKind::Chat,
+            reply_to: None,
+            from_org: "org-swishx".into(),
+            from_org_slug: None,
+            from_member: "usr_sender".into(),
+            from_member_name: "Sender".into(),
+            from_agent: "Chief".into(),
+            from_agent_cli: None,
+            to_agent: Some("Chief".into()),
+            project: ProjectBinding::ProjectUid("proj-1".into()),
+            project_name: Some("SwishX".into()),
+            body: "Dead-drop test body".into(),
+            work: None,
+            hop: 0,
+            turn: 1,
+            max_hops: None,
+            max_turns: None,
+            created_at_ms: now_ms,
+        };
+
+        let mut unknown_ticket = signed_v2_ticket(
+            &untrusted_signer,
+            "org-swishx",
+            "org-swishx",
+            Some("proj-1"),
+            "usr_sender",
+            &from_host,
+            &to_host,
+            0,
+        );
+        unknown_ticket.key_id = "untrusted-key-id".into();
+        let sig = untrusted_signer.sign(ticket_v2_message(&unknown_ticket).as_bytes());
+        unknown_ticket.signature = to_hex(&sig.to_bytes());
+        let env_unknown = seal_dead_drop(
+            &sender_secret,
+            &to_host,
+            &unknown_ticket,
+            &make_msg("msg-unknown-key"),
+            now_ms,
+            3600,
+        )
+        .unwrap();
+
+        let mut bad_sig_ticket = signed_v2_ticket(
+            &trusted_signer,
+            "org-swishx",
+            "org-swishx",
+            Some("proj-1"),
+            "usr_sender",
+            &from_host,
+            &to_host,
+            0,
+        );
+        bad_sig_ticket.key_id = "swishx-k1".into();
+        bad_sig_ticket.signature = "00".repeat(64);
+        let env_bad_sig = seal_dead_drop(
+            &sender_secret,
+            &to_host,
+            &bad_sig_ticket,
+            &make_msg("msg-bad-sig"),
+            now_ms,
+            3600,
+        )
+        .unwrap();
+
+        let mut expired_ticket = signed_v2_ticket(
+            &trusted_signer,
+            "org-swishx",
+            "org-swishx",
+            Some("proj-1"),
+            "usr_sender",
+            &from_host,
+            &to_host,
+            0,
+        );
+        expired_ticket.key_id = "swishx-k1".into();
+        let sig = trusted_signer.sign(ticket_v2_message(&expired_ticket).as_bytes());
+        expired_ticket.signature = to_hex(&sig.to_bytes());
+        let mut env_expired = seal_dead_drop(
+            &sender_secret,
+            &to_host,
+            &expired_ticket,
+            &make_msg("msg-expired"),
+            now_ms.saturating_sub(120_000),
+            60,
+        )
+        .unwrap();
+        env_expired.expires_at_ms = now_ms.saturating_sub(1_000);
+
+        let envelopes_json = serde_json::json!({
+            "envelopes": [env_unknown, env_bad_sig, env_expired],
+            "hasMore": false,
+        })
+        .to_string();
+        let acked_ids: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let acked_clone = acked_ids.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://127.0.0.1:{}", addr.port());
+
+        let mock_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let list_body = envelopes_json.clone();
+                let acked = acked_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = head.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let (status, body) = if method == "GET"
+                        && path.starts_with("/v1/account/dead-drops")
+                    {
+                        ("200 OK", list_body)
+                    } else if method == "DELETE" && path.starts_with("/v1/account/dead-drops/") {
+                        let id = path
+                            .trim_start_matches("/v1/account/dead-drops/")
+                            .to_owned();
+                        acked.lock().unwrap().push(id.clone());
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "acknowledged": true,
+                                "deleted": true,
+                                "messageId": id,
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        ("404 Not Found", "{}".to_owned())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
+        let mut ee_entry = ServerEntry::from_origin(&origin, None, None, false).unwrap();
+        ee_entry.join_key_id = Some("swishx-k1".into());
+        ee_entry.join_public_key = Some(to_hex(trusted_signer.public().as_bytes()));
+        let ee = core.servers().add_or_update(ee_entry, false).unwrap();
+        ee.remote
+            .stand_in(recipient_secret, Some("usr_recipient"), Vec::new());
+
+        pull_dead_drops_once(&core, &ee.server_id).await;
+
+        let acked = acked_ids.lock().unwrap().clone();
+        assert_eq!(
+            acked,
+            vec!["msg-expired".to_owned()],
+            "only expired envelope should be acked; unknown_key and bad_signature must NOT be deleted"
+        );
+        mock_server.abort();
     }
 }

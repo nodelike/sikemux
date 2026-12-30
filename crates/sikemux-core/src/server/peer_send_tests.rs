@@ -2059,3 +2059,576 @@ async fn agent_teammate_work_request_wires_cleans_and_scans_files() {
         "entries past MAX_WORK_FILES (16) must be dropped"
     );
 }
+
+async fn read_http_request(stream: &mut tokio::net::TcpStream) -> (String, String, String) {
+    use tokio::io::AsyncReadExt;
+
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).await.unwrap_or(0);
+        if n == 0 {
+            return (String::new(), String::new(), String::new());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let first_line = head.lines().next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_owned();
+    let path = parts.next().unwrap_or("").to_owned();
+    let content_len = head
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    while buf.len() < header_end + content_len {
+        let n = stream.read(&mut chunk).await.unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let body = String::from_utf8_lossy(&buf[header_end..header_end + content_len]).into_owned();
+    (method, path, body)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multi_server_sender_host_uses_org_owning_server_not_cloud() {
+    use crate::accounts::protocol::{OrgShareList, ShareMember, ShareRegistry, SharedProject};
+    use crate::server::remote_state::RemoteParts;
+    use sikemux_remote::server::registry::ServerEntry;
+    use sikemux_view::device::{AccountInfo, AccountOrg, OrgRole};
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
+
+    let cloud_secret = iroh::SecretKey::from_bytes(&[1u8; 32]);
+    let ee_secret = iroh::SecretKey::from_bytes(&[2u8; 32]);
+    let cloud_host_id = cloud_secret.public().to_string();
+    let ee_host_id = ee_secret.public().to_string();
+    assert_ne!(cloud_host_id, ee_host_id);
+
+    core.remote()
+        .stand_in(cloud_secret, Some("usr_cloud"), Vec::new());
+    core.account().stand_in(AccountInfo {
+        name: Some("Cloud Kishore".into()),
+        email: None,
+        picture_hash: None,
+        staff: false,
+        flags: Vec::new(),
+        features: None,
+        last_fold_id: None,
+        pending_approval: false,
+        pending_approval_reason: None,
+        orgs: Vec::new(),
+    });
+
+    let ee_entry =
+        ServerEntry::from_origin("https://sikemux.swishx.example", None, None, false).unwrap();
+    let ee = core.servers().add_or_update(ee_entry, false).unwrap();
+    ee.remote
+        .stand_in(ee_secret, Some("usr_swishx"), Vec::new());
+    let raw_org = "550e8400-e29b-41d4-a716-446655440000";
+    let canonical_org = ee.canonical_org_id(raw_org);
+    assert!(canonical_org.starts_with("srv_"));
+    ee.account.stand_in(AccountInfo {
+        name: Some("SwishX Kishore".into()),
+        email: None,
+        picture_hash: None,
+        staff: false,
+        flags: Vec::new(),
+        features: None,
+        last_fold_id: None,
+        pending_approval: false,
+        pending_approval_reason: None,
+        orgs: vec![AccountOrg {
+            id: canonical_org.clone(),
+            name: "SwishX".into(),
+            role: OrgRole::Owner,
+            active: true,
+            preview: false,
+            hidden: false,
+            logo: None,
+        }],
+    });
+
+    let ankit_host = iroh::SecretKey::from_bytes(&[9u8; 32]).public().to_string();
+    crate::server::peer::note_registry(
+        &core,
+        ShareRegistry {
+            orgs: vec![OrgShareList {
+                org: canonical_org.clone(),
+                members: vec![ShareMember {
+                    id: "mem_ankit".into(),
+                    name: "Ankit".into(),
+                    image_url: None,
+                    you: false,
+                    online: Some(true),
+                    hosts: Some(vec![ankit_host.clone()]),
+                }],
+                shares: vec![SharedProject {
+                    member: "mem_ankit".into(),
+                    host: ankit_host.clone(),
+                    project: crate::server::shares::org_space_key(&canonical_org),
+                }],
+                mine: Vec::new(),
+                allowed_repos: None,
+                pending_repo_requests: None,
+            }],
+        },
+    );
+
+    // 1. send_work_status queues with EE sender_host and EE display name (never Cloud's).
+    let _ = crate::server::peer_work::send_work_status(
+        &core,
+        crate::server::peer_work::WorkStatusOutbound {
+            org: canonical_org.clone(),
+            member: "mem_ankit".into(),
+            fallback_host: ankit_host.clone(),
+            request_id: "req-status-1".into(),
+            title: "Check SwishX status".into(),
+            status: sikemux_accounts::peer::WorkRequestStatus::Accepted { task_id: None },
+            note: Some("working".into()),
+            project_name: "SwishX".into(),
+            project: None,
+            caller_agent_id: None,
+        },
+    )
+    .await;
+
+    let status_outbox = core
+        .peer()
+        .outbox
+        .snapshot_for(Some(&canonical_org), Some("mem_ankit"));
+    let status_msg = status_outbox
+        .iter()
+        .find_map(|entry| match &entry.payload {
+            QueuedKind::AgentMessage { message }
+                if message
+                    .work
+                    .as_ref()
+                    .is_some_and(|w| w.request_id == "req-status-1") =>
+            {
+                Some(message.as_ref())
+            }
+            _ => None,
+        })
+        .expect("work_status should be queued in outbox");
+    assert_eq!(
+        status_msg
+            .work
+            .as_ref()
+            .and_then(|w| w.sender_host.as_deref()),
+        Some(ee_host_id.as_str()),
+        "work_status must use EE server core_id, not Cloud core.remote().core_id()"
+    );
+    assert_eq!(status_msg.from_member_name, "SwishX Kishore");
+
+    // 2. send_work_request_inner (via agent_teammate_tool) uses EE sender_host.
+    crate::server::workspace::set_spaces(
+        &core,
+        sikemux_calls::workspace::SpacesParams {
+            spaces: vec![sikemux_view::workspace::SpaceInfo {
+                id: "space-swishx".into(),
+                name: "SwishX".into(),
+                icon: "building".into(),
+                browser_profile: None,
+                org_id: Some(canonical_org.clone()),
+                chief: None,
+                overlap_spaces: Vec::new(),
+            }],
+        },
+    )
+    .unwrap();
+    let space_home = crate::server::chief::ensure_space_home(
+        &core,
+        sikemux_calls::chief::OpenSpaceChiefParams {
+            space: "space-swishx".into(),
+        },
+    )
+    .unwrap();
+    let folder = space_home.path;
+
+    let work_req = crate::cli::protocol::HarnessRequest {
+        id: "wr-ee-1".into(),
+        method: "agent.teammate".into(),
+        params: serde_json::json!({
+            "to": "Ankit",
+            "kind": "work_request",
+            "title": "Run SwishX check",
+            "text": "Verify self-hosted delivery",
+        }),
+        agent_id: Some("agent-caller".into()),
+        project: folder.clone(),
+    };
+    let res = crate::server::peer_work::agent_teammate_tool(&core, &work_req)
+        .await
+        .expect("work_request should queue cleanly");
+    let req_id = res["requestId"].as_str().unwrap().to_owned();
+    let outbox_after = core
+        .peer()
+        .outbox
+        .snapshot_for(Some(&canonical_org), Some("mem_ankit"));
+    let wr_msg = outbox_after
+        .iter()
+        .find_map(|entry| match &entry.payload {
+            QueuedKind::AgentMessage { message }
+                if message
+                    .work
+                    .as_ref()
+                    .is_some_and(|w| w.request_id == req_id) =>
+            {
+                Some(message.as_ref())
+            }
+            _ => None,
+        })
+        .expect("work_request should be in outbox");
+    assert_eq!(
+        wr_msg.work.as_ref().and_then(|w| w.sender_host.as_deref()),
+        Some(ee_host_id.as_str()),
+        "work_request must use EE server core_id, not Cloud"
+    );
+    assert_eq!(wr_msg.from_member_name, "SwishX Kishore");
+
+    // 3. on_task_done (both async path and synchronous fallback branch) uses EE sender_host.
+    let done_tracked = ActiveWorkRequest {
+        request_id: "req-done-1".into(),
+        org: canonical_org.clone(),
+        member: "mem_ankit".into(),
+        member_name: "Ankit".into(),
+        sender_host: ankit_host.clone(),
+        title: "Done task".into(),
+        bound_project: Some(folder.clone()),
+        bound_task_id: Some(77),
+        last_status_sent: None,
+        created_at: 1,
+    };
+    crate::server::peer_work::enqueue_task_done_fallback(
+        &core,
+        done_tracked,
+        77,
+        Some("finished".into()),
+    );
+    let done_outbox = core
+        .peer()
+        .outbox
+        .snapshot_for(Some(&canonical_org), Some("mem_ankit"));
+    let done_msg = done_outbox
+        .iter()
+        .find_map(|entry| match &entry.payload {
+            QueuedKind::AgentMessage { message }
+                if message
+                    .work
+                    .as_ref()
+                    .is_some_and(|w| w.request_id == "req-done-1") =>
+            {
+                Some(message.as_ref())
+            }
+            _ => None,
+        })
+        .expect("on_task_done fallback should queue work_status");
+    assert_eq!(
+        done_msg
+            .work
+            .as_ref()
+            .and_then(|w| w.sender_host.as_deref()),
+        Some(ee_host_id.as_str()),
+        "on_task_done must use EE server core_id, not Cloud"
+    );
+    assert_eq!(done_msg.from_member_name, "SwishX Kishore");
+
+    // 4. forward_ask_call uses EE sender_host.
+    let call_id = crate::server::person_calls::raise(
+        &core,
+        crate::server::person_calls::Raise {
+            project: folder,
+            asker: sikemux_view::calls::CallAsker {
+                agent_id: "agent-1".into(),
+                name: "Chief".into(),
+                cli: "claude".into(),
+                chief: true,
+            },
+            question: "Ship now?".into(),
+            context: None,
+            options: Vec::new(),
+            pick: None,
+            against: None,
+            evidence: Vec::new(),
+            action: None,
+            brief: None,
+            place: None,
+            key: None,
+            yes: None,
+        },
+    )
+    .expect("open ask should be raised");
+    let call =
+        crate::server::person_calls::open_call(&core, &call_id).expect("raised ask should be open");
+    let _ = forward_ask_for_agent(
+        &core,
+        call,
+        canonical_org.clone(),
+        "mem_ankit".into(),
+        None,
+        None,
+    )
+    .await
+    .expect("forward_ask should queue in outbox");
+    let ask_outbox = core
+        .peer()
+        .outbox
+        .snapshot_for(Some(&canonical_org), Some("mem_ankit"));
+    let forwarded = ask_outbox
+        .iter()
+        .find_map(|entry| match &entry.payload {
+            QueuedKind::ForwardAsk { ask } if ask.call.id == call_id => Some(ask.as_ref()),
+            _ => None,
+        })
+        .expect("forward_ask should be in outbox");
+    assert_eq!(
+        forwarded.sender_host, ee_host_id,
+        "forward_ask_call must use EE server core_id, not Cloud"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn send_a2a_message_surfaces_refusal_instead_of_masking_and_fans_out_dead_drops() {
+    use crate::server::remote_state::RemoteParts;
+    use sikemux_accounts::peer::{
+        ticket_v2_message, PeerAgentMessage, PeerAgentMessageKind, ProjectBinding,
+    };
+    use sikemux_remote::server::registry::ServerEntry;
+    use std::sync::Mutex as StdMutex;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    let sender_secret = iroh::SecretKey::from_bytes(&[10u8; 32]);
+    let sender_host = sender_secret.public().to_string();
+    let signer_secret = iroh::SecretKey::from_bytes(&[42u8; 32]);
+    let dead_drop_targets: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+
+    let targets_clone = dead_drop_targets.clone();
+    let sender_host_clone = sender_host.clone();
+    let mock_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let targets = targets_clone.clone();
+            let from_host = sender_host_clone.clone();
+            let signer = signer_secret.clone();
+            tokio::spawn(async move {
+                let (method, path, body) = read_http_request(&mut stream).await;
+                let (status, resp_body) =
+                    if method == "POST" && path == "/v1/account/peer-tickets/v2" {
+                        let req: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or_else(|_| serde_json::json!({}));
+                        let to = req["to"].as_str().unwrap_or("").to_owned();
+                        let from_org = req["fromOrg"].as_str().unwrap_or("org-swishx").to_owned();
+                        let now = i64::try_from(sikemux_process::clock::epoch_secs()).unwrap();
+                        let mut ticket = PeerTicketV2 {
+                            v: 2,
+                            key_id: "swishx-1".into(),
+                            from_org: from_org.clone(),
+                            to_org: from_org,
+                            project_scope: req["projectScope"].as_str().map(str::to_owned),
+                            member: "usr_kishore".into(),
+                            member_name: "Kishore".into(),
+                            from: from_host,
+                            to,
+                            caps: vec![CAP_A2A.into()],
+                            revocation_epoch: 0,
+                            issued_at: now - 5,
+                            expires_at: now + 300,
+                            signature: String::new(),
+                        };
+                        let sig = signer.sign(ticket_v2_message(&ticket).as_bytes());
+                        ticket.signature = hex::encode(sig.to_bytes());
+                        ("200 OK", serde_json::to_string(&ticket).unwrap())
+                    } else if method == "POST" && path == "/v1/account/dead-drops" {
+                        let req: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or_else(|_| serde_json::json!({}));
+                        if let Some(to_host) = req["envelope"]["toHost"].as_str() {
+                            targets.lock().unwrap().push(to_host.to_owned());
+                        }
+                        let msg_id = req["envelope"]["messageId"]
+                            .as_str()
+                            .unwrap_or("msg-1")
+                            .to_owned();
+                        (
+                            "201 Created",
+                            serde_json::json!({
+                                "queued": true,
+                                "duplicate": false,
+                                "messageId": msg_id,
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        ("404 Not Found", "{}".to_owned())
+                    };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
+    let ee_entry = ServerEntry::from_origin(&origin, None, None, false).unwrap();
+    let ee = core.servers().add_or_update(ee_entry, false).unwrap();
+    ee.remote
+        .stand_in(sender_secret, Some("usr_kishore"), Vec::new());
+    let canonical_org = ee.canonical_org_id("org-swishx");
+
+    let host_a = iroh::SecretKey::from_bytes(&[21u8; 32])
+        .public()
+        .to_string();
+    let host_b = iroh::SecretKey::from_bytes(&[22u8; 32])
+        .public()
+        .to_string();
+    let host_c = iroh::SecretKey::from_bytes(&[23u8; 32])
+        .public()
+        .to_string();
+
+    let make_msg = |id: &str| PeerAgentMessage {
+        message_id: id.into(),
+        thread_id: format!("thr-{id}"),
+        kind: PeerAgentMessageKind::Chat,
+        reply_to: None,
+        from_org: canonical_org.clone(),
+        from_org_slug: None,
+        from_member: "usr_kishore".into(),
+        from_member_name: "Kishore".into(),
+        from_agent: "Chief".into(),
+        from_agent_cli: None,
+        to_agent: Some("Chief".into()),
+        project: ProjectBinding::ProjectUid(crate::server::shares::org_space_key(&canonical_org)),
+        project_name: Some("SwishX".into()),
+        body: "Hello from Kishore".into(),
+        work: None,
+        hop: 0,
+        turn: 1,
+        max_hops: None,
+        max_turns: None,
+        created_at_ms: 1,
+    };
+
+    // Case 1: Host A unreachable + Host B explicitly Refused("unknown_key") -> MUST surface error,
+    // NEVER mask behind Host A being unreachable or fall back to dead-drop.
+    let target_refusal = A2ATarget {
+        org: canonical_org.clone(),
+        local_project_id: None,
+        member: "mem_ankit".into(),
+        hosts: vec![host_a.clone(), host_b.clone()],
+        server_id: Some(ee.server_id.clone()),
+    };
+    let host_b_match = host_b.clone();
+    let refusal_res = send_a2a_message_with(
+        &core,
+        &target_refusal,
+        make_msg("msg-refusal"),
+        None,
+        None,
+        true,
+        move |_server, _ticket, host, _frame| {
+            let is_b = host == host_b_match;
+            async move {
+                if is_b {
+                    V2SendOutcome::Refused("unknown_key".into())
+                } else {
+                    V2SendOutcome::Unreachable
+                }
+            }
+        },
+    )
+    .await;
+    assert_eq!(
+        refusal_res.unwrap_err(),
+        "unknown_key",
+        "explicit refusal from reachable host must not be masked by an offline sibling host"
+    );
+    assert!(
+        dead_drop_targets.lock().unwrap().is_empty(),
+        "must not fall back to dead-drop when a reachable host refused the ticket"
+    );
+
+    // Case 2: All 3 standing hosts genuinely offline -> fan out sealed dead-drop to ALL 3 hosts.
+    let target_offline = A2ATarget {
+        org: canonical_org.clone(),
+        local_project_id: None,
+        member: "mem_ankit".into(),
+        hosts: vec![host_a.clone(), host_b.clone(), host_c.clone()],
+        server_id: Some(ee.server_id.clone()),
+    };
+    let offline_res = send_a2a_message(
+        &core,
+        &target_offline,
+        make_msg("msg-fanout-3"),
+        None,
+        None,
+        true,
+    )
+    .await
+    .expect("dead-drop fanout should succeed");
+    assert_eq!(offline_res.delivery, A2ADeliveryMethod::DeadDrop);
+    {
+        let posted = dead_drop_targets.lock().unwrap();
+        assert_eq!(
+            posted.as_slice(),
+            &[host_a.clone(), host_b.clone(), host_c.clone()],
+            "dead-drop must be sealed and posted to every standing host"
+        );
+    }
+
+    // Case 3: More than 8 standing hosts caps dead-drop fan-out at 8.
+    dead_drop_targets.lock().unwrap().clear();
+    let ten_hosts: Vec<String> = (30u8..40u8)
+        .map(|seed| {
+            iroh::SecretKey::from_bytes(&[seed; 32])
+                .public()
+                .to_string()
+        })
+        .collect();
+    let target_capped = A2ATarget {
+        org: canonical_org.clone(),
+        local_project_id: None,
+        member: "mem_ankit".into(),
+        hosts: ten_hosts.clone(),
+        server_id: Some(ee.server_id.clone()),
+    };
+    let capped_res = send_a2a_message(
+        &core,
+        &target_capped,
+        make_msg("msg-fanout-10"),
+        None,
+        None,
+        true,
+    )
+    .await
+    .expect("capped dead-drop fanout should succeed");
+    assert_eq!(capped_res.delivery, A2ADeliveryMethod::DeadDrop);
+    assert_eq!(
+        dead_drop_targets.lock().unwrap().len(),
+        8,
+        "dead-drop fan-out must cap at 8 standing hosts"
+    );
+
+    mock_server.abort();
+}

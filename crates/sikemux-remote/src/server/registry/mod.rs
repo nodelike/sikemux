@@ -271,6 +271,10 @@ impl ServerRegistry {
                         current.policy_public_key = entry.policy_public_key;
                         current.policy_key_id = entry.policy_key_id;
                     }
+                    if entry.join_public_key.is_some() || entry.join_key_id.is_some() {
+                        current.join_public_key = entry.join_public_key;
+                        current.join_key_id = entry.join_key_id;
+                    }
                     if !entry.allowed_domains.is_empty() {
                         current.allowed_domains = entry.allowed_domains;
                     }

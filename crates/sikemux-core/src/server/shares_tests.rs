@@ -10,6 +10,18 @@ use sikemux_view::device::{AccountInfo, AccountOrg, OrgRole};
 use sikemux_view::org_catalog::{OrgProjectLink, OrgSyncState};
 use sikemux_view::workspace::{org_project_identity, ProjectInfo, SpaceInfo};
 
+#[test]
+fn org_space_key_strips_canonical_server_prefix() {
+    let raw_uuid = "550e8400-e29b-41d4-a716-446655440000";
+    let expected = key(&format!("org-space:{raw_uuid}"));
+    assert_eq!(org_space_key(raw_uuid), expected);
+    assert_eq!(
+        org_space_key(&format!("srv_2a722a2712da58dc/{raw_uuid}")),
+        expected
+    );
+    assert_eq!(org_space_key(&format!("cloud/{raw_uuid}")), expected);
+}
+
 fn make_org_link(org_id: &str, op_id: &str, state: OrgSyncState) -> OrgProjectLink {
     OrgProjectLink {
         org_id: org_id.into(),

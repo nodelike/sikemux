@@ -241,3 +241,188 @@ fn org_routing_never_leaks_across_servers_and_views_omit_pii() {
     let views_json = serde_json::to_string(&registry.views()).unwrap();
     assert!(!views_json.contains("email"));
 }
+
+#[test]
+fn non_cloud_server_trusts_join_public_key_while_cloud_stays_pinned() {
+    use sikemux_corekit::join::TrustedKeys;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let registry = ServerRegistry::new(Some(dir.path()), None);
+    let cloud = registry.primary();
+    assert!(cloud.is_cloud());
+
+    let custom_bytes = [0x42u8; 32];
+    let custom_hex = hex::encode(custom_bytes);
+    let spoofed_bytes = [0x99u8; 32];
+    let spoofed_hex = hex::encode(spoofed_bytes);
+
+    // Cloud MUST stay strictly pinned to TrustedKeys::for_this_build() even if /v1/auth/config,
+    // ServerEntry, or set_join_keys attempts to inject a dynamic key.
+    let cloud_cfg: AuthConfig = serde_json::from_value(serde_json::json!({
+        "provider": "clerk",
+        "apiOrigin": "https://api.sikemux.com",
+        "appOrigin": "https://app.sikemux.com",
+        "joinPublicKey": spoofed_hex,
+        "joinKeyId": "evil-cloud-key"
+    }))
+    .unwrap();
+    cloud.update_from_auth_config(&cloud_cfg);
+    let mut injected = TrustedKeys::default();
+    injected.insert("evil-cloud-key", spoofed_bytes);
+    cloud.remote.set_join_keys(Some(injected));
+
+    assert!(
+        cloud.join_signing_key().is_none(),
+        "Cloud must never expose a dynamic join_signing_key"
+    );
+    assert!(
+        cloud.remote.join_keys().get("evil-cloud-key").is_none(),
+        "Cloud must never trust a dynamically injected join key"
+    );
+    assert_eq!(
+        cloud.remote.join_keys().get("prod-1"),
+        TrustedKeys::for_this_build().get("prod-1"),
+        "Cloud must stay strictly pinned to compile-time TrustedKeys::for_this_build()"
+    );
+
+    // Non-Cloud server trusts its own validated 32-byte joinPublicKey + joinKeyId.
+    let ee_api = "https://sikemux.swishx.example";
+    let ee_cfg: AuthConfig = serde_json::from_value(serde_json::json!({
+        "provider": "oidc",
+        "apiOrigin": ee_api,
+        "appOrigin": ee_api,
+        "joinPublicKey": custom_hex,
+        "joinKeyId": "swishx-prod-1",
+        "oidc": {
+            "providerKind": "microsoft",
+            "label": "Entra ID",
+            "authorizeUrl": "https://sikemux.swishx.example/v1/auth/oidc/start"
+        }
+    }))
+    .unwrap();
+    let ee_entry = ServerEntry::from_origin(ee_api, None, Some(&ee_cfg), false).unwrap();
+    let ee = registry.add_or_update(ee_entry, false).unwrap();
+
+    assert_eq!(
+        ee.join_signing_key(),
+        Some(("swishx-prod-1".to_owned(), custom_bytes))
+    );
+    assert_eq!(
+        ee.remote.join_keys().get("swishx-prod-1"),
+        Some(&custom_bytes)
+    );
+    assert!(
+        ee.remote.join_keys().get("prod-1").is_none(),
+        "Non-Cloud server with its own join key should trust only its own key"
+    );
+
+    // Persisted registry.json restores non-Cloud join keys cleanly across restarts.
+    let reloaded = ServerRegistry::new(Some(dir.path()), None);
+    let reloaded_ee = reloaded.get(&ee.server_id).expect("EE server persisted");
+    assert_eq!(
+        reloaded_ee.remote.join_keys().get("swishx-prod-1"),
+        Some(&custom_bytes)
+    );
+
+    // Malformed non-Cloud joinPublicKey or empty joinKeyId MUST fail closed (empty TrustedKeys).
+    let bad_len_cfg: AuthConfig = serde_json::from_value(serde_json::json!({
+        "provider": "oidc",
+        "apiOrigin": ee_api,
+        "appOrigin": ee_api,
+        "joinPublicKey": "abcd1234",
+        "joinKeyId": "swishx-bad",
+        "oidc": {
+            "providerKind": "microsoft",
+            "label": "Entra ID",
+            "authorizeUrl": "https://sikemux.swishx.example/v1/auth/oidc/start"
+        }
+    }))
+    .unwrap();
+    ee.update_from_auth_config(&bad_len_cfg);
+    assert!(ee.join_signing_key().is_none());
+    assert!(ee.remote.join_keys().get("swishx-bad").is_none());
+    assert!(ee.remote.join_keys().get("swishx-prod-1").is_none());
+    assert!(ee.remote.join_keys().get("prod-1").is_none());
+
+    // Missing joinKeyId also fails closed.
+    let missing_id_cfg: AuthConfig = serde_json::from_value(serde_json::json!({
+        "provider": "oidc",
+        "apiOrigin": ee_api,
+        "appOrigin": ee_api,
+        "joinPublicKey": custom_hex,
+        "oidc": {
+            "providerKind": "microsoft",
+            "label": "Entra ID",
+            "authorizeUrl": "https://sikemux.swishx.example/v1/auth/oidc/start"
+        }
+    }))
+    .unwrap();
+    ee.update_from_auth_config(&missing_id_cfg);
+    assert!(ee.join_signing_key().is_none());
+    assert!(ee.remote.join_keys().get("prod-1").is_none());
+}
+
+#[tokio::test]
+async fn refresh_missing_join_keys_fetches_auth_config_for_existing_self_hosted_server() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let key_bytes = [0x7au8; 32];
+    let key_hex = hex::encode(key_bytes);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+    let origin_resp = origin.clone();
+    let key_hex_resp = key_hex.clone();
+
+    let server_task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = stream.read(&mut buf).await;
+        let body = serde_json::json!({
+            "provider": "oidc",
+            "apiOrigin": origin_resp,
+            "appOrigin": origin_resp,
+            "joinPublicKey": key_hex_resp,
+            "joinKeyId": "selfhost-1",
+            "oidc": {
+                "providerKind": "microsoft",
+                "label": "Entra ID",
+                "authorizeUrl": format!("{origin_resp}/v1/auth/oidc/start")
+            }
+        })
+        .to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+    });
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let registry = ServerRegistry::new(Some(dir.path()), None);
+    let entry = ServerEntry::from_origin(&origin, None, None, false).unwrap();
+    let ee = registry.add_or_update(entry, false).unwrap();
+    assert!(ee.join_signing_key().is_none());
+
+    let fetched = sikemux_accounts::auth_config::fetch_auth_config_for(&ee.api_origin(), None)
+        .await
+        .expect("fetch auth config");
+    ee.update_from_auth_config(&fetched);
+    registry.persist().unwrap();
+
+    server_task.await.unwrap();
+    assert_eq!(
+        ee.join_signing_key(),
+        Some(("selfhost-1".to_owned(), key_bytes))
+    );
+    assert_eq!(ee.remote.join_keys().get("selfhost-1"), Some(&key_bytes));
+
+    let reloaded = ServerRegistry::new(Some(dir.path()), None);
+    let reloaded_ee = reloaded.get(&ee.server_id).unwrap();
+    assert_eq!(
+        reloaded_ee.remote.join_keys().get("selfhost-1"),
+        Some(&key_bytes)
+    );
+}

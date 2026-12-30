@@ -180,7 +180,10 @@ pub(crate) fn project_renamed(core: &Core, old_root: &Path, new_root: &Path) {
 }
 
 pub(crate) fn org_space_key(org: &str) -> String {
-    key(&format!("org-space:{org}"))
+    let raw_org = sikemux_accounts::OrgRef::parse(org)
+        .map(|parsed| parsed.org_id)
+        .unwrap_or_else(|| org.trim().to_owned());
+    key(&format!("org-space:{raw_org}"))
 }
 
 fn known_project_for_path(core: &Core, path: &Path) -> Option<ProjectInfo> {
@@ -562,12 +565,7 @@ pub(crate) fn share_keys(core: &Core, path: &Path) -> Vec<String> {
         return keys;
     }
     if let Some(org) = space_home_org(core, &folder) {
-        let canonical = canonical_org_id(core, &org);
-        let mut keys = vec![org_space_key(&canonical)];
-        if org != canonical {
-            keys.push(org_space_key(&org));
-        }
-        return keys;
+        return vec![org_space_key(&org)];
     }
     Vec::new()
 }

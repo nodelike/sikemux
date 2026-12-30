@@ -244,6 +244,12 @@ export function createApp(services: Services) {
       schemaVersion: 1,
       authMode: raw.authMode ?? raw.provider,
       ...raw,
+      ...(raw.joinPublicKey === undefined && services.join.publicKey
+        ? { joinPublicKey: services.join.publicKey }
+        : {}),
+      ...(raw.joinKeyId === undefined && services.join.keyId
+        ? { joinKeyId: services.join.keyId }
+        : {}),
       network: raw.network ?? network,
     };
   };

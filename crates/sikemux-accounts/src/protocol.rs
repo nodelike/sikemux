@@ -209,6 +209,12 @@ pub struct AuthConfig {
     pub clerk: Option<ClerkAuthConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oidc: Option<OidcAuthConfig>,
+    /// Ed25519 public key (64-char lowercase hex) that signs join and peer tickets for this server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub join_public_key: Option<String>,
+    /// Identifier of the Ed25519 join/peer ticket signing key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub join_key_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network: Option<Network>,
     #[serde(skip_serializing_if = "Option::is_none")]

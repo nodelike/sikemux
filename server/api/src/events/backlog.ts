@@ -37,7 +37,6 @@ function visibleTo(role: LiveRole, ownKey: string | null) {
             "shares.changed",
             "catalog.changed",
             "federation.changed",
-            "dead_drop.ready",
           ]),
           mods,
           eb.and([

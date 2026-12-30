@@ -566,11 +566,38 @@ pub(crate) async fn send_v2_frame_to_host(
 pub(crate) async fn send_a2a_message(
     core: &Arc<Core>,
     target: &A2ATarget,
-    mut message: PeerAgentMessage,
+    message: PeerAgentMessage,
     project_root: Option<&Path>,
     caller_agent_id: Option<&str>,
     enqueue_on_offline: bool,
 ) -> Result<A2ASendResult, String> {
+    send_a2a_message_with(
+        core,
+        target,
+        message,
+        project_root,
+        caller_agent_id,
+        enqueue_on_offline,
+        |server, ticket, host, frame| async move {
+            send_v2_frame_to_host(&server, &ticket, &host, &frame).await
+        },
+    )
+    .await
+}
+
+async fn send_a2a_message_with<F, Fut>(
+    core: &Arc<Core>,
+    target: &A2ATarget,
+    mut message: PeerAgentMessage,
+    project_root: Option<&Path>,
+    caller_agent_id: Option<&str>,
+    enqueue_on_offline: bool,
+    mut send_direct: F,
+) -> Result<A2ASendResult, String>
+where
+    F: FnMut(Arc<crate::server::registry::ServerContext>, PeerTicketV2, String, PeerSay) -> Fut,
+    Fut: std::future::Future<Output = V2SendOutcome>,
+{
     message.body = crate::server::peer_a2a::scrub_outbound_a2a_body(&message.body, project_root)?;
     message.body = crate::server::peer_a2a::enforce_a2a_summary_egress(
         core,
@@ -708,10 +735,11 @@ pub(crate) async fn send_a2a_message(
         return Err("peer has no connected host registered for this project".into());
     }
 
-    let mut first_ticket: Option<(String, PeerTicketV2)> = None;
+    const MAX_DEAD_DROP_FANOUT_HOSTS: usize = 8;
+
+    let mut minted_tickets: Vec<(String, PeerTicketV2)> = Vec::new();
     let mut last_refused: Option<String> = None;
     let mut last_ticket_err: Option<String> = None;
-    let mut saw_unreachable_or_busy = false;
 
     let project_id = target
         .local_project_id
@@ -734,7 +762,6 @@ pub(crate) async fn send_a2a_message(
             Ok(ticket) => ticket,
             Err(err) => {
                 last_ticket_err = Some(err.to_string());
-                saw_unreachable_or_busy = true;
                 continue;
             }
         };
@@ -743,14 +770,14 @@ pub(crate) async fn send_a2a_message(
         if message.from_member_name.is_empty() {
             message.from_member_name = ticket.member_name.clone();
         }
-        if first_ticket.is_none() {
-            first_ticket = Some((host.clone(), ticket.clone()));
+        if minted_tickets.len() < MAX_DEAD_DROP_FANOUT_HOSTS {
+            minted_tickets.push((host.clone(), ticket.clone()));
         }
         let frame = PeerSay::AgentMessage {
             id: 1,
             message: Box::new(message.clone()),
         };
-        match send_v2_frame_to_host(&server, &ticket, host, &frame).await {
+        match send_direct(server.clone(), ticket, host.clone(), frame).await {
             V2SendOutcome::Delivered => {
                 return Ok(A2ASendResult {
                     delivery: A2ADeliveryMethod::Direct,
@@ -787,62 +814,70 @@ pub(crate) async fn send_a2a_message(
             V2SendOutcome::Refused(reason) => {
                 last_refused = Some(reason);
             }
-            V2SendOutcome::BusyOrRateLimited | V2SendOutcome::Unreachable => {
-                saw_unreachable_or_busy = true;
-            }
+            V2SendOutcome::BusyOrRateLimited | V2SendOutcome::Unreachable => {}
         }
     }
 
-    if !saw_unreachable_or_busy {
-        if let Some(reason) = last_refused {
-            return Err(reason);
-        }
+    // Never mask an explicit refusal from a reachable host behind another host being offline.
+    if let Some(reason) = last_refused {
+        return Err(reason);
     }
 
-    // Peer host(s) unreachable or busy -> seal an E2EE 72h dead-drop on the account server.
-    if let (Some((fallback_host, fallback_ticket)), Some(host_key)) =
-        (first_ticket, server.remote.host_key())
-    {
-        let ttl_secs = u64::try_from(MAX_DEAD_DROP_TTL_SECS).unwrap_or(72 * 3600);
-        match sikemux_remote::server::dead_drop::seal_dead_drop(
-            &host_key,
-            &fallback_host,
-            &fallback_ticket,
-            &message,
-            epoch_ms(),
-            ttl_secs,
-        ) {
-            Ok(envelope) => {
-                let post_req = DeadDropPostRequest {
-                    envelope,
-                    ticket: Some(fallback_ticket),
-                    from_org: Some(raw_org.clone()),
-                    to_org: Some(raw_org),
-                    project_scope: Some(message.project.scope_key().to_owned()),
-                    project_id: project_id.clone(),
-                };
-                match a2a::post_dead_drop_on(&server, &post_req).await {
-                    Ok(DeadDropPostOutcome::Queued(_)) => {
-                        let _ = core.peer().outbox.remove_by_id(&message.message_id);
-                        return Ok(A2ASendResult {
-                            delivery: A2ADeliveryMethod::DeadDrop,
-                            note: Some(
-                                "Peer host is offline or busy; sealed into an E2EE 72h dead-drop for delivery when they reconnect."
-                                    .into(),
-                            ),
-                        });
-                    }
-                    Ok(DeadDropPostOutcome::Conflict(reason))
-                    | Ok(DeadDropPostOutcome::QuotaExceeded(reason)) => {
-                        return Err(reason);
+    // All peer hosts unreachable or busy (zero refusals) -> seal E2EE 72h dead-drops for each
+    // standing host (capped at MAX_DEAD_DROP_FANOUT_HOSTS); receiver deduplicates via dedup_key.
+    if !minted_tickets.is_empty() {
+        if let Some(host_key) = server.remote.host_key() {
+            let ttl_secs = u64::try_from(MAX_DEAD_DROP_TTL_SECS).unwrap_or(72 * 3600);
+            let mut queued_any = false;
+            let mut last_hard_err: Option<String> = None;
+            for (fallback_host, fallback_ticket) in minted_tickets {
+                match sikemux_remote::server::dead_drop::seal_dead_drop(
+                    &host_key,
+                    &fallback_host,
+                    &fallback_ticket,
+                    &message,
+                    epoch_ms(),
+                    ttl_secs,
+                ) {
+                    Ok(envelope) => {
+                        let post_req = DeadDropPostRequest {
+                            envelope,
+                            ticket: Some(fallback_ticket),
+                            from_org: Some(raw_org.clone()),
+                            to_org: Some(raw_org.clone()),
+                            project_scope: Some(message.project.scope_key().to_owned()),
+                            project_id: project_id.clone(),
+                        };
+                        match a2a::post_dead_drop_on(&server, &post_req).await {
+                            Ok(DeadDropPostOutcome::Queued(_)) => {
+                                queued_any = true;
+                            }
+                            Ok(DeadDropPostOutcome::Conflict(reason))
+                            | Ok(DeadDropPostOutcome::QuotaExceeded(reason)) => {
+                                last_hard_err = Some(reason);
+                            }
+                            Err(err) => {
+                                last_ticket_err = Some(err.to_string());
+                            }
+                        }
                     }
                     Err(err) => {
-                        last_ticket_err = Some(err.to_string());
+                        last_ticket_err = Some(err);
                     }
                 }
             }
-            Err(err) => {
-                last_ticket_err = Some(err);
+            if queued_any {
+                let _ = core.peer().outbox.remove_by_id(&message.message_id);
+                return Ok(A2ASendResult {
+                    delivery: A2ADeliveryMethod::DeadDrop,
+                    note: Some(
+                        "Peer host is offline or busy; sealed into an E2EE 72h dead-drop for delivery when they reconnect."
+                            .into(),
+                    ),
+                });
+            }
+            if let Some(reason) = last_hard_err {
+                return Err(reason);
             }
         }
     }
@@ -1337,8 +1372,9 @@ async fn forward_ask_call(
 ) -> CoreResult<SendDeliveryResult> {
     let (teammate, hosts) = require_connected_teammate(core, &org, &member)?;
     let sender_host = core
-        .remote()
-        .core_id()
+        .servers()
+        .for_org_str(&org)
+        .and_then(|(server, _)| server.remote.core_id())
         .ok_or_else(|| CoreError::from("This host's peer identity is not ready yet"))?;
     let note = clean_note(note);
     let (project_key, project_name) = project_key_and_name(core, &call.project);

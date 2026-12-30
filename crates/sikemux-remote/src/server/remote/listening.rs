@@ -132,6 +132,17 @@ pub async fn start_server(
 
     if signed_in {
         server.set_reach(ServerReach::Connecting, None);
+        if !server.is_cloud() && server.join_signing_key().is_none() {
+            let core_refresh = core.clone();
+            let server_refresh = server.clone();
+            sikemux_base::runtime::spawn_task(async move {
+                crate::server::account::refresh_missing_join_keys_on(
+                    &core_refresh,
+                    &server_refresh,
+                )
+                .await;
+            });
+        }
     } else {
         server.set_reach(ServerReach::SignedOut, None);
     }
