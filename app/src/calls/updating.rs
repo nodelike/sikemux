@@ -102,6 +102,7 @@ pub(super) fn row_words(
         between,
         gap: px(gap),
         notice,
+        dotted,
     }
     .into_any_element()]
 }
@@ -135,12 +136,14 @@ fn part(piece: impl IntoElement) -> gpui_kit::Div {
 }
 
 /// A row's `words`, what is `between` them and the row's end, and the pieces of its `notice`, of
-/// which the last leave first once the words would have less than [`WORDS_LEAST`].
+/// which the last leave first once the words would have less than [`WORDS_LEAST`]. The dots a
+/// `dotted` one starts with always stay.
 struct Notice {
     words: AnyElement,
     between: Vec<AnyElement>,
     gap: Pixels,
     notice: Vec<AnyElement>,
+    dotted: bool,
 }
 
 impl IntoElement for Notice {
@@ -195,7 +198,8 @@ impl Element for Notice {
         for piece in &mut self.notice {
             let gap = if shown == 0 { self.gap } else { px(GAP) };
             let piece = piece.layout_as_root(whole, window, cx);
-            if shown > 0 && room - gap - piece.width < least {
+            let stays = self.dotted && shown == 0;
+            if !stays && room - gap - piece.width < least {
                 break;
             }
             room -= gap + piece.width;
