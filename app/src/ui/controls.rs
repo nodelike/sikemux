@@ -563,6 +563,7 @@ impl RenderOnce for Button {
             (Variant::Outline | Variant::Ghost, _) => (11., t.text_secondary),
             (Variant::Dashed, _) => (11., t.text_tertiary),
         };
+        let rest = self.ink.unwrap_or(rest);
         let hover = if self.variant == Variant::Primary && !self.disabled {
             t.on_accent
         } else if self.disabled {

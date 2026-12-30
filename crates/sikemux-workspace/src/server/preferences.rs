@@ -319,6 +319,7 @@ fn within_limits(mut preferences: Preferences) -> Preferences {
         .extend(inks.into_iter().skip(preferences.pane_inks.len()));
     preferences.window_opacity = preferences.window_opacity.clamp(0.0, 1.0);
     preferences.window_blur = preferences.window_blur.round();
+    preferences.chat_box_opacity = hundredths(preferences.chat_box_opacity, 0.5);
     preferences.side_rail_width = preferences
         .side_rail_width
         .clamp(SIDE_RAIL_WIDTH.0, SIDE_RAIL_WIDTH.1)

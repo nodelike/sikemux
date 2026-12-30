@@ -196,9 +196,10 @@ pub struct Composer {
     send_held: bool,
     /// The chat's text size, as a share of its designed size.
     text_scale: f32,
-    /// What the agent predicts the person sends next, which the empty draft says with Tab
-    /// beside it.
-    suggestion: Option<SharedString>,
+    /// What the empty draft says.
+    hint: SharedString,
+    /// The hint is what the agent predicts the person sends next, so Tab is shown beside it.
+    suggested: bool,
     /// Stands one line tall until more is written and lets nothing behind it show through, as
     /// under a page or in a modal.
     slim: bool,
@@ -252,7 +253,8 @@ impl Composer {
             can_send_empty: false,
             send_held: false,
             text_scale: 1.,
-            suggestion: None,
+            hint: SharedString::default(),
+            suggested: false,
             slim: false,
             lines: 2,
             full_width: false,
@@ -283,8 +285,13 @@ impl Composer {
         self
     }
 
-    pub fn suggestion(mut self, suggestion: Option<SharedString>) -> Self {
-        self.suggestion = suggestion;
+    pub fn hint(mut self, hint: impl Into<SharedString>) -> Self {
+        self.hint = hint.into();
+        self
+    }
+
+    pub fn suggested(mut self, suggested: bool) -> Self {
+        self.suggested = suggested;
         self
     }
 
@@ -466,7 +473,7 @@ impl RenderOnce for Composer {
         // A browser page behind the box cannot be blurred, so nothing of it shows through.
         let fill = match self.slim {
             true => theme::page_ground(&t).blend(fill),
-            false => fill,
+            false => crate::see_through::chat_box(fill, &t),
         };
         let (tiles, on_add, on_paste, chip) = match self.attachments {
             Some((tiles, on_add, on_paste, chip)) => {
@@ -477,9 +484,15 @@ impl RenderOnce for Composer {
         let written = tiles.is_some() || !self.draft.read(cx).value().trim().is_empty();
         let drafted = !self.send_held && (self.can_send_empty || written);
         let text_size = px(14.5 * self.text_scale);
-        let suggestion = (self.suggestion)
-            .filter(|_| self.draft.read(cx).value().is_empty())
-            .map(|suggestion| tab_hint(suggestion, text_size, cx));
+        let thin = !self.slim && crate::see_through::chat_boxes_thin(&t);
+        let hint = self.draft.read(cx).value().is_empty().then(|| {
+            let ink = match thin {
+                true => t.text_tertiary,
+                false => t.text_disabled,
+            };
+            let words = (self.hint.clone(), ink, text_size, self.lines);
+            draft_hint(words, self.suggested, cx)
+        });
         let stopping = self.running && !drafted;
         let job = crate::motion::follow(
             ElementId::NamedInteger("composer-send-job".into(), self.draft.entity_id().as_u64()),
@@ -502,7 +515,7 @@ impl RenderOnce for Composer {
             (
                 hints.then(|| dictation.promise(cx)).flatten(),
                 dictation.words((before, after), text_size, self.lines as f32, cx),
-                dictation.controls(key, bar, cx),
+                dictation.controls(key, bar, thin, cx),
             )
         });
         let dictating = dictation.is_some();
@@ -538,7 +551,7 @@ impl RenderOnce for Composer {
         .count() as f32;
         let crowd = (f32::from(u8::from(self.snapshot.is_some())) - missing) * CONTROL;
         let (room, labelled) = shape(width.get(), aside_room, crowd);
-        let attach = on_add.map(|on_add| add_button(on_add, self.folders, self.stash));
+        let attach = on_add.map(|on_add| add_button(on_add, self.folders, self.stash, thin));
         let mut bar = div()
             .min_h(px(34.))
             .pt(SPACE_2)
@@ -643,7 +656,10 @@ impl RenderOnce for Composer {
             .children(self.leading)
             .child(div().flex_1())
             .children(self.aside.map(|(_, aside)| aside(labelled)))
-            .children(self.snapshot.map(|take| snapshot_button(take, cx)))
+            .children(
+                self.snapshot
+                    .map(|take| snapshot_button(take, cx).quiet(!thin)),
+            )
             .children(self.dictation)
             .children(aux_live)
             .children(match (primary_live, self.send_label) {
@@ -740,7 +756,7 @@ impl RenderOnce for Composer {
                                     * self.text_scale
                                     * 1.75
                                     * if self.slim { 1. } else { 2.5 }))
-                                .children(suggestion.filter(|_| !dictating))
+                                .children(hint.filter(|_| !dictating))
                                 .children(words)
                                 // The draft keeps the keyboard under the words heard, unseen.
                                 .child(
@@ -748,6 +764,7 @@ impl RenderOnce for Composer {
                                         .when(dictating, |draft| draft.h_0().overflow_hidden())
                                         .child(
                                             Textarea::new(&self.draft)
+                                                .aria_label(self.hint)
                                                 .appearance(false)
                                                 .text_size(px(14.5 * self.text_scale))
                                                 .line_height(gpui_kit::relative(1.75))
@@ -780,34 +797,43 @@ impl RenderOnce for Composer {
 
 /// How far, as a share of their size, a line's letters sit below the middle of its line box,
 /// so a key centred on the line is moved down onto them.
-const GLYPHS_BELOW_MIDDLE: f32 = 0.17;
+const GLYPHS_BELOW_MIDDLE: f32 = 0.05;
 
-/// Tab's key after the suggestion the empty draft shows as its placeholder. The words are drawn
-/// again unseen where the draft draws them, inside its padding, so the key follows them.
-fn tab_hint(suggestion: SharedString, text_size: gpui_kit::Pixels, cx: &App) -> gpui_kit::Div {
+/// What the empty draft says, where its first words go, with Tab's key after a suggestion.
+fn draft_hint(
+    (words, ink, text_size, lines): (SharedString, Hsla, gpui_kit::Pixels, usize),
+    suggested: bool,
+    cx: &App,
+) -> gpui_kit::Div {
+    // Rounded as the draft's own lines are, so the first words typed land where these were.
+    let line = (text_size * 1.75).round();
     div()
         .absolute()
-        .top(px(8.))
+        .top(px(8.) + SPACE_0)
         .left(px(10.))
-        .right(px(10.))
+        // Long words run to the box's edge, and Tab's key keeps clear of it.
+        .right(px(if suggested { 10. } else { 0. }))
         .flex()
         .items_center()
         .gap_x(SPACE_1H)
         .child(
             div()
                 .min_w_0()
+                .max_h(line * lines as f32)
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_size(text_size)
-                .line_height(gpui_kit::relative(1.75))
-                .text_color(gpui_kit::transparent_black())
-                .child(suggestion),
+                .line_height(line)
+                .text_color(ink)
+                .child(words),
         )
-        .child(
-            ui::keycap("Tab", cx)
-                .relative()
-                .top(text_size * GLYPHS_BELOW_MIDDLE),
-        )
+        .when(suggested, |hint| {
+            hint.child(
+                ui::keycap("Tab", cx)
+                    .relative()
+                    .top(text_size * GLYPHS_BELOW_MIDDLE),
+            )
+        })
 }
 
 /// How solid the box is, letting a little of what lies behind it show through, blurred.
@@ -1101,11 +1127,17 @@ impl Drawn {
 
 /// The + at the start of the bar: a menu of what can go with the message, or straight to the
 /// system's picker where there is no Stash. New Stash items show as a count on it.
-fn add_button(on_add: Act, folders: bool, stash: Option<(usize, bool, Act)>) -> AnyElement {
+fn add_button(
+    on_add: Act,
+    folders: bool,
+    stash: Option<(usize, bool, Act)>,
+    thin: bool,
+) -> AnyElement {
     let Some((fresh, open, toggle)) = stash else {
         return IconButton::new("composer-attach", Icon::Plus, t!("Add files"))
             .glyph(17.)
             .width(31.)
+            .quiet(!thin)
             .on_click(move |_, window, cx| on_add(window, cx))
             .into_any_element();
     };
@@ -1113,6 +1145,7 @@ fn add_button(on_add: Act, folders: bool, stash: Option<(usize, bool, Act)>) -> 
         button: IconButton::new("composer-attach", Icon::Plus, t!("Add"))
             .glyph(17.)
             .width(31.)
+            .quiet(!thin)
             .pressed(open),
         fresh: if open { 0 } else { fresh },
     };

@@ -478,5 +478,12 @@ the palette the core resolves from it (`theme::apply`), and every token above de
   popovers) for legibility. All tiers converge to
   `1.0` at solid opacity. Panes always paint `--surface` on the window's ground layer
   *under* grain and picture shaders so backdrops never vanish behind an opaque scene layer.
+- **See-through chat boxes.** Over a backdrop the person can thin the chat's boxes
+  (`chat_box_opacity`, 1.0 down to 0.5, `Tokens::chat_boxes`). Only short things you glance at
+  fade: your messages and the box you edit them in, the message box, and one-line notices such
+  as "Filed". Anything you read closely or fill in (cards, drafts, code, tables, pictures, the
+  sheet above the message box) keeps its look. As a box thins it gains a faint ink outline and its
+  grey text steps up one tier (`see_through::chat_box*`). Messages and notices never get their
+  own blur. The sheet ends at the message box's top edge, so nothing shows through from behind it.
 - **Blur on large surfaces.** Blur on the rails or the stage costs frame time
   next to busy terminals. Keep it to small floating surfaces.

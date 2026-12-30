@@ -155,8 +155,8 @@ impl InlineDictation {
 
     /// The one row of controls, where the composer's bar is: discard, the strip of bars for
     /// what the mic takes in, how long it has listened, keep to edit, and send. As `tall` as
-    /// that bar's buttons, so the box keeps its height.
-    pub fn controls(self, key: impl Into<ElementId>, tall: Pixels, cx: &App) -> Div {
+    /// that bar's buttons, so the box keeps its height; `thin` when a backdrop shows through it.
+    pub fn controls(self, key: impl Into<ElementId>, tall: Pixels, thin: bool, cx: &App) -> Div {
         let t = Tokens::get(cx).clone();
         let Acts {
             on_discard,
@@ -180,6 +180,7 @@ impl InlineDictation {
                 IconButton::new("dictation-discard", Icon::Close, t!("Discard"))
                     .glyph(16.)
                     .width(31.)
+                    .quiet(!thin)
                     .height(tall.into())
                     .on_click(move |_, window, cx| on_discard(window, cx)),
             )

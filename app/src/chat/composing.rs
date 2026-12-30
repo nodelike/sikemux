@@ -186,6 +186,14 @@ pub struct Sent {
 }
 
 impl Composing {
+    /// Says `hint` while the draft is empty.
+    pub fn say(&mut self, hint: SharedString, cx: &mut App) {
+        if self.hint != hint {
+            self.hint = hint;
+            cx.notify(self.view.entity_id());
+        }
+    }
+
     pub fn is_stashing(&self) -> bool {
         matches!(self.stash, StashState::Stashing)
     }
@@ -601,6 +609,7 @@ pub fn drafting(
     let notice = sent_notice(composing, owner, &this);
     let acts = bench.dictation_acts(owner, cx);
     let composer = Composer::new(&composing.draft, provider, label, on_send, on_stop)
+        .hint(composing.hint.clone())
         .notice(notice)
         .attachments(
             tiles,
@@ -786,7 +795,7 @@ pub(super) fn composer(
             composer.snapshot(snapshot(&agent.id, &this))
         })
         .live_call(call_active, on_live_call)
-        .suggestion(composing.suggested.clone());
+        .suggested(composing.suggested.is_some());
     let (mut composer, tray_open) = with_stash(bench, &agent.id, composer, cx);
     let saved = bench.view_at(&agent.place).and_then(|view| {
         view.workspace
@@ -1511,7 +1520,8 @@ impl Workbench {
                 self.voice.clone(),
                 crate::chat::dictate(owner, cx.weak_entity()),
             );
-            cx.new(|cx| crate::voice::MicButton::new(voice, toggle, cx))
+            let slim = About::slim(owner);
+            cx.new(|cx| crate::voice::MicButton::new(voice, toggle, slim, cx))
         };
         let bench = cx.weak_entity();
         let agent = self.agent_by_id(owner);
@@ -1704,13 +1714,7 @@ impl Workbench {
         });
         let hint = suggested.clone().unwrap_or(hint);
         composing.suggested = suggested;
-        if composing.hint == hint {
-            return;
-        }
-        composing.hint = hint.clone();
-        composing
-            .draft
-            .update(cx, |draft, cx| draft.set_placeholder(hint, window, cx));
+        composing.say(hint, cx);
     }
 
     fn chat_may_take_focus(&self, agent: &str, cx: &App) -> bool {

@@ -62,6 +62,12 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
     row(
         Appearance,
         "Backdrop",
+        "See-through chat boxes",
+        "chat boxes see-through opacity transparency translucent bubbles messages message box composer notices solid",
+    ),
+    row(
+        Appearance,
+        "Backdrop",
         "See-through window",
         "window see-through opacity transparency translucent",
     ),
@@ -748,6 +754,7 @@ pub struct Fields {
     glow: Entity<SliderState>,
     glow_size: Entity<SliderState>,
     inks: Vec<Entity<ColorPickerState>>,
+    chat_boxes: Entity<SliderState>,
     opacity: Entity<SliderState>,
     blur: Entity<SliderState>,
     reading: bool,
@@ -853,6 +860,12 @@ pub(super) fn make(bench: &mut Workbench, window: &mut Window, cx: &mut Context<
             picker
         })
         .collect();
+    let (chat_boxes, moved_chat_boxes) = slider(
+        |value| PreferenceChange::ChatBoxOpacity(hundredths(value)),
+        (0.5, 1., 0.01),
+        preferences.chat_box_opacity as f32,
+        cx,
+    );
     let (opacity, moved_opacity) = slider(
         |value| PreferenceChange::WindowOpacity(hundredths(value)),
         (0., 1., 0.01),
@@ -874,11 +887,12 @@ pub(super) fn make(bench: &mut Workbench, window: &mut Window, cx: &mut Context<
         glow,
         glow_size,
         inks,
+        chat_boxes,
         opacity,
         blur,
         reading: false,
         _watching: {
-            watching.extend([moved_opacity, moved_blur]);
+            watching.extend([moved_chat_boxes, moved_opacity, moved_blur]);
             watching
         },
     };
@@ -925,6 +939,7 @@ fn reset(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>
         PreferenceChange::Contrast(defaults.contrast),
         PreferenceChange::Motion(defaults.motion),
         PreferenceChange::PaneStrength(defaults.pane_strength),
+        PreferenceChange::ChatBoxOpacity(defaults.chat_box_opacity),
         PreferenceChange::WindowOpacity(defaults.window_opacity),
         PreferenceChange::WindowBlur(defaults.window_blur),
         PreferenceChange::PaneColours(defaults.pane_colours),
@@ -952,6 +967,7 @@ fn reset(bench: &mut Workbench, window: &mut Window, cx: &mut Context<Workbench>
     };
     let sliders = [
         (fields.strength.clone(), defaults.pane_strength as f32),
+        (fields.chat_boxes.clone(), defaults.chat_box_opacity as f32),
         (fields.opacity.clone(), defaults.window_opacity as f32),
         (fields.blur.clone(), defaults.window_blur.min(60.) as f32),
         (fields.dot_size.clone(), defaults.pane_dot_size as f32),
@@ -1126,12 +1142,21 @@ pub fn render(
             ))
         })
         .when(backdrop != PaneBackdrop::None, |rows_of| {
-            rows_of.child(rows::row(
-                t!("Backdrop strength"),
-                None,
-                knob(&fields.strength),
-                cx,
-            ))
+            rows_of
+                .child(rows::row(
+                    t!("Backdrop strength"),
+                    None,
+                    knob(&fields.strength),
+                    cx,
+                ))
+                .child(rows::row(
+                    t!("See-through chat boxes"),
+                    Some(t!(
+                        "Your messages, the message box and notices. Solid at the far right."
+                    )),
+                    knob(&fields.chat_boxes),
+                    cx,
+                ))
         })
         .when(cfg!(target_os = "macos"), |rows_of| {
             rows_of

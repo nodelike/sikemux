@@ -62,6 +62,11 @@ impl<'a> About<'a> {
         let (id, agent) = owner.strip_prefix(PAGE)?.split_once(':')?;
         Some(Self::Page { id, agent })
     }
+
+    /// Whether `owner` is written to in a slim composer, as all but a chat and a Thought are.
+    pub(crate) fn slim(owner: &'a str) -> bool {
+        Self::of(owner).is_some_and(|about| !matches!(about, About::Thoughts))
+    }
 }
 
 /// What names the composer call `id` is answered with.
@@ -309,12 +314,7 @@ impl Workbench {
         }
         let composing = self.chats.replies.get_mut(owner)?;
         composing.on_work = false;
-        if composing.hint != hint {
-            composing.hint = hint.clone();
-            composing
-                .draft
-                .update(cx, |draft, cx| draft.set_placeholder(hint, window, cx));
-        }
+        composing.say(hint, cx);
         Some(composing.view.clone())
     }
 
