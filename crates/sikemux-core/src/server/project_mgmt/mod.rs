@@ -30,7 +30,7 @@ use sikemux_calls::workspace::{
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::device::OrgRole;
-use sikemux_view::org_catalog::OrgSyncState;
+use sikemux_view::org_catalog::{OrgSyncState, ProjectRole};
 use sikemux_view::workspace::{AttachedRepo, ProjectInfo, SpaceInfo};
 use uuid::Uuid;
 
@@ -208,6 +208,8 @@ struct RawOperation {
     description: Option<String>,
     #[serde(default)]
     default_access: Option<String>,
+    #[serde(default)]
+    default_project_role: Option<String>,
     #[serde(default)]
     discoverable: Option<bool>,
     #[serde(default)]
@@ -1759,6 +1761,8 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
             "slug": cp.slug,
             "name": cp.name,
             "description": cp.description,
+            "defaultAccess": cp.default_access,
+            "defaultProjectRole": cp.default_project_role,
             "discoverable": cp.discoverable,
             "status": cp.status,
             "repos": cp.repos,
@@ -2226,6 +2230,145 @@ fn format_attach_local_repo_label(raw: &RawOperation, repo_path: &str) -> String
     }
 }
 
+fn validate_default_access(raw: Option<&str>) -> Result<Option<&'static str>, String> {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    match val {
+        "all_members" => Ok(Some("all_members")),
+        "assigned_only" => Ok(Some("assigned_only")),
+        other => Err(format!(
+            "Invalid `defaultAccess` `{other}`; expected `all_members` or `assigned_only`."
+        )),
+    }
+}
+
+fn validate_default_project_role(raw: Option<&str>) -> Result<Option<&'static str>, String> {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    match val {
+        "viewer" => Ok(Some("viewer")),
+        "contributor" => Ok(Some("contributor")),
+        "lead" => Ok(Some("lead")),
+        other => Err(format!(
+            "Invalid `defaultProjectRole` `{other}`; expected `viewer`, `contributor`, or `lead`."
+        )),
+    }
+}
+
+fn default_access_str(access: ProjectDefaultAccess) -> &'static str {
+    match access {
+        ProjectDefaultAccess::AllMembers => "all_members",
+        ProjectDefaultAccess::AssignedOnly => "assigned_only",
+    }
+}
+
+fn project_role_str(role: ProjectRole) -> &'static str {
+    match role {
+        ProjectRole::Viewer => "viewer",
+        ProjectRole::Contributor => "contributor",
+        ProjectRole::Lead => "lead",
+    }
+}
+
+fn format_diff_text_snippet(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "(empty)".to_owned()
+    } else {
+        format!(
+            "`{}`",
+            crate::text::clipped(&crate::text::one_line(trimmed), 60)
+        )
+    }
+}
+
+fn format_org_update_diff(
+    proj_name: &str,
+    current: Option<&OrgCatalogProject>,
+    raw: &RawOperation,
+    org_label: &str,
+) -> String {
+    let new_name = raw.name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let base = match new_name {
+        Some(renamed) if renamed != proj_name => {
+            format!("Update shared org project `{proj_name}` -> `{renamed}` in `{org_label}`")
+        }
+        _ => format!("Update shared org project `{proj_name}` in `{org_label}`"),
+    };
+
+    let mut changes = Vec::new();
+    if let Some(new_desc) = raw.description.as_deref() {
+        match current {
+            Some(c) if c.description == new_desc => {
+                changes.push(format!(
+                    "description: {} (unchanged)",
+                    format_diff_text_snippet(new_desc)
+                ));
+            }
+            Some(c) => {
+                changes.push(format!(
+                    "description: {} -> {}",
+                    format_diff_text_snippet(&c.description),
+                    format_diff_text_snippet(new_desc)
+                ));
+            }
+            None => {
+                changes.push(format!(
+                    "description: {}",
+                    format_diff_text_snippet(new_desc)
+                ));
+            }
+        }
+    }
+    if let Some(new_access) = raw.default_access.as_deref().map(str::trim) {
+        match current.map(|c| default_access_str(c.default_access)) {
+            Some(old) if old == new_access => {
+                changes.push(format!("defaultAccess: {new_access} (unchanged)"));
+            }
+            Some(old) => {
+                changes.push(format!("defaultAccess: {old} -> {new_access}"));
+            }
+            None => {
+                changes.push(format!("defaultAccess: {new_access}"));
+            }
+        }
+    }
+    if let Some(new_role) = raw.default_project_role.as_deref().map(str::trim) {
+        match current.map(|c| project_role_str(c.default_project_role)) {
+            Some(old) if old == new_role => {
+                changes.push(format!("defaultProjectRole: {new_role} (unchanged)"));
+            }
+            Some(old) => {
+                changes.push(format!("defaultProjectRole: {old} -> {new_role}"));
+            }
+            None => {
+                changes.push(format!("defaultProjectRole: {new_role}"));
+            }
+        }
+    }
+    if let Some(new_disc) = raw.discoverable {
+        match current.map(|c| c.discoverable) {
+            Some(old) if old == new_disc => {
+                changes.push(format!("discoverable: {new_disc} (unchanged)"));
+            }
+            Some(old) => {
+                changes.push(format!("discoverable: {old} -> {new_disc}"));
+            }
+            None => {
+                changes.push(format!("discoverable: {new_disc}"));
+            }
+        }
+    }
+
+    if changes.is_empty() {
+        base
+    } else {
+        format!("{base} ({})", changes.join(", "))
+    }
+}
+
 fn format_org_attach_repo_label(raw: &RawOperation) -> String {
     let slug = raw.repo_slug.as_deref().map(str::trim).unwrap_or_default();
     let alias = raw
@@ -2587,6 +2730,24 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                         });
                         break 'validate None;
                     };
+                    if let Err(reason) = validate_default_access(raw.default_access.as_deref()) {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "invalid_argument",
+                            reason,
+                        });
+                        break 'validate None;
+                    }
+                    if let Err(reason) =
+                        validate_default_project_role(raw.default_project_role.as_deref())
+                    {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "invalid_argument",
+                            reason,
+                        });
+                        break 'validate None;
+                    }
                     let slug = raw
                         .slug
                         .as_deref()
@@ -2595,8 +2756,20 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                         .map(ToOwned::to_owned)
                         .unwrap_or_else(|| slugify_name(name));
                     let org_label = resolve_org_display_name(core, &space, &org_id);
+                    let mut extra = Vec::new();
+                    if let Some(access) = raw.default_access.as_deref().map(str::trim) {
+                        extra.push(format!("defaultAccess: {access}"));
+                    }
+                    if let Some(role) = raw.default_project_role.as_deref().map(str::trim) {
+                        extra.push(format!("defaultProjectRole: {role}"));
+                    }
+                    let suffix = if extra.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", extra.join(", "))
+                    };
                     format!(
-                        "Create shared org project `{name}` (slug `{slug}`, {} repo(s)) in `{org_label}`",
+                        "Create shared org project `{name}` (slug `{slug}`, {} repo(s)) in `{org_label}`{suffix}",
                         raw.repos.len()
                     )
                 }
@@ -2752,22 +2925,39 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                         .is_none()
                         && raw.description.is_none()
                         && raw.default_access.is_none()
+                        && raw.default_project_role.is_none()
+                        && raw.discoverable.is_none()
                     {
                         refusals.push(PlanRefusal {
                             op_index: Some(idx),
                             code: "missing_field",
-                            reason: "Org update requires at least one of `name`, `description`, or `defaultAccess`.".to_owned(),
+                            reason: "Org update requires at least one of `name`, `description`, `defaultAccess`, `defaultProjectRole`, or `discoverable`.".to_owned(),
+                        });
+                        break 'validate None;
+                    }
+                    if let Err(reason) = validate_default_access(raw.default_access.as_deref()) {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "invalid_argument",
+                            reason,
+                        });
+                        break 'validate None;
+                    }
+                    if let Err(reason) =
+                        validate_default_project_role(raw.default_project_role.as_deref())
+                    {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "invalid_argument",
+                            reason,
                         });
                         break 'validate None;
                     }
                     let org_label = resolve_org_display_name(core, &space, &org_id);
-                    let new_name = raw.name.as_deref().map(str::trim).filter(|s| !s.is_empty());
-                    match new_name {
-                        Some(renamed) if renamed != proj_name => format!(
-                            "Update shared org project `{proj_name}` -> `{renamed}` in `{org_label}`"
-                        ),
-                        _ => format!("Update shared org project `{proj_name}` in `{org_label}`"),
-                    }
+                    let current = catalog_opt
+                        .as_ref()
+                        .and_then(|cat| cat.projects.iter().find(|p| p.id == org_proj_id));
+                    format_org_update_diff(&proj_name, current, &raw, &org_label)
                 }
                 ("attach_repo", OpScope::Local) => {
                     let Some(pid) = raw
@@ -3611,6 +3801,24 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
                         break 'validate None;
                     };
                     let org_label = resolve_org_display_name(core, &space, &org_id);
+                    if let Err(reason) = validate_default_access(raw.default_access.as_deref()) {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "invalid_argument",
+                            reason,
+                        });
+                        break 'validate None;
+                    }
+                    if let Err(reason) =
+                        validate_default_project_role(raw.default_project_role.as_deref())
+                    {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "invalid_argument",
+                            reason,
+                        });
+                        break 'validate None;
+                    }
                     let publish_name = raw
                         .name
                         .as_deref()
@@ -4979,6 +5187,19 @@ async fn execute_single_op(
                 "description": raw.description.clone().unwrap_or_default(),
                 "defaultAccess": raw.default_access.as_deref().unwrap_or("all_members"),
             });
+            if let Some(role) = raw
+                .default_project_role
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert(
+                        "defaultProjectRole".to_owned(),
+                        Value::String(role.to_owned()),
+                    );
+                }
+            }
             if let Some(discoverable) = raw.discoverable {
                 if let Some(obj) = body.as_object_mut() {
                     obj.insert("discoverable".to_owned(), Value::Bool(discoverable));
@@ -5036,6 +5257,7 @@ async fn execute_single_op(
                     slug: raw.slug.as_deref(),
                     description: raw.description.as_deref(),
                     default_access: raw.default_access.as_deref(),
+                    default_project_role: raw.default_project_role.as_deref(),
                     discoverable: raw.discoverable,
                     repos: &raw.repos,
                 },
@@ -5070,7 +5292,21 @@ async fn execute_single_op(
                 patch.insert("description".to_owned(), Value::String(desc.clone()));
             }
             if let Some(access) = raw.default_access.as_ref() {
-                patch.insert("defaultAccess".to_owned(), Value::String(access.clone()));
+                patch.insert(
+                    "defaultAccess".to_owned(),
+                    Value::String(access.trim().to_owned()),
+                );
+            }
+            if let Some(role) = raw
+                .default_project_role
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                patch.insert(
+                    "defaultProjectRole".to_owned(),
+                    Value::String(role.to_owned()),
+                );
             }
             if let Some(discoverable) = raw.discoverable {
                 patch.insert("discoverable".to_owned(), Value::Bool(discoverable));
@@ -5193,6 +5429,7 @@ struct Publish<'a> {
     slug: Option<&'a str>,
     description: Option<&'a str>,
     default_access: Option<&'a str>,
+    default_project_role: Option<&'a str>,
     discoverable: Option<bool>,
     repos: &'a [OrgRepoInput],
 }
@@ -5257,6 +5494,7 @@ pub(crate) async fn publish_for_person(
                 ProjectDefaultAccess::AllMembers => "all_members",
                 ProjectDefaultAccess::AssignedOnly => "assigned_only",
             }),
+            default_project_role: None,
             discoverable: Some(params.discoverable),
             repos: &[],
         },
@@ -5363,6 +5601,18 @@ async fn publish_project(
         "description": raw.description.unwrap_or_default(),
         "defaultAccess": raw.default_access.unwrap_or("all_members"),
     });
+    if let Some(role) = raw
+        .default_project_role
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert(
+                "defaultProjectRole".to_owned(),
+                Value::String(role.to_owned()),
+            );
+        }
+    }
     if let Some(discoverable) = raw.discoverable {
         if let Some(obj) = body.as_object_mut() {
             obj.insert("discoverable".to_owned(), Value::Bool(discoverable));

@@ -61,10 +61,18 @@ pub fn run(gateway: bool, omit_instructions: bool) -> i32 {
     };
     bound::init_session(&agent_id);
     watch_parent(agent_id.clone());
-    let simulator = (!omit_instructions).then(|| simulator_offered(&agent_id));
-    let advisor = (!omit_instructions).then(|| advisor_offered(&agent_id));
-    let space_chief = (!omit_instructions).then(|| space_chief_offered(&agent_id));
-    let org_offer = (!omit_instructions).then(|| org_offer_offered(&agent_id));
+    let simulator = (!omit_instructions)
+        .then(|| simulator_offered(&agent_id))
+        .flatten();
+    let advisor = (!omit_instructions)
+        .then(|| advisor_offered(&agent_id))
+        .flatten();
+    let space_chief = (!omit_instructions)
+        .then(|| space_chief_offered(&agent_id))
+        .flatten();
+    let org_offer = (!omit_instructions)
+        .then(|| org_offer_offered(&agent_id))
+        .flatten();
     let cwd = project_cwd(
         std::env::var(sikemux_process::vars::PROJECT)
             .ok()
@@ -125,11 +133,11 @@ fn has_git_near(cwd: &std::path::Path) -> bool {
 
 /// The app decides whether this agent gets the simulator tools, for chats it
 /// started and chats a phone started alike, and remembers what it said.
-fn simulator_offered(agent_id: &str) -> bool {
+fn simulator_offered(agent_id: &str) -> Option<bool> {
     simulator_offered_within(agent_id, OFFER_TIMEOUT)
 }
 
-fn simulator_offered_within(agent_id: &str, timeout: Duration) -> bool {
+fn simulator_offered_within(agent_id: &str, timeout: Duration) -> Option<bool> {
     harness::call_within(
         agent_id,
         SIM_OFFERED_METHOD,
@@ -137,14 +145,15 @@ fn simulator_offered_within(agent_id: &str, timeout: Duration) -> bool {
         timeout,
         Duration::ZERO,
     )
-    .is_ok_and(|answer| answer.get("offered") == Some(&Value::Bool(true)))
+    .ok()
+    .map(|answer| answer.get("offered") == Some(&Value::Bool(true)))
 }
 
-fn advisor_offered(agent_id: &str) -> bool {
+fn advisor_offered(agent_id: &str) -> Option<bool> {
     advisor_offered_within(agent_id, OFFER_TIMEOUT)
 }
 
-fn advisor_offered_within(agent_id: &str, timeout: Duration) -> bool {
+fn advisor_offered_within(agent_id: &str, timeout: Duration) -> Option<bool> {
     harness::call_within(
         agent_id,
         ADVISOR_OFFERED_METHOD,
@@ -152,7 +161,8 @@ fn advisor_offered_within(agent_id: &str, timeout: Duration) -> bool {
         timeout,
         Duration::ZERO,
     )
-    .is_ok_and(|answer| answer.get("offered") == Some(&Value::Bool(true)))
+    .ok()
+    .map(|answer| answer.get("offered") == Some(&Value::Bool(true)))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -161,11 +171,11 @@ struct OrgOffer {
     org_project_chief: bool,
 }
 
-fn org_offer_offered(agent_id: &str) -> OrgOffer {
+fn org_offer_offered(agent_id: &str) -> Option<OrgOffer> {
     org_offer_offered_within(agent_id, OFFER_TIMEOUT)
 }
 
-fn org_offer_offered_within(agent_id: &str, timeout: Duration) -> OrgOffer {
+fn org_offer_offered_within(agent_id: &str, timeout: Duration) -> Option<OrgOffer> {
     harness::call_within(
         agent_id,
         ORG_OFFERED_METHOD,
@@ -173,18 +183,18 @@ fn org_offer_offered_within(agent_id: &str, timeout: Duration) -> OrgOffer {
         timeout,
         Duration::ZERO,
     )
+    .ok()
     .map(|answer| OrgOffer {
         org_space_chief: answer.get("orgSpaceChief") == Some(&Value::Bool(true)),
         org_project_chief: answer.get("orgProjectChief") == Some(&Value::Bool(true)),
     })
-    .unwrap_or_default()
 }
 
-fn space_chief_offered(agent_id: &str) -> bool {
+fn space_chief_offered(agent_id: &str) -> Option<bool> {
     space_chief_offered_within(agent_id, OFFER_TIMEOUT)
 }
 
-fn space_chief_offered_within(agent_id: &str, timeout: Duration) -> bool {
+fn space_chief_offered_within(agent_id: &str, timeout: Duration) -> Option<bool> {
     harness::call_within(
         agent_id,
         PROJECT_OFFERED_METHOD,
@@ -192,7 +202,8 @@ fn space_chief_offered_within(agent_id: &str, timeout: Duration) -> bool {
         timeout,
         Duration::ZERO,
     )
-    .is_ok_and(|answer| answer.get("offered") == Some(&Value::Bool(true)))
+    .ok()
+    .map(|answer| answer.get("offered") == Some(&Value::Bool(true)))
 }
 
 fn agent_id() -> Result<String, String> {
@@ -328,11 +339,13 @@ impl Offer {
         *self.served.locked() = None;
     }
 
-    fn resolve_simulator(&self, check: &dyn Fn() -> bool) -> bool {
+    fn resolve_simulator(&self, check: &dyn Fn() -> Option<bool>) -> bool {
         if let Some(offered) = *self.simulator.locked() {
             return offered;
         }
-        let offered = check();
+        let Some(offered) = check() else {
+            return false;
+        };
         let mut slot = self.simulator.locked();
         if let Some(existing) = *slot {
             return existing;
@@ -345,11 +358,13 @@ impl Offer {
         offered
     }
 
-    fn resolve_advisor(&self, check: &dyn Fn() -> bool) -> bool {
+    fn resolve_advisor(&self, check: &dyn Fn() -> Option<bool>) -> bool {
         if let Some(offered) = *self.advisor.locked() {
             return offered;
         }
-        let offered = check();
+        let Some(offered) = check() else {
+            return false;
+        };
         let mut slot = self.advisor.locked();
         if let Some(existing) = *slot {
             return existing;
@@ -362,11 +377,13 @@ impl Offer {
         offered
     }
 
-    fn resolve_space_chief(&self, check: &dyn Fn() -> bool) -> bool {
+    fn resolve_space_chief(&self, check: &dyn Fn() -> Option<bool>) -> bool {
         if let Some(offered) = *self.space_chief.locked() {
             return offered;
         }
-        let offered = check();
+        let Some(offered) = check() else {
+            return false;
+        };
         let mut slot = self.space_chief.locked();
         if let Some(existing) = *slot {
             return existing;
@@ -379,11 +396,13 @@ impl Offer {
         offered
     }
 
-    fn resolve_org_offer(&self, check: &dyn Fn() -> OrgOffer) -> OrgOffer {
+    fn resolve_org_offer(&self, check: &dyn Fn() -> Option<OrgOffer>) -> OrgOffer {
         if let Some(offered) = *self.org_offer.locked() {
             return offered;
         }
-        let offered = check();
+        let Some(offered) = check() else {
+            return OrgOffer::default();
+        };
         let mut slot = self.org_offer.locked();
         if let Some(existing) = *slot {
             return existing;
@@ -394,6 +413,39 @@ impl Offer {
             self.rebuild_built();
         }
         offered
+    }
+
+    fn resolve_all_offers(&self, relays: &Relays, fast: bool) {
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                if fast {
+                    self.resolve_simulator(&*relays.simulator_fast);
+                } else {
+                    self.resolve_simulator(&*relays.simulator);
+                }
+            });
+            scope.spawn(|| {
+                if fast {
+                    self.resolve_advisor(&*relays.advisor_fast);
+                } else {
+                    self.resolve_advisor(&*relays.advisor);
+                }
+            });
+            scope.spawn(|| {
+                if fast {
+                    self.resolve_space_chief(&*relays.space_chief_fast);
+                } else {
+                    self.resolve_space_chief(&*relays.space_chief);
+                }
+            });
+            scope.spawn(|| {
+                if fast {
+                    self.resolve_org_offer(&*relays.org_offer_fast);
+                } else {
+                    self.resolve_org_offer(&*relays.org_offer);
+                }
+            });
+        });
     }
 
     #[cfg(test)]
@@ -576,14 +628,14 @@ struct Relays {
     patient: Box<Relay<'static>>,
     quick: Box<Relay<'static>>,
     list_quick: Box<Relay<'static>>,
-    simulator: Box<dyn Fn() -> bool + Send + Sync>,
-    simulator_fast: Box<dyn Fn() -> bool + Send + Sync>,
-    advisor: Box<dyn Fn() -> bool + Send + Sync>,
-    advisor_fast: Box<dyn Fn() -> bool + Send + Sync>,
-    space_chief: Box<dyn Fn() -> bool + Send + Sync>,
-    space_chief_fast: Box<dyn Fn() -> bool + Send + Sync>,
-    org_offer: Box<dyn Fn() -> OrgOffer + Send + Sync>,
-    org_offer_fast: Box<dyn Fn() -> OrgOffer + Send + Sync>,
+    simulator: Box<dyn Fn() -> Option<bool> + Send + Sync>,
+    simulator_fast: Box<dyn Fn() -> Option<bool> + Send + Sync>,
+    advisor: Box<dyn Fn() -> Option<bool> + Send + Sync>,
+    advisor_fast: Box<dyn Fn() -> Option<bool> + Send + Sync>,
+    space_chief: Box<dyn Fn() -> Option<bool> + Send + Sync>,
+    space_chief_fast: Box<dyn Fn() -> Option<bool> + Send + Sync>,
+    org_offer: Box<dyn Fn() -> Option<OrgOffer> + Send + Sync>,
+    org_offer_fast: Box<dyn Fn() -> Option<OrgOffer> + Send + Sync>,
 }
 
 impl Relays {
@@ -660,10 +712,7 @@ fn serve(offer: Arc<Offer>, agent_id: String) {
                     if !initialized.swap(true, Ordering::AcqRel) {
                         let (offer, relays) = (Arc::clone(&offer), Arc::clone(&relays));
                         std::thread::spawn(move || {
-                            offer.resolve_simulator(&*relays.simulator);
-                            offer.resolve_advisor(&*relays.advisor);
-                            offer.resolve_space_chief(&*relays.space_chief);
-                            offer.resolve_org_offer(&*relays.org_offer);
+                            offer.resolve_all_offers(&relays, false);
                             watch(&offer, &*relays.patient, &*relays.quick);
                         });
                     }
@@ -701,10 +750,7 @@ fn serve(offer: Arc<Offer>, agent_id: String) {
                 let (offer, relays) = (Arc::clone(&offer), Arc::clone(&relays));
                 std::thread::spawn(move || {
                     let tools = if offer.omit_instructions && !offer.gateway {
-                        offer.resolve_simulator(&*relays.simulator_fast);
-                        offer.resolve_advisor(&*relays.advisor_fast);
-                        offer.resolve_space_chief(&*relays.space_chief_fast);
-                        offer.resolve_org_offer(&*relays.org_offer_fast);
+                        offer.resolve_all_offers(&relays, true);
                         list(&offer, &*relays.list_quick)
                     } else {
                         list(&offer, &*relays.quick)
@@ -1080,9 +1126,7 @@ fn call_by_deadline(
     };
     let (answer, answered) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        offer.resolve_simulator(&*relays.simulator);
-        offer.resolve_space_chief(&*relays.space_chief);
-        offer.resolve_org_offer(&*relays.org_offer);
+        offer.resolve_all_offers(&relays, false);
         let _ = answer.send(call(
             &offer,
             &*relays.quick,

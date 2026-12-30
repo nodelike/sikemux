@@ -5004,3 +5004,164 @@ async fn revoked_org_projects_in_space_are_listed_and_relinkable_without_cross_o
         "relinking must preserve existing chats"
     );
 }
+
+#[tokio::test]
+async fn org_update_diff_shows_exact_field_changes_and_validates_default_project_role() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core = Core::new(Default::default(), Some(dir.path())).expect("core");
+    let org_id = "org-swishx";
+    let proj_uuid = "11111111-2222-3333-4444-555555555555";
+
+    setup_space_chief(
+        &core,
+        "space-swishx",
+        "SwishX",
+        Some(org_id),
+        "chief-swishx",
+    );
+    let mut studio = sample_org_project(
+        org_id,
+        proj_uuid,
+        "Studio",
+        ProjectRole::Lead,
+        true,
+        true,
+        OrgProjectStatus::Active,
+    );
+    studio.discoverable = true;
+    seed_org_catalog(&core, org_id, OrgRole::Owner, true, vec![studio]);
+
+    // 1. org_update changing defaultAccess, defaultProjectRole, and discoverable renders exact
+    //    before -> after field changes in the plan diff.
+    let plan = tool_plan(
+        &core,
+        &make_request(
+            "chief-swishx",
+            "project.plan",
+            json!({
+                "summary": "Tighten Studio access defaults",
+                "operations": [
+                    {
+                        "op": "org_update",
+                        "orgProjectId": proj_uuid,
+                        "defaultAccess": "assigned_only",
+                        "defaultProjectRole": "viewer",
+                        "discoverable": false
+                    }
+                ]
+            }),
+        ),
+    )
+    .await
+    .expect("org_update plan");
+    assert_eq!(plan["valid"], true, "refusals: {:?}", plan["refusals"]);
+    let diff = plan["diff"][0].as_str().expect("diff line");
+    assert!(
+        diff.contains("defaultAccess: all_members -> assigned_only"),
+        "expected defaultAccess before -> after in diff, got: {diff}"
+    );
+    assert!(
+        diff.contains("defaultProjectRole: contributor -> viewer"),
+        "expected defaultProjectRole before -> after in diff, got: {diff}"
+    );
+    assert!(
+        diff.contains("discoverable: true -> false"),
+        "expected discoverable before -> after in diff, got: {diff}"
+    );
+
+    // 2. org_update with ONLY defaultProjectRole is accepted (not refused as missing_field).
+    let role_only = tool_plan(
+        &core,
+        &make_request(
+            "chief-swishx",
+            "project.plan",
+            json!({
+                "operations": [
+                    {
+                        "op": "org_update",
+                        "orgProjectId": proj_uuid,
+                        "defaultProjectRole": "viewer"
+                    }
+                ]
+            }),
+        ),
+    )
+    .await
+    .expect("role_only plan");
+    assert_eq!(
+        role_only["valid"], true,
+        "refusals: {:?}",
+        role_only["refusals"]
+    );
+    assert!(
+        role_only["diff"][0]
+            .as_str()
+            .is_some_and(|d| d.contains("defaultProjectRole: contributor -> viewer")),
+        "unexpected role_only diff: {}",
+        role_only["diff"]
+    );
+
+    // 3. create (scope: org) accepts defaultAccess + defaultProjectRole and surfaces them in diff.
+    let create_plan = tool_plan(
+        &core,
+        &make_request(
+            "chief-swishx",
+            "project.plan",
+            json!({
+                "operations": [
+                    {
+                        "op": "create",
+                        "scope": "org",
+                        "name": "Viewer Portal",
+                        "defaultAccess": "all_members",
+                        "defaultProjectRole": "viewer"
+                    }
+                ]
+            }),
+        ),
+    )
+    .await
+    .expect("org create plan");
+    assert_eq!(
+        create_plan["valid"], true,
+        "refusals: {:?}",
+        create_plan["refusals"]
+    );
+    let create_diff = create_plan["diff"][0].as_str().expect("create diff");
+    assert!(
+        create_diff.contains("defaultAccess: all_members")
+            && create_diff.contains("defaultProjectRole: viewer"),
+        "expected defaultAccess and defaultProjectRole in org create diff: {create_diff}"
+    );
+
+    // 4. Invalid defaultProjectRole / defaultAccess are refused during planning.
+    let invalid = tool_plan(
+        &core,
+        &make_request(
+            "chief-swishx",
+            "project.plan",
+            json!({
+                "operations": [
+                    {
+                        "op": "org_update",
+                        "orgProjectId": proj_uuid,
+                        "defaultProjectRole": "superuser"
+                    },
+                    {
+                        "op": "org_update",
+                        "orgProjectId": proj_uuid,
+                        "defaultAccess": "public"
+                    }
+                ]
+            }),
+        ),
+    )
+    .await
+    .expect("invalid plan");
+    assert_eq!(invalid["valid"], false);
+    let refusals = invalid["refusals"].as_array().expect("refusals");
+    assert_eq!(refusals.len(), 2);
+    assert!(refusals
+        .iter()
+        .all(|r| r["code"] == json!("invalid_argument")));
+}

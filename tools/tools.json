@@ -2431,9 +2431,9 @@
       "row": {"verb": "list", "kind": "read", "icon": "folder", "target": ["{orgId}", "projects"]},
       "method": "project.list",
       "offered": "space_chief",
-      "description": "List Space/org projects with RBAC capabilities, activity, and grouping hints.",
+      "description": "List Space/org projects, RBAC, activity, grouping hints.",
       "properties": {
-        "refreshCatalog": {"type": "boolean", "description": "Conditional ETag catalog refresh"},
+        "refreshCatalog": {"type": "boolean", "description": "Conditional ETag refresh"},
         "includeArchived": {"type": "boolean"},
         "includeGroupingHints": {"type": "boolean"},
         "orgId": {"type": "string", "minLength": 1, "maxLength": 128}
@@ -2445,7 +2445,7 @@
       "row": {"verb": "plan", "kind": "read", "icon": "folder", "target": ["{summary}", "project changes"]},
       "method": "project.plan",
       "offered": "space_chief",
-      "description": "Dry-run, validate RBAC/boundaries, order operations, and preview diffs.",
+      "description": "Dry-run, validate RBAC, order ops, preview diffs.",
       "properties": {
         "summary": {"type": "string", "maxLength": 200},
         "operations": {
@@ -2490,6 +2490,7 @@
               "slug": {"type": "string", "minLength": 1, "maxLength": 80},
               "description": {"type": "string", "maxLength": 500},
               "defaultAccess": {"type": "string", "enum": ["all_members", "assigned_only"]},
+              "defaultProjectRole": {"type": "string", "enum": ["viewer", "contributor", "lead"]},
               "discoverable": {"type": "boolean"},
               "folder": {"type": "string", "maxLength": 4096},
               "initGit": {"type": "boolean"},
@@ -2537,7 +2538,7 @@
       "row": {"verb": "apply", "kind": "edit", "icon": "folder", "target": ["{planId}", "project plan"]},
       "method": "project.apply",
       "offered": "space_chief",
-      "description": "Apply a validated planId (blocks on human approval for bulk, merge, or org writes).",
+      "description": "Apply a planId (approval gate for bulk/merge/org writes).",
       "properties": {
         "planId": {"type": "string", "minLength": 1, "maxLength": 128},
         "stateRevision": {"type": "string", "minLength": 1, "maxLength": 128}
@@ -2549,7 +2550,7 @@
       "row": {"verb": "undo", "kind": "edit", "icon": "folder", "target": ["{batchUndoToken}", "project changes"]},
       "method": "project.undo",
       "offered": "space_chief",
-      "description": "Roll back reversible local ops from a batchUndoToken in reverse order.",
+      "description": "Roll back reversible local ops via batchUndoToken.",
       "properties": {
         "batchUndoToken": {"type": "string", "minLength": 1, "maxLength": 128}
       },
@@ -2659,7 +2660,7 @@
           "type": "array",
           "minItems": 1,
           "maxItems": 32,
-          "description": "Org ops (group_*, grant_*, *_request_*, invite_*, member_*, project_break_glass, shed_*, lease_takeover, device_*, repo_rule_*, git_connection_delete, federation_*)",
+          "description": "Ops array (supports group_create ref -> $ref groupId chaining). Call guide(tool: \"org_plan\") for exact op names & fields.",
           "items": {"type": "object"}
         }
       },

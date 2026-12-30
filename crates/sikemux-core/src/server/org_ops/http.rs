@@ -49,6 +49,13 @@ impl OrgHttp {
         self.request(Method::GET, path, None).await
     }
 
+    pub(crate) async fn get_optional(&self, path: &str) -> Result<Option<Value>, String> {
+        match self.request_with_status(Method::GET, path, None).await? {
+            (StatusCode::NOT_FOUND | StatusCode::NOT_IMPLEMENTED, _) => Ok(None),
+            (status, text) => Self::parse_response(status, path, &text).map(Some),
+        }
+    }
+
     pub(crate) async fn post(&self, path: &str, body: Option<Value>) -> Result<Value, String> {
         self.request(Method::POST, path, body).await
     }
@@ -67,6 +74,16 @@ impl OrgHttp {
         path: &str,
         body: Option<Value>,
     ) -> Result<Value, String> {
+        let (status, text) = self.request_with_status(method, path, body).await?;
+        Self::parse_response(status, path, &text)
+    }
+
+    async fn request_with_status(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<(StatusCode, String), String> {
         let upload = body
             .map(|value| {
                 serde_json::to_vec(&value)
@@ -87,8 +104,12 @@ impl OrgHttp {
             .text()
             .await
             .map_err(|e| format!("could not read org server response from {path}: {e}"))?;
+        Ok((status, text))
+    }
+
+    fn parse_response(status: StatusCode, path: &str, text: &str) -> Result<Value, String> {
         if !status.is_success() {
-            return Err(format_org_http_error(status, path, &text));
+            return Err(format_org_http_error(status, path, text));
         }
         let trimmed = text.trim();
         if status == StatusCode::NO_CONTENT || trimmed.is_empty() {

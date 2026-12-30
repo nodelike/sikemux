@@ -2231,11 +2231,11 @@ fn gateway_list_does_not_block_on_core_ipc_and_resolves_simulator_lazily() {
     let checks = std::sync::atomic::AtomicUsize::new(0);
     assert!(offer.resolve_simulator(&|| {
         checks.fetch_add(1, Ordering::Relaxed);
-        true
+        Some(true)
     }));
     assert!(offer.resolve_simulator(&|| {
         checks.fetch_add(1, Ordering::Relaxed);
-        false
+        Some(false)
     }));
     assert_eq!(checks.load(Ordering::Relaxed), 1);
     assert!(
@@ -3577,4 +3577,77 @@ fn project_cwd_requires_absolute_path_and_canonicalizes_symlinks() {
             Some(expected)
         );
     }
+}
+
+#[test]
+fn org_and_project_get_antigravity_always_load_when_offered_and_guide_lists_exact_ops() {
+    // 1. Org Space @Chief gets antigravity/alwaysLoad on both `org` and `project`.
+    let org_manifest = Manifest::load()
+        .with_git(true)
+        .with_space_chief(true)
+        .with_org_space_chief(true)
+        .with_org_project_chief(false)
+        .offering(false);
+    let decls = org_manifest.declarations(&[], false);
+    for scoped in ["org", "project"] {
+        let decl = decls
+            .iter()
+            .find(|d| field(d, "name") == scoped)
+            .unwrap_or_else(|| panic!("expected {scoped} in org space chief declarations"));
+        assert_eq!(
+            decl.pointer("/_meta/antigravity~1alwaysLoad"),
+            Some(&json!(true)),
+            "{scoped} must be eagerly loaded on Antigravity when offered: {decl}"
+        );
+    }
+
+    // 2. guide(tool: "org_plan") lists exact op names & $ref chaining instead of wildcards.
+    let org_plan_doc = org_manifest
+        .tool_schema_text(&[], false, "org_plan")
+        .expect("guide(tool: org_plan)");
+    for required_token in [
+        "group_create",
+        "group_add_members",
+        "grant_set",
+        "grant_revoke",
+        "federation_create",
+        "\"$<ref>\"",
+    ] {
+        assert!(
+            org_plan_doc.contains(required_token),
+            "guide(tool: org_plan) missing `{required_token}`:\n{org_plan_doc}"
+        );
+    }
+    assert!(
+        !org_plan_doc.contains("group_*"),
+        "guide(tool: org_plan) should not rely on wildcard op hints:\n{org_plan_doc}"
+    );
+
+    // 3. guide(tool: "project_plan") includes org_update and defaultProjectRole.
+    let project_plan_doc = org_manifest
+        .tool_schema_text(&[], false, "project_plan")
+        .expect("guide(tool: project_plan)");
+    assert!(
+        project_plan_doc.contains("org_update") && project_plan_doc.contains("defaultProjectRole"),
+        "guide(tool: project_plan) missing org_update/defaultProjectRole:\n{project_plan_doc}"
+    );
+
+    // 4. Transient IPC timeout/error on org_offer must NOT permanently cache false.
+    let offer = Offer::new(None, None, None, None, false, true, false, true);
+    assert_eq!(offer.resolve_org_offer(&|| None), OrgOffer::default());
+    assert!(
+        !offer.manifest().is_offered(&[], false, "org"),
+        "before IPC responds, org stays unoffered"
+    );
+    let resolved = offer.resolve_org_offer(&|| {
+        Some(OrgOffer {
+            org_space_chief: true,
+            org_project_chief: false,
+        })
+    });
+    assert!(resolved.org_space_chief);
+    assert!(
+        offer.manifest().is_offered(&[], false, "org"),
+        "subsequent successful org_offer IPC must upgrade manifest to offer org"
+    );
 }

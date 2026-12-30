@@ -740,7 +740,10 @@ impl Manifest {
             if decl
                 .get("name")
                 .and_then(Value::as_str)
-                .is_some_and(|name| ANTIGRAVITY_ALWAYS_LOAD.contains(&name))
+                .is_some_and(|name| {
+                    ANTIGRAVITY_ALWAYS_LOAD.contains(&name)
+                        || ANTIGRAVITY_SCOPED_ALWAYS_LOAD.contains(&name)
+                })
             {
                 merge_always_load_antigravity(decl);
             }
@@ -1318,6 +1321,10 @@ pub const ANTIGRAVITY_ALWAYS_LOAD: &[&str] = &[
     "guide",
 ];
 
+/// Scoped Space/Org `@Chief`-only families stamped with `antigravity/alwaysLoad` when offered,
+/// so Antigravity loads their native schemas directly (0 B for non-Chief agents).
+pub const ANTIGRAVITY_SCOPED_ALWAYS_LOAD: &[&str] = &["project", "org"];
+
 pub fn strip_mcp_prefix(name: &str) -> &str {
     name.strip_prefix("mcp__sikemux-tools__")
         .or_else(|| name.strip_prefix("mcp_sikemux-tools_"))
@@ -1809,10 +1816,69 @@ fn enum_values(choices: &[Value]) -> Vec<String> {
         .collect()
 }
 
+fn tool_extra_guide_doc(tool_name: &str) -> Option<&'static str> {
+    match tool_name {
+        "org_plan" => Some(
+            "\nSupported `ops` items (* = required; `$ref` chaining: set `ref` on `group_create`, then pass `\"$<ref>\"` as `groupId` in later ops):\n\
+- group_create: name* (<=80), ref (optional handle, e.g. \"team_a\" -> \"$team_a\")\n\
+- group_rename: groupId* (or $ref), name* (<=80)\n\
+- group_delete: groupId* (or $ref)\n\
+- group_add_members / group_remove_members: groupId* (or $ref), memberId or memberIds (string[])\n\
+- grant_set: projectId*, role* (viewer|contributor|lead), subjectType (member|team|group; inferred if omitted), memberId or groupId (or $ref), canApproveProduction (bool)\n\
+- grant_revoke: projectId*, grantId or (subjectType + memberId|groupId)\n\
+- project_request_create: kind* (create_project|attach_repo|access_project), targetProjectId (required for attach_repo/access_project), slug, name, description, defaultAccess, discoverable, repos, requestedRole, reason\n\
+- project_request_cancel: requestId*, reason\n\
+- project_request_approve: requestId*, decisionNote, roleOverride, addRepoRules, resolutionKind\n\
+- project_request_reject: requestId*, decisionNote\n\
+- repo_request_create: target*, reason\n\
+- repo_request_approve / repo_request_deny: requestId*, decisionNote\n\
+- invite_create: role (owner|admin|member|guest; default member), email\n\
+- invite_revoke: inviteId*\n\
+- member_role_set: memberId*, role* (owner|admin|member|guest)\n\
+- member_remove: memberId*\n\
+- project_break_glass: projectId*, reason* (>=5 chars)\n\
+- shed_enroll_token_create: label (<=120), ttlSecs (60..3600)\n\
+- shed_revoke: shedId*, reason\n\
+- shed_revoke_member: memberId (omit to revoke all org shed tickets)\n\
+- lease_takeover: projectIdentity*, holderHost*, holderName, ttlMs (5000..300000), activeRuns\n\
+- device_approve / device_reject / device_revoke: deviceId*\n\
+- repo_rule_add: target* (e.g. github.com/org or github.com/org/repo)\n\
+- repo_rule_remove: ruleId*\n\
+- git_connection_delete: connectionId*\n\
+- federation_create: label* (<=128), projectBinding* ({kind, value}), allowedCaps, maxDailyWakes (1..500), ttlSecs (60..2592000)\n\
+- federation_accept: inviteToken*, label* (<=128), projectBinding* ({kind, value})\n\
+- federation_revoke: federationId*",
+        ),
+        "org_project_access" => Some(
+            "\nSupported `ops` items when `op: \"plan\"` (strictly scoped to this project):\n\
+- grant_set: role* (viewer|contributor|lead), subjectType (member|team|group), memberId or groupId, canApproveProduction (bool)\n\
+- grant_revoke: grantId or (subjectType + memberId|groupId)",
+        ),
+        "project_plan" => Some(
+            "\nOperation fields by `op` (* = required; `create` supports `ref`, referenced as `\"$<ref>\"` in downstream `projectId`/`targetProjectId`/`sourceProjectIds`/`orgProjectId`):\n\
+- create (scope: local|org): name*, ref, folder, initGit (local); slug, description, defaultAccess (all_members|assigned_only), defaultProjectRole (viewer|contributor|lead), discoverable, repos (org)\n\
+- rename (scope: local|org): projectId* (or orgProjectId for org), name*\n\
+- attach_repo / detach_repo / set_primary_repo: projectId*, repoPath/repoId, alias, primary\n\
+- merge: targetProjectId*, sourceProjectIds*, stopChief\n\
+- connect_org: projectId*, orgProjectId*\n\
+- keep_local: projectId*\n\
+- publish_org: projectId*, name, slug, description, defaultAccess (all_members|assigned_only), defaultProjectRole (viewer|contributor|lead), discoverable, repos\n\
+- org_update: orgProjectId (or projectId), name, description, defaultAccess (all_members|assigned_only), defaultProjectRole (viewer|contributor|lead), discoverable\n\
+- org_attach_repo: orgProjectId (or projectId), provider*, remoteUrl*, repoSlug*, alias, defaultBranch, isPrimary\n\
+- org_detach_repo: orgProjectId (or projectId), orgRepoId*\n\
+- org_archive / org_restore: orgProjectId (or projectId)",
+        ),
+        _ => None,
+    }
+}
+
 fn format_tool_schema(tool: &Tool) -> String {
     let mut out = format!("{}: {}", tool.name, tool.description);
     if tool.properties.is_empty() {
         out.push_str("\nParameters: none");
+        if let Some(extra) = tool_extra_guide_doc(&tool.name) {
+            out.push_str(extra);
+        }
         return out;
     }
     if tool.required.is_empty() {
@@ -1840,6 +1906,9 @@ fn format_tool_schema(tool: &Tool) -> String {
         } else {
             out.push_str(&format!("\n- {prop}{meta}: {desc}"));
         }
+    }
+    if let Some(extra) = tool_extra_guide_doc(&tool.name) {
+        out.push_str(extra);
     }
     out
 }
@@ -1870,6 +1939,9 @@ fn format_action_schema(family: &str, action: &str, tool: &Tool) -> String {
         } else {
             out.push_str(&format!("\n- {prop}{meta}: {desc}"));
         }
+    }
+    if let Some(extra) = tool_extra_guide_doc(&tool.name) {
+        out.push_str(extra);
     }
     out
 }

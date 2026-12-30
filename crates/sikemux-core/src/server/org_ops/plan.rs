@@ -2,7 +2,7 @@
 //! TOCTOU hashing (`stateRevision`), blast-radius inspection, and operation execution for
 //! `org.plan` / `org.apply` and scoped `org.project.access`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -59,6 +59,8 @@ pub(crate) struct PlannedOp {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RawOrgOp {
     pub op: String,
+    #[serde(default, rename = "ref")]
+    pub ref_name: Option<String>,
     #[serde(default, alias = "teamId")]
     pub group_id: Option<String>,
     #[serde(default)]
@@ -1070,6 +1072,148 @@ fn validate_federation_caps(raw: &[String]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+#[derive(Clone, Debug)]
+struct PlannedGroupRef {
+    name: String,
+    member_count: u64,
+    grant_count: u64,
+    deleted: bool,
+}
+
+enum ResolvedGroupRef {
+    Existing(TeamInfo),
+    Planned {
+        ref_key: String,
+        name: String,
+        member_count: u64,
+        grant_count: u64,
+    },
+}
+
+fn is_ref_id(raw: &str) -> bool {
+    raw.starts_with('$')
+}
+
+fn normalize_and_validate_ref(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let name = trimmed.strip_prefix('$').unwrap_or(trimmed);
+    if name.is_empty() || name.len() > 64 {
+        return Err(
+            "`ref` must be 1..=64 ASCII alphanumeric, `_`, or `-` characters (optional leading `$`)."
+                .to_owned(),
+        );
+    }
+    if !name
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+    {
+        return Err(format!(
+            "Invalid `ref` `{trimmed}`: only ASCII letters, digits, `_`, and `-` are allowed."
+        ));
+    }
+    Ok(format!("${name}"))
+}
+
+fn resolve_group_ref_for_plan(
+    gid: &str,
+    idx: usize,
+    snap: &OrgSnapshot,
+    planned_group_refs: &HashMap<String, PlannedGroupRef>,
+    declared_refs: &HashMap<String, usize>,
+) -> Result<ResolvedGroupRef, PlanRefusal> {
+    if is_ref_id(gid) {
+        let normalized = match normalize_and_validate_ref(gid) {
+            Ok(key) => key,
+            Err(reason) => {
+                return Err(PlanRefusal {
+                    op_index: Some(idx),
+                    code: "invalid_ref",
+                    reason,
+                });
+            }
+        };
+        if let Some(planned) = planned_group_refs.get(&normalized) {
+            if planned.deleted {
+                return Err(PlanRefusal {
+                    op_index: Some(idx),
+                    code: "not_found",
+                    reason: format!(
+                        "Group `{normalized}` was already deleted earlier in this plan."
+                    ),
+                });
+            }
+            return Ok(ResolvedGroupRef::Planned {
+                ref_key: normalized,
+                name: planned.name.clone(),
+                member_count: planned.member_count,
+                grant_count: planned.grant_count,
+            });
+        }
+        return Err(match declared_refs.get(&normalized) {
+            Some(&decl_idx) if decl_idx == idx => PlanRefusal {
+                op_index: Some(idx),
+                code: "cyclic_ref",
+                reason: format!("Operation cannot reference its own `ref` `{normalized}`."),
+            },
+            Some(&decl_idx) if decl_idx > idx => PlanRefusal {
+                op_index: Some(idx),
+                code: "forward_ref",
+                reason: format!(
+                    "Forward `$ref` `{normalized}` is declared at step #{} (declare `group_create` with `ref` before referencing it).",
+                    decl_idx + 1
+                ),
+            },
+            Some(&decl_idx) => PlanRefusal {
+                op_index: Some(idx),
+                code: "ref_producer_refused",
+                reason: format!(
+                    "Upstream `group_create` for `{normalized}` (step #{}) was refused.",
+                    decl_idx + 1
+                ),
+            },
+            None => PlanRefusal {
+                op_index: Some(idx),
+                code: "unknown_ref",
+                reason: format!(
+                    "Unknown `$ref` `{normalized}` (declare it with `ref` on an earlier `group_create`)."
+                ),
+            },
+        });
+    }
+    snap.teams
+        .get(gid)
+        .cloned()
+        .map(ResolvedGroupRef::Existing)
+        .ok_or_else(|| PlanRefusal {
+            op_index: Some(idx),
+            code: "not_found",
+            reason: format!("Group `{gid}` not found."),
+        })
+}
+
+fn resolve_ref_or_id(raw: &str, ref_ids: &HashMap<String, String>) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if is_ref_id(trimmed) {
+        let key = normalize_and_validate_ref(trimmed)?;
+        ref_ids
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| format!("Unresolved `$ref` `{key}` during apply."))
+    } else {
+        Ok(trimmed.to_owned())
+    }
+}
+
+fn extract_created_group_id(resp: &Value) -> Option<String> {
+    resp.get("id")
+        .or_else(|| resp.pointer("/team/id"))
+        .or_else(|| resp.pointer("/group/id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 pub(crate) fn evaluate_plan(
     raw_ops: Vec<RawOrgOp>,
     snap: &OrgSnapshot,
@@ -1089,6 +1233,24 @@ pub(crate) fn evaluate_plan(
     let mut owners_removed_or_demoted: BTreeSet<String> = BTreeSet::new();
     let mut group_adds: HashMap<String, usize> = HashMap::new();
     let mut group_removes: HashMap<String, usize> = HashMap::new();
+
+    let mut declared_refs: HashMap<String, usize> = HashMap::new();
+    for (idx, op) in raw_ops.iter().enumerate() {
+        if op.op.trim() == "group_create" {
+            if let Some(raw_ref) = op
+                .ref_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Ok(key) = normalize_and_validate_ref(raw_ref) {
+                    declared_refs.entry(key).or_insert(idx);
+                }
+            }
+        }
+    }
+    let mut seen_ref_decls: HashSet<String> = HashSet::new();
+    let mut planned_group_refs: HashMap<String, PlannedGroupRef> = HashMap::new();
 
     if raw_ops.is_empty() {
         refusals.push(PlanRefusal {
@@ -1117,6 +1279,24 @@ pub(crate) fn evaluate_plan(
                 ),
             });
             continue;
+        }
+
+        if let Some(raw_ref) = raw
+            .ref_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if op_name != "group_create" {
+                refusals.push(PlanRefusal {
+                    op_index: Some(idx),
+                    code: "invalid_ref",
+                    reason: format!(
+                        "Only `group_create` may declare a `ref` (got `{op_name}` with `ref: \"{raw_ref}\"`)."
+                    ),
+                });
+                continue;
+            }
         }
 
         if let Some(fixed_project) = project_only_id {
@@ -1158,6 +1338,35 @@ pub(crate) fn evaluate_plan(
                     });
                     continue;
                 }
+                let normalized_ref = if let Some(raw_ref) = raw
+                    .ref_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let key = match normalize_and_validate_ref(raw_ref) {
+                        Ok(k) => k,
+                        Err(reason) => {
+                            refusals.push(PlanRefusal {
+                                op_index: Some(idx),
+                                code: "invalid_ref",
+                                reason,
+                            });
+                            continue;
+                        }
+                    };
+                    if !seen_ref_decls.insert(key.clone()) {
+                        refusals.push(PlanRefusal {
+                            op_index: Some(idx),
+                            code: "duplicate_ref",
+                            reason: format!("Duplicate `ref` `{key}` in org plan."),
+                        });
+                        continue;
+                    }
+                    Some(key)
+                } else {
+                    None
+                };
                 let name = raw.name.as_deref().map(str::trim).unwrap_or_default();
                 if name.is_empty() || name.len() > 80 {
                     refusals.push(PlanRefusal {
@@ -1168,7 +1377,22 @@ pub(crate) fn evaluate_plan(
                     });
                     continue;
                 }
-                let desc = format!("Create manual group \"{name}\"");
+                let desc = match &normalized_ref {
+                    Some(ref_key) => {
+                        raw.ref_name = Some(ref_key.clone());
+                        planned_group_refs.insert(
+                            ref_key.clone(),
+                            PlannedGroupRef {
+                                name: name.to_owned(),
+                                member_count: 0,
+                                grant_count: 0,
+                                deleted: false,
+                            },
+                        );
+                        format!("Create manual group \"{name}\" (ref `{ref_key}`)")
+                    }
+                    None => format!("Create manual group \"{name}\""),
+                };
                 diff.push(desc.clone());
                 planned.push(PlannedOp {
                     index: idx,
@@ -1199,15 +1423,35 @@ pub(crate) fn evaluate_plan(
                     });
                     continue;
                 }
-                let Some(team) = snap.teams.get(gid) else {
-                    refusals.push(PlanRefusal {
-                        op_index: Some(idx),
-                        code: "not_found",
-                        reason: format!("Group `{gid}` not found."),
-                    });
-                    continue;
+                let resolved = match resolve_group_ref_for_plan(
+                    gid,
+                    idx,
+                    snap,
+                    &planned_group_refs,
+                    &declared_refs,
+                ) {
+                    Ok(g) => g,
+                    Err(refusal) => {
+                        refusals.push(refusal);
+                        continue;
+                    }
                 };
-                let desc = format!("Rename group \"{}\" (`{gid}`) to \"{name}\"", team.name);
+                let desc = match resolved {
+                    ResolvedGroupRef::Existing(team) => {
+                        format!("Rename group \"{}\" (`{gid}`) to \"{name}\"", team.name)
+                    }
+                    ResolvedGroupRef::Planned {
+                        ref_key,
+                        name: old_name,
+                        ..
+                    } => {
+                        raw.group_id = Some(ref_key.clone());
+                        if let Some(entry) = planned_group_refs.get_mut(&ref_key) {
+                            entry.name = name.to_owned();
+                        }
+                        format!("Rename new group \"{old_name}\" (`{ref_key}`) to \"{name}\"")
+                    }
+                };
                 diff.push(desc.clone());
                 planned.push(PlannedOp {
                     index: idx,
@@ -1226,27 +1470,60 @@ pub(crate) fn evaluate_plan(
                     });
                     continue;
                 }
-                let gid = raw.group_id.as_deref().map(str::trim).unwrap_or_default();
-                let Some(team) = snap.teams.get(gid) else {
-                    refusals.push(PlanRefusal {
-                        op_index: Some(idx),
-                        code: "not_found",
-                        reason: format!("Group `{gid}` not found."),
-                    });
-                    continue;
+                let gid = raw
+                    .group_id
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_owned();
+                let resolved = match resolve_group_ref_for_plan(
+                    &gid,
+                    idx,
+                    snap,
+                    &planned_group_refs,
+                    &declared_refs,
+                ) {
+                    Ok(g) => g,
+                    Err(refusal) => {
+                        refusals.push(refusal);
+                        continue;
+                    }
                 };
-                let has_blast = team.member_count > 0 || team.grant_count > 0;
+                let (label, target_key, member_count, grant_count) = match resolved {
+                    ResolvedGroupRef::Existing(team) => (
+                        format!("group \"{}\"", team.name),
+                        gid.to_owned(),
+                        team.member_count,
+                        team.grant_count,
+                    ),
+                    ResolvedGroupRef::Planned {
+                        ref_key,
+                        name,
+                        member_count,
+                        grant_count,
+                    } => {
+                        raw.group_id = Some(ref_key.clone());
+                        if let Some(entry) = planned_group_refs.get_mut(&ref_key) {
+                            entry.deleted = true;
+                        }
+                        (
+                            format!("new group \"{name}\""),
+                            ref_key,
+                            member_count,
+                            grant_count,
+                        )
+                    }
+                };
+                let has_blast = member_count > 0 || grant_count > 0;
                 let op_tier = if has_blast { PlanTier::B } else { PlanTier::A };
                 if op_tier == PlanTier::B {
                     tier = PlanTier::B;
                     warnings.push(format!(
-                        "Deleting group \"{}\" (`{gid}`) affects {} member(s) and revokes {} project grant(s) (may also revoke PDEK vault access and shed leases).",
-                        team.name, team.member_count, team.grant_count
+                        "Deleting {label} (`{target_key}`) affects {member_count} member(s) and revokes {grant_count} project grant(s) (may also revoke PDEK vault access and shed leases)."
                     ));
                 }
                 let desc = format!(
-                    "Delete group \"{}\" (`{gid}`; {} member(s), {} grant(s))",
-                    team.name, team.member_count, team.grant_count
+                    "Delete {label} (`{target_key}`; {member_count} member(s), {grant_count} grant(s))"
                 );
                 diff.push(desc.clone());
                 planned.push(PlannedOp {
@@ -1268,22 +1545,50 @@ pub(crate) fn evaluate_plan(
                     });
                     continue;
                 }
-                let gid = raw.group_id.as_deref().map(str::trim).unwrap_or_default();
-                let Some(team) = snap.teams.get(gid) else {
-                    refusals.push(PlanRefusal {
-                        op_index: Some(idx),
-                        code: "not_found",
-                        reason: format!("Group `{gid}` not found."),
-                    });
-                    continue;
+                let gid = raw
+                    .group_id
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_owned();
+                let resolved = match resolve_group_ref_for_plan(
+                    &gid,
+                    idx,
+                    snap,
+                    &planned_group_refs,
+                    &declared_refs,
+                ) {
+                    Ok(g) => g,
+                    Err(refusal) => {
+                        refusals.push(refusal);
+                        continue;
+                    }
                 };
-                if team.idp_managed {
+                let (counter_key, team_name, grant_count, idp_managed, planned_ref_key) =
+                    match resolved {
+                        ResolvedGroupRef::Existing(team) => (
+                            gid.to_owned(),
+                            team.name,
+                            team.grant_count,
+                            team.idp_managed,
+                            None,
+                        ),
+                        ResolvedGroupRef::Planned {
+                            ref_key,
+                            name,
+                            grant_count,
+                            ..
+                        } => {
+                            raw.group_id = Some(ref_key.clone());
+                            (ref_key.clone(), name, grant_count, false, Some(ref_key))
+                        }
+                    };
+                if idp_managed {
                     refusals.push(PlanRefusal {
                         op_index: Some(idx),
                         code: "idp_managed_membership",
                         reason: format!(
-                            "Group \"{}\" (`{gid}`) is IdP-managed; membership cannot be edited manually in Sikemux (update membership in your identity provider instead).",
-                            team.name
+                            "Group \"{team_name}\" (`{gid}`) is IdP-managed; membership cannot be edited manually in Sikemux (update membership in your identity provider instead)."
                         ),
                     });
                     continue;
@@ -1312,10 +1617,21 @@ pub(crate) fn evaluate_plan(
                     });
                     continue;
                 }
+                if let Some(ref ref_key) = planned_ref_key {
+                    if let Some(entry) = planned_group_refs.get_mut(ref_key) {
+                        if is_remove {
+                            entry.member_count =
+                                entry.member_count.saturating_sub(ids.len() as u64);
+                        } else {
+                            entry.member_count =
+                                entry.member_count.saturating_add(ids.len() as u64);
+                        }
+                    }
+                }
                 let counter = if is_remove {
-                    group_removes.entry(gid.to_owned()).or_insert(0)
+                    group_removes.entry(counter_key).or_insert(0)
                 } else {
-                    group_adds.entry(gid.to_owned()).or_insert(0)
+                    group_adds.entry(counter_key).or_insert(0)
                 };
                 *counter += ids.len();
                 let bulk = *counter > BULK_MEMBER_THRESHOLD;
@@ -1323,16 +1639,14 @@ pub(crate) fn evaluate_plan(
                 if op_tier == PlanTier::B {
                     tier = PlanTier::B;
                     warnings.push(format!(
-                        "Bulk membership change ({} members > {BULK_MEMBER_THRESHOLD}) on group \"{}\" requires human approval.",
-                        *counter, team.name
+                        "Bulk membership change ({} members > {BULK_MEMBER_THRESHOLD}) on group \"{team_name}\" requires human approval.",
+                        *counter
                     ));
                 }
-                if is_remove && team.grant_count > 0 {
+                if is_remove && grant_count > 0 {
                     warnings.push(format!(
-                        "Removing {} member(s) from \"{}\" (`{}` project grant(s)) may revoke inherited PDEK vault access and shed leases.",
+                        "Removing {} member(s) from \"{team_name}\" (`{grant_count}` project grant(s)) may revoke inherited PDEK vault access and shed leases.",
                         ids.len(),
-                        team.name,
-                        team.grant_count
                     ));
                 }
                 let names: Vec<String> = ids
@@ -1346,11 +1660,14 @@ pub(crate) fn evaluate_plan(
                     .collect();
                 let verb = if is_remove { "Remove" } else { "Add" };
                 let prep = if is_remove { "from" } else { "to" };
+                let target_label = match &planned_ref_key {
+                    Some(ref_key) => format!("new group \"{team_name}\" (`{ref_key}`)"),
+                    None => format!("group \"{team_name}\""),
+                };
                 let desc = format!(
-                    "{verb} {} member(s) [{}] {prep} group \"{}\"",
+                    "{verb} {} member(s) [{}] {prep} {target_label}",
                     ids.len(),
                     names.join(", "),
-                    team.name
                 );
                 diff.push(desc.clone());
                 planned.push(PlannedOp {
@@ -1408,6 +1725,7 @@ pub(crate) fn evaluate_plan(
                     }
                 };
                 raw.subject_type = Some(subject_norm.to_owned());
+                let mut is_planned_group_ref = false;
                 let subject_label = if subject_norm == "member" {
                     let mid = raw.member_id.as_deref().map(str::trim).unwrap_or_default();
                     let Some(m) = snap.members.get(mid) else {
@@ -1421,31 +1739,50 @@ pub(crate) fn evaluate_plan(
                     format!("member {} (`{mid}`)", m.name)
                 } else {
                     let gid = raw.group_id.as_deref().map(str::trim).unwrap_or_default();
-                    let Some(t) = snap.teams.get(gid) else {
-                        refusals.push(PlanRefusal {
-                            op_index: Some(idx),
-                            code: "not_found",
-                            reason: format!("Group `{gid}` not found in org."),
-                        });
-                        continue;
+                    let resolved = match resolve_group_ref_for_plan(
+                        gid,
+                        idx,
+                        snap,
+                        &planned_group_refs,
+                        &declared_refs,
+                    ) {
+                        Ok(g) => g,
+                        Err(refusal) => {
+                            refusals.push(refusal);
+                            continue;
+                        }
                     };
-                    format!("group \"{}\" (`{gid}`)", t.name)
+                    match resolved {
+                        ResolvedGroupRef::Existing(t) => format!("group \"{}\" (`{gid}`)", t.name),
+                        ResolvedGroupRef::Planned { ref_key, name, .. } => {
+                            is_planned_group_ref = true;
+                            raw.group_id = Some(ref_key.clone());
+                            if let Some(entry) = planned_group_refs.get_mut(&ref_key) {
+                                entry.grant_count = entry.grant_count.saturating_add(1);
+                            }
+                            format!("new group \"{name}\" (`{ref_key}`)")
+                        }
+                    }
                 };
 
-                let existing_grant = snap
-                    .project_grants
-                    .get(pid)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[])
-                    .iter()
-                    .find(|g| {
-                        g.subject_type == subject_norm
-                            && if subject_norm == "member" {
-                                g.member_id.as_deref() == raw.member_id.as_deref().map(str::trim)
-                            } else {
-                                g.team_id.as_deref() == raw.group_id.as_deref().map(str::trim)
-                            }
-                    });
+                let existing_grant = if is_planned_group_ref {
+                    None
+                } else {
+                    snap.project_grants
+                        .get(pid)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[])
+                        .iter()
+                        .find(|g| {
+                            g.subject_type == subject_norm
+                                && if subject_norm == "member" {
+                                    g.member_id.as_deref()
+                                        == raw.member_id.as_deref().map(str::trim)
+                                } else {
+                                    g.team_id.as_deref() == raw.group_id.as_deref().map(str::trim)
+                                }
+                        })
+                };
                 let touches_privileged_existing =
                     existing_grant.is_some_and(|g| g.role == "lead" || g.can_approve_production);
                 let prod_approver = raw.can_approve_production == Some(true);
@@ -1476,6 +1813,23 @@ pub(crate) fn evaluate_plan(
                 });
             }
             "grant_revoke" => {
+                if let Some(gid) = raw
+                    .group_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| is_ref_id(s))
+                {
+                    if let Err(refusal) = resolve_group_ref_for_plan(
+                        gid,
+                        idx,
+                        snap,
+                        &planned_group_refs,
+                        &declared_refs,
+                    ) {
+                        refusals.push(refusal);
+                        continue;
+                    }
+                }
                 let pid = raw.project_id.as_deref().map(str::trim).unwrap_or_default();
                 let Some(project) = snap.projects.get(pid) else {
                     refusals.push(PlanRefusal {
@@ -2633,29 +2987,100 @@ pub(crate) fn evaluate_plan(
     }
 }
 
+pub(crate) trait OrgOpsTransport {
+    fn v1_org_path(&self, suffix: &str) -> String;
+    fn ee_org_path(&self, suffix: &str) -> String;
+    fn post(
+        &self,
+        path: &str,
+        body: Option<Value>,
+    ) -> impl std::future::Future<Output = Result<Value, String>> + Send;
+    fn put(
+        &self,
+        path: &str,
+        body: Option<Value>,
+    ) -> impl std::future::Future<Output = Result<Value, String>> + Send;
+    fn delete(
+        &self,
+        path: &str,
+        body: Option<Value>,
+    ) -> impl std::future::Future<Output = Result<Value, String>> + Send;
+}
+
+impl OrgOpsTransport for OrgHttp {
+    fn v1_org_path(&self, suffix: &str) -> String {
+        OrgHttp::v1_org_path(self, suffix)
+    }
+
+    fn ee_org_path(&self, suffix: &str) -> String {
+        OrgHttp::ee_org_path(self, suffix)
+    }
+
+    async fn post(&self, path: &str, body: Option<Value>) -> Result<Value, String> {
+        OrgHttp::post(self, path, body).await
+    }
+
+    async fn put(&self, path: &str, body: Option<Value>) -> Result<Value, String> {
+        OrgHttp::put(self, path, body).await
+    }
+
+    async fn delete(&self, path: &str, body: Option<Value>) -> Result<Value, String> {
+        OrgHttp::delete(self, path, body).await
+    }
+}
+
 pub(crate) async fn execute_ops(http: &OrgHttp, ops: &[PlannedOp]) -> Result<Vec<Value>, String> {
+    execute_ops_with(http, ops).await
+}
+
+async fn execute_ops_with<T: OrgOpsTransport + Sync>(
+    http: &T,
+    ops: &[PlannedOp],
+) -> Result<Vec<Value>, String> {
     let mut results = Vec::with_capacity(ops.len());
+    let mut ref_group_ids: HashMap<String, String> = HashMap::new();
     for item in ops {
         let raw = &item.raw;
         let outcome = match raw.op.as_str() {
             "group_create" => {
                 let name = raw.name.as_deref().unwrap_or_default().trim();
                 let path = http.v1_org_path("/teams");
-                http.post(&path, Some(json!({ "name": name }))).await?
+                let created = http.post(&path, Some(json!({ "name": name }))).await?;
+                if let Some(ref_name) = raw
+                    .ref_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let key = normalize_and_validate_ref(ref_name)?;
+                    let created_id = extract_created_group_id(&created).ok_or_else(|| {
+                        format!(
+                            "`group_create` succeeded for `{name}` (ref `{key}`) but response did not include group `id`."
+                        )
+                    })?;
+                    ref_group_ids.insert(key, created_id);
+                }
+                created
             }
             "group_rename" => {
-                let gid = OrgHttp::segment("groupId", raw.group_id.as_deref().unwrap_or_default())?;
+                let resolved_gid =
+                    resolve_ref_or_id(raw.group_id.as_deref().unwrap_or_default(), &ref_group_ids)?;
+                let gid = OrgHttp::segment("groupId", &resolved_gid)?;
                 let name = raw.name.as_deref().unwrap_or_default().trim();
                 let path = http.v1_org_path(&format!("/teams/{gid}/name"));
                 http.post(&path, Some(json!({ "name": name }))).await?
             }
             "group_delete" => {
-                let gid = OrgHttp::segment("groupId", raw.group_id.as_deref().unwrap_or_default())?;
+                let resolved_gid =
+                    resolve_ref_or_id(raw.group_id.as_deref().unwrap_or_default(), &ref_group_ids)?;
+                let gid = OrgHttp::segment("groupId", &resolved_gid)?;
                 let path = http.v1_org_path(&format!("/teams/{gid}"));
                 http.delete(&path, None).await?
             }
             "group_add_members" => {
-                let gid = OrgHttp::segment("groupId", raw.group_id.as_deref().unwrap_or_default())?;
+                let resolved_gid =
+                    resolve_ref_or_id(raw.group_id.as_deref().unwrap_or_default(), &ref_group_ids)?;
+                let gid = OrgHttp::segment("groupId", &resolved_gid)?;
                 let ids = raw.resolved_member_ids();
                 let mut added = Vec::with_capacity(ids.len());
                 for mid in ids {
@@ -2667,7 +3092,9 @@ pub(crate) async fn execute_ops(http: &OrgHttp, ops: &[PlannedOp]) -> Result<Vec
                 json!({ "groupId": gid, "added": added })
             }
             "group_remove_members" => {
-                let gid = OrgHttp::segment("groupId", raw.group_id.as_deref().unwrap_or_default())?;
+                let resolved_gid =
+                    resolve_ref_or_id(raw.group_id.as_deref().unwrap_or_default(), &ref_group_ids)?;
+                let gid = OrgHttp::segment("groupId", &resolved_gid)?;
                 let ids = raw.resolved_member_ids();
                 let mut removed = Vec::with_capacity(ids.len());
                 for mid in ids {
@@ -2694,10 +3121,11 @@ pub(crate) async fn execute_ops(http: &OrgHttp, ops: &[PlannedOp]) -> Result<Vec
                         json!(raw.member_id.as_deref().unwrap_or_default().trim()),
                     );
                 } else {
-                    body.insert(
-                        "teamId".into(),
-                        json!(raw.group_id.as_deref().unwrap_or_default().trim()),
-                    );
+                    let resolved_gid = resolve_ref_or_id(
+                        raw.group_id.as_deref().unwrap_or_default(),
+                        &ref_group_ids,
+                    )?;
+                    body.insert("teamId".into(), json!(resolved_gid));
                 }
                 if let Some(prod) = raw.can_approve_production {
                     body.insert("canApproveProduction".into(), json!(prod));
@@ -2726,7 +3154,8 @@ pub(crate) async fn execute_ops(http: &OrgHttp, ops: &[PlannedOp]) -> Result<Vec
                         body.insert("memberId".into(), json!(mid.trim()));
                     }
                     if let Some(tid) = raw.group_id.as_deref() {
-                        body.insert("teamId".into(), json!(tid.trim()));
+                        let resolved_gid = resolve_ref_or_id(tid, &ref_group_ids)?;
+                        body.insert("teamId".into(), json!(resolved_gid));
                     }
                     let path = http.ee_org_path(&format!("/projects/{pid}/grants"));
                     http.delete(&path, Some(Value::Object(body))).await?
@@ -3367,5 +3796,213 @@ mod tests {
         let allowed = evaluate_plan(ops, &snap, SnapshotScope::default(), None);
         assert!(allowed.refusals.is_empty());
         assert_eq!(allowed.tier, PlanTier::B);
+    }
+
+    struct MockOrgTransport {
+        calls: std::sync::Mutex<Vec<(String, String, Option<Value>)>>,
+        create_group_response: Result<Value, String>,
+    }
+
+    impl MockOrgTransport {
+        fn new(create_group_response: Result<Value, String>) -> Self {
+            Self {
+                calls: std::sync::Mutex::new(Vec::new()),
+                create_group_response,
+            }
+        }
+
+        fn recorded(&self) -> Vec<(String, String, Option<Value>)> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl OrgOpsTransport for MockOrgTransport {
+        fn v1_org_path(&self, suffix: &str) -> String {
+            format!("/v1/orgs/org-1{suffix}")
+        }
+
+        fn ee_org_path(&self, suffix: &str) -> String {
+            format!("/ee/v1/orgs/org-1{suffix}")
+        }
+
+        async fn post(&self, path: &str, body: Option<Value>) -> Result<Value, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(("POST".to_owned(), path.to_owned(), body));
+            if path.ends_with("/teams") {
+                return self.create_group_response.clone();
+            }
+            Ok(json!({ "ok": true }))
+        }
+
+        async fn put(&self, path: &str, body: Option<Value>) -> Result<Value, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(("PUT".to_owned(), path.to_owned(), body));
+            Ok(json!({ "ok": true }))
+        }
+
+        async fn delete(&self, path: &str, body: Option<Value>) -> Result<Value, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(("DELETE".to_owned(), path.to_owned(), body));
+            Ok(json!({ "ok": true }))
+        }
+    }
+
+    #[tokio::test]
+    async fn group_create_ref_chaining_plans_and_resolves_during_apply() {
+        let mut snap = admin_snapshot();
+        snap.projects.insert(
+            "proj-studio".to_owned(),
+            ProjectInfo {
+                id: "proj-studio".to_owned(),
+                slug: "studio".to_owned(),
+                name: "Studio".to_owned(),
+                status: "active".to_owned(),
+                effective_role: Some("lead".to_owned()),
+                can_manage: true,
+                can_approve_production: true,
+            },
+        );
+        snap.state_revision = compute_state_revision(&snap);
+
+        let ops: Vec<RawOrgOp> = serde_json::from_value(json!([
+            { "op": "group_create", "name": "Alpha Squad", "ref": "alpha" },
+            { "op": "group_add_members", "groupId": "$alpha", "memberId": "mem-1" },
+            { "op": "grant_set", "projectId": "proj-studio", "groupId": "$alpha", "role": "viewer" },
+            { "op": "group_rename", "groupId": "$alpha", "name": "Alpha Core" }
+        ]))
+        .expect("valid chained ops");
+
+        let eval = evaluate_plan(ops, &snap, SnapshotScope::default(), None);
+        assert!(eval.refusals.is_empty(), "refusals: {:?}", eval.refusals);
+        assert_eq!(eval.tier, PlanTier::A);
+        assert_eq!(eval.ops.len(), 4);
+        assert!(
+            eval.diff[0].contains("Alpha Squad") && eval.diff[0].contains("$alpha"),
+            "unexpected create diff: {}",
+            eval.diff[0]
+        );
+        assert!(
+            eval.diff[1].contains("Alpha Squad") && eval.diff[1].contains("$alpha"),
+            "unexpected add_members diff: {}",
+            eval.diff[1]
+        );
+        assert!(
+            eval.diff[2].contains("Studio") && eval.diff[2].contains("Alpha Squad"),
+            "unexpected grant_set diff: {}",
+            eval.diff[2]
+        );
+        assert!(
+            eval.diff[3].contains("Alpha Squad") && eval.diff[3].contains("Alpha Core"),
+            "unexpected rename diff: {}",
+            eval.diff[3]
+        );
+
+        let mock = MockOrgTransport::new(Ok(json!({
+            "id": "team-uuid-42",
+            "name": "Alpha Squad"
+        })));
+        let results = execute_ops_with(&mock, &eval.ops)
+            .await
+            .expect("chained execute_ops");
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[1]["result"]["groupId"], json!("team-uuid-42"));
+
+        let calls = mock.recorded();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0].0, "POST");
+        assert_eq!(calls[0].1, "/v1/orgs/org-1/teams");
+        assert_eq!(calls[1].0, "PUT");
+        assert_eq!(
+            calls[1].1,
+            "/v1/orgs/org-1/teams/team-uuid-42/members/mem-1"
+        );
+        assert_eq!(calls[2].0, "PUT");
+        assert_eq!(calls[2].1, "/ee/v1/orgs/org-1/projects/proj-studio/grants");
+        assert_eq!(
+            calls[2].2.as_ref().and_then(|b| b.get("teamId")),
+            Some(&json!("team-uuid-42"))
+        );
+        assert_eq!(calls[3].0, "POST");
+        assert_eq!(calls[3].1, "/v1/orgs/org-1/teams/team-uuid-42/name");
+    }
+
+    #[tokio::test]
+    async fn group_ref_chaining_rejects_bad_refs_and_stops_on_failed_upstream() {
+        let mut snap = admin_snapshot();
+        snap.projects.insert(
+            "proj-studio".to_owned(),
+            ProjectInfo {
+                id: "proj-studio".to_owned(),
+                slug: "studio".to_owned(),
+                name: "Studio".to_owned(),
+                status: "active".to_owned(),
+                effective_role: Some("lead".to_owned()),
+                can_manage: true,
+                can_approve_production: true,
+            },
+        );
+        snap.state_revision = compute_state_revision(&snap);
+
+        // Unknown ref, forward ref, duplicate ref, invalid ref syntax, ref on non-producer.
+        let bad_ops: Vec<RawOrgOp> = serde_json::from_value(json!([
+            { "op": "group_add_members", "groupId": "$missing", "memberId": "mem-1" },
+            { "op": "grant_set", "projectId": "proj-studio", "groupId": "$later", "role": "viewer" },
+            { "op": "group_create", "name": "Later Group", "ref": "later" },
+            { "op": "group_create", "name": "Dup Group", "ref": "$later" },
+            { "op": "group_create", "name": "Bad Ref", "ref": "bad ref!" },
+            { "op": "group_rename", "groupId": "$later", "name": "X", "ref": "nope" }
+        ]))
+        .expect("bad ref ops");
+        let eval = evaluate_plan(bad_ops, &snap, SnapshotScope::default(), None);
+        let codes: Vec<&str> = eval.refusals.iter().map(|r| r.code).collect();
+        assert_eq!(
+            codes,
+            vec![
+                "unknown_ref",
+                "forward_ref",
+                "duplicate_ref",
+                "invalid_ref",
+                "invalid_ref"
+            ],
+            "refusals: {:?}",
+            eval.refusals
+        );
+
+        // Upstream producer refused (empty name) -> downstream consumer gets ref_producer_refused.
+        let refused_upstream: Vec<RawOrgOp> = serde_json::from_value(json!([
+            { "op": "group_create", "name": "", "ref": "broken" },
+            { "op": "group_add_members", "groupId": "$broken", "memberId": "mem-1" }
+        ]))
+        .expect("refused upstream ops");
+        let eval_up = evaluate_plan(refused_upstream, &snap, SnapshotScope::default(), None);
+        let up_codes: Vec<&str> = eval_up.refusals.iter().map(|r| r.code).collect();
+        assert_eq!(up_codes, vec!["invalid_argument", "ref_producer_refused"]);
+
+        // Runtime failure on upstream group_create aborts immediately without calling downstream ops.
+        let valid_ops: Vec<RawOrgOp> = serde_json::from_value(json!([
+            { "op": "group_create", "name": "Alpha Squad", "ref": "alpha" },
+            { "op": "group_add_members", "groupId": "$alpha", "memberId": "mem-1" },
+            { "op": "grant_set", "projectId": "proj-studio", "groupId": "$alpha", "role": "viewer" }
+        ]))
+        .expect("valid ops");
+        let planned = evaluate_plan(valid_ops, &snap, SnapshotScope::default(), None);
+        assert!(planned.refusals.is_empty());
+
+        let failing_mock = MockOrgTransport::new(Err("409 name already exists".to_owned()));
+        let err = execute_ops_with(&failing_mock, &planned.ops)
+            .await
+            .expect_err("failed upstream create must abort apply");
+        assert!(err.contains("409"), "unexpected err: {err}");
+        assert_eq!(
+            failing_mock.recorded().len(),
+            1,
+            "downstream ops must never execute after failed upstream group_create"
+        );
     }
 }
