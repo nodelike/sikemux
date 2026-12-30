@@ -6,7 +6,10 @@ pub const TEST: &str = "parking_a_focused_tab_resigns_first_responder_to_host";
 pub fn run() {
     use objc2::rc::Retained;
     use objc2::{MainThreadMarker, MainThreadOnly};
-    use objc2_app_kit::{NSApplication, NSBackingStoreType, NSView, NSWindow, NSWindowStyleMask};
+    use objc2_app_kit::{
+        NSApplication, NSBackingStoreType, NSEvent, NSEventModifierFlags, NSEventType, NSView,
+        NSWindow, NSWindowStyleMask,
+    };
     use objc2_foundation::{NSPoint, NSRect, NSSize};
     use objc2_web_kit::{WKWebView, WKWebViewConfiguration};
 
@@ -32,20 +35,21 @@ pub fn run() {
     let host = NSView::initWithFrame(mtm.alloc(), NSRect::new(NSPoint::ZERO, window_size));
     content.addSubview(&host);
 
-    let shown = NSRect::new(NSPoint::new(20.0, 20.0), NSSize::new(500.0, 400.0));
+    let shown_a = NSRect::new(NSPoint::new(20.0, 20.0), NSSize::new(360.0, 400.0));
+    let shown_b = NSRect::new(NSPoint::new(420.0, 20.0), NSSize::new(360.0, 400.0));
     let parked = NSRect::new(
         NSPoint::new(
             sikemux_browser::PARKED_ORIGIN,
             sikemux_browser::PARKED_ORIGIN,
         ),
-        NSSize::new(500.0, 400.0),
+        NSSize::new(360.0, 400.0),
     );
 
     // SAFETY: fresh WKWebViews with fresh configurations on the main thread.
     let tab_a: Retained<WKWebView> = unsafe {
         WKWebView::initWithFrame_configuration(
             WKWebView::alloc(mtm),
-            shown,
+            shown_a,
             &WKWebViewConfiguration::new(mtm),
         )
     };
@@ -53,12 +57,53 @@ pub fn run() {
     let tab_b: Retained<WKWebView> = unsafe {
         WKWebView::initWithFrame_configuration(
             WKWebView::alloc(mtm),
-            shown,
+            shown_b,
             &WKWebViewConfiguration::new(mtm),
         )
     };
     host.addSubview(&tab_a);
     host.addSubview(&tab_b);
+
+    let mouse_down_at = |x: f64, y: f64| {
+        NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            NSEventType::LeftMouseDown,
+            NSPoint::new(x, y),
+            NSEventModifierFlags::empty(),
+            0.0,
+            window.windowNumber(),
+            None,
+            0,
+            1,
+            1.0,
+        )
+        .expect("mouse down event")
+    };
+
+    // 0. clear_person_clicked_if_inside(tab_a) clears a recorded click inside tab_a
+    // while preserving a recorded click inside tab_b.
+    let click_a = mouse_down_at(100.0, 100.0);
+    sikemux_browser::input::note_person(&click_a);
+    assert!(
+        sikemux_browser::input::person_clicked_is_inside(&tab_a),
+        "click inside tab_a must be recorded in PERSON_CLICKED"
+    );
+    sikemux_browser::input::clear_person_clicked_if_inside(&tab_a);
+    assert!(
+        !sikemux_browser::input::person_clicked_is_inside(&tab_a),
+        "clear_person_clicked_if_inside(tab_a) must clear a click inside tab_a"
+    );
+
+    let click_b = mouse_down_at(500.0, 100.0);
+    sikemux_browser::input::note_person(&click_b);
+    assert!(
+        sikemux_browser::input::person_clicked_is_inside(&tab_b),
+        "click inside tab_b must be recorded in PERSON_CLICKED"
+    );
+    sikemux_browser::input::clear_person_clicked_if_inside(&tab_a);
+    assert!(
+        sikemux_browser::input::person_clicked_is_inside(&tab_b),
+        "clear_person_clicked_if_inside(tab_a) must preserve a click inside tab_b"
+    );
 
     let is_inside = |target: &WKWebView| {
         window.firstResponder().is_some_and(|responder| {

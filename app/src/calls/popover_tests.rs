@@ -184,10 +184,30 @@ fn answering_the_last_ask_returns_typing_to_the_chat_composer(cx: &mut gpui::Tes
             .clone()
     });
 
-    // Open the Asks popover, focus the ask's reply input, then answer/clear the ask.
+    // Open the Asks popover, verify a real mounted open popover keeps focus across settle_keys,
+    // then focus the ask's reply input and answer/clear the ask.
     let at = bounds_of("calls-chip-button", window).expect("calls-chip-button drawn");
     window.simulate_click(at.center(), Default::default());
     settle(window);
+    window.update(|window, cx| {
+        let popover = bench
+            .read(cx)
+            .popover_focus(cx)
+            .expect("mounted asks popover registered with keyboard");
+        let root_focus = bench.read(cx).keys.focus.clone();
+        assert!(
+            root_focus.contains(&popover, window),
+            "mounted open popover must sit under workbench keys.focus"
+        );
+        root_focus.focus(window, cx);
+        bench.update(cx, |bench, cx| bench.settle_keys(window, cx));
+        assert!(
+            popover.contains_focused(window, cx),
+            "mounted open popover must keep focus when settle_keys runs"
+        );
+    });
+    settle(window);
+
     window.update(|window, cx| {
         let cards = bench.read(cx).calls.clone();
         let field = cards.read(cx).held_field("ask-1").expect("ask reply field");
@@ -213,18 +233,41 @@ fn answering_the_last_ask_returns_typing_to_the_chat_composer(cx: &mut gpui::Tes
         "typing after answering an ask must insert text into the chat draft"
     );
 
-    // Stale unmounted PopoverState with is_open() == true must not trap focus in settle_keys.
+    // Stale unmounted PopoverState with is_open() == true must not trap focus in settle_keys,
+    // whether focus starts on the unmounted popover, workbench keys.focus, or blurred (None).
     let _stale_popover = window.update(|window, cx| {
         let stale = cx.new(|cx| gpui_kit::component::popover::PopoverState::new(true, cx));
         let bench_weak = bench.downgrade();
         stale.update(cx, |_, cx| {
             crate::keyboard::keep_in_popover(&bench_weak, window, cx);
         });
-        // Focus the unmounted popover once, then trigger settle_keys: since it is not mounted
-        // (Keys::Gone), settle_keys must reclaim focus for the chat composer.
         let handle = stale.read(cx).focus_handle(cx);
+        let root_focus = bench.read(cx).keys.focus.clone();
+        assert!(
+            !root_focus.contains(&handle, window),
+            "unmounted stale popover must not be contained in workbench keys.focus"
+        );
+
         handle.focus(window, cx);
         bench.update(cx, |bench, cx| bench.settle_keys(window, cx));
+        assert!(
+            draft.read(cx).focus_handle(cx).is_focused(window),
+            "stale unmounted popover focused directly must recover to chat draft"
+        );
+
+        root_focus.focus(window, cx);
+        bench.update(cx, |bench, cx| bench.settle_keys(window, cx));
+        assert!(
+            draft.read(cx).focus_handle(cx).is_focused(window),
+            "stale unmounted popover must not steal focus when keys.focus settles"
+        );
+
+        window.blur(cx);
+        bench.update(cx, |bench, cx| bench.settle_keys(window, cx));
+        assert!(
+            draft.read(cx).focus_handle(cx).is_focused(window),
+            "stale unmounted popover must not steal focus after window.blur()"
+        );
         stale
     });
     settle(window);

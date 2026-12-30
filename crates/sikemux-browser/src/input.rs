@@ -360,7 +360,8 @@ fn takes_keyboard_into_tab(window: &NSWindow, responder: &NSResponder) -> bool {
 
 /// Drops a recorded click inside `tab` when that tab is parked out of sight,
 /// so delayed page scripts cannot claim the keyboard after parking.
-pub(crate) fn clear_person_clicked_if_inside(tab: &WKWebView) {
+#[doc(hidden)]
+pub fn clear_person_clicked_if_inside(tab: &WKWebView) {
     PERSON_CLICKED.with(|clicked| {
         let mut clicked = clicked.borrow_mut();
         let inside_tab = clicked
@@ -371,6 +372,17 @@ pub(crate) fn clear_person_clicked_if_inside(tab: &WKWebView) {
             *clicked = None;
         }
     });
+}
+
+#[doc(hidden)]
+pub fn person_clicked_is_inside(tab: &WKWebView) -> bool {
+    PERSON_CLICKED.with(|clicked| {
+        clicked
+            .borrow()
+            .as_ref()
+            .and_then(Weak::load)
+            .is_some_and(|view| view.isDescendantOf(tab))
+    })
 }
 
 type MakeFirstResponder = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> Bool;

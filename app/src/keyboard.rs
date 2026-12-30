@@ -198,15 +198,15 @@ impl Workbench {
         if !self.wants_keys(window, cx) || native_holds_keyboard(window) {
             return;
         }
-        if let Some(popover) = self.popover_focus(cx) {
+        if let Some(popover) = self
+            .popover_focus(cx)
+            .filter(|popover| self.keys.focus.contains(popover, window))
+        {
             if !popover.contains_focused(window, cx) {
                 popover.focus(window, cx);
                 reclaim_native_keyboard(window);
-                return;
             }
-            if self.keys(window, cx) != Keys::Gone {
-                return;
-            }
+            return;
         }
         self.keys.lent.set(false);
         let held = window.focused(cx);

@@ -686,16 +686,12 @@ unsafe extern "C-unwind" fn guard_key_down(
     if native_holds_keyboard(view) {
         if let Some(responder) = first_responder(view) {
             let visible = responder.visibleRect();
-            if responder.isHiddenOrHasHiddenAncestor()
-                || visible.size.width <= 0.0
-                || visible.size.height <= 0.0
-                || !view_is_visible_in(&responder, view)
-            {
+            if visible.size.width <= 0.0 || visible.size.height <= 0.0 {
                 log_rate_limited(&LAST_DROPPED_KEY_LOG, || {
                     let class = responder.class().name().to_string_lossy();
                     let frame = responder.frame();
                     eprintln!(
-                        "sikemux: dropped KeyDown while hidden/offscreen responder {class} held focus (frame={frame:?})"
+                        "sikemux: dropped KeyDown while clipped/zero-visibleRect responder {class} held focus (frame={frame:?})"
                     );
                 });
             }
