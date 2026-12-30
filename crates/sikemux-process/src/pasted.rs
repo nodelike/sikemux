@@ -63,7 +63,9 @@ fn write_temp(dir: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
         let tmp = dir.join(format!(".sikemux-pasted-{pid}-{seq}.tmp"));
         match OpenOptions::new().write(true).create_new(true).open(&tmp) {
             Ok(mut file) => {
-                if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+                let wrote = file.write_all(bytes).and_then(|()| file.sync_all());
+                drop(file);
+                if let Err(error) = wrote {
                     let _ = fs::remove_file(&tmp);
                     return Err(format!("could not keep the file: {error}"));
                 }
@@ -100,7 +102,8 @@ fn publish_unique(dir: &Path, tmp: &Path, stem: &str, extension: &str) -> Result
             {
                 // Filesystems without hard-link support fall back to create_new + rename.
                 match OpenOptions::new().write(true).create_new(true).open(&path) {
-                    Ok(_) => {
+                    Ok(file) => {
+                        drop(file);
                         fs::rename(tmp, &path).map_err(|rename_err| {
                             let _ = fs::remove_file(&path);
                             format!("could not keep the file: {rename_err}")

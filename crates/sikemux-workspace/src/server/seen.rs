@@ -13,7 +13,7 @@ use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 
 use super::changed::ChangedCore;
-use super::connection::ClientId;
+use super::connection::{ClientConn, ClientId};
 
 #[derive(Default)]
 struct View {
@@ -151,6 +151,26 @@ impl Seen {
         self.state.locked().show(client, view)
     }
 
+    /// Like [`Self::show`], but refuses to record anything if `client` has already closed,
+    /// checked under the same lock that [`Self::forget_client`] takes on disconnect.
+    pub fn show_if_open(
+        &self,
+        client: &ClientConn,
+        agent_ids: impl IntoIterator<Item = String>,
+        looking: bool,
+    ) -> bool {
+        let view = View {
+            agents: agent_ids.into_iter().collect(),
+            looking,
+        };
+        let mut state = self.state.locked();
+        if client.is_closed() {
+            return false;
+        }
+        state.show(client.id, view);
+        true
+    }
+
     fn forget_client(&self, client: ClientId) {
         self.state.locked().show(client, View::default());
         self.window_in_front(client, false);
@@ -164,6 +184,21 @@ impl Seen {
         } else if state.windows_in_front.remove(&client) {
             state.window_left_at = Some(epoch_ms());
         }
+    }
+
+    /// Like [`Self::window_in_front`], refusing to record a closed client under the same lock
+    /// that [`Self::forget_client`] takes on disconnect.
+    pub fn window_in_front_if_open(&self, client: &ClientConn, in_front: bool) -> bool {
+        let mut state = self.state.locked();
+        if client.is_closed() {
+            return false;
+        }
+        if in_front {
+            state.windows_in_front.insert(client.id);
+        } else if state.windows_in_front.remove(&client.id) {
+            state.window_left_at = Some(epoch_ms());
+        }
+        true
     }
 
     /// When the person was last at this host's own window: now while one is in front.
@@ -261,12 +296,17 @@ impl super::part::Part for Seen {
 /// Only a client that `draws_terminals` has a terminal agent's ended terminal started again.
 pub fn on_screen(
     core: &std::sync::Arc<super::Core>,
-    client: ClientId,
+    client: &ClientConn,
     agent_ids: Vec<String>,
     focused: bool,
     draws_terminals: bool,
 ) {
-    core.seen().show(client, agent_ids.iter().cloned(), focused);
+    if !core
+        .seen()
+        .show_if_open(client, agent_ids.iter().cloned(), focused)
+    {
+        return;
+    }
     (core.workspace_above().agents_shown)(core, &agent_ids, focused, draws_terminals);
     core.changed(super::changed::What::View);
 }

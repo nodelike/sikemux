@@ -1073,17 +1073,14 @@ async fn wake_chat_once(core: &Arc<Core>, agent_id: &str) -> CoreResult<()> {
 
 /// Starts a new chat in one of the projects and answers `client` once its
 /// session is ready.
-pub(crate) fn start_chat(
+pub(crate) async fn start_chat(
     core: &Arc<Core>,
     client: &Arc<ClientConn>,
     request_id: RequestId,
     choice: ChatChoice,
 ) {
-    let (core, client) = (core.clone(), client.clone());
-    sikemux_base::runtime::spawn_task(async move {
-        let result = start_new(&core, Some(&client), choice).await;
-        client.answer::<ask::StartChat>(request_id, result);
-    });
+    let result = start_new(core, Some(client), choice).await;
+    client.answer::<ask::StartChat>(request_id, result);
 }
 
 pub(crate) async fn resume_session(
@@ -1400,20 +1397,25 @@ fn prefer_ran_launcher(core: &Core, choice: &mut ChatChoice) {
 }
 
 /// Takes up a recent chat again, answering like [`start_chat`].
-pub(crate) fn resume_chat(
+pub(crate) async fn resume_chat(
     core: &Arc<Core>,
     client: &Arc<ClientConn>,
     request_id: RequestId,
     choice: ResumeChoice,
 ) {
-    match core
-        .workspaces()
-        .resume_choice(choice, &core.chats().list(), &core.triggers().held())
-    {
-        Ok(mut choice) => {
-            prefer_ran_launcher(core, &mut choice);
-            start_chat(core, client, request_id, choice);
-        }
+    let reading = core.clone();
+    let prepared = blocking(move || {
+        let mut choice = reading.workspaces().resume_choice(
+            choice,
+            &reading.chats().list(),
+            &reading.triggers().held(),
+        )?;
+        prefer_ran_launcher(&reading, &mut choice);
+        Ok(choice)
+    })
+    .await;
+    match prepared {
+        Ok(choice) => start_chat(core, client, request_id, choice).await,
         Err(error) => client.respond(request_id, Err(error)),
     }
 }

@@ -198,7 +198,7 @@ calls! { core, client, method, params;
     "hireAgent" = HireAgent: Full, counted => super::hire::hire(&core, params, None).await?,
     "startSideChat" = StartSideChat: Full, counted => super::chat::side::start(&core, params).await?,
     "promptChat" = PromptChat: Full => chat_calls::prompt_chat(&core, params).await?,
-    "onScreen" = OnScreen: Full => super::seen::on_screen(&core, client.id, params.agent_ids, params.focused, false),
+    "onScreen" = OnScreen: Full => super::seen::on_screen(&core, client, params.agent_ids, params.focused, false),
     "closedAgents" = ClosedAgents: Full => names::closed_agents(&core, params).await?,
     "agentNames": Watch, any_program => answer(names::agent_names(&core).await?),
     "agentCatalog" = AgentCatalog: Watch, any_program => super::catalog::view(),

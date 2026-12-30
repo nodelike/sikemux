@@ -907,20 +907,23 @@ fn response_request_id(payload: &[u8]) -> Option<RequestId> {
 }
 
 fn take_raw_waiter(pending: &Pending, request_id: RequestId) -> Option<RawWaiter> {
-    let mut guard = pending.lock().ok()?;
-    let map = guard.as_mut()?;
-    if matches!(
-        map.get(&request_id).map(|entry| &entry.waiter),
-        Some(Waiter::Raw(_))
-    ) {
-        if let Some(entry) = map.remove(&request_id) {
-            log_slow_rpc(request_id, &entry.label, entry.sent_at);
-            if let Waiter::Raw(cb) = entry.waiter {
-                return Some(cb);
-            }
+    let entry = {
+        let mut guard = pending.lock().ok()?;
+        let map = guard.as_mut()?;
+        if matches!(
+            map.get(&request_id).map(|entry| &entry.waiter),
+            Some(Waiter::Raw(_))
+        ) {
+            map.remove(&request_id)
+        } else {
+            None
         }
+    }?;
+    log_slow_rpc(request_id, &entry.label, entry.sent_at);
+    match entry.waiter {
+        Waiter::Raw(cb) => Some(cb),
+        Waiter::Parsed(_) => None,
     }
-    None
 }
 
 fn dispatch(frame: sikemux_wire::protocol::Frame, pending: &Pending, sink: &dyn EventSink) {

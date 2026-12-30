@@ -250,8 +250,13 @@ impl ClientConn {
         self.respond(request_id, result.map(A::reply));
     }
 
-    pub fn note_stream(&self, stream: StreamId, id: SessionId) {
-        self.streams.locked().insert(stream, id);
+    pub fn note_stream(&self, stream: StreamId, id: SessionId) -> bool {
+        let mut streams = self.streams.locked();
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        streams.insert(stream, id);
+        true
     }
 
     pub fn forget_stream(&self, stream: StreamId) {
