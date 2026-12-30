@@ -48,6 +48,8 @@ pub(super) struct CardRoom {
     scroll: ScrollHandle,
     /// How much of each asked text shows.
     each: Cell<Pixels>,
+    /// Part of a card is out of sight, so the scrollbar stays.
+    hides: Cell<bool>,
     /// How much of each showed in this drawing, and how tall it is whole.
     drawn: RefCell<Vec<(Pixels, Pixels)>>,
 }
@@ -57,6 +59,7 @@ impl Default for CardRoom {
         Self {
             scroll: ScrollHandle::new(),
             each: Cell::new(MOST),
+            hides: Cell::default(),
             drawn: RefCell::default(),
         }
     }
@@ -66,9 +69,7 @@ impl CardRoom {
     /// The cards one under another, giving way before the message box does.
     pub fn holds(&self, cards: Vec<AnyElement>) -> Option<Div> {
         (!cards.is_empty()).then(|| {
-            // With no text left to shorten a whole card can be out of sight, so the bar stays.
-            let hides = cards.len() > 1 && self.each.get() <= LEAST;
-            let bar = Scrollbar::vertical(&self.scroll).map(|bar| match hides {
+            let bar = Scrollbar::vertical(&self.scroll).map(|bar| match self.hides.get() {
                 true => bar.mode(ScrollbarMode::Always),
                 false => bar,
             });
@@ -110,8 +111,10 @@ impl CardRoom {
         // drawings could take turns for ever.
         let was = self.each.get();
         let each = was.clamp(even(&wanted, left - px(2.)), even(&wanted, left));
-        if each != was {
-            self.each.set(each);
+        self.each.set(each);
+        // Scrolling by no more than the gap under the last card brings nothing into sight.
+        let hides = each == was && self.scroll.max_offset().y > SPACE_3;
+        if self.hides.replace(hides) != hides || each != was {
             ui::redraw_after_paint(window, cx);
         }
     }
