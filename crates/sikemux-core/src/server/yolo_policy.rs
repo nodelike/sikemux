@@ -3094,4 +3094,52 @@ mod tests {
             "expected fail-closed missing policy reason, got: {reason:?}"
         );
     }
+
+    #[tokio::test]
+    async fn remote_org_policy_enforces_autonomy_for_unregistered_host_project_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::new(
+            sikemux_wire::protocol::BuildIdentity::default(),
+            Some(dir.path()),
+        )
+        .unwrap();
+        let host_project_cwd = dir
+            .path()
+            .join("host-projects")
+            .join("acme-repo")
+            .join("wt-worker");
+        std::fs::create_dir_all(&host_project_cwd).unwrap();
+
+        let remote_policy = OrgAutonomyPolicy {
+            org_name: Some("Acme Remote".into()),
+            yolo_mode: YoloMode::Disabled,
+            enforce_fail_closed: true,
+            ..Default::default()
+        };
+
+        core.hosts().team.set_remote_org_policy(
+            "agent-remote-worker",
+            crate::server::hosts::team::RemoteOrgPolicy {
+                org_id: Some("org-acme-remote".into()),
+                policy: Some(remote_policy.clone()),
+                cwd: host_project_cwd.clone(),
+            },
+        );
+
+        let (clamped, reason) =
+            enforce_launch(&core, &host_project_cwd, PermissionMode::Bypass, "claude");
+        assert_eq!(clamped, PermissionMode::Auto);
+        assert!(
+            reason.as_deref().is_some_and(|r| r.contains("Acme Remote")),
+            "expected remote org policy reason, got: {reason:?}"
+        );
+
+        // Merging a stricter policy with a looser wire policy must never weaken enforcement.
+        let permissive = OrgAutonomyPolicy {
+            yolo_mode: YoloMode::Allowed,
+            ..Default::default()
+        };
+        let combined = remote_policy.strictest(&permissive);
+        assert_eq!(combined.yolo_mode, YoloMode::Disabled);
+    }
 }

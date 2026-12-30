@@ -1189,7 +1189,7 @@ fn resolve_baton_launch_options(
         .as_deref()
         .or_else(|| {
             same_provider
-                .then(|| baton.source_effort.as_deref())
+                .then_some(baton.source_effort.as_deref())
                 .flatten()
         })
         .and_then(|effort| crate::agent_accounts::defaults::clean_effort(chosen_provider, effort));
@@ -1514,4 +1514,86 @@ pub(crate) async fn resume_baton(
         .mark_resumed(&baton.id, &resumed.agent_id, epoch_ms());
     core.changed(What::ReadIn(Topic::Batons, Some(&baton.project), None));
     Ok(resumed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_baton() -> BatonPacket {
+        BatonPacket {
+            id: "baton-1".into(),
+            title: "Test baton".into(),
+            project: "/tmp/proj".into(),
+            project_name: "proj".into(),
+            workspace_identity: None,
+            created_at: 1,
+            source_agent_id: Some("agent-src".into()),
+            source_agent_name: None,
+            source_provider: "claude".into(),
+            source_model: Some("claude-opus-4-6".into()),
+            source_effort: Some("high".into()),
+            source_permission_mode: Some(PermissionMode::Bypass),
+            source_read_only: true,
+            source_host: None,
+            reason: BatonReason::default(),
+            git: None,
+            goal: None,
+            summary: "summary".into(),
+            touched_files: Vec::new(),
+            next_steps: Vec::new(),
+            decisions: Vec::new(),
+            verifications: Vec::new(),
+            transcript_tail: None,
+            shared: false,
+            from_teammate: None,
+            resumed_agent_id: None,
+            resumed_at: None,
+        }
+    }
+
+    #[test]
+    fn resolve_baton_launch_options_preserves_yolo_read_only_model_and_effort() {
+        let baton = sample_baton();
+        let defaults = ResumeBatonParams {
+            baton_id: baton.id.clone(),
+            project: None,
+            provider: None,
+            profile_id: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            read_only: None,
+            model_provider: None,
+            host: None,
+            fresh_worktree: false,
+            prompt: None,
+            auto_start: false,
+        };
+
+        let same = resolve_baton_launch_options(&baton, &defaults, "claude");
+        assert_eq!(same.permission_mode, PermissionMode::Bypass);
+        assert!(same.read_only);
+        assert_eq!(same.model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(same.effort.as_deref(), Some("high"));
+
+        let switched = resolve_baton_launch_options(&baton, &defaults, "codex");
+        assert_eq!(switched.permission_mode, PermissionMode::Bypass);
+        assert!(switched.read_only);
+        assert_eq!(switched.model, None);
+        assert_eq!(switched.effort, None);
+
+        let overridden = ResumeBatonParams {
+            model: Some("claude-sonnet-4-6".into()),
+            effort: Some("medium".into()),
+            permission_mode: Some(PermissionMode::WorkspaceWrite),
+            read_only: Some(false),
+            ..defaults
+        };
+        let explicit = resolve_baton_launch_options(&baton, &overridden, "claude");
+        assert_eq!(explicit.permission_mode, PermissionMode::WorkspaceWrite);
+        assert!(!explicit.read_only);
+        assert_eq!(explicit.model.as_deref(), Some("claude-sonnet-4-6"));
+        assert_eq!(explicit.effort.as_deref(), Some("medium"));
+    }
 }

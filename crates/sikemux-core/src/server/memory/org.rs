@@ -485,12 +485,18 @@ pub(super) async fn serve(core: Arc<Core>) {
     }
 }
 
-async fn sync(core: &Arc<Core>) {
+fn sync_readiness(core: &Core) -> (bool, bool) {
     let servers = core.servers().list();
-    if !servers.iter().any(|server| server.remote.loaded()) {
+    let loaded = servers.iter().any(|server| server.remote.loaded());
+    let signed_in = servers.iter().any(|server| server.remote.owner().is_some());
+    (loaded, signed_in)
+}
+
+async fn sync(core: &Arc<Core>) {
+    let (loaded, signed_in) = sync_readiness(core);
+    if !loaded {
         return;
     }
-    let signed_in = servers.iter().any(|server| server.remote.owner().is_some());
     let sharing = match signed_in {
         true => sharing(core).await,
         false => Some(Sharing::default()),
@@ -2043,5 +2049,52 @@ mod wave_a3_tests {
             promoted.writers.get(&teammate_known.id).map(String::as_str),
             Some("member-teammate")
         );
+    }
+
+    #[test]
+    fn org_memory_sync_readiness_unblocks_ee_only_without_cloud_sign_in() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core = Core::new(
+            sikemux_wire::protocol::BuildIdentity::default(),
+            Some(dir.path()),
+        )
+        .expect("core");
+        let ee_cfg: sikemux_accounts::auth_config::AuthConfig =
+            serde_json::from_value(serde_json::json!({
+                "provider": "oidc",
+                "apiOrigin": "https://ee.acme.internal",
+                "appOrigin": "https://app.acme.internal",
+                "serverName": "Acme EE",
+                "oidc": {
+                    "issuer": "https://login.microsoftonline.com/tenant/v2.0",
+                    "authorizeUrl": "https://login.microsoftonline.com/tenant/oauth2/v2.0/authorize",
+                    "clientId": "client-1",
+                    "scopes": ["openid"],
+                    "providerKind": "microsoft",
+                    "label": "Entra"
+                }
+            }))
+            .expect("valid auth config");
+        let ee_entry = sikemux_remote::server::registry::ServerEntry::from_origin(
+            "https://ee.acme.internal",
+            None,
+            Some(&ee_cfg),
+            false,
+        )
+        .expect("ee entry");
+        let ee = core
+            .servers()
+            .add_or_update(ee_entry, false)
+            .expect("add ee");
+
+        // Neither Cloud nor EE loaded/signed in yet.
+        assert_eq!(sync_readiness(&core), (false, false));
+
+        // Only EE is loaded and signed in; Cloud remains unloaded & signed out.
+        ee.remote.inner.locked().path = Some(dir.path().join("ee-remote.json"));
+        ee.remote.inner.locked().stored.owner = Some("ee-user-1".into());
+        assert!(!core.servers().primary().remote.loaded());
+        assert!(core.servers().primary().remote.owner().is_none());
+        assert_eq!(sync_readiness(&core), (true, true));
     }
 }

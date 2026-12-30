@@ -407,3 +407,52 @@ pub(super) async fn reopen_here(
     }
     Ok(answer)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sikemux_drivers::policy::{OrgAutonomyPolicy, YoloMode};
+
+    #[test]
+    fn reopen_params_preserve_yolo_read_only_model_effort_and_org_policy() {
+        let policy = OrgAutonomyPolicy {
+            yolo_mode: YoloMode::Disabled,
+            org_name: Some("Acme".into()),
+            ..Default::default()
+        };
+
+        let params = ReopenParams {
+            agent_id: "agent-worker-1".into(),
+            name: "worker-1".into(),
+            lead: LeadParams {
+                agent_id: "agent-lead".into(),
+                name: "chief".into(),
+                cli: "claude".into(),
+                mode: Some("bypass".into()),
+            },
+            reports: true,
+            prompt: "continue".into(),
+            dynamic_tail: None,
+            research_delta: None,
+            lead_lineage: Vec::new(),
+            model: Some("claude-opus-4-6".into()),
+            effort: Some("high".into()),
+            read_only: Some(true),
+            org_id: Some("org-acme".into()),
+            org_policy: Some(policy),
+        };
+
+        let wire = serde_json::to_value(&params).expect("serialize ReopenParams");
+        let roundtrip: ReopenParams =
+            serde_json::from_value(wire).expect("deserialize ReopenParams");
+        assert_eq!(roundtrip.lead.mode.as_deref(), Some("bypass"));
+        assert_eq!(roundtrip.model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(roundtrip.effort.as_deref(), Some("high"));
+        assert_eq!(roundtrip.read_only, Some(true));
+        assert_eq!(roundtrip.org_id.as_deref(), Some("org-acme"));
+        assert_eq!(
+            roundtrip.org_policy.as_ref().map(|p| p.yolo_mode),
+            Some(YoloMode::Disabled)
+        );
+    }
+}

@@ -1815,3 +1815,144 @@ sys.exit(res.returncode)
     let _ = external_holder.wait();
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_bwrap_honestly_reports_network_enforced_and_unshares_empty_loopback_proxy() {
+    use crate::linux::LinuxSandboxBackend;
+
+    let backend = LinuxSandboxBackend;
+    let cap = backend.probe();
+    assert!(
+        !cap.network_enforced,
+        "Linux bwrap lacks per-port loopback firewalling and must report network_enforced = false"
+    );
+
+    let empty_loopback = sample_policy(
+        SandboxMode::WorkspaceWrite,
+        NetworkPolicy::LoopbackProxyOnly {
+            allowed_ports: Vec::new(),
+            allow_localhost_except: None,
+        },
+    );
+    let cmd = CommandSpec::new("/bin/sh").args(["-c", "echo hi"]);
+    let args = build_bwrap_args(&empty_loopback, &cmd).expect("build bwrap args");
+    assert!(
+        args.iter().any(|arg| arg == "--unshare-net"),
+        "empty LoopbackProxyOnly must emit --unshare-net to block localhost SSRF"
+    );
+
+    let non_empty_loopback_enforced = sample_policy(
+        SandboxMode::WorkspaceWrite,
+        NetworkPolicy::LoopbackProxyOnly {
+            allowed_ports: vec![18080],
+            allow_localhost_except: None,
+        },
+    )
+    .with_require_enforced(true);
+    let err = backend
+        .wrap(&non_empty_loopback_enforced, cmd)
+        .expect_err("require_enforced with non-empty LoopbackProxyOnly on Linux must fail closed");
+    assert!(
+        matches!(err, SandboxError::Unavailable(_)),
+        "expected SandboxError::Unavailable, got {err:?}"
+    );
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn worktree_git_containment_denies_pointer_gitdir_commondir_and_hooks_env() {
+    let base = std::env::temp_dir().join(format!(
+        "sikemux-sandbox-worktree-git-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let main_git = base.join("main-repo").join(".git");
+    let wt_gitdir = main_git.join("worktrees").join("wt1");
+    let wt_root = base.join("wt1");
+    std::fs::create_dir_all(main_git.join("hooks")).expect("create main hooks");
+    std::fs::create_dir_all(wt_gitdir.join("hooks")).expect("create wt hooks");
+    std::fs::create_dir_all(&wt_root).expect("create wt root");
+    std::fs::write(wt_gitdir.join("commondir"), "../..\n").expect("write commondir");
+    std::fs::write(
+        wt_root.join(".git"),
+        format!("gitdir: {}\n", wt_gitdir.display()),
+    )
+    .expect("write .git pointer");
+
+    let deny_paths = crate::git_containment_deny_write_paths(&wt_root);
+    let canon = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
+    let expected_wt_git = canon(wt_root.join(".git"));
+    let expected_wt_hooks = canon(wt_gitdir.join("hooks"));
+    let expected_wt_config = canon(wt_gitdir.join("config"));
+    let expected_wt_commondir = canon(wt_gitdir.join("commondir"));
+    let expected_common_hooks = canon(main_git.join("hooks"));
+    let expected_common_config = canon(main_git.join("config"));
+
+    let canon_deny: Vec<PathBuf> = deny_paths.into_iter().map(canon).collect();
+    for expected in [
+        expected_wt_git,
+        expected_wt_hooks,
+        expected_wt_config,
+        expected_wt_commondir,
+        expected_common_hooks,
+        expected_common_config,
+    ] {
+        assert!(
+            canon_deny.contains(&expected),
+            "missing git containment deny path {} in {:?}",
+            expected.display(),
+            canon_deny
+        );
+    }
+
+    let mut wrapped = crate::SandboxedCommand {
+        program: OsString::from("/bin/sh"),
+        args: Vec::new(),
+        cwd: None,
+        env: vec![
+            (OsString::from("GIT_CONFIG_COUNT"), OsString::from("1")),
+            (
+                OsString::from("GIT_CONFIG_KEY_0"),
+                OsString::from("user.name"),
+            ),
+            (
+                OsString::from("GIT_CONFIG_VALUE_0"),
+                OsString::from("Tester"),
+            ),
+        ],
+        env_remove: Vec::new(),
+        enforced: true,
+        backend: SandboxBackendKind::LinuxBubblewrap,
+        profile_summary: None,
+    };
+    crate::inject_git_hooks_deny_env(&mut wrapped);
+    let env_map: std::collections::HashMap<String, String> = wrapped
+        .env
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        env_map.get("GIT_CONFIG_COUNT").map(String::as_str),
+        Some("2")
+    );
+    assert_eq!(
+        env_map.get("GIT_CONFIG_KEY_0").map(String::as_str),
+        Some("user.name")
+    );
+    assert_eq!(
+        env_map.get("GIT_CONFIG_KEY_1").map(String::as_str),
+        Some("core.hooksPath")
+    );
+    assert_eq!(
+        env_map.get("GIT_CONFIG_VALUE_1").map(String::as_str),
+        Some("/dev/null")
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

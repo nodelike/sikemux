@@ -1987,4 +1987,63 @@ mod tests {
         assert_eq!(classify_path(false, Some(lan), &[]), ConnectionPath::Direct);
         assert_eq!(classify_path(false, None, &[]), ConnectionPath::Relayed);
     }
+
+    #[test]
+    fn should_redial_after_error_retries_cached_closed_idempotent_calls_once() {
+        assert!(should_redial_after_error(
+            true,
+            false,
+            "close",
+            None,
+            &Failed::Unreachable("connection lost".into()),
+        ));
+        assert!(should_redial_after_error(
+            true,
+            true,
+            "close",
+            None,
+            &Failed::Unknown("connection lost".into()),
+        ));
+        assert!(should_redial_after_error(
+            true,
+            false,
+            "spawn",
+            Some("call-id-123"),
+            &Failed::Unknown("connection lost".into()),
+        ));
+        assert!(
+            !should_redial_after_error(
+                true,
+                true,
+                "spawn",
+                None,
+                &Failed::Unknown("connection lost".into()),
+            ),
+            "non-idempotent ask without call id must not redial on Unknown"
+        );
+        assert!(
+            !should_redial_after_error(
+                false,
+                true,
+                "close",
+                None,
+                &Failed::Unreachable("connection lost".into()),
+            ),
+            "freshly dialed connection must not trigger a second redial"
+        );
+        assert!(!should_redial_after_error(
+            true,
+            true,
+            "close",
+            Some("call-id-123"),
+            &Failed::Refused("denied".into()),
+        ));
+        assert!(!should_redial_after_error(
+            true,
+            true,
+            "close",
+            Some("call-id-123"),
+            &Failed::NotLinked("unlinked".into()),
+        ));
+    }
 }

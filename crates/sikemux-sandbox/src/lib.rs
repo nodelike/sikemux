@@ -453,7 +453,7 @@ pub fn git_containment_deny_write_paths(workspace_root: &Path) -> Vec<PathBuf> {
                     } else {
                         dir.join(gitdir_raw)
                     };
-                    let gitdir = std::fs::canonicalize(&gitdir).unwrap_or(gitdir);
+                    let gitdir = canonicalize_path(gitdir);
                     push_unique(gitdir.join("hooks"));
                     push_unique(gitdir.join("config"));
                     let commondir_file = gitdir.join("commondir");
@@ -467,7 +467,7 @@ pub fn git_containment_deny_write_paths(workspace_root: &Path) -> Vec<PathBuf> {
                             } else {
                                 gitdir.join(common_path)
                             };
-                            let commondir = std::fs::canonicalize(&commondir).unwrap_or(commondir);
+                            let commondir = canonicalize_path(commondir);
                             push_unique(commondir.join("hooks"));
                             push_unique(commondir.join("config"));
                         }
@@ -484,6 +484,18 @@ pub fn git_containment_deny_write_paths(workspace_root: &Path) -> Vec<PathBuf> {
         current = dir.parent();
     }
     paths
+}
+
+#[allow(clippy::disallowed_methods)]
+fn canonicalize_path(path: PathBuf) -> PathBuf {
+    let resolved = std::fs::canonicalize(&path).unwrap_or(path);
+    #[cfg(windows)]
+    {
+        if let Some(stripped) = resolved.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+            return PathBuf::from(stripped);
+        }
+    }
+    resolved
 }
 
 /// Appends `core.hooksPath=/dev/null` via `GIT_CONFIG_*` so git inside a sandbox cannot run

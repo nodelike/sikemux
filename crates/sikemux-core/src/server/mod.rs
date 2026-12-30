@@ -1583,4 +1583,178 @@ mod tests {
         assert!(!cloud_hdrs.contains("x-sikemux-purpose"));
         assert!(!cloud_hdrs.contains("x-omlx-cache-store"));
     }
+
+    fn test_ee_auth_config(
+        api_origin: &str,
+        app_origin: &str,
+    ) -> sikemux_accounts::auth_config::AuthConfig {
+        serde_json::from_value(serde_json::json!({
+            "provider": "oidc",
+            "apiOrigin": api_origin,
+            "appOrigin": app_origin,
+            "serverName": "Acme Enterprise",
+            "oidc": {
+                "issuer": "https://login.microsoftonline.com/tenant-acme/v2.0",
+                "authorizeUrl": "https://login.microsoftonline.com/tenant-acme/oauth2/v2.0/authorize",
+                "clientId": "acme-client",
+                "scopes": ["openid", "profile", "email"],
+                "providerKind": "microsoft",
+                "label": "Microsoft Entra ID"
+            }
+        }))
+        .expect("valid EE auth config")
+    }
+
+    #[test]
+    fn ee_only_and_dual_server_routing_isolation_and_idle_check() {
+        use super::{
+            access, harness, hooks, remote, shares, triggers, Core, CoreError, CoreHostApiSigner,
+            ServerCore,
+        };
+        use crate::server::plugins::HostApiSigner;
+        use crate::server::remote_state::RemoteParts;
+        use sikemux_process::sync::Locked;
+        use sikemux_wire::protocol::{BuildIdentity, DeviceAccess, DeviceInfo};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core = Core::new(BuildIdentity::default(), Some(dir.path())).expect("core");
+        let cloud = core.servers().primary();
+        let ee_cfg = test_ee_auth_config("https://ee.acme.internal", "https://app.acme.internal");
+        let ee_entry = sikemux_remote::server::registry::ServerEntry::from_origin(
+            "https://ee.acme.internal",
+            None,
+            Some(&ee_cfg),
+            false,
+        )
+        .expect("ee entry");
+        let ee = core
+            .servers()
+            .add_or_update(ee_entry, false)
+            .expect("add ee server");
+        let ee_org_ref = format!("{}/org-ee-1", ee.server_id);
+        let ee_org_scope = format!("org:{ee_org_ref}");
+        let ee_proj_scope = format!("project:{ee_org_ref}:proj-9");
+
+        // Configure EE-only sign-in (Cloud remains signed out).
+        let ee_secret = iroh::SecretKey::from_bytes(&[33u8; 32]);
+        let ee_host_id = ee_secret.public().to_string();
+        ee.remote.stand_in(ee_secret, Some("ee-user-1"), Vec::new());
+        ee.remote.set_accounts_api("https://ee.acme.internal");
+        ee.remote.inner.locked().stored.enabled = true;
+        ee.remote
+            .add_device(
+                DeviceInfo {
+                    id: "ee-iphone".into(),
+                    name: "EE iPhone".into(),
+                    platform: "ios".into(),
+                    access: DeviceAccess::Full,
+                    paired_at: 1,
+                    last_seen: Some(1),
+                    via: None,
+                },
+                Some("ee-user-1".into()),
+                remote::AdmittedBy::Ticket,
+            )
+            .expect("pair ee phone");
+
+        // 1. C1: Core::permit authorizes EE Peer::Device against EE server and rejects cross-server.
+        let ee_peer = access::Peer::Device {
+            server_id: ee.server_id.as_str().to_owned(),
+            id: "ee-iphone".into(),
+        };
+        assert!(core.permit(&ee_peer, access::Needs::Full).is_ok());
+        let cloud_spoof = access::Peer::Device {
+            server_id: "cloud".into(),
+            id: "ee-iphone".into(),
+        };
+        assert!(core.permit(&cloud_spoof, access::Needs::Full).is_err());
+        let unknown_srv = access::Peer::Device {
+            server_id: "srv_missing".into(),
+            id: "ee-iphone".into(),
+        };
+        assert!(core.permit(&unknown_srv, access::Needs::Full).is_err());
+
+        // 2. C2: Core::is_idle() is false when only EE server is signed in / enabled.
+        assert!(
+            !core.is_idle(),
+            "core must not report idle while an EE-only server is signed in"
+        );
+
+        // 3. C2: EE-only scopes route strictly to EE (never Cloud).
+        let resolved_ee_org = shares::server_for_scope(&core, &ee_org_scope)
+            .expect("EE org scope should resolve to EE");
+        assert_eq!(resolved_ee_org.server_id, ee.server_id);
+        assert!(
+            shares::server_for_scope(&core, "org:srv_missing/org-missing").is_none(),
+            "disconnected server org scope must not silently fall back to Cloud"
+        );
+        assert_eq!(
+            triggers::cloud::server_for_trigger_scope(&core, &ee_org_scope)
+                .map(|s| s.server_id.clone()),
+            Some(ee.server_id.clone())
+        );
+        assert!(
+            triggers::cloud::server_for_trigger_scope(&core, "org:srv_missing/org-missing")
+                .is_none()
+        );
+
+        // 4. C2: Disconnected recorded server never fabricates a Cloud share URL.
+        let disconnected_url = harness::pages::try_share_url_for_recorded_server(
+            &core,
+            Some("srv_disconnected"),
+            None,
+            "page-1",
+            "secret-key",
+            || Err(CoreError::from("server not connected")),
+        );
+        assert!(
+            disconnected_url.is_none(),
+            "disconnected share server must return None instead of fabricating a Cloud URL"
+        );
+
+        // 5. Dual Cloud + EE: hooks scope filtering and CoreHostApiSigner origin isolation.
+        let cloud_secret = iroh::SecretKey::from_bytes(&[44u8; 32]);
+        let cloud_host_id = cloud_secret.public().to_string();
+        cloud
+            .remote
+            .stand_in(cloud_secret, Some("cloud-user-1"), Vec::new());
+        cloud.remote.set_accounts_api("https://api.sikemux.com");
+
+        hooks::set_scope_subscriptions(
+            &core,
+            vec![
+                "org:org-cloud-1".into(),
+                ee_org_scope.clone(),
+                ee_proj_scope.clone(),
+                "org:srv_disconnected/org-disconnected".into(),
+            ],
+        );
+        let cloud_scopes = hooks::scopes_for_server(&core, &cloud);
+        assert_eq!(cloud_scopes, vec!["org:org-cloud-1".to_owned()]);
+        let ee_scopes = hooks::scopes_for_server(&core, &ee);
+        assert_eq!(ee_scopes, vec![ee_org_scope, ee_proj_scope]);
+
+        let signer = CoreHostApiSigner(Arc::downgrade(&core));
+        let (ee_auth, _) = signer
+            .sign_for_origin("https://ee.acme.internal", "GET", "/v1/test", b"")
+            .expect("sign for EE origin");
+        assert!(
+            ee_auth.contains(&ee_host_id),
+            "EE origin request must be signed with EE host key, got: {ee_auth}"
+        );
+        let (cloud_auth, _) = signer
+            .sign_for_origin("https://api.sikemux.com", "GET", "/v1/test", b"")
+            .expect("sign for Cloud origin");
+        assert!(
+            cloud_auth.contains(&cloud_host_id),
+            "Cloud origin request must be signed with Cloud host key, got: {cloud_auth}"
+        );
+        assert!(
+            signer
+                .sign_for_origin("https://untrusted.example.com", "GET", "/v1/test", b"")
+                .is_err(),
+            "CoreHostApiSigner must refuse unmatched origins instead of falling back to Cloud"
+        );
+    }
 }

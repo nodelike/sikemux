@@ -480,3 +480,103 @@ async fn refresh_auth_config_acquires_and_rotates_join_keys_for_self_hosted_serv
     assert!(ee.try_claim_auth_config_refresh(Duration::from_secs(60)));
     assert!(!ee.try_claim_auth_config_refresh(Duration::from_secs(60)));
 }
+
+#[test]
+fn ee_join_keys_fail_closed_and_peer_device_may_sign_is_server_scoped() {
+    use sikemux_corekit::join::TrustedKeys;
+    use sikemux_wire::protocol::{DeviceAccess, DeviceInfo};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let registry = ServerRegistry::new(Some(dir.path()), None);
+    let cloud = registry.primary();
+    let ee_cfg = sample_oidc_auth_config(
+        "https://ee.fernhill.example",
+        "https://app.fernhill.example",
+    );
+    let ee_entry =
+        ServerEntry::from_origin("https://ee.fernhill.example", None, Some(&ee_cfg), false)
+            .expect("ee entry");
+    let ee = registry
+        .add_or_update(ee_entry, false)
+        .expect("add ee server");
+
+    // 1. Cloud remains strictly pinned to built-in prod keys; EE without a configured key fails
+    // closed (empty TrustedKeys) and never falls back to Cloud keys.
+    assert!(cloud.remote.join_keys().get("prod-1").is_some());
+    assert!(
+        ee.remote.join_keys().get("prod-1").is_none(),
+        "EE server without configured join_keys must fail closed and never trust Cloud keys"
+    );
+
+    let mut ee_keys = TrustedKeys::default();
+    ee_keys.insert("ee-k1", [7u8; 32]);
+    ee.remote.set_join_keys(Some(ee_keys));
+    assert_eq!(ee.remote.join_keys().get("ee-k1"), Some(&[7u8; 32]));
+    assert!(ee.remote.join_keys().get("prod-1").is_none());
+
+    // 2. Peer::Device signing authorization is strictly scoped to its owning server_id.
+    cloud.remote.inner.locked().stored.enabled = true;
+    cloud.remote.inner.locked().stored.owner = Some("user-cloud".into());
+    cloud
+        .remote
+        .add_device(
+            DeviceInfo {
+                id: "dev-shared-id".into(),
+                name: "Cloud Phone".into(),
+                platform: "ios".into(),
+                access: DeviceAccess::Full,
+                paired_at: 1,
+                last_seen: Some(1),
+                via: None,
+            },
+            Some("user-cloud".into()),
+            crate::server::remote::AdmittedBy::Ticket,
+        )
+        .expect("pair cloud phone");
+
+    ee.remote.inner.locked().stored.enabled = true;
+    ee.remote.inner.locked().stored.owner = Some("user-ee".into());
+    ee.remote
+        .add_device(
+            DeviceInfo {
+                id: "dev-ee-only".into(),
+                name: "EE Phone".into(),
+                platform: "ios".into(),
+                access: DeviceAccess::Full,
+                paired_at: 1,
+                last_seen: Some(1),
+                via: None,
+            },
+            Some("user-ee".into()),
+            crate::server::remote::AdmittedBy::Ticket,
+        )
+        .expect("pair ee phone");
+
+    let ee_peer = crate::server::access::Peer::Device {
+        server_id: ee.server_id.as_str().to_owned(),
+        id: "dev-ee-only".into(),
+    };
+    assert!(ee.remote.may_sign(&ee_peer).is_ok());
+    assert!(
+        cloud.remote.may_sign(&ee_peer).is_err(),
+        "EE device must never pass Cloud may_sign"
+    );
+
+    let spoofed_server_peer = crate::server::access::Peer::Device {
+        server_id: "cloud".into(),
+        id: "dev-ee-only".into(),
+    };
+    assert!(
+        ee.remote.may_sign(&spoofed_server_peer).is_err(),
+        "Peer::Device with mismatched server_id must fail may_sign on EE server"
+    );
+
+    let cloud_peer_on_ee = crate::server::access::Peer::Device {
+        server_id: ee.server_id.as_str().to_owned(),
+        id: "dev-shared-id".into(),
+    };
+    assert!(
+        cloud.remote.may_sign(&cloud_peer_on_ee).is_err(),
+        "Peer::Device stamped with EE server_id must fail Cloud may_sign even if device id exists on Cloud"
+    );
+}

@@ -2366,4 +2366,35 @@ mod tests {
         let _ = stream.read_to_end(&mut buf).await;
         String::from_utf8_lossy(&buf).into_owned()
     }
+
+    #[tokio::test]
+    async fn egress_grant_env_vars_omits_wildcard_loopback_no_proxy_when_unisolated() {
+        use crate::server::ServerCore;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core = crate::server::Core::new(
+            sikemux_wire::protocol::BuildIdentity::default(),
+            Some(dir.path()),
+        )
+        .expect("core");
+        let proxy = core.egress_proxy();
+        let grant = proxy
+            .issue_grant(&core, "agent-no-proxy", dir.path().to_path_buf())
+            .await
+            .expect("issue grant");
+
+        let unisolated: HashMap<String, String> = grant.env_vars(false).into_iter().collect();
+        assert_eq!(unisolated.get("NO_PROXY").map(String::as_str), Some(""));
+        assert_eq!(unisolated.get("no_proxy").map(String::as_str), Some(""));
+
+        let isolated: HashMap<String, String> = grant.env_vars(true).into_iter().collect();
+        assert_eq!(
+            isolated.get("NO_PROXY").map(String::as_str),
+            Some("localhost,127.0.0.1,::1")
+        );
+        assert_eq!(
+            isolated.get("no_proxy").map(String::as_str),
+            Some("localhost,127.0.0.1,::1")
+        );
+    }
 }

@@ -214,6 +214,11 @@ pub(super) async fn answer(
         return;
     };
     if let Err(refusal) = server.remote.check_join(&hello.ticket, &host) {
+        if matches!(refusal, sikemux_corekit::join::Refusal::UnknownKey) {
+            sikemux_remote::server::account::trigger_auth_config_refresh_on_unknown_key(
+                &core, &server,
+            );
+        }
         eprintln!(
             "sikemux core: refused a link from {}: {}",
             host.get(..8).unwrap_or(&host),

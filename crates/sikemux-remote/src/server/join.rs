@@ -97,6 +97,9 @@ pub async fn serve_on(
     };
     let paired = match server.remote.check_join(&hello.ticket, &phone) {
         Err(refusal) => {
+            if matches!(refusal, Refusal::UnknownKey) {
+                crate::server::account::trigger_auth_config_refresh_on_unknown_key(&core, &server);
+            }
             refuse(&mut writer, &connection, &phone, refusal).await;
             return;
         }
