@@ -503,7 +503,8 @@ impl Cards {
         FocusHandle,
         ScrollHandle,
     ) {
-        let (rendered, changed) = prose::RenderedCall::sync(&mut self.popover_rendered, call);
+        let (rendered, changed) =
+            prose::RenderedCall::sync(&mut self.popover_rendered, call, drawn_options(call));
         if changed {
             self.popover_select.clear();
         }

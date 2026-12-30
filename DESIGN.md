@@ -25,10 +25,14 @@ made for other apps.
   wears it; those are chips.
 - A page or list with nothing in it shows `ui::EmptyState`: a small framed icon, what is so, one
   line on why, and the one thing to do. A search with no match and a loading line stay one line.
-- An ask reads top to bottom: who, the question, what is attached, the context and the case
-  against, then the choices. Its options are bordered boxes that show their whole reason under the
-  label. Only the filled radio marks the chosen one, and the asker's own wears the `Pick` tag. No
-  ask shows its keys.
+- An ask reads top to bottom: who, the question, what is attached, the context, then
+  the choices. Its options are bordered boxes that show their whole reason under the label. Only
+  the filled radio marks the chosen one, and the asker's own wears the `Pick` tag. No ask shows
+  its keys.
+- An ask's `Against it:` sits inside the option that is the pick, under its reason, at the
+  reason's size and ink with the label a step stronger. It stays there when another option is
+  chosen. With no pick on screen it stands on its own outside the options. Clicking a link in it
+  or selecting its words never chooses the option.
 - Once something is written, an ask's composer holds an outlined `Ask in chat`, which leaves the
   ask open, and a filled `Answer`, and the buttons over it fold away.
 - While an ask's agent works a new version in, its bottom bar says so in one line, dots then the

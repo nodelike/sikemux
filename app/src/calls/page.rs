@@ -444,7 +444,7 @@ impl Render for Page {
         } else {
             0.
         };
-        let (rendered, changed) = RenderedCall::sync(&mut self.rendered, &open);
+        let (rendered, changed) = RenderedCall::sync(&mut self.rendered, &open, &open.options);
         if changed {
             self.select.clear();
         }
@@ -456,7 +456,7 @@ impl Render for Page {
             self.focus.focus(window, cx);
         }
         self.keys = held || (changed && notice && self.keys);
-        let styles = ProseStyles::page(&open, through, window, cx);
+        let styles = ProseStyles::page(&open, &rendered, through, window, cx);
         let prose = Prose::new(&rendered, styles, self.select.clone(), self.focus.clone());
         let card = match work::card(&open, self.tight.get(), through, &prose, window, cx) {
             Some(card) => card,
