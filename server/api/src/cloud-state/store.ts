@@ -60,15 +60,6 @@ export function assertPersonalScopeOwnership(
   }
 }
 
-function isUniqueViolation(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "code" in error &&
-    (error as { code?: string }).code === "23505"
-  );
-}
-
 function serializeSlot(row: {
   id: string;
   slot_type: AccountKeySlot["slotType"];
@@ -285,30 +276,28 @@ export async function putKeybag(
   userId: string,
   actor: string,
   body: AccountKeybagPut,
+  expectedVersionOverride?: number,
 ): Promise<{ keybag: AccountKeybag; created: boolean }> {
   validateDistinctSlots(body.slots);
+  const expectedVersion = expectedVersionOverride ?? body.expectedVersion;
   return db.transaction().execute(async (tx) => {
-    const existing = await tx
+    let existing = await tx
       .selectFrom("account_keybags")
       .selectAll()
       .where("user_id", "=", userId)
       .forUpdate()
       .executeTakeFirst();
 
-    if (body.expectedVersion !== undefined) {
-      const current = existing?.version ?? 0;
-      if (current !== body.expectedVersion) {
+    let created = false;
+    if (!existing) {
+      if (expectedVersion !== undefined && expectedVersion !== 0) {
         throw new ApiFailure(
           409,
           "conflict",
-          `Expected keybag version ${body.expectedVersion}, found ${current}.`,
+          `Expected keybag version ${expectedVersion}, found 0.`,
         );
       }
-    }
-
-    const created = !existing;
-    if (!existing) {
-      await tx
+      const inserted = await tx
         .insertInto("account_keybags")
         .values({
           user_id: userId,
@@ -316,49 +305,97 @@ export async function putKeybag(
           ark_fingerprint: body.arkFingerprint,
           updated_by: actor,
         })
-        .execute();
-    } else {
-      await tx
+        .onConflict((oc) => oc.column("user_id").doNothing())
+        .returningAll()
+        .executeTakeFirst();
+
+      if (inserted) {
+        created = true;
+      } else {
+        existing = await tx
+          .selectFrom("account_keybags")
+          .selectAll()
+          .where("user_id", "=", userId)
+          .forUpdate()
+          .executeTakeFirst();
+        if (expectedVersion !== undefined) {
+          throw new ApiFailure(
+            409,
+            "conflict",
+            `Expected keybag version ${expectedVersion}, found ${existing?.version ?? 1}.`,
+          );
+        }
+      }
+    }
+
+    if (!created) {
+      if (!existing) {
+        throw new ApiFailure(
+          409,
+          "conflict",
+          "Keybag changed concurrently; retry.",
+        );
+      }
+      if (
+        expectedVersion !== undefined &&
+        existing.version !== expectedVersion
+      ) {
+        throw new ApiFailure(
+          409,
+          "conflict",
+          `Expected keybag version ${expectedVersion}, found ${existing.version}.`,
+        );
+      }
+      let updateQuery = tx
         .updateTable("account_keybags")
         .set({
-          version: existing.version + 1,
+          version: sql<number>`version + 1`,
           ark_fingerprint: body.arkFingerprint,
           updated_by: actor,
           updated_at: new Date(),
         })
-        .where("user_id", "=", userId)
-        .execute();
+        .where("user_id", "=", userId);
+      if (expectedVersion !== undefined) {
+        updateQuery = updateQuery.where("version", "=", expectedVersion);
+      }
+      const updated = await updateQuery.returning("version").executeTakeFirst();
+      if (!updated) {
+        throw new ApiFailure(
+          409,
+          "conflict",
+          `Expected keybag version ${expectedVersion ?? existing.version}, keybag was updated concurrently.`,
+        );
+      }
       await tx
         .deleteFrom("account_key_slots")
         .where("user_id", "=", userId)
         .execute();
     }
 
-    try {
-      await tx
-        .insertInto("account_key_slots")
-        .values(
-          body.slots.map((slot) => ({
-            id: slot.id,
-            user_id: userId,
-            slot_type: slot.slotType,
-            slot_ref: slot.slotRef,
-            wrapped_ark: slot.wrappedArk,
-            kdf_params: JSON.stringify(slot.kdfParams),
-            aad_context: slot.aadContext,
-            created_by: actor,
-          })),
-        )
-        .execute();
-    } catch (error) {
-      if (isUniqueViolation(error)) {
-        throw new ApiFailure(
-          409,
-          "conflict",
-          "One of the slot IDs is already in use.",
-        );
-      }
-      throw error;
+    const insertedSlots = await tx
+      .insertInto("account_key_slots")
+      .values(
+        body.slots.map((slot) => ({
+          id: slot.id,
+          user_id: userId,
+          slot_type: slot.slotType,
+          slot_ref: slot.slotRef,
+          wrapped_ark: slot.wrappedArk,
+          kdf_params: JSON.stringify(slot.kdfParams),
+          aad_context: slot.aadContext,
+          created_by: actor,
+        })),
+      )
+      .onConflict((oc) => oc.doNothing())
+      .returning("id")
+      .execute();
+
+    if (insertedSlots.length !== body.slots.length) {
+      throw new ApiFailure(
+        409,
+        "conflict",
+        "One of the slot IDs is already in use.",
+      );
     }
 
     const keybag = await getKeybag(tx, userId);
@@ -388,37 +425,33 @@ export async function addKeySlot(
       );
     }
 
-    let inserted;
-    try {
-      inserted = await tx
-        .insertInto("account_key_slots")
-        .values({
-          id: slot.id,
-          user_id: userId,
-          slot_type: slot.slotType,
-          slot_ref: slot.slotRef,
-          wrapped_ark: slot.wrappedArk,
-          kdf_params: JSON.stringify(slot.kdfParams),
-          aad_context: slot.aadContext,
-          created_by: actor,
-        })
-        .returningAll()
-        .executeTakeFirstOrThrow();
-    } catch (error) {
-      if (isUniqueViolation(error)) {
-        throw new ApiFailure(
-          409,
-          "conflict",
-          "A slot with this id or active slotRef already exists.",
-        );
-      }
-      throw error;
+    const inserted = await tx
+      .insertInto("account_key_slots")
+      .values({
+        id: slot.id,
+        user_id: userId,
+        slot_type: slot.slotType,
+        slot_ref: slot.slotRef,
+        wrapped_ark: slot.wrappedArk,
+        kdf_params: JSON.stringify(slot.kdfParams),
+        aad_context: slot.aadContext,
+        created_by: actor,
+      })
+      .onConflict((oc) => oc.doNothing())
+      .returningAll()
+      .executeTakeFirst();
+    if (!inserted) {
+      throw new ApiFailure(
+        409,
+        "conflict",
+        "A slot with this id or active slotRef already exists.",
+      );
     }
 
     await tx
       .updateTable("account_keybags")
       .set({
-        version: bag.version + 1,
+        version: sql<number>`version + 1`,
         updated_by: actor,
         updated_at: new Date(),
       })
@@ -479,54 +512,103 @@ export async function putUserIdentityKey(
   db: Kysely<Tables>,
   userId: string,
   body: UserIdentityKeyPut,
+  expectedVersionOverride?: number,
 ): Promise<{ key: UserIdentityKey; created: boolean }> {
+  const expectedVersion = expectedVersionOverride ?? body.expectedVersion;
   return db.transaction().execute(async (tx) => {
-    const existing = await tx
+    let existing = await tx
       .selectFrom("user_identity_keys")
       .selectAll()
       .where("user_id", "=", userId)
       .forUpdate()
       .executeTakeFirst();
 
-    if (body.expectedVersion !== undefined) {
-      const current = existing?.key_version ?? 0;
-      if (current !== body.expectedVersion) {
+    let created = false;
+    let row;
+    if (!existing) {
+      if (expectedVersion !== undefined && expectedVersion !== 0) {
         throw new ApiFailure(
           409,
           "conflict",
-          `Expected identity key version ${body.expectedVersion}, found ${current}.`,
+          `Expected identity key version ${expectedVersion}, found 0.`,
         );
+      }
+      const inserted = await tx
+        .insertInto("user_identity_keys")
+        .values({
+          user_id: userId,
+          key_version: 1,
+          ed25519_pub: body.ed25519Pub,
+          x25519_pub: body.x25519Pub,
+          pq_pub: body.pqPub,
+          binding_signature: body.bindingSignature,
+        })
+        .onConflict((oc) => oc.column("user_id").doNothing())
+        .returningAll()
+        .executeTakeFirst();
+
+      if (inserted) {
+        created = true;
+        row = inserted;
+      } else {
+        existing = await tx
+          .selectFrom("user_identity_keys")
+          .selectAll()
+          .where("user_id", "=", userId)
+          .forUpdate()
+          .executeTakeFirst();
+        if (expectedVersion !== undefined) {
+          throw new ApiFailure(
+            409,
+            "conflict",
+            `Expected identity key version ${expectedVersion}, found ${existing?.key_version ?? 1}.`,
+          );
+        }
       }
     }
 
-    const created = !existing;
-    const now = new Date();
-    const row = created
-      ? await tx
-          .insertInto("user_identity_keys")
-          .values({
-            user_id: userId,
-            key_version: 1,
-            ed25519_pub: body.ed25519Pub,
-            x25519_pub: body.x25519Pub,
-            pq_pub: body.pqPub,
-            binding_signature: body.bindingSignature,
-          })
-          .returningAll()
-          .executeTakeFirstOrThrow()
-      : await tx
-          .updateTable("user_identity_keys")
-          .set({
-            key_version: existing.key_version + 1,
-            ed25519_pub: body.ed25519Pub,
-            x25519_pub: body.x25519Pub,
-            pq_pub: body.pqPub,
-            binding_signature: body.bindingSignature,
-            rotated_at: now,
-          })
-          .where("user_id", "=", userId)
-          .returningAll()
-          .executeTakeFirstOrThrow();
+    if (!row) {
+      if (!existing) {
+        throw new ApiFailure(
+          409,
+          "conflict",
+          "Identity key changed concurrently; retry.",
+        );
+      }
+      if (
+        expectedVersion !== undefined &&
+        existing.key_version !== expectedVersion
+      ) {
+        throw new ApiFailure(
+          409,
+          "conflict",
+          `Expected identity key version ${expectedVersion}, found ${existing.key_version}.`,
+        );
+      }
+      const now = new Date();
+      let updateQuery = tx
+        .updateTable("user_identity_keys")
+        .set({
+          key_version: sql<number>`key_version + 1`,
+          ed25519_pub: body.ed25519Pub,
+          x25519_pub: body.x25519Pub,
+          pq_pub: body.pqPub,
+          binding_signature: body.bindingSignature,
+          rotated_at: now,
+        })
+        .where("user_id", "=", userId);
+      if (expectedVersion !== undefined) {
+        updateQuery = updateQuery.where("key_version", "=", expectedVersion);
+      }
+      row = await updateQuery.returningAll().executeTakeFirst();
+      if (!row) {
+        throw new ApiFailure(
+          409,
+          "conflict",
+          `Expected identity key version ${expectedVersion ?? existing.key_version}, identity key was updated concurrently.`,
+        );
+      }
+    }
 
     const eventType: KeyTransparencyEventType = created ? "bind" : "rotate";
     await appendTransparencyEntry(tx, {

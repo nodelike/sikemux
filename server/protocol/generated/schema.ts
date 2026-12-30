@@ -1207,6 +1207,13 @@ export const schema = {
         wrappedDek: { type: "string", minLength: 16, maxLength: 8192 },
         contentHmac: { type: "string", pattern: "^[0-9a-f]{64}$" },
         upToSeq: { type: "integer", minimum: 0, maximum: 2147483647 },
+        expectedVersion: {
+          description:
+            "Optional optimistic CAS guard requiring the current server object version to match atomically in Postgres. May also be sent via the If-Match header.",
+          type: "integer",
+          minimum: 1,
+          maximum: 2147483647,
+        },
       },
     },
     CloudStateCompactResult: {
@@ -1284,6 +1291,56 @@ export const schema = {
         prfCredentialId: { type: "string", minLength: 1, maxLength: 512 },
       },
     },
+    CloudStateObjectConflictDetail: {
+      description:
+        "Authoritative server state returned on HTTP 409 CAS mismatch so losing hosts can immediately download, merge, re-encrypt, and retry without an extra round-trip.",
+      type: "object",
+      additionalProperties: false,
+      required: [
+        "objectId",
+        "scopeId",
+        "expectedVersion",
+        "currentVersion",
+        "object",
+        "downloadUrl",
+        "downloadExpiresAt",
+        "uncompactedDeltaCount",
+      ],
+      properties: {
+        objectId: {
+          type: "string",
+          pattern:
+            "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+        },
+        scopeId: {
+          type: "string",
+          pattern: "^(personal|org|space|project):[A-Za-z0-9_.:-]{1,128}$",
+        },
+        expectedVersion: { type: "integer", minimum: 0, maximum: 2147483647 },
+        currentVersion: { type: "integer", minimum: 0, maximum: 2147483647 },
+        object: {
+          anyOf: [{ $ref: "#/$defs/CloudStateObjectMeta" }, { type: "null" }],
+        },
+        downloadUrl: { type: ["string", "null"], format: "uri" },
+        downloadExpiresAt: { type: ["string", "null"], format: "date-time" },
+        uncompactedDeltaCount: {
+          type: "integer",
+          minimum: 0,
+          maximum: 2147483647,
+        },
+      },
+    },
+    CloudStateObjectConflictError: {
+      description:
+        "HTTP 409 Conflict body for atomic CAS version conflicts on Cloud State objects.",
+      type: "object",
+      additionalProperties: false,
+      required: ["error", "conflict"],
+      properties: {
+        error: { $ref: "#/$defs/ErrorDetail" },
+        conflict: { $ref: "#/$defs/CloudStateObjectConflictDetail" },
+      },
+    },
     CloudStateObjectDeleteResult: {
       description:
         "Confirmation that an object's wrapped DEK was immediately crypto-shredded and its R2 blob deleted or scheduled for sweep.",
@@ -1348,6 +1405,7 @@ export const schema = {
         "scopeId",
         "tier",
         "epoch",
+        "version",
         "wrappedDek",
         "r2Key",
         "sizeBytes",
@@ -1368,6 +1426,13 @@ export const schema = {
         },
         tier: { $ref: "#/$defs/CloudStateTier" },
         epoch: { type: "integer", minimum: 1, maximum: 2147483647 },
+        version: {
+          description:
+            "Monotonic positive integer incremented on every object commit or compaction for optimistic CAS.",
+          type: "integer",
+          minimum: 1,
+          maximum: 2147483647,
+        },
         wrappedDek: { type: "string", minLength: 16, maxLength: 8192 },
         r2Key: { type: "string", minLength: 1, maxLength: 512 },
         sizeBytes: { type: "integer", minimum: 0 },
@@ -1397,6 +1462,13 @@ export const schema = {
             "Exempt promoted research source blobs from Tier 2 ephemeral TTL GC (persists ttl_expires_at = null).",
           type: "boolean",
         },
+        expectedVersion: {
+          description:
+            "Optional optimistic CAS guard: 0 requires create-if-absent; >= 1 requires the current server version to match atomically in Postgres. May also be sent via the If-Match header.",
+          type: "integer",
+          minimum: 0,
+          maximum: 2147483647,
+        },
       },
     },
     CloudStateObjectUploadStart: {
@@ -1419,6 +1491,13 @@ export const schema = {
         epoch: { type: "integer", minimum: 1, maximum: 2147483647 },
         sizeBytes: { type: "integer", minimum: 16 },
         ttlSeconds: { type: "integer", minimum: 60, maximum: 315360000 },
+        expectedVersion: {
+          description:
+            "Optional optimistic CAS guard: 0 requires create-if-absent; >= 1 requires the current object version to match before issuing an upload ticket.",
+          type: "integer",
+          minimum: 0,
+          maximum: 2147483647,
+        },
       },
     },
     CloudStateObjectUploadTicket: {

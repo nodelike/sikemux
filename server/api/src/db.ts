@@ -948,6 +948,7 @@ export interface Tables {
     owner_user_id: string;
     tier: "brain" | "archive" | "media";
     epoch: number;
+    version: ColumnType<number, number | undefined, number>;
     wrapped_dek: string | null;
     r2_key: string;
     size_bytes: ColumnType<string, number, number>;

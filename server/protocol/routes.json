@@ -4320,6 +4320,10 @@
           "description": "Caller is not an active member of the target scope.",
           "body": "ApiError"
         },
+        "409": {
+          "description": "Object is crypto-shredded or expectedVersion did not match the current server version.",
+          "body": "CloudStateObjectConflictError"
+        },
         "413": {
           "description": "Object exceeds Tier 2 plan quota or maximum object size.",
           "body": "ApiError"
@@ -4345,6 +4349,10 @@
         "404": {
           "description": "Upload ticket or uploaded R2 blob not found.",
           "body": "ApiError"
+        },
+        "409": {
+          "description": "CAS version mismatch or object already exists; includes authoritative server version and encrypted object metadata.",
+          "body": "CloudStateObjectConflictError"
         },
         "413": {
           "description": "Uploaded blob exceeds declared size or Tier 2 quota.",
@@ -4411,6 +4419,10 @@
         "404": {
           "description": "Object not found or already shredded.",
           "body": "ApiError"
+        },
+        "409": {
+          "description": "If-Match version did not match the current server version.",
+          "body": "CloudStateObjectConflictError"
         }
       }
     },
@@ -4483,6 +4495,10 @@
         "404": {
           "description": "Object or upload ticket not found.",
           "body": "ApiError"
+        },
+        "409": {
+          "description": "CAS version mismatch; includes authoritative server version and encrypted object metadata.",
+          "body": "CloudStateObjectConflictError"
         },
         "413": {
           "description": "Compacted blob exceeds Tier 2 plan quota.",

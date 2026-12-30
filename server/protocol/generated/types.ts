@@ -619,6 +619,8 @@ export interface CloudStateCompactRequest {
   wrappedDek: string;
   contentHmac: string;
   upToSeq: number;
+  /** Optional optimistic CAS guard requiring the current server object version to match atomically in Postgres. May also be sent via the If-Match header. */
+  expectedVersion?: number;
 }
 
 /** Updated object metadata and count of PG deltas cleared by compaction. */
@@ -664,6 +666,24 @@ export interface CloudStateKdfParams {
   prfCredentialId?: string;
 }
 
+/** Authoritative server state returned on HTTP 409 CAS mismatch so losing hosts can immediately download, merge, re-encrypt, and retry without an extra round-trip. */
+export interface CloudStateObjectConflictDetail {
+  objectId: string;
+  scopeId: string;
+  expectedVersion: number;
+  currentVersion: number;
+  object: CloudStateObjectMeta | null;
+  downloadUrl: string | null;
+  downloadExpiresAt: string | null;
+  uncompactedDeltaCount: number;
+}
+
+/** HTTP 409 Conflict body for atomic CAS version conflicts on Cloud State objects. */
+export interface CloudStateObjectConflictError {
+  error: ErrorDetail;
+  conflict: CloudStateObjectConflictDetail;
+}
+
 /** Confirmation that an object's wrapped DEK was immediately crypto-shredded and its R2 blob deleted or scheduled for sweep. */
 export interface CloudStateObjectDeleteResult {
   objectId: string;
@@ -691,6 +711,8 @@ export interface CloudStateObjectMeta {
   scopeId: string;
   tier: CloudStateTier;
   epoch: number;
+  /** Monotonic positive integer incremented on every object commit or compaction for optimistic CAS. */
+  version: number;
   wrappedDek: string;
   r2Key: string;
   sizeBytes: number;
@@ -708,6 +730,8 @@ export interface CloudStateObjectUploadCommit {
   ttlSeconds?: number;
   /** Exempt promoted research source blobs from Tier 2 ephemeral TTL GC (persists ttl_expires_at = null). */
   noExpiry?: boolean;
+  /** Optional optimistic CAS guard: 0 requires create-if-absent; >= 1 requires the current server version to match atomically in Postgres. May also be sent via the If-Match header. */
+  expectedVersion?: number;
 }
 
 /** Request a short-lived presigned R2 PUT URL for a sealed AssetSeal object. */
@@ -718,6 +742,8 @@ export interface CloudStateObjectUploadStart {
   epoch: number;
   sizeBytes: number;
   ttlSeconds?: number;
+  /** Optional optimistic CAS guard: 0 requires create-if-absent; >= 1 requires the current object version to match before issuing an upload ticket. */
+  expectedVersion?: number;
 }
 
 /** Presigned R2 PUT ticket for uploading a sealed object directly to object storage. */
@@ -4481,6 +4507,8 @@ export interface Definitions {
   CloudStateDeltaAppend: CloudStateDeltaAppend;
   CloudStateDeltaList: CloudStateDeltaList;
   CloudStateKdfParams: CloudStateKdfParams;
+  CloudStateObjectConflictDetail: CloudStateObjectConflictDetail;
+  CloudStateObjectConflictError: CloudStateObjectConflictError;
   CloudStateObjectDeleteResult: CloudStateObjectDeleteResult;
   CloudStateObjectGet: CloudStateObjectGet;
   CloudStateObjectList: CloudStateObjectList;
