@@ -77,13 +77,15 @@ pub(crate) fn chief_of(
     place: &Place,
     project: &ProjectInfo,
 ) -> (SharedString, PlaceMark) {
-    let space = bench
-        .view_at(place)
-        .filter(|_| project.space_home)
-        .and_then(|view| {
-            (view.workspace.spaces.iter())
-                .find(|space| space_home_project_id(&space.id) == project.id)
-        });
+    let space = if project.space_home {
+        [bench.view_at(place), bench.this_view()]
+            .into_iter()
+            .flatten()
+            .flat_map(|view| view.workspace.spaces.iter())
+            .find(|space| space_home_project_id(&space.id) == project.id)
+    } else {
+        None
+    };
     let Some(space) = space else {
         return (
             project.name.clone().into(),

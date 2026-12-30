@@ -128,10 +128,11 @@ fn fold_workspace(
     this_host: &str,
     sort: ProjectSort,
     order: &[String],
+    include_space_homes: bool,
 ) -> Vec<Folded> {
     let mut folded: Vec<Folded> = Vec::new();
     for project in projects {
-        if project.space_home {
+        if project.space_home && !include_space_homes {
             continue;
         }
         let is_wt = sikemux_view::workspace::is_worktree_path(&project.path);
@@ -189,10 +190,11 @@ fn fold_workspace(
     let elsewhere = elsewhere
         .iter()
         .filter(|project| {
-            !project
-                .identity
-                .as_deref()
-                .is_some_and(|id| id.starts_with("ws:space:"))
+            include_space_homes
+                || !project
+                    .identity
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("ws:space:"))
         })
         .map(|project| {
             let mut copies: Vec<HostCopy> = project.copies.iter().map(copy_of).collect();
@@ -233,8 +235,7 @@ fn fold_workspace(
 }
 
 impl Workbench {
-    /// Every project the rail lists: this host's in its order, then those only other hosts hold.
-    pub fn folded(&self) -> Vec<Folded> {
+    fn folded_workspace(&self, include_space_homes: bool) -> Vec<Folded> {
         let Some(view) = self.this_view() else {
             return Vec::new();
         };
@@ -245,7 +246,18 @@ impl Workbench {
             this_host,
             self.project_sort(),
             &self.preferences().project_order,
+            include_space_homes,
         )
+    }
+
+    /// Every project the rail lists: this host's in its order, then those only other hosts hold.
+    pub fn folded(&self) -> Vec<Folded> {
+        self.folded_workspace(false)
+    }
+
+    /// Every project including workspace `@Chief` homes, for agent and terminal listings.
+    pub fn folded_all(&self) -> Vec<Folded> {
+        self.folded_workspace(true)
     }
 
     /// The person dropped the project row `dragged` on the row `target`: it takes that row's
@@ -314,9 +326,24 @@ impl Workbench {
         (self.folded().into_iter()).find(|folded| self.copy_in_front(folded).is_some())
     }
 
+    /// The project in front, including workspace `@Chief` homes.
+    pub fn folded_all_in_front(&self) -> Option<Folded> {
+        (self.folded_all().into_iter()).find(|folded| self.copy_in_front(folded).is_some())
+    }
+
     /// The project `project` on `place`, as the rail lists it.
     pub fn folded_of(&self, place: &Place, project: &str) -> Option<Folded> {
         (self.folded().into_iter()).find(|folded| {
+            folded
+                .copies
+                .iter()
+                .any(|copy| copy.place == *place && copy.project == project)
+        })
+    }
+
+    /// The project `project` on `place`, including workspace `@Chief` homes.
+    pub fn folded_all_of(&self, place: &Place, project: &str) -> Option<Folded> {
+        (self.folded_all().into_iter()).find(|folded| {
             folded
                 .copies
                 .iter()
@@ -1039,6 +1066,7 @@ mod tests {
             "This host",
             ProjectSort::Recent,
             &[],
+            false,
         );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "sikemux");
@@ -1077,9 +1105,91 @@ mod tests {
             ],
         }];
 
-        let rows = fold_workspace(&[], &elsewhere, "This host", ProjectSort::Recent, &[]);
+        let rows = fold_workspace(
+            &[],
+            &elsewhere,
+            "This host",
+            ProjectSort::Recent,
+            &[],
+            false,
+        );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "sikemux");
         assert_eq!(rows[0].copies[0].project, "main-id");
+    }
+
+    #[test]
+    fn space_homes_excluded_from_projects_rail_but_folded_for_agents() {
+        let mut space_home = project_info(
+            "space-home:nodelike",
+            "NODELIKE",
+            "/Users/me/.sikemux/spaces/nodelike",
+            "ws:space:nodelike",
+        );
+        space_home.space_home = true;
+        space_home
+            .copies
+            .push(sikemux_view::workspace::ProjectCopy {
+                host: "temple".into(),
+                host_name: "temple".into(),
+                project: "space-home:nodelike".into(),
+                name: "NODELIKE".into(),
+                path: PathBuf::from("/home/me/.sikemux/spaces/nodelike"),
+                git: None,
+                away: false,
+            });
+        let real = project_info(
+            "proj-sikemux",
+            "sikemux",
+            "/Users/me/proj/sikemux",
+            "github.com/nodelike/sikemux",
+        );
+        let elsewhere = vec![sikemux_view::workspace::ProjectElsewhere {
+            name: "Personal".into(),
+            identity: Some("ws:space:personal".into()),
+            copies: vec![sikemux_view::workspace::ProjectCopy {
+                host: "temple".into(),
+                host_name: "temple".into(),
+                project: "space-home:personal".into(),
+                name: "Personal".into(),
+                path: PathBuf::from("/home/me/.sikemux/spaces/personal"),
+                git: None,
+                away: false,
+            }],
+        }];
+
+        let rail_rows = fold_workspace(
+            &[space_home.clone(), real.clone()],
+            &elsewhere,
+            "This host",
+            ProjectSort::Recent,
+            &[],
+            false,
+        );
+        assert_eq!(rail_rows.len(), 1);
+        assert_eq!(rail_rows[0].key(), "proj-sikemux");
+
+        let all_rows = fold_workspace(
+            &[space_home, real],
+            &elsewhere,
+            "This host",
+            ProjectSort::Recent,
+            &[],
+            true,
+        );
+        assert_eq!(all_rows.len(), 3);
+        let home_row = all_rows
+            .iter()
+            .find(|row| row.key() == "space-home:nodelike")
+            .expect("local space_home included");
+        assert_eq!(home_row.name, "NODELIKE");
+        assert_eq!(home_row.copies.len(), 2);
+        assert!(home_row
+            .copies
+            .iter()
+            .any(|copy| copy.place == Place::Account("temple".into())));
+        assert!(all_rows
+            .iter()
+            .any(|row| row.identity.as_deref() == Some("ws:space:personal")));
     }
 }

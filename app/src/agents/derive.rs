@@ -54,7 +54,7 @@ pub(crate) struct DerivedAgents {
     pub(super) key: TreeKey,
     pub(super) snoozed: Vec<tree::Placed>,
     pub(super) agents: Vec<AgentRow>,
-    pub(super) chief_led: HashSet<String>,
+    pub(super) chief_led: HashMap<String, String>,
     pub(super) trees: Vec<FeedTree>,
     pub(super) multi_project: bool,
     pub(super) pinned_teams: HashMap<String, Vec<tree::Placed>>,
@@ -89,7 +89,7 @@ struct TreeInput<'a> {
 struct DerivedTree {
     snoozed: Vec<tree::Placed>,
     agents: Vec<AgentRow>,
-    chief_led: HashSet<String>,
+    chief_led: HashMap<String, String>,
     trees: Vec<FeedTree>,
     multi_project: bool,
     pinned_teams: HashMap<String, Vec<tree::Placed>>,
@@ -129,7 +129,7 @@ pub(crate) fn project_agents(
     query: &str,
 ) -> ProjectAgents {
     let place = bench.place();
-    let folded = bench.folded_of(&place, &project.id);
+    let folded = bench.folded_all_of(&place, &project.id);
     let scope_copies = match &folded {
         Some(folded) => (folded.copies.iter())
             .map(|copy| (copy.place.clone(), copy.project.clone()))
@@ -140,6 +140,10 @@ pub(crate) fn project_agents(
         Some(folded) => bench.agents_of_folded(folded),
         None => bench.agents_at(&place, &project.id),
     };
+    if project.space_home {
+        let roots: Vec<&str> = chief_id(project).into_iter().collect();
+        super::rows::collect_led_descendants(&mut listed, &roots, bench.all_project_agents());
+    }
     if !query.is_empty() {
         listed.retain(|agent| agent_matches_query(agent, query));
     }
@@ -179,10 +183,16 @@ pub(super) fn derive_agents(
         true => ranked_projects(bench),
         false => bench.project().cloned().into_iter().collect(),
     };
-    let scope_copies: Vec<(Place, String)> = (bench.folded_in_front().into_iter())
-        .flat_map(|folded| folded.copies)
-        .map(|copy| (copy.place, copy.project))
-        .collect();
+    let scope_copies: Vec<(Place, String)> = match bench.folded_all_in_front() {
+        Some(folded) => (folded.copies.into_iter())
+            .map(|copy| (copy.place, copy.project))
+            .collect(),
+        None => bench
+            .project()
+            .map(|project| (bench.place(), project.id.clone()))
+            .into_iter()
+            .collect(),
+    };
     let derived = derive_trees(
         bench,
         TreeInput {
@@ -207,16 +217,31 @@ pub(super) fn derive_agents(
 }
 
 fn derive_trees(bench: &Workbench, input: TreeInput<'_>) -> DerivedTree {
+    let homes = home_projects(bench);
+    let place = bench.place();
+    let mut projects = input.projects;
+    for project in &mut projects {
+        if let Some(home) = home_project(bench, &homes, &place, &project.id) {
+            *project = home.clone();
+        }
+    }
+    let mut seen = HashSet::new();
+    projects.retain(|project| seen.insert(project.id.clone()));
+
     let mut listed = input.listed;
-    let chiefs: HashSet<String> = (listed.iter())
-        .filter(|agent| agent.chief)
-        .map(|agent| agent.id.clone())
+    let mut chiefs: HashMap<String, String> = (projects.iter())
+        .filter_map(|project| Some((chief_id(project)?.to_owned(), project.id.clone())))
         .collect();
-    let mut chief_led = HashSet::new();
+    for agent in listed.iter().filter(|agent| agent.chief) {
+        chiefs
+            .entry(agent.id.clone())
+            .or_insert_with(|| home_of(&homes, agent).to_owned());
+    }
+    let mut chief_led: HashMap<String, String> = HashMap::new();
     for agent in &mut listed {
-        if (agent.lead.as_ref()).is_some_and(|lead| chiefs.contains(lead)) {
+        if let Some(lead_project) = (agent.lead.as_ref()).and_then(|lead| chiefs.get(lead)) {
             agent.lead = None;
-            chief_led.insert(agent.id.clone());
+            chief_led.insert(agent.id.clone(), lead_project.clone());
         }
     }
     let (out_of_reach, listed) = by_reach(listed);
@@ -238,16 +263,6 @@ fn derive_trees(bench: &Workbench, input: TreeInput<'_>) -> DerivedTree {
         .filter(|agent| agent.settled_at.is_none())
         .collect();
     let snoozed = tree::tree(&snoozed_rows, 0, &HashSet::new());
-    let homes = home_projects(bench);
-    let place = bench.place();
-    let mut projects = input.projects;
-    for project in &mut projects {
-        if let Some(home) = home_project(bench, &homes, &place, &project.id) {
-            *project = home.clone();
-        }
-    }
-    let mut seen = HashSet::new();
-    projects.retain(|project| seen.insert(project.id.clone()));
     let heads: Vec<(ProjectInfo, Option<AgentRow>)> = (projects.into_iter())
         .map(|project| {
             let chief = chief_of(&project, &agents)
@@ -255,6 +270,10 @@ fn derive_trees(bench: &Workbench, input: TreeInput<'_>) -> DerivedTree {
                 .cloned();
             (project, chief)
         })
+        .collect();
+    let chief_places: Vec<Place> = (heads.iter())
+        .filter_map(|(_, chief)| chief.as_ref().map(|chief| chief.place.clone()))
+        .chain(std::iter::once(place))
         .collect();
     let leading_chiefs: HashSet<&str> = (heads.iter())
         .filter_map(|(_, chief)| chief.as_ref().map(|chief| chief.id.as_str()))
@@ -270,23 +289,31 @@ fn derive_trees(bench: &Workbench, input: TreeInput<'_>) -> DerivedTree {
     let mut team_chief_led = chief_led.clone();
     match teams {
         true => {
-            let workers: Vec<AgentRow> =
-                (remote_workers(bench, &agents, input.all_projects, &input.scope_copies)
-                    .into_iter())
-                .filter_map(|worker| {
-                    let mut row = (agents.iter().chain(&out_of_reach))
-                        .find(|agent| agent.id == worker.shown.agent_id)
-                        .cloned()
-                        .or_else(|| crate::agents::rows::worker(worker))
-                        .filter(|row| row.reachable)?;
-                    row.lead = worker.shown.lead.clone();
-                    if (row.lead.as_ref()).is_some_and(|lead| chiefs.contains(lead)) {
-                        row.lead = None;
-                        team_chief_led.insert(row.id.clone());
-                    }
-                    Some(row)
-                })
-                .collect();
+            let mut seen_workers = HashSet::new();
+            let workers: Vec<AgentRow> = (remote_workers(
+                bench,
+                &agents,
+                &chiefs,
+                &chief_places,
+                input.all_projects,
+                &input.scope_copies,
+            )
+            .into_iter())
+            .filter(|worker| seen_workers.insert(worker.shown.agent_id.as_str()))
+            .filter_map(|worker| {
+                let mut row = (agents.iter().chain(&out_of_reach))
+                    .find(|agent| agent.id == worker.shown.agent_id)
+                    .cloned()
+                    .or_else(|| crate::agents::rows::worker(worker))
+                    .filter(|row| row.reachable)?;
+                row.lead = worker.shown.lead.clone();
+                if let Some(lead_project) = (row.lead.as_ref()).and_then(|lead| chiefs.get(lead)) {
+                    row.lead = None;
+                    team_chief_led.insert(row.id.clone(), lead_project.clone());
+                }
+                Some(row)
+            })
+            .collect();
             let worker_ids: HashSet<&str> = workers.iter().map(|w| w.id.as_str()).collect();
             rows.retain(|row| !worker_ids.contains(row.id.as_str()));
             rows.extend(workers);
@@ -305,10 +332,10 @@ fn derive_trees(bench: &Workbench, input: TreeInput<'_>) -> DerivedTree {
                         break;
                     }
                 }
-                (
-                    home_of(&homes, top).to_owned(),
-                    team_chief_led.contains(&top.id),
-                )
+                match team_chief_led.get(&top.id) {
+                    Some(project) => (project.clone(), true),
+                    None => (home_of(&homes, top).to_owned(), false),
+                }
             })
             .collect()
     };
@@ -475,34 +502,58 @@ fn split_trees(rows: Vec<AgentRow>) -> Vec<Vec<AgentRow>> {
 fn remote_workers<'a>(
     bench: &'a Workbench,
     agents: &[AgentRow],
+    chiefs: &HashMap<String, String>,
+    chief_places: &[Place],
     all_projects: bool,
     shown: &[(Place, String)],
 ) -> Vec<&'a RemoteAgent> {
-    let mut places: Vec<&Place> = Vec::new();
+    let mut places: Vec<Place> = Vec::new();
+    let mut push = |place: Place| {
+        if !places.contains(&place) {
+            places.push(place);
+        }
+    };
     for agent in agents {
-        if !places.contains(&&agent.place) {
-            places.push(&agent.place);
+        push(agent.place.clone());
+    }
+    for place in chief_places {
+        push(place.clone());
+    }
+    for (place, _) in shown {
+        push(place.clone());
+    }
+    if all_projects {
+        for (place, _) in bench.views() {
+            push(place);
         }
     }
-    let workers: Vec<(&Place, &RemoteAgent)> = (places.into_iter())
-        .filter_map(|place| Some((place, bench.view_at(place)?)))
+    let workers: Vec<(Place, &RemoteAgent)> = (places.into_iter())
+        .filter_map(|place| {
+            let view = bench.view_at(&place)?;
+            Some((place, view))
+        })
         .flat_map(|(place, view)| {
-            (view.inbox.remote_agents.iter()).map(move |worker| (place, worker))
+            (view.inbox.remote_agents.iter()).map(move |worker| (place.clone(), worker))
         })
         .filter(|(_, worker)| worker.shown.lead.is_some())
         .collect();
     if all_projects {
         return workers.into_iter().map(|(_, worker)| worker).collect();
     }
-    in_scope(workers, agents, shown)
+    in_scope(workers, agents, chiefs, shown)
 }
 
 fn in_scope<'a>(
-    workers: Vec<(&Place, &'a RemoteAgent)>,
+    workers: Vec<(Place, &'a RemoteAgent)>,
     agents: &[AgentRow],
+    chiefs: &HashMap<String, String>,
     shown: &[(Place, String)],
 ) -> Vec<&'a RemoteAgent> {
-    let mut listed: HashSet<&str> = agents.iter().map(|agent| agent.id.as_str()).collect();
+    let mut listed: HashSet<&str> = agents
+        .iter()
+        .map(|agent| agent.id.as_str())
+        .chain(chiefs.keys().map(String::as_str))
+        .collect();
     loop {
         let more: Vec<&str> = (workers.iter())
             .filter(|(_, worker)| !listed.contains(worker.shown.agent_id.as_str()))
@@ -510,7 +561,7 @@ fn in_scope<'a>(
                 let lead = worker.shown.lead.as_deref();
                 lead.is_some_and(|lead| listed.contains(lead))
                     || (shown.iter()).any(|(at, project)| {
-                        at == *place && worker.shown.project.as_ref() == Some(project)
+                        at == place && worker.shown.project.as_ref() == Some(project)
                     })
             })
             .map(|(_, worker)| worker.shown.agent_id.as_str())
@@ -543,7 +594,7 @@ fn ranked_projects(bench: &Workbench) -> Vec<ProjectInfo> {
 }
 
 fn home_projects(bench: &Workbench) -> HashMap<(Place, String), String> {
-    (bench.folded().into_iter())
+    (bench.folded_all().into_iter())
         .filter_map(|folded| Some((folded.own?.id, folded.copies)))
         .flat_map(|(own, copies)| {
             (copies.into_iter())
@@ -598,12 +649,17 @@ mod tests {
         let sikemux = "/Users/nodelike/proj/pers/sikemux";
         let other = "/Users/nodelike/proj/acme/shop-web";
         let (temple, nexus) = (worker("temple", sikemux), worker("nexus", sikemux));
-        let workers = || vec![(&Place::This, &temple), (&Place::This, &nexus)];
+        let workers = || vec![(Place::This, &temple), (Place::This, &nexus)];
         let rail = |project: &str| {
-            in_scope(workers(), &[], &[(Place::This, project.to_owned())])
-                .into_iter()
-                .map(|worker| worker.shown.agent_id.clone())
-                .collect::<Vec<_>>()
+            in_scope(
+                workers(),
+                &[],
+                &HashMap::new(),
+                &[(Place::This, project.to_owned())],
+            )
+            .into_iter()
+            .map(|worker| worker.shown.agent_id.clone())
+            .collect::<Vec<_>>()
         };
         assert!(rail(other).is_empty());
         assert_eq!(rail(sikemux), ["agent-temple", "agent-nexus"]);
@@ -704,5 +760,386 @@ mod tests {
             drawn(&[("suzi", &[Tick]), ("wren", &[Corner])])
         );
         assert_eq!(team_drawn(true), reached);
+    }
+
+    fn shown_agent(
+        id: &str,
+        name: &str,
+        project: &str,
+        lead: Option<&str>,
+        chief: bool,
+        started_at: u64,
+    ) -> sikemux_view::inbox::AgentShown {
+        serde_json::from_value(serde_json::json!({
+            "agentId": id,
+            "chief": chief,
+            "name": name,
+            "cli": "claude",
+            "title": if chief { "Chief of staff" } else { name },
+            "titled": true,
+            "status": "working",
+            "group": "working",
+            "label": "Working",
+            "unread": false,
+            "subagents": 0,
+            "tasks": 0,
+            "busy": true,
+            "failed": false,
+            "background": false,
+            "activeAt": started_at,
+            "startedAt": started_at,
+            "project": project,
+            "lead": lead,
+        }))
+        .expect("shown agent")
+    }
+
+    fn remote_worker(
+        id: &str,
+        name: &str,
+        host: &str,
+        project: &str,
+        lead: &str,
+        started_at: u64,
+    ) -> RemoteAgent {
+        serde_json::from_value(serde_json::json!({
+            "agentId": id,
+            "name": name,
+            "cli": "claude",
+            "title": name,
+            "titled": true,
+            "status": "working",
+            "group": "working",
+            "label": "Working",
+            "unread": false,
+            "subagents": 0,
+            "tasks": 0,
+            "busy": true,
+            "failed": false,
+            "background": false,
+            "activeAt": started_at,
+            "startedAt": started_at,
+            "project": project,
+            "lead": lead,
+            "host": host,
+            "hostId": host,
+            "reachable": true,
+        }))
+        .expect("remote worker")
+    }
+
+    fn space_chief_view() -> sikemux_view::device::DeviceView {
+        let mut view = crate::tabs::tests::view_with_project();
+        view.workspace.projects.clear();
+        view.workspace.spaces.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "nodelike",
+                "name": "NODELIKE",
+                "icon": "briefcase",
+                "chief": "agent-space-chief",
+            }))
+            .expect("space"),
+        );
+        view.workspace.projects.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "space-home:nodelike",
+                "name": "NODELIKE",
+                "path": "/tmp/.sikemux/spaces/nodelike",
+                "space": "nodelike",
+                "spaceHome": true,
+                "identity": "ws:space:nodelike",
+                "chief": "agent-space-chief",
+                "agents": 2,
+                "copies": [{
+                    "host": "temple",
+                    "hostName": "temple",
+                    "project": "space-home:nodelike",
+                    "name": "NODELIKE",
+                    "path": "/home/me/.sikemux/spaces/nodelike",
+                    "away": false,
+                }],
+            }))
+            .expect("space home project"),
+        );
+        view.workspace.projects.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "proj-sikemux",
+                "name": "sikemux",
+                "path": "/tmp/sikemux",
+                "space": "nodelike",
+                "identity": "github.com/nodelike/sikemux",
+                "chief": "agent-proj-chief",
+                "agents": 3,
+            }))
+            .expect("real project"),
+        );
+        view.layout.active_project = Some("space-home:nodelike".into());
+        view
+    }
+
+    #[gpui::test]
+    fn space_chief_teammates_appear_in_current_and_all_projects_tab_rail(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui_kit::AppContext as _;
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(cx);
+            crate::motion::keep_time_by(cx.background_executor().clone());
+        });
+        let (link, updates, _asked) = crate::tabs::tests::link();
+        let mut made = None;
+        let (_, window) = cx.add_window_view(|window, cx| {
+            let bench = cx.new(|cx| Workbench::new(link, window, cx));
+            made = Some(bench.clone());
+            gpui_kit::base::Root::new(bench, window, cx)
+        });
+        let bench = made.expect("workbench made");
+
+        let mut view = space_chief_view();
+        view.inbox.agents = vec![
+            shown_agent(
+                "agent-space-chief",
+                "Chief",
+                "space-home:nodelike",
+                None,
+                true,
+                100,
+            ),
+            shown_agent(
+                "agent-wren",
+                "Wren",
+                "space-home:nodelike",
+                Some("agent-space-chief"),
+                false,
+                200,
+            ),
+            shown_agent(
+                "agent-baki",
+                "Baki",
+                "proj-sikemux",
+                Some("agent-space-chief"),
+                false,
+                300,
+            ),
+            shown_agent(
+                "agent-sub",
+                "Sub",
+                "proj-sikemux",
+                Some("agent-baki"),
+                false,
+                350,
+            ),
+            shown_agent("agent-proj-chief", "Chief", "proj-sikemux", None, true, 150),
+            shown_agent(
+                "agent-rui",
+                "Rui",
+                "proj-sikemux",
+                Some("agent-proj-chief"),
+                false,
+                250,
+            ),
+        ];
+        view.inbox.remote_agents = vec![
+            remote_worker(
+                "agent-kalluto",
+                "Kalluto",
+                "temple",
+                "space-home:nodelike",
+                "agent-space-chief",
+                400,
+            ),
+            remote_worker(
+                "agent-gabi",
+                "Gabi",
+                "temple",
+                "proj-sikemux",
+                "agent-space-chief",
+                450,
+            ),
+        ];
+        updates
+            .send(crate::core::Update::View(Place::This, Box::new(view)))
+            .expect("view sent");
+        crate::tabs::tests::settle(window);
+
+        bench.read_with(window, |bench, _| {
+            // Projects rail invariant: folded() must still exclude space_home.
+            let rail_keys: Vec<String> = bench.folded().iter().map(|f| f.key()).collect();
+            assert_eq!(rail_keys, vec!["proj-sikemux"]);
+
+            // Current-project tab rail with Space @Chief active.
+            assert_eq!(
+                bench.project().map(|p| p.id.as_str()),
+                Some("space-home:nodelike")
+            );
+            let derived = derive_agents(bench, &[], tree_key(bench));
+            assert!(!derived.multi_project);
+            assert_eq!(derived.trees.len(), 1);
+            let FeedTree::Chief(section) = &derived.trees[0] else {
+                panic!("expected chief section for Space @Chief");
+            };
+            assert_eq!(section.project.id, "space-home:nodelike");
+            assert_eq!(
+                section.chief.as_ref().map(|c| c.id.as_str()),
+                Some("agent-space-chief")
+            );
+            let team_ids: Vec<&str> = section.team.iter().map(|p| p.row.id.as_str()).collect();
+            assert_eq!(
+                team_ids,
+                vec![
+                    "agent-gabi",
+                    "agent-kalluto",
+                    "agent-baki",
+                    "agent-sub",
+                    "agent-wren",
+                ]
+            );
+            let sub = section
+                .team
+                .iter()
+                .find(|p| p.row.id == "agent-sub")
+                .expect("sub-worker present");
+            assert_eq!(sub.hang.depth, 2);
+            assert_eq!(
+                derived.chief_led.get("agent-baki").map(String::as_str),
+                Some("space-home:nodelike")
+            );
+            assert_eq!(
+                crate::rail::chief_of(bench, &Place::This, &section.project)
+                    .0
+                    .as_ref(),
+                "NODELIKE"
+            );
+
+            // nameable_by includes Space @Chief and its space_home teammates.
+            let nameable = bench.nameable_by("agent-space-chief");
+            assert!(nameable
+                .iter()
+                .any(|(proj, row)| proj == "NODELIKE" && row.id == "agent-wren"));
+            assert!(nameable
+                .iter()
+                .any(|(proj, row)| proj == "NODELIKE" && row.id == "agent-kalluto"));
+        });
+
+        // All-projects tab rail: Space @Chief and its teammates appear alongside proj-sikemux,
+        // without proj-sikemux stealing or duplicating cross-project teammates.
+        bench.update(window, |bench, _| {
+            bench.rails.all_projects = true;
+        });
+        bench.read_with(window, |bench, _| {
+            let derived = derive_agents(bench, &[], tree_key(bench));
+            assert!(derived.multi_project);
+            let mut by_project: HashMap<&str, Vec<&str>> = HashMap::new();
+            for tree in &derived.trees {
+                let FeedTree::Chief(section) = tree else {
+                    panic!("expected only chief sections in all-projects view");
+                };
+                by_project.insert(
+                    section.project.id.as_str(),
+                    section.team.iter().map(|p| p.row.id.as_str()).collect(),
+                );
+            }
+            assert_eq!(
+                by_project.get("space-home:nodelike").map(Vec::as_slice),
+                Some(
+                    &[
+                        "agent-gabi",
+                        "agent-kalluto",
+                        "agent-baki",
+                        "agent-sub",
+                        "agent-wren",
+                    ][..]
+                )
+            );
+            assert_eq!(
+                by_project.get("proj-sikemux").map(Vec::as_slice),
+                Some(&["agent-rui"][..])
+            );
+        });
+
+        // Target real project tab rail: proj-sikemux shows its own chief team (@Rui) and keeps
+        // cross-project teammates (@Baki -> @Sub) visible with Space @Chief as lead_apart.
+        bench.update(window, |bench, _| {
+            bench.rails.all_projects = false;
+            bench.local_front.active_project = Some("proj-sikemux".into());
+        });
+        bench.read_with(window, |bench, _| {
+            let derived = derive_agents(bench, &[], tree_key(bench));
+            let chief_team = derived.trees.iter().find_map(|tree| match tree {
+                FeedTree::Chief(section) if section.project.id == "proj-sikemux" => Some(
+                    section
+                        .team
+                        .iter()
+                        .map(|p| p.row.id.as_str())
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            });
+            assert_eq!(chief_team, Some(vec!["agent-rui"]));
+            let own = derived
+                .trees
+                .iter()
+                .find_map(|tree| match tree {
+                    FeedTree::Own(placed) => Some(placed),
+                    _ => None,
+                })
+                .expect("cross-project teammate shown in target project rail");
+            assert_eq!(
+                own.iter().map(|p| p.row.id.as_str()).collect::<Vec<_>>(),
+                vec!["agent-baki", "agent-sub"]
+            );
+            assert_eq!(own[0].hang.lead_apart.as_deref(), Some("agent-space-chief"));
+        });
+    }
+
+    #[gpui::test]
+    fn space_chief_with_only_remote_workers_shows_them_in_tab_rail(cx: &mut gpui::TestAppContext) {
+        use gpui_kit::AppContext as _;
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(cx);
+            crate::motion::keep_time_by(cx.background_executor().clone());
+        });
+        let (link, updates, _asked) = crate::tabs::tests::link();
+        let mut made = None;
+        let (_, window) = cx.add_window_view(|window, cx| {
+            let bench = cx.new(|cx| Workbench::new(link, window, cx));
+            made = Some(bench.clone());
+            gpui_kit::base::Root::new(bench, window, cx)
+        });
+        let bench = made.expect("workbench made");
+
+        let mut view = space_chief_view();
+        view.inbox.agents = vec![shown_agent(
+            "agent-space-chief",
+            "Chief",
+            "space-home:nodelike",
+            None,
+            true,
+            100,
+        )];
+        view.inbox.remote_agents = vec![remote_worker(
+            "agent-kalluto",
+            "Kalluto",
+            "temple",
+            "space-home:nodelike",
+            "agent-space-chief",
+            400,
+        )];
+        updates
+            .send(crate::core::Update::View(Place::This, Box::new(view)))
+            .expect("view sent");
+        crate::tabs::tests::settle(window);
+
+        bench.read_with(window, |bench, _| {
+            let derived = derive_agents(bench, &[], tree_key(bench));
+            assert_eq!(derived.trees.len(), 1);
+            let FeedTree::Chief(section) = &derived.trees[0] else {
+                panic!("expected chief section for Space @Chief");
+            };
+            let team_ids: Vec<&str> = section.team.iter().map(|p| p.row.id.as_str()).collect();
+            assert_eq!(team_ids, vec!["agent-kalluto"]);
+        });
     }
 }

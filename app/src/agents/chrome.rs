@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -253,7 +253,7 @@ pub(super) struct OutOfSight {
 pub(super) fn out_of_sight(
     bench: &Workbench,
     agents: &[AgentRow],
-    chief_led: &HashSet<String>,
+    chief_led: &HashMap<String, String>,
 ) -> OutOfSight {
     let view = bench.rails.scroll.bounds();
     let mut unseen = OutOfSight::default();
@@ -289,10 +289,9 @@ pub(super) fn out_of_sight(
                     at = lead;
                 }
                 let found = found.or_else(|| {
-                    chief_led.contains(at).then(|| {
-                        let key = format!("chief:{}", agent.project);
-                        glide.drawn_at(&key).map(|row| (row, Some(key)))
-                    })?
+                    let project = chief_led.get(at)?;
+                    let key = format!("chief:{project}");
+                    glide.drawn_at(&key).map(|row| (row, Some(key)))
                 });
                 let Some(found) = found else {
                     continue;
@@ -402,15 +401,14 @@ pub(crate) fn faded(list: impl IntoElement, cx: &App) -> gpui_kit::Div {
 }
 
 pub(super) fn scope_switch(bench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let place = bench.place();
     let scope = vec![
         (
             Icon::Folder,
-            SharedString::from(
-                bench
-                    .project()
-                    .map(|project| project.name.clone())
-                    .unwrap_or_default(),
-            ),
+            bench
+                .project()
+                .map(|project| crate::rail::chief_of(bench, &place, project).0)
+                .unwrap_or_default(),
         ),
         (Icon::Stack, SharedString::from(t!("All projects"))),
     ];

@@ -944,7 +944,7 @@ impl Workbench {
         self.watched.strip = front.clone();
         if let Some((place, Strip::Project(project))) = front {
             let has_elsewhere = self
-                .folded_of(&place, &project)
+                .folded_all_of(&place, &project)
                 .is_some_and(|folded| !self.agents_of_folded(&folded).is_empty());
             if !has_elsewhere
                 && self.runs_there(&place, &project)

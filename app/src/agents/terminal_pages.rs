@@ -431,9 +431,9 @@ struct ChatTerminal<'a> {
 /// order the rail lists the chats, so a row stays put when its command ends.
 fn chat_terminals(bench: &Workbench) -> Vec<ChatTerminal<'_>> {
     let projects = if bench.rails.all_projects {
-        bench.folded()
+        bench.folded_all()
     } else {
-        bench.folded_in_front().into_iter().collect()
+        bench.folded_all_in_front().into_iter().collect()
     };
     let mut listed: Vec<ChatTerminal> = Vec::new();
     for chat in (projects.iter()).flat_map(|project| bench.agents_of_folded(project)) {
