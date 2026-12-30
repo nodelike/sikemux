@@ -1,6 +1,6 @@
 # What @Chief's chat header says it is the chief of: an org's project by the org's logo or
-# letter, a local project by its folder, a workspace by its org or its own icon, and no project
-# at the end while both rails are shut. A white logo keeps something dark behind it on Light.
+# letter, a local project by its folder, a workspace by its org or its own icon, and the same
+# with both rails shut. A white logo keeps something dark behind it on Light.
 stage 1440 900
 window 1440 900
 prefer themeId aura-noir

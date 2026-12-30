@@ -61,17 +61,16 @@ made for other apps.
 - A window opened on one project or workspace names it in a small chip after back and forward,
   whose ✕ shows everything again. With one plain window none of this is drawn.
 - A chat's header is 44 tall: its title and `@handle`, then Share, `⋯`, Terminal and Desk, the
-  same in a split. The title opens the recent chats and leads with the project only when both
-  rails are shut; it gives way first, then the handle, never the buttons. Everything about the
-  chat that is not Share, Terminal or Desk sits in `⋯`, Switch to TUI first.
+  same in a split and in Focus mode. The title opens the recent chats; it gives way first, then
+  the handle, never the buttons. Everything about the chat that is not Share, Terminal or Desk
+  sits in `⋯`, Switch to TUI first.
 - Terminal in a chat's header opens one on that chat's Desk, as ⌘T does for the chat in front,
   the only one whose tooltip names the key. While the Desk is shown alone the header is out of
   sight, so the button stands on the Desk's strip, left of Show desk alone. It is left out
   wherever the project runs no terminal of its own on this host.
 - `@Chief`'s header reads its S, "Chief of staff", `@Chief`, then the mark and name of what it is
   the chief of, marked as the rail marks it: the org's logo or letter, the green folder, or the
-  workspace's icon. Short of room the role goes first and whole. With both rails shut the name
-  leads and is not said twice.
+  workspace's icon. Short of room the role goes first and whole.
 - An agent's row on the phones and an open ask everywhere name the project the same way, its mark
   first. The phones' `@Chief` row is that header on one line: the project gives way, the role never.
 - A near-white logo with no ground of its own stands on a dark tile on Light, wherever it shows.

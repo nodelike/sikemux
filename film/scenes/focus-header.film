@@ -1,0 +1,86 @@
+# A chat's header with both rails open, then in Focus mode, which leaves it as it was: @Chief of an
+# org's project by its logo and by its letter, @Chief of a local project, and any other agent.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+project storefront shop
+servers chief-header-servers.json
+published storefront srv_nodelike/org_1
+published payments-api srv_nodelike/org_2
+settle 3
+core setSpaces chief-header-spaces.json
+chat Otter
+title "Check the refund totals"
+settle 2
+core openChief {"project":"storefront"}
+front Chief storefront
+settle 3
+snap focus-header-org-normal-dark
+key cmd-b
+settle 2
+snap focus-header-org-focus-dark
+key cmd-b
+settle 2
+core openChief {"project":"payments-api"}
+front Chief payments-api
+settle 3
+snap focus-header-letter-normal-dark
+key cmd-b
+settle 2
+snap focus-header-letter-focus-dark
+key cmd-b
+settle 2
+core openChief {"project":"infra"}
+front Chief infra
+settle 3
+snap focus-header-local-normal-dark
+key cmd-b
+settle 2
+snap focus-header-local-focus-dark
+key cmd-b
+settle 2
+front Otter storefront
+settle 3
+snap focus-header-agent-normal-dark
+key cmd-b
+settle 2
+snap focus-header-agent-focus-dark
+key cmd-b
+settle 2
+prefer themeId aura-day
+settle 2
+core openChief {"project":"storefront"}
+front Chief storefront
+settle 3
+snap focus-header-org-normal-light
+key cmd-b
+settle 2
+snap focus-header-org-focus-light
+key cmd-b
+settle 2
+core openChief {"project":"payments-api"}
+front Chief payments-api
+settle 3
+snap focus-header-letter-normal-light
+key cmd-b
+settle 2
+snap focus-header-letter-focus-light
+key cmd-b
+settle 2
+core openChief {"project":"infra"}
+front Chief infra
+settle 3
+snap focus-header-local-normal-light
+key cmd-b
+settle 2
+snap focus-header-local-focus-light
+key cmd-b
+settle 2
+front Otter storefront
+settle 3
+snap focus-header-agent-normal-light
+key cmd-b
+settle 2
+snap focus-header-agent-focus-light
+key cmd-b
+settle 2

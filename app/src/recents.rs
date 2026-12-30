@@ -481,14 +481,9 @@ pub fn overlay(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElem
 }
 
 /// A chat's title, which lists the chats before it when clicked.
-pub(crate) fn title(
-    view: &str,
-    project: Option<String>,
-    agent: &AgentRow,
-    cx: &mut Context<Workbench>,
-) -> AnyElement {
+pub(crate) fn title(view: &str, agent: &AgentRow, cx: &mut Context<Workbench>) -> AnyElement {
     let words = agent.title.clone();
-    opening_recents(view, project, agent, cx, move |cx| {
+    opening_recents(view, agent, cx, move |cx| {
         ui::text(words.clone(), 13.5, FontWeight::SEMIBOLD)
             .min_w_0()
             .truncate()
@@ -496,19 +491,16 @@ pub(crate) fn title(
     })
 }
 
-/// The chief's title: its role, @Chief, then the name and mark of what it is the chief of,
-/// which leads the title instead while both rails are shut. Short of room the role goes whole
-/// before the name is cut.
+/// The chief's title: its role, @Chief, then the mark and name of what it is the chief of.
+/// Short of room the role goes whole before the name is cut.
 pub(crate) fn chief_title(
     view: &str,
     (name, mark): (SharedString, crate::rail::PlaceMark),
-    leads: bool,
     agent: &AgentRow,
     cx: &mut Context<Workbench>,
 ) -> AnyElement {
-    let ahead = leads.then(|| name.to_string());
     let handle = agent.title.clone();
-    opening_recents(view, ahead, agent, cx, move |cx| {
+    opening_recents(view, agent, cx, move |cx| {
         let t = Tokens::get(cx);
         let quiet = |words: SharedString| {
             ui::text(words, 12.5, FontWeight::NORMAL).text_color(t.text_tertiary)
@@ -539,26 +531,23 @@ pub(crate) fn chief_title(
                     .min_w_0()
                     .h(px(18.))
                     .child(quiet(handle.clone().into()).flex_none())
-                    .when(!leads, |line| {
-                        line.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .min_w_0()
-                                .ml(SPACE_3)
-                                .gap(SPACE_1H)
-                                .child(div().flex_none().child(mark.draw(15., cx)))
-                                .child(quiet(name.clone()).min_w_0().truncate()),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .min_w_0()
+                            .ml(SPACE_3)
+                            .gap(SPACE_1H)
+                            .child(div().flex_none().child(mark.draw(15., cx)))
+                            .child(quiet(name.clone()).min_w_0().truncate()),
+                    ),
             )
     })
 }
 
-/// `words` as a header's title, led by `project`, which lists the recent chats when clicked.
+/// `words` as a header's title, which lists the recent chats when clicked.
 fn opening_recents(
     view: &str,
-    project: Option<String>,
     agent: &AgentRow,
     cx: &mut Context<Workbench>,
     words: impl Fn(&App) -> Div + 'static,
@@ -586,12 +575,6 @@ fn opening_recents(
                 .cursor_pointer()
                 .when(open, |title| title.bg(chosen))
                 .when(!open, |title| title.hover(move |style| style.bg(hover)))
-                .children(project.clone().map(|project| {
-                    ui::text(format!("{project} / "), 13.5, FontWeight::NORMAL)
-                        .flex_none()
-                        .mr(px(5.))
-                        .text_color(t.text_tertiary)
-                }))
                 .child(words(cx))
                 .into_any_element()
         })

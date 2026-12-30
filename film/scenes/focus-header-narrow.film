@@ -1,0 +1,57 @@
+# The same headers about 500 wide: one pane between both rails, then half of a split in Focus mode.
+stage 1440 900
+window 1000 760
+prefer themeId aura-noir
+project storefront shop
+servers chief-header-servers.json
+published storefront srv_nodelike/org_1
+published payments-api srv_nodelike/org_2
+settle 3
+core setSpaces chief-header-spaces.json
+chat Otter
+title "Check the refund totals"
+settle 2
+core openChief {"project":"storefront"}
+front Chief storefront
+settle 3
+snap focus-header-narrow-org-normal-dark
+key cmd-b
+key cmd-d
+settle 3
+snap focus-header-narrow-org-focus-dark
+key cmd-w
+key cmd-b
+settle 2
+front Otter storefront
+settle 3
+snap focus-header-narrow-agent-normal-dark
+key cmd-b
+key cmd-d
+settle 3
+snap focus-header-narrow-agent-focus-dark
+key cmd-w
+key cmd-b
+settle 2
+prefer themeId aura-day
+settle 2
+core openChief {"project":"storefront"}
+front Chief storefront
+settle 3
+snap focus-header-narrow-org-normal-light
+key cmd-b
+key cmd-d
+settle 3
+snap focus-header-narrow-org-focus-light
+key cmd-w
+key cmd-b
+settle 2
+front Otter storefront
+settle 3
+snap focus-header-narrow-agent-normal-light
+key cmd-b
+key cmd-d
+settle 3
+snap focus-header-narrow-agent-focus-light
+key cmd-w
+key cmd-b
+settle 2
