@@ -342,6 +342,7 @@ fn tree_used_by_others(core: &Core, path: &std::path::Path, except: &str) -> boo
 /// An agent here was closed: delete its own worker worktree (including `target/`), and drop a
 /// lead on another host that has no other worker here.
 fn local_gone(core: &Core, agent_id: &str) {
+    core.hosts().team.remove_remote_org_policy(agent_id);
     if let Some(tree) = core.hosts().team.remove_tree(agent_id) {
         if !tree_used_by_others(core, &tree.path, agent_id) {
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {

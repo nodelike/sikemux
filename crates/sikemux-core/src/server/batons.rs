@@ -534,7 +534,7 @@ pub(crate) async fn create_baton(
         .map(|current| current.permission_mode)
         .or(Some(agent.permission_mode));
     let source_read_only = super::swarm_safety::is_read_only(core, &agent.id);
-    let source_host = core.remote().core_id();
+    let source_host = own_host_id(core);
     let reason = params.reason.unwrap_or(BatonReason::Manual);
 
     let baton = BatonPacket {
@@ -1329,7 +1329,7 @@ async fn start_local_baton(
         baton_id: baton.id.clone(),
         agent_id,
         project: project.id,
-        host: core.remote().core_id(),
+        host: own_host_id(core),
         host_name: None,
         worktree_path,
         branch,
@@ -1490,8 +1490,7 @@ pub(crate) async fn resume_baton(
         .ok_or_else(|| CoreError::from("that baton no longer exists"))?;
 
     if let Some(host_id) = params.host.as_deref().filter(|h| !h.is_empty()) {
-        let me = core.remote().core_id();
-        if me.as_deref() != Some(host_id) {
+        if !is_own_host_id(core, host_id) {
             return resume_on_host(core, &baton, &params, host_id).await;
         }
     }
@@ -1514,6 +1513,22 @@ pub(crate) async fn resume_baton(
         .mark_resumed(&baton.id, &resumed.agent_id, epoch_ms());
     core.changed(What::ReadIn(Topic::Batons, Some(&baton.project), None));
     Ok(resumed)
+}
+
+fn own_host_id(core: &Core) -> Option<String> {
+    core.remote().core_id().or_else(|| {
+        core.servers()
+            .list()
+            .into_iter()
+            .find_map(|server| server.remote.core_id())
+    })
+}
+
+fn is_own_host_id(core: &Core, host_id: &str) -> bool {
+    core.servers()
+        .list()
+        .into_iter()
+        .any(|server| server.remote.core_id().as_deref() == Some(host_id))
 }
 
 #[cfg(test)]

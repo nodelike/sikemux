@@ -583,6 +583,7 @@ pub(super) fn remote_above() -> RemoteAbove {
         },
         hooks_connect: hooks::connect,
         hosts_halt: hosts::halt,
+        hosts_halt_host: hosts::halt_host,
         hosts_unlink: hosts::unlink,
         hosts_admitted: hosts::admitted::post,
         hosts_remove_device: hosts::admitted::post_removed,

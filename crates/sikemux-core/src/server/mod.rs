@@ -1757,4 +1757,377 @@ mod tests {
             "CoreHostApiSigner must refuse unmatched origins instead of falling back to Cloud"
         );
     }
+
+    #[tokio::test]
+    async fn cross_server_pairing_signing_unlink_and_notify_isolation() {
+        use super::{access, calls, hosts, notify, remote, Core, ServerCore};
+        use crate::server::parts::Parts;
+        use crate::server::remote_state::RemoteParts;
+        use sikemux_calls::remote::{DeviceChange, PairingAnswer};
+        use sikemux_process::clock::epoch_ms;
+        use sikemux_process::sync::Locked;
+        use sikemux_wire::protocol::{
+            BuildIdentity, DeviceAccess, DeviceInfo, NotifyPrefs, PendingDevice,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core = Core::new(BuildIdentity::default(), Some(dir.path())).expect("core");
+        let cloud = core.servers().primary();
+        let ee_cfg = test_ee_auth_config("https://ee.acme.internal", "https://app.acme.internal");
+        let ee_entry = sikemux_remote::server::registry::ServerEntry::from_origin(
+            "https://ee.acme.internal",
+            None,
+            Some(&ee_cfg),
+            false,
+        )
+        .expect("ee entry");
+        let ee = core
+            .servers()
+            .add_or_update(ee_entry, false)
+            .expect("add ee server");
+
+        let cloud_secret = iroh::SecretKey::from_bytes(&[51u8; 32]);
+        cloud
+            .remote
+            .stand_in(cloud_secret, Some("cloud-owner-acct"), Vec::new());
+        cloud.remote.inner.locked().stored.enabled = true;
+        cloud.remote.set_accounts_api("https://api.sikemux.com");
+
+        let ee_secret = iroh::SecretKey::from_bytes(&[52u8; 32]);
+        ee.remote
+            .stand_in(ee_secret, Some("ee-owner-acct"), Vec::new());
+        ee.remote.inner.locked().stored.enabled = true;
+        ee.remote.set_accounts_api("https://ee.acme.internal");
+
+        // Pair a phone on Cloud (owner) and phones on EE (dual owner + EE-only owner + hands-only member).
+        // Use the same device_id for `dual_phone` on BOTH servers to test notify/activity isolation.
+        let dual_phone_id = "phone-dual-owner";
+        let ee_only_owner_id = "phone-ee-only-owner";
+        let ee_member_id = "phone-ee-member";
+        for (server, owner_acct) in [(&cloud, "cloud-owner-acct"), (&ee, "ee-owner-acct")] {
+            server
+                .remote
+                .add_device(
+                    DeviceInfo {
+                        id: dual_phone_id.into(),
+                        name: "Dual Phone".into(),
+                        platform: "ios".into(),
+                        access: DeviceAccess::Full,
+                        paired_at: 1,
+                        last_seen: Some(1),
+                        via: None,
+                    },
+                    Some(owner_acct.into()),
+                    remote::AdmittedBy::Ticket,
+                )
+                .expect("pair owner phone");
+        }
+        ee.remote
+            .add_device(
+                DeviceInfo {
+                    id: ee_only_owner_id.into(),
+                    name: "EE Only Owner".into(),
+                    platform: "ios".into(),
+                    access: DeviceAccess::Full,
+                    paired_at: 1,
+                    last_seen: Some(1),
+                    via: None,
+                },
+                Some("ee-owner-acct".into()),
+                remote::AdmittedBy::Ticket,
+            )
+            .expect("pair ee-only owner");
+        ee.remote
+            .add_device(
+                DeviceInfo {
+                    id: ee_member_id.into(),
+                    name: "EE Member".into(),
+                    platform: "ios".into(),
+                    access: DeviceAccess::Watch,
+                    paired_at: 1,
+                    last_seen: Some(1),
+                    via: None,
+                },
+                Some("ee-other-acct".into()),
+                remote::AdmittedBy::Person,
+            )
+            .expect("pair ee member");
+        ee.remote
+            .keep_hands_only(ee_member_id)
+            .expect("mark ee member hands-only");
+
+        // Add one pending pairing request on Cloud and one on EE.
+        let now = epoch_ms();
+        let cloud_pending = PendingDevice {
+            id: "req-cloud-1".into(),
+            device_id: "pending-cloud-dev".into(),
+            name: "Cloud Joiner".into(),
+            platform: "ios".into(),
+            from_account: true,
+            expires_at: now + 60_000,
+        };
+        let _cloud_asked = cloud.remote.ask(
+            cloud_pending.clone(),
+            "cloud-owner-acct".into(),
+            remote::Asking::Device { via: None },
+        );
+        let ee_pending = PendingDevice {
+            id: "req-ee-1".into(),
+            device_id: "pending-ee-dev".into(),
+            name: "EE Joiner".into(),
+            platform: "ios".into(),
+            from_account: true,
+            expires_at: now + 60_000,
+        };
+        let _ee_asked = ee.remote.ask(
+            ee_pending.clone(),
+            "ee-owner-acct".into(),
+            remote::Asking::Device { via: None },
+        );
+
+        let cloud_owner_peer = access::Peer::device(cloud.server_id.as_str(), dual_phone_id);
+        let ee_owner_peer = access::Peer::device(ee.server_id.as_str(), dual_phone_id);
+        let ee_member_peer = access::Peer::device(ee.server_id.as_str(), ee_member_id);
+        let unknown_peer = access::Peer::device("srv_unknown", dual_phone_id);
+
+        // P0-1: pairing / admissions / answerPairing / changeDevice are strictly server-scoped.
+        let cloud_view = remote::pairing_for_peer(&core, &cloud_owner_peer).expect("cloud view");
+        assert_eq!(cloud_view.pending.len(), 1);
+        assert_eq!(cloud_view.pending[0].id, "req-cloud-1");
+        assert!(cloud_view.devices.iter().all(|d| d.id != ee_member_id));
+
+        let ee_view = remote::pairing_for_peer(&core, &ee_owner_peer).expect("ee view");
+        assert_eq!(ee_view.pending.len(), 1);
+        assert_eq!(ee_view.pending[0].id, "req-ee-1");
+        assert!(ee_view.devices.iter().any(|d| d.id == ee_member_id));
+
+        let local_view = remote::pairing_for_peer(&core, &access::Peer::Local).expect("local view");
+        assert_eq!(local_view.pending.len(), 2);
+        assert!(remote::pairing_for_peer(&core, &unknown_peer).is_err());
+        assert!(remote::admissions_for_peer(&core, &unknown_peer).is_err());
+
+        // Cloud owner phone MUST NOT approve/deny EE pending request or modify/revoke EE devices.
+        assert!(remote::answer_pairing_for_peer(
+            &core,
+            &cloud_owner_peer,
+            PairingAnswer {
+                id: "req-ee-1".into(),
+                allow: true,
+                access: DeviceAccess::Full,
+            },
+        )
+        .is_err());
+        assert!(ee.remote.is_pending("req-ee-1"));
+
+        assert!(remote::change_device_for_peer(
+            &core,
+            &cloud_owner_peer,
+            DeviceChange {
+                id: ee_member_id.into(),
+                access: Some(DeviceAccess::Full),
+            },
+        )
+        .is_err());
+        assert!(remote::change_device_for_peer(
+            &core,
+            &cloud_owner_peer,
+            DeviceChange {
+                id: ee_member_id.into(),
+                access: None,
+            },
+        )
+        .is_err());
+        assert!(ee.remote.is_paired(ee_member_id));
+
+        // P0-2: EE-only owner phone signs via EE server (never failing with UNPAIRED on Cloud).
+        let ee_only_owner_peer = access::Peer::device(ee.server_id.as_str(), ee_only_owner_id);
+        let spoofed_cloud_peer = access::Peer::device(cloud.server_id.as_str(), ee_only_owner_id);
+        calls::sign_peer(&core, &ee_only_owner_peer, "Test EE-only sign")
+            .await
+            .expect("EE-only owner phone must be able to sign on EE server");
+        calls::sign_peer(&core, &ee_owner_peer, "Test EE sign")
+            .await
+            .expect("EE owner phone must be able to sign on EE server");
+        assert!(
+            calls::sign_peer(&core, &spoofed_cloud_peer, "Test cross-server sign")
+                .await
+                .is_err(),
+            "EE-only phone claiming Cloud server_id must fail closed on sign"
+        );
+        assert!(
+            calls::sign_peer(&core, &ee_member_peer, "Test EE hands-only sign")
+                .await
+                .is_err(),
+            "hands-only EE phone must not be allowed to sign"
+        );
+        assert!(
+            calls::sign_peer(&core, &unknown_peer, "Test unknown sign")
+                .await
+                .is_err(),
+            "unknown server peer must fail closed on sign"
+        );
+
+        // P1-3 & P2-5: EE linked hosts appear in views/settle and unlink on revoke iff not on Cloud.
+        let ee_only_host = "ee-only-host-key";
+        let shared_host = "shared-cloud-ee-host-key";
+        let make_link = |id: &str| sikemux_remote::server::remote::StoredLink {
+            id: id.into(),
+            name: id.into(),
+            platform: "linux".into(),
+            kind: None,
+            linked_at: 1,
+            last_seen: Some(1),
+            addresses: Vec::new(),
+        };
+        ee.remote
+            .change(|stored| {
+                stored.links.push(make_link(ee_only_host));
+                stored.links.push(make_link(shared_host));
+                Ok(())
+            })
+            .expect("link on ee");
+        cloud
+            .remote
+            .change(|stored| {
+                stored.links.push(make_link(shared_host));
+                Ok(())
+            })
+            .expect("link on cloud");
+
+        let views = hosts::views(&core);
+        assert!(views.iter().any(|h| h.id == ee_only_host));
+        assert!(views.iter().any(|h| h.id == shared_host));
+
+        // Push outbox entries for both hosts and run settle(): EE-only host must NOT be dropped.
+        core.hosts().outbox.push(
+            ee_only_host,
+            hosts::Sending::new("status", serde_json::Value::Null),
+        );
+        core.hosts().outbox.push(
+            shared_host,
+            hosts::Sending::new("status", serde_json::Value::Null),
+        );
+        hosts::settle(&core);
+        assert!(core.hosts().outbox.has(ee_only_host));
+        assert!(core.hosts().outbox.has(shared_host));
+
+        // Revoking ee_only_host on EE unlinks it (clears its outbox).
+        remote::revoke_on(&core, &ee, ee_only_host).expect("revoke ee-only host");
+        assert!(!core.hosts().outbox.has(ee_only_host));
+
+        // Revoking shared_host on EE does NOT unlink it because Cloud still links it.
+        remote::revoke_on(&core, &ee, shared_host).expect("revoke shared host on ee");
+        assert!(core.hosts().outbox.has(shared_host));
+
+        // P1-4: Pairing notifications scope strictly to owning server and fail closed when settled.
+        let key_hex = hex::encode([7u8; 32]);
+        for server in [&cloud, &ee] {
+            server
+                .remote
+                .set_notifications(
+                    dual_phone_id,
+                    1,
+                    &key_hex,
+                    NotifyPrefs {
+                        needs_you: true,
+                        finished: true,
+                        problems: true,
+                        when: sikemux_wire::protocol::NotifyWhen::Always,
+                        muted: Vec::new(),
+                    },
+                )
+                .expect("set notifications");
+        }
+        // Live EE pairing signal goes ONLY to EE outbox, never Cloud.
+        notify::handle(
+            &core,
+            notify::Signal::Pairing {
+                server_id: ee.server_id.to_string(),
+                device: ee_pending.clone(),
+            },
+            now,
+        );
+        assert!(
+            !ee.remote.outbox().take(10).is_empty(),
+            "EE owner phone should receive EE pairing push"
+        );
+        assert!(
+            cloud.remote.outbox().take(10).is_empty(),
+            "Cloud phone must NEVER receive EE pairing push"
+        );
+
+        // Already-expired/non-pending pairing signal must fail closed (zero pushes anywhere).
+        let stale_pending = PendingDevice {
+            id: "req-already-gone".into(),
+            device_id: "gone-dev".into(),
+            name: "Gone".into(),
+            platform: "ios".into(),
+            from_account: true,
+            expires_at: now + 60_000,
+        };
+        notify::handle(
+            &core,
+            notify::Signal::Pairing {
+                server_id: ee.server_id.to_string(),
+                device: stale_pending,
+            },
+            now,
+        );
+        assert!(ee.remote.outbox().take(10).is_empty());
+        assert!(cloud.remote.outbox().take(10).is_empty());
+
+        // Same phone device_id paired on both servers receives independent alerts without
+        // `alerted` key collisions even for an identical card id, and settling one server
+        // clears only that server's outbox.
+        let shared_req = PendingDevice {
+            id: "req-shared-id".into(),
+            device_id: "shared-joiner".into(),
+            name: "Shared Joiner".into(),
+            platform: "ios".into(),
+            from_account: true,
+            expires_at: now + 60_000,
+        };
+        let _ = cloud.remote.ask(
+            shared_req.clone(),
+            "cloud-owner-acct".into(),
+            remote::Asking::Device { via: None },
+        );
+        let _ = ee.remote.ask(
+            shared_req.clone(),
+            "ee-owner-acct".into(),
+            remote::Asking::Device { via: None },
+        );
+        notify::handle(
+            &core,
+            notify::Signal::Pairing {
+                server_id: cloud.server_id.to_string(),
+                device: shared_req.clone(),
+            },
+            now,
+        );
+        assert_eq!(cloud.remote.outbox().take(10).len(), 1);
+        assert_eq!(ee.remote.outbox().take(10).len(), 0);
+
+        notify::handle(
+            &core,
+            notify::Signal::Pairing {
+                server_id: ee.server_id.to_string(),
+                device: shared_req.clone(),
+            },
+            now,
+        );
+        assert_eq!(cloud.remote.outbox().take(10).len(), 0);
+        assert_eq!(ee.remote.outbox().take(10).len(), 1);
+
+        notify::handle(
+            &core,
+            notify::Signal::PairingSettled {
+                server_id: ee.server_id.to_string(),
+                id: shared_req.id.clone(),
+            },
+            now + 100,
+        );
+        assert_eq!(cloud.remote.outbox().take(10).len(), 0);
+        assert_eq!(ee.remote.outbox().take(10).len(), 1);
+    }
 }

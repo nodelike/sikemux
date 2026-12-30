@@ -36,9 +36,16 @@ pub async fn serve_on(
             reason: "unreadable".into(),
         },
         Ok(ticket) => match server.remote.check_look(&ticket, &browser) {
-            Err(refusal) => LookReply::Refused {
-                reason: refusal.reason().into(),
-            },
+            Err(refusal) => {
+                if matches!(refusal, crate::join::Refusal::UnknownKey) {
+                    crate::server::account::trigger_auth_config_refresh_on_unknown_key(
+                        &core, &server,
+                    );
+                }
+                LookReply::Refused {
+                    reason: refusal.reason().into(),
+                }
+            }
             Ok(()) => (core.remote_above().host_look)(&core),
         },
     };

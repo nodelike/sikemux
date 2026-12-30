@@ -601,8 +601,8 @@ pub fn apply_events_on(core: &Core, server: &Arc<ServerContext>, events: &[Accou
             revoke_reason(*reason)
         );
     }
-    if server.is_primary() {
-        for host in unlinked {
+    for host in unlinked {
+        if !host_linked_on_other_server(core, &server.server_id, &host) {
             (core.remote_above().hosts_unlinked)(core, &host, "it was removed from your account");
         }
     }
@@ -627,11 +627,22 @@ pub fn unlink_all_on(core: &Core, server: &ServerContext) {
         Ok(std::mem::take(&mut stored.links))
     });
     server.remote.inner.locked().asked_about.clear();
-    if server.is_primary() {
-        for link in links.unwrap_or_default() {
+    for link in links.unwrap_or_default() {
+        if !host_linked_on_other_server(core, &server.server_id, &link.id) {
             (core.remote_above().hosts_unlinked)(core, &link.id, "this host left your account");
         }
     }
+}
+
+fn host_linked_on_other_server(
+    core: &Core,
+    except: &crate::accounts::ServerId,
+    host_id: &str,
+) -> bool {
+    core.servers()
+        .list()
+        .into_iter()
+        .any(|other| other.server_id != *except && other.remote.link(host_id).is_some())
 }
 
 pub fn let_go(core: &Core, reason: Option<RevokeReason>) {
@@ -753,7 +764,7 @@ fn take_off_on(
         }
         Ok(linked)
     })?;
-    if linked && server.is_primary() {
+    if linked && !host_linked_on_other_server(core, &server.server_id, id) {
         (core.remote_above().hosts_unlink)(core, id);
     }
     core.close_device_clients_on(server.server_id.as_str(), Some(id));

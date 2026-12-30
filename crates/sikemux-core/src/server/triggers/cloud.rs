@@ -923,8 +923,20 @@ pub(super) fn sync_delete_async(core: &Core, trigger: &Trigger) {
 /// so another capable online host in the scope can claim the delivery.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn handle_trigger_delivery(core: &Arc<Core>, delivery: TriggerDelivery) -> bool {
-    let server = crate::server::shares::server_for_scope(core, &delivery.scope_id)
-        .unwrap_or_else(|| crate::server::shares::default_personal_server(core));
+    let Some(server) =
+        crate::server::shares::server_for_scope(core, &delivery.scope_id).or_else(|| {
+            delivery
+                .scope_id
+                .starts_with("personal:")
+                .then(|| crate::server::shares::default_personal_server(core))
+        })
+    else {
+        eprintln!(
+            "sikemux core: dropped trigger delivery {} for unresolved non-personal scope {}",
+            delivery.id, delivery.scope_id
+        );
+        return true;
+    };
     handle_trigger_delivery_on(core, &server, delivery).await
 }
 
@@ -934,14 +946,22 @@ pub(crate) async fn handle_trigger_delivery_on(
     server: &Arc<ServerContext>,
     delivery: TriggerDelivery,
 ) -> bool {
-    if let Some(owner) = crate::server::shares::server_for_scope(core, &delivery.scope_id) {
-        if owner.server_id != server.server_id {
+    match crate::server::shares::server_for_scope(core, &delivery.scope_id) {
+        Some(owner) if owner.server_id != server.server_id => {
             eprintln!(
                 "sikemux core: dropped cross-server trigger delivery {} for scope {} from {}",
                 delivery.id, delivery.scope_id, server.server_id
             );
             return true;
         }
+        None if !delivery.scope_id.starts_with("personal:") => {
+            eprintln!(
+                "sikemux core: dropped trigger delivery {} for unresolved non-personal scope {} from {}",
+                delivery.id, delivery.scope_id, server.server_id
+            );
+            return true;
+        }
+        _ => {}
     }
     if super::super::swarm_safety::is_frozen(core) || core.host_mode().is_draining_or_standby() {
         return false;

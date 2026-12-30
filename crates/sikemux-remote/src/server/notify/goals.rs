@@ -166,5 +166,6 @@ fn draft(core: &Core, gathered: &Gathered, now: u64) -> Draft {
         expires_at: now + GOAL_LIFE_MS,
         call_id: None,
         options: Vec::new(),
+        server_id: None,
     }
 }

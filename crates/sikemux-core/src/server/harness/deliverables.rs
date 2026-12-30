@@ -1536,43 +1536,50 @@ pub(crate) async fn stop_deliverable_share(
         return Err("stopDeliverableShare requires shareId, path, or items".into());
     };
 
-    let (share_id, stored_sources, page_contexts, stored_server_id, stored_app_origin) =
-        match stored {
-            Some(record) => {
-                let sources = sources_from_stored(&record);
+    let (
+        share_id,
+        stored_sources,
+        page_contexts,
+        stored_server_id,
+        stored_app_origin,
+        stored_org_id,
+    ) = match stored {
+        Some(record) => {
+            let sources = sources_from_stored(&record);
+            let index_ctx = core.harness().page_index.clone();
+            let sources_for_ctx = sources.clone();
+            let contexts =
+                blocking(move || Ok(collect_page_contexts(&index_ctx, &sources_for_ctx)))
+                    .await
+                    .unwrap_or_default();
+            (
+                record.share_id,
+                sources,
+                contexts,
+                record.server_id,
+                record.app_origin,
+                record.org_id,
+            )
+        }
+        None => {
+            if let Some(id) = params
+                .share_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            {
                 let index_ctx = core.harness().page_index.clone();
-                let sources_for_ctx = sources.clone();
+                let items_for_ctx = params.items.clone();
                 let contexts =
-                    blocking(move || Ok(collect_page_contexts(&index_ctx, &sources_for_ctx)))
+                    blocking(move || Ok(collect_page_contexts(&index_ctx, &items_for_ctx)))
                         .await
                         .unwrap_or_default();
-                (
-                    record.share_id,
-                    sources,
-                    contexts,
-                    record.server_id,
-                    record.app_origin,
-                )
+                (id.to_owned(), Vec::new(), contexts, None, None, None)
+            } else {
+                return Ok(());
             }
-            None => {
-                if let Some(id) = params
-                    .share_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty())
-                {
-                    let index_ctx = core.harness().page_index.clone();
-                    let items_for_ctx = params.items.clone();
-                    let contexts =
-                        blocking(move || Ok(collect_page_contexts(&index_ctx, &items_for_ctx)))
-                            .await
-                            .unwrap_or_default();
-                    (id.to_owned(), Vec::new(), contexts, None, None)
-                } else {
-                    return Ok(());
-                }
-            }
-        };
+        }
+    };
 
     let sources = if params.items.is_empty() {
         &stored_sources
@@ -1583,7 +1590,15 @@ pub(crate) async fn stop_deliverable_share(
         core,
         stored_server_id.as_deref(),
         stored_app_origin.as_deref(),
-        || server_for_deliverable(core, params.path.as_deref(), sources, &page_contexts, None),
+        || {
+            server_for_deliverable(
+                core,
+                params.path.as_deref(),
+                sources,
+                &page_contexts,
+                stored_org_id.as_deref(),
+            )
+        },
     )?;
     crate::server::share::page::delete_on(&server, &share_id).await?;
     let index_del = core.harness().page_index.clone();

@@ -1608,6 +1608,9 @@ async fn prepare_containment(
         && !project_dir.as_os_str().is_empty();
     let network_enforced = sikemux_sandbox::probe_capability().network_enforced;
     let macos_per_port_loopback = cfg!(target_os = "macos") && network_enforced;
+    let requires_network_isolation = org_policy.egress_mode
+        != sikemux_drivers::policy::EgressMode::Standard
+        || taint.external_chat.is_some();
 
     let (grant, network) = if org_policy.egress_mode == sikemux_drivers::policy::EgressMode::Offline
         || (!network_enforced && !has_model_proxy && taint.external_chat.is_some())
@@ -1665,13 +1668,17 @@ async fn prepare_containment(
                 }
             }
         }
-        (
-            Some(grant),
+        let sandbox_network = if !network_enforced && !requires_network_isolation {
+            // When the org allows Standard/open egress and the agent is untainted, Linux bwrap
+            // still enforces filesystem isolation fail-closed without falsely refusing open egress.
+            sikemux_sandbox::NetworkPolicy::Unrestricted
+        } else {
             sikemux_sandbox::NetworkPolicy::LoopbackProxyOnly {
                 allowed_ports,
                 allow_localhost_except,
-            },
-        )
+            }
+        };
+        (Some(grant), sandbox_network)
     };
 
     let workspace_root = if cwd.as_os_str().is_empty() {

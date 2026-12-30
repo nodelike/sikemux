@@ -1842,6 +1842,20 @@ fn linux_bwrap_honestly_reports_network_enforced_and_unshares_empty_loopback_pro
         "empty LoopbackProxyOnly must emit --unshare-net to block localhost SSRF"
     );
 
+    assert!(
+        crate::linux::linux_enforces_network(&NetworkPolicy::Unrestricted),
+        "Unrestricted/open egress must be accepted by Linux bwrap even under require_enforced"
+    );
+    let unrestricted_enforced =
+        sample_policy(SandboxMode::WorkspaceWrite, NetworkPolicy::Unrestricted)
+            .with_require_enforced(true);
+    if cap.available {
+        let wrapped = backend.wrap(&unrestricted_enforced, cmd.clone()).expect(
+            "open/unrestricted egress must not be blocked on Linux when bwrap is available",
+        );
+        assert!(wrapped.enforced);
+    }
+
     let non_empty_loopback_enforced = sample_policy(
         SandboxMode::WorkspaceWrite,
         NetworkPolicy::LoopbackProxyOnly {
@@ -1952,6 +1966,82 @@ fn worktree_git_containment_denies_pointer_gitdir_commondir_and_hooks_env() {
     assert_eq!(
         env_map.get("GIT_CONFIG_VALUE_1").map(String::as_str),
         Some("/dev/null")
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn worktree_git_containment_handles_symlinks_and_normalizes_parent_dirs() {
+    use std::os::unix::fs::symlink;
+
+    let base = std::env::temp_dir().join(format!(
+        "sikemux-sandbox-symlink-git-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let canon = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
+
+    // 1. Symlinked `.git` directory -> denies symlink path + resolved target hooks/config.
+    let target_git_dir = base.join("external-git-dir");
+    let sym_dir_ws = base.join("sym-dir-ws");
+    std::fs::create_dir_all(target_git_dir.join("hooks")).expect("create target git dir");
+    std::fs::create_dir_all(&sym_dir_ws).expect("create sym-dir ws");
+    symlink(&target_git_dir, sym_dir_ws.join(".git")).expect("symlink .git dir");
+
+    let dir_denies = crate::git_containment_deny_write_paths(&sym_dir_ws);
+    assert!(
+        dir_denies.contains(&canon(sym_dir_ws.clone()).join(".git")),
+        "symlinked .git path itself must be denied: {dir_denies:?}"
+    );
+    assert!(
+        dir_denies.contains(&canon(target_git_dir.clone()).join("hooks")),
+        "resolved symlink target hooks must be denied: {dir_denies:?}"
+    );
+    assert!(
+        dir_denies.contains(&canon(target_git_dir.clone()).join("config")),
+        "resolved symlink target config must be denied: {dir_denies:?}"
+    );
+
+    // 2. Symlinked `.git` pointer file with non-existent `..` paths -> resolved & normalized.
+    let ptr_target = base.join("external-pointer");
+    let sym_ptr_ws = base.join("sym-ptr-ws");
+    std::fs::create_dir_all(&sym_ptr_ws).expect("create sym-ptr ws");
+    std::fs::write(
+        &ptr_target,
+        "gitdir: ../future-repo/.git/worktrees/sub/../wt2\n",
+    )
+    .expect("write pointer");
+    symlink(&ptr_target, sym_ptr_ws.join(".git")).expect("symlink .git pointer");
+
+    let ptr_denies = crate::git_containment_deny_write_paths(&sym_ptr_ws);
+    assert!(
+        ptr_denies.contains(&canon(sym_ptr_ws.clone()).join(".git")),
+        "symlinked .git pointer must be denied: {ptr_denies:?}"
+    );
+    assert!(
+        ptr_denies.contains(&canon(ptr_target)),
+        "resolved pointer target file must be denied: {ptr_denies:?}"
+    );
+    let expected_future_hooks = canon(base.clone())
+        .join("future-repo")
+        .join(".git")
+        .join("worktrees")
+        .join("wt2")
+        .join("hooks");
+    assert!(
+        ptr_denies.contains(&expected_future_hooks),
+        "non-existent gitdir with .. must be lexically normalized ({}): {:?}",
+        expected_future_hooks.display(),
+        ptr_denies
+    );
+    assert!(
+        ptr_denies.iter().all(|p| !p
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))),
+        "no deny_write_paths entry may retain unresolved `..` segments: {ptr_denies:?}"
     );
 
     let _ = std::fs::remove_dir_all(&base);

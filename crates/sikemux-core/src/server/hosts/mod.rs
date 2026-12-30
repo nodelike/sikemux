@@ -477,10 +477,22 @@ impl Hosts {
     }
 }
 
+fn all_links(core: &Core) -> Vec<StoredLink> {
+    let mut seen = HashSet::new();
+    let mut links = Vec::new();
+    for server in core.servers().list() {
+        for link in server.remote.links() {
+            if seen.insert(link.id.clone()) {
+                links.push(link);
+            }
+        }
+    }
+    links
+}
+
 pub(crate) fn views(core: &Core) -> Vec<LinkedHost> {
     let team = core.hosts().team.all();
-    core.remote()
-        .links()
+    all_links(core)
         .into_iter()
         .map(|link| {
             let kind = link.kind.unwrap_or_default();
@@ -500,7 +512,7 @@ pub(crate) fn views(core: &Core) -> Vec<LinkedHost> {
 
 /// The linked host an agent names, by the name this host gives it or its key.
 pub(crate) fn find(core: &Core, wanted: &str) -> Result<StoredLink, String> {
-    let links = core.remote().links();
+    let links = all_links(core);
     let wanted = wanted.trim();
     let matching: Vec<&StoredLink> = links
         .iter()
@@ -534,8 +546,7 @@ pub(crate) fn find(core: &Core, wanted: &str) -> Result<StoredLink, String> {
 }
 
 pub(crate) fn name_of(core: &Core, id: &str) -> String {
-    core.remote()
-        .link(id)
+    find_link_any_server(core, id)
         .map(|link| link.name)
         .unwrap_or_else(|| id.get(..8).unwrap_or(id).to_owned())
 }
@@ -1004,6 +1015,8 @@ fn should_redial_after_error(
         return false;
     }
     match err {
+        // `Failed::Unreachable` is only returned by `link::ask`/`pull` when `open_bi()` fails
+        // before a single byte is written to the stream, so redialing cannot duplicate work.
         Failed::Unreachable(_) => true,
         Failed::Unknown(why) => {
             (conn_closed || is_closed_connection_error(why))
@@ -1122,7 +1135,11 @@ async fn asking(
 /// `host` no longer has the link with this one, though the person there could not tell this
 /// host when they removed it: this host lets it go too.
 fn unlinked_there(core: &Core, host: &str) {
-    if core.remote().forget_link(host) {
+    let mut forgot = false;
+    for server in core.servers().list() {
+        forgot |= server.remote.forget_link(host);
+    }
+    if forgot {
         unlinked(core, host, "the person there removed the link");
     }
 }
@@ -1363,7 +1380,10 @@ fn replaces(core: &Core, host: &str, old: &Connection, new: &Connection) -> bool
     if old.side() == new.side() {
         return true;
     }
-    let own = core.remote().core_id().unwrap_or_default();
+    let own = server_for_link(core, host)
+        .and_then(|server| server.remote.core_id())
+        .or_else(|| core.remote().core_id())
+        .unwrap_or_default();
     let dialer = |connection: &Connection| match connection.side() {
         iroh::endpoint::Side::Client => own.as_str(),
         iroh::endpoint::Side::Server => host,
@@ -1518,6 +1538,22 @@ pub(crate) fn unlinked(core: &Core, host: &str, why: &str) {
     changed(core);
 }
 
+/// Remote access went off on one server: close cached connections and tunnels for a host
+/// linked only on that server.
+pub(crate) fn halt_host(core: &Core, host: &str) {
+    core.hosts().browser_tunnels.forget(host);
+    core.hosts().browser_routes.forget_host(host);
+    let connection = {
+        let mut state = core.hosts().state.locked();
+        state.down.remove(host);
+        state.dialing.remove(host);
+        state.connections.remove(host)
+    };
+    if let Some(connection) = connection {
+        connection.close(0u32.into(), b"remote access is off");
+    }
+}
+
 /// Remote access went off: every link connection closes with it.
 pub(crate) fn halt(core: &Core) {
     core.hosts().browser_tunnels.close_all();
@@ -1545,10 +1581,15 @@ fn changed(core: &Core) {
 /// Tries hosts out of reach again while something waits for them or agents
 /// work across the link, and tells leads when a host stays out of reach.
 pub(crate) fn settle(core: &Arc<Core>) {
-    let links = core.remote().links();
+    let links = all_links(core);
     let linked: Vec<String> = links.iter().map(|link| link.id.clone()).collect();
     core.hosts().outbox.keep_only(&linked);
-    if core.remote().endpoint().is_none() {
+    if core
+        .servers()
+        .list()
+        .into_iter()
+        .all(|server| server.remote.endpoint().is_none())
+    {
         let mut state = core.hosts().state.locked();
         state.down.clear();
         state.dialing.clear();

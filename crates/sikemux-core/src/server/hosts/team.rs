@@ -501,6 +501,8 @@ impl Team {
 
     pub(crate) fn remove(&self, agent_id: &str) -> Option<Foreign> {
         self.change(|record| {
+            record.worker_specs.remove(agent_id);
+            record.org_policies.remove(agent_id);
             let index = record
                 .agents
                 .iter()
@@ -530,6 +532,17 @@ impl Team {
                 record.closed.insert(0, gone.clone());
                 record.closed.truncate(MAX_CLOSED);
             }
+            // Keep worker_specs only for active or reopenable closed workers.
+            let active_or_closed: HashSet<&str> = record
+                .agents
+                .iter()
+                .chain(&record.closed)
+                .map(|foreign| foreign.agent_id.as_str())
+                .collect();
+            record
+                .worker_specs
+                .retain(|id, _| active_or_closed.contains(id.as_str()));
+            record.org_policies.remove(agent_id);
             Some(gone)
         })
     }
@@ -570,6 +583,8 @@ impl Team {
                     .partition(|closed| closed.host == host);
             record.closed = kept_closed;
             for foreign in gone.iter().chain(&gone_closed) {
+                record.worker_specs.remove(&foreign.agent_id);
+                record.org_policies.remove(&foreign.agent_id);
                 if let Some(parent) = &foreign.parent {
                     record
                         .closed_leads
@@ -648,6 +663,7 @@ impl Team {
 
     pub(crate) fn remove_tree(&self, agent_id: &str) -> Option<Tree> {
         self.change(|record| {
+            record.org_policies.remove(agent_id);
             let index = record
                 .trees
                 .iter()
@@ -672,23 +688,44 @@ impl Team {
         }
         let resolved_cwd = sikemux_process::files::real_path(cwd).ok();
         let record = self.record.locked();
-        let mut best: Option<(usize, &RemoteOrgPolicy)> = None;
-        for entry in record.org_policies.values() {
-            let matched = cwd.starts_with(&entry.cwd)
-                || resolved_cwd.as_deref().is_some_and(|real| {
-                    real.starts_with(&entry.cwd)
-                        || sikemux_process::files::real_path(&entry.cwd)
-                            .ok()
-                            .is_some_and(|entry_real| real.starts_with(&entry_real))
-                });
-            if matched {
-                let len = entry.cwd.as_os_str().len();
-                if best.is_none_or(|(best_len, _)| len > best_len) {
-                    best = Some((len, entry));
-                }
-            }
-        }
-        best.map(|(_, entry)| entry.clone())
+        let mut matches: Vec<(&str, &RemoteOrgPolicy)> = record
+            .org_policies
+            .iter()
+            .filter_map(|(agent_id, entry)| {
+                let matched = cwd.starts_with(&entry.cwd)
+                    || resolved_cwd.as_deref().is_some_and(|real| {
+                        real.starts_with(&entry.cwd)
+                            || sikemux_process::files::real_path(&entry.cwd)
+                                .ok()
+                                .is_some_and(|entry_real| real.starts_with(&entry_real))
+                    });
+                matched.then_some((agent_id.as_str(), entry))
+            })
+            .collect();
+        // Sort deterministically (most-specific path first, tie-broken by agent_id) and fold
+        // every matching entry via `OrgAutonomyPolicy::strictest()` so shared checkouts never
+        // depend on HashMap iteration order.
+        matches.sort_by(|(id_a, a), (id_b, b)| {
+            b.cwd
+                .as_os_str()
+                .len()
+                .cmp(&a.cwd.as_os_str().len())
+                .then_with(|| id_a.cmp(id_b))
+        });
+        let primary_cwd = matches.first()?.1.cwd.clone();
+        let org_id = matches.iter().find_map(|(_, entry)| entry.org_id.clone());
+        let policy = matches
+            .iter()
+            .filter_map(|(_, entry)| entry.policy.as_ref())
+            .fold(None, |acc: Option<OrgAutonomyPolicy>, next| match acc {
+                Some(current) => Some(current.strictest(next)),
+                None => Some(next.clone()),
+            });
+        Some(RemoteOrgPolicy {
+            org_id,
+            policy,
+            cwd: primary_cwd,
+        })
     }
 
     pub(crate) fn remove_remote_org_policy(&self, agent_id: &str) {

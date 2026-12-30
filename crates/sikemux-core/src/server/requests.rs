@@ -1342,9 +1342,19 @@ impl Dispatcher<'_> {
             Request::SetDeviceAccess(ask::SetDeviceAccess { id, access }) => {
                 spawn_core(permit, async move {
                     let started_at = Instant::now();
-                    let result = sign(&core, &client, signs)
-                        .await
-                        .and_then(|()| remote::set_access(&core, &id, access));
+                    let result =
+                        sign(&core, &client, signs)
+                            .await
+                            .and_then(|()| match &client.peer {
+                                Peer::Device { server_id, .. } => {
+                                    let server = core
+                                        .servers()
+                                        .get_str(server_id)
+                                        .ok_or_else(|| CoreError::from(access::UNPAIRED))?;
+                                    remote::set_access_on(&core, &server, &id, access)
+                                }
+                                _ => remote::set_access(&core, &id, access),
+                            });
                     client.answer::<ask::SetDeviceAccess>(request_id, result.map(Box::new));
                     log_slow_request(kind, client.id, request_id, received_at, started_at);
                 });
@@ -1510,12 +1520,18 @@ impl Dispatcher<'_> {
                 spawn_core(permit, async move {
                     let started_at = Instant::now();
                     let result = sign(&core, &client, signs).await.and_then(|()| {
-                        let server = core
-                            .servers()
-                            .list()
-                            .into_iter()
-                            .find(|s| s.remote.is_pending(&id))
-                            .unwrap_or_else(|| core.servers().primary());
+                        let server = match &client.peer {
+                            Peer::Device { server_id, .. } => core
+                                .servers()
+                                .get_str(server_id)
+                                .ok_or_else(|| CoreError::from(access::UNPAIRED))?,
+                            _ => core
+                                .servers()
+                                .list()
+                                .into_iter()
+                                .find(|s| s.remote.is_pending(&id))
+                                .unwrap_or_else(|| core.servers().primary()),
+                        };
                         server.remote.answer(&id, allow.then_some(access))?;
                         Ok(remote::announce_on(&core, &server))
                     });
@@ -1526,10 +1542,17 @@ impl Dispatcher<'_> {
             Request::AllowDevices(ask::AllowDevices { devices }) => {
                 spawn_core(permit, async move {
                     let started_at = Instant::now();
-                    let result = sign(&core, &client, signs)
-                        .await
-                        .and_then(|()| core.remote().allow(devices))
-                        .map(|()| remote::announce(&core));
+                    let result = sign(&core, &client, signs).await.and_then(|()| {
+                        let server = match &client.peer {
+                            Peer::Device { server_id, .. } => core
+                                .servers()
+                                .get_str(server_id)
+                                .ok_or_else(|| CoreError::from(access::UNPAIRED))?,
+                            _ => core.servers().primary(),
+                        };
+                        server.remote.allow(devices)?;
+                        Ok(remote::announce_on(&core, &server))
+                    });
                     client.answer::<ask::AllowDevices>(request_id, result.map(Box::new));
                     log_slow_request(kind, client.id, request_id, received_at, started_at);
                 });
@@ -1585,7 +1608,28 @@ impl Dispatcher<'_> {
             Request::RevokeDevice(ask::RevokeDevice { id }) => {
                 self.lanes.enqueue(LaneKey::Remote, permit, async move {
                     let started_at = Instant::now();
-                    let result = blocking(move || remote::revoke(&core, &id)).await;
+                    let peer = client.peer.clone();
+                    let result = blocking(move || match &peer {
+                        Peer::Device { server_id, .. } => match core.servers().get_str(server_id) {
+                            Some(server) => {
+                                let known = server.remote.is_paired(&id)
+                                    || server.remote.link(&id).is_some()
+                                    || server
+                                        .remote
+                                        .admissions()
+                                        .iter()
+                                        .any(|admission| admission.key == id);
+                                if !known {
+                                    Err("no paired device has that id".into())
+                                } else {
+                                    remote::revoke_on(&core, &server, &id)
+                                }
+                            }
+                            None => Err(access::UNPAIRED.into()),
+                        },
+                        _ => remote::revoke(&core, &id),
+                    })
+                    .await;
                     client.answer::<ask::RevokeDevice>(request_id, result.map(Box::new));
                     log_slow_request(kind, client.id, request_id, received_at, started_at);
                 });

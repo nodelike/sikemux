@@ -3142,4 +3142,116 @@ mod tests {
         let combined = remote_policy.strictest(&permissive);
         assert_eq!(combined.yolo_mode, YoloMode::Disabled);
     }
+
+    #[test]
+    fn remote_org_policy_combines_shared_cwd_deterministically_and_prunes_on_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let team = crate::server::hosts::team::Team::new(Some(dir.path()));
+        let shared_cwd = dir.path().join("host-projects").join("shared-repo");
+        std::fs::create_dir_all(&shared_cwd).unwrap();
+
+        let loose = OrgAutonomyPolicy {
+            org_name: Some("Org Loose".into()),
+            yolo_mode: YoloMode::Allowed,
+            egress_mode: sikemux_drivers::policy::EgressMode::Standard,
+            enforce_fail_closed: false,
+            ..Default::default()
+        };
+        let strict = OrgAutonomyPolicy {
+            org_name: Some("Org Strict".into()),
+            yolo_mode: YoloMode::Disabled,
+            egress_mode: sikemux_drivers::policy::EgressMode::Offline,
+            enforce_fail_closed: true,
+            ..Default::default()
+        };
+
+        team.set_remote_org_policy(
+            "agent-a",
+            crate::server::hosts::team::RemoteOrgPolicy {
+                org_id: Some("org-a".into()),
+                policy: Some(loose),
+                cwd: shared_cwd.clone(),
+            },
+        );
+        team.set_remote_org_policy(
+            "agent-b",
+            crate::server::hosts::team::RemoteOrgPolicy {
+                org_id: Some("org-b".into()),
+                policy: Some(strict),
+                cwd: shared_cwd.clone(),
+            },
+        );
+        team.set_worker_spec(
+            "agent-a",
+            crate::server::hosts::team::WorkerSpec {
+                model: Some("opus".into()),
+                effort: Some("high".into()),
+                read_only: true,
+            },
+        );
+        team.add_tree(crate::server::hosts::team::Tree {
+            agent_id: "agent-b".into(),
+            repo: shared_cwd.clone(),
+            path: shared_cwd.clone(),
+            branch: "b".into(),
+            base: "abc".into(),
+            lead_changes: None,
+            sent: None,
+            workspace_sync: false,
+            zero_commit_git: false,
+            base_manifest: None,
+            remote_only: false,
+            repo_alias: None,
+            read_only: false,
+        });
+
+        // Both entries on the shared CWD combine deterministically via strictest().
+        let combined = team
+            .remote_org_policy_for_cwd(&shared_cwd)
+            .expect("combined policy");
+        let combined_policy = combined.policy.expect("policy");
+        assert_eq!(combined_policy.yolo_mode, YoloMode::Disabled);
+        assert_eq!(
+            combined_policy.egress_mode,
+            sikemux_drivers::policy::EgressMode::Offline
+        );
+        assert!(combined_policy.enforce_fail_closed);
+
+        // Removing agent-b's tree prunes its remote org policy.
+        assert!(team.remove_tree("agent-b").is_some());
+        assert!(team.remote_org_policy("agent-b").is_none());
+        let remaining = team
+            .remote_org_policy_for_cwd(&shared_cwd)
+            .expect("agent-a policy still present");
+        assert_eq!(
+            remaining.policy.expect("policy").yolo_mode,
+            YoloMode::Allowed
+        );
+
+        // Removing agent-a prunes both its org policy and worker spec.
+        team.add(crate::server::hosts::team::Foreign {
+            agent_id: "agent-a".into(),
+            host: "host-1".into(),
+            name: "A".into(),
+            cli: "claude".into(),
+            project: "/p".into(),
+            parent: Some("lead-1".into()),
+            role: crate::server::hosts::team::Role::Worker,
+            status: sikemux_wire::protocol::AgentStatus::Idle,
+            said: None,
+            active_at: None,
+            last_heard: None,
+            repo: None,
+            landed: None,
+            landed_head: None,
+            branch: None,
+            remote_only: false,
+            pending: None,
+            permission_mode: None,
+        });
+        assert!(team.remove("agent-a").is_some());
+        assert!(team.remote_org_policy("agent-a").is_none());
+        assert!(team.worker_spec("agent-a").is_none());
+        assert!(team.remote_org_policy_for_cwd(&shared_cwd).is_none());
+    }
 }

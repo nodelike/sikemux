@@ -856,7 +856,7 @@ pub(crate) async fn execute_approved_create(
     ) {
         Ok(id) => id,
         Err(error) => {
-            let _ = super::hooks::remove_hook(core, &hook.hook_id).await;
+            let _ = super::hooks::remove_hook_on(core, &server, &hook.hook_id).await;
             return Err(error);
         }
     };

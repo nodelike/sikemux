@@ -391,8 +391,9 @@ pub(super) async fn reopen_here(
     }
     crate::server::yolo_policy::refresh_if_expired_for_cwd(core, &plan.cwd).await;
     let agent_id_for_ro = params.agent_id.clone();
+    let core_for_cleanup = core.clone();
     let core = core.clone();
-    let mut answer = blocking(move || {
+    let mut answer = match blocking(move || {
         let answer = local::start_for_host(&core, plan)?;
         if read_only {
             super::super::swarm_safety::mark_read_only(&core, &agent_id_for_ro);
@@ -401,7 +402,16 @@ pub(super) async fn reopen_here(
         Ok(answer)
     })
     .await
-    .map_err(|error| error.to_string())?;
+    {
+        Ok(answer) => answer,
+        Err(error) => {
+            core_for_cleanup
+                .hosts()
+                .team
+                .remove_remote_org_policy(&params.agent_id);
+            return Err(error.to_string());
+        }
+    };
     if let Some(fields) = answer.as_object_mut() {
         fields.insert("resumed".into(), session.into());
     }

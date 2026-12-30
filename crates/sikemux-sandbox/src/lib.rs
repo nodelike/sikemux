@@ -415,7 +415,7 @@ pub fn default_deny_read_paths(
 }
 
 /// Resolves `.git` hooks/config write-deny paths for both standard checkouts and git worktrees
-/// (where `.git` is a pointer file referencing a separate `gitdir` and `commondir`).
+/// (where `.git` is a pointer file or symlink referencing a separate `gitdir` and `commondir`).
 pub fn git_containment_deny_write_paths(workspace_root: &Path) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     let mut push_unique = |path: PathBuf| {
@@ -423,10 +423,50 @@ pub fn git_containment_deny_write_paths(workspace_root: &Path) -> Vec<PathBuf> {
             paths.push(path);
         }
     };
-    push_unique(workspace_root.join(".git/hooks"));
-    push_unique(workspace_root.join(".git/config"));
+    let normalized_root = normalize_canonical_path(workspace_root);
+    push_unique(normalized_root.join(".git/hooks"));
+    push_unique(normalized_root.join(".git/config"));
 
-    let mut current = Some(workspace_root);
+    let deny_git_pointer = |dir: &Path, pointer_file: &Path, push: &mut dyn FnMut(PathBuf)| {
+        let Ok(contents) = std::fs::read_to_string(pointer_file) else {
+            return;
+        };
+        let Some(raw_gitdir) = contents
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("gitdir:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let gitdir_raw = Path::new(raw_gitdir);
+        let gitdir = if gitdir_raw.is_absolute() {
+            gitdir_raw.to_path_buf()
+        } else {
+            dir.join(gitdir_raw)
+        };
+        let gitdir = normalize_canonical_path(&gitdir);
+        push(gitdir.join("hooks"));
+        push(gitdir.join("config"));
+        let commondir_file = gitdir.join("commondir");
+        push(commondir_file.clone());
+        if let Ok(common_raw) = std::fs::read_to_string(&commondir_file) {
+            let trimmed = common_raw.trim();
+            if !trimmed.is_empty() {
+                let common_path = Path::new(trimmed);
+                let commondir = if common_path.is_absolute() {
+                    common_path.to_path_buf()
+                } else {
+                    gitdir.join(common_path)
+                };
+                let commondir = normalize_canonical_path(&commondir);
+                push(commondir.join("hooks"));
+                push(commondir.join("config"));
+            }
+        }
+    };
+
+    let mut current = Some(normalized_root.as_path());
     for _ in 0..64 {
         let Some(dir) = current else {
             break;
@@ -436,49 +476,44 @@ pub fn git_containment_deny_write_paths(workspace_root: &Path) -> Vec<PathBuf> {
             current = dir.parent();
             continue;
         };
-        if meta.is_file() {
-            // Deny modifying the `.git` worktree pointer file so sandboxed code cannot redirect
-            // `gitdir:` to a writable directory with malicious hooks.
-            push_unique(dot_git.clone());
-            if let Ok(contents) = std::fs::read_to_string(&dot_git) {
-                if let Some(raw_gitdir) = contents
-                    .lines()
-                    .find_map(|line| line.trim().strip_prefix("gitdir:"))
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let gitdir_raw = Path::new(raw_gitdir);
-                    let gitdir = if gitdir_raw.is_absolute() {
-                        gitdir_raw.to_path_buf()
-                    } else {
-                        dir.join(gitdir_raw)
-                    };
-                    let gitdir = canonicalize_path(gitdir);
-                    push_unique(gitdir.join("hooks"));
-                    push_unique(gitdir.join("config"));
-                    let commondir_file = gitdir.join("commondir");
-                    push_unique(commondir_file.clone());
-                    if let Ok(common_raw) = std::fs::read_to_string(&commondir_file) {
-                        let trimmed = common_raw.trim();
-                        if !trimmed.is_empty() {
-                            let common_path = Path::new(trimmed);
-                            let commondir = if common_path.is_absolute() {
-                                common_path.to_path_buf()
-                            } else {
-                                gitdir.join(common_path)
-                            };
-                            let commondir = canonicalize_path(commondir);
-                            push_unique(commondir.join("hooks"));
-                            push_unique(commondir.join("config"));
-                        }
-                    }
+        let canonical_dot_git_link = canonicalize_parent_plus_name(&dot_git);
+        if meta.file_type().is_symlink() {
+            // Deny modifying the `.git` symlink itself as well as its resolved target.
+            push_unique(canonical_dot_git_link.clone());
+            if let Ok(target_meta) = std::fs::metadata(&dot_git) {
+                let resolved_target = normalize_canonical_path(&dot_git);
+                if target_meta.is_file() {
+                    push_unique(resolved_target.clone());
+                    deny_git_pointer(dir, &resolved_target, &mut push_unique);
+                } else if target_meta.is_dir() {
+                    push_unique(resolved_target.join("hooks"));
+                    push_unique(resolved_target.join("config"));
+                    push_unique(canonical_dot_git_link.join("hooks"));
+                    push_unique(canonical_dot_git_link.join("config"));
                 }
+            } else if let Ok(raw_target) = std::fs::read_link(&dot_git) {
+                let resolved_target = if raw_target.is_absolute() {
+                    normalize_canonical_path(&raw_target)
+                } else {
+                    normalize_canonical_path(&dir.join(&raw_target))
+                };
+                push_unique(resolved_target.clone());
+                push_unique(resolved_target.join("hooks"));
+                push_unique(resolved_target.join("config"));
             }
             break;
         }
+        if meta.is_file() {
+            // Deny modifying the `.git` worktree pointer file so sandboxed code cannot redirect
+            // `gitdir:` to a writable directory with malicious hooks.
+            push_unique(canonical_dot_git_link);
+            deny_git_pointer(dir, &dot_git, &mut push_unique);
+            break;
+        }
         if meta.is_dir() {
-            push_unique(dot_git.join("hooks"));
-            push_unique(dot_git.join("config"));
+            let resolved_dot_git = normalize_canonical_path(&dot_git);
+            push_unique(resolved_dot_git.join("hooks"));
+            push_unique(resolved_dot_git.join("config"));
             break;
         }
         current = dir.parent();
@@ -487,15 +522,71 @@ pub fn git_containment_deny_write_paths(workspace_root: &Path) -> Vec<PathBuf> {
 }
 
 #[allow(clippy::disallowed_methods)]
-fn canonicalize_path(path: PathBuf) -> PathBuf {
-    let resolved = std::fs::canonicalize(&path).unwrap_or(path);
+fn canonicalize_existing(path: &Path) -> Option<PathBuf> {
+    let resolved = std::fs::canonicalize(path).ok()?;
     #[cfg(windows)]
     {
         if let Some(stripped) = resolved.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
-            return PathBuf::from(stripped);
+            return Some(PathBuf::from(stripped));
         }
     }
-    resolved
+    Some(resolved)
+}
+
+fn lexically_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(comp.as_os_str()),
+            },
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Canonicalizes `path` (or its deepest existing ancestor) and lexically normalizes any
+/// remaining `.` / `..` segments when the final path does not exist yet.
+fn normalize_canonical_path(path: &Path) -> PathBuf {
+    if let Some(real) = canonicalize_existing(path) {
+        return real;
+    }
+    let normalized = lexically_normalize(path);
+    if let Some(real) = canonicalize_existing(&normalized) {
+        return real;
+    }
+    let mut missing = Vec::new();
+    let mut ancestor = normalized.as_path();
+    while let Some(parent) = ancestor.parent() {
+        if let Some(name) = ancestor.file_name() {
+            missing.push(name.to_os_string());
+        }
+        if let Some(real_parent) = canonicalize_existing(parent) {
+            let mut combined = real_parent;
+            for seg in missing.into_iter().rev() {
+                combined.push(seg);
+            }
+            return lexically_normalize(&combined);
+        }
+        ancestor = parent;
+    }
+    normalized
+}
+
+fn canonicalize_parent_plus_name(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+            normalize_canonical_path(parent).join(name)
+        }
+        _ => lexically_normalize(path),
+    }
 }
 
 /// Appends `core.hooksPath=/dev/null` via `GIT_CONFIG_*` so git inside a sandbox cannot run

@@ -562,8 +562,24 @@ pub fn halt_on(core: &Core, server: &ServerContext) -> Option<Endpoint> {
         inner.running.take()
     };
     core.close_device_clients_on(server.server_id.as_str(), None);
-    if server.is_primary() {
+    let any_listening = core
+        .servers()
+        .list()
+        .into_iter()
+        .any(|other| other.remote.endpoint().is_some());
+    if !any_listening {
         (core.remote_above().hosts_halt)(core);
+    } else {
+        for link in server.remote.links() {
+            let active_elsewhere = core.servers().list().into_iter().any(|other| {
+                other.server_id != server.server_id
+                    && other.remote.endpoint().is_some()
+                    && other.remote.link(&link.id).is_some()
+            });
+            if !active_elsewhere {
+                (core.remote_above().hosts_halt_host)(core, &link.id);
+            }
+        }
     }
     running.map(|running| {
         running.accept.abort();

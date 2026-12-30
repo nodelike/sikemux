@@ -140,8 +140,12 @@ pub enum Signal {
         agent_id: String,
         id: String,
     },
-    Pairing(PendingDevice),
+    Pairing {
+        server_id: String,
+        device: PendingDevice,
+    },
     PairingSettled {
+        server_id: String,
         id: String,
     },
     /// An agent's work landed on its project's main line.
@@ -222,8 +226,8 @@ struct State {
     inbox: Option<HashMap<String, Draft>>,
     /// How goals moved since the person was last told, by project and goal.
     goals: goals::Gathered,
-    /// What each phone's Live Activity was last sent, by phone.
-    activities: HashMap<String, activity::Sent>,
+    /// What each phone's Live Activity was last sent, by `(server_id, phone)`.
+    activities: HashMap<(String, String), activity::Sent>,
     achieved: Option<Achieved>,
     roomy_at: Option<u64>,
 }
@@ -478,10 +482,19 @@ enum Told<'a> {
 fn inbox(core: &Core, now: u64) {
     activity::tell(core, now);
     let phones: Vec<String> = core
-        .remote()
-        .notify_targets()
-        .map(|(_, targets)| targets.into_iter().map(|target| target.device_id).collect())
-        .unwrap_or_default();
+        .servers()
+        .list()
+        .into_iter()
+        .filter_map(|server| {
+            let server_id = server.server_id.to_string();
+            server.remote.notify_targets().map(move |(_, targets)| {
+                targets
+                    .into_iter()
+                    .map(move |target| recipient_key(&server_id, &target.device_id))
+            })
+        })
+        .flatten()
+        .collect();
     if !core.window().is_open() && phones.is_empty() {
         return;
     }
@@ -654,8 +667,12 @@ fn apply(core: &Core, signal: Signal, now: u64) {
                 .remove(&(agent_id.clone(), id.clone()));
             clear_all(core, &agent_id, &guest_card(&agent_id, &id), None, now);
         }
-        Signal::Pairing(device) => alert_all(core, &pairing(core, &device), now),
-        Signal::PairingSettled { id } => clear_all(core, "", &pairing_card(&id), None, now),
+        Signal::Pairing { server_id, device } => {
+            alert_all(core, &pairing(core, &server_id, &device), now)
+        }
+        Signal::PairingSettled { server_id, id } => {
+            clear_all_on(core, Some(&server_id), "", &pairing_card(&id), None, now)
+        }
         Signal::TurnStarted { agent_id } => {
             core.notify().state.locked().turns.insert(agent_id, now);
         }
@@ -794,6 +811,8 @@ struct Draft {
     expires_at: u64,
     call_id: Option<String>,
     options: Vec<NotificationOption>,
+    /// Owning server for server-scoped notifications such as pairing requests.
+    server_id: Option<String>,
 }
 
 /// What the person would call an agent and where it works.
@@ -920,6 +939,7 @@ impl Named {
             options: Vec::new(),
             at,
             expires_at: at + life,
+            server_id: None,
         }
     }
 }
@@ -1028,6 +1048,7 @@ fn needed(core: &Core, item: &InboxItem, now: u64, record_quiet: bool) -> Option
             options: Vec::new(),
             at: now,
             expires_at: now + PERMISSION_LIFE_MS,
+            server_id: None,
         },
     };
     let mut push_allowed = true;
@@ -1232,7 +1253,7 @@ fn problem(core: &Core, agent_id: &str, message: &str, now: u64) -> Option<Draft
     Some(draft)
 }
 
-fn pairing(core: &Core, device: &PendingDevice) -> Draft {
+fn pairing(core: &Core, server_id: &str, device: &PendingDevice) -> Draft {
     let name = if device.name.is_empty() {
         "A phone"
     } else {
@@ -1262,6 +1283,7 @@ fn pairing(core: &Core, device: &PendingDevice) -> Draft {
         options: Vec::new(),
         at: epoch_ms(),
         expires_at: device.expires_at,
+        server_id: Some(server_id.to_owned()),
     }
 }
 
@@ -1299,7 +1321,7 @@ fn answers_pairing_on(server: &crate::server::registry::ServerContext, phone: &s
 }
 
 /// The phone has this agent open on screen, so it already sees it.
-fn watching(core: &Core, phone: &str, draft: &Draft) -> bool {
+fn watching(core: &Core, server_id: &str, phone: &str, draft: &Draft) -> bool {
     let chat = draft
         .chat
         .then(|| core.chats().get(&draft.agent_id))
@@ -1308,7 +1330,7 @@ fn watching(core: &Core, phone: &str, draft: &Draft) -> bool {
         .then(|| core.agent_session(&draft.agent_id))
         .flatten();
     core.clients().iter().any(|client| {
-        client.peer.is_device(phone)
+        client.peer.is_device_on(server_id, Some(phone))
             && client.in_front()
             && (chat
                 .as_ref()
@@ -1385,6 +1407,10 @@ fn address(draft: &Draft, host: &str, host_name: &str, target: &NotifyTarget) ->
 /// it asks about itself.
 const APP: &str = "";
 
+fn recipient_key(server_id: &str, phone: &str) -> String {
+    format!("{server_id}\0{phone}")
+}
+
 fn alert_all(core: &Core, draft: &Draft, now: u64) {
     alert_all_with(core, draft, now, true);
 }
@@ -1421,31 +1447,24 @@ fn alert_all_with(core: &Core, draft: &Draft, now: u64, push_allowed: bool) {
     if !push_allowed {
         return;
     }
-    let pending_server_id = if draft.kind == NotificationKind::Pairing {
-        core.servers().list().into_iter().find_map(|server| {
-            server
-                .remote
-                .has_pending(|pending| pairing_card(&pending.id) == draft.card)
-                .then(|| server.server_id.to_string())
-        })
-    } else {
-        None
-    };
-    let phones = alert_phones(core, draft, now, |server, phone| {
+    let recipients = alert_phones(core, draft, now, |server, phone| {
+        let server_id = server.server_id.as_str();
         let pairing_ok = draft.kind != NotificationKind::Pairing
-            || (pending_server_id
-                .as_deref()
-                .is_none_or(|id| id == server.server_id.as_str())
+            || (draft.server_id.as_deref().is_some_and(|id| id == server_id)
+                && server
+                    .remote
+                    .has_pending(|pending| pairing_card(&pending.id) == draft.card)
                 && answers_pairing_on(server, phone));
-        pairing_ok && due(core, phone, draft, now) && !watching(core, phone, draft)
+        let key = recipient_key(server_id, phone);
+        pairing_ok && due(core, &key, draft, now) && !watching(core, server_id, phone, draft)
     });
-    for phone in phones {
-        sent(core, &phone, draft, now);
+    for key in recipients {
+        sent(core, &key, draft, now);
     }
 }
 
 /// Posts `draft` to each phone that asked to hear of its kind and `also` lets
-/// through, and answers which they were.
+/// through, and answers their server-scoped recipient keys.
 fn alert_phones(
     core: &Core,
     draft: &Draft,
@@ -1460,6 +1479,7 @@ fn alert_phones(
             continue;
         };
         let outbox = server.remote.outbox();
+        let server_id = server.server_id.as_str();
         for target in targets {
             let phone = target.device_id.clone();
             if !wants(&target.prefs, draft.kind, &draft.from, away, now) || !also(&server, &phone) {
@@ -1476,7 +1496,7 @@ fn alert_phones(
                 blob,
                 expires_at: draft.expires_at,
             });
-            posted.push(phone);
+            posted.push(recipient_key(server_id, &phone));
         }
     }
     posted
@@ -1532,6 +1552,17 @@ fn sent(core: &Core, to: &str, draft: &Draft, now: u64) {
 /// Takes the card off every phone that was sent it: withdrawn if it has not
 /// gone out yet, otherwise followed by a `clear`.
 fn clear_all(core: &Core, agent_id: &str, card: &str, request_id: Option<String>, now: u64) {
+    clear_all_on(core, None, agent_id, card, request_id, now);
+}
+
+fn clear_all_on(
+    core: &Core,
+    only_server_id: Option<&str>,
+    agent_id: &str,
+    card: &str,
+    request_id: Option<String>,
+    now: u64,
+) {
     core.notify()
         .state
         .locked()
@@ -1539,12 +1570,16 @@ fn clear_all(core: &Core, agent_id: &str, card: &str, request_id: Option<String>
         .remove(&(APP.to_owned(), card.to_owned()));
     let host_name = core.notify().host_name();
     for server in core.servers().list() {
+        let server_id = server.server_id.as_str();
+        if only_server_id.is_some_and(|only| only != server_id) {
+            continue;
+        }
         let Some((host, targets)) = server.remote.notify_targets() else {
             continue;
         };
         let outbox = server.remote.outbox();
         for target in targets {
-            let shown = (target.device_id.clone(), card.to_owned());
+            let shown = (recipient_key(server_id, &target.device_id), card.to_owned());
             if !core.notify().state.locked().alerted.remove(&shown) {
                 continue;
             }
@@ -1570,6 +1605,7 @@ fn clear_all(core: &Core, agent_id: &str, card: &str, request_id: Option<String>
                 options: Vec::new(),
                 at: now,
                 expires_at: now + CLEAR_LIFE_MS,
+                server_id: None,
             };
             let Some(blob) = address(&draft, &host, &host_name, &target) else {
                 continue;

@@ -24,15 +24,24 @@ pub fn live_activity(core: &Core, peer: &Peer, params: ActivityParams) -> CoreRe
         .servers()
         .get_str(server_id)
         .ok_or_else(|| format!("unknown server `{server_id}`"))?;
+    let activity_key = (server_id.clone(), id.clone());
     if let Some(enabled) = params.enabled {
         if server.remote.set_activity_enabled(id, enabled)? {
-            core.notify().state.locked().activities.remove(id);
+            core.notify()
+                .state
+                .locked()
+                .activities
+                .remove(&activity_key);
             core.notify().inbox_moved();
         }
         return Ok(());
     }
     server.remote.set_activity(id, params.token)?;
-    core.notify().state.locked().activities.remove(id);
+    core.notify()
+        .state
+        .locked()
+        .activities
+        .remove(&activity_key);
     core.notify().inbox_moved();
     Ok(())
 }
@@ -69,14 +78,10 @@ pub fn tell(core: &Core, now: u64) {
     let glance = (core.remote_above().activity_glance)(core);
     for (server, host, targets) in batches {
         let outbox = server.remote.outbox();
+        let server_id = server.server_id.to_string();
         for crate::server::remote::push::ActivityTarget { target, token } in targets {
-            let last = core
-                .notify()
-                .state
-                .locked()
-                .activities
-                .get(&target.device_id)
-                .cloned();
+            let key = (server_id.clone(), target.device_id.clone());
+            let last = core.notify().state.locked().activities.get(&key).cloned();
             let fresh = last.as_ref().is_some_and(|last| {
                 last.token == token
                     && last.glance == glance
@@ -104,7 +109,7 @@ pub fn tell(core: &Core, now: u64) {
             });
             let mut state = core.notify().state.locked();
             if kind == PushKind::ActivityEnd {
-                state.activities.remove(&target.device_id);
+                state.activities.remove(&key);
                 drop(state);
                 if let Some(token) = token {
                     server.remote.activity_gone(&target.device_id, &token);
@@ -115,7 +120,7 @@ pub fn tell(core: &Core, now: u64) {
                     token,
                     at: now,
                 };
-                state.activities.insert(target.device_id.clone(), sent);
+                state.activities.insert(key, sent);
             }
         }
     }

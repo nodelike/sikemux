@@ -143,7 +143,7 @@ macro_rules! calls {
             $params: Value,
         ) -> CoreResult<Value> {
             if let Some(what) = row($method).signs {
-                $core.remote().sign(&$client.peer, what).await?;
+                sign_peer(&$core, &$client.peer, what).await?;
             }
             let (there, here) = super::hosts::route::elsewhere(&$core, $method, $params);
             let mut answered = Value::Null;
@@ -528,8 +528,8 @@ calls! { core, client, method, params;
     },
     "stopShare" = StopShare: Owner => share::stop(&core, &params.id)?,
     "shares" = Shares: Full, any_program => share::list(&core),
-    "pairing" = RemotePairing: Owner, any_program => remote::pairing(&core),
-    "admissions" = Admissions: Owner => core.remote().admissions(),
+    "pairing" = RemotePairing: Owner, any_program => remote::pairing_for_peer(&core, &client.peer)?,
+    "admissions" = Admissions: Owner => remote::admissions_for_peer(&core, &client.peer)?,
     "deviceChallenge": Owner => answer(super::account::devices::device_challenge(&core).await?),
     "approveHostSignIn": NoDevice, signs("Let another computer sign in to your Sikemux account.") => {
         answer(super::account::devices::approve_host_sign_in(&core, parse(params)?).await?)
@@ -539,11 +539,11 @@ calls! { core, client, method, params;
     },
     "answerPairing" = AnswerPairing: Owner, counted => {
         signs_if(&core, client, params.allow, "Let a device pair with this computer.").await?;
-        remote::answer_pairing(&core, params)?
+        remote::answer_pairing_for_peer(&core, &client.peer, params)?
     },
     "changeDevice" = ChangeDevice: Owner => {
         signs_if(&core, client, params.access == Some(DeviceAccess::Full), "Give a paired device full use of this computer.").await?;
-        remote::change_device(&core, params)?
+        remote::change_device_for_peer(&core, &client.peer, params)?
     },
     "projectFiles" = ProjectFiles: Full => {
         let project = core.workspaces().project_by_path_or_id(&params.project);
@@ -1649,10 +1649,23 @@ pub(crate) async fn record_write(
     }
 }
 
+/// Signs for `peer` on the server that owns it (fail-closed if a remote device's server is missing).
+pub(crate) async fn sign_peer(core: &Core, peer: &Peer, what: &str) -> CoreResult<()> {
+    match peer {
+        Peer::Device { server_id, .. } => {
+            let Some(server) = core.servers().get_str(server_id) else {
+                return Err(super::access::UNPAIRED.into());
+            };
+            server.remote.sign(peer, what).await
+        }
+        _ => core.remote().sign(peer, what).await,
+    }
+}
+
 /// A call that signs for the person only with some values, such as letting a device in.
 async fn signs_if(core: &Core, client: &ClientConn, signing: bool, what: &str) -> CoreResult<()> {
     if signing {
-        core.remote().sign(&client.peer, what).await?;
+        sign_peer(core, &client.peer, what).await?;
     }
     Ok(())
 }
