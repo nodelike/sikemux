@@ -17,4 +17,4 @@ chat Otter
 title "Check the refund totals"
 say "hold 600000"
 settle 4
-snap rail-working
+snap rail-working 1x

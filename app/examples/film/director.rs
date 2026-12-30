@@ -608,6 +608,30 @@ impl Director {
         Ok(())
     }
 
+    /// Saves the window as a display with one pixel to a point shows it, at the same instant.
+    fn snap_at_1x(&mut self, path: &Path) -> anyhow::Result<()> {
+        let (shot, density) = self
+            .cx
+            .update_window(self.window, |_, window, cx| {
+                let density = window.scale_factor();
+                window.set_scale_factor(1.);
+                window.draw(cx).clear(cx);
+                let shot = window.render_to_image();
+                window.set_scale_factor(density);
+                window.draw(cx).clear(cx);
+                (shot, density)
+            })
+            .map_err(|error| anyhow!("{error}"))?;
+        let shot = shot?;
+        // The picture keeps the window's usual size, so the smaller drawing is in its corner.
+        let side = |pixels: u32| (pixels as f32 / density).round() as u32;
+        image::imageops::crop_imm(&shot, 0, 0, side(shot.width()), side(shot.height()))
+            .to_image()
+            .save(path)?;
+        println!("film: saved {}", path.display());
+        Ok(())
+    }
+
     pub(super) fn frame(&mut self) -> anyhow::Result<()> {
         let wanted = self.snap.is_some()
             || self.recording
@@ -1429,8 +1453,12 @@ impl Director {
                 self.wait(0.3)?;
             }
             "snap" => {
-                self.snap = Some(self.stills.join(format!("{}.png", step.text(0)?)));
+                let name = step.text(0)?;
+                self.snap = Some(self.stills.join(format!("{name}.png")));
                 self.frame()?;
+                if step.text(1).is_ok_and(|scale| scale == "1x") {
+                    self.snap_at_1x(&self.stills.join(format!("{name}-1x.png")))?;
+                }
             }
             "opens" => {
                 let (name, key) = (step.text(0)?.to_owned(), step.text(1)?.to_owned());
