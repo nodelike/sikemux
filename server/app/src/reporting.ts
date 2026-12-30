@@ -4,7 +4,7 @@ import { useEffect } from "react";
 import type { ErrorInfo } from "react";
 import type { RootOptions } from "react-dom/client";
 
-import { isPagePath, isSharePath } from "./navigation.ts";
+import { isAnonymousSharePath } from "./navigation.ts";
 
 const dsn: string | undefined = import.meta.env.VITE_SENTRY_DSN;
 const telemetryDisabledFlag = String(
@@ -17,8 +17,7 @@ const telemetryDisabled =
   telemetryDisabledFlag === "true" ||
   telemetryDisabledFlag === "yes" ||
   telemetryDisabledFlag === "on";
-const anonymousShare =
-  isPagePath(location.pathname) || isSharePath(location.pathname);
+const anonymousShare = isAnonymousSharePath(location.pathname);
 
 function privacyOptOut(): boolean {
   const nav = navigator as Navigator & { globalPrivacyControl?: boolean };

@@ -48,11 +48,17 @@ export {
   type RequestLink,
 };
 
+export const MAX_REQUEST_PLAINTEXT_DOWNLOAD_BYTES = 10 * 1024 * 1024;
+export const MAX_REQUEST_DOWNLOAD_BYTES =
+  MAX_REQUEST_PLAINTEXT_DOWNLOAD_BYTES + 28;
+
 export interface RequestFetchOptions {
   passcode?: string;
   bearerToken?: string;
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
+  /** Optional upper bound on downloaded bytes (defaults to 10 MiB plaintext / 10 MiB + 28 B encrypted). */
+  maxBytes?: number;
 }
 
 export class ExternalRequestClientError extends Error {
@@ -91,6 +97,8 @@ export interface DecryptedExternalRequestUpload {
   contentType: string;
   size: number;
   sha256: string;
+  /** Wire ciphertext SHA-256 when `encrypted` is true. */
+  cipherSha256?: string;
   encrypted: boolean;
   uploadedAt: string;
   decryptionError?: boolean;
@@ -309,6 +317,7 @@ async function decryptUploadInfo(
     contentType: opened.contentType,
     size: opened.size,
     sha256: opened.sha256,
+    cipherSha256: upload.sha256,
     encrypted: true,
     uploadedAt: upload.uploadedAt,
   };
@@ -759,9 +768,70 @@ export async function forwardExternalRequestLink(
   return { ...result, shareUrl };
 }
 
+async function readBoundedResponseBytes(
+  res: Response,
+  maxBytes: number,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const lengthHeader = res.headers.get("content-length");
+  if (lengthHeader !== null && /^\d+$/.test(lengthHeader.trim())) {
+    const declared = Number.parseInt(lengthHeader.trim(), 10);
+    if (declared > maxBytes) {
+      await res.body?.cancel().catch(() => {});
+      throw new ExternalRequestClientError({
+        status: 413,
+        code: "payload_too_large",
+        message: `Attachment exceeds maximum download size of ${maxBytes} bytes.`,
+      });
+    }
+  }
+
+  if (!res.body) {
+    const buf = await res.arrayBuffer();
+    if (buf.byteLength > maxBytes) {
+      throw new ExternalRequestClientError({
+        status: 413,
+        code: "payload_too_large",
+        message: `Attachment exceeds maximum download size of ${maxBytes} bytes.`,
+      });
+    }
+    return new Uint8Array(buf);
+  }
+
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new ExternalRequestClientError({
+          status: 413,
+          code: "payload_too_large",
+          message: `Attachment exceeds maximum download size of ${maxBytes} bytes.`,
+        });
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const out = new Uint8Array(new ArrayBuffer(total));
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
 /**
- * Downloads any file attached to the thread via `GET /v1/requests/:token/files/:uploadId`
- * and decrypts + SHA-256 verifies it locally when encrypted with `#key`.
+ * Downloads any file attached to the thread via `GET /v1/requests/:token/files/:uploadId`,
+ * enforcing a bounded size cap and SHA-256 verification on both encrypted and unencrypted files.
  */
 export async function downloadExternalRequestFile(
   apiOrigin: string,
@@ -770,7 +840,7 @@ export async function downloadExternalRequestFile(
   upload: Pick<
     DecryptedExternalRequestUpload,
     "id" | "authorRole" | "encrypted" | "sha256" | "filename" | "contentType"
-  >,
+  > & { cipherSha256?: string },
   options: RequestFetchOptions = {},
 ): Promise<{
   bytes: Uint8Array<ArrayBuffer>;
@@ -778,6 +848,11 @@ export async function downloadExternalRequestFile(
   contentType: string;
 }> {
   const fetcher = options.fetchImpl ?? fetch;
+  const maxBytes =
+    options.maxBytes ??
+    (upload.encrypted
+      ? MAX_REQUEST_DOWNLOAD_BYTES
+      : MAX_REQUEST_PLAINTEXT_DOWNLOAD_BYTES);
   const res = await fetcher(
     `${normalizeOrigin(apiOrigin)}/v1/requests/${encodeURIComponent(link.token)}/files/${encodeURIComponent(upload.id)}`,
     {
@@ -790,14 +865,32 @@ export async function downloadExternalRequestFile(
     },
   );
   if (!res.ok) throw await parseErrorResponse(res);
-  const rawBytes = new Uint8Array(await res.arrayBuffer());
+  const rawBytes = await readBoundedResponseBytes(res, maxBytes);
 
   if (!upload.encrypted) {
+    const actualSha = await sha256Hex(rawBytes);
+    if (!upload.sha256 || actualSha !== upload.sha256) {
+      throw new ExternalRequestClientError({
+        status: 400,
+        code: "bad_request",
+        message: "Downloaded attachment checksum did not match metadata.",
+      });
+    }
     return {
       bytes: rawBytes,
       filename: upload.filename,
       contentType: upload.contentType,
     };
+  }
+  if (upload.cipherSha256) {
+    const actualCipherSha = await sha256Hex(rawBytes);
+    if (actualCipherSha !== upload.cipherSha256) {
+      throw new ExternalRequestClientError({
+        status: 400,
+        code: "bad_request",
+        message: "Encrypted attachment checksum did not match server metadata.",
+      });
+    }
   }
   if (!link.key) {
     throw new ExternalRequestClientError({
@@ -820,7 +913,7 @@ export async function downloadExternalRequestFile(
     });
   }
   const actualSha = await sha256Hex(plainBytes);
-  if (upload.sha256 && actualSha !== upload.sha256) {
+  if (!upload.sha256 || actualSha !== upload.sha256) {
     throw new ExternalRequestClientError({
       status: 400,
       code: "bad_request",

@@ -25,6 +25,7 @@ import { bodySha256 } from "../src/devices/signature.ts";
 import { redactLogPath } from "../src/http.ts";
 import {
   MAX_PASSCODE_FAILURES,
+  MAX_SENDER_UPLOADS_PER_REQUEST,
   purgeExternalRequests,
 } from "../src/requests/store.ts";
 import { StashFiles } from "../src/stash/files.ts";
@@ -1617,5 +1618,153 @@ describe("external magic approval links (/v1/requests)", () => {
         err.status === 410 &&
         err.code === "request_forwarded",
     );
+  });
+
+  it("resolves active chain head in GET /v1/requests/:id/state after forward, enforces strict pageRevision, and caps cumulative sender uploads", async () => {
+    const createRes = await asHost(host, "/v1/requests", "POST", {
+      title: "State head & hardening check",
+      recipientLabel: "Alex",
+      pageRevision: "v1.0",
+      allowedActions: [
+        "approve",
+        "request_changes",
+        "upload",
+        "forward",
+        "reply",
+      ],
+      maxUploads: 5,
+    });
+    expect(createRes.status).toBe(201);
+    const created = await body(createRes, "ExternalRequestCreated");
+    const rootId = created.id;
+
+    // P2 #6: Reject prose/PII in pageRevision on create, sender message, and status.
+    const badRevCreate = await asHost(host, "/v1/requests", "POST", {
+      title: "Bad rev",
+      pageRevision: "draft for alice@example.com",
+    });
+    expect(badRevCreate.status).toBe(400);
+
+    const badRevMsg = await asHost(
+      host,
+      `/v1/requests/${rootId}/messages`,
+      "POST",
+      { comment: "hi", pageRevision: "rev with spaces" },
+    );
+    expect(badRevMsg.status).toBe(400);
+
+    const badRevStatus = await asHost(
+      host,
+      `/v1/requests/${rootId}/status`,
+      "PATCH",
+      { state: "working", pageRevision: "secret/path" },
+    );
+    expect(badRevStatus.status).toBe(400);
+
+    // Forward root -> child.
+    const fwdRes = await app.request(`/v1/requests/${created.token}/forward`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        recipientLabel: "Priya",
+        actorName: "Alex",
+        note: "Passing to Priya",
+      }),
+    });
+    expect(fwdRes.status).toBe(201);
+    const forwarded = await body(fwdRes, "ExternalRequestForwardResult");
+    const childId = forwarded.childRequestId;
+
+    // Sender updates agent status & pageRevision via rootId (which targets the active child head).
+    const statusRes = await asHost(
+      host,
+      `/v1/requests/${rootId}/status`,
+      "PATCH",
+      {
+        state: "working",
+        label: "Applying Priya's feedback",
+        pageRevision: "v2-rc1",
+      },
+    );
+    expect(statusRes.status).toBe(200);
+
+    // Child recipient uploads 1 file + approves.
+    const fileBytes = Buffer.from("signed approval pdf");
+    const respRes = await app.request(
+      `/v1/requests/${forwarded.token}/respond`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          action: "approve",
+          actorName: "Priya",
+          comment: "Approved!",
+          uploads: [
+            {
+              filename: "signed.pdf",
+              contentType: "application/pdf",
+              contentBase64: fileBytes.toString("base64"),
+            },
+          ],
+        }),
+      },
+    );
+    expect(respRes.status).toBe(200);
+
+    // P1 #5: GET /v1/requests/:rootId/state resolves the active chain head (child),
+    // returning live status, agentStatus, pageRevision, delegationChain, uploadCount, and root createdAt.
+    const stateRes = await asHost(host, `/v1/requests/${rootId}/state`, "GET");
+    expect(stateRes.status).toBe(200);
+    const state = await body(stateRes, "ExternalRequestState");
+    expect(state.id).toBe(childId);
+    expect(state.rootRequestId).toBe(rootId);
+    expect(state.parentRequestId).toBe(rootId);
+    expect(state.status).toBe("approved");
+    expect(state.forwardDepth).toBe(1);
+    expect(state.uploadCount).toBe(1);
+    expect(state.pageRevision).toBe("v2-rc1");
+    expect(state.agentStatus).toMatchObject({
+      state: "working",
+      label: "Applying Priya's feedback",
+    });
+    expect(state.delegationChain).toHaveLength(1);
+    expect(state.delegationChain[0]?.toLabel).toBe("Priya");
+    expect(state.createdAt).toBe(created.createdAt);
+    expect(state.responses).toHaveLength(2);
+    expect(state.uploads).toHaveLength(1);
+
+    // P2 #10: Enforce cumulative MAX_SENDER_UPLOADS_PER_REQUEST cap cleanly.
+    const sample = Buffer.from("x");
+    const batchOf5 = () =>
+      Array.from({ length: 5 }, (_, idx) => ({
+        filename: `s-${idx}.txt`,
+        contentType: "text/plain",
+        contentBase64: sample.toString("base64"),
+      }));
+    const rounds = Math.floor(MAX_SENDER_UPLOADS_PER_REQUEST / 5);
+    for (let i = 0; i < rounds; i++) {
+      const msgRes = await asHost(
+        host,
+        `/v1/requests/${rootId}/messages`,
+        "POST",
+        { uploads: batchOf5() },
+      );
+      expect(msgRes.status).toBe(201);
+    }
+    const overCapRes = await asHost(
+      host,
+      `/v1/requests/${rootId}/messages`,
+      "POST",
+      {
+        uploads: [
+          {
+            filename: "one-too-many.txt",
+            contentType: "text/plain",
+            contentBase64: sample.toString("base64"),
+          },
+        ],
+      },
+    );
+    expect(overCapRes.status).toBe(409);
   });
 });

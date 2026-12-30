@@ -31,8 +31,8 @@ export const REQUEST_HEADERS = {
   passcode: "x-request-passcode",
 } as const;
 
-/** Allows atomic multi-file uploads (base64 + metadata) on create, respond, and sender posts. */
-const UPLOAD_BODY_MAX_BYTES = 36 * 1024 * 1024;
+/** Allows 5 × 10 MiB atomic uploads (base64 + AEAD + sealed metadata ≈ 70 MiB JSON) on create, respond, and sender posts. */
+const UPLOAD_BODY_MAX_BYTES = 72 * 1024 * 1024;
 
 function applyPrivateSecurityHeaders(c: Context) {
   c.header("cache-control", "private, no-store");

@@ -27,3 +27,7 @@ alter table external_request_uploads
     check (author_role in ('recipient', 'sender')),
   add column encrypted boolean not null default false,
   add column meta_sealed text;
+
+create index if not exists idx_external_request_responses_page_id
+  on external_request_responses(page_id)
+  where page_id is not null;

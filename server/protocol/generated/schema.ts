@@ -1282,7 +1282,12 @@ export const schema = {
         state: { $ref: "#/$defs/ExternalRequestAgentState" },
         label: { type: "string", maxLength: 200 },
         payloadSealed: { type: "string", maxLength: 16384 },
-        pageRevision: { type: "string", maxLength: 128 },
+        pageRevision: {
+          type: "string",
+          minLength: 1,
+          maxLength: 32,
+          pattern: "^[A-Za-z0-9._-]{1,32}$",
+        },
       },
       required: ["state"],
       additionalProperties: false,
@@ -1306,7 +1311,12 @@ export const schema = {
         previewSealed: { type: "string", maxLength: 16384 },
         payloadSealed: { type: "string", maxLength: 131072 },
         pageId: { $ref: "#/$defs/PageId" },
-        pageRevision: { type: "string", maxLength: 128 },
+        pageRevision: {
+          type: "string",
+          minLength: 1,
+          maxLength: 32,
+          pattern: "^[A-Za-z0-9._-]{1,32}$",
+        },
         senderLabel: { type: "string", maxLength: 120 },
         recipientLabel: { type: "string", maxLength: 120 },
         uploads: {
@@ -1591,7 +1601,12 @@ export const schema = {
         comment: { type: "string", maxLength: 8192 },
         payloadSealed: { type: "string", maxLength: 65536 },
         pageId: { $ref: "#/$defs/PageId" },
-        pageRevision: { type: "string", maxLength: 128 },
+        pageRevision: {
+          type: "string",
+          minLength: 1,
+          maxLength: 32,
+          pattern: "^[A-Za-z0-9._-]{1,32}$",
+        },
         uploads: {
           type: "array",
           minItems: 1,

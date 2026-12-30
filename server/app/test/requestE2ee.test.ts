@@ -15,12 +15,23 @@ import {
   type RequestCipherRole,
 } from "../../../shared/share/requestCipher.ts";
 import {
+  buildOidcAuthorizeUrlWithBase,
   PAGE_KEY_PREFIX,
   restorePageKeyInTarget,
   restoreStashedPageKeyHref,
   stashPageKey,
   type StorageLike,
 } from "../src/auth/oidcPayload.ts";
+import {
+  isAnonymousSharePath,
+  isRequestPath,
+  sanitizeReturnPathCore,
+} from "../src/returnPath.ts";
+import {
+  downloadExternalRequestFile,
+  ExternalRequestClientError,
+} from "../src/share/requestClient.ts";
+import { sha256Hex } from "../../../shared/share/cipher.ts";
 
 const TOKEN = "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8s9T0u1V";
 const KEY = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
@@ -249,5 +260,184 @@ describe("OIDC #key fragment stash for /r/<token>", () => {
     );
     assert.deepEqual(replaced, [`/r/${TOKEN}#${KEY}`]);
     assert.equal(storage.data.size, 0);
+  });
+
+  it("recognizes /r/<token> in isRequestPath, disables Sentry via isAnonymousSharePath, and sanitizes OIDC return paths", () => {
+    const deps = {
+      appReturn: () => null,
+      isAllowedPage: (p: string) => p === "/" || p === "/hosts",
+      consent: "/oauth-consent",
+      host: "/host",
+      join: "/orgs/join",
+    };
+    const reqPath = `/r/${TOKEN}`;
+    assert.equal(isRequestPath(reqPath), true);
+    assert.equal(isRequestPath("/r/"), true);
+    assert.equal(isRequestPath("/requests"), false);
+    assert.equal(isRequestPath("/p/abc"), false);
+
+    assert.equal(isAnonymousSharePath(reqPath), true);
+    assert.equal(isAnonymousSharePath("/p/abc"), true);
+    assert.equal(isAnonymousSharePath("/s/abc"), true);
+    assert.equal(isAnonymousSharePath("/hosts"), false);
+
+    assert.equal(sanitizeReturnPathCore(reqPath, deps), reqPath);
+    assert.equal(
+      sanitizeReturnPathCore(`${reqPath}?v=1`, deps),
+      `${reqPath}?v=1`,
+    );
+    assert.equal(sanitizeReturnPathCore(`//evil.example${reqPath}`, deps), "/");
+    assert.equal(
+      sanitizeReturnPathCore(`/\\evil.example${reqPath}`, deps),
+      "/",
+    );
+    assert.equal(
+      sanitizeReturnPathCore(`https://evil.example${reqPath}`, deps),
+      "/",
+    );
+
+    // OIDC authorize URL preserves /r/<token> while stripping #key.
+    const built = buildOidcAuthorizeUrlWithBase(
+      "https://api.sikemux.com/v1/auth/oidc/start",
+      `https://app.sikemux.com${reqPath}#${KEY}`,
+      {
+        returnTo: `${reqPath}#${KEY}`,
+        sanitize: (raw) => sanitizeReturnPathCore(raw, deps),
+      },
+    );
+    const parsed = new URL(built);
+    assert.equal(parsed.searchParams.get("returnTo"), reqPath);
+    assert.ok(!built.includes(KEY));
+  });
+});
+
+describe("downloadExternalRequestFile size cap and SHA-256 verification", () => {
+  it("enforces bounded download size and verifies SHA-256 for both unencrypted and encrypted files", async () => {
+    const rootId = randomRequestId();
+    const uploadId = randomRequestId();
+    const plain = new TextEncoder().encode("verified attachment payload");
+    const plainSha = await sha256Hex(plain);
+
+    const mockFetch =
+      (bytes: Uint8Array, headers?: Record<string, string>): typeof fetch =>
+      async () =>
+        new Response(new Uint8Array(bytes), {
+          status: 200,
+          headers,
+        });
+
+    // 1. Valid unencrypted download passes SHA-256 check.
+    const okPlain = await downloadExternalRequestFile(
+      "https://api.sikemux.test",
+      { token: TOKEN, key: null },
+      rootId,
+      {
+        id: uploadId,
+        authorRole: "sender",
+        encrypted: false,
+        sha256: plainSha,
+        filename: "report.txt",
+        contentType: "text/plain",
+      },
+      { fetchImpl: mockFetch(plain) },
+    );
+    assert.equal(
+      new TextDecoder().decode(okPlain.bytes),
+      "verified attachment payload",
+    );
+
+    // 2. Tampered unencrypted download is rejected on SHA-256 mismatch.
+    await assert.rejects(
+      () =>
+        downloadExternalRequestFile(
+          "https://api.sikemux.test",
+          { token: TOKEN, key: null },
+          rootId,
+          {
+            id: uploadId,
+            authorRole: "sender",
+            encrypted: false,
+            sha256: plainSha,
+            filename: "report.txt",
+            contentType: "text/plain",
+          },
+          {
+            fetchImpl: mockFetch(new TextEncoder().encode("tampered payload")),
+          },
+        ),
+      (err: unknown) =>
+        err instanceof ExternalRequestClientError && err.status === 400,
+    );
+
+    // 3. Oversized download is rejected (both via Content-Length and streaming cap).
+    await assert.rejects(
+      () =>
+        downloadExternalRequestFile(
+          "https://api.sikemux.test",
+          { token: TOKEN, key: null },
+          rootId,
+          {
+            id: uploadId,
+            authorRole: "sender",
+            encrypted: false,
+            sha256: plainSha,
+            filename: "report.txt",
+            contentType: "text/plain",
+          },
+          { fetchImpl: mockFetch(plain), maxBytes: 8 },
+        ),
+      (err: unknown) =>
+        err instanceof ExternalRequestClientError &&
+        err.status === 413 &&
+        err.code === "payload_too_large",
+    );
+
+    // 4. Encrypted download rejects wire cipherSha256 mismatch as well as plaintext sha256 mismatch.
+    const cipher = requestCipher(rootId, KEY);
+    const cipherBytes = await cipher.sealUploadBytes(
+      uploadId,
+      "recipient",
+      plain,
+    );
+    const cipherSha = await sha256Hex(cipherBytes);
+    await assert.rejects(
+      () =>
+        downloadExternalRequestFile(
+          "https://api.sikemux.test",
+          { token: TOKEN, key: KEY },
+          rootId,
+          {
+            id: uploadId,
+            authorRole: "recipient",
+            encrypted: true,
+            sha256: plainSha,
+            cipherSha256: "0".repeat(64),
+            filename: "secret.txt",
+            contentType: "text/plain",
+          },
+          { fetchImpl: mockFetch(cipherBytes) },
+        ),
+      (err: unknown) =>
+        err instanceof ExternalRequestClientError && err.status === 400,
+    );
+    const okEnc = await downloadExternalRequestFile(
+      "https://api.sikemux.test",
+      { token: TOKEN, key: KEY },
+      rootId,
+      {
+        id: uploadId,
+        authorRole: "recipient",
+        encrypted: true,
+        sha256: plainSha,
+        cipherSha256: cipherSha,
+        filename: "secret.txt",
+        contentType: "text/plain",
+      },
+      { fetchImpl: mockFetch(cipherBytes) },
+    );
+    assert.equal(
+      new TextDecoder().decode(okEnc.bytes),
+      "verified attachment payload",
+    );
   });
 });

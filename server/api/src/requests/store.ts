@@ -52,6 +52,8 @@ import {
 
 export const REQUEST_ID_RE = /^[A-Za-z0-9_-]{22}$/;
 export const REQUEST_TOKEN_RE = /^[A-Za-z0-9_-]{32,128}$/;
+/** Strict revision identifier so prose/PII cannot leak via pageRevision on E2EE threads. */
+export const PAGE_REVISION_RE = /^[A-Za-z0-9._-]{1,32}$/;
 /** Unpadded base64url AES-256-GCM ciphertext (12B IV + 16B tag = 28B = 38 chars minimum). */
 const SEALED_RE = /^[A-Za-z0-9_-]{38,}$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
@@ -64,10 +66,18 @@ export const HARD_MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 export const AEAD_OVERHEAD_BYTES = 28;
 export const DEFAULT_MAX_UPLOADS = 5;
 export const MAX_ATOMIC_UPLOADS = 5;
+export const MAX_SENDER_UPLOADS_PER_REQUEST = 50;
 export const DEFAULT_MAX_FORWARD_DEPTH = 3;
 export const MAX_LIVE_REQUESTS = 200;
 export const MAX_PASSCODE_FAILURES = 5;
 export const PASSCODE_LOCKOUT_SECONDS = 15 * 60;
+const MAX_PREVIEW_SEALED_CHARS = 16384;
+const MAX_OPENING_SEALED_CHARS = 131072;
+const MAX_ENTRY_SEALED_CHARS = 65536;
+const MAX_FORWARD_SEALED_CHARS = 32768;
+const MAX_STATUS_SEALED_CHARS = 16384;
+const MAX_UPLOAD_META_SEALED_CHARS = 8192;
+const MAX_AGENT_STATUS_LABEL_CHARS = 200;
 const PASSCODE_IP_LIMIT_PER_MIN = 20;
 const PASSCODE_TOKEN_LIMIT_PER_MIN = 10;
 const KEPT_AFTER_DAYS = 30;
@@ -154,6 +164,18 @@ function sanitizeOptionalText(
   const trimmed = raw.trim();
   if (!trimmed) return null;
   return trimmed.slice(0, maxLen);
+}
+
+function validateOptionalPageRevision(raw: string | undefined): string | null {
+  if (raw === undefined) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (!PAGE_REVISION_RE.test(trimmed)) {
+    throw badRequest(
+      "pageRevision must be 1-32 characters matching [A-Za-z0-9._-].",
+    );
+  }
+  return trimmed;
 }
 
 function requireSealed(
@@ -526,8 +548,17 @@ async function prepareUploadInputs(
           );
         }
         metaSealed = e2ee
-          ? requireSealed(item.metaSealed, "upload.metaSealed", 8192)
-          : optionalSealed(item.metaSealed, "upload.metaSealed", 8192, true);
+          ? requireSealed(
+              item.metaSealed,
+              "upload.metaSealed",
+              MAX_UPLOAD_META_SEALED_CHARS,
+            )
+          : optionalSealed(
+              item.metaSealed,
+              "upload.metaSealed",
+              MAX_UPLOAD_META_SEALED_CHARS,
+              true,
+            );
         filename = ENCRYPTED_UPLOAD_FILENAME;
         contentType = ENCRYPTED_UPLOAD_CONTENT_TYPE;
       } else {
@@ -988,11 +1019,15 @@ export async function createExternalRequest(
     question = null;
     senderLabel = null;
     recipientLabel = null;
-    payloadSealed = requireSealed(input.payloadSealed, "payloadSealed", 131072);
+    payloadSealed = requireSealed(
+      input.payloadSealed,
+      "payloadSealed",
+      MAX_OPENING_SEALED_CHARS,
+    );
     previewSealed = optionalSealed(
       input.previewSealed,
       "previewSealed",
-      4096,
+      MAX_PREVIEW_SEALED_CHARS,
       true,
     );
   } else {
@@ -1006,13 +1041,13 @@ export async function createExternalRequest(
     payloadSealed = optionalSealed(
       input.payloadSealed,
       "payloadSealed",
-      131072,
+      MAX_OPENING_SEALED_CHARS,
       false,
     );
     previewSealed = optionalSealed(
       input.previewSealed,
       "previewSealed",
-      4096,
+      MAX_PREVIEW_SEALED_CHARS,
       false,
     );
   }
@@ -1032,7 +1067,7 @@ export async function createExternalRequest(
   }
   const maxUploads = input.maxUploads ?? DEFAULT_MAX_UPLOADS;
   const maxForwardDepth = input.maxForwardDepth ?? DEFAULT_MAX_FORWARD_DEPTH;
-  const pageRevision = sanitizeOptionalText(input.pageRevision, 64);
+  const pageRevision = validateOptionalPageRevision(input.pageRevision);
 
   if (input.scopeId !== undefined) {
     const allowed = await isAuthorizedScope(db, input.scopeId, userId);
@@ -1454,7 +1489,7 @@ export async function respondExternalRequest(
     payloadSealed = optionalSealed(
       input.payloadSealed,
       "payloadSealed",
-      32768,
+      MAX_ENTRY_SEALED_CHARS,
       true,
     );
     responseId = payloadSealed
@@ -1466,7 +1501,7 @@ export async function respondExternalRequest(
     payloadSealed = optionalSealed(
       input.payloadSealed,
       "payloadSealed",
-      32768,
+      MAX_ENTRY_SEALED_CHARS,
       false,
     );
     responseId = validateOptionalId(input.id, "id");
@@ -1727,7 +1762,11 @@ export async function forwardExternalRequest(
     recipientLabel = "";
     actorName = null;
     note = null;
-    payloadSealed = requireSealed(input.payloadSealed, "payloadSealed", 32768);
+    payloadSealed = requireSealed(
+      input.payloadSealed,
+      "payloadSealed",
+      MAX_FORWARD_SEALED_CHARS,
+    );
     responseId = requireExplicitId(input.responseId, "responseId");
   } else {
     recipientLabel = (input.recipientLabel ?? "").trim().slice(0, 120);
@@ -1737,7 +1776,7 @@ export async function forwardExternalRequest(
     payloadSealed = optionalSealed(
       input.payloadSealed,
       "payloadSealed",
-      32768,
+      MAX_FORWARD_SEALED_CHARS,
       false,
     );
     responseId = validateOptionalId(input.responseId, "responseId");
@@ -1951,7 +1990,7 @@ export async function postExternalRequestSenderMessage(
 
   const kind = input.kind ?? "reply";
   const isAgent = input.isAgent === true;
-  const pageRevision = sanitizeOptionalText(input.pageRevision, 64);
+  const pageRevision = validateOptionalPageRevision(input.pageRevision);
 
   let actorName: string | null;
   let comment: string | null;
@@ -1982,7 +2021,7 @@ export async function postExternalRequestSenderMessage(
     payloadSealed = optionalSealed(
       input.payloadSealed,
       "payloadSealed",
-      32768,
+      MAX_ENTRY_SEALED_CHARS,
       true,
     );
     entryId = payloadSealed
@@ -1991,7 +2030,7 @@ export async function postExternalRequestSenderMessage(
     statusSealed = optionalSealed(
       input.agentStatus?.payloadSealed,
       "agentStatus.payloadSealed",
-      4096,
+      MAX_STATUS_SEALED_CHARS,
       true,
     );
   } else {
@@ -2000,15 +2039,18 @@ export async function postExternalRequestSenderMessage(
     payloadSealed = optionalSealed(
       input.payloadSealed,
       "payloadSealed",
-      32768,
+      MAX_ENTRY_SEALED_CHARS,
       false,
     );
     entryId = validateOptionalId(input.id, "id");
-    statusLabel = sanitizeOptionalText(input.agentStatus?.label, 240);
+    statusLabel = sanitizeOptionalText(
+      input.agentStatus?.label,
+      MAX_AGENT_STATUS_LABEL_CHARS,
+    );
     statusSealed = optionalSealed(
       input.agentStatus?.payloadSealed,
       "agentStatus.payloadSealed",
-      4096,
+      MAX_STATUS_SEALED_CHARS,
       false,
     );
   }
@@ -2069,6 +2111,23 @@ export async function postExternalRequestSenderMessage(
 
       if (input.pageId !== undefined) {
         await assertPublicOwnedPage(trx, userId, input.pageId);
+      }
+
+      if (preparedUploads.length > 0) {
+        const { count } = await trx
+          .selectFrom("external_request_uploads")
+          .select((eb) => eb.fn.countAll<string>().as("count"))
+          .where("root_request_id", "=", target.root_request_id)
+          .where("author_role", "=", "sender")
+          .executeTakeFirstOrThrow();
+        if (
+          Number(count) + preparedUploads.length >
+          MAX_SENDER_UPLOADS_PER_REQUEST
+        ) {
+          throw conflict(
+            `This request accepts at most ${MAX_SENDER_UPLOADS_PER_REQUEST} sender-uploaded files.`,
+          );
+        }
       }
 
       const nextPageId = input.pageId ?? head.page_id;
@@ -2245,19 +2304,19 @@ export async function updateExternalRequestStatus(
     payloadSealed = optionalSealed(
       input.payloadSealed,
       "payloadSealed",
-      4096,
+      MAX_STATUS_SEALED_CHARS,
       true,
     );
   } else {
-    label = sanitizeOptionalText(input.label, 240);
+    label = sanitizeOptionalText(input.label, MAX_AGENT_STATUS_LABEL_CHARS);
     payloadSealed = optionalSealed(
       input.payloadSealed,
       "payloadSealed",
-      4096,
+      MAX_STATUS_SEALED_CHARS,
       false,
     );
   }
-  const pageRevision = sanitizeOptionalText(input.pageRevision, 64);
+  const pageRevision = validateOptionalPageRevision(input.pageRevision);
   const now = new Date();
 
   return db.transaction().execute(async (trx) => {
@@ -2431,53 +2490,63 @@ export async function getExternalRequestState(
       (await isAuthorizedScope(db, row.scope_id, userId)));
   if (!allowed) throw notFound("No request has that id.");
 
+  const chainRows = await db
+    .selectFrom("external_requests")
+    .selectAll()
+    .where("root_request_id", "=", row.root_request_id)
+    .orderBy("forward_depth", "desc")
+    .execute();
+  const head =
+    chainRows.find((r) => r.status !== "forwarded") ?? chainRows[0] ?? row;
+  const rootRow = chainRows.find((r) => r.id === row.root_request_id) ?? row;
+
   const { responses, uploads } = await loadResponsesAndUploads(
     db,
-    row.root_request_id,
+    head.root_request_id,
   );
-  const agentStatus = formatAgentStatus(row);
+  const agentStatus = formatAgentStatus(head);
 
   return {
-    id: row.id,
-    rootRequestId: row.root_request_id,
-    ...(row.parent_request_id
-      ? { parentRequestId: row.parent_request_id }
+    id: head.id,
+    rootRequestId: head.root_request_id,
+    ...(head.parent_request_id
+      ? { parentRequestId: head.parent_request_id }
       : {}),
-    ...(row.forwarded_to_request_id
-      ? { forwardedToRequestId: row.forwarded_to_request_id }
+    ...(head.forwarded_to_request_id
+      ? { forwardedToRequestId: head.forwarded_to_request_id }
       : {}),
-    ...(row.e2ee ? { e2ee: true } : {}),
-    status: effectiveStatus(row),
-    title: row.title,
-    ...(row.preview_sealed ? { previewSealed: row.preview_sealed } : {}),
-    ...(row.payload_sealed ? { payloadSealed: row.payload_sealed } : {}),
-    ...(row.sender_label ? { senderLabel: row.sender_label } : {}),
-    ...(row.recipient_label ? { recipientLabel: row.recipient_label } : {}),
-    responsePolicy: row.response_policy,
-    allowedActions: row.allowed_actions,
-    passcodeRequired: row.passcode_hash !== null,
-    views: row.views,
-    uploadCount: row.upload_count,
-    maxUploadBytes: row.max_upload_bytes,
-    maxUploads: row.max_uploads,
-    forwardDepth: row.forward_depth,
-    maxForwardDepth: row.max_forward_depth,
-    ...(row.page_id ? { pageId: row.page_id } : {}),
-    ...(row.page_revision ? { pageRevision: row.page_revision } : {}),
-    ...(row.page_updated_at
-      ? { pageUpdatedAt: row.page_updated_at.toISOString() }
+    ...(head.e2ee ? { e2ee: true } : {}),
+    status: effectiveStatus(head),
+    title: head.title,
+    ...(head.preview_sealed ? { previewSealed: head.preview_sealed } : {}),
+    ...(head.payload_sealed ? { payloadSealed: head.payload_sealed } : {}),
+    ...(head.sender_label ? { senderLabel: head.sender_label } : {}),
+    ...(head.recipient_label ? { recipientLabel: head.recipient_label } : {}),
+    responsePolicy: head.response_policy,
+    allowedActions: head.allowed_actions,
+    passcodeRequired: head.passcode_hash !== null,
+    views: head.views,
+    uploadCount: head.upload_count,
+    maxUploadBytes: head.max_upload_bytes,
+    maxUploads: head.max_uploads,
+    forwardDepth: head.forward_depth,
+    maxForwardDepth: head.max_forward_depth,
+    ...(head.page_id ? { pageId: head.page_id } : {}),
+    ...(head.page_revision ? { pageRevision: head.page_revision } : {}),
+    ...(head.page_updated_at
+      ? { pageUpdatedAt: head.page_updated_at.toISOString() }
       : {}),
     ...(agentStatus ? { agentStatus } : {}),
-    ...(row.hook_id ? { hookId: row.hook_id } : {}),
-    delegationChain: parseDelegationChain(row.delegation_chain),
+    ...(head.hook_id ? { hookId: head.hook_id } : {}),
+    delegationChain: parseDelegationChain(head.delegation_chain),
     responses,
     uploads,
-    expiresAt: row.expires_at.toISOString(),
-    ...(row.responded_at
-      ? { respondedAt: row.responded_at.toISOString() }
+    expiresAt: head.expires_at.toISOString(),
+    ...(head.responded_at
+      ? { respondedAt: head.responded_at.toISOString() }
       : {}),
-    ...(row.revoked_at ? { revokedAt: row.revoked_at.toISOString() } : {}),
-    createdAt: row.created_at.toISOString(),
+    ...(head.revoked_at ? { revokedAt: head.revoked_at.toISOString() } : {}),
+    createdAt: rootRow.created_at.toISOString(),
   };
 }
 

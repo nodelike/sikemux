@@ -22,6 +22,7 @@ import { buildJoinDeepLink } from "../joinLink.ts";
 import {
   AUTH_CALLBACK,
   isPagePath,
+  isRequestPath,
   isSharePath,
   JOIN,
   noteSignInProblem,
@@ -113,7 +114,7 @@ function captureCallbackParams(): {
 
 function navigateAfterCallback(target: string) {
   const safe = restorePageKeyInTarget(sanitizeReturnPath(target));
-  if (isSharePath(safe) || isPagePath(safe)) {
+  if (isSharePath(safe) || isPagePath(safe) || isRequestPath(safe)) {
     location.replace(safe);
     return;
   }

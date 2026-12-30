@@ -3,6 +3,15 @@ import { useEffect, useState, type MouseEvent } from "react";
 import { stashPageKey } from "./auth/oidcPayload.ts";
 import { config } from "./config.ts";
 import { extraPages, isExtraReturnPath } from "./extensions.tsx";
+import {
+  isAnonymousSharePath,
+  isPagePath,
+  isRequestPath,
+  isSharePath,
+  sanitizeReturnPathCore,
+} from "./returnPath.ts";
+
+export { isAnonymousSharePath, isPagePath, isRequestPath, isSharePath };
 
 export const DELETE_ACCOUNT = "/delete-account";
 export const CONSENT = "/oauth-consent";
@@ -153,41 +162,25 @@ export function rememberReturn() {
 
 /** Validates a relative return path so OIDC callbacks never open-redirect off-origin. */
 export function sanitizeReturnPath(raw: string | null | undefined): string {
-  if (!raw || !raw.startsWith("/") || raw.startsWith("//")) return "/";
-  if (isSharePath(raw) || isPagePath(raw)) return raw;
-  const [path = "/", query = ""] = raw.split("?", 2);
-  if (path === "/" && appReturn(`?${query}`)) return raw;
-  if (
-    path === CONSENT ||
-    path === HOST ||
-    path === JOIN ||
-    raw.startsWith(`${JOIN}#`)
-  )
-    return raw;
-  return PAGES.has(path) || orgRoute(path) || isExtraReturnPath(path)
-    ? path
-    : "/";
+  return sanitizeReturnPathCore(raw, {
+    appReturn,
+    isAllowedPage: (path) =>
+      PAGES.has(path) || Boolean(orgRoute(path)) || isExtraReturnPath(path),
+    consent: CONSENT,
+    host: HOST,
+    join: JOIN,
+  });
 }
 
 /** Notes, before a sign-in, what the person came to the page for, so a new account can be asked whether it is their first. */
 export function noteSignUpReason(path = location.pathname) {
   const hint: "share" | "invite" | null =
-    isSharePath(path) || isPagePath(path)
+    isSharePath(path) || isPagePath(path) || isRequestPath(path)
       ? "share"
       : path === JOIN && location.hash.length > 1
         ? "invite"
         : null;
   if (hint) sessionStorage.setItem(SIGNED_UP_FOR_KEY, hint);
-}
-
-/** A shared chat's page, which loads on its own rather than inside the account pages. */
-export function isSharePath(path: string): boolean {
-  return path.startsWith("/s/");
-}
-
-/** A shared page's page, which loads on its own too. */
-export function isPagePath(path: string): boolean {
-  return path.startsWith("/p/");
 }
 
 /** Where a sign-in that left the page should go back to, taken once, or null when none is under way. */

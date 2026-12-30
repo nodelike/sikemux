@@ -44,6 +44,10 @@ const MAX_TTL_SECONDS: i64 = 90 * 24 * 60 * 60;
 const DEFAULT_TTL_SECONDS: i64 = 7 * 24 * 60 * 60;
 const MIN_UPLOAD_BYTES: i64 = 1024;
 const MAX_UPLOAD_BYTES: i64 = 10 * 1024 * 1024;
+const AEAD_OVERHEAD_BYTES: usize = 28;
+const MAX_DOWNLOAD_BYTES: usize = (MAX_UPLOAD_BYTES as usize) + AEAD_OVERHEAD_BYTES;
+const MAX_PAGE_REVISION_CHARS: usize = 32;
+const MAX_STATUS_LABEL_CHARS: usize = 200;
 const MAX_UPLOADS: i64 = 20;
 const MAX_ATOMIC_UPLOADS: usize = 5;
 const MAX_FORWARD_DEPTH: i64 = 5;
@@ -333,6 +337,7 @@ async fn enforce_external_request_summary_egress(
     question: Option<&str>,
     sender_label: Option<&str>,
     recipient_label: Option<&str>,
+    page_revision: Option<&str>,
     page_id: Option<&str>,
 ) -> Result<(), String> {
     let mut texts: Vec<&str> = vec![title];
@@ -346,6 +351,9 @@ async fn enforce_external_request_summary_egress(
         texts.push(v);
     }
     if let Some(v) = recipient_label {
+        texts.push(v);
+    }
+    if let Some(v) = page_revision {
         texts.push(v);
     }
     crate::server::space::summary_egress::check_tainted_external_egress(
@@ -369,6 +377,105 @@ async fn enforce_external_request_summary_egress(
     Ok(())
 }
 
+fn optional_page_revision(params: &Value) -> Result<Option<String>, String> {
+    let Some(raw) = optional_str(params, "pageRevision", MAX_PAGE_REVISION_CHARS)? else {
+        return Ok(None);
+    };
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("pageRevision must be 1-32 characters matching [A-Za-z0-9._-]".to_owned());
+    }
+    Ok(Some(raw))
+}
+
+fn check_plaintext_allowed_for_state(
+    request_id: &str,
+    state: &ExternalRequestState,
+) -> Result<(), String> {
+    if state.e2ee == Some(true) {
+        return Err(format!(
+            "refusing to send plaintext on E2EE external request {request_id}: local #key watch is missing on this host"
+        ));
+    }
+    Ok(())
+}
+
+async fn verify_legacy_plaintext_allowed(
+    core: &Arc<Core>,
+    request_id: &str,
+) -> Result<ExternalRequestState, String> {
+    let state: ExternalRequestState = as_host(
+        core,
+        Method::GET,
+        &format!("/v1/requests/{request_id}/state"),
+        None,
+    )
+    .await
+    .map_err(|error| {
+        format!(
+            "refusing to send plaintext on external request {request_id}: could not verify whether request is E2EE ({error})"
+        )
+    })?;
+    check_plaintext_allowed_for_state(request_id, &state)?;
+    Ok(state)
+}
+
+fn verify_and_open_download(
+    upload_info: &sikemux_accounts::protocol::ExternalRequestUploadInfo,
+    raw_bytes: &[u8],
+    link_key: Option<&Key>,
+    root_id: &str,
+) -> Result<(Vec<u8>, String, String), String> {
+    let encrypted = upload_info.encrypted == Some(true);
+    let max_wire_bytes = if encrypted {
+        MAX_DOWNLOAD_BYTES
+    } else {
+        MAX_UPLOAD_BYTES as usize
+    };
+    if raw_bytes.len() > max_wire_bytes {
+        return Err(format!(
+            "downloaded upload {} exceeds maximum allowed size of {max_wire_bytes} bytes",
+            upload_info.id
+        ));
+    }
+    if sha256_hex(raw_bytes) != upload_info.sha256 {
+        return Err("downloaded upload checksum did not match metadata".to_owned());
+    }
+    if encrypted {
+        let role = role_str(upload_info.author_role);
+        let key = link_key.ok_or("missing local #key to decrypt uploaded file")?;
+        let meta = upload_info
+            .meta_sealed
+            .as_deref()
+            .and_then(|s| {
+                open_json::<SealedRequestUploadMeta>(
+                    key,
+                    &upload_meta_aad(root_id, &upload_info.id, role),
+                    s,
+                )
+            })
+            .ok_or("could not decrypt uploaded file metadata")?;
+        let decrypted = open_bytes(
+            key,
+            &upload_bytes_aad(root_id, &upload_info.id, role),
+            raw_bytes,
+        )
+        .ok_or("could not decrypt uploaded file bytes (bad key or tampered AAD)")?;
+        if sha256_hex(&decrypted) != meta.sha256 {
+            return Err("decrypted upload checksum did not match metadata".to_owned());
+        }
+        Ok((decrypted, meta.filename, meta.content_type))
+    } else {
+        Ok((
+            raw_bytes.to_vec(),
+            upload_info.filename.clone(),
+            upload_info.content_type.clone(),
+        ))
+    }
+}
+
 async fn tool_create(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
     let agent_id = crate::server::caller::agent_of(request, "external_request_create")?;
     let project = crate::server::caller::project_of(core, request);
@@ -387,7 +494,7 @@ async fn tool_create(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
     let recipient_label = optional_str(params, "recipientLabel", MAX_LABEL_CHARS)?;
     let page_id = optional_page_id(params)?;
     let page_key = optional_str(params, "pageKey", 128)?;
-    let page_revision = optional_str(params, "pageRevision", 64)?;
+    let page_revision = optional_page_revision(params)?;
 
     if let Some(ref pid) = page_id {
         if crate::pages::is_page_id(pid) && page_key.is_some() {
@@ -414,6 +521,7 @@ async fn tool_create(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
         question.as_deref(),
         sender_label.as_deref(),
         recipient_label.as_deref(),
+        page_revision.as_deref(),
         page_id.as_deref(),
     )
     .await?;
@@ -540,6 +648,7 @@ pub(crate) async fn execute_approved_create(
     let recipient_label = optional_str(arguments, "recipientLabel", MAX_LABEL_CHARS)?;
     let page_id_input = optional_page_id(arguments)?;
     let explicit_page_key = optional_str(arguments, "pageKey", 128)?;
+    let page_revision = optional_page_revision(arguments)?;
     let work_id = arguments.get("work").and_then(Value::as_u64);
 
     // 0. Re-enforce SummaryOnlyEgressGate right before sharing any local page or publishing the
@@ -553,6 +662,7 @@ pub(crate) async fn execute_approved_create(
         question.as_deref(),
         sender_label.as_deref(),
         recipient_label.as_deref(),
+        page_revision.as_deref(),
         page_id_input.as_deref(),
     )
     .await?;
@@ -625,7 +735,6 @@ pub(crate) async fn execute_approved_create(
             recipient_label: recipient_label.clone(),
         },
     )?;
-    let page_revision = optional_str(arguments, "pageRevision", 64)?;
 
     // 2. Register a host webhook so approve/request_changes/reply/upload/forward wake this host in real time.
     let hook = super::hooks::register_hook(core)
@@ -990,9 +1099,9 @@ async fn tool_reply(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value,
         .unwrap_or(true);
     let file_update_label = optional_str(params, "fileUpdateLabel", 240)?;
     let page_id_input = optional_page_id(params)?;
-    let page_revision = optional_str(params, "pageRevision", 64)?;
+    let page_revision = optional_page_revision(params)?;
     let agent_status_str = optional_str(params, "agentStatus", 32)?;
-    let status_label = optional_str(params, "statusLabel", 240)?;
+    let status_label = optional_str(params, "statusLabel", MAX_STATUS_LABEL_CHARS)?;
 
     let mut egress_texts: Vec<&str> = Vec::new();
     if let Some(ref v) = text {
@@ -1007,15 +1116,16 @@ async fn tool_reply(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value,
     if let Some(ref v) = status_label {
         egress_texts.push(v);
     }
-    if !egress_texts.is_empty() {
-        crate::server::space::summary_egress::check_tainted_external_egress(
-            core,
-            &agent_id,
-            &project,
-            "request.reply",
-            &egress_texts,
-        )?;
+    if let Some(ref v) = page_revision {
+        egress_texts.push(v);
     }
+    crate::server::space::summary_egress::check_tainted_external_egress(
+        core,
+        &agent_id,
+        &project,
+        "request.reply",
+        &egress_texts,
+    )?;
     if let Some(ref pid) = page_id_input {
         if crate::pages::is_page_id(pid) {
             super::harness::pages::enforce_page_share_summary_egress_for_caller(
@@ -1050,6 +1160,21 @@ async fn tool_reply(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value,
         Some(_) => return Err("files must be an array of file path strings".to_owned()),
     };
 
+    if !file_paths.is_empty()
+        && crate::server::space::summary_egress::is_summary_only_active(
+            core,
+            Some(&agent_id),
+            &project,
+            None,
+        )
+        .map_err(|reason| format!("request.reply blocked by SummaryOnlyEgressGate: {reason}"))?
+    {
+        return Err(
+            "request.reply blocked by SummaryOnlyEgressGate: attaching raw workspace files is disallowed while a summary-only egress policy is active."
+                .to_owned(),
+        );
+    }
+
     if text.is_none()
         && file_update_label.is_none()
         && file_paths.is_empty()
@@ -1066,7 +1191,10 @@ async fn tool_reply(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value,
         Some(raw) => Some(
             decode_link_key(raw).ok_or_else(|| "stored watch link_key is malformed".to_owned())?,
         ),
-        None => None,
+        None => {
+            verify_legacy_plaintext_allowed(core, &request_id).await?;
+            None
+        }
     };
 
     let shared_page_id = match page_id_input {
@@ -1291,9 +1419,27 @@ async fn tool_status(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
             ))
         }
     };
-    let label = optional_str(params, "label", 240)?;
+    let label = optional_str(params, "label", MAX_STATUS_LABEL_CHARS)?;
     let actor_name = optional_str(params, "actorName", MAX_LABEL_CHARS)?;
-    let page_revision = optional_str(params, "pageRevision", 64)?;
+    let page_revision = optional_page_revision(params)?;
+
+    let mut egress_texts: Vec<&str> = Vec::new();
+    if let Some(ref v) = label {
+        egress_texts.push(v);
+    }
+    if let Some(ref v) = actor_name {
+        egress_texts.push(v);
+    }
+    if let Some(ref v) = page_revision {
+        egress_texts.push(v);
+    }
+    crate::server::space::summary_egress::check_tainted_external_egress(
+        core,
+        &agent_id,
+        &project,
+        "request.status",
+        &egress_texts,
+    )?;
 
     let matched = find_watch(core, &agent_id, &project, params)?;
     let (request_id, root_request_id, link_key_opt) = match matched {
@@ -1322,7 +1468,10 @@ async fn tool_status(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
             };
             (None, sealed)
         }
-        None => (label, None),
+        None => {
+            verify_legacy_plaintext_allowed(core, &request_id).await?;
+            (label, None)
+        }
     };
 
     let body = ExternalRequestAgentStatusUpdate {
@@ -1464,7 +1613,7 @@ async fn tool_read(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
         if role == "recipient" {
             has_untrusted = true;
         }
-        let res = host_request(
+        let mut res = host_request(
             core,
             Method::GET,
             &format!("/v1/requests/{request_id}/uploads/{download_id}"),
@@ -1472,43 +1621,35 @@ async fn tool_read(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
         )
         .await
         .map_err(|e| format!("could not download upload {download_id}: {e}"))?;
-        let raw_bytes = res
-            .bytes()
-            .await
-            .map_err(|e| format!("download of upload {download_id} interrupted: {e}"))?;
-
-        let (plain_bytes, filename, content_type) = if upload_info.encrypted == Some(true) {
-            let key = link_key
-                .as_ref()
-                .ok_or("missing local #key to decrypt uploaded file")?;
-            let meta = upload_info
-                .meta_sealed
-                .as_deref()
-                .and_then(|s| {
-                    open_json::<SealedRequestUploadMeta>(
-                        key,
-                        &upload_meta_aad(root_id, &download_id, role),
-                        s,
-                    )
-                })
-                .ok_or("could not decrypt uploaded file metadata")?;
-            let decrypted = open_bytes(
-                key,
-                &upload_bytes_aad(root_id, &download_id, role),
-                &raw_bytes,
-            )
-            .ok_or("could not decrypt uploaded file bytes (bad key or tampered AAD)")?;
-            if sha256_hex(&decrypted) != meta.sha256 {
-                return Err("decrypted upload checksum did not match metadata".to_owned());
-            }
-            (decrypted, meta.filename, meta.content_type)
+        let max_wire_bytes = if upload_info.encrypted == Some(true) {
+            MAX_DOWNLOAD_BYTES
         } else {
-            (
-                raw_bytes.to_vec(),
-                upload_info.filename.clone(),
-                upload_info.content_type.clone(),
-            )
+            MAX_UPLOAD_BYTES as usize
         };
+        if res
+            .content_length()
+            .is_some_and(|len| len > max_wire_bytes as u64)
+        {
+            return Err(format!(
+                "downloaded upload {download_id} exceeds maximum allowed size of {max_wire_bytes} bytes"
+            ));
+        }
+        let mut raw_bytes = Vec::new();
+        while let Some(chunk) = res
+            .chunk()
+            .await
+            .map_err(|e| format!("download of upload {download_id} interrupted: {e}"))?
+        {
+            if raw_bytes.len().saturating_add(chunk.len()) > max_wire_bytes {
+                return Err(format!(
+                    "downloaded upload {download_id} exceeds maximum allowed size of {max_wire_bytes} bytes"
+                ));
+            }
+            raw_bytes.extend_from_slice(&chunk);
+        }
+
+        let (plain_bytes, filename, content_type) =
+            verify_and_open_download(upload_info, &raw_bytes, link_key.as_ref(), root_id)?;
 
         let saved_path = if let Some(save_raw) = optional_str(params, "saveToPath", 1024)? {
             let project_root = sikemux_process::files::real_path(Path::new(&project))
@@ -2973,5 +3114,257 @@ mod tests {
             .prompt
             .contains("[unable to decrypt external payload]"));
         assert!(!tampered_out.prompt.contains("Need indemnity bumped"));
+    }
+
+    #[tokio::test]
+    async fn audit_p1_summary_egress_auto_classifier_plaintext_guard_and_download_checks() {
+        use crate::server::space::summary_egress::ScopeEgressPolicy;
+        use sikemux_accounts::protocol::{ExternalRequestStatus, ExternalRequestUploadInfo};
+
+        let agent_id = "agent-audit-p1";
+        let (_dir, core, _project_id, project) = test_core_with_agent(agent_id).await;
+        let root_id = random_request_id().unwrap();
+        let key_str = random_link_key().unwrap();
+        let key = decode_link_key(&key_str).unwrap();
+
+        // Register an E2EE watch so request.reply/status run past watch lookup into egress checks.
+        let watch = ExternalRequestWatch {
+            request_id: root_id.clone(),
+            root_request_id: root_id.clone(),
+            title: "Audit Request".to_owned(),
+            recipient_label: Some("External Reviewer".to_owned()),
+            sender_label: Some("Owner".to_owned()),
+            url: format!("https://app.sikemux.test/r/tok123456789012345678901234567890#{key_str}"),
+            link_key: Some(key_str),
+            page_id: None,
+            work_id: None,
+            work_project: Some(project.clone()),
+            response_policy: "single_use".to_owned(),
+            expires_at: None,
+            passcode_required: false,
+            delegation_depth: 0,
+            status: "pending".to_owned(),
+        };
+        triggers::add_external_request_watch(
+            &core,
+            agent_id,
+            "hook1234567890123456789012345678",
+            watch,
+        )
+        .expect("register watch");
+
+        // Enable summary_only egress policy on the project.
+        core.space()
+            .summary_egress()
+            .set(ScopeEgressPolicy::summary_only_default(project.clone()))
+            .expect("enable summary_only");
+
+        // Create a workspace file to attempt attaching under summary_only.
+        let file_path = Path::new(&project).join("secret-notes.txt");
+        std::fs::write(&file_path, b"confidential workspace document").expect("write file");
+
+        // P1 #1a: request.reply must block raw workspace file attachments under summary_only.
+        let reply_file_err = handle(
+            &core,
+            make_req(
+                agent_id,
+                &project,
+                "request.reply",
+                json!({
+                    "id": root_id,
+                    "files": ["secret-notes.txt"],
+                }),
+            ),
+        )
+        .await
+        .expect_err("raw file attachment must be blocked under summary_only");
+        assert!(
+            reply_file_err.contains("SummaryOnlyEgressGate"),
+            "unexpected error: {reply_file_err}"
+        );
+
+        // P1 #1b: request.status must enforce SummaryOnlyEgressGate on label & actorName.
+        let status_pii_err = handle(
+            &core,
+            make_req(
+                agent_id,
+                &project,
+                "request.status",
+                json!({
+                    "id": root_id,
+                    "state": "working",
+                    "label": "Checking contract for alice@example.com",
+                }),
+            ),
+        )
+        .await
+        .expect_err("PII in request.status label must be blocked under summary_only");
+        assert!(
+            status_pii_err.contains("SummaryOnlyEgressGate"),
+            "unexpected error: {status_pii_err}"
+        );
+
+        // P2 #6: strict pageRevision token format rejects prose/PII before any network call.
+        for bad_rev in [
+            "v2 for alice@example.com",
+            "rev with spaces",
+            &"a".repeat(33),
+        ] {
+            let err = handle(
+                &core,
+                make_req(
+                    agent_id,
+                    &project,
+                    "request.status",
+                    json!({
+                        "id": root_id,
+                        "state": "working",
+                        "pageRevision": bad_rev,
+                    }),
+                ),
+            )
+            .await
+            .expect_err("invalid pageRevision must be rejected");
+            assert!(
+                err.contains("pageRevision"),
+                "unexpected error for `{bad_rev}`: {err}"
+            );
+        }
+
+        // P1 #2: Auto-Mode classifier classifies request.reply and request.status as Cloud/Production.
+        let taint = core.space().taint().state(agent_id);
+        let auth = super::super::auto_classifier::candidate::AuthSnapshot {
+            policy_version: None,
+            taint_epoch: 0,
+            permission_mode: sikemux_wire::protocol::PermissionMode::Auto,
+            freeze_all: false,
+            org_fail_closed: false,
+        };
+        for method in ["request.reply", "request.status"] {
+            let req = make_req(agent_id, &project, method, json!({ "id": root_id }));
+            let candidate =
+                super::super::auto_classifier::candidate::ActionCandidate::from_harness_request(
+                    agent_id,
+                    None,
+                    &req,
+                    false,
+                    &taint,
+                    auth.clone(),
+                )
+                .unwrap_or_else(|| panic!("{method} must produce an ActionCandidate"));
+            assert_eq!(candidate.action, method);
+            assert_eq!(
+                candidate.surface,
+                super::super::auto_classifier::candidate::ActionSurface::Cloud
+            );
+            assert_eq!(
+                candidate.scope,
+                super::super::auto_classifier::candidate::ActionScope::Production
+            );
+        }
+
+        // P1 #3: Missing local watch refuses plaintext when server state reports e2ee: true.
+        let make_state = |e2ee: Option<bool>| ExternalRequestState {
+            id: root_id.clone(),
+            root_request_id: root_id.clone(),
+            parent_request_id: None,
+            forwarded_to_request_id: None,
+            e2ee,
+            status: ExternalRequestStatus::Pending,
+            title: String::new(),
+            preview_sealed: None,
+            payload_sealed: None,
+            sender_label: None,
+            recipient_label: None,
+            response_policy: ExternalRequestPolicy::SingleUse,
+            allowed_actions: vec![ExternalRequestAction::Approve],
+            passcode_required: false,
+            views: 0,
+            upload_count: 0,
+            max_upload_bytes: MAX_UPLOAD_BYTES,
+            max_uploads: 5,
+            forward_depth: 0,
+            max_forward_depth: 3,
+            page_id: None,
+            page_revision: None,
+            page_updated_at: None,
+            agent_status: None,
+            hook_id: None,
+            delegation_chain: vec![],
+            responses: vec![],
+            uploads: vec![],
+            expires_at: "2027-01-01T00:00:00.000Z".to_owned(),
+            responded_at: None,
+            revoked_at: None,
+            created_at: "2026-12-30T00:00:00.000Z".to_owned(),
+        };
+        assert!(check_plaintext_allowed_for_state(&root_id, &make_state(Some(true))).is_err());
+        assert!(check_plaintext_allowed_for_state(&root_id, &make_state(Some(false))).is_ok());
+        assert!(check_plaintext_allowed_for_state(&root_id, &make_state(None)).is_ok());
+
+        // P2 #8: Download SHA-256 verification for both unencrypted and encrypted files + size cap.
+        let upload_id = random_request_id().unwrap();
+        let plain = b"hello verified download";
+        let plain_info = ExternalRequestUploadInfo {
+            id: upload_id.clone(),
+            response_id: None,
+            author_role: Some(ExternalRequestAuthorRole::Recipient),
+            filename: "notes.txt".to_owned(),
+            content_type: "text/plain".to_owned(),
+            size: plain.len() as i64,
+            sha256: sha256_hex(plain),
+            encrypted: None,
+            meta_sealed: None,
+            uploaded_at: "2026-12-30T00:00:00.000Z".to_owned(),
+        };
+        let (ok_bytes, ok_name, _) =
+            verify_and_open_download(&plain_info, plain, None, &root_id).expect("valid plain");
+        assert_eq!(ok_bytes, plain);
+        assert_eq!(ok_name, "notes.txt");
+        assert!(
+            verify_and_open_download(&plain_info, b"tampered bytes", None, &root_id).is_err(),
+            "unencrypted download SHA-256 mismatch must fail"
+        );
+
+        let cipher_bytes = seal_bytes(
+            &key,
+            &upload_bytes_aad(&root_id, &upload_id, "recipient"),
+            plain,
+        )
+        .unwrap();
+        let meta_sealed = seal_json(
+            &key,
+            &upload_meta_aad(&root_id, &upload_id, "recipient"),
+            &SealedRequestUploadMeta {
+                filename: "secret.txt".to_owned(),
+                content_type: "text/plain".to_owned(),
+                size: plain.len() as u64,
+                sha256: sha256_hex(plain),
+            },
+        )
+        .unwrap();
+        let enc_info = ExternalRequestUploadInfo {
+            id: upload_id,
+            response_id: None,
+            author_role: Some(ExternalRequestAuthorRole::Recipient),
+            filename: "encrypted.bin".to_owned(),
+            content_type: "application/octet-stream".to_owned(),
+            size: cipher_bytes.len() as i64,
+            sha256: sha256_hex(&cipher_bytes),
+            encrypted: Some(true),
+            meta_sealed: Some(meta_sealed),
+            uploaded_at: "2026-12-30T00:00:00.000Z".to_owned(),
+        };
+        let (dec_bytes, dec_name, _) =
+            verify_and_open_download(&enc_info, &cipher_bytes, Some(&key), &root_id)
+                .expect("valid encrypted");
+        assert_eq!(dec_bytes, plain);
+        assert_eq!(dec_name, "secret.txt");
+        let mut wrong_wire_sha = enc_info.clone();
+        wrong_wire_sha.sha256 = "0".repeat(64);
+        assert!(
+            verify_and_open_download(&wrong_wire_sha, &cipher_bytes, Some(&key), &root_id).is_err(),
+            "encrypted download wire SHA-256 mismatch must fail"
+        );
     }
 }

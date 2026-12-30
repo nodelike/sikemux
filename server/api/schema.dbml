@@ -1443,6 +1443,7 @@ Table external_request_responses {
   indexes {
     (request_id, created_at) [name: 'external_request_responses_request']
     (root_request_id, created_at) [name: 'external_request_responses_root']
+    page_id [name: 'idx_external_request_responses_page_id', note: 'where (page_id IS NOT NULL)']
   }
 }
 
