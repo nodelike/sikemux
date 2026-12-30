@@ -102,8 +102,14 @@ TAR_LISTING="$(/usr/bin/tar -tzf "$TAR")" || fail "could not list updater archiv
 if grep -Eqv "^${APP_NAME}\.app(/|\$)" <<<"$TAR_LISTING"; then
   fail "updater archive holds more than ${APP_NAME}.app"
 fi
-ZST_LISTING="$(zstd -dc "--long=$UPDATER_ZSTD_WINDOW_LOG" "$TAR_ZST" | /usr/bin/tar -tf -)" ||
-  fail "could not list zstd updater archive"
+
+# Decompress once to a temporary .tar file rather than piping zstd into bsdtar:
+# under pipefail, macOS tar can close stdin after its EOF blocks and trigger SIGPIPE (141).
+EXTRACTED_ZST="$(mktemp -d)"
+ZST_TAR_TMP="$EXTRACTED_ZST/${APP_NAME}.app.tar"
+zstd -d -f "--long=$UPDATER_ZSTD_WINDOW_LOG" "$TAR_ZST" -o "$ZST_TAR_TMP" ||
+  fail "could not decompress zstd updater archive"
+ZST_LISTING="$(/usr/bin/tar -tf "$ZST_TAR_TMP")" || fail "could not list zstd updater archive"
 if grep -Eqv "^${APP_NAME}\.app(/|\$)" <<<"$ZST_LISTING"; then
   fail "zstd updater archive holds more than ${APP_NAME}.app"
 fi
@@ -117,8 +123,8 @@ if [[ "$NOTARIZED" == "1" ]]; then
   /usr/sbin/spctl --assess --type execute --verbose=4 "$ARCHIVE_APP" || fail "updater app failed Gatekeeper assessment"
   /usr/bin/xcrun stapler validate "$ARCHIVE_APP" || fail "updater app has no valid notarization ticket"
 fi
-EXTRACTED_ZST="$(mktemp -d)"
-zstd -dc "--long=$UPDATER_ZSTD_WINDOW_LOG" "$TAR_ZST" | /usr/bin/tar -xf - -C "$EXTRACTED_ZST"
+/usr/bin/tar -xf "$ZST_TAR_TMP" -C "$EXTRACTED_ZST"
+rm -f "$ZST_TAR_TMP"
 ZST_ARCHIVE_APP="$EXTRACTED_ZST/${APP_NAME}.app"
 [[ -d "$ZST_ARCHIVE_APP" ]] || fail "zstd updater archive does not contain ${APP_NAME}.app"
 /usr/bin/codesign --verify --deep --strict --verbose=2 "$ZST_ARCHIVE_APP" || fail "zstd archived app code signature is invalid"

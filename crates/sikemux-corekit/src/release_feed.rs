@@ -85,20 +85,17 @@ pub fn validate_asset_url(raw: &str) -> Result<url::Url, String> {
     Err(format!("update URL host is not allowed: {host}"))
 }
 
-fn validate_fetch_url(raw: &str) -> Result<(), String> {
-    if validate_asset_url(raw).is_ok() {
-        return Ok(());
-    }
+fn validate_loopback_test_url(raw: &str) -> Result<(), String> {
     let parsed = url::Url::parse(raw).map_err(|error| format!("invalid update URL: {error}"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("update URL must not contain credentials".into());
     }
-    // Loopback HTTP is accepted solely for local integration tests (update_signatures.rs);
-    // production feeds reject non-HTTPS URLs earlier in `read_feed` and `validate_asset_url`.
     if parsed.scheme() == "http" && matches!(parsed.host_str(), Some("127.0.0.1" | "[::1]")) {
         return Ok(());
     }
-    validate_asset_url(raw).map(|_| ())
+    Err(format!(
+        "loopback test fetch only accepts http://127.0.0.1 or http://[::1]: {raw}"
+    ))
 }
 
 /// A feed's newest release, and the feed as it was, which carries the
@@ -226,9 +223,33 @@ pub async fn fetch_verified(
     asset: &Asset,
     key: &PublicKey,
     to: &Path,
+    progress: impl FnMut(u64, Option<u64>),
+) -> Result<(), String> {
+    validate_asset_url(&asset.url)?;
+    fetch_verified_inner(update, asset, key, to, progress).await
+}
+
+/// Integration-test helper for local loopback HTTP signature fixtures (`tests/update_signatures.rs`).
+/// Production callers must use [`fetch_verified`], which enforces strict HTTPS GitHub Release URLs.
+#[doc(hidden)]
+pub async fn fetch_verified_loopback_for_test(
+    update: &Update,
+    asset: &Asset,
+    key: &PublicKey,
+    to: &Path,
+    progress: impl FnMut(u64, Option<u64>),
+) -> Result<(), String> {
+    validate_loopback_test_url(&asset.url)?;
+    fetch_verified_inner(update, asset, key, to, progress).await
+}
+
+async fn fetch_verified_inner(
+    update: &Update,
+    asset: &Asset,
+    key: &PublicKey,
+    to: &Path,
     mut progress: impl FnMut(u64, Option<u64>),
 ) -> Result<(), String> {
-    validate_fetch_url(&asset.url)?;
     let signature = update.signature(&asset.signature)?;
     let mut check = signature.check(key)?;
     let client = crate::http::client().map_err(|error| error.to_string())?;

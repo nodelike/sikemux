@@ -9,7 +9,7 @@ use std::net::TcpListener;
 use base64::Engine;
 use minisign_verify::PublicKey;
 use semver::Version;
-use sikemux_corekit::release_feed::{fetch_verified, Asset};
+use sikemux_corekit::release_feed::{fetch_verified, fetch_verified_loopback_for_test, Asset};
 use sikemux_release::{Channel, Product, Update};
 
 const KEY: &str = "RWQ0xv5f7jp/edUQ4hMZ17LxJnjbcRTmRXJybFroWV/CtdZTUndTOZNH";
@@ -88,7 +88,7 @@ async fn offer_with(
         channel,
     };
     let folder = tempfile::tempdir().unwrap();
-    fetch_verified(
+    fetch_verified_loopback_for_test(
         &update,
         &Asset {
             signature,
@@ -250,6 +250,28 @@ async fn zstd_mac_archive_verifies_signature_and_rejects_tampering_or_substituti
     )
     .await
     .is_err());
+
+    // Production fetch_verified must reject plaintext loopback HTTP before touching the network.
+    let folder = tempfile::tempdir().unwrap();
+    let loopback_err = fetch_verified(
+        &Update {
+            product: MacAppZst,
+            version: Version::parse("0.6.11").unwrap(),
+            running: Version::parse("0.6.10").unwrap(),
+            channel: Stable,
+        },
+        &Asset {
+            signature: "unused".into(),
+            url: "http://127.0.0.1:1/Sikemux.app.tar.zst".into(),
+            zst: None,
+        },
+        &PublicKey::from_base64(ZST_KEY).unwrap(),
+        &folder.path().join("unused"),
+        |_, _| {},
+    )
+    .await
+    .expect_err("production fetch_verified must reject loopback http");
+    assert!(loopback_err.contains("https"), "{loopback_err}");
 
     // Nightly zst archive on stable channel must fail.
     assert!(offer_with(
