@@ -218,7 +218,6 @@ pub(crate) fn ask_row(
         };
     let updated = updating::row_tag(call, t);
     let changed = updated.is_some();
-    let elapsed = updating::elapsed(call);
     let pill = |agent: &CallAsker| {
         Some(agent_pill_in(
             agent,
@@ -239,9 +238,10 @@ pub(crate) fn ask_row(
         .text_color(t.text_tertiary)
         .whitespace_nowrap()
         .group_hover(row_group.clone(), |style| style.opacity(0.))
-        .map(|age| match updated {
-            Some(tag) => age.child(tag),
-            None => age.child(elapsed.unwrap_or_else(|| prose::age(call))),
+        .map(|age| match (updated, updating::working(call, t)) {
+            (Some(tag), _) => age.child(tag),
+            (None, Some(dots)) => age.child(dots),
+            (None, None) => age.child(prose::age(call)),
         });
     let snooze = div()
         .absolute()
@@ -280,7 +280,6 @@ pub(crate) fn ask_row(
             .chain(asker.map(IntoElement::into_any_element))
             .collect(),
         8.,
-        true,
         pill,
         t,
     );

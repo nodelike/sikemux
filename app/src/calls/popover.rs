@@ -675,7 +675,6 @@ pub(super) fn folded(
             }))
             .collect(),
         9.,
-        true,
         |_| updating::pill(call, target, 11.5_f32.into(), bench, cx),
         t,
     );
@@ -735,9 +734,9 @@ pub(super) fn folded(
                 .text_size(theme::ui_text(11.5))
                 .font_features(theme::tabular())
                 .text_color(t.text_tertiary)
-                .child(match (updated, updating::elapsed(call)) {
+                .child(match (updated, updating::working(call, t)) {
                     (Some(tag), _) => tag.into_any_element(),
-                    (None, Some(elapsed)) => elapsed.into_any_element(),
+                    (None, Some(dots)) => dots,
                     (None, None) => prose::age(call).into_any_element(),
                 }),
         )

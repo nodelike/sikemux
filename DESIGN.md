@@ -38,10 +38,10 @@ made for other apps.
   before the line wraps, and no banner goes on top. On a narrow desk the buttons go under the line.
   No count, dot or bell counts the ask.
 - An ask's row over the composer, in Asks and under the bell never changes shape while it is being
-  updated: same height, asker and words. The dots take the bell's place, or stand before `updating`
-  in a row with no bell. `updating` goes at the end before the time, with the agent's pill after it
-  when that agent is not the asker. In a tight row the words shorten, then the pill leaves, then
-  `updating`; the dots always stay, and the row never takes a second line.
+  updated: same height, bell, asker and words. The dots take the time's place at the far right, and
+  `updating` goes before them, with the agent's pill after it when that agent is not the asker. In
+  a tight row the words shorten, then the pill leaves, then `updating`; the dots always stay, and
+  the row never takes a second line.
 - One dimmer, `theme::scrim()`, lies over the window. A dialog opened over another takes its
   place, and closing it brings the first one back; the window never darkens twice.
 - The top bar is 36 tall: the window buttons, back and forward, open space that drags the window,
