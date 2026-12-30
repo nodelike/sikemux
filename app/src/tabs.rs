@@ -349,11 +349,13 @@ fn window_grip() -> impl IntoElement {
         .inset_0()
         .window_control_area(WindowControlArea::Drag)
         .when(!cfg!(target_os = "windows"), |grip| {
-            grip.on_mouse_down(gpui_kit::MouseButton::Left, |event, window, _| match event
+            grip.on_mouse_down(gpui_kit::MouseButton::Left, |event, window, cx| match event
                 .click_count
             {
                 2 => window.titlebar_double_click(),
-                _ => window.start_window_move(),
+                // GPUI's TestWindow panics `unimplemented!()` on `start_window_move`.
+                _ if !cx.is_test() => window.start_window_move(),
+                _ => {}
             })
         })
 }
@@ -1993,5 +1995,29 @@ pub(crate) mod tests {
             );
         });
         drop(pending_replies);
+    }
+
+    #[gpui::test]
+    fn clicking_window_grip_in_test_window_does_not_panic(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(cx);
+        });
+        let (link, updates, _asked) = link();
+        let (_, window) = cx.add_window_view(|window, cx| {
+            let bench = cx.new(|cx| Workbench::new(link, window, cx));
+            gpui_kit::base::Root::new(bench, window, cx)
+        });
+        window.simulate_resize(size(px(1440.), px(900.)));
+        updates
+            .send(Update::View(Place::This, Box::new(view_with_project())))
+            .expect("window listens");
+        settle(window);
+
+        window.simulate_click(
+            point(px(500.), px(bar_height() / 2.)),
+            gpui_kit::Modifiers::none(),
+        );
+        settle(window);
     }
 }

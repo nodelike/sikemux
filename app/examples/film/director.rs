@@ -317,7 +317,7 @@ impl Director {
             return;
         };
         self.cx.update(|cx| {
-            bench.update(cx, |bench, _| {
+            bench.update(cx, |bench, cx| {
                 let Some(view) = bench.feeds.this.view.as_mut() else {
                     return;
                 };
@@ -328,6 +328,7 @@ impl Director {
                         load.overloaded = false;
                     }
                     view.alerts.clear();
+                    bench.redraw_all(cx);
                 }
             });
         });
@@ -932,6 +933,7 @@ impl Director {
             self.waited_ms += 50.;
             self.write_clock();
             self.cx.advance_clock(step);
+            self.seed_calm();
             self.cx
                 .update_window(self.window, |_, window, cx| {
                     window.simulate_next_frame(cx);

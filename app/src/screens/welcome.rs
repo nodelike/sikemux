@@ -377,7 +377,12 @@ pub fn render(
         .bg(t.surface_sunken)
         .occlude()
         .window_control_area(WindowControlArea::Drag)
-        .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            // GPUI's TestWindow panics `unimplemented!()` on `start_window_move`.
+            if !cx.is_test() {
+                window.start_window_move();
+            }
+        })
         .on_key_down(move |event, window, cx| {
             keys.update(cx, |bench, cx| key_down(bench, event, window, cx))
         })
