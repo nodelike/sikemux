@@ -1157,11 +1157,10 @@ async fn dispatch(
         "mail.draft" | "mail.label" | "mail.send" => {
             DispatchOutcome::Pending(Box::pin(mail_dispatch(core, request)))
         }
-        "request.create" | "request.list" | "request.revoke" => {
-            DispatchOutcome::Pending(Box::pin(async move {
-                super::external_requests::handle(core, request).await
-            }))
-        }
+        "request.create" | "request.list" | "request.revoke" | "request.reply"
+        | "request.status" | "request.read" => DispatchOutcome::Pending(Box::pin(async move {
+            super::external_requests::handle(core, request).await
+        })),
         "microsoft.accounts" | "microsoft.calendar.events" | "microsoft.calendar.create" => {
             DispatchOutcome::Pending(Box::pin(microsoft_dispatch(core, request)))
         }
@@ -2002,6 +2001,16 @@ fn check_egress_taint_in_project(
             core.space()
                 .taint()
                 .check_egress(agent_id, "external_request_create")?;
+        }
+        "request.reply" => {
+            core.space()
+                .taint()
+                .check_egress(agent_id, "external_request_reply")?;
+        }
+        "request.status" => {
+            core.space()
+                .taint()
+                .check_egress(agent_id, "external_request_status")?;
         }
         "microsoft.calendar.create" => {
             core.space()

@@ -42,6 +42,8 @@ import type {
   DeviceRegistration,
   DeviceRename,
   DeviceRole,
+  ExternalRequestAgentStatusResult,
+  ExternalRequestAgentStatusUpdate,
   ExternalRequestCreate,
   ExternalRequestCreated,
   ExternalRequestForward,
@@ -50,6 +52,8 @@ import type {
   ExternalRequestRespondResult,
   ExternalRequestRevoke,
   ExternalRequestRevokeResult,
+  ExternalRequestSenderMessage,
+  ExternalRequestSenderMessageResult,
   ExternalRequestState,
   ExternalRequestView,
   FoldCatch,
@@ -1226,6 +1230,32 @@ export function apiClient(send: Send) {
       send<void>(
         "GET",
         `/v1/requests/${encodeURIComponent(id)}/uploads/${encodeURIComponent(uploadId)}`,
+      ),
+    /** Download an encrypted file attached anywhere in an external magic approval link thread (verified by capability token and optional passcode). */
+    downloadExternalRequestThreadFile: (token: string, uploadId: string) =>
+      send<void>(
+        "GET",
+        `/v1/requests/${encodeURIComponent(token)}/files/${encodeURIComponent(uploadId)}`,
+      ),
+    /** Post a follow-up message or file update from the owning sender or agent into an active external request thread. */
+    postExternalRequestMessage: (
+      id: string,
+      body: ExternalRequestSenderMessage,
+    ) =>
+      send<ExternalRequestSenderMessageResult>(
+        "POST",
+        `/v1/requests/${encodeURIComponent(id)}/messages`,
+        body,
+      ),
+    /** Update live agent status (working/idle) or attached page revision on an active external request thread. */
+    updateExternalRequestStatus: (
+      id: string,
+      body: ExternalRequestAgentStatusUpdate,
+    ) =>
+      send<ExternalRequestAgentStatusResult>(
+        "PATCH",
+        `/v1/requests/${encodeURIComponent(id)}/status`,
+        body,
       ),
   };
 }

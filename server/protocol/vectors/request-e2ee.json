@@ -1,0 +1,77 @@
+{
+  "description": "Deterministic AES-256-GCM #key E2EE vectors for /r/<token> approval threads and attachments across TypeScript WebCrypto and Rust aws-lc-rs.",
+  "rootRequestId": "q3Jx0vT9bW2kLmN8pQrS1A",
+  "linkKey": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+  "entryId": "a1B2c3D4e5F6g7H8i9J0kL",
+  "uploadId": "u9V8w7X6y5Z4a3B2c1D0eF",
+  "preview": {
+    "plain": {
+      "title": "Q3 Enterprise MSA",
+      "senderLabel": "Maya Patel"
+    },
+    "ivBase64Url": "EBESExQVFhcYGRob",
+    "aad": "sikemux-request|v1|q3Jx0vT9bW2kLmN8pQrS1A|preview",
+    "sealedBase64Url": "EBESExQVFhcYGRobBtzsfz2lX5HwV1kuLzwHJ7IiPnxysTKRqqqjRXJ2J74-jTJxuccMihIUqHPH-Wp6M-wmB4bne495BKpmWSWtIb-m8A2SC0SR"
+  },
+  "opening": {
+    "plain": {
+      "title": "Q3 Enterprise MSA",
+      "summary": "Updated indemnity cap per legal review.",
+      "question": "Please approve or request changes.",
+      "senderLabel": "Maya Patel",
+      "recipientLabel": "Alex Rivera"
+    },
+    "ivBase64Url": "ICEiIyQlJicoKSor",
+    "aad": "sikemux-request|v1|q3Jx0vT9bW2kLmN8pQrS1A|opening",
+    "sealedBase64Url": "ICEiIyQlJicoKSorqRjSGRj0fywgXhP94V2ajbU7nO7u8wbOIaUtMGWoLXwY44R29wcP-EGNCvMsbHvoi0SI6_dSRBW3Qhx8PJJ6uKoGoW7x9om2-Q-fTt4qF0P5tUJx0ojyd6Ah4BA4TPK5YydLdqk07oGm6sEnzITtYRXg-ifiqo9uOJNpaJD0rAoQxg77VYpmwynuwA9iHSaEmqtSVPPIu_5VZJ8DqKG0rrCFVUqyhzvtg9KlnpwIWsfOy5zWILWqTwrik4mghiHRWFt1nyV096gw4Ps"
+  },
+  "recipientEntry": {
+    "role": "recipient",
+    "plain": {
+      "actorName": "Alex Rivera",
+      "text": "Looks solid — attached the redlined schedule."
+    },
+    "ivBase64Url": "MDEyMzQ1Njc4OTo7",
+    "aad": "sikemux-request|v1|q3Jx0vT9bW2kLmN8pQrS1A|entry|a1B2c3D4e5F6g7H8i9J0kL|recipient",
+    "sealedBase64Url": "MDEyMzQ1Njc4OTo7yBdQo50AOE1LXuvOKLt_BPlfbwWqSCF3Rpx9bpzWBkphWi4oQ6_w1I5XfSUTovPPLth9KF_FpETFJQV0NCA01CID2uP9x1Jb0Gj6PgMLCaxZ9xJ-Fi98evenHJJyJ18jDQ4vhw"
+  },
+  "senderEntry": {
+    "role": "sender",
+    "plain": {
+      "actorName": "Maya Patel",
+      "text": "Uploaded v2 with the revised indemnity clause.",
+      "fileUpdateLabel": "Updated Q3 Enterprise MSA (v2)"
+    },
+    "ivBase64Url": "QEFCQ0RFRkdISUpL",
+    "aad": "sikemux-request|v1|q3Jx0vT9bW2kLmN8pQrS1A|entry|a1B2c3D4e5F6g7H8i9J0kL|sender",
+    "sealedBase64Url": "QEFCQ0RFRkdISUpLmZvPQFJT9U2sqXIUoUZeOgCncgzWQWpPVWtskfJrmfmiKqbcsta-MESQKxmjLaizvxmKRVuiwnvkbL13Qo4IqYp3sMdqt1_Td6IP5OMLmUZsVHCtQgZx2geyREt-TEU30p9Y0KpVF6QpZvDfl5rBLM3RKYvZ7wAUpNuVqTvpYuvBMUfne2u-ZL1O8R6y-OvJ7xyDw-o"
+  },
+  "uploadMeta": {
+    "role": "recipient",
+    "plain": {
+      "filename": "redline-schedule.pdf",
+      "contentType": "application/pdf",
+      "size": 26,
+      "sha256": "722217928648b4d4b2407670530a079405af5fa953a8b5c8d9580aa9b8ad1871"
+    },
+    "ivBase64Url": "UFFSU1RVVldYWVpb",
+    "aad": "sikemux-request|v1|q3Jx0vT9bW2kLmN8pQrS1A|upload-meta|u9V8w7X6y5Z4a3B2c1D0eF|recipient",
+    "sealedBase64Url": "UFFSU1RVVldYWVpb6QVQHYg114cx0x9f75PmsY9Gk44PAvlKQe2Vt5Vu5RA3zab_CEn9wAy0kcqs8pz16wkXaVpxOw7-so1rweZ09lZI8Lj6mm0UAM3WObJkOSvmz6ox1swkW8JJf_ApKb4-kZBioG6YxUclGgnFXFE-a9VgcCTwdDBj0a2oSMv2qLL92L59NTxUbPXrJnCtpCM0Hhpunxf_lF0EXselGbUviFCD2qYTYGXdCg"
+  },
+  "uploadBytes": {
+    "role": "recipient",
+    "plainBase64Url": "U2lrZW11eCBFMkVFIHVwbG9hZCBieXRlcyE",
+    "ivBase64Url": "YGFiY2RlZmdoaWpr",
+    "aad": "sikemux-request|v1|q3Jx0vT9bW2kLmN8pQrS1A|upload|u9V8w7X6y5Z4a3B2c1D0eF|recipient",
+    "sealedBase64Url": "YGFiY2RlZmdoaWprubLwMNY1-085JLxuUvixL0kU7anmHUa80IAjae_7alyp1bDFFcpRpsOz"
+  },
+  "agentStatus": {
+    "plain": {
+      "actorName": "Contract Reviewer",
+      "label": "Incorporating redline into v2"
+    },
+    "ivBase64Url": "cHFyc3R1dnd4eXp7",
+    "aad": "sikemux-request|v1|q3Jx0vT9bW2kLmN8pQrS1A|status|sender",
+    "sealedBase64Url": "cHFyc3R1dnd4eXp7bKXbRMem7nolR1Pw62LyuMNDt-xn72zowPhQITPSZBxDNBawqb1aHKvDOhFR7ZqZl4_RP5dyYJc-oGSBhnXEbVy1M8Fo021kd1ZmRW54T3I9T-D8MUpJ6GE"
+  }
+}

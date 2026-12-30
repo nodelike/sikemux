@@ -2166,9 +2166,10 @@
         "recipientLabel": {"type": "string", "maxLength": 120},
         "allowedActions": {
           "type": "array",
-          "maxItems": 4,
-          "items": {"type": "string", "enum": ["approve", "request_changes", "upload", "forward"]}
+          "maxItems": 5,
+          "items": {"type": "string", "enum": ["approve", "request_changes", "upload", "forward", "reply"]}
         },
+        "pageRevision": {"type": "string", "maxLength": 64},
         "responsePolicy": {"type": "string", "enum": ["single_use", "multi_response"]},
         "ttlSeconds": {"type": "integer", "minimum": 60, "maximum": 7776000},
         "passcode": {"description": "Optional recipient passcode/PIN (4-64 chars; never echoed in cards or stored raw)", "type": "string", "minLength": 4, "maxLength": 64},
@@ -2199,6 +2200,62 @@
         "triggerId": {"type": "integer", "minimum": 1},
         "cascade": {"type": "boolean"},
         "reason": {"type": "string", "maxLength": 500}
+      },
+      "required": [],
+      "gatewayOnly": true
+    },
+    {
+      "name": "external_request_reply",
+      "row": {"verb": "reply", "kind": "edit", "icon": "share", "target": ["request {id}", "external thread"]},
+      "method": "request.reply",
+      "description": "Post an E2EE sender follow-up message, revised artifact, or file attachments into an active external approval thread.",
+      "properties": {
+        "id": {"type": "string", "maxLength": 128},
+        "triggerId": {"type": "integer", "minimum": 1},
+        "kind": {"type": "string", "enum": ["reply", "revise"]},
+        "text": {"type": "string", "maxLength": 8192},
+        "actorName": {"type": "string", "maxLength": 120},
+        "isAgent": {"type": "boolean"},
+        "fileUpdateLabel": {"type": "string", "maxLength": 240},
+        "pageId": {"description": "32-char local artifact id (re-shared under the same #key) or 22-char shared page id", "type": "string", "maxLength": 64},
+        "pageRevision": {"type": "string", "maxLength": 64},
+        "files": {
+          "type": "array",
+          "maxItems": 5,
+          "items": {"type": "string", "maxLength": 1024}
+        },
+        "agentStatus": {"type": "string", "enum": ["idle", "working"]},
+        "statusLabel": {"type": "string", "maxLength": 240}
+      },
+      "required": [],
+      "gatewayOnly": true
+    },
+    {
+      "name": "external_request_status",
+      "row": {"verb": "update", "kind": "edit", "icon": "share", "target": ["request {id}", "external status"]},
+      "method": "request.status",
+      "description": "Update live agent status (idle or working) and optional page revision on an active external approval thread.",
+      "properties": {
+        "id": {"type": "string", "maxLength": 128},
+        "triggerId": {"type": "integer", "minimum": 1},
+        "state": {"type": "string", "enum": ["idle", "working"]},
+        "actorName": {"type": "string", "maxLength": 120},
+        "label": {"type": "string", "maxLength": 240},
+        "pageRevision": {"type": "string", "maxLength": 64}
+      },
+      "required": ["state"],
+      "gatewayOnly": true
+    },
+    {
+      "name": "external_request_read",
+      "row": {"verb": "read", "kind": "read", "icon": "share", "target": ["request {id}", "external thread"]},
+      "method": "request.read",
+      "description": "Read and decrypt an external approval thread (and optionally download & decrypt an uploaded attachment). Marks the session untrusted when recipient content is present.",
+      "properties": {
+        "id": {"type": "string", "maxLength": 128},
+        "triggerId": {"type": "integer", "minimum": 1},
+        "downloadUploadId": {"type": "string", "maxLength": 64},
+        "saveToPath": {"type": "string", "maxLength": 1024}
       },
       "required": [],
       "gatewayOnly": true

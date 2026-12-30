@@ -643,7 +643,10 @@ export type ErrorCode =
   | "org_sign_in_required"
   | "org_access_denied"
   | "public_links_disabled"
-  | "attached_page_not_public";
+  | "attached_page_not_public"
+  | "request_expired"
+  | "request_withdrawn"
+  | "request_forwarded";
 export const errorCodeValues: readonly ErrorCode[] = [
   "bad_request",
   "unauthorized",
@@ -662,6 +665,9 @@ export const errorCodeValues: readonly ErrorCode[] = [
   "org_access_denied",
   "public_links_disabled",
   "attached_page_not_public",
+  "request_expired",
+  "request_withdrawn",
+  "request_forwarded",
 ];
 
 export interface ErrorDetail {
@@ -674,6 +680,12 @@ export interface ErrorDetail {
   reverifyWithinMinutes?: number;
   /** Only with org_sign_in_required or org_access_denied (after viewer proof succeeds): safe org branding for the sign-in gate. */
   org?: ErrorOrg;
+  /** Only with rate_limited: seconds until the caller may try again. */
+  retryAfterSeconds?: number;
+  /** Only with rate_limited: ISO-8601 instant when the lockout expires. */
+  lockedUntil?: string;
+  /** Only with rate_limited: distinguishes passcode attempt lockout from per-minute request throttling. */
+  lockoutReason?: LockoutReason;
 }
 
 /** Safe org branding returned on org-gated page auth errors after proof succeeds. */
@@ -687,23 +699,64 @@ export type EventId = number;
 
 /** Actions an external recipient may perform on a magic approval link. */
 export type ExternalRequestAction =
-  "approve" | "request_changes" | "upload" | "forward";
+  "approve" | "request_changes" | "upload" | "forward" | "reply";
 export const externalRequestActionValues: readonly ExternalRequestAction[] = [
   "approve",
   "request_changes",
   "upload",
   "forward",
+  "reply",
 ];
+
+/** Whether the sender's agent is currently working on requested changes. */
+export type ExternalRequestAgentState = "idle" | "working";
+export const externalRequestAgentStateValues: readonly ExternalRequestAgentState[] =
+  ["idle", "working"];
+
+/** Current agent status surfaced in the approval thread payload. */
+export interface ExternalRequestAgentStatus {
+  state: ExternalRequestAgentState;
+  label?: string;
+  payloadSealed?: string;
+  updatedAt: string;
+}
+
+/** Updated agent status returned by PATCH /v1/requests/:id/status. */
+export interface ExternalRequestAgentStatusResult {
+  requestId: ExternalRequestId;
+  rootRequestId: ExternalRequestId;
+  agentStatus: ExternalRequestAgentStatus;
+  pageRevision?: string;
+  pageUpdatedAt?: string;
+}
+
+/** Updates the current agent status (and optional page revision) on an active approval thread. */
+export interface ExternalRequestAgentStatusUpdate {
+  state: ExternalRequestAgentState;
+  label?: string;
+  payloadSealed?: string;
+  pageRevision?: string;
+}
+
+/** Whether a thread entry or upload was authored by a recipient or the owning sender/agent. */
+export type ExternalRequestAuthorRole = "recipient" | "sender";
+export const externalRequestAuthorRoleValues: readonly ExternalRequestAuthorRole[] =
+  ["recipient", "sender"];
 
 /** Creates a scoped external magic approval link without requiring recipient login. */
 export interface ExternalRequestCreate {
-  title: string;
+  id?: ExternalRequestId;
+  e2ee?: boolean;
+  title?: string;
   summary?: string;
   question?: string;
+  previewSealed?: string;
   payloadSealed?: string;
   pageId?: PageId;
+  pageRevision?: string;
   senderLabel?: string;
   recipientLabel?: string;
+  uploads?: ExternalRequestUploadInput[];
   allowedActions?: ExternalRequestAction[];
   responsePolicy?: ExternalRequestPolicy;
   /** Optional expiry TTL in seconds (60s to 90 days; defaults to 7 days). */
@@ -723,6 +776,7 @@ export interface ExternalRequestCreated {
   id: ExternalRequestId;
   token: string;
   url: string;
+  e2ee?: boolean;
   status: ExternalRequestStatus;
   title: string;
   responsePolicy: ExternalRequestPolicy;
@@ -732,7 +786,9 @@ export interface ExternalRequestCreated {
   maxUploads: number;
   maxForwardDepth: number;
   pageId?: PageId;
+  pageRevision?: string;
   hookId?: string;
+  uploads?: ExternalRequestUploadInfo[];
   expiresAt: string;
   createdAt: string;
 }
@@ -740,17 +796,27 @@ export interface ExternalRequestCreated {
 /** One recorded forward hop in a request's delegation chain. */
 export interface ExternalRequestDelegationHop {
   requestId: ExternalRequestId;
+  responseId?: ExternalRequestId;
   fromLabel?: string;
   toLabel: string;
   note?: string;
+  payloadSealed?: string;
   forwardedAt: string;
 }
 
+/** Action recorded on a thread entry (recipient actions, forwards, or sender follow-ups/revisions). */
+export type ExternalRequestEntryAction =
+  "approve" | "request_changes" | "upload" | "forward" | "reply" | "revise";
+export const externalRequestEntryActionValues: readonly ExternalRequestEntryAction[] =
+  ["approve", "request_changes", "upload", "forward", "reply", "revise"];
+
 /** Delegates an external magic approval link to another recipient, minting a child token and revoking the parent token. */
 export interface ExternalRequestForward {
-  recipientLabel: string;
+  responseId?: ExternalRequestId;
+  recipientLabel?: string;
   actorName?: string;
   note?: string;
+  payloadSealed?: string;
   passcode?: string;
   newPasscode?: string;
 }
@@ -759,6 +825,7 @@ export interface ExternalRequestForward {
 export interface ExternalRequestForwardResult {
   parentRequestId: ExternalRequestId;
   childRequestId: ExternalRequestId;
+  responseId?: ExternalRequestId;
   token: string;
   url: string;
   expiresAt: string;
@@ -777,13 +844,16 @@ export const externalRequestPolicyValues: readonly ExternalRequestPolicy[] = [
   "multi_response",
 ];
 
-/** Submits an approve, request_changes, or upload action on an external magic approval link. */
+/** Submits an approve, request_changes, reply, or upload action (optionally with multiple files atomically) on an external magic approval link. */
 export interface ExternalRequestRespond {
+  id?: ExternalRequestId;
   action: ExternalRequestResponseAction;
   actorName?: string;
   comment?: string;
+  payloadSealed?: string;
   passcode?: string;
   upload?: ExternalRequestUploadInput;
+  uploads?: ExternalRequestUploadInput[];
 }
 
 /** Acknowledgement returned to the external recipient after submitting a response. */
@@ -794,22 +864,30 @@ export interface ExternalRequestRespondResult {
   action: ExternalRequestResponseAction;
   respondedAt: string;
   upload?: ExternalRequestUploadInfo;
+  uploads?: ExternalRequestUploadInfo[];
 }
 
 /** Response actions accepted by POST /v1/requests/:token/respond. */
 export type ExternalRequestResponseAction =
-  "approve" | "request_changes" | "upload";
+  "approve" | "request_changes" | "upload" | "reply";
 export const externalRequestResponseActionValues: readonly ExternalRequestResponseAction[] =
-  ["approve", "request_changes", "upload"];
+  ["approve", "request_changes", "upload", "reply"];
 
-/** One recorded response or delegation event on an external magic approval request. */
+/** One recorded response, sender post, file update, or delegation event in an external request thread. */
 export interface ExternalRequestResponseEntry {
   id: ExternalRequestId;
-  action: ExternalRequestAction;
+  requestId?: ExternalRequestId;
+  action: ExternalRequestEntryAction;
+  authorRole?: ExternalRequestAuthorRole;
+  isAgent?: boolean;
   actorName?: string;
   comment?: string;
+  payloadSealed?: string;
   upload?: ExternalRequestUploadInfo;
+  uploads?: ExternalRequestUploadInfo[];
   forwardedToLabel?: string;
+  pageId?: PageId;
+  pageRevision?: string;
   respondedAt: string;
 }
 
@@ -828,14 +906,46 @@ export interface ExternalRequestRevokeResult {
   revokedAt: string;
 }
 
+/** Follow-up message or file update posted into an external request thread by the owning sender or agent. */
+export interface ExternalRequestSenderMessage {
+  id?: ExternalRequestId;
+  kind?: ExternalRequestSenderMessageKind;
+  actorName?: string;
+  isAgent?: boolean;
+  comment?: string;
+  payloadSealed?: string;
+  pageId?: PageId;
+  pageRevision?: string;
+  uploads?: ExternalRequestUploadInput[];
+  agentStatus?: ExternalRequestAgentStatusUpdate;
+}
+
+/** Kind of thread entry posted by the sender or agent. */
+export type ExternalRequestSenderMessageKind = "reply" | "revise";
+export const externalRequestSenderMessageKindValues: readonly ExternalRequestSenderMessageKind[] =
+  ["reply", "revise"];
+
+/** Recorded sender message or file revision returned by POST /v1/requests/:id/messages. */
+export interface ExternalRequestSenderMessageResult {
+  requestId: ExternalRequestId;
+  rootRequestId: ExternalRequestId;
+  entry: ExternalRequestResponseEntry;
+  pageId?: PageId;
+  pageRevision?: string;
+  agentStatus?: ExternalRequestAgentStatus;
+}
+
 /** Host/owner view of an external magic approval link, including responses, uploads, and delegation chain. */
 export interface ExternalRequestState {
   id: ExternalRequestId;
   rootRequestId: ExternalRequestId;
   parentRequestId?: ExternalRequestId;
   forwardedToRequestId?: ExternalRequestId;
+  e2ee?: boolean;
   status: ExternalRequestStatus;
   title: string;
+  previewSealed?: string;
+  payloadSealed?: string;
   senderLabel?: string;
   recipientLabel?: string;
   responsePolicy: ExternalRequestPolicy;
@@ -848,6 +958,9 @@ export interface ExternalRequestState {
   forwardDepth: number;
   maxForwardDepth: number;
   pageId?: PageId;
+  pageRevision?: string;
+  pageUpdatedAt?: string;
+  agentStatus?: ExternalRequestAgentStatus;
   hookId?: string;
   delegationChain: ExternalRequestDelegationHop[];
   responses: ExternalRequestResponseEntry[];
@@ -878,25 +991,34 @@ export const externalRequestStatusValues: readonly ExternalRequestStatus[] = [
 /** Metadata for a file uploaded on an external magic approval request. */
 export interface ExternalRequestUploadInfo {
   id: ExternalRequestId;
+  responseId?: ExternalRequestId;
+  authorRole?: ExternalRequestAuthorRole;
   filename: string;
   contentType: string;
   size: number;
   sha256: string;
+  encrypted?: boolean;
+  metaSealed?: string;
   uploadedAt: string;
 }
 
-/** Scoped file attachment submitted by an external recipient via action=upload. */
+/** Scoped file attachment submitted on an external request thread (plaintext or client-encrypted with #key). */
 export interface ExternalRequestUploadInput {
-  filename: string;
-  contentType: string;
+  id?: ExternalRequestId;
+  filename?: string;
+  contentType?: string;
   contentBase64?: string;
   size?: number;
   sha256?: string;
+  encrypted?: boolean;
+  metaSealed?: string;
 }
 
 /** Strictly scoped external view of a magic approval link. Contains zero org, host, user, or internal transcript fields. */
 export interface ExternalRequestView {
   id: ExternalRequestId;
+  rootRequestId?: ExternalRequestId;
+  e2ee?: boolean;
   /** True when a passcode is required and has not been supplied yet; payload fields are omitted while locked. */
   locked: boolean;
   status: ExternalRequestStatus;
@@ -904,11 +1026,18 @@ export interface ExternalRequestView {
   senderLabel?: string;
   recipientLabel?: string;
   passcodeRequired: boolean;
+  lockedUntil?: string;
+  retryAfterSeconds?: number;
   expiresAt: string;
+  createdAt?: string;
+  previewSealed?: string;
   summary?: string;
   question?: string;
   payloadSealed?: string;
   pageId?: PageId;
+  pageRevision?: string;
+  pageUpdatedAt?: string;
+  agentStatus?: ExternalRequestAgentStatus;
   allowedActions?: ExternalRequestAction[];
   responsePolicy?: ExternalRequestPolicy;
   canRespond?: boolean;
@@ -921,6 +1050,14 @@ export interface ExternalRequestView {
   delegationChain?: ExternalRequestDelegationHop[];
   responses?: ExternalRequestResponseEntry[];
   uploads?: ExternalRequestUploadInfo[];
+  viewer?: ExternalRequestViewer;
+}
+
+/** Minimal signed-in viewer profile metadata returned only when the caller presents a valid session JWT. */
+export interface ExternalRequestViewer {
+  signedIn: boolean;
+  name?: string;
+  imageUrl?: string;
 }
 
 /** An FCM token. */
@@ -1534,6 +1671,13 @@ export type LiveServerMessage =
   | LiveBye
   | LivePushed
   | LivePresence;
+
+/** Why a rate_limited lockout was applied. */
+export type LockoutReason = "passcode_attempts" | "rate_limit";
+export const lockoutReasonValues: readonly LockoutReason[] = [
+  "passcode_attempts",
+  "rate_limit",
+];
 
 /** What the Mac's browser sign-in handed back to it. The API trades the code at Clerk itself and keeps none of the tokens, so the Mac never holds one. */
 export interface MacSignIn {
@@ -4154,9 +4298,15 @@ export interface Definitions {
   ErrorOrg: ErrorOrg;
   EventId: EventId;
   ExternalRequestAction: ExternalRequestAction;
+  ExternalRequestAgentState: ExternalRequestAgentState;
+  ExternalRequestAgentStatus: ExternalRequestAgentStatus;
+  ExternalRequestAgentStatusResult: ExternalRequestAgentStatusResult;
+  ExternalRequestAgentStatusUpdate: ExternalRequestAgentStatusUpdate;
+  ExternalRequestAuthorRole: ExternalRequestAuthorRole;
   ExternalRequestCreate: ExternalRequestCreate;
   ExternalRequestCreated: ExternalRequestCreated;
   ExternalRequestDelegationHop: ExternalRequestDelegationHop;
+  ExternalRequestEntryAction: ExternalRequestEntryAction;
   ExternalRequestForward: ExternalRequestForward;
   ExternalRequestForwardResult: ExternalRequestForwardResult;
   ExternalRequestId: ExternalRequestId;
@@ -4167,11 +4317,15 @@ export interface Definitions {
   ExternalRequestResponseEntry: ExternalRequestResponseEntry;
   ExternalRequestRevoke: ExternalRequestRevoke;
   ExternalRequestRevokeResult: ExternalRequestRevokeResult;
+  ExternalRequestSenderMessage: ExternalRequestSenderMessage;
+  ExternalRequestSenderMessageKind: ExternalRequestSenderMessageKind;
+  ExternalRequestSenderMessageResult: ExternalRequestSenderMessageResult;
   ExternalRequestState: ExternalRequestState;
   ExternalRequestStatus: ExternalRequestStatus;
   ExternalRequestUploadInfo: ExternalRequestUploadInfo;
   ExternalRequestUploadInput: ExternalRequestUploadInput;
   ExternalRequestView: ExternalRequestView;
+  ExternalRequestViewer: ExternalRequestViewer;
   FcmTokenRegistration: FcmTokenRegistration;
   Flags: Flags;
   FoldCatch: FoldCatch;
@@ -4248,6 +4402,7 @@ export interface Definitions {
   LiveRevoked: LiveRevoked;
   LiveRole: LiveRole;
   LiveServerMessage: LiveServerMessage;
+  LockoutReason: LockoutReason;
   MacSignIn: MacSignIn;
   MacSignInFinish: MacSignInFinish;
   MacSignInState: MacSignInState;

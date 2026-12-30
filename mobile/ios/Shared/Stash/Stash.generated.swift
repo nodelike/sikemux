@@ -29,6 +29,9 @@ enum ErrorCode: String, Codable, Hashable, Sendable {
     case orgAccessDenied = "org_access_denied"
     case publicLinksDisabled = "public_links_disabled"
     case attachedPageNotPublic = "attached_page_not_public"
+    case requestExpired = "request_expired"
+    case requestWithdrawn = "request_withdrawn"
+    case requestForwarded = "request_forwarded"
     /// A value added after this build, which it cannot act on.
     case unknown
 
@@ -47,12 +50,30 @@ struct ErrorDetail: Codable, Hashable, Sendable {
     var reverifyWithinMinutes: Int?
     /// Only with org_sign_in_required or org_access_denied (after viewer proof succeeds): safe org branding for the sign-in gate.
     var org: ErrorOrg?
+    /// Only with rate_limited: seconds until the caller may try again.
+    var retryAfterSeconds: Int?
+    /// Only with rate_limited: ISO-8601 instant when the lockout expires.
+    var lockedUntil: String?
+    /// Only with rate_limited: distinguishes passcode attempt lockout from per-minute request throttling.
+    var lockoutReason: LockoutReason?
 }
 
 /// Safe org branding returned on org-gated page auth errors after proof succeeds.
 struct ErrorOrg: Codable, Hashable, Sendable {
     var id: String
     var name: String
+}
+
+/// Why a rate_limited lockout was applied.
+enum LockoutReason: String, Codable, Hashable, Sendable {
+    case passcodeAttempts = "passcode_attempts"
+    case rateLimit = "rate_limit"
+    /// A value added after this build, which it cannot act on.
+    case unknown
+
+    init(from decoder: Decoder) throws {
+        self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .unknown
+    }
 }
 
 /// A link, text or prompt to stash. A file is sent as its bytes instead, with Content-Type, X-Stash-Name (URI-encoded), and optionally X-Stash-Note and X-Stash-Target (URI-encoded JSON of a StashTarget), or X-Stash-Prompt with a prompt's id to attach it to that prompt. A file signed with SikemuxHost or SikemuxDevice also sends X-Body-Sha256, the body's SHA-256 in lowercase hex, which the signature covers in place of hashing the body.

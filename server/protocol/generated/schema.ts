@@ -1170,6 +1170,9 @@ export const schema = {
         "org_access_denied",
         "public_links_disabled",
         "attached_page_not_public",
+        "request_expired",
+        "request_withdrawn",
+        "request_forwarded",
       ],
     },
     ErrorDetail: {
@@ -1197,6 +1200,23 @@ export const schema = {
             "Only with org_sign_in_required or org_access_denied (after viewer proof succeeds): safe org branding for the sign-in gate.",
           $ref: "#/$defs/ErrorOrg",
         },
+        retryAfterSeconds: {
+          description:
+            "Only with rate_limited: seconds until the caller may try again.",
+          type: "integer",
+          minimum: 1,
+        },
+        lockedUntil: {
+          description:
+            "Only with rate_limited: ISO-8601 instant when the lockout expires.",
+          type: "string",
+          format: "date-time",
+        },
+        lockoutReason: {
+          description:
+            "Only with rate_limited: distinguishes passcode attempt lockout from per-minute request throttling.",
+          $ref: "#/$defs/LockoutReason",
+        },
       },
       required: ["code", "message", "requestId"],
       additionalProperties: false,
@@ -1219,25 +1239,86 @@ export const schema = {
       description:
         "Actions an external recipient may perform on a magic approval link.",
       type: "string",
-      enum: ["approve", "request_changes", "upload", "forward"],
+      enum: ["approve", "request_changes", "upload", "forward", "reply"],
+    },
+    ExternalRequestAgentState: {
+      description:
+        "Whether the sender's agent is currently working on requested changes.",
+      type: "string",
+      enum: ["idle", "working"],
+    },
+    ExternalRequestAgentStatus: {
+      description:
+        "Current agent status surfaced in the approval thread payload.",
+      type: "object",
+      properties: {
+        state: { $ref: "#/$defs/ExternalRequestAgentState" },
+        label: { type: "string", maxLength: 200 },
+        payloadSealed: { type: "string", maxLength: 16384 },
+        updatedAt: { type: "string", format: "date-time" },
+      },
+      required: ["state", "updatedAt"],
+      additionalProperties: false,
+    },
+    ExternalRequestAgentStatusResult: {
+      description:
+        "Updated agent status returned by PATCH /v1/requests/:id/status.",
+      type: "object",
+      properties: {
+        requestId: { $ref: "#/$defs/ExternalRequestId" },
+        rootRequestId: { $ref: "#/$defs/ExternalRequestId" },
+        agentStatus: { $ref: "#/$defs/ExternalRequestAgentStatus" },
+        pageRevision: { type: "string" },
+        pageUpdatedAt: { type: "string", format: "date-time" },
+      },
+      required: ["requestId", "rootRequestId", "agentStatus"],
+      additionalProperties: false,
+    },
+    ExternalRequestAgentStatusUpdate: {
+      description:
+        "Updates the current agent status (and optional page revision) on an active approval thread.",
+      type: "object",
+      properties: {
+        state: { $ref: "#/$defs/ExternalRequestAgentState" },
+        label: { type: "string", maxLength: 200 },
+        payloadSealed: { type: "string", maxLength: 16384 },
+        pageRevision: { type: "string", maxLength: 128 },
+      },
+      required: ["state"],
+      additionalProperties: false,
+    },
+    ExternalRequestAuthorRole: {
+      description:
+        "Whether a thread entry or upload was authored by a recipient or the owning sender/agent.",
+      type: "string",
+      enum: ["recipient", "sender"],
     },
     ExternalRequestCreate: {
       description:
         "Creates a scoped external magic approval link without requiring recipient login.",
       type: "object",
       properties: {
-        title: { type: "string", minLength: 1, maxLength: 200 },
+        id: { $ref: "#/$defs/ExternalRequestId" },
+        e2ee: { type: "boolean" },
+        title: { type: "string", maxLength: 200 },
         summary: { type: "string", maxLength: 16384 },
         question: { type: "string", maxLength: 4096 },
+        previewSealed: { type: "string", maxLength: 16384 },
         payloadSealed: { type: "string", maxLength: 131072 },
         pageId: { $ref: "#/$defs/PageId" },
+        pageRevision: { type: "string", maxLength: 128 },
         senderLabel: { type: "string", maxLength: 120 },
         recipientLabel: { type: "string", maxLength: 120 },
+        uploads: {
+          type: "array",
+          maxItems: 5,
+          items: { $ref: "#/$defs/ExternalRequestUploadInput" },
+        },
         allowedActions: {
           type: "array",
           items: { $ref: "#/$defs/ExternalRequestAction" },
           minItems: 1,
-          maxItems: 4,
+          maxItems: 5,
         },
         responsePolicy: { $ref: "#/$defs/ExternalRequestPolicy" },
         ttlSeconds: {
@@ -1265,7 +1346,6 @@ export const schema = {
         },
         scopeId: { type: "string", minLength: 1, maxLength: 128 },
       },
-      required: ["title"],
       additionalProperties: false,
     },
     ExternalRequestCreated: {
@@ -1276,6 +1356,7 @@ export const schema = {
         id: { $ref: "#/$defs/ExternalRequestId" },
         token: { type: "string", minLength: 32, maxLength: 128 },
         url: { type: "string" },
+        e2ee: { type: "boolean" },
         status: { $ref: "#/$defs/ExternalRequestStatus" },
         title: { type: "string" },
         responsePolicy: { $ref: "#/$defs/ExternalRequestPolicy" },
@@ -1288,7 +1369,12 @@ export const schema = {
         maxUploads: { type: "integer", minimum: 0 },
         maxForwardDepth: { type: "integer", minimum: 0 },
         pageId: { $ref: "#/$defs/PageId" },
+        pageRevision: { type: "string" },
         hookId: { type: "string", pattern: "^[0-9a-f]{32}$" },
+        uploads: {
+          type: "array",
+          items: { $ref: "#/$defs/ExternalRequestUploadInfo" },
+        },
         expiresAt: { type: "string", format: "date-time" },
         createdAt: { type: "string", format: "date-time" },
       },
@@ -1314,26 +1400,42 @@ export const schema = {
       type: "object",
       properties: {
         requestId: { $ref: "#/$defs/ExternalRequestId" },
+        responseId: { $ref: "#/$defs/ExternalRequestId" },
         fromLabel: { type: "string", maxLength: 120 },
-        toLabel: { type: "string", minLength: 1, maxLength: 120 },
+        toLabel: { type: "string", maxLength: 120 },
         note: { type: "string", maxLength: 2000 },
+        payloadSealed: { type: "string", maxLength: 32768 },
         forwardedAt: { type: "string", format: "date-time" },
       },
       required: ["requestId", "toLabel", "forwardedAt"],
       additionalProperties: false,
+    },
+    ExternalRequestEntryAction: {
+      description:
+        "Action recorded on a thread entry (recipient actions, forwards, or sender follow-ups/revisions).",
+      type: "string",
+      enum: [
+        "approve",
+        "request_changes",
+        "upload",
+        "forward",
+        "reply",
+        "revise",
+      ],
     },
     ExternalRequestForward: {
       description:
         "Delegates an external magic approval link to another recipient, minting a child token and revoking the parent token.",
       type: "object",
       properties: {
+        responseId: { $ref: "#/$defs/ExternalRequestId" },
         recipientLabel: { type: "string", minLength: 1, maxLength: 120 },
         actorName: { type: "string", maxLength: 120 },
         note: { type: "string", maxLength: 2000 },
+        payloadSealed: { type: "string", maxLength: 32768 },
         passcode: { type: "string", minLength: 1, maxLength: 64 },
         newPasscode: { type: "string", minLength: 4, maxLength: 64 },
       },
-      required: ["recipientLabel"],
       additionalProperties: false,
     },
     ExternalRequestForwardResult: {
@@ -1343,6 +1445,7 @@ export const schema = {
       properties: {
         parentRequestId: { $ref: "#/$defs/ExternalRequestId" },
         childRequestId: { $ref: "#/$defs/ExternalRequestId" },
+        responseId: { $ref: "#/$defs/ExternalRequestId" },
         token: { type: "string", minLength: 32, maxLength: 128 },
         url: { type: "string" },
         expiresAt: { type: "string", format: "date-time" },
@@ -1379,14 +1482,22 @@ export const schema = {
     },
     ExternalRequestRespond: {
       description:
-        "Submits an approve, request_changes, or upload action on an external magic approval link.",
+        "Submits an approve, request_changes, reply, or upload action (optionally with multiple files atomically) on an external magic approval link.",
       type: "object",
       properties: {
+        id: { $ref: "#/$defs/ExternalRequestId" },
         action: { $ref: "#/$defs/ExternalRequestResponseAction" },
         actorName: { type: "string", maxLength: 120 },
         comment: { type: "string", maxLength: 8192 },
+        payloadSealed: { type: "string", maxLength: 65536 },
         passcode: { type: "string", minLength: 1, maxLength: 64 },
         upload: { $ref: "#/$defs/ExternalRequestUploadInput" },
+        uploads: {
+          type: "array",
+          minItems: 1,
+          maxItems: 5,
+          items: { $ref: "#/$defs/ExternalRequestUploadInput" },
+        },
       },
       required: ["action"],
       additionalProperties: false,
@@ -1402,6 +1513,10 @@ export const schema = {
         action: { $ref: "#/$defs/ExternalRequestResponseAction" },
         respondedAt: { type: "string", format: "date-time" },
         upload: { $ref: "#/$defs/ExternalRequestUploadInfo" },
+        uploads: {
+          type: "array",
+          items: { $ref: "#/$defs/ExternalRequestUploadInfo" },
+        },
       },
       required: ["requestId", "responseId", "status", "action", "respondedAt"],
       additionalProperties: false,
@@ -1410,19 +1525,29 @@ export const schema = {
       description:
         "Response actions accepted by POST /v1/requests/:token/respond.",
       type: "string",
-      enum: ["approve", "request_changes", "upload"],
+      enum: ["approve", "request_changes", "upload", "reply"],
     },
     ExternalRequestResponseEntry: {
       description:
-        "One recorded response or delegation event on an external magic approval request.",
+        "One recorded response, sender post, file update, or delegation event in an external request thread.",
       type: "object",
       properties: {
         id: { $ref: "#/$defs/ExternalRequestId" },
-        action: { $ref: "#/$defs/ExternalRequestAction" },
+        requestId: { $ref: "#/$defs/ExternalRequestId" },
+        action: { $ref: "#/$defs/ExternalRequestEntryAction" },
+        authorRole: { $ref: "#/$defs/ExternalRequestAuthorRole" },
+        isAgent: { type: "boolean" },
         actorName: { type: "string" },
         comment: { type: "string" },
+        payloadSealed: { type: "string" },
         upload: { $ref: "#/$defs/ExternalRequestUploadInfo" },
+        uploads: {
+          type: "array",
+          items: { $ref: "#/$defs/ExternalRequestUploadInfo" },
+        },
         forwardedToLabel: { type: "string" },
+        pageId: { $ref: "#/$defs/PageId" },
+        pageRevision: { type: "string" },
         respondedAt: { type: "string", format: "date-time" },
       },
       required: ["id", "action", "respondedAt"],
@@ -1454,6 +1579,49 @@ export const schema = {
       required: ["id", "status", "revokedCount", "revokedAt"],
       additionalProperties: false,
     },
+    ExternalRequestSenderMessage: {
+      description:
+        "Follow-up message or file update posted into an external request thread by the owning sender or agent.",
+      type: "object",
+      properties: {
+        id: { $ref: "#/$defs/ExternalRequestId" },
+        kind: { $ref: "#/$defs/ExternalRequestSenderMessageKind" },
+        actorName: { type: "string", maxLength: 120 },
+        isAgent: { type: "boolean" },
+        comment: { type: "string", maxLength: 8192 },
+        payloadSealed: { type: "string", maxLength: 65536 },
+        pageId: { $ref: "#/$defs/PageId" },
+        pageRevision: { type: "string", maxLength: 128 },
+        uploads: {
+          type: "array",
+          minItems: 1,
+          maxItems: 5,
+          items: { $ref: "#/$defs/ExternalRequestUploadInput" },
+        },
+        agentStatus: { $ref: "#/$defs/ExternalRequestAgentStatusUpdate" },
+      },
+      additionalProperties: false,
+    },
+    ExternalRequestSenderMessageKind: {
+      description: "Kind of thread entry posted by the sender or agent.",
+      type: "string",
+      enum: ["reply", "revise"],
+    },
+    ExternalRequestSenderMessageResult: {
+      description:
+        "Recorded sender message or file revision returned by POST /v1/requests/:id/messages.",
+      type: "object",
+      properties: {
+        requestId: { $ref: "#/$defs/ExternalRequestId" },
+        rootRequestId: { $ref: "#/$defs/ExternalRequestId" },
+        entry: { $ref: "#/$defs/ExternalRequestResponseEntry" },
+        pageId: { $ref: "#/$defs/PageId" },
+        pageRevision: { type: "string" },
+        agentStatus: { $ref: "#/$defs/ExternalRequestAgentStatus" },
+      },
+      required: ["requestId", "rootRequestId", "entry"],
+      additionalProperties: false,
+    },
     ExternalRequestState: {
       description:
         "Host/owner view of an external magic approval link, including responses, uploads, and delegation chain.",
@@ -1463,8 +1631,11 @@ export const schema = {
         rootRequestId: { $ref: "#/$defs/ExternalRequestId" },
         parentRequestId: { $ref: "#/$defs/ExternalRequestId" },
         forwardedToRequestId: { $ref: "#/$defs/ExternalRequestId" },
+        e2ee: { type: "boolean" },
         status: { $ref: "#/$defs/ExternalRequestStatus" },
         title: { type: "string" },
+        previewSealed: { type: "string" },
+        payloadSealed: { type: "string" },
         senderLabel: { type: "string" },
         recipientLabel: { type: "string" },
         responsePolicy: { $ref: "#/$defs/ExternalRequestPolicy" },
@@ -1480,6 +1651,9 @@ export const schema = {
         forwardDepth: { type: "integer", minimum: 0 },
         maxForwardDepth: { type: "integer", minimum: 0 },
         pageId: { $ref: "#/$defs/PageId" },
+        pageRevision: { type: "string" },
+        pageUpdatedAt: { type: "string", format: "date-time" },
+        agentStatus: { $ref: "#/$defs/ExternalRequestAgentStatus" },
         hookId: { type: "string", pattern: "^[0-9a-f]{32}$" },
         delegationChain: {
           type: "array",
@@ -1539,10 +1713,14 @@ export const schema = {
       type: "object",
       properties: {
         id: { $ref: "#/$defs/ExternalRequestId" },
+        responseId: { $ref: "#/$defs/ExternalRequestId" },
+        authorRole: { $ref: "#/$defs/ExternalRequestAuthorRole" },
         filename: { type: "string" },
         contentType: { type: "string" },
         size: { type: "integer", minimum: 0 },
         sha256: { type: "string", pattern: "^[0-9a-f]{64}$" },
+        encrypted: { type: "boolean" },
+        metaSealed: { type: "string" },
         uploadedAt: { type: "string", format: "date-time" },
       },
       required: [
@@ -1557,16 +1735,18 @@ export const schema = {
     },
     ExternalRequestUploadInput: {
       description:
-        "Scoped file attachment submitted by an external recipient via action=upload.",
+        "Scoped file attachment submitted on an external request thread (plaintext or client-encrypted with #key).",
       type: "object",
       properties: {
+        id: { $ref: "#/$defs/ExternalRequestId" },
         filename: { type: "string", minLength: 1, maxLength: 200 },
         contentType: { type: "string", minLength: 1, maxLength: 120 },
         contentBase64: { type: "string", minLength: 1 },
         size: { type: "integer", minimum: 1, maximum: 26214400 },
         sha256: { type: "string", pattern: "^[0-9a-f]{64}$" },
+        encrypted: { type: "boolean" },
+        metaSealed: { type: "string", maxLength: 8192 },
       },
-      required: ["filename", "contentType"],
       additionalProperties: false,
     },
     ExternalRequestView: {
@@ -1575,6 +1755,8 @@ export const schema = {
       type: "object",
       properties: {
         id: { $ref: "#/$defs/ExternalRequestId" },
+        rootRequestId: { $ref: "#/$defs/ExternalRequestId" },
+        e2ee: { type: "boolean" },
         locked: {
           description:
             "True when a passcode is required and has not been supplied yet; payload fields are omitted while locked.",
@@ -1585,11 +1767,18 @@ export const schema = {
         senderLabel: { type: "string" },
         recipientLabel: { type: "string" },
         passcodeRequired: { type: "boolean" },
+        lockedUntil: { type: "string", format: "date-time" },
+        retryAfterSeconds: { type: "integer", minimum: 1 },
         expiresAt: { type: "string", format: "date-time" },
+        createdAt: { type: "string", format: "date-time" },
+        previewSealed: { type: "string" },
         summary: { type: "string" },
         question: { type: "string" },
         payloadSealed: { type: "string" },
         pageId: { $ref: "#/$defs/PageId" },
+        pageRevision: { type: "string" },
+        pageUpdatedAt: { type: "string", format: "date-time" },
+        agentStatus: { $ref: "#/$defs/ExternalRequestAgentStatus" },
         allowedActions: {
           type: "array",
           items: { $ref: "#/$defs/ExternalRequestAction" },
@@ -1614,6 +1803,7 @@ export const schema = {
           type: "array",
           items: { $ref: "#/$defs/ExternalRequestUploadInfo" },
         },
+        viewer: { $ref: "#/$defs/ExternalRequestViewer" },
       },
       required: [
         "id",
@@ -1623,6 +1813,18 @@ export const schema = {
         "passcodeRequired",
         "expiresAt",
       ],
+      additionalProperties: false,
+    },
+    ExternalRequestViewer: {
+      description:
+        "Minimal signed-in viewer profile metadata returned only when the caller presents a valid session JWT.",
+      type: "object",
+      properties: {
+        signedIn: { type: "boolean" },
+        name: { type: "string" },
+        imageUrl: { type: "string" },
+      },
+      required: ["signedIn"],
       additionalProperties: false,
     },
     FcmTokenRegistration: {
@@ -2832,6 +3034,11 @@ export const schema = {
         { $ref: "#/$defs/LivePresence" },
       ],
       discriminator: { propertyName: "type" },
+    },
+    LockoutReason: {
+      description: "Why a rate_limited lockout was applied.",
+      type: "string",
+      enum: ["passcode_attempts", "rate_limit"],
     },
     MacSignIn: {
       description:

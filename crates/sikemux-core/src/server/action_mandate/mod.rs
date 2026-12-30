@@ -1407,14 +1407,15 @@ pub(crate) fn context_from_harness_request(
                 None,
             )
         }
-        "request.create" => {
+        "request.create" | "request.reply" | "request.status" => {
             let target = params
                 .get("recipientLabel")
                 .or_else(|| params.get("title"))
+                .or_else(|| params.get("id"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("request.create")
+                .unwrap_or(method)
                 .to_owned();
             (
                 MandateSurface::Request,

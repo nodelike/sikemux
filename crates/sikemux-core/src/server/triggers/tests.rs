@@ -2376,6 +2376,7 @@ async fn external_waits_strips_email_pii_urls_and_webhook_secret_tokens() {
         recipient_label: Some("alice@vendor.com".to_owned()),
         sender_label: None,
         url: "https://link.sikemux.com/r/req-pii-1".to_owned(),
+        link_key: None,
         page_id: None,
         work_id: None,
         work_project: Some(folder.clone()),

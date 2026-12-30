@@ -271,6 +271,9 @@ Every agent Sikemux starts gets these tools through the `sikemux-tools` MCP serv
 | `external_request_create` | Create a zero-login /r/\<token> external magic approval link (always confirms with human; wakes with tainted callback). |
 | `external_request_list` | List active external magic approval link waits for this chat or project. |
 | `external_request_revoke` | Revoke an active external magic approval link (and optionally its forwarded chain) and clear its wait. |
+| `external_request_reply` | Post an E2EE sender follow-up message, revised artifact, or file attachments into an active external approval thread. |
+| `external_request_status` | Update live agent status (idle or working) and optional page revision on an active external approval thread. |
+| `external_request_read` | Read and decrypt an external approval thread (and optionally download & decrypt an uploaded attachment). Marks the session untrusted when recipient content is present. |
 
 ## microsoft
 

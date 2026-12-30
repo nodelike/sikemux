@@ -4943,6 +4943,102 @@
           "body": "ApiError"
         }
       }
+    },
+    {
+      "method": "get",
+      "path": "/v1/requests/{token}/files/{uploadId}",
+      "operationId": "downloadExternalRequestThreadFile",
+      "summary": "Download an encrypted file attached anywhere in an external magic approval link thread (verified by capability token and optional passcode)",
+      "auth": "none",
+      "responses": {
+        "200": {
+          "description": "Raw uploaded file bytes (application/octet-stream)."
+        },
+        "403": {
+          "description": "Missing or wrong passcode.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "No request or file matches that link.",
+          "body": "ApiError"
+        },
+        "410": {
+          "description": "Request has expired, been withdrawn, or been forwarded.",
+          "body": "ApiError"
+        },
+        "429": {
+          "description": "Too many requests or passcode attempts.",
+          "body": "ApiError"
+        },
+        "503": {
+          "description": "File storage is not configured on this server.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "post",
+      "path": "/v1/requests/{id}/messages",
+      "operationId": "postExternalRequestMessage",
+      "summary": "Post a follow-up message or file update from the owning sender or agent into an active external request thread",
+      "auth": "sessionOrHost",
+      "request": "ExternalRequestSenderMessage",
+      "responses": {
+        "201": {
+          "description": "Sender thread message or file revision recorded.",
+          "body": "ExternalRequestSenderMessageResult"
+        },
+        "400": {
+          "description": "Invalid sender message payload or plaintext field on an E2EE request.",
+          "body": "ApiError"
+        },
+        "403": {
+          "description": "Not authorized for the referenced page.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "No owned request has that id.",
+          "body": "ApiError"
+        },
+        "409": {
+          "description": "Duplicate entry/upload id.",
+          "body": "ApiError"
+        },
+        "410": {
+          "description": "Request thread has expired or been withdrawn.",
+          "body": "ApiError"
+        },
+        "413": {
+          "description": "Uploaded file exceeds the request's size cap.",
+          "body": "ApiError"
+        }
+      }
+    },
+    {
+      "method": "patch",
+      "path": "/v1/requests/{id}/status",
+      "operationId": "updateExternalRequestStatus",
+      "summary": "Update live agent status (working/idle) or attached page revision on an active external request thread",
+      "auth": "sessionOrHost",
+      "request": "ExternalRequestAgentStatusUpdate",
+      "responses": {
+        "200": {
+          "description": "Agent status updated.",
+          "body": "ExternalRequestAgentStatusResult"
+        },
+        "400": {
+          "description": "Invalid status update payload.",
+          "body": "ApiError"
+        },
+        "404": {
+          "description": "No owned request has that id.",
+          "body": "ApiError"
+        },
+        "410": {
+          "description": "Request thread has expired or been withdrawn.",
+          "body": "ApiError"
+        }
+      }
     }
   ]
 }

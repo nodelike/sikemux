@@ -114,12 +114,25 @@ export function pageIdFromPath(path: string): string | null {
   return /^\/p\/([^/]+)\/?$/.exec(pathname)?.[1] ?? null;
 }
 
+/** Extracts `<token>` from a `/r/<token>` external-request path (ignoring query and hash). */
+export function requestTokenFromPath(path: string): string | null {
+  const pathname = stripUrlFragment(path).split("?", 1)[0] ?? "";
+  return /^\/r\/([^/]+)\/?$/.exec(pathname)?.[1] ?? null;
+}
+
+function fragmentStashIdFromPath(path: string): string | null {
+  const pageId = pageIdFromPath(path);
+  if (pageId) return pageId;
+  const requestToken = requestTokenFromPath(path);
+  return requestToken ? `r:${requestToken}` : null;
+}
+
 export function pageKeyStorageKey(pageId: string): string {
   return `${PAGE_KEY_PREFIX}${pageId}`;
 }
 
 /**
- * Stashes a `/p/<id>` URL's `#fragment` in tab-local `sessionStorage` under `sikemux.pageKey.<id>`
+ * Stashes a `/p/<id>` or `/r/<token>` URL's `#fragment` in tab-local `sessionStorage`
  * so E2EE decryption keys never leave the browser in OIDC/SSO redirects.
  */
 export function stashPageKey(
@@ -128,12 +141,12 @@ export function stashPageKey(
   storage: StorageLike | null = defaultSessionStorage(),
   now = Date.now(),
 ): boolean {
-  const pageId = pageIdFromPath(path);
+  const stashId = fragmentStashIdFromPath(path);
   const fragment = hash.startsWith("#") ? hash.slice(1) : hash;
-  if (!pageId || !fragment || !storage) return false;
+  if (!stashId || !fragment || !storage) return false;
   try {
     storage.setItem(
-      pageKeyStorageKey(pageId),
+      pageKeyStorageKey(stashId),
       JSON.stringify({ key: fragment, expiresAt: now + PAGE_KEY_TTL_MS }),
     );
     return true;
@@ -181,25 +194,25 @@ export function takePageKey(
   return raw.replace(/^#/, "") || null;
 }
 
-/** Reattaches a stashed `/p/<id>` fragment onto a hash-free relative return target. */
+/** Reattaches a stashed `/p/<id>` or `/r/<token>` fragment onto a hash-free relative return target. */
 export function restorePageKeyInTarget(
   target: string,
   storage: StorageLike | null = defaultSessionStorage(),
   now = Date.now(),
 ): string {
-  const pageId = pageIdFromPath(target);
-  if (!pageId) return target;
+  const stashId = fragmentStashIdFromPath(target);
+  if (!stashId) return target;
   if (target.includes("#")) {
-    // Active target already carries a fragment; clear any stale stashed entry for this page.
-    void takePageKey(pageId, storage, now);
+    // Active target already carries a fragment; clear any stale stashed entry for this link.
+    void takePageKey(stashId, storage, now);
     return target;
   }
-  const fragment = takePageKey(pageId, storage, now);
+  const fragment = takePageKey(stashId, storage, now);
   return fragment ? `${target}#${fragment}` : target;
 }
 
 /**
- * Restores any stashed `/p/<id>` fragment into the browser URL via `history.replaceState`
+ * Restores any stashed `/p/<id>` or `/r/<token>` fragment into the browser URL via `history.replaceState`
  * (clearing `sessionStorage` immediately) and returns the resulting full href.
  */
 export function restoreStashedPageKeyHref(
@@ -208,13 +221,13 @@ export function restoreStashedPageKeyHref(
   storage: StorageLike | null = defaultSessionStorage(),
   now = Date.now(),
 ): string {
-  const pageId = pageIdFromPath(loc.pathname);
-  if (!pageId) return loc.href;
+  const stashId = fragmentStashIdFromPath(loc.pathname);
+  if (!stashId) return loc.href;
   if (loc.hash.length > 1) {
-    void takePageKey(pageId, storage, now);
+    void takePageKey(stashId, storage, now);
     return loc.href;
   }
-  const fragment = takePageKey(pageId, storage, now);
+  const fragment = takePageKey(stashId, storage, now);
   if (!fragment) return loc.href;
   hist.replaceState(null, "", `${loc.pathname}${loc.search}#${fragment}`);
   const restored = new URL(loc.href);

@@ -18,7 +18,10 @@ import type {
   FollowedChannel,
   DeviceRole,
   ExternalRequestAction,
+  ExternalRequestAgentState,
+  ExternalRequestAuthorRole,
   ExternalRequestDelegationHop,
+  ExternalRequestEntryAction,
   ExternalRequestPolicy,
   ExternalRequestStatus,
   HookHeader,
@@ -1094,9 +1097,15 @@ export interface Tables {
     scope_id: string | null;
     hook_id: string | null;
     page_id: string | null;
+    e2ee: ColumnType<boolean, boolean | undefined, boolean>;
     title: string;
     summary: string | null;
     question: string | null;
+    preview_sealed: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
     payload_sealed: string | null;
     sender_label: string | null;
     recipient_label: string | null;
@@ -1145,6 +1154,36 @@ export interface Tables {
       ExternalRequestStatus | undefined,
       ExternalRequestStatus
     >;
+    agent_status: ColumnType<
+      ExternalRequestAgentState,
+      ExternalRequestAgentState | undefined,
+      ExternalRequestAgentState
+    >;
+    agent_status_label: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    agent_status_sealed: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    agent_status_updated_at: ColumnType<
+      Date | null,
+      Date | null | undefined,
+      Date | null
+    >;
+    page_revision: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    page_updated_at: ColumnType<
+      Date | null,
+      Date | null | undefined,
+      Date | null
+    >;
     views: ColumnType<number, number | undefined, number>;
     expires_at: Date;
     responded_at: ColumnType<Date | null, Date | null | undefined, Date | null>;
@@ -1156,9 +1195,30 @@ export interface Tables {
     id: string;
     request_id: string;
     root_request_id: string;
-    action: ExternalRequestAction;
+    action: ExternalRequestEntryAction;
+    author_role: ColumnType<
+      ExternalRequestAuthorRole,
+      ExternalRequestAuthorRole | undefined,
+      ExternalRequestAuthorRole
+    >;
+    is_agent: ColumnType<boolean, boolean | undefined, boolean>;
     actor_name: string | null;
     comment: string | null;
+    payload_sealed: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    page_id: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
+    page_revision: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
     metadata: ColumnType<Record<string, unknown>, string | undefined, string>;
     created_at: CreatedAt;
   };
@@ -1167,10 +1227,21 @@ export interface Tables {
     request_id: string;
     root_request_id: string;
     response_id: string | null;
+    author_role: ColumnType<
+      ExternalRequestAuthorRole,
+      ExternalRequestAuthorRole | undefined,
+      ExternalRequestAuthorRole
+    >;
     filename: string;
     content_type: string;
     size: number;
     sha256: string;
+    encrypted: ColumnType<boolean, boolean | undefined, boolean>;
+    meta_sealed: ColumnType<
+      string | null,
+      string | null | undefined,
+      string | null
+    >;
     stored_as: string | null;
     created_at: CreatedAt;
   };

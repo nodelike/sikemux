@@ -1409,6 +1409,14 @@ Table external_requests {
   revoked_at timestamptz
   created_at timestamptz [not null, default: `now()`]
   updated_at timestamptz [not null, default: `now()`]
+  e2ee boolean [not null, default: `false`]
+  preview_sealed text
+  agent_status text [not null, default: 'idle', note: 'agent_status = ANY (ARRAY[\'idle\', \'working\'])']
+  agent_status_label text
+  agent_status_sealed text
+  agent_status_updated_at timestamptz
+  page_revision text
+  page_updated_at timestamptz
 
   indexes {
     expires_at [name: 'external_requests_expires']
@@ -1421,11 +1429,16 @@ Table external_request_responses {
   id text [pk]
   request_id text [not null]
   root_request_id text [not null]
-  action text [not null, note: 'action = ANY (ARRAY[\'approve\', \'request_changes\', \'upload\', \'forward\'])']
+  action text [not null, note: 'action = ANY (ARRAY[\'approve\', \'request_changes\', \'upload\', \'forward\', \'reply\', \'revise\'])']
   actor_name text
   comment text
   metadata jsonb [not null, default: '{}']
   created_at timestamptz [not null, default: `now()`]
+  author_role text [not null, default: 'recipient', note: 'author_role = ANY (ARRAY[\'recipient\', \'sender\'])']
+  is_agent boolean [not null, default: `false`]
+  payload_sealed text
+  page_id text
+  page_revision text
 
   indexes {
     (request_id, created_at) [name: 'external_request_responses_request']
@@ -1444,6 +1457,9 @@ Table external_request_uploads {
   sha256 text [not null]
   stored_as text
   created_at timestamptz [not null, default: `now()`]
+  author_role text [not null, default: 'recipient', note: 'author_role = ANY (ARRAY[\'recipient\', \'sender\'])']
+  encrypted boolean [not null, default: `false`]
+  meta_sealed text
 
   indexes {
     (request_id, created_at) [name: 'external_request_uploads_request']
@@ -1594,6 +1610,7 @@ Ref: external_requests.host_key > devices.key [delete: set null]
 Ref: external_requests.page_id > pages.id [delete: set null]
 Ref: external_requests.parent_request_id > external_requests.id [delete: set null]
 Ref: external_requests.user_id > users.id [delete: cascade]
+Ref: external_request_responses.page_id > pages.id [delete: set null]
 Ref: external_request_responses.request_id > external_requests.id [delete: cascade]
 Ref: external_request_uploads.request_id > external_requests.id [delete: cascade]
 Ref: external_request_uploads.response_id > external_request_responses.id [delete: set null]

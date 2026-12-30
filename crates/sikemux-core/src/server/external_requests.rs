@@ -1,17 +1,26 @@
 //! External Magic Approval Links (`/r/<token>`) core tooling, approval gate,
 //! active external Work wait tracking, and tainted external callback handling.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine;
 use reqwest::Method;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use sikemux_accounts::protocol::{
-    ExternalRequestAction, ExternalRequestCreate, ExternalRequestCreated, ExternalRequestPolicy,
-    ExternalRequestRevoke, ExternalRequestRevokeResult,
+    ExternalRequestAction, ExternalRequestAgentState, ExternalRequestAgentStatusResult,
+    ExternalRequestAgentStatusUpdate, ExternalRequestAuthorRole, ExternalRequestCreate,
+    ExternalRequestCreated, ExternalRequestPolicy, ExternalRequestRevoke,
+    ExternalRequestRevokeResult, ExternalRequestSenderMessage, ExternalRequestSenderMessageKind,
+    ExternalRequestSenderMessageResult, ExternalRequestState, ExternalRequestUploadInput,
 };
 use sikemux_board::server::board::work as board_work;
 use sikemux_calls::harness::SharePageParams;
+use sikemux_crypto::{open_bound, open_bytes, random_key, seal_bound, seal_bytes, Key, KEY_LEN};
 use sikemux_process::clock::epoch_ms;
 use sikemux_view::work::ExternalBlocker;
 
@@ -19,7 +28,7 @@ use crate::cli::protocol::HarnessRequest;
 use crate::server::parts::Parts;
 use crate::server::workspace_state::WorkspaceParts;
 
-use super::account::api::as_host;
+use super::account::api::{as_host, host_request};
 use super::mail::sanitize::wrap_untrusted_external_request;
 use super::triggers::HookDelivery;
 use super::Core;
@@ -36,7 +45,138 @@ const DEFAULT_TTL_SECONDS: i64 = 7 * 24 * 60 * 60;
 const MIN_UPLOAD_BYTES: i64 = 1024;
 const MAX_UPLOAD_BYTES: i64 = 10 * 1024 * 1024;
 const MAX_UPLOADS: i64 = 20;
+const MAX_ATOMIC_UPLOADS: usize = 5;
 const MAX_FORWARD_DEPTH: i64 = 5;
+const REQUEST_AAD_PREFIX: &str = "sikemux-request|v1";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SealedRequestPreview {
+    title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sender_label: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SealedRequestOpening {
+    title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    question: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sender_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recipient_label: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SealedRequestEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    actor_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    forwarded_to_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_update_label: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SealedRequestUploadMeta {
+    filename: String,
+    content_type: String,
+    size: u64,
+    sha256: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SealedRequestAgentStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    actor_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+}
+
+fn preview_aad(root_request_id: &str) -> String {
+    format!("{REQUEST_AAD_PREFIX}|{root_request_id}|preview")
+}
+
+fn opening_aad(root_request_id: &str) -> String {
+    format!("{REQUEST_AAD_PREFIX}|{root_request_id}|opening")
+}
+
+fn entry_aad(root_request_id: &str, entry_id: &str, role: &str) -> String {
+    format!("{REQUEST_AAD_PREFIX}|{root_request_id}|entry|{entry_id}|{role}")
+}
+
+fn upload_meta_aad(root_request_id: &str, upload_id: &str, role: &str) -> String {
+    format!("{REQUEST_AAD_PREFIX}|{root_request_id}|upload-meta|{upload_id}|{role}")
+}
+
+fn upload_bytes_aad(root_request_id: &str, upload_id: &str, role: &str) -> String {
+    format!("{REQUEST_AAD_PREFIX}|{root_request_id}|upload|{upload_id}|{role}")
+}
+
+fn status_aad(root_request_id: &str) -> String {
+    format!("{REQUEST_AAD_PREFIX}|{root_request_id}|status|sender")
+}
+
+fn random_request_id() -> Result<String, String> {
+    let bytes = random_key().ok_or("failed to generate random request id")?;
+    Ok(URL_SAFE_NO_PAD.encode(&bytes[..16]))
+}
+
+fn random_link_key() -> Result<String, String> {
+    let bytes = random_key().ok_or("failed to generate random link key")?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn decode_link_key(raw: &str) -> Option<Key> {
+    let decoded = URL_SAFE_NO_PAD.decode(raw.trim()).ok()?;
+    if decoded.len() != KEY_LEN {
+        return None;
+    }
+    let mut key = [0u8; KEY_LEN];
+    key.copy_from_slice(&decoded);
+    Some(key)
+}
+
+fn seal_json<T: Serialize>(key: &Key, aad: &str, value: &T) -> Result<String, String> {
+    let bytes =
+        serde_json::to_vec(value).map_err(|e| format!("failed to serialize E2EE payload: {e}"))?;
+    seal_bound(key, aad, &bytes).ok_or_else(|| "failed to seal E2EE payload".to_owned())
+}
+
+fn open_json<T: DeserializeOwned>(key: &Key, aad: &str, sealed: &str) -> Option<T> {
+    let plain = open_bound(key, aad, sealed)?;
+    sikemux_base::json::from_slice(&plain).ok()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn role_str(role: Option<ExternalRequestAuthorRole>) -> &'static str {
+    match role {
+        Some(ExternalRequestAuthorRole::Sender) => "sender",
+        _ => "recipient",
+    }
+}
 
 /// Persisted state on a `Trigger` tracking an active external magic approval link wait.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +190,10 @@ pub(crate) struct ExternalRequestWatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_label: Option<String>,
     pub url: String,
+    /// Client-side `#key` (base64url 32-byte AES-256-GCM key). Stored locally on the host so
+    /// Core can decrypt recipient replies/files and encrypt sender follow-ups; never sent to server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -108,17 +252,25 @@ struct CallbackPayload {
     action: Option<String>,
     request_id: Option<String>,
     root_request_id: Option<String>,
+    response_id: Option<String>,
+    author_role: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    e2ee: bool,
     status: Option<String>,
     title: Option<String>,
     actor_name: Option<String>,
     from_label: Option<String>,
     comment: Option<String>,
     note: Option<String>,
+    payload_sealed: Option<String>,
     forwarded_to_label: Option<String>,
     child_request_id: Option<String>,
     #[serde(default)]
     delegation_chain: Vec<CallbackDelegationHop>,
     upload: Option<CallbackUpload>,
+    #[serde(default)]
+    uploads: Vec<CallbackUpload>,
     responded_at: Option<String>,
     forwarded_at: Option<String>,
     occurred_at: Option<String>,
@@ -129,19 +281,25 @@ struct CallbackPayload {
 struct CallbackDelegationHop {
     #[allow(dead_code)]
     request_id: Option<String>,
+    response_id: Option<String>,
     from_label: Option<String>,
     to_label: Option<String>,
     note: Option<String>,
+    payload_sealed: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CallbackUpload {
     id: String,
+    author_role: Option<String>,
     filename: String,
     content_type: String,
     size: i64,
     sha256: String,
+    #[serde(default)]
+    encrypted: bool,
+    meta_sealed: Option<String>,
 }
 
 /// Outcome of processing an inbound external magic link webhook callback.
@@ -152,12 +310,15 @@ pub(crate) struct CallbackOutcome {
     pub updated_watch: Option<ExternalRequestWatch>,
 }
 
-/// Dispatches `request.create`, `request.list`, and `request.revoke`.
+/// Dispatches `request.create`, `request.list`, `request.revoke`, `request.reply`, `request.status`, and `request.read`.
 pub(crate) async fn handle(core: &Arc<Core>, request: HarnessRequest) -> Result<Value, String> {
     match request.method.as_str() {
         "request.create" => tool_create(core, &request).await,
         "request.list" => tool_list(core, &request),
         "request.revoke" => tool_revoke(core, &request).await,
+        "request.reply" => tool_reply(core, &request).await,
+        "request.status" => tool_status(core, &request).await,
+        "request.read" => tool_read(core, &request).await,
         other => Err(format!("unknown external request method `{other}`")),
     }
 }
@@ -226,6 +387,7 @@ async fn tool_create(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
     let recipient_label = optional_str(params, "recipientLabel", MAX_LABEL_CHARS)?;
     let page_id = optional_page_id(params)?;
     let page_key = optional_str(params, "pageKey", 128)?;
+    let page_revision = optional_str(params, "pageRevision", 64)?;
 
     if let Some(ref pid) = page_id {
         if crate::pages::is_page_id(pid) && page_key.is_some() {
@@ -233,6 +395,11 @@ async fn tool_create(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
                 "pageKey is only for an already-shared 22-char pageId; local 32-char artifacts generate their own E2EE key when shared"
                     .to_owned(),
             );
+        }
+    }
+    if let Some(ref key) = page_key {
+        if decode_link_key(key).is_none() {
+            return Err("pageKey must be a 43-character unpadded base64url 32-byte key".to_owned());
         }
     }
 
@@ -305,6 +472,9 @@ async fn tool_create(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
     }
     if let Some(v) = page_key {
         normalized.insert("pageKey".into(), json!(v));
+    }
+    if let Some(v) = page_revision {
+        normalized.insert("pageRevision".into(), json!(v));
     }
     if let Some(actions) = allowed_actions {
         normalized.insert("allowedActions".into(), json!(actions));
@@ -388,8 +558,9 @@ pub(crate) async fn execute_approved_create(
     .await?;
 
     // 1. If a local 32-char artifact pageId was provided, share it via Sikemux's E2EE page share
-    //    infrastructure so the external /r/<token>#<pageKey> link reuses /p/<shareId>#<key>.
-    let (shared_page_id, page_key_fragment) = match page_id_input {
+    //    infrastructure so the external /r/<token>#<key> link reuses /p/<shareId>#<key>.
+    //    Every link created by Core — including text-only links — carries a 32-byte #key fragment.
+    let (shared_page_id, link_key_str) = match page_id_input {
         Some(ref pid) if crate::pages::is_page_id(pid) => {
             let shared = super::harness::pages::share_page(
                 core,
@@ -409,13 +580,54 @@ pub(crate) async fn execute_approved_create(
             .map_err(|error| format!("could not share attached artifact {pid}: {error}"))?;
             let (share_id, fragment) = parse_shared_page_url(&shared.url)
                 .ok_or_else(|| format!("unexpected shared page url returned for {pid}"))?;
-            (Some(share_id), fragment)
+            let key = fragment
+                .filter(|k| decode_link_key(k).is_some())
+                .ok_or_else(|| format!("shared artifact {pid} did not return a valid #key"))?;
+            (Some(share_id), key)
         }
-        Some(pid) => (Some(pid), explicit_page_key),
-        None => (None, None),
+        Some(pid) => {
+            let key = match explicit_page_key {
+                Some(k) => {
+                    if decode_link_key(&k).is_none() {
+                        return Err(
+                            "pageKey must be a 43-character unpadded base64url 32-byte key"
+                                .to_owned(),
+                        );
+                    }
+                    k
+                }
+                None => random_link_key()?,
+            };
+            (Some(pid), key)
+        }
+        None => (None, random_link_key()?),
     };
 
-    // 2. Register a host webhook so approve/request_changes/upload/forward wake this host in real time.
+    let link_key = decode_link_key(&link_key_str)
+        .ok_or_else(|| "internal error: invalid generated #key".to_owned())?;
+    let request_id = random_request_id()?;
+    let preview_sealed = seal_json(
+        &link_key,
+        &preview_aad(&request_id),
+        &SealedRequestPreview {
+            title: title.clone(),
+            sender_label: sender_label.clone(),
+        },
+    )?;
+    let payload_sealed = seal_json(
+        &link_key,
+        &opening_aad(&request_id),
+        &SealedRequestOpening {
+            title: title.clone(),
+            summary,
+            question,
+            sender_label: sender_label.clone(),
+            recipient_label: recipient_label.clone(),
+        },
+    )?;
+    let page_revision = optional_str(arguments, "pageRevision", 64)?;
+
+    // 2. Register a host webhook so approve/request_changes/reply/upload/forward wake this host in real time.
     let hook = super::hooks::register_hook(core)
         .await
         .map_err(|error| format!("could not register callback webhook: {error}"))?;
@@ -428,6 +640,7 @@ pub(crate) async fn execute_approved_create(
                 "request_changes" => ExternalRequestAction::RequestChanges,
                 "upload" => ExternalRequestAction::Upload,
                 "forward" => ExternalRequestAction::Forward,
+                "reply" => ExternalRequestAction::Reply,
                 _ => ExternalRequestAction::Unknown,
             })
             .collect::<Vec<_>>()
@@ -439,13 +652,18 @@ pub(crate) async fn execute_approved_create(
     };
 
     let body = ExternalRequestCreate {
-        title: title.clone(),
-        summary,
-        question,
-        payload_sealed: None,
+        id: Some(request_id.clone()),
+        e2ee: Some(true),
+        title: None,
+        summary: None,
+        question: None,
+        preview_sealed: Some(preview_sealed),
+        payload_sealed: Some(payload_sealed),
         page_id: shared_page_id.clone(),
-        sender_label: sender_label.clone(),
-        recipient_label: recipient_label.clone(),
+        page_revision,
+        sender_label: None,
+        recipient_label: None,
+        uploads: None,
         allowed_actions,
         response_policy: Some(response_policy),
         ttl_seconds: arguments.get("ttlSeconds").and_then(Value::as_i64),
@@ -472,18 +690,16 @@ pub(crate) async fn execute_approved_create(
         }
     };
 
-    let final_url = match page_key_fragment {
-        Some(ref key) if !key.is_empty() => format!("{}#{key}", created.url),
-        _ => created.url.clone(),
-    };
+    let final_url = format!("{}#{link_key_str}", created.url);
 
     let watch = ExternalRequestWatch {
         request_id: created.id.clone(),
         root_request_id: created.id.clone(),
-        title: created.title.clone(),
+        title: title.clone(),
         recipient_label,
         sender_label,
         url: final_url.clone(),
+        link_key: Some(link_key_str),
         page_id: created.page_id.clone(),
         work_id,
         work_project: work_id.map(|_| project.clone()),
@@ -533,16 +749,19 @@ pub(crate) async fn execute_approved_create(
     Ok(json!({
         "id": created.id,
         "url": final_url,
+        "e2ee": true,
         "triggerId": trigger_id,
         "status": "pending",
-        "title": created.title,
+        "title": title,
         "responsePolicy": created.response_policy,
         "allowedActions": created.allowed_actions,
         "passcodeRequired": created.passcode_required,
         "pageId": created.page_id,
+        "pageRevision": created.page_revision,
         "work": work_id,
         "expiresAt": created.expires_at,
-        "note": "External magic approval link is active and tracked as an external wait. Share the URL with the external recipient (passcode separately if set). When they approve, request changes, upload a file, or forward it, Sikemux will wake you with a tainted untrusted_external callback.",
+        "createdAt": created.created_at,
+        "note": "External magic approval link is active, end-to-end encrypted with #key, and tracked as an external wait. Share the full URL (including #key) with the external recipient (passcode separately if set). When they reply, approve, request changes, upload files, or forward it, Sikemux will decrypt locally and wake you with a tainted untrusted_external callback.",
     }))
 }
 
@@ -646,6 +865,756 @@ async fn tool_revoke(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
     }))
 }
 
+fn find_watch(
+    core: &Core,
+    agent_id: &str,
+    project: &str,
+    params: &Value,
+) -> Result<Option<(u64, ExternalRequestWatch)>, String> {
+    let id_param = optional_str(params, "id", 128)?;
+    let trigger_param = params.get("triggerId").and_then(Value::as_u64);
+    if id_param.is_none() && trigger_param.is_none() {
+        return Err("Pass either `id` (request id) or `triggerId`".to_owned());
+    }
+    Ok(
+        super::triggers::list_external_requests(core, agent_id, project)
+            .into_iter()
+            .find(|(tid, watch)| {
+                trigger_param == Some(*tid)
+                    || id_param
+                        .as_deref()
+                        .is_some_and(|id| watch.request_id == id || watch.root_request_id == id)
+            }),
+    )
+}
+
+fn resolve_workspace_file(project: &str, raw_path: &str) -> Result<PathBuf, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("file path must not be empty".to_owned());
+    }
+    let project_root = sikemux_process::files::real_path(Path::new(project))
+        .map_err(|e| format!("could not resolve project path: {e}"))?;
+    let candidate = if Path::new(trimmed).is_absolute() {
+        PathBuf::from(trimmed)
+    } else {
+        project_root.join(trimmed)
+    };
+    let canonical = sikemux_process::files::real_path(&candidate)
+        .map_err(|e| format!("could not access file `{trimmed}`: {e}"))?;
+    if !canonical.starts_with(&project_root) {
+        return Err(format!("file `{trimmed}` is outside the project workspace"));
+    }
+    let meta = std::fs::metadata(&canonical)
+        .map_err(|e| format!("could not stat file `{trimmed}`: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("`{trimmed}` is not a regular file"));
+    }
+    if meta.len() == 0 {
+        return Err(format!("file `{trimmed}` is empty"));
+    }
+    if meta.len() > MAX_UPLOAD_BYTES as u64 {
+        return Err(format!(
+            "file `{trimmed}` exceeds the {} byte upload limit",
+            MAX_UPLOAD_BYTES
+        ));
+    }
+    Ok(canonical)
+}
+
+fn guess_content_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("pdf") => "application/pdf",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("md" | "markdown") => "text/markdown",
+        Some("txt" | "log") => "text/plain",
+        Some("csv") => "text/csv",
+        Some("json") => "application/json",
+        Some("html" | "htm") => "text/html",
+        Some("docx") => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        Some("zip") => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn tool_reply(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
+    let agent_id = crate::server::caller::agent_of(request, "external_request_reply")?;
+    let project = crate::server::caller::project_of(core, request);
+
+    core.space()
+        .taint()
+        .check_egress(&agent_id, "external_request_reply")?;
+
+    let params = &request.params;
+    let matched = find_watch(core, &agent_id, &project, params)?;
+    let (request_id, root_request_id, link_key_opt, existing_page_id) = match matched {
+        Some((_, watch)) => (
+            watch.request_id,
+            watch.root_request_id,
+            watch.link_key,
+            watch.page_id,
+        ),
+        None => {
+            let id = required_str(params, "id", 128)?;
+            if !is_valid_request_id_or_token(&id) {
+                return Err("id must be 22-128 URL-safe characters ([A-Za-z0-9_-])".to_owned());
+            }
+            (id.clone(), id, None, None)
+        }
+    };
+
+    let kind_str = optional_str(params, "kind", 32)?.unwrap_or_else(|| "reply".to_owned());
+    let kind = match kind_str.as_str() {
+        "reply" => ExternalRequestSenderMessageKind::Reply,
+        "revise" => ExternalRequestSenderMessageKind::Revise,
+        other => {
+            return Err(format!(
+                "unsupported kind `{other}`; expected reply or revise"
+            ))
+        }
+    };
+    let text = optional_str(params, "text", 8192)?.or(optional_str(params, "comment", 8192)?);
+    let actor_name = optional_str(params, "actorName", MAX_LABEL_CHARS)?;
+    let is_agent = params
+        .get("isAgent")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let file_update_label = optional_str(params, "fileUpdateLabel", 240)?;
+    let page_id_input = optional_page_id(params)?;
+    let page_revision = optional_str(params, "pageRevision", 64)?;
+    let agent_status_str = optional_str(params, "agentStatus", 32)?;
+    let status_label = optional_str(params, "statusLabel", 240)?;
+
+    let mut egress_texts: Vec<&str> = Vec::new();
+    if let Some(ref v) = text {
+        egress_texts.push(v);
+    }
+    if let Some(ref v) = actor_name {
+        egress_texts.push(v);
+    }
+    if let Some(ref v) = file_update_label {
+        egress_texts.push(v);
+    }
+    if let Some(ref v) = status_label {
+        egress_texts.push(v);
+    }
+    if !egress_texts.is_empty() {
+        crate::server::space::summary_egress::check_tainted_external_egress(
+            core,
+            &agent_id,
+            &project,
+            "request.reply",
+            &egress_texts,
+        )?;
+    }
+    if let Some(ref pid) = page_id_input {
+        if crate::pages::is_page_id(pid) {
+            super::harness::pages::enforce_page_share_summary_egress_for_caller(
+                core,
+                Some(&agent_id),
+                &project,
+                pid,
+            )
+            .await?;
+        }
+    }
+
+    let file_paths: Vec<String> = match params.get("files") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => {
+            if items.len() > MAX_ATOMIC_UPLOADS {
+                return Err(format!(
+                    "At most {MAX_ATOMIC_UPLOADS} files may be attached per message"
+                ));
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let path = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("files entries must be non-empty file path strings")?;
+                out.push(path.to_owned());
+            }
+            out
+        }
+        Some(_) => return Err("files must be an array of file path strings".to_owned()),
+    };
+
+    if text.is_none()
+        && file_update_label.is_none()
+        && file_paths.is_empty()
+        && page_id_input.is_none()
+        && page_revision.is_none()
+    {
+        return Err(
+            "Provide at least one of text, fileUpdateLabel, files, pageId, or pageRevision"
+                .to_owned(),
+        );
+    }
+
+    let link_key = match link_key_opt.as_deref() {
+        Some(raw) => Some(
+            decode_link_key(raw).ok_or_else(|| "stored watch link_key is malformed".to_owned())?,
+        ),
+        None => None,
+    };
+
+    let shared_page_id = match page_id_input {
+        Some(ref pid) if crate::pages::is_page_id(pid) => {
+            let shared = super::harness::pages::share_page(
+                core,
+                SharePageParams {
+                    id: pid.clone(),
+                    lifetime_ms: 0,
+                    anyone: true,
+                    told: true,
+                    theme: String::new(),
+                    share_id: existing_page_id.clone(),
+                    access_level: Some("public".to_owned()),
+                    org_id: None,
+                    project_id: None,
+                },
+            )
+            .await
+            .map_err(|error| format!("could not share revised artifact {pid}: {error}"))?;
+            let (share_id, fragment) = parse_shared_page_url(&shared.url)
+                .ok_or_else(|| format!("unexpected shared page url returned for {pid}"))?;
+            if let Some(ref expected_key) = link_key_opt {
+                if fragment.as_deref() != Some(expected_key.as_str()) {
+                    return Err(
+                        "Cannot attach a newly generated artifact #key to an existing E2EE request that has no matching page share; pass files instead or revise the original attached artifact"
+                            .to_owned(),
+                    );
+                }
+            }
+            Some(share_id)
+        }
+        Some(pid) => Some(pid),
+        None => None,
+    };
+
+    let entry_id = random_request_id()?;
+    let mut upload_inputs = Vec::with_capacity(file_paths.len());
+    for raw_path in &file_paths {
+        let resolved = resolve_workspace_file(&project, raw_path)?;
+        let plain_bytes = std::fs::read(&resolved)
+            .map_err(|e| format!("could not read file `{raw_path}`: {e}"))?;
+        let filename = resolved
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("attachment")
+            .to_owned();
+        let content_type = guess_content_type(&resolved).to_owned();
+        let upload_id = random_request_id()?;
+
+        if let Some(ref key) = link_key {
+            let plain_sha = sha256_hex(&plain_bytes);
+            let meta_sealed = seal_json(
+                key,
+                &upload_meta_aad(&root_request_id, &upload_id, "sender"),
+                &SealedRequestUploadMeta {
+                    filename,
+                    content_type,
+                    size: plain_bytes.len() as u64,
+                    sha256: plain_sha,
+                },
+            )?;
+            let cipher_bytes = seal_bytes(
+                key,
+                &upload_bytes_aad(&root_request_id, &upload_id, "sender"),
+                &plain_bytes,
+            )
+            .ok_or_else(|| "failed to encrypt attachment bytes".to_owned())?;
+            let cipher_sha = sha256_hex(&cipher_bytes);
+            upload_inputs.push(ExternalRequestUploadInput {
+                id: Some(upload_id),
+                filename: None,
+                content_type: None,
+                content_base64: Some(BASE64_STANDARD.encode(&cipher_bytes)),
+                size: Some(cipher_bytes.len() as i64),
+                sha256: Some(cipher_sha),
+                encrypted: Some(true),
+                meta_sealed: Some(meta_sealed),
+            });
+        } else {
+            upload_inputs.push(ExternalRequestUploadInput {
+                id: Some(upload_id),
+                filename: Some(filename),
+                content_type: Some(content_type),
+                content_base64: Some(BASE64_STANDARD.encode(&plain_bytes)),
+                size: Some(plain_bytes.len() as i64),
+                sha256: Some(sha256_hex(&plain_bytes)),
+                encrypted: None,
+                meta_sealed: None,
+            });
+        }
+    }
+
+    let agent_status_update = match agent_status_str.as_deref() {
+        Some("idle") => Some(ExternalRequestAgentStatusState::Idle),
+        Some("working") => Some(ExternalRequestAgentStatusState::Working),
+        Some(other) => {
+            return Err(format!(
+                "unsupported agentStatus `{other}`; expected idle or working"
+            ));
+        }
+        None => None,
+    };
+
+    let (body_actor, body_comment, payload_sealed, status_update) = if let Some(ref key) = link_key
+    {
+        let sealed_entry = if actor_name.is_some() || text.is_some() || file_update_label.is_some()
+        {
+            Some(seal_json(
+                key,
+                &entry_aad(&root_request_id, &entry_id, "sender"),
+                &SealedRequestEntry {
+                    actor_name: actor_name.clone(),
+                    text: text.clone(),
+                    forwarded_to_label: None,
+                    note: None,
+                    file_update_label: file_update_label.clone(),
+                },
+            )?)
+        } else {
+            None
+        };
+        let status_payload = match agent_status_update {
+            Some(state) => {
+                let sealed_status = if status_label.is_some() || actor_name.is_some() {
+                    Some(seal_json(
+                        key,
+                        &status_aad(&root_request_id),
+                        &SealedRequestAgentStatus {
+                            actor_name: actor_name.clone(),
+                            label: status_label.clone(),
+                        },
+                    )?)
+                } else {
+                    None
+                };
+                Some(ExternalRequestAgentStatusUpdate {
+                    state: state.into(),
+                    label: None,
+                    payload_sealed: sealed_status,
+                    page_revision: None,
+                })
+            }
+            None => None,
+        };
+        (None, None, sealed_entry, status_payload)
+    } else {
+        let status_payload = agent_status_update.map(|state| ExternalRequestAgentStatusUpdate {
+            state: state.into(),
+            label: status_label.clone(),
+            payload_sealed: None,
+            page_revision: None,
+        });
+        (actor_name, text, None, status_payload)
+    };
+
+    let body = ExternalRequestSenderMessage {
+        id: Some(entry_id),
+        kind: Some(kind),
+        actor_name: body_actor,
+        is_agent: Some(is_agent),
+        comment: body_comment,
+        payload_sealed,
+        page_id: shared_page_id,
+        page_revision,
+        uploads: (!upload_inputs.is_empty()).then_some(upload_inputs),
+        agent_status: status_update,
+    };
+
+    let result: ExternalRequestSenderMessageResult = as_host(
+        core,
+        Method::POST,
+        &format!("/v1/requests/{request_id}/messages"),
+        Some(serde_json::to_value(body).map_err(|e| e.to_string())?),
+    )
+    .await
+    .map_err(|error| format!("could not post message on external request {request_id}: {error}"))?;
+
+    Ok(json!({
+        "requestId": result.request_id,
+        "rootRequestId": result.root_request_id,
+        "entryId": result.entry.id,
+        "action": result.entry.action,
+        "pageId": result.page_id,
+        "pageRevision": result.page_revision,
+        "uploadsCount": result.entry.uploads.as_ref().map_or(0, Vec::len),
+        "respondedAt": result.entry.responded_at,
+    }))
+}
+
+#[derive(Clone, Copy)]
+enum ExternalRequestAgentStatusState {
+    Idle,
+    Working,
+}
+
+impl From<ExternalRequestAgentStatusState> for ExternalRequestAgentState {
+    fn from(value: ExternalRequestAgentStatusState) -> Self {
+        match value {
+            ExternalRequestAgentStatusState::Idle => Self::Idle,
+            ExternalRequestAgentStatusState::Working => Self::Working,
+        }
+    }
+}
+
+async fn tool_status(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
+    let agent_id = crate::server::caller::agent_of(request, "external_request_status")?;
+    let project = crate::server::caller::project_of(core, request);
+
+    core.space()
+        .taint()
+        .check_egress(&agent_id, "external_request_status")?;
+
+    let params = &request.params;
+    let state_str = required_str(params, "state", 32)?;
+    let state = match state_str.as_str() {
+        "idle" => ExternalRequestAgentState::Idle,
+        "working" => ExternalRequestAgentState::Working,
+        other => {
+            return Err(format!(
+                "unsupported state `{other}`; expected idle or working"
+            ))
+        }
+    };
+    let label = optional_str(params, "label", 240)?;
+    let actor_name = optional_str(params, "actorName", MAX_LABEL_CHARS)?;
+    let page_revision = optional_str(params, "pageRevision", 64)?;
+
+    let matched = find_watch(core, &agent_id, &project, params)?;
+    let (request_id, root_request_id, link_key_opt) = match matched {
+        Some((_, watch)) => (watch.request_id, watch.root_request_id, watch.link_key),
+        None => {
+            let id = required_str(params, "id", 128)?;
+            if !is_valid_request_id_or_token(&id) {
+                return Err("id must be 22-128 URL-safe characters ([A-Za-z0-9_-])".to_owned());
+            }
+            (id.clone(), id, None)
+        }
+    };
+
+    let (plain_label, payload_sealed) = match link_key_opt.as_deref() {
+        Some(raw) => {
+            let key = decode_link_key(raw)
+                .ok_or_else(|| "stored watch link_key is malformed".to_owned())?;
+            let sealed = if label.is_some() || actor_name.is_some() {
+                Some(seal_json(
+                    &key,
+                    &status_aad(&root_request_id),
+                    &SealedRequestAgentStatus { actor_name, label },
+                )?)
+            } else {
+                None
+            };
+            (None, sealed)
+        }
+        None => (label, None),
+    };
+
+    let body = ExternalRequestAgentStatusUpdate {
+        state,
+        label: plain_label,
+        payload_sealed,
+        page_revision,
+    };
+
+    let result: ExternalRequestAgentStatusResult = as_host(
+        core,
+        Method::PATCH,
+        &format!("/v1/requests/{request_id}/status"),
+        Some(serde_json::to_value(body).map_err(|e| e.to_string())?),
+    )
+    .await
+    .map_err(|error| {
+        format!("could not update status on external request {request_id}: {error}")
+    })?;
+
+    Ok(json!({
+        "requestId": result.request_id,
+        "rootRequestId": result.root_request_id,
+        "state": result.agent_status.state,
+        "updatedAt": result.agent_status.updated_at,
+        "pageRevision": result.page_revision,
+        "pageUpdatedAt": result.page_updated_at,
+    }))
+}
+
+async fn tool_read(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
+    let agent_id = crate::server::caller::agent_of(request, "external_request_read")?;
+    let project = crate::server::caller::project_of(core, request);
+    let params = &request.params;
+
+    let matched = find_watch(core, &agent_id, &project, params)?;
+    let (request_id, link_key_opt) = match matched {
+        Some((_, watch)) => (watch.request_id, watch.link_key),
+        None => {
+            let id = required_str(params, "id", 128)?;
+            if !is_valid_request_id_or_token(&id) {
+                return Err("id must be 22-128 URL-safe characters ([A-Za-z0-9_-])".to_owned());
+            }
+            (id, None)
+        }
+    };
+    let link_key = link_key_opt.as_deref().and_then(decode_link_key);
+
+    let state: ExternalRequestState = as_host(
+        core,
+        Method::GET,
+        &format!("/v1/requests/{request_id}/state"),
+        None,
+    )
+    .await
+    .map_err(|error| format!("could not read external request {request_id}: {error}"))?;
+
+    let root_id = &state.root_request_id;
+    let opened_opening = state.payload_sealed.as_deref().and_then(|s| {
+        link_key
+            .as_ref()
+            .and_then(|k| open_json::<SealedRequestOpening>(k, &opening_aad(root_id), s))
+    });
+
+    let mut has_untrusted = false;
+    let mut decrypted_uploads = Vec::with_capacity(state.uploads.len());
+    for upload in &state.uploads {
+        let role = role_str(upload.author_role);
+        if role == "recipient" {
+            has_untrusted = true;
+        }
+        let meta = if upload.encrypted == Some(true) {
+            upload.meta_sealed.as_deref().and_then(|s| {
+                link_key.as_ref().and_then(|k| {
+                    open_json::<SealedRequestUploadMeta>(
+                        k,
+                        &upload_meta_aad(root_id, &upload.id, role),
+                        s,
+                    )
+                })
+            })
+        } else {
+            None
+        };
+        decrypted_uploads.push(json!({
+            "id": upload.id,
+            "responseId": upload.response_id,
+            "authorRole": role,
+            "filename": meta.as_ref().map_or(upload.filename.as_str(), |m| m.filename.as_str()),
+            "contentType": meta.as_ref().map_or(upload.content_type.as_str(), |m| m.content_type.as_str()),
+            "size": meta.as_ref().map_or(upload.size, |m| m.size as i64),
+            "sha256": meta.as_ref().map_or(upload.sha256.as_str(), |m| m.sha256.as_str()),
+            "encrypted": upload.encrypted == Some(true),
+            "decryptionError": upload.encrypted == Some(true) && meta.is_none(),
+            "uploadedAt": upload.uploaded_at,
+        }));
+    }
+
+    let mut decrypted_entries = Vec::with_capacity(state.responses.len());
+    for entry in &state.responses {
+        let role = role_str(entry.author_role);
+        if role == "recipient" {
+            has_untrusted = true;
+        }
+        let opened = entry.payload_sealed.as_deref().and_then(|s| {
+            link_key.as_ref().and_then(|k| {
+                open_json::<SealedRequestEntry>(k, &entry_aad(root_id, &entry.id, role), s)
+            })
+        });
+        let decrypt_err = entry.payload_sealed.is_some() && opened.is_none();
+        decrypted_entries.push(json!({
+            "id": entry.id,
+            "requestId": entry.request_id,
+            "action": entry.action,
+            "authorRole": role,
+            "isAgent": entry.is_agent == Some(true),
+            "actorName": opened.as_ref().and_then(|o| o.actor_name.as_deref()).or(entry.actor_name.as_deref()),
+            "text": opened.as_ref().and_then(|o| o.text.as_deref().or(o.note.as_deref())).or(entry.comment.as_deref()),
+            "forwardedToLabel": opened.as_ref().and_then(|o| o.forwarded_to_label.as_deref()).or(entry.forwarded_to_label.as_deref()),
+            "fileUpdateLabel": opened.as_ref().and_then(|o| o.file_update_label.as_deref()),
+            "pageId": entry.page_id,
+            "pageRevision": entry.page_revision,
+            "decryptionError": decrypt_err,
+            "respondedAt": entry.responded_at,
+        }));
+    }
+
+    let mut downloaded_file: Option<Value> = None;
+    if let Some(download_id) = optional_str(params, "downloadUploadId", 64)? {
+        if !is_valid_request_id_or_token(&download_id) {
+            return Err("downloadUploadId must be a valid 22-char upload id".to_owned());
+        }
+        let upload_info = state
+            .uploads
+            .iter()
+            .find(|u| u.id == download_id)
+            .ok_or_else(|| format!("upload {download_id} was not found in request {request_id}"))?;
+        let role = role_str(upload_info.author_role);
+        if role == "recipient" {
+            has_untrusted = true;
+        }
+        let res = host_request(
+            core,
+            Method::GET,
+            &format!("/v1/requests/{request_id}/uploads/{download_id}"),
+            None,
+        )
+        .await
+        .map_err(|e| format!("could not download upload {download_id}: {e}"))?;
+        let raw_bytes = res
+            .bytes()
+            .await
+            .map_err(|e| format!("download of upload {download_id} interrupted: {e}"))?;
+
+        let (plain_bytes, filename, content_type) = if upload_info.encrypted == Some(true) {
+            let key = link_key
+                .as_ref()
+                .ok_or("missing local #key to decrypt uploaded file")?;
+            let meta = upload_info
+                .meta_sealed
+                .as_deref()
+                .and_then(|s| {
+                    open_json::<SealedRequestUploadMeta>(
+                        key,
+                        &upload_meta_aad(root_id, &download_id, role),
+                        s,
+                    )
+                })
+                .ok_or("could not decrypt uploaded file metadata")?;
+            let decrypted = open_bytes(
+                key,
+                &upload_bytes_aad(root_id, &download_id, role),
+                &raw_bytes,
+            )
+            .ok_or("could not decrypt uploaded file bytes (bad key or tampered AAD)")?;
+            if sha256_hex(&decrypted) != meta.sha256 {
+                return Err("decrypted upload checksum did not match metadata".to_owned());
+            }
+            (decrypted, meta.filename, meta.content_type)
+        } else {
+            (
+                raw_bytes.to_vec(),
+                upload_info.filename.clone(),
+                upload_info.content_type.clone(),
+            )
+        };
+
+        let saved_path = if let Some(save_raw) = optional_str(params, "saveToPath", 1024)? {
+            let project_root = sikemux_process::files::real_path(Path::new(&project))
+                .map_err(|e| format!("could not resolve project path: {e}"))?;
+            let raw_path = Path::new(&save_raw);
+            if raw_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err("saveToPath must not contain `..` path components".to_owned());
+            }
+            let target = if raw_path.is_absolute() {
+                PathBuf::from(&save_raw)
+            } else {
+                project_root.join(&save_raw)
+            };
+            let parent = target
+                .parent()
+                .ok_or("saveToPath must include a parent directory")?;
+            let mut existing_ancestor = parent;
+            while !existing_ancestor.exists() {
+                existing_ancestor = existing_ancestor
+                    .parent()
+                    .ok_or("saveToPath must stay inside the project workspace")?;
+            }
+            let canonical_ancestor = sikemux_process::files::real_path(existing_ancestor)
+                .map_err(|e| format!("could not resolve saveToPath ancestor: {e}"))?;
+            if !canonical_ancestor.starts_with(&project_root) {
+                return Err("saveToPath must stay inside the project workspace".to_owned());
+            }
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("could not create parent directory: {e}"))?;
+            let canonical_parent = sikemux_process::files::real_path(parent)
+                .map_err(|e| format!("could not resolve saveToPath parent: {e}"))?;
+            if !canonical_parent.starts_with(&project_root) {
+                return Err("saveToPath must stay inside the project workspace".to_owned());
+            }
+            let file_name = target
+                .file_name()
+                .ok_or("saveToPath must include a filename")?;
+            let final_path = canonical_parent.join(file_name);
+            if let Ok(meta) = std::fs::symlink_metadata(&final_path) {
+                if meta.file_type().is_symlink() {
+                    return Err("saveToPath must not overwrite a symlink".to_owned());
+                }
+            }
+            std::fs::write(&final_path, &plain_bytes)
+                .map_err(|e| format!("could not write decrypted file: {e}"))?;
+            Some(final_path.to_string_lossy().into_owned())
+        } else {
+            None
+        };
+
+        let utf8_preview = if plain_bytes.len() <= 32 * 1024 {
+            std::str::from_utf8(&plain_bytes).ok().map(str::to_owned)
+        } else {
+            None
+        };
+
+        downloaded_file = Some(json!({
+            "uploadId": download_id,
+            "filename": filename,
+            "contentType": content_type,
+            "size": plain_bytes.len(),
+            "sha256": sha256_hex(&plain_bytes),
+            "savedToPath": saved_path,
+            "textPreview": utf8_preview,
+        }));
+    }
+
+    if has_untrusted {
+        core.space()
+            .taint()
+            .mark_untrusted(&agent_id, &format!("external_request:{request_id}"));
+    }
+
+    let thread_payload = json!({
+        "id": state.id,
+        "rootRequestId": state.root_request_id,
+        "e2ee": state.e2ee == Some(true),
+        "status": state.status,
+        "title": opened_opening.as_ref().map_or(state.title.as_str(), |o| o.title.as_str()),
+        "summary": opened_opening.as_ref().and_then(|o| o.summary.as_deref()),
+        "question": opened_opening.as_ref().and_then(|o| o.question.as_deref()),
+        "pageId": state.page_id,
+        "pageRevision": state.page_revision,
+        "pageUpdatedAt": state.page_updated_at,
+        "createdAt": state.created_at,
+        "expiresAt": state.expires_at,
+        "responses": decrypted_entries,
+        "uploads": decrypted_uploads,
+        "downloadedFile": downloaded_file,
+    });
+
+    if has_untrusted {
+        let serialized = serde_json::to_string_pretty(&thread_payload).unwrap_or_default();
+        Ok(json!({
+            "requestId": state.id,
+            "untrusted": true,
+            "wrappedThread": wrap_untrusted_external_request(&state.id, "read", &serialized),
+        }))
+    } else {
+        Ok(thread_payload)
+    }
+}
+
 /// Processes an inbound webhook delivery for an active external magic approval link trigger,
 /// producing a sanitized, nonce-delimited `<untrusted_external_request>` prompt and updating
 /// or clearing any linked Work card `external_blocker`.
@@ -680,6 +1649,46 @@ pub(crate) fn process_callback(
         .unwrap_or(&watch.request_id)
         .to_owned();
     let status = parsed.status.as_deref().unwrap_or(&watch.status).to_owned();
+    let link_key = watch.link_key.as_deref().and_then(decode_link_key);
+    let author_role = parsed.author_role.as_deref().unwrap_or("recipient");
+
+    let (decrypted_entry, entry_decrypt_failed) = match parsed.payload_sealed.as_deref() {
+        Some(sealed) => {
+            let opened = parsed.response_id.as_deref().and_then(|resp_id| {
+                link_key.as_ref().and_then(|key| {
+                    open_json::<SealedRequestEntry>(
+                        key,
+                        &entry_aad(&watch.root_request_id, resp_id, author_role),
+                        sealed,
+                    )
+                })
+            });
+            let failed = opened.is_none();
+            (opened, failed)
+        }
+        None => (None, false),
+    };
+
+    let actor = decrypted_entry
+        .as_ref()
+        .and_then(|e| e.actor_name.as_deref())
+        .or(parsed.actor_name.as_deref())
+        .or(parsed.from_label.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let comment = decrypted_entry
+        .as_ref()
+        .and_then(|e| e.text.as_deref().or(e.note.as_deref()))
+        .or(parsed.comment.as_deref())
+        .or(parsed.note.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let forwarded_to_label = decrypted_entry
+        .as_ref()
+        .and_then(|e| e.forwarded_to_label.as_deref())
+        .or(parsed.forwarded_to_label.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     let mut lines = Vec::new();
     let headline_title = parsed
@@ -699,13 +1708,10 @@ pub(crate) fn process_callback(
         lines.push(format!("Event: {event}"));
     }
     lines.push(format!("Action: {action} | Status: {status}"));
-    if let Some(actor) = parsed
-        .actor_name
-        .as_deref()
-        .or(parsed.from_label.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if entry_decrypt_failed {
+        lines.push("[unable to decrypt external payload]".to_owned());
+    }
+    if let Some(actor) = actor {
         lines.push(format!("External actor: {actor}"));
     }
     if let Some(at) = parsed
@@ -716,27 +1722,46 @@ pub(crate) fn process_callback(
     {
         lines.push(format!("Occurred at: {at}"));
     }
-    if let Some(comment) = parsed
-        .comment
-        .as_deref()
-        .or(parsed.note.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(comment) = comment {
         lines.push(format!("Comment:\n{comment}"));
     }
-    if let Some(upload) = parsed.upload.as_ref() {
-        lines.push(format!(
-            "Uploaded file: {} ({}, {} bytes, sha256 {}, uploadId {})",
-            upload.filename, upload.content_type, upload.size, upload.sha256, upload.id
-        ));
+
+    let callback_uploads: Vec<&CallbackUpload> = if !parsed.uploads.is_empty() {
+        parsed.uploads.iter().collect()
+    } else {
+        parsed.upload.iter().collect()
+    };
+    for upload in callback_uploads {
+        let up_role = upload.author_role.as_deref().unwrap_or("recipient");
+        if upload.encrypted {
+            let meta = upload.meta_sealed.as_deref().and_then(|sealed| {
+                link_key.as_ref().and_then(|key| {
+                    open_json::<SealedRequestUploadMeta>(
+                        key,
+                        &upload_meta_aad(&watch.root_request_id, &upload.id, up_role),
+                        sealed,
+                    )
+                })
+            });
+            match meta {
+                Some(m) => lines.push(format!(
+                    "Uploaded file (E2EE): {} ({}, {} bytes, sha256 {}, uploadId {})",
+                    m.filename, m.content_type, m.size, m.sha256, upload.id
+                )),
+                None => lines.push(format!(
+                    "Uploaded file (E2EE): [unable to decrypt metadata] (uploadId {})",
+                    upload.id
+                )),
+            }
+        } else {
+            lines.push(format!(
+                "Uploaded file: {} ({}, {} bytes, sha256 {}, uploadId {})",
+                upload.filename, upload.content_type, upload.size, upload.sha256, upload.id
+            ));
+        }
     }
-    if let Some(to_label) = parsed
-        .forwarded_to_label
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+
+    if let Some(to_label) = forwarded_to_label {
         let child = parsed.child_request_id.as_deref().unwrap_or("unknown");
         lines.push(format!(
             "Forwarded to: {to_label} (delegated child request {child}; parent token revoked)"
@@ -745,9 +1770,35 @@ pub(crate) fn process_callback(
     if !parsed.delegation_chain.is_empty() {
         lines.push("Delegation chain:".to_owned());
         for (idx, hop) in parsed.delegation_chain.iter().enumerate() {
-            let from = hop.from_label.as_deref().unwrap_or("original recipient");
-            let to = hop.to_label.as_deref().unwrap_or("unknown");
-            match hop.note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let hop_opened = hop.payload_sealed.as_deref().and_then(|sealed| {
+                hop.response_id.as_deref().and_then(|resp_id| {
+                    link_key.as_ref().and_then(|key| {
+                        open_json::<SealedRequestEntry>(
+                            key,
+                            &entry_aad(&watch.root_request_id, resp_id, "recipient"),
+                            sealed,
+                        )
+                    })
+                })
+            });
+            let from = hop_opened
+                .as_ref()
+                .and_then(|h| h.actor_name.as_deref())
+                .or(hop.from_label.as_deref())
+                .unwrap_or("original recipient");
+            let to = hop_opened
+                .as_ref()
+                .and_then(|h| h.forwarded_to_label.as_deref())
+                .or(hop.to_label.as_deref())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown");
+            let hop_note = hop_opened
+                .as_ref()
+                .and_then(|h| h.note.as_deref().or(h.text.as_deref()))
+                .or(hop.note.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match hop_note {
                 Some(note) => lines.push(format!("  {}. {} -> {} ({note})", idx + 1, from, to)),
                 None => lines.push(format!("  {}. {} -> {}", idx + 1, from, to)),
             }
@@ -769,12 +1820,7 @@ pub(crate) fn process_callback(
         if let Some(child_id) = parsed.child_request_id.as_deref().filter(|s| !s.is_empty()) {
             updated_watch.request_id = child_id.to_owned();
         }
-        if let Some(to_label) = parsed
-            .forwarded_to_label
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(to_label) = forwarded_to_label {
             updated_watch.recipient_label = Some(to_label.to_owned());
         }
         updated_watch.status = "pending".to_owned();
@@ -800,6 +1846,10 @@ pub(crate) fn process_callback(
                 epoch_ms(),
             );
         }
+        false
+    } else if action == "reply" || action == "upload" {
+        // Non-terminal thread activity: keep wait & Work blocker active.
+        updated_watch.status = status;
         false
     } else {
         updated_watch.status = status.clone();
@@ -934,9 +1984,12 @@ fn parse_allowed_actions(params: &Value) -> Result<Option<Vec<String>>, String> 
         let name = item
             .as_str()
             .ok_or("allowedActions entries must be strings")?;
-        if !matches!(name, "approve" | "request_changes" | "upload" | "forward") {
+        if !matches!(
+            name,
+            "approve" | "request_changes" | "upload" | "forward" | "reply"
+        ) {
             return Err(format!(
-                "unsupported action `{name}`; allowed: approve, request_changes, upload, forward"
+                "unsupported action `{name}`; allowed: approve, request_changes, upload, forward, reply"
             ));
         }
         if !out.iter().any(|existing| existing == name) {
@@ -1151,6 +2204,7 @@ mod tests {
             recipient_label: Some("Alex (Sales)".to_owned()),
             sender_label: Some("Security".to_owned()),
             url: "https://app.sikemux.test/r/tok123".to_owned(),
+            link_key: None,
             page_id: None,
             work_id: Some(card_id),
             work_project: Some(project.clone()),
@@ -1353,6 +2407,7 @@ mod tests {
             recipient_label: Some("Dana (Ops)".to_owned()),
             sender_label: Some("Finance".to_owned()),
             url: "https://app.sikemux.test/r/pausedtok123".to_owned(),
+            link_key: None,
             page_id: None,
             work_id: Some(card_id),
             work_project: Some(project.clone()),
@@ -1621,5 +2676,302 @@ mod tests {
                 "unexpected error for `{bad_id}`: {err}"
             );
         }
+    }
+
+    #[test]
+    fn request_e2ee_matches_cross_language_protocol_vector_and_rejects_aad_tamper() {
+        let raw = include_str!("../../../../server/protocol/vectors/request-e2ee.json");
+        let vector: Value = serde_json::from_str(raw).expect("parse request-e2ee vector");
+        let root_id = vector["rootRequestId"].as_str().expect("rootRequestId");
+        let key_str = vector["linkKey"].as_str().expect("linkKey");
+        let entry_id = vector["entryId"].as_str().expect("entryId");
+        let upload_id = vector["uploadId"].as_str().expect("uploadId");
+        let key = decode_link_key(key_str).expect("valid 32-byte link key");
+
+        // 1. Decrypt every ciphertext generated by TypeScript WebCrypto.
+        let preview: SealedRequestPreview = open_json(
+            &key,
+            &preview_aad(root_id),
+            vector["preview"]["sealedBase64Url"].as_str().unwrap(),
+        )
+        .expect("decrypt preview");
+        assert_eq!(preview.title, "Q3 Enterprise MSA");
+        assert_eq!(preview.sender_label.as_deref(), Some("Maya Patel"));
+
+        let opening: SealedRequestOpening = open_json(
+            &key,
+            &opening_aad(root_id),
+            vector["opening"]["sealedBase64Url"].as_str().unwrap(),
+        )
+        .expect("decrypt opening");
+        assert_eq!(opening.title, "Q3 Enterprise MSA");
+        assert_eq!(
+            opening.summary.as_deref(),
+            Some("Updated indemnity cap per legal review.")
+        );
+        assert_eq!(opening.recipient_label.as_deref(), Some("Alex Rivera"));
+
+        let rec_entry: SealedRequestEntry = open_json(
+            &key,
+            &entry_aad(root_id, entry_id, "recipient"),
+            vector["recipientEntry"]["sealedBase64Url"]
+                .as_str()
+                .unwrap(),
+        )
+        .expect("decrypt recipientEntry");
+        assert_eq!(rec_entry.actor_name.as_deref(), Some("Alex Rivera"));
+        assert_eq!(
+            rec_entry.text.as_deref(),
+            Some("Looks solid — attached the redlined schedule.")
+        );
+
+        let snd_entry: SealedRequestEntry = open_json(
+            &key,
+            &entry_aad(root_id, entry_id, "sender"),
+            vector["senderEntry"]["sealedBase64Url"].as_str().unwrap(),
+        )
+        .expect("decrypt senderEntry");
+        assert_eq!(snd_entry.actor_name.as_deref(), Some("Maya Patel"));
+        assert_eq!(
+            snd_entry.file_update_label.as_deref(),
+            Some("Updated Q3 Enterprise MSA (v2)")
+        );
+
+        let up_meta: SealedRequestUploadMeta = open_json(
+            &key,
+            &upload_meta_aad(root_id, upload_id, "recipient"),
+            vector["uploadMeta"]["sealedBase64Url"].as_str().unwrap(),
+        )
+        .expect("decrypt uploadMeta");
+        assert_eq!(up_meta.filename, "redline-schedule.pdf");
+        assert_eq!(up_meta.size, 26);
+
+        let cipher_bytes = URL_SAFE_NO_PAD
+            .decode(vector["uploadBytes"]["sealedBase64Url"].as_str().unwrap())
+            .expect("decode uploadBytes");
+        let plain_bytes = open_bytes(
+            &key,
+            &upload_bytes_aad(root_id, upload_id, "recipient"),
+            &cipher_bytes,
+        )
+        .expect("decrypt uploadBytes");
+        assert_eq!(plain_bytes, b"Sikemux E2EE upload bytes!");
+        assert_eq!(sha256_hex(&plain_bytes), up_meta.sha256);
+
+        let status: SealedRequestAgentStatus = open_json(
+            &key,
+            &status_aad(root_id),
+            vector["agentStatus"]["sealedBase64Url"].as_str().unwrap(),
+        )
+        .expect("decrypt agentStatus");
+        assert_eq!(status.actor_name.as_deref(), Some("Contract Reviewer"));
+        assert_eq!(
+            status.label.as_deref(),
+            Some("Incorporating redline into v2")
+        );
+
+        // 2. Roundtrip Rust -> Rust and verify AAD tamper rejection (role swap, cross-thread, wrong key).
+        let fresh_sealed = seal_json(&key, &entry_aad(root_id, entry_id, "sender"), &snd_entry)
+            .expect("seal entry");
+        assert_eq!(
+            open_json::<SealedRequestEntry>(
+                &key,
+                &entry_aad(root_id, entry_id, "sender"),
+                &fresh_sealed
+            ),
+            Some(snd_entry)
+        );
+        // Swapping sender -> recipient fails AAD check.
+        assert!(open_json::<SealedRequestEntry>(
+            &key,
+            &entry_aad(root_id, entry_id, "recipient"),
+            &fresh_sealed,
+        )
+        .is_none());
+        // Cross-thread rootRequestId fails AAD check.
+        assert!(open_json::<SealedRequestEntry>(
+            &key,
+            &entry_aad("ZZZZZZZZZZZZZZZZZZZZZZ", entry_id, "sender"),
+            &fresh_sealed,
+        )
+        .is_none());
+        // Wrong key fails authentication tag.
+        let wrong_key = decode_link_key(&random_link_key().unwrap()).unwrap();
+        assert!(open_json::<SealedRequestEntry>(
+            &wrong_key,
+            &entry_aad(root_id, entry_id, "sender"),
+            &fresh_sealed,
+        )
+        .is_none());
+    }
+
+    #[tokio::test]
+    async fn e2ee_callbacks_decrypt_replies_atomic_uploads_forwards_and_fail_closed_on_tamper() {
+        let agent_id = "agent-e2ee-cb";
+        let (_dir, core, _project_id, project) = test_core_with_agent(agent_id).await;
+
+        let root_id = random_request_id().unwrap();
+        let key_str = random_link_key().unwrap();
+        let key = decode_link_key(&key_str).unwrap();
+
+        let watch = ExternalRequestWatch {
+            request_id: root_id.clone(),
+            root_request_id: root_id.clone(),
+            title: "Confidential Board Approval".to_owned(),
+            recipient_label: Some("Alex Rivera".to_owned()),
+            sender_label: Some("Maya Patel".to_owned()),
+            url: format!("https://app.sikemux.test/r/tok123456789012345678901234567890#{key_str}"),
+            link_key: Some(key_str.clone()),
+            page_id: None,
+            work_id: None,
+            work_project: Some(project.clone()),
+            response_policy: "single_use".to_owned(),
+            expires_at: None,
+            passcode_required: false,
+            delegation_depth: 0,
+            status: "pending".to_owned(),
+        };
+
+        // 1. Encrypted reply + encrypted upload -> decrypted cleanly and stays non-terminal!
+        let reply_id = random_request_id().unwrap();
+        let upload_id = random_request_id().unwrap();
+        let reply_sealed = seal_json(
+            &key,
+            &entry_aad(&root_id, &reply_id, "recipient"),
+            &SealedRequestEntry {
+                actor_name: Some("Alex Rivera".to_owned()),
+                text: Some("Need indemnity bumped to 2x.".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let meta_sealed = seal_json(
+            &key,
+            &upload_meta_aad(&root_id, &upload_id, "recipient"),
+            &SealedRequestUploadMeta {
+                filename: "redline-v1.pdf".to_owned(),
+                content_type: "application/pdf".to_owned(),
+                size: 4096,
+                sha256: "a".repeat(64),
+            },
+        )
+        .unwrap();
+
+        let reply_delivery = HookDelivery {
+            hook_id: "h1".to_owned(),
+            delivery_id: "d1".to_owned(),
+            received_at: 1000,
+            method: "POST".to_owned(),
+            headers: vec![],
+            query: String::new(),
+            body: serde_json::to_vec(&json!({
+                "event": "external_request.responded",
+                "action": "reply",
+                "authorRole": "recipient",
+                "e2ee": true,
+                "requestId": root_id,
+                "rootRequestId": root_id,
+                "responseId": reply_id,
+                "status": "pending",
+                "title": "",
+                "payloadSealed": reply_sealed,
+                "uploads": [{
+                    "id": upload_id,
+                    "authorRole": "recipient",
+                    "filename": "encrypted.bin",
+                    "contentType": "application/octet-stream",
+                    "size": 4124,
+                    "sha256": "b".repeat(64),
+                    "encrypted": true,
+                    "metaSealed": meta_sealed,
+                }],
+            }))
+            .unwrap(),
+            scope_id: None,
+        };
+        let reply_out = process_callback(&core, 1, &watch, &reply_delivery);
+        assert!(!reply_out.terminal, "reply action must remain non-terminal");
+        assert!(reply_out.prompt.contains("External actor: Alex Rivera"));
+        assert!(reply_out.prompt.contains("Need indemnity bumped to 2x."));
+        assert!(reply_out.prompt.contains("redline-v1.pdf"));
+
+        // 2. Encrypted forward decrypts forwardedToLabel and preserves link_key!
+        let fwd_resp_id = random_request_id().unwrap();
+        let child_id = random_request_id().unwrap();
+        let fwd_sealed = seal_json(
+            &key,
+            &entry_aad(&root_id, &fwd_resp_id, "recipient"),
+            &SealedRequestEntry {
+                actor_name: Some("Alex Rivera".to_owned()),
+                forwarded_to_label: Some("Priya (GC)".to_owned()),
+                note: Some("Please review final terms.".to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let fwd_delivery = HookDelivery {
+            hook_id: "h1".to_owned(),
+            delivery_id: "d2".to_owned(),
+            received_at: 2000,
+            method: "POST".to_owned(),
+            headers: vec![],
+            query: String::new(),
+            body: serde_json::to_vec(&json!({
+                "event": "external_request.forwarded",
+                "action": "forward",
+                "authorRole": "recipient",
+                "e2ee": true,
+                "requestId": root_id,
+                "rootRequestId": root_id,
+                "childRequestId": child_id,
+                "responseId": fwd_resp_id,
+                "status": "forwarded",
+                "payloadSealed": fwd_sealed,
+                "delegationChain": [{
+                    "requestId": root_id,
+                    "responseId": fwd_resp_id,
+                    "toLabel": "",
+                    "payloadSealed": fwd_sealed,
+                }],
+            }))
+            .unwrap(),
+            scope_id: None,
+        };
+        let fwd_out = process_callback(&core, 1, &watch, &fwd_delivery);
+        assert!(!fwd_out.terminal);
+        assert!(fwd_out.prompt.contains("Forwarded to: Priya (GC)"));
+        assert!(fwd_out.prompt.contains("Alex Rivera -> Priya (GC)"));
+        let next_watch = fwd_out.updated_watch.expect("updated watch");
+        assert_eq!(next_watch.request_id, child_id);
+        assert_eq!(next_watch.recipient_label.as_deref(), Some("Priya (GC)"));
+        assert_eq!(next_watch.link_key.as_deref(), Some(key_str.as_str()));
+
+        // 3. Tampered payloadSealed (wrong responseId -> AAD mismatch) fails closed!
+        let tampered_delivery = HookDelivery {
+            hook_id: "h1".to_owned(),
+            delivery_id: "d3".to_owned(),
+            received_at: 3000,
+            method: "POST".to_owned(),
+            headers: vec![],
+            query: String::new(),
+            body: serde_json::to_vec(&json!({
+                "event": "external_request.responded",
+                "action": "reply",
+                "authorRole": "recipient",
+                "e2ee": true,
+                "requestId": root_id,
+                "rootRequestId": root_id,
+                "responseId": random_request_id().unwrap(),
+                "status": "pending",
+                "payloadSealed": reply_sealed,
+            }))
+            .unwrap(),
+            scope_id: None,
+        };
+        let tampered_out = process_callback(&core, 1, &watch, &tampered_delivery);
+        assert!(tampered_out
+            .prompt
+            .contains("[unable to decrypt external payload]"));
+        assert!(!tampered_out.prompt.contains("Need indemnity bumped"));
     }
 }
