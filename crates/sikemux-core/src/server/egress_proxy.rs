@@ -533,12 +533,8 @@ async fn handle_request(
     };
 
     let taint = core.space().taint().state(&scope.agent_id);
-    super::yolo_policy::refresh_if_expired_for_cwd_or_agent(
-        &core,
-        &scope.cwd,
-        Some(&scope.agent_id),
-    )
-    .await;
+    super::yolo_policy::refresh_if_expired_for_agent_or_cwd(&core, &scope.agent_id, &scope.cwd)
+        .await;
     let org_policy = super::yolo_policy::resolve_for_agent(&core, &scope.agent_id)
         .or_else(|| super::yolo_policy::resolve_for_cwd(&core, &scope.cwd))
         .unwrap_or_default();

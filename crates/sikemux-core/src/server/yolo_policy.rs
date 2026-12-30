@@ -520,6 +520,31 @@ pub(crate) async fn refresh_if_expired_for_agent(core: &Arc<Core>, agent_id: &st
     refresh_if_expired_for_project_or_cwd(core, project.as_deref(), &cwd).await
 }
 
+/// Bounded single-flight refresh matching `resolve_for_agent(agent_id).or_else(|| resolve_for_cwd(cwd))`
+/// precedence: refreshes `agent_id`'s org first, and also refreshes `cwd`'s org if it differs.
+pub(crate) async fn refresh_if_expired_for_agent_or_cwd(
+    core: &Arc<Core>,
+    agent_id: &str,
+    cwd: &Path,
+) -> bool {
+    if env_policy_override().is_some() {
+        return false;
+    }
+    let agent_org = agent_project_and_cwd(core, agent_id).and_then(|(project, agent_cwd)| {
+        resolve_org_id_for_project_or_cwd(core, project.as_deref(), &agent_cwd)
+    });
+    let mut refreshed = false;
+    if let Some(ref org_id) = agent_org {
+        refreshed |= refresh_if_expired_for_org(core, org_id).await;
+    }
+    if let Some(cwd_org) = resolve_org_id_for_cwd(core, cwd) {
+        if agent_org.as_deref() != Some(cwd_org.as_str()) {
+            refreshed |= refresh_if_expired_for_org(core, &cwd_org).await;
+        }
+    }
+    refreshed
+}
+
 /// Bounded single-flight refresh checking `cwd` first, then falling back to `agent_id`'s project.
 pub(crate) async fn refresh_if_expired_for_cwd_or_agent(
     core: &Arc<Core>,

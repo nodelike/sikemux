@@ -220,7 +220,10 @@ impl Account {
     }
 
     pub fn set_orgs_policy_corrupt(&self, corrupt: bool) {
-        self.orgs_policy_corrupt.store(corrupt, Ordering::Release);
+        {
+            let _guard = self.autonomy_policies.locked();
+            self.orgs_policy_corrupt.store(corrupt, Ordering::Release);
+        }
         self.invalidate_policy_sig_cache();
     }
 
@@ -263,6 +266,22 @@ impl Account {
         generation
     }
 
+    pub(crate) fn set_autonomy_policies_with_corrupt(
+        &self,
+        policies: HashMap<String, OrgAutonomyPolicyRecord>,
+        corrupt: bool,
+    ) -> u64 {
+        let generation = {
+            let mut guard = self.autonomy_policies.locked();
+            self.orgs_policy_corrupt.store(corrupt, Ordering::Release);
+            *guard = Some(policies);
+            self.policy_cache_gen.fetch_add(1, Ordering::AcqRel) + 1
+        };
+        self.verified_signatures.locked().clear();
+        self.notify_policy_renewal();
+        generation
+    }
+
     pub(crate) fn autonomy_policies_unloaded(&self) -> bool {
         self.autonomy_policies.locked().is_none()
     }
@@ -270,12 +289,14 @@ impl Account {
     pub(crate) fn set_autonomy_policies_if_unloaded(
         &self,
         policies: HashMap<String, OrgAutonomyPolicyRecord>,
+        corrupt: bool,
     ) -> bool {
         let installed = {
             let mut guard = self.autonomy_policies.locked();
             if guard.is_some() {
                 false
             } else {
+                self.orgs_policy_corrupt.store(corrupt, Ordering::Release);
                 *guard = Some(policies);
                 self.policy_cache_gen.fetch_add(1, Ordering::AcqRel);
                 true
@@ -836,9 +857,10 @@ pub async fn sign_out_on(
     cancel_sign_in_on(server);
     *server.account.last_fold_id.locked() = None;
     server.account.clear_pending_approval();
-    server.account.set_autonomy_policies(HashMap::new());
     server.account.set_orgs_policy_reachable(true);
-    server.account.set_orgs_policy_corrupt(false);
+    let _ = server
+        .account
+        .set_autonomy_policies_with_corrupt(HashMap::new(), false);
     server.account.max_policy_versions.locked().clear();
     (core.remote_above().autonomy_policies_changed)(core);
     remote::set_owner_on(core, server, None, peer).await?;

@@ -308,6 +308,7 @@ pub(super) async fn reopen_here(
         resume: Some(saved),
         dynamic_tail: params.dynamic_tail,
     };
+    crate::server::yolo_policy::refresh_if_expired_for_cwd(core, &plan.cwd).await;
     let core = core.clone();
     let mut answer = blocking(move || {
         let answer = local::start_for_host(&core, plan)?;

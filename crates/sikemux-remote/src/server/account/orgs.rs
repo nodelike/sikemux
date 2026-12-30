@@ -338,13 +338,17 @@ pub fn server_renewal_schedule(
         return RenewalSchedule::None;
     };
     let effective_due = match retry_not_before {
-        Some(not_before) => renew_at.max(not_before),
+        Some(not_before) => {
+            let clamped_retry =
+                not_before.min(now_secs.saturating_add(POLICY_RENEW_RETRY_MAX_SECS));
+            renew_at.max(clamped_retry)
+        }
         None => renew_at,
     };
     if now_secs >= effective_due {
         RenewalSchedule::DueNow
     } else {
-        RenewalSchedule::WaitSecs((effective_due - now_secs) as u64)
+        RenewalSchedule::WaitSecs(effective_due.saturating_sub(now_secs) as u64)
     }
 }
 
@@ -1058,22 +1062,21 @@ fn autonomy_policy_on(
         match read_autonomy_policies_sync(&dir, &owner) {
             PolicyReadOutcome::Loaded(map) => {
                 let found = map.get(raw_org_id).cloned();
-                server.account.set_orgs_policy_corrupt(false);
-                let generation = server.account.set_autonomy_policies_with_gen(map);
+                let generation = server
+                    .account
+                    .set_autonomy_policies_with_corrupt(map, false);
                 return (found, reachable, generation);
             }
             PolicyReadOutcome::Missing => {
-                server.account.set_orgs_policy_corrupt(false);
                 let generation = server
                     .account
-                    .set_autonomy_policies_with_gen(HashMap::new());
+                    .set_autonomy_policies_with_corrupt(HashMap::new(), false);
                 return (None, reachable, generation);
             }
             PolicyReadOutcome::Corrupt => {
-                server.account.set_orgs_policy_corrupt(true);
                 let generation = server
                     .account
-                    .set_autonomy_policies_with_gen(HashMap::new());
+                    .set_autonomy_policies_with_corrupt(HashMap::new(), true);
                 return (None, reachable, generation);
             }
         }
@@ -1294,25 +1297,17 @@ async fn warm_cached_policies_if_unloaded(core: &Core, server: &ServerContext) {
     };
     match outcome {
         PolicyReadOutcome::Loaded(map) => {
-            if server.account.set_autonomy_policies_if_unloaded(map) {
-                server.account.set_orgs_policy_corrupt(false);
-            }
+            let _ = server.account.set_autonomy_policies_if_unloaded(map, false);
         }
         PolicyReadOutcome::Missing => {
-            if server
+            let _ = server
                 .account
-                .set_autonomy_policies_if_unloaded(HashMap::new())
-            {
-                server.account.set_orgs_policy_corrupt(false);
-            }
+                .set_autonomy_policies_if_unloaded(HashMap::new(), false);
         }
         PolicyReadOutcome::Corrupt => {
-            if server
+            let _ = server
                 .account
-                .set_autonomy_policies_if_unloaded(HashMap::new())
-            {
-                server.account.set_orgs_policy_corrupt(true);
-            }
+                .set_autonomy_policies_if_unloaded(HashMap::new(), true);
         }
     }
 }
@@ -1356,7 +1351,13 @@ pub(super) fn start_policy_renewal(core: Weak<Core>) {
                 if earliest.is_none_or(|renew_at| renew_at > now) {
                     backoffs.remove(&server.server_id);
                 }
-                let retry_not_before = backoffs.get(&server.server_id).map(|(_, at)| *at);
+                let retry_not_before = backoffs.get_mut(&server.server_id).map(|(_, at)| {
+                    let max_not_before = now.saturating_add(POLICY_RENEW_RETRY_MAX_SECS);
+                    if *at > max_not_before {
+                        *at = max_not_before;
+                    }
+                    *at
+                });
                 match server_renewal_schedule(earliest, retry_not_before, now) {
                     RenewalSchedule::DueNow => due_servers.push(Arc::clone(server)),
                     RenewalSchedule::WaitSecs(secs) => {
@@ -1493,9 +1494,10 @@ pub async fn read_on(core: &Core, server: &ServerContext) -> Option<FreshOrgs> {
             let _ = tokio::fs::remove_file(&kept_at).await;
             let _ = tokio::fs::remove_file(&policy_at).await;
             server.account.set_org_policies(HashMap::new());
-            server.account.set_autonomy_policies(HashMap::new());
             server.account.set_orgs_policy_reachable(true);
-            server.account.set_orgs_policy_corrupt(false);
+            let _ = server
+                .account
+                .set_autonomy_policies_with_corrupt(HashMap::new(), false);
             (core.remote_above().autonomy_policies_changed)(core);
             None
         }
@@ -1527,8 +1529,9 @@ pub async fn read_on(core: &Core, server: &ServerContext) -> Option<FreshOrgs> {
                 .account
                 .set_org_policies(org_policy_map(&parsed.orgs));
             server.account.set_orgs_policy_reachable(true);
-            server.account.set_orgs_policy_corrupt(false);
-            server.account.set_autonomy_policies(policy_map);
+            let _ = server
+                .account
+                .set_autonomy_policies_with_corrupt(policy_map, false);
             (core.remote_above().autonomy_policies_changed)(core);
 
             let orgs_bytes = serde_json::to_vec(&KeptOrgsFile {
@@ -2009,9 +2012,69 @@ mod tests {
             server_renewal_schedule(Some(renew_at), Some(base + 2760), base + 2760),
             RenewalSchedule::DueNow
         );
+        // Backwards wall-clock jump clamps stale retry_not_before to POLICY_RENEW_RETRY_MAX_SECS.
+        assert_eq!(
+            server_renewal_schedule(Some(renew_at), Some(base + 10_000), base + 2720),
+            RenewalSchedule::WaitSecs(POLICY_RENEW_RETRY_MAX_SECS as u64)
+        );
+        // Extreme timestamps saturate cleanly without i64 subtraction overflow.
+        assert_eq!(
+            server_renewal_schedule(Some(i64::MAX), None, -100),
+            RenewalSchedule::WaitSecs(i64::MAX as u64)
+        );
         assert_eq!(
             server_renewal_schedule(None, None, base),
             RenewalSchedule::None
         );
+    }
+
+    #[test]
+    fn atomic_autonomy_policy_corrupt_updates_never_expose_fail_open_or_clobber_fresh_load() {
+        // 1. If a fresh load already installed valid policies with corrupt = false, a late
+        //    set_autonomy_policies_if_unloaded(..., true) must neither overwrite policies nor
+        //    flip orgs_policy_corrupt back to true.
+        let account = super::super::Account::default();
+        let valid = OrgAutonomyPolicyRecord {
+            org_id: "org_swishx".into(),
+            enforce_fail_closed: true,
+            ..Default::default()
+        };
+        let _ = account.set_autonomy_policies_with_corrupt(
+            HashMap::from([("org_swishx".into(), valid.clone())]),
+            false,
+        );
+        assert!(!account.set_autonomy_policies_if_unloaded(HashMap::new(), true));
+        assert!(!account.orgs_policy_corrupt());
+        let (cached, _) = account
+            .cached_autonomy_policy_with_gen("org_swishx")
+            .expect("cache populated");
+        assert_eq!(cached.expect("policy retained").org_id, "org_swishx");
+
+        // 2. Concurrent cold-load of corrupt cache: no reader that sees Some({}) may observe
+        //    orgs_policy_corrupt() == false (zero fail-open window).
+        for _ in 0..200 {
+            let shared = Arc::new(super::super::Account::default());
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let writer_acct = Arc::clone(&shared);
+            let writer_barrier = Arc::clone(&barrier);
+            let writer = std::thread::spawn(move || {
+                writer_barrier.wait();
+                assert!(writer_acct.set_autonomy_policies_if_unloaded(HashMap::new(), true));
+            });
+
+            barrier.wait();
+            loop {
+                if let Some((record, _)) = shared.cached_autonomy_policy_with_gen("org_swishx") {
+                    assert!(record.is_none());
+                    assert!(
+                        shared.orgs_policy_corrupt(),
+                        "corrupt flag must be visible before empty map is published"
+                    );
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+            writer.join().expect("writer thread");
+        }
     }
 }

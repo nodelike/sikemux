@@ -737,6 +737,7 @@ pub(crate) async fn gate_harness_call(
         return Ok(Gate::Open);
     }
 
+    yolo_policy::refresh_if_expired_for_agent(core, agent_id).await;
     let policy = yolo_policy::resolve_for_agent(core, agent_id);
     let taint = core.space().taint().state(agent_id);
     let read_only_plugin = if request.method == "plugins.call" {
