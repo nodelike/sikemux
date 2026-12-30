@@ -338,6 +338,8 @@ pub struct Chat {
     folded: Option<String>,
     groups_folded: HashSet<String>,
     waiting_seen: RefCell<motion::ListMemory<Waiting>>,
+    /// How high the chat was last drawn while it asked for a permission.
+    tall: Rc<Cell<Option<gpui_kit::Pixels>>>,
     cursor: Option<(String, usize)>,
     recalled: Option<(usize, String)>,
     replying: Option<String>,
@@ -546,6 +548,7 @@ impl Chat {
             folded: None,
             groups_folded: HashSet::new(),
             waiting_seen: RefCell::default(),
+            tall: Rc::default(),
             cursor: None,
             recalled: None,
             replying: None,
