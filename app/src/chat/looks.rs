@@ -55,6 +55,11 @@ pub(super) struct Looks {
     pub(super) scale: Rc<Cell<f32>>,
     pub(super) line: Hsla,
     pub(super) bubble: Hsla,
+    /// The fill of the person's bubble, and its outline once it is see-through.
+    pub(super) bubble_fill: Hsla,
+    pub(super) bubble_outline: Option<Hsla>,
+    /// The border of the box a sent message is edited in.
+    pub(super) edit_border: Hsla,
     pub(super) quiet: Hsla,
     pub(super) faint: Hsla,
     pub(super) ink: Hsla,
@@ -317,9 +322,16 @@ impl Looks {
             ink: t.text_secondary,
             ..text.clone()
         };
+        let thin = crate::see_through::chat_boxes_thin(t);
         let user = Style {
             text_size: px(crate::theme::TEXT_MD),
             fences: text.fences.clone().map(terminal_card::quoted),
+            ink_dim: if thin { t.text_secondary } else { text.ink_dim },
+            ink_faint: if thin {
+                t.text_tertiary
+            } else {
+                text.ink_faint
+            },
             ..text.clone()
         };
         let text = Style {
@@ -334,21 +346,26 @@ impl Looks {
             thought: Rc::new(thought),
             user: Rc::new(user),
         };
+        let line = Hsla { a: 0.8, ..t.line };
+        let bubble = Hsla {
+            a: t.surface_composer.a,
+            ..theme::over(
+                Hsla {
+                    a: 0.1,
+                    ..theme::mix(t.accent, t.text_primary, 0.25)
+                },
+                t.surface,
+            )
+        };
         Looks {
             styles: RefCell::new(designed.clone()),
             designed,
             scale,
-            line: Hsla { a: 0.8, ..t.line },
-            bubble: Hsla {
-                a: t.surface_composer.a,
-                ..theme::over(
-                    Hsla {
-                        a: 0.1,
-                        ..theme::mix(t.accent, t.text_primary, 0.25)
-                    },
-                    t.surface,
-                )
-            },
+            line,
+            bubble,
+            bubble_fill: crate::see_through::chat_box(bubble, t),
+            bubble_outline: thin.then(|| crate::see_through::chat_box_outline(t)),
+            edit_border: crate::see_through::chat_box_border(line, t),
             quiet: t.text_tertiary,
             faint: t.text_disabled,
             ink: t.text_primary,

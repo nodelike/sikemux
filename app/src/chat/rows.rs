@@ -574,15 +574,22 @@ fn plainly_sent(row: &ChatRow) -> bool {
     row.message.role == ChatRole::User && row.message.letters.is_empty()
 }
 
-/// The person's bubble: no border, its tail at the bottom right.
+/// The person's bubble: its tail at the bottom right, and no outline until it is see-through.
 pub(super) fn bubble(looks: &Looks) -> Div {
-    div()
+    let shape = || div().rounded(BUBBLE_RADIUS).rounded_br(SPACE_1H);
+    shape()
+        .relative()
         .max_w_full()
         .px(px(14.))
         .py(SPACE_2H)
-        .rounded(BUBBLE_RADIUS)
-        .rounded_br(SPACE_1H)
-        .bg(looks.bubble)
+        .bg(looks.bubble_fill)
+        .children(looks.bubble_outline.map(|outline| {
+            shape()
+                .absolute()
+                .inset_0()
+                .border(crate::theme::border())
+                .border_color(outline)
+        }))
 }
 
 /// How round a bubble is, but for the corner its tail sits at.

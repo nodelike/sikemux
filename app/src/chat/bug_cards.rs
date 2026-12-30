@@ -426,6 +426,12 @@ fn receipt_line(receipt: &Receipt, handle: &WeakEntity<Workbench>, cx: &App) -> 
     let key = filed.number;
     let (open, copy, copied) = (filed.url.clone(), filed.url.clone(), handle.clone());
     let dismissed = handle.clone();
+    let thin = crate::see_through::chat_boxes_thin(&t);
+    let quiet = if thin {
+        t.text_primary
+    } else {
+        t.text_secondary
+    };
     let line: Div = div()
         .w_full()
         .min_h(px(44.))
@@ -434,14 +440,14 @@ fn receipt_line(receipt: &Receipt, handle: &WeakEntity<Workbench>, cx: &App) -> 
         .pr(SPACE_2)
         .rounded(theme::radius_3())
         .border(theme::border())
-        .border_color(t.border)
-        .bg(t.surface_raised)
+        .border_color(crate::see_through::chat_box_border(t.border, &t))
+        .bg(crate::see_through::chat_box(t.surface_raised, &t))
         .flex()
         .items_center()
         .gap(SPACE_2)
         .child(ui::icon(Icon::CheckCircle, 15.).text_color(t.live))
         .child(ui::text(t!("Filed"), TEXT_SM, FontWeight::SEMIBOLD).text_color(t.text_primary))
-        .child(ui::picture(Icon::Github, 14., t.text_secondary))
+        .child(ui::picture(Icon::Github, 14., quiet))
         .child(
             div()
                 .id(SharedString::from(format!("bug-filed-{key}")))
@@ -460,7 +466,7 @@ fn receipt_line(receipt: &Receipt, handle: &WeakEntity<Workbench>, cx: &App) -> 
                 .min_w_0()
                 .truncate()
                 .text_size(theme::ui_text(TEXT_XS))
-                .text_color(t.text_secondary)
+                .text_color(quiet)
                 .child(filed.title.clone()),
         )
         .child(
@@ -470,6 +476,7 @@ fn receipt_line(receipt: &Receipt, handle: &WeakEntity<Workbench>, cx: &App) -> 
                 ui::Variant::Ghost,
             )
             .icon(Icon::Copy)
+            .when(thin, |button| button.ink(quiet))
             .on_click(move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()));
                 toast::show(&copied, toast::success(t!("Link copied.")), cx);
@@ -482,6 +489,7 @@ fn receipt_line(receipt: &Receipt, handle: &WeakEntity<Workbench>, cx: &App) -> 
                 t!("Dismiss"),
             )
             .compact()
+            .when(thin, |button| button.tint(quiet))
             .on_click(move |_, _, cx| {
                 let _ = dismissed.update(cx, |bench, cx| {
                     (bench.bug_cards.receipts).retain(|receipt| receipt.filed.number != key);

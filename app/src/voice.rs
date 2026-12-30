@@ -1163,15 +1163,18 @@ impl crate::workbench::Workbench {
 pub struct MicButton {
     voice: Entity<Dictation>,
     toggle: Act,
+    slim: bool,
     _heard: Subscription,
 }
 
 impl MicButton {
-    pub fn new(voice: Entity<Dictation>, toggle: Act, cx: &mut Context<Self>) -> Self {
+    /// `slim` for the mic of a slim composer, which no backdrop shows through.
+    pub fn new(voice: Entity<Dictation>, toggle: Act, slim: bool, cx: &mut Context<Self>) -> Self {
         let heard = cx.observe(&voice, |_, _, cx| cx.notify());
         MicButton {
             voice,
             toggle,
+            slim,
             _heard: heard,
         }
     }
@@ -1183,10 +1186,12 @@ impl Render for MicButton {
             return div().into_any_element();
         }
         let toggle = self.toggle.clone();
+        let thin = !self.slim && crate::see_through::chat_boxes_thin(crate::theme::Tokens::get(cx));
         let label = t!("Dictate · hold Fn or right ⌥");
         crate::ui::IconButton::new("composer-dictate", crate::icons::Icon::Mic, label)
             .glyph(16.)
             .width(31.)
+            .quiet(!thin)
             .on_click(move |_, window, cx| toggle(window, cx))
             .into_any_element()
     }

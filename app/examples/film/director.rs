@@ -984,7 +984,8 @@ impl Director {
                 };
                 let says = (drawn.iter())
                     .filter(|element| element.visible())
-                    .find_map(|element| element.placeholder())?
+                    .filter(|element| element.role() == Some(gpui::Role::MultilineTextInput))
+                    .find_map(|element| element.label())?
                     .to_owned();
                 let bar = of("picker-model")?;
                 let bar = of("composer-yolo").map_or(bar, |mode| mode.union(&bar));

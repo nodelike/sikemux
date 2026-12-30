@@ -25,8 +25,8 @@ use crate::core::ChatAsk;
 use crate::icons::Icon;
 use crate::motion;
 use crate::theme::{
-    self, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_3H, SPACE_4,
-    TEXT_2XS, TEXT_2XS_H, TEXT_3XS, TEXT_3XS_H, TEXT_XS, TEXT_XS_H,
+    self, Tokens, SPACE_0, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_4, TEXT_2XS,
+    TEXT_2XS_H, TEXT_3XS, TEXT_3XS_H, TEXT_XS, TEXT_XS_H,
 };
 use crate::ui;
 use crate::ui::shimmer::shimmer;
@@ -224,7 +224,7 @@ struct Group {
     rows: Vec<AnyElement>,
 }
 
-/// The sheet tucked under the composer's top edge, holding all that sits on the composer, a
+/// The sheet standing on the composer's top edge, holding all that sits on the composer, a
 /// hairline between each part: what the agent asks of the person, the messages waiting their
 /// turn, and what is running for it. Each group folds on its own; once all are folded they
 /// share one line.
@@ -299,7 +299,7 @@ pub fn dock(
         .w_full()
         .pt(SPACE_1H)
         .px(SPACE_1H)
-        .pb(DOCK_TUCK + SPACE_1H)
+        .pb(SPACE_1H)
         .flex()
         .flex_col()
         .rounded_t(theme::radius_3())
@@ -317,7 +317,6 @@ pub fn dock(
         div()
             .w_full()
             .px(SPACE_4)
-            .mb(-DOCK_TUCK)
             .flex()
             .justify_center()
             .child(
@@ -502,9 +501,6 @@ fn running(agent: &AgentRow, chat: &Chat, cx: &mut Context<Workbench>) -> Option
         rows,
     })
 }
-
-/// How far the dock runs on under the composer's top edge.
-const DOCK_TUCK: gpui_kit::Pixels = SPACE_3H;
 
 /// A kind of running work in the folded header: its mark and how many.
 fn kind_count(mark: AnyElement, count: usize, t: &Tokens) -> AnyElement {

@@ -398,9 +398,7 @@ impl Workbench {
         let project = subject.project();
         let query = cx.new(|cx| InputState::new(window, cx).placeholder(t!("Search teammates")));
         let note = cx.new(|cx| {
-            (TextareaState::new(window, cx).auto_grow(1, NOTE_LINES))
-                .submit_on_enter(true)
-                .placeholder(t!("Add a line (optional)"))
+            (TextareaState::new(window, cx).auto_grow(1, NOTE_LINES)).submit_on_enter(true)
         });
         // Return reaches the modal before the note; this hears ⌘Return, which sends as well.
         let sending = cx.subscribe_in(&note, window, |bench, _, event: &InputEvent, window, cx| {
@@ -1448,6 +1446,7 @@ pub fn view(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<AnyElement
             .ok();
     });
     let composer = Composer::new(&state.note, "", "", on_send, Rc::new(|_, _| {}))
+        .hint(t!("Add a line (optional)"))
         .slim()
         .send_label(send_label)
         .can_send_empty(true)

@@ -352,7 +352,6 @@ pub(crate) fn open(
             TextareaState::new(window, cx)
                 .auto_grow(1, STEER_LINES)
                 .submit_on_enter(true)
-                .placeholder(t!("Steer this thread"))
         });
         let sends = id.to_owned();
         let sending = cx.subscribe_in(&reply, window, move |bench, _, event, window, cx| {
@@ -789,6 +788,7 @@ pub(crate) fn pane(
                 act(send),
                 act(|bench, id, _, cx| stop(bench, id, cx)),
             )
+            .hint(t!("Steer this thread"))
             .slim()
             .full_width()
             .running(thread.running)
