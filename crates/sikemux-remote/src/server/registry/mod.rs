@@ -408,12 +408,15 @@ impl ServerRegistry {
     }
 
     /// Aggregates all org memberships heard across every connected `ServerContext`.
-    /// Each `AccountOrg.id` is already canonicalized via `ServerContext::canonical_org_id`.
+    /// Each `AccountOrg.id` is canonicalized via `ServerContext::canonical_org_id`.
     pub fn all_orgs(&self) -> Vec<AccountOrg> {
         let mut orgs = Vec::new();
         for server in self.list() {
             if let Some(list) = server.account.orgs() {
-                orgs.extend(list);
+                orgs.extend(list.into_iter().map(|mut org| {
+                    org.id = server.canonical_org_id(&org.id);
+                    org
+                }));
             }
         }
         orgs
@@ -425,7 +428,10 @@ impl ServerRegistry {
         let mut orgs = Vec::new();
         for server in self.list() {
             if let Some(shown) = server.account.shown() {
-                orgs.extend(shown.orgs);
+                orgs.extend(shown.orgs.into_iter().map(|mut org| {
+                    org.id = server.canonical_org_id(&org.id);
+                    org
+                }));
             }
         }
         orgs
