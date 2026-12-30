@@ -21,8 +21,18 @@ const GATHER: Duration = Duration::from_millis(50);
 /// Past this many paths a notice says anything may have changed.
 const MAX_PATHS: usize = 512;
 
-/// Paths by topic and project; none means anything may have changed.
-type Pending = BTreeMap<(Topic, Option<String>), Option<BTreeSet<String>>>;
+/// Coalesced paths for one `(topic, project)` within the gather window.
+enum PendingPaths {
+    /// A broad notice with no specific paths (subsumes narrow paths for non-Pages topics).
+    Broad,
+    /// Specific changed paths or ids collected so far.
+    Paths(BTreeSet<String>),
+    /// More than `MAX_PATHS` items arrived in one window; falls back to broad notice.
+    Overflow,
+}
+
+/// Paths by topic and project.
+type Pending = BTreeMap<(Topic, Option<String>), PendingPaths>;
 
 pub enum What<'a> {
     /// Something only a device's view of this host shows. The view goes out again shortly,
@@ -165,33 +175,85 @@ impl Changes {
     fn changed(&self, topic: Topic, project: Option<&str>, paths: Option<Vec<String>>) {
         let mut pending = self.pending.locked();
         let key = (topic, project.map(str::to_owned));
-        let known = pending.get(&key);
-        let merged = match (known, paths) {
-            (Some(None), _) | (_, None) => None,
-            (Some(Some(known)), Some(paths)) => {
-                let mut known = known.clone();
-                known.extend(paths);
-                Some(known)
+        let next = if topic == Topic::Pages {
+            // Clients always reload full page lists on `Topic::Pages`, while `paths` lists
+            // overwritten page ids so open views reload; a concurrent broad `Topic::Pages`
+            // notice (for example from share-link sync) must not wipe targeted page ids.
+            match (pending.remove(&key), paths) {
+                (Some(PendingPaths::Overflow), _) => PendingPaths::Overflow,
+                (Some(PendingPaths::Paths(mut known)), Some(paths)) => {
+                    known.extend(paths);
+                    if known.len() > MAX_PATHS {
+                        PendingPaths::Overflow
+                    } else {
+                        PendingPaths::Paths(known)
+                    }
+                }
+                (Some(PendingPaths::Paths(known)), None) => PendingPaths::Paths(known),
+                (None | Some(PendingPaths::Broad), Some(paths)) => {
+                    let set: BTreeSet<String> = paths.into_iter().collect();
+                    if set.len() > MAX_PATHS {
+                        PendingPaths::Overflow
+                    } else {
+                        PendingPaths::Paths(set)
+                    }
+                }
+                (None | Some(PendingPaths::Broad), None) => PendingPaths::Broad,
             }
-            (None, Some(paths)) => Some(paths.into_iter().collect()),
+        } else {
+            match (pending.remove(&key), paths) {
+                (Some(PendingPaths::Broad | PendingPaths::Overflow), _) | (_, None) => {
+                    PendingPaths::Broad
+                }
+                (Some(PendingPaths::Paths(mut known)), Some(paths)) => {
+                    known.extend(paths);
+                    if known.len() > MAX_PATHS {
+                        PendingPaths::Overflow
+                    } else {
+                        PendingPaths::Paths(known)
+                    }
+                }
+                (None, Some(paths)) => {
+                    let set: BTreeSet<String> = paths.into_iter().collect();
+                    if set.len() > MAX_PATHS {
+                        PendingPaths::Overflow
+                    } else {
+                        PendingPaths::Paths(set)
+                    }
+                }
+            }
         };
-        pending.insert(key, merged.filter(|paths| paths.len() <= MAX_PATHS));
+        pending.insert(key, next);
         drop(pending);
         self.notify.notify_one();
+    }
+
+    fn take_events(&self) -> Vec<Event> {
+        let pending = std::mem::take(&mut *self.pending.locked());
+        pending
+            .into_iter()
+            .map(|((topic, project), paths)| Event::Changed {
+                topic: topic.to_json(),
+                project,
+                paths: match paths {
+                    PendingPaths::Paths(paths) => Some(paths.into_iter().collect()),
+                    PendingPaths::Broad | PendingPaths::Overflow => None,
+                },
+            })
+            .collect()
+    }
+
+    async fn next_batch(&self) -> Vec<Event> {
+        self.notify.notified().await;
+        tokio::time::sleep(GATHER).await;
+        self.take_events()
     }
 }
 
 pub async fn serve(core: Arc<Core>) {
     loop {
-        core.changes().notify.notified().await;
-        tokio::time::sleep(GATHER).await;
-        let pending = std::mem::take(&mut *core.changes().pending.locked());
-        for ((topic, project), paths) in pending {
-            core.changed(What::Event(&Event::Changed {
-                topic: topic.to_json(),
-                project,
-                paths: paths.map(|paths| paths.into_iter().collect()),
-            }));
+        for event in core.changes().next_batch().await {
+            core.changed(What::Event(&event));
         }
     }
 }
@@ -199,5 +261,74 @@ pub async fn serve(core: Arc<Core>) {
 impl super::part::Part for Changes {
     fn start(&self, core: &Arc<Core>) -> Vec<tokio::task::JoinHandle<()>> {
         vec![sikemux_base::runtime::spawn_task(serve(core.clone()))]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pages_broad_notice_preserves_targeted_ids_within_gather_window() {
+        let changes = Arc::new(Changes::default());
+        let reader = changes.clone();
+        let batch = tokio::spawn(async move { reader.next_batch().await });
+        tokio::task::yield_now().await;
+
+        changes.changed(Topic::Pages, None, Some(vec!["id1".to_owned()]));
+        changes.changed(Topic::Pages, None, None);
+
+        let events = batch.await.unwrap();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            Event::Changed {
+                topic,
+                project,
+                paths,
+            } => {
+                assert_eq!(topic, &Topic::Pages.to_json());
+                assert_eq!(project, &None);
+                assert_eq!(paths, &Some(vec!["id1".to_owned()]));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pages_preserves_ids_in_either_order_and_respects_cap_while_other_topics_broaden() {
+        let changes = Changes::default();
+        changes.changed(Topic::Pages, None, None);
+        changes.changed(Topic::Pages, None, Some(vec!["id2".to_owned()]));
+        changes.changed(Topic::Pages, None, Some(vec!["id1".to_owned()]));
+        changes.changed(Topic::Files, Some("/proj"), Some(vec!["a.rs".to_owned()]));
+        changes.changed(Topic::Files, Some("/proj"), None);
+
+        let events = changes.take_events();
+        let pages = events
+            .iter()
+            .find(|event| matches!(event, Event::Changed { topic, .. } if topic == &Topic::Pages.to_json()))
+            .expect("pages event");
+        assert!(matches!(
+            pages,
+            Event::Changed {
+                paths: Some(paths),
+                ..
+            } if paths == &vec!["id1".to_owned(), "id2".to_owned()]
+        ));
+
+        let files = events
+            .iter()
+            .find(|event| matches!(event, Event::Changed { topic, .. } if topic == &Topic::Files.to_json()))
+            .expect("files event");
+        assert!(matches!(files, Event::Changed { paths: None, .. }));
+
+        let overflow: Vec<String> = (0..=MAX_PATHS).map(|n| format!("page-{n}")).collect();
+        changes.changed(Topic::Pages, None, Some(overflow));
+        changes.changed(Topic::Pages, None, Some(vec!["after-overflow".to_owned()]));
+        let overflow_events = changes.take_events();
+        assert!(matches!(
+            overflow_events.as_slice(),
+            [Event::Changed { paths: None, .. }]
+        ));
     }
 }

@@ -624,6 +624,24 @@ impl Tab {
         });
     }
 
+    pub fn reload_from_origin(&self) {
+        self.run(|webview| {
+            webkit2gtk::WebViewExt::reload_bypass_cache(webview);
+        });
+    }
+
+    pub fn reload_from_origin_at(&self, expected_url: &str) {
+        let expected = expected_url.to_owned();
+        self.with(move |view| {
+            let current = webkit2gtk::WebViewExt::uri(&view.webview()).map(|uri| uri.to_string());
+            if crate::tab::same_document_url(current.as_deref(), &expected) {
+                webkit2gtk::WebViewExt::reload_bypass_cache(&view.webview());
+            } else {
+                let _ = view.load_url(&expected);
+            }
+        });
+    }
+
     pub fn navigate(&self, url: &str) {
         let url = url.to_owned();
         self.with(move |webview| {

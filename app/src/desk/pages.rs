@@ -44,7 +44,7 @@ pub(crate) async fn show_once(
     let Some(tab) = open else {
         return (engine.open_tab(agent, Some(url)).await).map_err(|error| error.to_string());
     };
-    engine.reload_tab(agent, &tab);
+    engine.reload_tab_at(agent, &tab, Some(url));
     if front {
         engine
             .switch_tab(agent, &tab)

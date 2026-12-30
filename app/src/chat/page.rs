@@ -40,6 +40,22 @@ struct Pages {
 
 impl Global for Pages {}
 
+/// Evicts cached chat page-card thumbnails so overwritten artifacts re-fetch fresh previews.
+pub(crate) fn invalidate(ids: Option<&[String]>, cx: &mut App) {
+    if !cx.has_global::<Pages>() {
+        return;
+    }
+    let shown = &mut cx.global_mut::<Pages>().shown;
+    match ids {
+        Some(ids) => {
+            for id in ids {
+                shown.remove(id);
+            }
+        }
+        None => shown.clear(),
+    }
+}
+
 #[derive(Default)]
 struct Shown {
     picture: Option<Arc<Image>>,

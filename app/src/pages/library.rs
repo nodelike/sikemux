@@ -150,6 +150,10 @@ impl Library {
         self.reading.is_some()
     }
 
+    pub(super) fn reading_id(&self) -> Option<&str> {
+        self.reading.as_deref()
+    }
+
     /// Lets go of the artifact being read, and its view.
     pub(crate) fn put_down(&mut self) {
         self.reading = None;
@@ -209,7 +213,9 @@ impl Workbench {
             foot.update(cx, |_, cx| cx.notify());
         }
         let params = PageParams::new(id).without_picture().standalone();
-        let asked = self.target().request_typed::<call::ReadPage>(params);
+        let target = self.target();
+        let place = target.place().clone();
+        let asked = target.request_typed::<call::ReadPage>(params);
         let id = id.to_owned();
         cx.spawn_in(window, async move |bench, cx| {
             let read = asked.await;
@@ -218,12 +224,18 @@ impl Workbench {
                     return;
                 }
                 match read {
-                    Ok(page) => match &bench.library.view {
-                        Some(view) => view.show(&page.html),
-                        None => {
-                            bench.library.view = open_view(&page.html, cx.weak_entity(), window, cx)
+                    Ok(page) => {
+                        if let Some(listed) = &page.page {
+                            bench.pages.record_stamp(&place, listed);
                         }
-                    },
+                        match &bench.library.view {
+                            Some(view) => view.show(&page.html),
+                            None => {
+                                bench.library.view =
+                                    open_view(&page.html, cx.weak_entity(), window, cx)
+                            }
+                        }
+                    }
                     Err(error) => bench.library.failed = Some(error.to_string()),
                 }
                 bench.parts.redraw_stage(cx);
@@ -231,6 +243,48 @@ impl Workbench {
         })
         .detach();
         self.parts.redraw_stage(cx);
+    }
+
+    /// Re-fetches standalone HTML for the artifact currently open in the Library reader when it
+    /// is overwritten in place, refreshing the live `PageView`.
+    pub(crate) fn reload_library_reader(
+        &mut self,
+        place: &crate::hosts::Place,
+        updated_ids: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        let Some(reading_id) = self.library.reading.clone() else {
+            return;
+        };
+        if self.library.view.is_none() || *place != self.place() {
+            return;
+        }
+        if !updated_ids.iter().any(|id| id == &reading_id) {
+            return;
+        }
+        let target = crate::core::Target::new(&self.asks, place.clone());
+        let params = PageParams::new(&reading_id).without_picture().standalone();
+        let asked = target.request_typed::<call::ReadPage>(params);
+        let place = place.clone();
+        cx.spawn(async move |bench, cx| {
+            let Ok(page) = asked.await else {
+                return;
+            };
+            let _ = bench.update(cx, |bench, cx| {
+                if bench.library.reading.as_deref() != Some(reading_id.as_str()) {
+                    return;
+                }
+                if let Some(listed) = &page.page {
+                    bench.pages.record_stamp(&place, listed);
+                }
+                if let Some(view) = &bench.library.view {
+                    bench.library.failed = None;
+                    view.show(&page.html);
+                    bench.parts.redraw_stage(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn close_reader(&mut self, cx: &mut Context<Self>) {

@@ -29,6 +29,24 @@ use crate::workbench::Workbench;
 pub(crate) use cards::save_card_picture;
 pub(crate) use versions::Standing;
 
+/// Version and timestamp stamp used to detect in-place overwrites on broad `Topic::Pages` updates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PageStamp {
+    version: u64,
+    versions: u64,
+    shown_at: u64,
+}
+
+impl PageStamp {
+    fn of(page: &ListedPage) -> Self {
+        Self {
+            version: page.version,
+            versions: page.versions,
+            shown_at: page.shown_at,
+        }
+    }
+}
+
 /// The pages of each project held, by host and folder, plus per-agent session lists (agent + workers).
 pub(crate) struct Pages {
     listed: HashMap<(Place, String), Option<Vec<ListedPage>>>,
@@ -37,6 +55,12 @@ pub(crate) struct Pages {
     session_gen: HashMap<String, u64>,
     next_gen: u64,
     missing_refresh: HashSet<(Place, String, String)>,
+    /// Last seen `(version, versions, shown_at)` per `(place, page_id)` for broad-refresh diffing.
+    seen_stamps: HashMap<(Place, String), PageStamp>,
+    /// Project lists awaiting a broad-refresh stamp diff once their in-flight `ListPages` lands.
+    broad_listed_check: HashSet<(Place, String)>,
+    /// Session lists awaiting a broad-refresh stamp diff once their in-flight `ListPages` lands.
+    broad_session_check: HashSet<String>,
     /// Snapshots a desk shows that a newer version replaced, by id: the lists hold only an
     /// artifact's newest.
     older: HashMap<String, ListedPage>,
@@ -79,6 +103,9 @@ impl Pages {
             session_gen: HashMap::new(),
             next_gen: 0,
             missing_refresh: HashSet::new(),
+            seen_stamps: HashMap::new(),
+            broad_listed_check: HashSet::new(),
+            broad_session_check: HashSet::new(),
             older: HashMap::new(),
             versions: HashMap::new(),
             search: Search::new(t!("Find an artifact"), window, cx),
@@ -122,6 +149,7 @@ impl Pages {
             return (listed, listed);
         }
         self.older.remove(&page.id);
+        self.record_stamp(place, &page);
         let had_project = if !page.project.is_empty() {
             let key = (place.clone(), page.project.clone());
             if let Some(Some(pages)) = self.listed.get_mut(&key) {
@@ -208,6 +236,23 @@ impl Pages {
                 page.shared = share.clone();
             }
         }
+    }
+
+    pub(super) fn record_stamp(&mut self, place: &Place, page: &ListedPage) -> bool {
+        let stamp = PageStamp::of(page);
+        self.seen_stamps
+            .insert((place.clone(), page.id.clone()), stamp)
+            .is_some_and(|prev| prev != stamp)
+    }
+
+    fn record_stamps(&mut self, place: &Place, pages: &[ListedPage]) -> Vec<String> {
+        let mut changed = Vec::new();
+        for page in pages {
+            if self.record_stamp(place, page) {
+                changed.push(page.id.clone());
+            }
+        }
+        changed
     }
 
     pub(crate) fn invalidate_versions(&mut self, ids: &[String]) {
@@ -464,8 +509,14 @@ impl Workbench {
             .filter(|(stored_place, _)| stored_place == place)
             .map(|(_, folder)| folder.clone())
             .collect();
+        let check_open = updated_ids.is_none();
         let target = Target::new(&self.asks, place.clone());
         for folder in folders {
+            if check_open {
+                self.pages
+                    .broad_listed_check
+                    .insert((place.clone(), folder.clone()));
+            }
             self.reload_pages(&folder, target.clone(), cx);
         }
         let agents: Vec<(String, Target)> = self
@@ -478,20 +529,119 @@ impl Workbench {
             })
             .collect();
         for (agent, target) in agents {
+            if check_open {
+                self.pages.broad_session_check.insert(agent.clone());
+            }
             self.reload_session_pages(&agent, target, cx);
         }
         self.reread_older_versions(place, cx);
         crate::chat::deliverable::moved(place, cx);
         crate::editor::pages_moved(self, place, cx);
         if let Some(ids) = updated_ids.filter(|ids| !ids.is_empty()) {
-            self.pages.invalidate_versions(ids);
-            self.reload_open_pages(place, ids, cx);
+            self.refresh_changed_pages(place, ids, cx);
+            self.parts.redraw_stage(cx);
+        } else if check_open {
+            self.check_unlisted_open_pages(place, cx);
+        }
+    }
+
+    fn refresh_changed_pages(&mut self, place: &Place, ids: &[String], cx: &mut Context<Self>) {
+        if ids.is_empty() {
+            return;
+        }
+        self.pages.invalidate_versions(ids);
+        crate::chat::page::invalidate(Some(ids), cx);
+        self.reload_open_pages(place, ids, cx);
+        self.reload_library_reader(place, ids, cx);
+    }
+
+    /// Checks open artifact tabs and the Library reader whose ids are not covered by any cached
+    /// list on `place` when a broad `Topic::Pages` refresh arrives without targeted `paths`.
+    fn check_unlisted_open_pages(&self, place: &Place, cx: &mut Context<Self>) {
+        let local = matches!(place, Place::This);
+        let listed_ids: HashSet<&str> = self
+            .pages
+            .listed
+            .iter()
+            .filter(|((stored_place, _), _)| stored_place == place)
+            .filter_map(|(_, pages)| pages.as_ref())
+            .flatten()
+            .map(|page| page.id.as_str())
+            .chain(
+                self.pages
+                    .session_listed
+                    .iter()
+                    .filter(|(agent, _)| self.chat_target(agent).place() == place)
+                    .filter_map(|(_, pages)| pages.as_ref())
+                    .flatten()
+                    .map(|page| page.id.as_str()),
+            )
+            .collect();
+        let mut unlisted: Vec<String> = Vec::new();
+        {
+            let desks = self.desks.read(cx);
+            let files = &desks.page_files;
+            for (agent, strip) in &desks.strips {
+                for tab in &strip.tabs {
+                    let Some(file) = tab.local_file.as_deref() else {
+                        continue;
+                    };
+                    let is_staged = files.is_staged(file);
+                    if !local && !is_staged {
+                        continue;
+                    }
+                    if local && is_staged && self.chat_target(agent).place() != place {
+                        continue;
+                    }
+                    let Some(page_id) = sikemux_pages::page_id_of(file) else {
+                        continue;
+                    };
+                    if !listed_ids.contains(page_id) && !unlisted.iter().any(|id| id == page_id) {
+                        unlisted.push(page_id.to_owned());
+                    }
+                }
+            }
+        }
+        if *place == self.place() {
+            if let Some(reading) = self.library.reading_id() {
+                if !listed_ids.contains(reading) && !unlisted.iter().any(|id| id == reading) {
+                    unlisted.push(reading.to_owned());
+                }
+            }
+        }
+        if unlisted.is_empty() {
+            return;
+        }
+        let target = Target::new(&self.asks, place.clone());
+        for page_id in unlisted {
+            let asked = target.request_typed::<call::ReadPage>(
+                PageParams::new(&page_id).without_html().without_picture(),
+            );
+            let place = place.clone();
+            cx.spawn(async move |bench, cx| {
+                let Ok(page) = asked.await else {
+                    return;
+                };
+                let Some(listed) = page.page else {
+                    return;
+                };
+                let _ = bench.update(cx, |bench, cx| {
+                    let key = (place.clone(), page_id.clone());
+                    let had_prev = bench.pages.seen_stamps.contains_key(&key);
+                    let changed = bench.pages.record_stamp(&place, &listed);
+                    if !had_prev || changed {
+                        bench.refresh_changed_pages(&place, &[page_id], cx);
+                        bench.parts.redraw_stage(cx);
+                    }
+                });
+            })
+            .detach();
         }
     }
 
     fn reload_open_pages(&self, place: &Place, updated_ids: &[String], cx: &App) {
         let local = matches!(place, Place::This);
-        let (engine, files, open_tabs): (_, _, Vec<(String, String, String)>) = {
+        let (engine, files, open_tabs): (_, _, Vec<(String, String, String, bool)>) = {
             let desks = self.desks.read(cx);
             let files = desks.page_files.clone();
             let tabs = desks
@@ -501,14 +651,23 @@ impl Workbench {
                     let files = &files;
                     strip.tabs.iter().filter_map(move |tab| {
                         let file = tab.local_file.as_deref()?;
-                        if !local && !files.is_staged(file) {
+                        let is_staged = files.is_staged(file);
+                        if !local && !is_staged {
+                            return None;
+                        }
+                        if local && is_staged && self.chat_target(agent).place() != place {
                             return None;
                         }
                         let page_id = sikemux_pages::page_id_of(file)?;
-                        updated_ids
-                            .iter()
-                            .any(|id| id == page_id)
-                            .then(|| (agent.clone(), tab.id.clone(), page_id.to_owned()))
+                        updated_ids.iter().any(|id| id == page_id).then(|| {
+                            let is_local_unstaged = local && !is_staged;
+                            (
+                                agent.clone(),
+                                tab.id.clone(),
+                                page_id.to_owned(),
+                                is_local_unstaged,
+                            )
+                        })
                     })
                 })
                 .collect();
@@ -520,29 +679,29 @@ impl Workbench {
         if open_tabs.is_empty() {
             return;
         }
-        if local {
-            for (agent, tab_id, _) in open_tabs {
-                engine.reload_tab(&agent, &tab_id);
-            }
-            return;
-        }
         let target = Target::new(&self.asks, place.clone());
-        let mut by_page: HashMap<String, Vec<(String, String)>> = HashMap::new();
-        for (agent, tab_id, page_id) in open_tabs {
-            by_page.entry(page_id).or_default().push((agent, tab_id));
+        let mut by_page: HashMap<(String, bool), Vec<(String, String)>> = HashMap::new();
+        for (agent, tab_id, page_id, is_local_unstaged) in open_tabs {
+            by_page
+                .entry((page_id, is_local_unstaged))
+                .or_default()
+                .push((agent, tab_id));
         }
-        for (page_id, tabs) in by_page {
-            let asked =
-                target.request_typed::<call::ReadPage>(PageParams::new(&page_id).without_picture());
+        for ((page_id, is_local_unstaged), tabs) in by_page {
+            let mut params = PageParams::new(&page_id).without_picture();
+            if is_local_unstaged {
+                params = params.without_html();
+            }
+            let asked = target.request_typed::<call::ReadPage>(params);
             let files = files.clone();
             let engine = engine.clone();
             crate::desk::spawn(async move {
                 let Ok(page) = asked.await else {
                     return;
                 };
-                if files.kept_url(&page_id, &page, false).is_ok() {
+                if let Ok(url) = files.kept_url(&page_id, &page, is_local_unstaged) {
                     for (agent, tab_id) in tabs {
-                        engine.reload_tab(&agent, &tab_id);
+                        engine.reload_tab_at(&agent, &tab_id, Some(&url));
                     }
                 }
             });
@@ -804,14 +963,19 @@ impl Workbench {
                     return;
                 }
                 let first = bench.pages.listed_in(&key.0, &key.1).is_none();
+                let check_open = bench.pages.broad_listed_check.remove(&key);
                 match reply {
                     Ok(pages) => {
+                        let changed = bench.pages.record_stamps(&key.0, &pages);
                         bench.notify_new_received_pages(&pages, cx);
                         bench
                             .pages
                             .missing_refresh
                             .retain(|(place, f, _)| *place != key.0 || *f != key.1);
                         bench.pages.listed.insert(key.clone(), Some(pages));
+                        if check_open && !changed.is_empty() {
+                            bench.refresh_changed_pages(&key.0, &changed, cx);
+                        }
                         bench.redraw_pages(cx);
                     }
                     Err(_) => {
@@ -830,6 +994,7 @@ impl Workbench {
 
     fn reload_session_pages(&mut self, agent: &str, target: Target, cx: &mut Context<Self>) {
         let agent = agent.to_owned();
+        let place = target.place().clone();
         let rev = self.pages.next_generation();
         self.pages.session_gen.insert(agent.clone(), rev);
         let asked = target.request_typed::<call::ListPages>(PagesParams {
@@ -843,9 +1008,14 @@ impl Workbench {
                 if bench.pages.session_gen.get(&agent).copied() != Some(rev) {
                     return;
                 }
+                let check_open = bench.pages.broad_session_check.remove(&agent);
                 match reply {
                     Ok(pages) => {
+                        let changed = bench.pages.record_stamps(&place, &pages);
                         bench.pages.session_listed.insert(agent, Some(pages));
+                        if check_open && !changed.is_empty() {
+                            bench.refresh_changed_pages(&place, &changed, cx);
+                        }
                         bench.parts.redraw_stage(cx);
                     }
                     Err(_) => {

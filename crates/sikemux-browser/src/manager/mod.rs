@@ -594,6 +594,8 @@ pub struct BrowserManager {
     pub(crate) private_picturer: crate::preview::PicturerSlot,
     /// Bounded pool of private off-screen views for concurrent Library card captures.
     pub(crate) card_pool: crate::preview::CardPool,
+    #[cfg(test)]
+    pub(crate) recorded_refreshes: Mutex<Vec<(String, artifacts::SameDocRefresh, String)>>,
 }
 
 impl BrowserManager {
@@ -627,6 +629,8 @@ impl BrowserManager {
             picturer: crate::preview::PicturerSlot::new(),
             private_picturer: crate::preview::PicturerSlot::new(),
             card_pool: crate::preview::CardPool::new(),
+            #[cfg(test)]
+            recorded_refreshes: Mutex::default(),
         });
         crate::discard::watch_pressure(Arc::downgrade(&manager));
         crate::discard::watch_idle_artifacts(Arc::downgrade(&manager));

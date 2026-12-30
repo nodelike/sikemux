@@ -498,6 +498,40 @@ impl Tab {
         });
     }
 
+    pub fn reload_from_origin(&self) {
+        self.held.with(|page| {
+            crate::windows::devtools(
+                page,
+                "Page.reload",
+                &serde_json::json!({ "ignoreCache": true }),
+                |_| {},
+            );
+        });
+    }
+
+    pub fn reload_from_origin_at(&self, expected_url: &str) {
+        let expected = expected_url.to_owned();
+        self.held.with(move |page| {
+            let mut url = PWSTR::null();
+            // SAFETY: on the window's thread, with the page's live webview.
+            let current = unsafe { page.webview.Source(&mut url) }
+                .ok()
+                .map(|()| take_pwstr(url));
+            if crate::tab::same_document_url(current.as_deref(), &expected) {
+                crate::windows::devtools(
+                    page,
+                    "Page.reload",
+                    &serde_json::json!({ "ignoreCache": true }),
+                    |_| {},
+                );
+            } else {
+                let url = HSTRING::from(expected);
+                // SAFETY: on the window's thread, with the page's live webview.
+                let _ = unsafe { page.webview.Navigate(&url) };
+            }
+        });
+    }
+
     pub fn navigate(&self, url: &str) {
         let url = HSTRING::from(url);
         self.held.with(move |page| {

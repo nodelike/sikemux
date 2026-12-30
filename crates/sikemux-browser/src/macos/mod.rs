@@ -823,6 +823,11 @@ pub fn load(webview: &WKWebView, url: &str) {
     });
 }
 
+pub(crate) fn current_url(webview: &WKWebView) -> Option<String> {
+    let url = delegates::address_of(webview);
+    (!url.is_empty()).then_some(url)
+}
+
 pub(crate) fn load_after(
     webview: &WKWebView,
     url: &str,

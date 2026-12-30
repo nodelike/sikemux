@@ -47,12 +47,18 @@ pub struct LocalFiles {
     shares: Mutex<HashMap<PathBuf, Share>>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ShareTarget {
+    /// A folder's name and where it is, served whole under that name.
+    media: Option<(String, PathBuf)>,
+    written_in: Option<PathBuf>,
+}
+
 struct Share {
     root: PathBuf,
     port: u16,
     token: String,
-    media: Option<(String, PathBuf)>,
-    written_in: Option<PathBuf>,
+    target: Arc<Mutex<ShareTarget>>,
     /// Dropping it stops the share's server.
     _stop: tokio::sync::oneshot::Sender<()>,
 }
@@ -115,8 +121,10 @@ impl LocalFiles {
             root: resolved.root,
             only: resolved.only,
             memory: None,
-            media: resolved.media,
-            written_in: resolved.written_in,
+            target: Arc::new(Mutex::new(ShareTarget {
+                media: resolved.media,
+                written_in: resolved.written_in,
+            })),
             token: token.clone(),
             port,
         };
@@ -157,8 +165,10 @@ impl LocalFiles {
             root: PathBuf::new(),
             only: None,
             memory: Some((name.to_owned(), Arc::new(html))),
-            media: None,
-            written_in,
+            target: Arc::new(Mutex::new(ShareTarget {
+                media: None,
+                written_in,
+            })),
             token: token.clone(),
             port,
         };
@@ -222,11 +232,13 @@ impl LocalFiles {
     ) -> Result<(u16, String), String> {
         let key = only.clone().unwrap_or_else(|| root.to_path_buf());
         let mut shares = self.shares.locked();
-        let same = |share: &&Share| share.media == media && share.written_in == written_in;
-        if let Some(share) = shares.get(&key).filter(same) {
+        if let Some(share) = shares.get(&key) {
+            // Update media and written_in in place so already-open tabs keep their live loopback URL.
+            let mut target = share.target.locked();
+            target.media = media;
+            target.written_in = written_in;
             return Ok((share.port, share.token.clone()));
         }
-        shares.remove(&key);
         if shares.len() >= MAX_SHARES {
             return Err(format!(
                 "already showing {MAX_SHARES} local files; close some of their tabs to show another"
@@ -242,12 +254,12 @@ impl LocalFiles {
             .map_err(|error| error.to_string())?
             .port();
         let token = uuid::Uuid::new_v4().simple().to_string();
+        let target = Arc::new(Mutex::new(ShareTarget { media, written_in }));
         let folder = Folder {
             root: root.to_path_buf(),
             only,
             memory: None,
-            media: media.clone(),
-            written_in: written_in.clone(),
+            target: target.clone(),
             token: token.clone(),
             port,
         };
@@ -264,8 +276,7 @@ impl LocalFiles {
             root: root.to_path_buf(),
             port,
             token: token.clone(),
-            media,
-            written_in,
+            target,
             _stop: stop,
         };
         shares.insert(key, share);
@@ -399,9 +410,8 @@ struct Folder {
     root: PathBuf,
     only: Option<PathBuf>,
     memory: Option<(String, Arc<Vec<u8>>)>,
-    /// A folder's name and where it is, served whole under that name.
-    media: Option<(String, PathBuf)>,
-    written_in: Option<PathBuf>,
+    /// Live media and written_in folders read per request so overwrites never drop the listener.
+    target: Arc<Mutex<ShareTarget>>,
     token: String,
     port: u16,
 }
@@ -507,7 +517,11 @@ impl Folder {
                 return Answer::Bytes(bytes.clone(), content_type(Path::new(name)));
             }
         }
-        let media = (self.media.as_ref())
+        let (media_entry, written_in) = {
+            let target = self.target.locked();
+            (target.media.clone(), target.written_in.clone())
+        };
+        let media = (media_entry.as_ref())
             .and_then(|(name, media)| Some((media, relative.strip_prefix(name).ok()?)));
         if let Some((media, inside)) = media {
             return match sikemux_process::files::real_path(media.join(inside)) {
@@ -534,7 +548,7 @@ impl Folder {
                 })
         });
         let found = found.or_else(|| {
-            let folder = self.written_in.as_ref()?;
+            let folder = written_in.as_ref()?;
             let found = sikemux_process::files::real_path(folder.join(&relative)).ok()?;
             found.starts_with(folder).then_some(found)
         });

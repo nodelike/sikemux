@@ -279,6 +279,32 @@ impl Tab {
         });
     }
 
+    pub fn reload_from_origin(&self) {
+        self.run(|webview| {
+            // SAFETY: as above.
+            crate::macos::out_of_fullscreen(webview, |webview| unsafe {
+                let _ = webview.reloadFromOrigin();
+            })
+        });
+    }
+
+    /// Reloads skipping the cache when the live view is still on `expected_url` (ignoring hash
+    /// fragments), or navigates back to `expected_url` if the document drifted (e.g. `pushState`).
+    pub fn reload_from_origin_at(&self, expected_url: &str) {
+        let expected = expected_url.to_owned();
+        self.run(move |webview| {
+            let current = crate::macos::current_url(webview);
+            if same_document_url(current.as_deref(), &expected) {
+                // SAFETY: as above.
+                crate::macos::out_of_fullscreen(webview, |webview| unsafe {
+                    let _ = webview.reloadFromOrigin();
+                });
+            } else {
+                crate::macos::load(webview, &expected);
+            }
+        });
+    }
+
     pub fn navigate(&self, url: &str) {
         let url = url.to_owned();
         self.run(move |webview| crate::macos::load(webview, &url));
@@ -363,6 +389,14 @@ impl Tab {
         });
         receiver.await.map_err(|_| "the tab went away".to_string())
     }
+}
+
+/// True when `current` and `expected` refer to the same document (ignoring hash fragments).
+pub(crate) fn same_document_url(current: Option<&str>, expected: &str) -> bool {
+    let Some(current) = current else {
+        return false;
+    };
+    current.split('#').next().unwrap_or(current) == expected.split('#').next().unwrap_or(expected)
 }
 
 #[cfg(target_os = "linux")]

@@ -11,8 +11,7 @@ fn folder() -> (tempfile::TempDir, Folder) {
         root,
         only: None,
         memory: None,
-        media: None,
-        written_in: None,
+        target: Arc::new(Mutex::new(ShareTarget::default())),
         token: "t0k".into(),
         port: 4000,
     };
@@ -191,4 +190,81 @@ async fn compressed_pages_are_decompressed_over_loopback() {
     );
     assert!(!response.contains("id=\"sikemux-theme\""), "{response}");
     assert!(response.contains("<p>zstd page</p>"), "{response}");
+}
+
+async fn http_get(port: u16, path: &str) -> String {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    response
+}
+
+#[tokio::test]
+async fn overwriting_page_keeps_port_and_token_while_updating_written_in_and_media() {
+    let dir = tempfile::tempdir().unwrap();
+    let pages = dir.path().join("pages");
+    let dir_a = dir.path().join("dir_a");
+    let dir_b = dir.path().join("dir_b");
+    let media_dir = dir.path().join("media_v2");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    std::fs::create_dir_all(&media_dir).unwrap();
+    std::fs::write(dir_a.join("only_a.txt"), "from-dir-a").unwrap();
+    std::fs::write(dir_a.join("shared.txt"), "stale-a").unwrap();
+    std::fs::write(dir_b.join("shared.txt"), "fresh-b").unwrap();
+    std::fs::write(media_dir.join("clip.txt"), "media-v2-bytes").unwrap();
+
+    let src_v1 = dir_a.join("doc.html");
+    std::fs::write(&src_v1, "<!doctype html><p>version 1</p>").unwrap();
+    let published = sikemux_pages::publish(&pages, &src_v1, "Doc").unwrap();
+    let zst_path = sikemux_pages::compressed_file(&pages, &published.id);
+    assert!(zst_path.is_file());
+
+    let files = LocalFiles::default();
+    let url_v1 = files
+        .page_url(&zst_path, None, Some(dir_a.as_path()))
+        .unwrap();
+    let (port_v1, token_v1, _) = share_address(&url_v1).unwrap();
+
+    let v1_body = http_get(port_v1, Url::parse(&url_v1).unwrap().path()).await;
+    assert!(v1_body.starts_with("HTTP/1.1 200"), "{v1_body}");
+    assert!(v1_body.contains("<p>version 1</p>"), "{v1_body}");
+    let v1_asset = http_get(port_v1, &format!("/{token_v1}/shared.txt")).await;
+    assert!(v1_asset.ends_with("\r\n\r\nstale-a"), "{v1_asset}");
+
+    // Overwrite the same compressed artifact on disk and switch written_in + media.
+    sikemux_pages::write_compressed_html(&pages, &published.id, "<!doctype html><p>version 2</p>")
+        .unwrap();
+
+    let url_v2 = files
+        .page_url(&zst_path, Some(media_dir.as_path()), Some(dir_b.as_path()))
+        .unwrap();
+    let (port_v2, token_v2, _) = share_address(&url_v2).unwrap();
+    assert_eq!(port_v2, port_v1, "overwrite must keep the loopback port");
+    assert_eq!(token_v2, token_v1, "overwrite must keep the share token");
+    assert_eq!(url_v2, url_v1);
+
+    // Fetching the original URL serves v2 HTML and resolves assets from dir_b and media_dir only.
+    let v2_body = http_get(port_v1, Url::parse(&url_v1).unwrap().path()).await;
+    assert!(v2_body.starts_with("HTTP/1.1 200"), "{v2_body}");
+    assert!(v2_body.contains("<p>version 2</p>"), "{v2_body}");
+
+    let b_asset = http_get(port_v1, &format!("/{token_v1}/shared.txt")).await;
+    assert!(b_asset.starts_with("HTTP/1.1 200"), "{b_asset}");
+    assert!(b_asset.ends_with("\r\n\r\nfresh-b"), "{b_asset}");
+
+    let a_asset = http_get(port_v1, &format!("/{token_v1}/only_a.txt")).await;
+    assert!(
+        a_asset.starts_with("HTTP/1.1 404"),
+        "dir_a assets must no longer resolve after overwrite: {a_asset}"
+    );
+
+    let media_asset = http_get(port_v1, &format!("/{token_v1}/media_v2/clip.txt")).await;
+    assert!(media_asset.starts_with("HTTP/1.1 200"), "{media_asset}");
+    assert!(
+        media_asset.ends_with("\r\n\r\nmedia-v2-bytes"),
+        "{media_asset}"
+    );
 }

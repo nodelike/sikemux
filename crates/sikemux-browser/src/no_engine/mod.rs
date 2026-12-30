@@ -63,6 +63,14 @@ impl Tab {
         match self.0 {}
     }
 
+    pub fn reload_from_origin(&self) {
+        match self.0 {}
+    }
+
+    pub fn reload_from_origin_at(&self, _expected_url: &str) {
+        match self.0 {}
+    }
+
     pub fn navigate(&self, _url: &str) {
         match self.0 {}
     }
