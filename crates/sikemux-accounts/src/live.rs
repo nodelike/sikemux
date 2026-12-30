@@ -433,10 +433,9 @@ async fn session<A: Account>(
                         )
                     }
                     Some(LiveCloseCode::Unauthenticated) if !ready => {
-                        if account.is_pending_approval()
-                            || close_reason
-                                .as_deref()
-                                .is_some_and(is_pending_approval_close_reason)
+                        if close_reason
+                            .as_deref()
+                            .is_some_and(is_pending_approval_close_reason)
                         {
                             account.pending_approval(close_reason);
                             retry(

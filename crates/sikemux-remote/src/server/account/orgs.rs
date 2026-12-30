@@ -1643,7 +1643,11 @@ pub async fn read_on(core: &Core, server: &ServerContext) -> Option<FreshOrgs> {
             if let Some(reason) =
                 crate::accounts::auth_config::device_pending_approval_reason(status.as_u16(), &text)
             {
-                server.account.set_pending_approval(Some(reason));
+                server.account.set_pending_approval(Some(reason.clone()));
+                server.set_reach(
+                    sikemux_view::device::ServerReach::PendingApproval,
+                    Some(reason),
+                );
                 super::show_on(core, server).await;
             }
             server.account.set_orgs_policy_reachable(false);

@@ -525,14 +525,20 @@ impl Outbox {
             .collect()
     }
 
-    fn snapshot_due(&self, org: Option<&str>, member: Option<&str>, now: u64) -> Vec<OutboxEntry> {
+    fn snapshot_due(
+        &self,
+        core: &Core,
+        org: Option<&str>,
+        member: Option<&str>,
+        now: u64,
+    ) -> Vec<OutboxEntry> {
         let targeted = org.is_some() || member.is_some();
         self.stored
             .locked()
             .entries
             .iter()
             .filter(|entry| {
-                org.is_none_or(|o| entry.org == o)
+                org.is_none_or(|o| shares::orgs_equal(core, &entry.org, o))
                     && member.is_none_or(|m| entry.member == m)
                     && (targeted || entry.next_attempt_at <= now)
             })
@@ -1282,7 +1288,7 @@ pub(crate) async fn flush_outbox(core: &Arc<Core>, org: Option<&str>, member: Op
             let _ = person_calls::reclaim_forwarded(core, &ask.forward_id);
         }
     }
-    let entries = core.peer().outbox.snapshot_due(org, member, now);
+    let entries = core.peer().outbox.snapshot_due(core, org, member, now);
     if entries.is_empty() {
         return;
     }

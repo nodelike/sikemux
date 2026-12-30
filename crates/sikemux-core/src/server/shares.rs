@@ -124,7 +124,16 @@ pub(crate) fn orgs_equal(core: &Core, a: &str, b: &str) -> bool {
         sikemux_accounts::OrgRef::parse(&ca),
         sikemux_accounts::OrgRef::parse(&cb),
     ) {
-        (Some(pa), Some(pb)) => pa.server_id == pb.server_id && pa.org_id == pb.org_id,
+        (Some(pa), Some(pb)) => {
+            if pa.server_id != pb.server_id {
+                return false;
+            }
+            if !pa.server_id.is_cloud() || uuid::Uuid::parse_str(&pa.org_id).is_ok() {
+                pa.org_id.eq_ignore_ascii_case(&pb.org_id)
+            } else {
+                pa.org_id == pb.org_id
+            }
+        }
         _ => false,
     }
 }

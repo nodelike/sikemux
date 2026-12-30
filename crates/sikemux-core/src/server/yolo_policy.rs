@@ -103,9 +103,28 @@ fn resolve_org_id_for_cwd(core: &Core, cwd: &Path) -> Option<String> {
         return Some(org_id);
     }
     let folder = core.workspaces().project_of(cwd);
+    let candidate = if folder.is_empty() {
+        cwd.to_string_lossy().into_owned()
+    } else {
+        folder.clone()
+    };
+    let active_or_tampered = |org_id: String| -> Option<String> {
+        if shares::active(core, &org_id) {
+            return Some(org_id);
+        }
+        let (_, _, verification) = account::autonomy_policy_verified(core, &org_id);
+        matches!(verification, PolicyVerification::Tampered { .. }).then_some(org_id)
+    };
+    if let Some(org_id) = shares::project_org_link(core, &candidate)
+        .map(|link| link.org_id)
+        .or_else(|| shares::shared_with(core, &candidate))
+        .and_then(active_or_tampered)
+    {
+        return Some(org_id);
+    }
     let space_id = core
         .workspaces()
-        .project_by_path_or_id(&folder)
+        .project_by_path_or_id(&candidate)
         .and_then(|project| project.space)?;
     let org_id = core
         .workspaces()
@@ -113,11 +132,7 @@ fn resolve_org_id_for_cwd(core: &Core, cwd: &Path) -> Option<String> {
         .into_iter()
         .find(|space| space.id == space_id)
         .and_then(|space| space.org_id)?;
-    if shares::active(core, &org_id) {
-        return Some(org_id);
-    }
-    let (_, _, verification) = account::autonomy_policy_verified(core, &org_id);
-    matches!(verification, PolicyVerification::Tampered { .. }).then_some(org_id)
+    active_or_tampered(org_id)
 }
 
 fn org_display_name(core: &Core, org_id: &str) -> Option<String> {
@@ -2926,6 +2941,90 @@ mod tests {
         assert!(
             matches!(ver_disc, PolicyVerification::Tampered { .. }),
             "disconnected non-Cloud org must fail closed: {ver_disc:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn org_project_linked_outside_org_space_fails_closed_on_cold_start() {
+        use sikemux_remote::server::registry::ServerEntry;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let project_dir = dir.path().join("linked-outside-space");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+        let (_, pk) = test_keypair(89);
+        let ee_entry =
+            ServerEntry::from_origin("https://ee.acme.example", None, None, false).unwrap();
+        let ee = core.servers().add_or_update(ee_entry, false).unwrap();
+        ee.remote.stand_in(
+            iroh::SecretKey::from_bytes(&[13u8; 32]),
+            Some("usr_ee"),
+            Vec::new(),
+        );
+        ee.account
+            .set_policy_signing_keys(Some(PolicySigningKeys::new().with_default_key(pk)));
+        // Cold offline start: no orgs.json loaded (shares::active == false) and no orgs-policy.json.
+        ee.account.set_orgs_policy_reachable(false);
+
+        let canonical_org = ee.canonical_org_id("org-acme");
+        let project = workspace::add_project(
+            &core,
+            sikemux_calls::workspace::AddProjectParams::at(project_dir.clone()),
+        )
+        .await
+        .unwrap();
+        // Deliberately do NOT put the project inside an org Space; link only via project.org_project.
+        let project_id = project.id.clone();
+        core.workspaces()
+            .mutate_projects(|projects, _, _| {
+                if let Some(p) = projects.iter_mut().find(|p| p.id == project_id) {
+                    p.space = None;
+                    p.org_project = Some(sikemux_view::org_catalog::OrgProjectLink {
+                        org_id: canonical_org.clone(),
+                        org_name: Some("Acme EE".into()),
+                        org_logo: None,
+                        org_project_id: "op-standalone".into(),
+                        slug: "standalone".into(),
+                        role: sikemux_view::org_catalog::ProjectRole::Contributor,
+                        can_write: true,
+                        can_manage: false,
+                        can_approve_production: false,
+                        git_permission: sikemux_calls::org_catalog::GitPermission::Write,
+                        org_sync_state: sikemux_view::org_catalog::OrgSyncState::Active,
+                        execution_policy: None,
+                        access_source: Some(
+                            sikemux_calls::org_catalog::ProjectAccessSource::Direct,
+                        ),
+                        via_break_glass: false,
+                        vault_epoch: Some(1),
+                        last_synced_at: Some(1),
+                        paused: false,
+                        discoverable: false,
+                        pending_server_move: None,
+                    });
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(
+            shares::project_org(&core, &project_dir).is_none(),
+            "cold offline start should have shares::active == false"
+        );
+        let (mode, reason) = enforce_launch(&core, &project_dir, PermissionMode::Bypass, "claude");
+        assert_eq!(
+            mode,
+            PermissionMode::WorkspaceWrite,
+            "org_project-linked project outside an org Space must fail closed on cold start"
+        );
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|r| r.contains("orgs-policy.json is missing")),
+            "expected fail-closed missing policy reason, got: {reason:?}"
         );
     }
 }

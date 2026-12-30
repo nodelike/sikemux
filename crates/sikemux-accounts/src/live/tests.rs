@@ -629,3 +629,38 @@ async fn a_host_pending_approval_waits_without_signing_out() {
         )]
     );
 }
+
+#[tokio::test]
+async fn a_previously_pending_host_rejected_with_4401_fails_closed() {
+    let server = Server::new().await;
+    let account = Fake::new(Want::Stay);
+    // Simulate a host that was previously flagged as pending approval.
+    account.pending_approval(Some("Awaiting org admin approval".into()));
+    assert!(account.is_pending_approval());
+
+    let (_changed, mut watching) = watch::channel(());
+    let app = LiveApp {
+        platform: crate::protocol::Platform::Macos,
+        version: "0.0.0-test".into(),
+    };
+    let url = url(&server.base());
+    let outbox = Outbox::default();
+    let ended = session(&*account, &url, None, &app, &outbox, &mut watching);
+    let rejected = async {
+        server
+            .greet(&account)
+            .await
+            .close_with_reason(4401, "device not permitted")
+            .await;
+    };
+    let (ended, ()) = tokio::join!(ended, rejected);
+    assert!(
+        matches!(ended, Ended::Done),
+        "rejected/revoked device receiving 4401 must fail closed with Ended::Done"
+    );
+    assert_eq!(
+        *account.removed.lock().unwrap(),
+        Some(None),
+        "4401 rejection must call account.removed(None)"
+    );
+}

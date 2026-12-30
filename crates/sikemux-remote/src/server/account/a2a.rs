@@ -162,6 +162,18 @@ fn parse_error_message(status: StatusCode, said: &str) -> String {
     }
 }
 
+fn flat_retryable_a2a_error(status: StatusCode, said: &str) -> Option<String> {
+    if status != StatusCode::FORBIDDEN {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_str(said).ok()?;
+    let code = parsed.get("error").and_then(serde_json::Value::as_str)?;
+    if matches!(code, "device_pending_approval" | "revocation_epoch_stale") {
+        return Some(parse_error_message(status, said));
+    }
+    None
+}
+
 async fn classify_refusal(
     core: Option<&Core>,
     server: &ServerContext,
@@ -181,6 +193,12 @@ async fn classify_refusal(
             super::show_on(core, server).await;
         }
         return A2AHttpError::Retryable(reason);
+    }
+    // EE host-routes return flat {"error":"device_pending_approval"|"revocation_epoch_stale"}
+    // which may refer to the target host or a per-org standing check; retry without mutating
+    // the sender's own ServerReach::PendingApproval state.
+    if let Some(msg) = flat_retryable_a2a_error(status, &said) {
+        return A2AHttpError::Retryable(msg);
     }
     let msg = parse_error_message(status, &said);
     if is_retryable_http_status(status) {
@@ -347,6 +365,7 @@ pub async fn post_dead_drop_on(
 /// Lists pending dead-drop envelopes for this host from `GET /v1/account/dead-drops`.
 /// Returns an empty list on `404` so hosts connected to MIT/non-EE servers stay quiet.
 pub async fn list_dead_drops_on(
+    core: Option<&Core>,
     server: &ServerContext,
     limit: usize,
     scope_id: Option<&str>,
@@ -370,9 +389,9 @@ pub async fn list_dead_drops_on(
         return Ok(DeadDropListResponse::default());
     }
     if !status.is_success() {
-        return Err(classify_refusal(None, server, response).await.into());
+        return Err(classify_refusal(core, server, response).await.into());
     }
-    clear_pending_approval_if_set(None, server).await;
+    clear_pending_approval_if_set(core, server).await;
     let bytes = response.bytes().await.map_err(|error| {
         CoreError::unreachable("the accounts server's dead-drop list broke off", &error)
     })?;
@@ -400,6 +419,7 @@ fn encode_path_segment(segment: &str) -> String {
 
 /// Acknowledges and deletes a processed dead-drop message via `DELETE /v1/account/dead-drops/:id`.
 pub async fn ack_dead_drop_on(
+    core: Option<&Core>,
     server: &ServerContext,
     message_id: &str,
 ) -> CoreResult<DeadDropAckResponse> {
@@ -415,9 +435,9 @@ pub async fn ack_dead_drop_on(
         });
     }
     if !status.is_success() {
-        return Err(classify_refusal(None, server, response).await.into());
+        return Err(classify_refusal(core, server, response).await.into());
     }
-    clear_pending_approval_if_set(None, server).await;
+    clear_pending_approval_if_set(core, server).await;
     let bytes = response.bytes().await.map_err(|error| {
         CoreError::unreachable("the accounts server's dead-drop ack broke off", &error)
     })?;
@@ -428,4 +448,99 @@ pub async fn ack_dead_drop_on(
                 "the accounts server's dead-drop ack could not be read: {error}"
             ))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::registry::{ServerContext, ServerEntry};
+    use sikemux_view::device::ServerReach;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn mock_response_for(
+        client: &reqwest::Client,
+        status_line: &'static str,
+        body: &'static str,
+    ) -> reqwest::Response {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        client
+            .get(format!("http://{addr}/test"))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn flat_device_pending_approval_and_stale_epoch_retry_without_marking_sender_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = ServerEntry::from_origin("https://ee.acme.example", None, None, false).unwrap();
+        let server = ServerContext::new(entry, Some(dir.path())).unwrap();
+        let client = server.http_client().unwrap();
+
+        let flat_pending = mock_response_for(
+            &client,
+            "403 Forbidden",
+            r#"{"error":"device_pending_approval","message":"Target device awaiting admin approval"}"#,
+        )
+        .await;
+        let err = classify_refusal(None, &server, flat_pending).await;
+        assert_eq!(
+            err,
+            A2AHttpError::Retryable("Target device awaiting admin approval".into())
+        );
+        assert!(
+            server.account.pending_approval_reason().is_none(),
+            "flat host-routes device_pending_approval must NOT mark the sender's own account pending"
+        );
+        assert_ne!(
+            server.reach().0,
+            ServerReach::PendingApproval,
+            "flat host-routes device_pending_approval must NOT put the sender's server in PendingApproval"
+        );
+
+        let flat_stale = mock_response_for(
+            &client,
+            "403 Forbidden",
+            r#"{"error":"revocation_epoch_stale","message":"PeerTicketV2 has been superseded by an org revocation."}"#,
+        )
+        .await;
+        let stale_err = classify_refusal(None, &server, flat_stale).await;
+        assert_eq!(
+            stale_err,
+            A2AHttpError::Retryable(
+                "PeerTicketV2 has been superseded by an org revocation.".into()
+            )
+        );
+        assert!(server.account.pending_approval_reason().is_none());
+
+        let nested_pending = mock_response_for(
+            &client,
+            "403 Forbidden",
+            r#"{"error":{"code":"device_pending_approval","message":"This device is awaiting approval"}}"#,
+        )
+        .await;
+        let nested_err = classify_refusal(None, &server, nested_pending).await;
+        assert_eq!(
+            nested_err,
+            A2AHttpError::Retryable("This device is awaiting approval".into())
+        );
+        assert_eq!(
+            server.account.pending_approval_reason().as_deref(),
+            Some("This device is awaiting approval")
+        );
+        assert_eq!(server.reach().0, ServerReach::PendingApproval);
+    }
 }

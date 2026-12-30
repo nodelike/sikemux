@@ -3030,19 +3030,24 @@ pub(crate) async fn pull_dead_drops_once(core: &Arc<Core>, server_id: &ServerId)
     let mut seen: HashSet<String> = HashSet::new();
     let mut cursor: Option<String> = None;
     for _ in 0..MAX_DEAD_DROP_PAGES {
-        let page =
-            match a2a::list_dead_drops_on(&server, DEAD_DROP_PAGE_LIMIT, None, cursor.as_deref())
-                .await
-            {
-                Ok(page) => page,
-                Err(error) => {
-                    eprintln!(
-                        "sikemux core: dead-drop list failed on {}: {error}",
-                        server.server_id
-                    );
-                    return;
-                }
-            };
+        let page = match a2a::list_dead_drops_on(
+            Some(core),
+            &server,
+            DEAD_DROP_PAGE_LIMIT,
+            None,
+            cursor.as_deref(),
+        )
+        .await
+        {
+            Ok(page) => page,
+            Err(error) => {
+                eprintln!(
+                    "sikemux core: dead-drop list failed on {}: {error}",
+                    server.server_id
+                );
+                return;
+            }
+        };
         let next_cursor = page
             .next_cursor
             .as_deref()
@@ -3086,7 +3091,7 @@ pub(crate) async fn pull_dead_drops_once(core: &Arc<Core>, server_id: &ServerId)
                 _ => {}
             }
             if should_ack {
-                match a2a::ack_dead_drop_on(&server, &envelope.message_id).await {
+                match a2a::ack_dead_drop_on(Some(core), &server, &envelope.message_id).await {
                     Ok(_) => acked_on_page += 1,
                     Err(error) => {
                         eprintln!(

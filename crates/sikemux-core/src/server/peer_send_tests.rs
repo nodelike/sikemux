@@ -2729,7 +2729,7 @@ async fn outbox_durability_backoff_ttl_revocation_and_dead_drop_cursor_paginatio
     );
 
     // Retryable failure increments attempts and pushes next_attempt_at into the future.
-    let fresh_entry = core.peer().outbox.snapshot_due(None, None, now);
+    let fresh_entry = core.peer().outbox.snapshot_due(&core, None, None, now);
     assert_eq!(fresh_entry.len(), 2);
     let retry_entry = fresh_entry
         .iter()
@@ -2742,7 +2742,7 @@ async fn outbox_durability_backoff_ttl_revocation_and_dead_drop_cursor_paginatio
     assert!(
         core.peer()
             .outbox
-            .snapshot_due(None, None, now + 1000)
+            .snapshot_due(&core, None, None, now + 1000)
             .iter()
             .all(|e| e.id != "fresh-retry"),
         "entry in exponential backoff must not be due immediately on periodic flush"
@@ -2751,7 +2751,7 @@ async fn outbox_durability_backoff_ttl_revocation_and_dead_drop_cursor_paginatio
     assert_eq!(
         core.peer()
             .outbox
-            .snapshot_due(Some("org-1"), Some("mem-a"), now + 1000)
+            .snapshot_due(&core, Some("org-1"), Some("mem-a"), now + 1000)
             .len(),
         1
     );
@@ -2759,7 +2759,7 @@ async fn outbox_durability_backoff_ttl_revocation_and_dead_drop_cursor_paginatio
     let after_backoff =
         core.peer()
             .outbox
-            .snapshot_due(None, None, now + OUTBOX_BACKOFF_BASE_MS + 1);
+            .snapshot_due(&core, None, None, now + OUTBOX_BACKOFF_BASE_MS + 1);
     let due_retry = after_backoff
         .iter()
         .find(|e| e.id == "fresh-retry")
@@ -2775,7 +2775,7 @@ async fn outbox_durability_backoff_ttl_revocation_and_dead_drop_cursor_paginatio
         .snapshot_for(Some("org-1"), Some("mem-revoked"))
         .is_empty());
 
-    // 2. Dead-drop nextCursor pagination: 3 pages — pull_dead_drops_once MUST walk all 3 cursors.
+    // 2. Dead-drop nextCursor pagination: 3 pages; pull_dead_drops_once MUST walk all 3 cursors.
     let receiver_secret = iroh::SecretKey::from_bytes(&[61u8; 32]);
     let seen_cursors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let seen_cursors_srv = Arc::clone(&seen_cursors);
@@ -2858,6 +2858,47 @@ async fn work_status_bypasses_pending_trust_for_outbound_work_and_multi_server_o
         "bare Cloud org must NEVER collide with srv_<id>/<same-org>"
     );
     assert!(crate::server::shares::orgs_equal(&core, &ee_org, &ee_org));
+    let ee_org_lower = ee.canonical_org_id("550e8400-e29b-41d4-a716-446655440000");
+    assert!(
+        crate::server::shares::orgs_equal(&core, &ee_org, &ee_org_lower),
+        "EE orgs_equal must compare org_id case-insensitively"
+    );
+    assert!(
+        crate::server::shares::orgs_equal(
+            &core,
+            "550E8400-E29B-41D4-A716-446655440000",
+            "550e8400-e29b-41d4-a716-446655440000"
+        ),
+        "UUID org IDs must compare case-insensitively"
+    );
+    assert!(
+        !crate::server::shares::orgs_equal(&core, "org_ClerkCase1", "org_clerkcase1"),
+        "Clerk Cloud org IDs must remain case-sensitive"
+    );
+
+    // Outbox::snapshot_due must match EE outbox entries across UUID case differences via orgs_equal.
+    let ee_now = epoch_ms();
+    core.peer().outbox.enqueue(OutboxEntry::new(
+        "ee-case-msg".into(),
+        ee_org.clone(),
+        "mem-ee".into(),
+        vec!["host-ee".into()],
+        ee_now,
+        QueuedKind::CancelGivenItem {
+            item_id: "item-ee".into(),
+        },
+    ));
+    let matched_ee =
+        core.peer()
+            .outbox
+            .snapshot_due(&core, Some(&ee_org_lower), Some("mem-ee"), ee_now);
+    assert_eq!(
+        matched_ee.len(),
+        1,
+        "targeted flush must match EE outbox entry regardless of UUID case"
+    );
+    assert_eq!(matched_ee[0].id, "ee-case-msg");
+    core.peer().outbox.remove_by_id("ee-case-msg");
 
     // 2. OutboundWorkRequest carries org_project_id, and a matching WorkStatus reply
     //    bypasses PendingTrust (even without prior allow_for_test) while still rejecting Revoked.
