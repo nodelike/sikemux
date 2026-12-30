@@ -3194,16 +3194,21 @@ pub(crate) async fn settle_with_edits(
                 )
                 .await?
             } else if *direct || agent_tool.is_none() {
-                let caller_agent = held
-                    .caller
-                    .agent
+                let raw_agent_id = approval
+                    .agent_id
                     .as_deref()
-                    .or(approval.agent_id.as_deref());
+                    .filter(|id| !id.is_empty())
+                    .or_else(|| {
+                        budget
+                            .as_ref()
+                            .map(|record| record.agent_id.as_str())
+                            .filter(|id| !id.is_empty())
+                    });
                 let project_hint = budget.as_ref().map_or("", |record| record.project.as_str());
                 if let Some(tool_name) = agent_tool.as_deref() {
                     plugins::check_org_viewer_git_pr_write_for_context(
                         core,
-                        caller_agent,
+                        raw_agent_id,
                         project_hint,
                         tool_name,
                         &effective_arguments,
@@ -3211,7 +3216,7 @@ pub(crate) async fn settle_with_edits(
                 } else {
                     plugins::check_org_viewer_git_pr_direct_call(
                         core,
-                        caller_agent,
+                        raw_agent_id,
                         project_hint,
                         plugin,
                         method,
@@ -3228,22 +3233,26 @@ pub(crate) async fn settle_with_edits(
                 done
             } else {
                 let tool_name = agent_tool.as_deref().unwrap_or(method.as_str());
-                let caller_agent = held
-                    .caller
-                    .agent
+                let raw_agent_id = approval
+                    .agent_id
                     .as_deref()
-                    .or(approval.agent_id.as_deref());
+                    .filter(|id| !id.is_empty())
+                    .or_else(|| {
+                        budget
+                            .as_ref()
+                            .map(|record| record.agent_id.as_str())
+                            .filter(|id| !id.is_empty())
+                    });
                 let project_hint = budget.as_ref().map_or("", |record| record.project.as_str());
-                plugins::check_org_viewer_git_pr_write_for_context(
-                    core,
-                    caller_agent,
-                    project_hint,
-                    tool_name,
-                    &effective_arguments,
-                )?;
                 as_caller(
                     held.caller.clone(),
-                    plugins::run_agent_tool(core, tool_name, effective_arguments.clone()),
+                    plugins::run_agent_tool(
+                        core,
+                        raw_agent_id,
+                        project_hint,
+                        tool_name,
+                        effective_arguments.clone(),
+                    ),
                 )
                 .await?
             };

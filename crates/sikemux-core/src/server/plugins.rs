@@ -762,15 +762,16 @@ async fn with_project_repo(
     Ok(arguments)
 }
 
-/// Runs a tool call that may go.
+/// Runs a tool call that may go. `agent_id` must be the raw agent id (never the display name
+/// from `vault::Caller`), and `project` may be empty when only `agent_id` is known.
 pub(crate) async fn run_agent_tool(
     core: &Arc<Core>,
+    agent_id: Option<&str>,
+    project: &str,
     name: &str,
     arguments: Value,
 ) -> Result<Value, String> {
-    if let Some(agent_id) = sikemux_plugin_api::vault::caller().and_then(|caller| caller.agent) {
-        check_org_viewer_git_pr_write_for_context(core, Some(&agent_id), "", name, &arguments)?;
-    }
+    check_org_viewer_git_pr_write_for_context(core, agent_id, project, name, &arguments)?;
     let Some(Provided(plugins)) = core.config().plugins else {
         return Err("plugins are not loaded".into());
     };

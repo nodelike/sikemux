@@ -830,7 +830,7 @@ async fn viewer_org_project_refuses_git_pr_connector_writes_while_allowing_reads
 #[tokio::test]
 async fn viewer_org_project_blocks_custom_slug_and_url_remote_mcp_writes_and_downgrades() {
     use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
-    use sikemux_plugin_api::vault::{as_caller, Caller};
+    use sikemux_plugin_api::vault::as_caller;
     use sikemux_view::org_catalog::{GitPermission, OrgProjectLink, OrgSyncState, ProjectRole};
 
     let dir = tempfile::tempdir().unwrap();
@@ -1022,7 +1022,16 @@ async fn viewer_org_project_blocks_custom_slug_and_url_remote_mcp_writes_and_dow
     }
 
     // 3. Defense-in-depth: downgrading contributor -> viewer after an approval/bundle was queued
-    //    still blocks execution inside `plugins::run_agent_tool`.
+    //    blocks execution across `run_agent_tool`, `approvals::settle_with_edits` (both non-direct
+    //    and direct branches), `attention_calls::release_bundle`, and `flush_due_bundles` (which
+    //    discards refused bundles instead of deferring them in a 60s retry loop), even when
+    //    `caller_of` populates a display name ("@Hana") distinct from the raw `agent_id` and
+    //    the queued approval/bundle has an empty project hint.
+    use crate::server::{approvals, attention_calls};
+    use sikemux_calls::attention::ReleaseBundleParams;
+    use sikemux_repo::server::attention::StoredBundle;
+    use sikemux_view::attention::{BundledOutbound, OutboundScope};
+
     core.workspaces()
         .put_agent_draft(
             serde_json::from_value(json!({
@@ -1036,20 +1045,116 @@ async fn viewer_org_project_blocks_custom_slug_and_url_remote_mcp_writes_and_dow
             .unwrap(),
         )
         .unwrap();
+    let downgrade_path = downgrade_dir.to_string_lossy().into_owned();
+    core.names().name_chief("agent-downgraded", &downgrade_path);
+    core.names().set_name("agent-downgraded", "Hana");
+
+    let downgrade_req = HarnessRequest {
+        id: "downgrade-req-1".into(),
+        project: downgrade_path,
+        agent_id: Some("agent-downgraded".into()),
+        method: "plugins.call".into(),
+        params: json!({}),
+    };
+    let real_caller = caller_of(&core, &downgrade_req);
+    assert_eq!(real_caller.agent.as_deref(), Some("@Hana"));
+
+    // Queue real approvals (both non-direct agent_tool and direct Remote MCP) while contributor.
+    approvals::propose_external_publish(
+        &core,
+        &downgrade_req,
+        "bitbucket_merge",
+        json!({ "id": 42 }),
+        real_caller.clone(),
+        None,
+    )
+    .unwrap();
+    let agent_tool_qid = core
+        .harness()
+        .questions
+        .open_ids()
+        .into_iter()
+        .next()
+        .expect("queued bitbucket_merge question id");
+    let agent_tool_approval = core
+        .harness()
+        .questions
+        .approval_of(&agent_tool_qid)
+        .expect("queued bitbucket_merge approval");
+
+    approvals::propose_external_publish(
+        &core,
+        &downgrade_req,
+        "github_enterprise_create_pull_request",
+        json!({ "title": "Ship fix" }),
+        real_caller.clone(),
+        None,
+    )
+    .unwrap();
+    let direct_qid = core
+        .harness()
+        .questions
+        .open_ids()
+        .into_iter()
+        .find(|qid| qid != &agent_tool_qid)
+        .expect("queued github_enterprise_create_pull_request question id");
+    let direct_approval = core
+        .harness()
+        .questions
+        .approval_of(&direct_qid)
+        .expect("queued github_enterprise_create_pull_request approval");
+
+    // Queue real outbound bundles using `real_caller.agent` ("@Hana") and an empty project hint so
+    // resolution MUST use raw `shown.agent_id` ("agent-downgraded"), never display `caller_agent`.
+    core.attention().queue_bundle(StoredBundle {
+        shown: BundledOutbound {
+            id: "bundle-release-downgraded".into(),
+            plugin: "sikemux.bitbucket".into(),
+            tool: "bitbucket_merge".into(),
+            scope: OutboundScope::Channel,
+            target: "pr:42".into(),
+            summary: "merge pr".into(),
+            agent_id: "agent-downgraded".into(),
+            project: String::new(),
+            at: 1,
+            release_at: u64::MAX,
+        },
+        arguments: json!({ "id": 42 }),
+        caller_agent: real_caller.agent.clone(),
+    });
+    core.attention().queue_bundle(StoredBundle {
+        shown: BundledOutbound {
+            id: "bundle-flush-downgraded".into(),
+            plugin: "mcp.github_enterprise".into(),
+            tool: "github_enterprise_create_pull_request".into(),
+            scope: OutboundScope::Channel,
+            target: "repo:acme/web".into(),
+            summary: "open pr".into(),
+            agent_id: "agent-downgraded".into(),
+            project: String::new(),
+            at: 1,
+            release_at: 1,
+        },
+        arguments: json!({ "title": "Ship fix" }),
+        caller_agent: real_caller.agent.clone(),
+    });
 
     // Initially contributor: passes viewer guard inside run_agent_tool.
     let before = as_caller(
-        Caller {
-            agent: Some("agent-downgraded".into()),
-            ..Default::default()
-        },
-        run_agent_tool(&core, "bitbucket_merge", json!({})),
+        real_caller.clone(),
+        run_agent_tool(
+            &core,
+            Some("agent-downgraded"),
+            "",
+            "bitbucket_merge",
+            json!({}),
+        ),
     )
     .await
     .unwrap_err();
     assert_eq!(before, "plugins are not loaded");
 
-    // Downgrade project to viewer role.
+    // Downgrade project to viewer role while approvals and bundles are already queued.
     core.workspaces()
         .mutate_projects(|projects, _, _| {
             for p in projects.iter_mut() {
@@ -1061,17 +1166,68 @@ async fn viewer_org_project_blocks_custom_slug_and_url_remote_mcp_writes_and_dow
         })
         .unwrap();
 
+    // 3a. Direct `run_agent_tool` call with raw agent_id is blocked.
     let after = as_caller(
-        Caller {
-            agent: Some("agent-downgraded".into()),
-            ..Default::default()
-        },
-        run_agent_tool(&core, "bitbucket_merge", json!({})),
+        real_caller.clone(),
+        run_agent_tool(
+            &core,
+            Some("agent-downgraded"),
+            "",
+            "bitbucket_merge",
+            json!({}),
+        ),
     )
     .await
     .expect_err("downgraded viewer must be blocked in run_agent_tool");
     assert!(
         after.contains("read-only") && after.contains("agent_teammate"),
-        "unexpected error after downgrade: {after}"
+        "unexpected error after downgrade in run_agent_tool: {after}"
+    );
+
+    // 3b. `approvals::settle_with_edits` (non-direct agent_tool branch) uses raw `approval.agent_id`.
+    let settle_agent_tool_err =
+        approvals::settle_with_edits(&core, &agent_tool_approval, Some(0), None)
+            .await
+            .expect_err("downgraded viewer must be blocked when settling agent_tool approval");
+    assert!(
+        settle_agent_tool_err.contains("read-only")
+            && settle_agent_tool_err.contains("agent_teammate"),
+        "unexpected settle_with_edits (agent_tool) error: {settle_agent_tool_err}"
+    );
+
+    // 3c. `approvals::settle_with_edits` (direct branch) uses raw `approval.agent_id`.
+    let settle_direct_err = approvals::settle_with_edits(&core, &direct_approval, Some(0), None)
+        .await
+        .expect_err("downgraded viewer must be blocked when settling direct approval");
+    assert!(
+        settle_direct_err.contains("read-only") && settle_direct_err.contains("agent_teammate"),
+        "unexpected settle_with_edits (direct) error: {settle_direct_err}"
+    );
+
+    // 3d. `attention_calls::release_bundle` uses raw `bundle.shown.agent_id` ahead of `@Hana`.
+    let release_err = attention_calls::release_bundle(
+        &core,
+        ReleaseBundleParams {
+            id: "bundle-release-downgraded".into(),
+            discard: false,
+        },
+    )
+    .await
+    .expect_err("downgraded viewer must be blocked in release_bundle")
+    .message;
+    assert!(
+        release_err.contains("read-only") && release_err.contains("agent_teammate"),
+        "unexpected release_bundle error: {release_err}"
+    );
+
+    // 3e. `attention_calls::flush_due_bundles` discards RBAC-refused due bundles instead of
+    //     deferring them in an indefinite 60s retry loop.
+    let flushed = attention_calls::flush_due_bundles(&core).await;
+    assert_eq!(flushed, 0);
+    assert!(
+        core.attention()
+            .get_bundle("bundle-flush-downgraded")
+            .is_none(),
+        "RBAC-refused due bundle must be removed/discarded, not deferred for retry"
     );
 }

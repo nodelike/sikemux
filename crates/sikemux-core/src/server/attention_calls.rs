@@ -147,11 +147,11 @@ pub(crate) async fn release_bundle(
             "that bundled outbound send is already being released",
         ));
     };
+    let raw_agent_id =
+        (!bundle.shown.agent_id.is_empty()).then_some(bundle.shown.agent_id.as_str());
     plugins::check_org_viewer_git_pr_write_for_context(
         core,
-        bundle.caller_agent.as_deref().or_else(|| {
-            (!bundle.shown.agent_id.is_empty()).then_some(bundle.shown.agent_id.as_str())
-        }),
+        raw_agent_id,
         &bundle.shown.project,
         &bundle.shown.tool,
         &bundle.arguments,
@@ -163,7 +163,13 @@ pub(crate) async fn release_bundle(
     };
     as_caller(
         caller,
-        plugins::run_agent_tool(core, &bundle.shown.tool, bundle.arguments.clone()),
+        plugins::run_agent_tool(
+            core,
+            raw_agent_id,
+            &bundle.shown.project,
+            &bundle.shown.tool,
+            bundle.arguments.clone(),
+        ),
     )
     .await
     .map_err(CoreError::from)?;
@@ -246,25 +252,25 @@ pub(crate) async fn flush_due_bundles(core: &Arc<Core>) -> usize {
     let now = epoch_ms();
     let due = core.attention().due_bundles(now);
     let mut flushed = 0usize;
+    let mut changed = false;
     for bundle in due {
         let Some(_guard) = InFlightBundleGuard::try_acquire(&bundle.shown.id) else {
             continue;
         };
+        let raw_agent_id =
+            (!bundle.shown.agent_id.is_empty()).then_some(bundle.shown.agent_id.as_str());
         if plugins::check_org_viewer_git_pr_write_for_context(
             core,
-            bundle.caller_agent.as_deref().or_else(|| {
-                (!bundle.shown.agent_id.is_empty()).then_some(bundle.shown.agent_id.as_str())
-            }),
+            raw_agent_id,
             &bundle.shown.project,
             &bundle.shown.tool,
             &bundle.arguments,
         )
         .is_err()
         {
-            core.attention().defer_bundle(
-                &bundle.shown.id,
-                epoch_ms().saturating_add(FAILED_BUNDLE_RETRY_MS),
-            );
+            if core.attention().remove_bundle(&bundle.shown.id).is_some() {
+                changed = true;
+            }
             continue;
         }
         let caller = Caller {
@@ -273,7 +279,13 @@ pub(crate) async fn flush_due_bundles(core: &Arc<Core>) -> usize {
         };
         match as_caller(
             caller,
-            plugins::run_agent_tool(core, &bundle.shown.tool, bundle.arguments.clone()),
+            plugins::run_agent_tool(
+                core,
+                raw_agent_id,
+                &bundle.shown.project,
+                &bundle.shown.tool,
+                bundle.arguments.clone(),
+            ),
         )
         .await
         {
@@ -289,6 +301,7 @@ pub(crate) async fn flush_due_bundles(core: &Arc<Core>) -> usize {
                         project: bundle.shown.project,
                     });
                     flushed += 1;
+                    changed = true;
                 }
             }
             Err(_) => {
@@ -299,7 +312,7 @@ pub(crate) async fn flush_due_bundles(core: &Arc<Core>) -> usize {
             }
         }
     }
-    if flushed > 0 {
+    if changed {
         core.changed(What::View);
     }
     flushed
