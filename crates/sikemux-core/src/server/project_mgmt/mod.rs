@@ -2231,10 +2231,10 @@ fn format_attach_local_repo_label(raw: &RawOperation, repo_path: &str) -> String
 }
 
 fn validate_default_access(raw: Option<&str>) -> Result<Option<&'static str>, String> {
-    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(raw) = raw else {
         return Ok(None);
     };
-    match val {
+    match raw.trim() {
         "all_members" => Ok(Some("all_members")),
         "assigned_only" => Ok(Some("assigned_only")),
         other => Err(format!(
@@ -2244,15 +2244,14 @@ fn validate_default_access(raw: Option<&str>) -> Result<Option<&'static str>, St
 }
 
 fn validate_default_project_role(raw: Option<&str>) -> Result<Option<&'static str>, String> {
-    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(raw) = raw else {
         return Ok(None);
     };
-    match val {
+    match raw.trim() {
         "viewer" => Ok(Some("viewer")),
         "contributor" => Ok(Some("contributor")),
-        "lead" => Ok(Some("lead")),
         other => Err(format!(
-            "Invalid `defaultProjectRole` `{other}`; expected `viewer`, `contributor`, or `lead`."
+            "Invalid `defaultProjectRole` `{other}`; expected `viewer` or `contributor`."
         )),
     }
 }

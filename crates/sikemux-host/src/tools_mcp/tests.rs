@@ -3650,4 +3650,41 @@ fn org_and_project_get_antigravity_always_load_when_offered_and_guide_lists_exac
         offer.manifest().is_offered(&[], false, "org"),
         "subsequent successful org_offer IPC must upgrade manifest to offer org"
     );
+
+    // 5. Concurrent independent resolve_* probes must never lose an offer via stale rebuilds.
+    for _ in 0..8 {
+        let concurrent = Offer::new(None, None, None, None, false, true, false, true);
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                concurrent.resolve_simulator(&|| Some(true));
+            });
+            scope.spawn(|| {
+                barrier.wait();
+                concurrent.resolve_advisor(&|| Some(true));
+            });
+            scope.spawn(|| {
+                barrier.wait();
+                concurrent.resolve_space_chief(&|| Some(true));
+            });
+            scope.spawn(|| {
+                barrier.wait();
+                concurrent.resolve_org_offer(&|| {
+                    Some(OrgOffer {
+                        org_space_chief: true,
+                        org_project_chief: false,
+                    })
+                });
+            });
+        });
+        let manifest = concurrent.manifest();
+        assert!(
+            manifest.is_offered(&[], false, "sim")
+                && manifest.is_offered(&[], false, "consult")
+                && manifest.is_offered(&[], false, "project")
+                && manifest.is_offered(&[], false, "org"),
+            "concurrent offer resolution must preserve all four offers in rebuilt manifest"
+        );
+    }
 }

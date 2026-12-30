@@ -1856,14 +1856,14 @@ fn tool_extra_guide_doc(tool_name: &str) -> Option<&'static str> {
         ),
         "project_plan" => Some(
             "\nOperation fields by `op` (* = required; `create` supports `ref`, referenced as `\"$<ref>\"` in downstream `projectId`/`targetProjectId`/`sourceProjectIds`/`orgProjectId`):\n\
-- create (scope: local|org): name*, ref, folder, initGit (local); slug, description, defaultAccess (all_members|assigned_only), defaultProjectRole (viewer|contributor|lead), discoverable, repos (org)\n\
+- create (scope: local|org): name*, ref, folder, initGit (local); slug, description, defaultAccess (all_members|assigned_only), defaultProjectRole (viewer|contributor), discoverable, repos (org)\n\
 - rename (scope: local|org): projectId* (or orgProjectId for org), name*\n\
 - attach_repo / detach_repo / set_primary_repo: projectId*, repoPath/repoId, alias, primary\n\
 - merge: targetProjectId*, sourceProjectIds*, stopChief\n\
 - connect_org: projectId*, orgProjectId*\n\
 - keep_local: projectId*\n\
-- publish_org: projectId*, name, slug, description, defaultAccess (all_members|assigned_only), defaultProjectRole (viewer|contributor|lead), discoverable, repos\n\
-- org_update: orgProjectId (or projectId), name, description, defaultAccess (all_members|assigned_only), defaultProjectRole (viewer|contributor|lead), discoverable\n\
+- publish_org: projectId*, name, slug, description, defaultAccess (all_members|assigned_only), defaultProjectRole (viewer|contributor), discoverable, repos\n\
+- org_update: orgProjectId (or projectId), name, description, defaultAccess (all_members|assigned_only), defaultProjectRole (viewer|contributor), discoverable\n\
 - org_attach_repo: orgProjectId (or projectId), provider*, remoteUrl*, repoSlug*, alias, defaultBranch, isPrimary\n\
 - org_detach_repo: orgProjectId (or projectId), orgRepoId*\n\
 - org_archive / org_restore: orgProjectId (or projectId)",

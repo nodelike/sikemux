@@ -2490,7 +2490,7 @@
               "slug": {"type": "string", "minLength": 1, "maxLength": 80},
               "description": {"type": "string", "maxLength": 500},
               "defaultAccess": {"type": "string", "enum": ["all_members", "assigned_only"]},
-              "defaultProjectRole": {"type": "string", "enum": ["viewer", "contributor", "lead"]},
+              "defaultProjectRole": {"type": "string", "enum": ["viewer", "contributor"]},
               "discoverable": {"type": "boolean"},
               "folder": {"type": "string", "maxLength": 4096},
               "initGit": {"type": "boolean"},

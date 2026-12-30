@@ -323,6 +323,7 @@ impl Offer {
     }
 
     fn rebuild_built(&self) {
+        let mut built_slot = self.built.locked();
         let simulator = self.simulator.locked().unwrap_or(false);
         let advisor = self.advisor.locked().unwrap_or(false);
         let space_chief = self.space_chief.locked().unwrap_or(false);
@@ -335,117 +336,145 @@ impl Offer {
             .with_org_space_chief(org.org_space_chief)
             .with_org_project_chief(org.org_project_chief)
             .offering(simulator);
-        *self.built.locked() = Arc::new(built);
+        *built_slot = Arc::new(built);
         *self.served.locked() = None;
     }
 
-    fn resolve_simulator(&self, check: &dyn Fn() -> Option<bool>) -> bool {
+    fn resolve_simulator_slot(&self, check: &dyn Fn() -> Option<bool>) -> (bool, bool) {
         if let Some(offered) = *self.simulator.locked() {
-            return offered;
+            return (offered, false);
         }
         let Some(offered) = check() else {
-            return false;
+            return (false, false);
         };
         let mut slot = self.simulator.locked();
         if let Some(existing) = *slot {
-            return existing;
+            return (existing, false);
         }
         *slot = Some(offered);
-        drop(slot);
-        if offered {
+        (offered, offered)
+    }
+
+    #[cfg(test)]
+    fn resolve_simulator(&self, check: &dyn Fn() -> Option<bool>) -> bool {
+        let (offered, changed) = self.resolve_simulator_slot(check);
+        if changed {
             self.rebuild_built();
         }
         offered
     }
 
-    fn resolve_advisor(&self, check: &dyn Fn() -> Option<bool>) -> bool {
+    fn resolve_advisor_slot(&self, check: &dyn Fn() -> Option<bool>) -> (bool, bool) {
         if let Some(offered) = *self.advisor.locked() {
-            return offered;
+            return (offered, false);
         }
         let Some(offered) = check() else {
-            return false;
+            return (false, false);
         };
         let mut slot = self.advisor.locked();
         if let Some(existing) = *slot {
-            return existing;
+            return (existing, false);
         }
         *slot = Some(offered);
-        drop(slot);
-        if offered {
+        (offered, offered)
+    }
+
+    #[cfg(test)]
+    fn resolve_advisor(&self, check: &dyn Fn() -> Option<bool>) -> bool {
+        let (offered, changed) = self.resolve_advisor_slot(check);
+        if changed {
             self.rebuild_built();
         }
         offered
     }
 
-    fn resolve_space_chief(&self, check: &dyn Fn() -> Option<bool>) -> bool {
+    fn resolve_space_chief_slot(&self, check: &dyn Fn() -> Option<bool>) -> (bool, bool) {
         if let Some(offered) = *self.space_chief.locked() {
-            return offered;
+            return (offered, false);
         }
         let Some(offered) = check() else {
-            return false;
+            return (false, false);
         };
         let mut slot = self.space_chief.locked();
         if let Some(existing) = *slot {
-            return existing;
+            return (existing, false);
         }
         *slot = Some(offered);
-        drop(slot);
-        if offered {
+        (offered, offered)
+    }
+
+    #[cfg(test)]
+    fn resolve_space_chief(&self, check: &dyn Fn() -> Option<bool>) -> bool {
+        let (offered, changed) = self.resolve_space_chief_slot(check);
+        if changed {
             self.rebuild_built();
         }
         offered
     }
 
-    fn resolve_org_offer(&self, check: &dyn Fn() -> Option<OrgOffer>) -> OrgOffer {
+    fn resolve_org_offer_slot(&self, check: &dyn Fn() -> Option<OrgOffer>) -> (OrgOffer, bool) {
         if let Some(offered) = *self.org_offer.locked() {
-            return offered;
+            return (offered, false);
         }
         let Some(offered) = check() else {
-            return OrgOffer::default();
+            return (OrgOffer::default(), false);
         };
         let mut slot = self.org_offer.locked();
         if let Some(existing) = *slot {
-            return existing;
+            return (existing, false);
         }
         *slot = Some(offered);
-        drop(slot);
-        if offered.org_space_chief || offered.org_project_chief {
+        let changed = offered.org_space_chief || offered.org_project_chief;
+        (offered, changed)
+    }
+
+    #[cfg(test)]
+    fn resolve_org_offer(&self, check: &dyn Fn() -> Option<OrgOffer>) -> OrgOffer {
+        let (offered, changed) = self.resolve_org_offer_slot(check);
+        if changed {
             self.rebuild_built();
         }
         offered
     }
 
     fn resolve_all_offers(&self, relays: &Relays, fast: bool) {
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
+        let any_changed = std::thread::scope(|scope| {
+            let sim = scope.spawn(|| {
                 if fast {
-                    self.resolve_simulator(&*relays.simulator_fast);
+                    self.resolve_simulator_slot(&*relays.simulator_fast).1
                 } else {
-                    self.resolve_simulator(&*relays.simulator);
+                    self.resolve_simulator_slot(&*relays.simulator).1
                 }
             });
-            scope.spawn(|| {
+            let adv = scope.spawn(|| {
                 if fast {
-                    self.resolve_advisor(&*relays.advisor_fast);
+                    self.resolve_advisor_slot(&*relays.advisor_fast).1
                 } else {
-                    self.resolve_advisor(&*relays.advisor);
+                    self.resolve_advisor_slot(&*relays.advisor).1
                 }
             });
-            scope.spawn(|| {
+            let sc = scope.spawn(|| {
                 if fast {
-                    self.resolve_space_chief(&*relays.space_chief_fast);
+                    self.resolve_space_chief_slot(&*relays.space_chief_fast).1
                 } else {
-                    self.resolve_space_chief(&*relays.space_chief);
+                    self.resolve_space_chief_slot(&*relays.space_chief).1
                 }
             });
-            scope.spawn(|| {
+            let org = scope.spawn(|| {
                 if fast {
-                    self.resolve_org_offer(&*relays.org_offer_fast);
+                    self.resolve_org_offer_slot(&*relays.org_offer_fast).1
                 } else {
-                    self.resolve_org_offer(&*relays.org_offer);
+                    self.resolve_org_offer_slot(&*relays.org_offer).1
                 }
             });
+            sim.join().unwrap_or(false)
+                || adv.join().unwrap_or(false)
+                || sc.join().unwrap_or(false)
+                || org.join().unwrap_or(false)
         });
+        if any_changed {
+            self.rebuild_built();
+        }
     }
 
     #[cfg(test)]

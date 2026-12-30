@@ -677,31 +677,8 @@ pub(crate) async fn tool_grants(core: &Core, request: &HarnessRequest) -> Result
     if let Some(mid) = member_id {
         let seg = OrgHttp::segment("memberId", mid)?;
         let grants_path = http.ee_org_path(&format!("/members/{seg}/grants"));
-        let members_path = http.v1_org_path("/members");
-        let (grants_res, members_res) =
-            tokio::join!(http.get(&grants_path), http.get(&members_path));
-        let grants_val = grants_res?;
-        let target_org_role = members_res
-            .ok()
-            .and_then(|v| {
-                v.get("members").and_then(Value::as_array).and_then(|arr| {
-                    arr.iter()
-                        .find(|m| m.get("id").and_then(Value::as_str) == Some(mid))
-                        .and_then(|m| m.get("role").and_then(Value::as_str))
-                        .map(str::to_owned)
-                })
-            })
-            .or_else(|| {
-                grants_val
-                    .get("orgRole")
-                    .or_else(|| grants_val.pointer("/member/role"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            });
-        return Ok(normalize_member_grants_response(
-            grants_val,
-            target_org_role.as_deref(),
-        ));
+        let grants_val = http.get(&grants_path).await?;
+        return Ok(normalize_member_grants_response(grants_val));
     }
     Err("Specify one of `projectId`, `groupId`, or `memberId` to inspect grants.".to_owned())
 }
@@ -717,14 +694,15 @@ fn project_role_rank(role: Option<&str>) -> u8 {
 
 /// Recomputes `canManage` (and `canWrite` if present) on every entry of a
 /// `GET /ee/v1/orgs/:orgId/members/:memberId/grants` payload from the inspected
-/// member's own effective project/org role rather than the caller's permissions.
-fn normalize_member_grants_response(mut resp: Value, target_org_role: Option<&str>) -> Value {
+/// member's own effective project role (matching EE RBAC: `canManage` requires
+/// project `lead` with no org-admin override, and `canWrite` requires active
+/// project status + `contributor`/`lead`).
+fn normalize_member_grants_response(mut resp: Value) -> Value {
     const GRANT_LIST_KEYS: &[&str] = &["direct", "inherited", "open", "effective", "grants"];
 
     let Some(obj) = resp.as_object_mut() else {
         return resp;
     };
-    let target_is_admin = target_org_role.is_some_and(plan::is_org_admin_role);
 
     let mut project_max_rank: HashMap<String, u8> = HashMap::new();
     for key in GRANT_LIST_KEYS {
@@ -771,8 +749,13 @@ fn normalize_member_grants_response(mut resp: Value, target_org_role: Option<&st
                     .and_then(|pid| project_max_rank.get(pid).copied())
                     .unwrap_or(0);
                 let effective_rank = entry_rank.max(project_rank);
-                let member_can_manage = target_is_admin || effective_rank >= 3;
-                let member_can_write = effective_rank >= 2;
+                let is_active = item
+                    .get("status")
+                    .or_else(|| item.get("projectStatus"))
+                    .and_then(Value::as_str)
+                    != Some("archived");
+                let member_can_manage = effective_rank >= 3;
+                let member_can_write = is_active && effective_rank >= 2;
                 if item.contains_key("canManage") {
                     item.insert("canManage".to_owned(), Value::Bool(member_can_manage));
                 }
@@ -3283,7 +3266,7 @@ mod tests {
             ]
         });
 
-        let normalized = normalize_member_grants_response(raw_ee_payload, Some("member"));
+        let normalized = normalize_member_grants_response(raw_ee_payload);
         assert_eq!(normalized["inherited"][0]["role"], json!("viewer"));
         assert_eq!(
             normalized["inherited"][0]["canManage"],
@@ -3300,36 +3283,39 @@ mod tests {
         assert_eq!(normalized["open"][0]["canWrite"], json!(false));
 
         // Mixed roles on the same member: lead on proj-a (even with open viewer), contributor on
-        // proj-b, viewer on proj-c.
-        let mixed = normalize_member_grants_response(
-            json!({
-                "direct": [
-                    { "projectId": "proj-a", "role": "lead", "canManage": false, "canWrite": false },
-                    { "projectId": "proj-b", "role": "contributor", "canManage": true, "canWrite": false }
-                ],
-                "open": [
-                    { "projectId": "proj-a", "role": "viewer", "canManage": false, "canWrite": false },
-                    { "projectId": "proj-c", "role": "viewer", "canManage": true, "canWrite": true }
-                ]
-            }),
-            Some("member"),
-        );
+        // proj-b, viewer on proj-c, plus archived contributor/lead projects where canWrite is false.
+        let mixed = normalize_member_grants_response(json!({
+            "direct": [
+                { "projectId": "proj-a", "role": "lead", "status": "active", "canManage": false, "canWrite": false },
+                { "projectId": "proj-b", "role": "contributor", "status": "active", "canManage": true, "canWrite": false },
+                { "projectId": "proj-arch-c", "role": "contributor", "status": "archived", "canManage": true, "canWrite": true },
+                { "projectId": "proj-arch-l", "role": "lead", "status": "archived", "canManage": false, "canWrite": true }
+            ],
+            "open": [
+                { "projectId": "proj-a", "role": "viewer", "status": "active", "canManage": false, "canWrite": false },
+                { "projectId": "proj-c", "role": "viewer", "status": "active", "canManage": true, "canWrite": true }
+            ]
+        }));
         assert_eq!(mixed["direct"][0]["canManage"], json!(true));
         assert_eq!(mixed["direct"][0]["canWrite"], json!(true));
         assert_eq!(mixed["open"][0]["canManage"], json!(true));
         assert_eq!(mixed["open"][0]["canWrite"], json!(true));
         assert_eq!(mixed["direct"][1]["canManage"], json!(false));
         assert_eq!(mixed["direct"][1]["canWrite"], json!(true));
+        assert_eq!(mixed["direct"][2]["canManage"], json!(false));
+        assert_eq!(mixed["direct"][2]["canWrite"], json!(false));
+        assert_eq!(mixed["direct"][3]["canManage"], json!(true));
+        assert_eq!(mixed["direct"][3]["canWrite"], json!(false));
         assert_eq!(mixed["open"][1]["canManage"], json!(false));
         assert_eq!(mixed["open"][1]["canWrite"], json!(false));
 
-        // Inspected org admin genuinely has canManage=true.
-        let admin = normalize_member_grants_response(
-            json!({
-                "open": [{ "projectId": "proj-c", "role": "viewer", "canManage": false }]
-            }),
-            Some("admin"),
-        );
-        assert_eq!(admin["open"][0]["canManage"], json!(true));
+        // Org admin/owner with only `open` viewer access does NOT get canManage=true (strictly
+        // requires project `lead`; org admins must use audited break-glass on EE).
+        let admin = normalize_member_grants_response(json!({
+            "member": { "id": "mem-admin", "orgRole": "admin" },
+            "open": [{ "projectId": "proj-c", "role": "viewer", "canManage": true, "canWrite": true }]
+        }));
+        assert_eq!(admin["open"][0]["canManage"], json!(false));
+        assert_eq!(admin["open"][0]["canWrite"], json!(false));
     }
 }

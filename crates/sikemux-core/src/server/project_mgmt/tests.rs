@@ -5134,7 +5134,8 @@ async fn org_update_diff_shows_exact_field_changes_and_validates_default_project
         "expected defaultAccess and defaultProjectRole in org create diff: {create_diff}"
     );
 
-    // 4. Invalid defaultProjectRole / defaultAccess are refused during planning.
+    // 4. Invalid defaultProjectRole (including "lead" and blank) and invalid/blank defaultAccess
+    //    are refused during planning.
     let invalid = tool_plan(
         &core,
         &make_request(
@@ -5150,7 +5151,29 @@ async fn org_update_diff_shows_exact_field_changes_and_validates_default_project
                     {
                         "op": "org_update",
                         "orgProjectId": proj_uuid,
+                        "defaultProjectRole": "lead"
+                    },
+                    {
+                        "op": "org_update",
+                        "orgProjectId": proj_uuid,
+                        "defaultProjectRole": "   "
+                    },
+                    {
+                        "op": "org_update",
+                        "orgProjectId": proj_uuid,
                         "defaultAccess": "public"
+                    },
+                    {
+                        "op": "org_update",
+                        "orgProjectId": proj_uuid,
+                        "defaultAccess": ""
+                    },
+                    {
+                        "op": "create",
+                        "scope": "org",
+                        "name": "Bad Default Lead",
+                        "defaultAccess": "all_members",
+                        "defaultProjectRole": "lead"
                     }
                 ]
             }),
@@ -5160,7 +5183,7 @@ async fn org_update_diff_shows_exact_field_changes_and_validates_default_project
     .expect("invalid plan");
     assert_eq!(invalid["valid"], false);
     let refusals = invalid["refusals"].as_array().expect("refusals");
-    assert_eq!(refusals.len(), 2);
+    assert_eq!(refusals.len(), 6, "refusals: {refusals:?}");
     assert!(refusals
         .iter()
         .all(|r| r["code"] == json!("invalid_argument")));
