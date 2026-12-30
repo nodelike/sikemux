@@ -666,7 +666,7 @@ fn send_back(core: &Arc<Core>, key: &Key, waiting: &Waiting, why: &str) {
         key.1
     );
     tell(core, &waiting.agent, text);
-    let why = why.lines().next().unwrap_or_default();
+    let why = lead_bounce_summary(why);
     tell_lead(
         core,
         &waiting.agent,
@@ -677,6 +677,34 @@ fn send_back(core: &Arc<Core>, key: &Key, waiting: &Waiting, why: &str) {
         ),
         false,
     );
+}
+
+const LEAD_BOUNCE_DETAIL_MAX_CHARS: usize = 200;
+
+fn lead_bounce_summary(why: &str) -> String {
+    let mut lines = why.lines().map(str::trim).filter(|line| !line.is_empty());
+    let Some(first) = lines.next() else {
+        return String::new();
+    };
+    if !first.ends_with(':') {
+        return first.to_owned();
+    }
+    let detail = lines
+        .map(|line| strip_ansi(line).trim().to_owned())
+        .find(|line| {
+            !line.is_empty()
+                && !matches!(
+                    line.as_str(),
+                    "Failure lines:" | "Tail:" | "Fix that and land again."
+                )
+        });
+    match detail {
+        Some(line) => format!(
+            "{first} {}",
+            clip_chars(&line, LEAD_BOUNCE_DETAIL_MAX_CHARS)
+        ),
+        None => first.to_owned(),
+    }
 }
 
 /// Tells the agent's lead, when it has one, how its land went: its turn ended before the land did,
@@ -899,7 +927,16 @@ async fn fixed(
         let mut failed = false;
         for (check, files) in &fixes {
             let fix = check.fix.as_deref().unwrap_or_default();
-            if shell(&checkout, fix, &check.label, files, None, LAND_CHECK_LIMIT).is_ok() {
+            if shell(
+                &checkout,
+                fix,
+                &check.label,
+                files,
+                None,
+                land_check_limit(check),
+            )
+            .is_ok()
+            {
                 ran.push(format!("the fix of {}", check.label));
             } else {
                 failed = true;
@@ -2458,6 +2495,9 @@ fn is_land_check_failure_line(plain_line: &str) -> bool {
 /// passing output would otherwise push out of the tail.
 fn format_land_check_failure(output: &str) -> String {
     let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return "check failed with no output".to_owned();
+    }
     if trimmed.chars().count() <= LAND_CHECK_EXCERPT_MAX_CHARS {
         return trimmed.to_owned();
     }
@@ -2524,15 +2564,16 @@ fn format_land_check_failure(output: &str) -> String {
 
 /// Why `check` fails in `checkout` on `files`, or none when it passes.
 fn run_land_check(checkout: &Path, check: &LandCheck, files: &[String]) -> Option<String> {
-    let output = shell(
-        checkout,
-        &check.command,
-        &check.label,
-        files,
-        None,
-        LAND_CHECK_LIMIT,
-    )
-    .err()?;
+    run_land_check_with_limit(checkout, check, files, land_check_limit(check))
+}
+
+fn run_land_check_with_limit(
+    checkout: &Path,
+    check: &LandCheck,
+    files: &[String],
+    limit: std::time::Duration,
+) -> Option<String> {
+    let output = shell(checkout, &check.command, &check.label, files, None, limit).err()?;
     Some(format!(
         "{} fails on it:\n\n{}\nFix that and land again.",
         check.label,
@@ -2540,8 +2581,40 @@ fn run_land_check(checkout: &Path, check: &LandCheck, files: &[String]) -> Optio
     ))
 }
 
+fn format_exit_without_output(status: std::process::ExitStatus) -> String {
+    if let Some(code) = status.code() {
+        return format!("exited with code {code} (no output)");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return format!("terminated by signal {signal} (no output)");
+        }
+    }
+    format!("exited with status {status} (no output)")
+}
+
+fn format_timeout(timeout: std::time::Duration) -> String {
+    if timeout.as_secs() > 0 && timeout.subsec_millis() == 0 {
+        format!("timed out after {}s", timeout.as_secs())
+    } else if timeout.as_secs() > 0 {
+        format!("timed out after {:.1}s", timeout.as_secs_f64())
+    } else {
+        format!("timed out after {}ms", timeout.as_millis())
+    }
+}
+
+fn format_process_run_error(error: &sikemux_process::ProcessRunError) -> String {
+    match error {
+        sikemux_process::ProcessRunError::Spawn(err) => format!("failed to spawn: {err}"),
+        sikemux_process::ProcessRunError::Timeout(timeout) => format_timeout(*timeout),
+        other => other.to_string(),
+    }
+}
+
 /// Runs `script` in `dir` with `args` and `input` on standard input, its standard output on
-/// success and all it wrote when it fails.
+/// success and a non-empty diagnostic (output or exit/process error) when it fails.
 pub(super) fn shell(
     dir: &Path,
     script: &str,
@@ -2550,7 +2623,8 @@ pub(super) fn shell(
     input: Option<&[u8]>,
     limit: std::time::Duration,
 ) -> Result<String, String> {
-    let mut shell = sikemux_process::user_environment::background_shell()?;
+    let mut shell = sikemux_process::user_environment::background_shell()
+        .map_err(|error| format!("failed to prepare check shell: {error}"))?;
     shell
         .args(["-c", script, name])
         .args(args)
@@ -2560,16 +2634,33 @@ pub(super) fn shell(
         .current_dir(dir);
     match sikemux_process::run(&mut shell, input, limit, METADATA_OUTPUT_LIMIT, None) {
         Ok(ran) if ran.status.success() => Ok(String::from_utf8_lossy(&ran.stdout).into_owned()),
-        Ok(ran) => Err(format!(
-            "{}{}",
-            String::from_utf8_lossy(&ran.stdout),
-            String::from_utf8_lossy(&ran.stderr)
-        )),
-        Err(error) => Err(error.to_string()),
+        Ok(ran) => {
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&ran.stdout),
+                String::from_utf8_lossy(&ran.stderr)
+            );
+            if combined.trim().is_empty() {
+                Err(format_exit_without_output(ran.status))
+            } else {
+                Err(combined)
+            }
+        }
+        Err(error) => Err(format_process_run_error(&error)),
     }
 }
 
-pub(super) const LAND_CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+pub(super) const LAND_CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+pub(super) fn land_check_limit(check: &LandCheck) -> std::time::Duration {
+    match check.timeout_secs {
+        Some(secs) => std::time::Duration::from_secs(secs.clamp(
+            crate::tasks::config::MIN_LAND_CHECK_TIMEOUT_SECS,
+            crate::tasks::config::MAX_LAND_CHECK_TIMEOUT_SECS,
+        )),
+        None => LAND_CHECK_LIMIT,
+    }
+}
 
 const MEMBERS_CACHE_CAP: usize = 64;
 
@@ -3592,6 +3683,133 @@ mod tests {
             failure.chars().count() <= 3_600,
             "run_land_check message must stay bounded, got {} chars",
             failure.chars().count()
+        );
+    }
+
+    #[test]
+    fn run_land_check_surfaces_timeout_and_silent_failure_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = serde_json::json!({
+            "version": 1,
+            "landChecks": [
+                {
+                    "label": "quiet slow check",
+                    "command": "sleep 5",
+                    "when": ["**/*"],
+                    "timeoutSecs": 180
+                },
+                {
+                    "label": "quiet failing check",
+                    "command": "exit 7",
+                    "when": ["**/*"]
+                }
+            ]
+        });
+        let (parsed, _) = crate::tasks::config::validate(&config).unwrap();
+
+        // 1. Timeout with empty output surfaces the timeout reason in both bounce and lead summary.
+        let timeout_failure = run_land_check_with_limit(
+            dir.path(),
+            &parsed.land_checks[0],
+            &[],
+            std::time::Duration::from_millis(200),
+        )
+        .expect("check should time out");
+        assert!(
+            timeout_failure.contains("quiet slow check fails on it:"),
+            "unexpected header: {timeout_failure}"
+        );
+        assert!(
+            timeout_failure.contains("timed out after 200ms"),
+            "timeout diagnostic missing from bounce: {timeout_failure}"
+        );
+        let timeout_lead = lead_bounce_summary(&timeout_failure);
+        assert_eq!(
+            timeout_lead,
+            "quiet slow check fails on it: timed out after 200ms"
+        );
+
+        // 2. Non-zero exit with empty output surfaces exit code instead of blank lines.
+        let silent_failure =
+            run_land_check(dir.path(), &parsed.land_checks[1], &[]).expect("check should fail");
+        assert!(
+            silent_failure.contains("exited with code 7 (no output)"),
+            "exit code diagnostic missing from bounce: {silent_failure}"
+        );
+        let silent_lead = lead_bounce_summary(&silent_failure);
+        assert_eq!(
+            silent_lead,
+            "quiet failing check fails on it: exited with code 7 (no output)"
+        );
+
+        // 3. Spawn/timeout process errors and multi-line Failure lines format cleanly for leads.
+        let spawn_err = format_process_run_error(&sikemux_process::ProcessRunError::Spawn(
+            std::io::Error::new(std::io::ErrorKind::NotFound, "missing binary"),
+        ));
+        assert!(
+            spawn_err.contains("failed to spawn:") && spawn_err.contains("missing binary"),
+            "unexpected spawn error: {spawn_err}"
+        );
+        assert_eq!(
+            format_process_run_error(&sikemux_process::ProcessRunError::Timeout(
+                std::time::Duration::from_secs(180)
+            )),
+            "timed out after 180s"
+        );
+        assert_eq!(
+            lead_bounce_summary(
+                "protocol TAP tests fails on it:\n\nFailure lines:\n\u{1b}[31mnot ok 1 - early failure\u{1b}[0m\n\nTail:\n# fail 1\nFix that and land again."
+            ),
+            "protocol TAP tests fails on it: not ok 1 - early failure"
+        );
+        assert_eq!(
+            lead_bounce_summary("stacking it failed: conflict"),
+            "stacking it failed: conflict"
+        );
+        assert_eq!(
+            format_land_check_failure("   \n\t "),
+            "check failed with no output"
+        );
+    }
+
+    #[test]
+    fn land_check_limit_defaults_honors_override_and_clamps() {
+        let config = serde_json::json!({
+            "version": 1,
+            "landChecks": [
+                {
+                    "label": "default",
+                    "command": "true",
+                    "when": ["**/*"]
+                },
+                {
+                    "label": "custom",
+                    "command": "true",
+                    "when": ["**/*"],
+                    "timeoutSecs": 180
+                }
+            ]
+        });
+        let (parsed, _) = crate::tasks::config::validate(&config).unwrap();
+        assert_eq!(land_check_limit(&parsed.land_checks[0]), LAND_CHECK_LIMIT);
+        assert_eq!(LAND_CHECK_LIMIT, std::time::Duration::from_secs(120));
+        assert_eq!(
+            land_check_limit(&parsed.land_checks[1]),
+            std::time::Duration::from_secs(180)
+        );
+
+        let mut too_low = parsed.land_checks[0].clone();
+        too_low.timeout_secs = Some(0);
+        assert_eq!(
+            land_check_limit(&too_low),
+            std::time::Duration::from_secs(crate::tasks::config::MIN_LAND_CHECK_TIMEOUT_SECS)
+        );
+
+        let mut too_high = parsed.land_checks[0].clone();
+        too_high.timeout_secs = Some(9_999);
+        assert_eq!(
+            land_check_limit(&too_high),
+            std::time::Duration::from_secs(crate::tasks::config::MAX_LAND_CHECK_TIMEOUT_SECS)
         );
     }
 

@@ -1405,7 +1405,7 @@ fn format(top: &Path, changes: &mut [Change]) -> Result<Vec<Option<Vec<u8>>>, Re
                 continue;
             }
             let args = [change.path.clone()];
-            let limit = super::queue::LAND_CHECK_LIMIT;
+            let limit = super::queue::land_check_limit(check);
             let written =
                 super::queue::shell(top, format, &check.label, &args, Some(content), limit)
                     .map_err(|why| {
