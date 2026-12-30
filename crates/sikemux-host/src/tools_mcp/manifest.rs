@@ -967,7 +967,16 @@ impl Tool {
         } else {
             format!("; {}", hints.join(", "))
         };
+        let has_batch_tasks = self.name == "agent_spawn"
+            && object
+                .get("tasks")
+                .and_then(Value::as_array)
+                .is_some_and(|tasks| !tasks.is_empty());
         for name in &self.required {
+            // Batch spawns supply per-worker title/prompt inside `tasks`; top-level ones are optional.
+            if has_batch_tasks && matches!(name.as_str(), "title" | "prompt") {
+                continue;
+            }
             if !object.contains_key(name) {
                 return Err(format!("'{name}' is a required property{hint}"));
             }

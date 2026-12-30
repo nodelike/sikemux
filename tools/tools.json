@@ -1090,7 +1090,7 @@
         "to": {"description": "Name/id (comma-separated), team, or teammate#@Chief for active A2A", "type": "string", "minLength": 1, "maxLength": 2000},
         "text": {"type": "string", "minLength": 1, "maxLength": 65536},
         "answers": {"description": "Question id that agent asked you", "type": "string", "minLength": 1, "maxLength": 200},
-        "ask": {"description": "Open ask id this agent is updating", "type": "string", "minLength": 1, "maxLength": 128},
+        "ask": {"description": "Open ask id", "type": "string", "minLength": 1, "maxLength": 128},
         "why": {"description": "Decision log reason", "type": "string", "minLength": 1, "maxLength": 8192},
         "runOn": {"type": "string", "minLength": 1, "maxLength": 200}
       },
@@ -1109,76 +1109,56 @@
       "description": "Start an agent.",
       "properties": {
         "task": {"description": "Task #", "type": "integer", "minimum": 1},
-        "ask": {"description": "Open ask id this worker is updating", "type": "string", "minLength": 1, "maxLength": 128},
+        "ask": {"description": "Open ask id", "type": "string", "minLength": 1, "maxLength": 128},
         "work": {"description": "true: start work asked this turn", "type": "boolean"},
-        "cli": {"description": "claude, codex; omit for helper", "type": "string", "minLength": 1, "maxLength": 64},
+        "cli": {"description": "claude, codex", "type": "string", "minLength": 1, "maxLength": 64},
         "role": {
-          "description": "Capability tier (deep, visual, verify, fast, leaf) or org focus",
+          "description": "deep, visual, verify, fast, leaf, or focus",
           "type": "string",
           "minLength": 1,
           "maxLength": 64
         },
         "title": {"description": "Short title", "type": "string", "minLength": 1, "maxLength": 80},
-        "prompt": {"description": "Task prompt (or shared context with tasks)", "type": "string", "minLength": 1, "maxLength": 65536},
+        "prompt": {"type": "string", "minLength": 1, "maxLength": 65536},
         "tasks": {
-          "description": "Batch spawn 1-32 workers; auto-groups 2+ into one barrier",
+          "description": "Batch 1-32 [{title, prompt, ...}]",
           "type": "array",
           "minItems": 1,
           "maxItems": 32,
-          "items": {
-            "type": "object",
-            "properties": {
-              "title": {"type": "string", "minLength": 1, "maxLength": 80},
-              "prompt": {"type": "string", "minLength": 1, "maxLength": 65536},
-              "role": {"type": "string", "minLength": 1, "maxLength": 64},
-              "cli": {"type": "string", "minLength": 1, "maxLength": 64},
-              "model": {"type": "string", "minLength": 1, "maxLength": 200},
-              "effort": {"type": "string", "minLength": 1, "maxLength": 32},
-              "provider": {"type": "string", "minLength": 1, "maxLength": 64},
-              "host": {"type": "string", "minLength": 1, "maxLength": 200},
-              "checkout": {"type": "string", "enum": ["own", "shared"]},
-              "branch": {"type": "string", "minLength": 1, "maxLength": 200},
-              "repo": {"type": "string", "minLength": 1, "maxLength": 4096},
-              "project": {"type": "string", "minLength": 1, "maxLength": 4096},
-              "readOnly": {"type": "boolean"},
-              "report": {"type": "boolean"},
-              "task": {"type": "integer", "minimum": 1}
-            },
-            "required": ["title", "prompt"]
-          }
+          "items": {"type": "object"}
         },
         "model": {"type": "string", "minLength": 1, "maxLength": 200},
         "effort": {"type": "string", "minLength": 1, "maxLength": 32},
         "provider": {"description": "Model provider", "type": "string", "minLength": 1, "maxLength": 64},
-        "readOnly": {"description": "true: read-only shared worker", "type": "boolean"},
+        "readOnly": {"description": "Read-only", "type": "boolean"},
         "report": {"description": "false: silent", "type": "boolean"},
         "mode": {"type": "string", "enum": ["chat", "terminal"]},
-        "checkout": {"description": "own: isolated worktree", "type": "string", "enum": ["own", "shared"]},
-        "branch": {"description": "Own checkout branch", "type": "string", "minLength": 1, "maxLength": 200},
-        "repo": {"description": "Repo to branch from", "type": "string", "minLength": 1, "maxLength": 4096},
-        "project": {"description": "Target project (Space @Chief)", "type": "string", "minLength": 1, "maxLength": 4096},
-        "resume": {"description": "sessionId or closed remote worker", "type": "string", "minLength": 1, "maxLength": 4096},
+        "checkout": {"description": "own: worktree", "type": "string", "enum": ["own", "shared"]},
+        "branch": {"description": "Branch", "type": "string", "minLength": 1, "maxLength": 200},
+        "repo": {"description": "Repo", "type": "string", "minLength": 1, "maxLength": 4096},
+        "project": {"description": "Project (@Chief)", "type": "string", "minLength": 1, "maxLength": 4096},
+        "resume": {"description": "Session id", "type": "string", "minLength": 1, "maxLength": 4096},
         "host": {"description": "Host, auto, or os/arch", "type": "string", "minLength": 1, "maxLength": 200},
-        "uncommitted": {"description": "Carry uncommitted work", "type": "boolean"},
+        "uncommitted": {"description": "Carry dirty files", "type": "boolean"},
         "group": {
-          "description": "Completion barrier group id linking sibling workers",
+          "description": "Barrier group id",
           "type": "string",
           "minLength": 1,
           "maxLength": 128
         },
         "groupPolicy": {
-          "description": "best_effort (default) or first_fail",
+          "description": "default: best_effort",
           "type": "string",
           "enum": ["best_effort", "first_fail"]
         },
         "groupTimeoutMs": {
-          "description": "Barrier timeout ms (default 600000)",
+          "description": "Timeout ms",
           "type": "integer",
           "minimum": 1000,
           "maximum": 3600000
         }
       },
-      "required": []
+      "required": ["title", "prompt"]
     },
     {
       "name": "who_wrote",

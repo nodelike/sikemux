@@ -3505,3 +3505,41 @@ fn process_guide_warns_loopback_ports_is_outbound_only_never_listen_port() {
         "guide(tool: \"process_start\") must explain loopbackPorts is outbound-only: {action_guide}"
     );
 }
+
+#[test]
+fn agent_spawn_validates_batch_tasks_without_top_level_title_or_prompt() {
+    let manifest = Manifest::load().offering(false);
+    let spawn = manifest.tool("agent_spawn").expect("agent_spawn");
+
+    assert!(
+        spawn
+            .validate(&json!({
+                "role": "leaf",
+                "tasks": [
+                    { "title": "Shard A", "prompt": "Check A" },
+                    { "title": "Shard B", "prompt": "Check B" }
+                ]
+            }))
+            .is_ok(),
+        "batch agent_spawn with tasks should not require top-level title/prompt"
+    );
+
+    let missing_err = spawn
+        .validate(&json!({ "role": "leaf" }))
+        .expect_err("single agent_spawn without tasks must require title/prompt");
+    assert!(
+        missing_err.contains("'title' is a required property"),
+        "unexpected validation error without tasks: {missing_err}"
+    );
+
+    for invalid in [
+        json!({ "role": "leaf", "tasks": null }),
+        json!({ "role": "leaf", "tasks": false }),
+        json!({ "role": "leaf", "tasks": [] }),
+    ] {
+        assert!(
+            spawn.validate(&invalid).is_err(),
+            "agent_spawn with invalid/empty tasks must fail validation when title/prompt are omitted: {invalid}"
+        );
+    }
+}
