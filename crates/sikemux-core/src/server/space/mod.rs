@@ -533,7 +533,7 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                 let resource = format!("{collection}/{id}");
                 core.space()
                     .leases()
-                    .verify_fencing(&ns, &resource, &holder, token)?;
+                    .verify_fencing(&ns, &resource, holder, token)?;
             }
 
             let host = data::host_key(core).map_err(|error| error.to_string())?;
@@ -809,7 +809,7 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             let result =
                 core.space()
                     .leases()
-                    .acquire(&scope.namespace(), resource, &holder, ttl_ms)?;
+                    .acquire(&scope.namespace(), resource, holder, ttl_ms)?;
             Ok(serde_json::to_value(result).unwrap_or_else(|_| json!({})))
         },
         "lease_renew" => return {
@@ -825,7 +825,7 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             let lease =
                 core.space()
                     .leases()
-                    .renew(&scope.namespace(), resource, &holder, token, ttl_ms)?;
+                    .renew(&scope.namespace(), resource, holder, token, ttl_ms)?;
             Ok(serde_json::to_value(lease).unwrap_or_else(|_| json!({})))
         },
         "lease_release" => return {
@@ -840,7 +840,7 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             let released =
                 core.space()
                     .leases()
-                    .release(&scope.namespace(), resource, &holder, token)?;
+                    .release(&scope.namespace(), resource, holder, token)?;
             Ok(json!({ "released": released }))
         },
         other => return Err(format!(

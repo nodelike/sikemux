@@ -202,6 +202,8 @@ impl<B: Backend> DynBackend for BoxedBackend<B> {
     }
 }
 
+type StartedBackend<'b> = Result<(Box<dyn DynBackend + 'b>, Opened), String>;
+
 trait BackendFactory<'b>: Send + Sync {
     fn supports_instructions(&self, launch: &ChatLaunch) -> bool;
     fn effort_mid_turn(&self) -> bool;
@@ -210,7 +212,7 @@ trait BackendFactory<'b>: Send + Sync {
         launch: &'a ChatLaunch,
         brief: Option<&'a str>,
         sink: Sink,
-    ) -> BoxFut<'a, Result<(Box<dyn DynBackend + 'b>, Opened), String>>
+    ) -> BoxFut<'a, StartedBackend<'b>>
     where
         'b: 'a;
     #[cfg(unix)]
@@ -241,7 +243,7 @@ impl<'b, B: Backend + 'b> BackendFactory<'b> for Factory<B> {
         launch: &'a ChatLaunch,
         brief: Option<&'a str>,
         sink: Sink,
-    ) -> BoxFut<'a, Result<(Box<dyn DynBackend + 'b>, Opened), String>>
+    ) -> BoxFut<'a, StartedBackend<'b>>
     where
         'b: 'a,
     {

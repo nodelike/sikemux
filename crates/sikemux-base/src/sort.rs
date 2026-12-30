@@ -22,10 +22,7 @@ fn apply_permutation<T>(slice: &mut [T], order: &mut [usize]) {
             continue;
         }
         let mut cur = i;
-        loop {
-            let Some(target) = order.get(cur).copied() else {
-                break;
-            };
+        while let Some(target) = order.get(cur).copied() {
             if let Some(slot) = order.get_mut(cur) {
                 *slot = cur;
             }

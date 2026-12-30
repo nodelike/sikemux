@@ -1642,7 +1642,7 @@ pub mod mock {
                     created_at: now_iso(),
                 };
                 list.push(delta.clone());
-                sikemux_base::sort::by_key(&mut list, |d| d.seq);
+                sikemux_base::sort::by_key(list, |d| d.seq);
                 Ok(delta)
             })
         }
