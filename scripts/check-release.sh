@@ -73,14 +73,36 @@ for (const half of ["core-unit-tests", "other-tests"]) {
   if (!ciWorkflow.includes(`run: scripts/check-rust.sh ${half}\n`)) fail(`CI does not run the ${half} half of the Rust tests`);
 }
 if (!ciWorkflow.includes("run: pnpm check:helpers\n")) fail("CI does not build the helpers pnpm check builds");
-if (ciWorkflow.includes("RELEASE_ORCHESTRATOR_TOKEN")) {
-  for (const needle of [
+if (ciWorkflow.includes("secrets.RELEASE_ORCHESTRATOR_TOKEN")) {
+  const probeStep = /\n      - name: Probe macOS check runner\n[\s\S]*?(?=\n      - |\n  [a-z0-9_-]+:|\n*$)/.exec(ciWorkflow)?.[0];
+  const dispatchJob = /\n  macos-checks:\n[\s\S]*?(?=\n  [a-z0-9_-]+:|\n*$)/.exec(ciWorkflow)?.[0];
+  if (!probeStep) fail("CI references secrets.RELEASE_ORCHESTRATOR_TOKEN without the Probe macOS check runner step");
+  if (!dispatchJob) fail("CI references secrets.RELEASE_ORCHESTRATOR_TOKEN without the macos-checks job");
+  const totalSecretRefs = ciWorkflow.split("secrets.RELEASE_ORCHESTRATOR_TOKEN").length - 1;
+  const scopedSecretRefs =
+    (probeStep.split("secrets.RELEASE_ORCHESTRATOR_TOKEN").length - 1) +
+    (dispatchJob.split("secrets.RELEASE_ORCHESTRATOR_TOKEN").length - 1);
+  if (totalSecretRefs !== scopedSecretRefs) {
+    fail("CI references secrets.RELEASE_ORCHESTRATOR_TOKEN outside Probe macOS check runner and macos-checks");
+  }
+  const requiredGuards = [
+    "inputs.skip_macos != true",
+    "!inputs.ref",
     "github.repository == 'nodelike/sikemux'",
-    "github.ref == 'refs/heads/main'",
+    "github.workflow_ref == 'nodelike/sikemux/.github/workflows/ci.yml@refs/heads/main'",
     "(github.event_name == 'push' || github.event_name == 'workflow_dispatch')",
+    "github.ref == 'refs/heads/main'",
+  ];
+  for (const [label, block, indent] of [
+    ["Probe macOS check runner", probeStep, "        "],
+    ["macos-checks", dispatchJob, "    "],
   ]) {
-    if ((ciWorkflow.split(needle).length - 1) < 2) {
-      fail(`CI orchestrator macOS routing must gate both probe and dispatch steps with ${needle}`);
+    const ifClause = new RegExp(`\\n${indent}if:([\\s\\S]*?)(?=\\n${indent}[a-z_-]+:)`).exec(block)?.[1];
+    if (!ifClause) fail(`CI ${label} is missing an if: guard`);
+    for (const guard of requiredGuards) {
+      if (!ifClause.includes(guard)) {
+        fail(`CI ${label} if: guard must include ${guard}`);
+      }
     }
   }
 }

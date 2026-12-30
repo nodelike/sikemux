@@ -258,13 +258,16 @@ jobs:
           area helpers '^(helpers/(notch|voice|desktop)/|scripts/build-(notch|voice|desktop)-helper\.mjs$|scripts/generate-(notch-icons|notch-sources|wire-types)\.mjs$|crates/sikemux-(wire|view)/src/|shared/(ui|buddies|assets/agent-logos)/|brand/mark/|app/assets/icons/|crates/sikemux-core/src/assets/agent-catalog\.json$|scripts/lib/build\.mjs$|scripts/app-metadata\.mjs$)'
           area packaging '^(scripts/build-linux\.sh$|scripts/build-core\.mjs$|scripts/smoke-core\.mjs$|scripts/app-metadata\.mjs$|scripts/lib/build\.mjs$|scripts/install\.sh$|scripts/package-host\.sh$|scripts/package-browserd\.sh$|scripts/smoke-host-install\.sh$|brand/linux/|packaging/(linux|shed)/|crates/sikemux-agents/resources/sikemux_pi_tools\.ts$)'
 
-      # Route trusted main checks to private sikemux/sikemux-release (Own Mac + Blacksmith failover).
-      # Pull requests (including all forks) never enter this step and stay on GitHub-hosted macOS runners.
+      # Route direct trusted main checks to private sikemux/sikemux-release (Own Mac + Blacksmith failover).
+      # Pull requests (including all forks) and workflow_call callers (such as release.yml's
+      # mac_runner=github-macos-15 override) never enter this step and stay on GitHub-hosted macOS runners.
       - name: Probe macOS check runner
         id: mac_runner
         if: >-
           inputs.skip_macos != true &&
+          !inputs.ref &&
           github.repository == 'nodelike/sikemux' &&
+          github.workflow_ref == 'nodelike/sikemux/.github/workflows/ci.yml@refs/heads/main' &&
           (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
           github.ref == 'refs/heads/main' &&
           (steps.areas.outputs.gpui == 'true' || steps.areas.outputs.helpers == 'true' || steps.areas.outputs.simulator == 'true')
@@ -609,16 +612,18 @@ jobs:
           require "Linux compile check and core tests (aarch64)" "$LINUX_RESULT" "$linux_required"
           exit "$failed"
 
-  # Trusted main pushes route macOS checks (GPUI app tests, backdrop stills, helpers,
+  # Direct trusted main pushes route macOS checks (GPUI app tests, backdrop stills, helpers,
   # and iOS Simulator helper) directly to sikemux/sikemux-release up front to avoid
-  # GitHub-hosted macos-15 runner starvation. Pull requests stay strictly isolated on
-  # GitHub-hosted macOS runners below and never touch RELEASE_ORCHESTRATOR_TOKEN.
+  # GitHub-hosted macos-15 runner starvation. Pull requests and workflow_call callers stay
+  # on GitHub-hosted macOS runners below and never touch RELEASE_ORCHESTRATOR_TOKEN.
   macos-checks:
     name: macOS checks (sikemux-release)
     needs: changes
     if: >-
       inputs.skip_macos != true &&
+      !inputs.ref &&
       github.repository == 'nodelike/sikemux' &&
+      github.workflow_ref == 'nodelike/sikemux/.github/workflows/ci.yml@refs/heads/main' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
       github.ref == 'refs/heads/main' &&
       needs.changes.outputs.mac_route == 'orchestrator' &&
