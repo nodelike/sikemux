@@ -422,7 +422,7 @@ impl Feed {
         inner.config_options = config_options;
         inner.status = None;
         inner.fold = None;
-        self.clear_warm();
+        self.clear_warm(&inner);
         self.account(&inner);
     }
 
@@ -514,7 +514,7 @@ impl Feed {
         self.flush_locked(&mut inner);
         inner.closed = true;
         inner.fold = None;
-        self.clear_warm();
+        self.clear_warm(&inner);
         let subscribers = inner
             .subscribers
             .drain()
@@ -1173,7 +1173,7 @@ impl Feed {
         inner.closed = false;
         if inner.subscribers.is_empty() {
             inner.fold = None;
-            self.clear_warm();
+            self.clear_warm(&inner);
         }
         let bytes = inner.replay.rest();
         self.account(&inner);
@@ -1202,6 +1202,7 @@ impl Feed {
         let mut inner = self.inner.locked();
         self.flush_locked(&mut inner);
         inner.holding = true;
+        self.clear_warm(&inner);
     }
 
     /// Sends every client what it was kept from once the history is in: only that when it

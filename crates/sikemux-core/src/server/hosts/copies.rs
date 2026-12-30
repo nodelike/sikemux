@@ -503,7 +503,11 @@ fn held_here(core: &Core) -> Vec<Held> {
                         repo_identities.push(id.clone());
                     }
                 }
-                let resolved_root = crate::git::remote::root_commit(&repo_str);
+                let resolved_root = if repo_path == project.path.as_path() {
+                    root_commit.clone()
+                } else {
+                    crate::git::remote::root_commit(&repo_str)
+                };
                 if let Some(rc) = resolved_root.as_ref() {
                     if !repo_root_commits.contains(rc) {
                         repo_root_commits.push(rc.clone());

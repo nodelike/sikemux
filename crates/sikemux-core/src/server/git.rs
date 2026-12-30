@@ -422,6 +422,143 @@ fn read_chips_now(core: &Arc<Core>, folders: Vec<String>, concurrency: usize) {
     });
 }
 
+/// Debounce window for coalescing `git.follow_projects` bursts before running on `Lane::Git`.
+const FOLLOW_PROJECTS_DEBOUNCE: Duration = Duration::from_millis(100);
+
+/// Debounce window for coalescing `git.refresh_identities` bursts before running on `Lane::Git`.
+const REFRESH_IDENTITIES_DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// Single-flight debounced coalescer: collapses bursts of triggers into one debounced pass and
+/// runs one follow-up pass if another trigger arrives while work is in flight.
+#[derive(Clone, Default)]
+struct SingleFlight(Arc<Mutex<SingleFlightState>>);
+
+#[derive(Default)]
+struct SingleFlightState {
+    active: bool,
+    pending: bool,
+}
+
+impl SingleFlight {
+    fn schedule<F, Fut>(&self, debounce: Duration, mut run: F)
+    where
+        F: FnMut() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = bool> + Send + 'static,
+    {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        {
+            let mut state = self.0.locked();
+            state.pending = true;
+            if state.active {
+                return;
+            }
+            state.active = true;
+        }
+        let flight = self.clone();
+        sikemux_base::runtime::spawn_task(async move {
+            loop {
+                if !debounce.is_zero() {
+                    tokio::time::sleep(debounce).await;
+                }
+                {
+                    let mut state = flight.0.locked();
+                    state.pending = false;
+                }
+                if !run().await {
+                    let mut state = flight.0.locked();
+                    state.active = false;
+                    break;
+                }
+                let again = {
+                    let mut state = flight.0.locked();
+                    if state.pending {
+                        true
+                    } else {
+                        state.active = false;
+                        false
+                    }
+                };
+                if !again {
+                    break;
+                }
+            }
+        });
+    }
+}
+
+/// Single-flight debounced path coalescer: deduplicates queued paths across bursts and runs one
+/// follow-up batch if new paths arrive while a batch is in flight.
+#[derive(Clone, Default)]
+struct PathBatchFlight(Arc<Mutex<PathBatchState>>);
+
+#[derive(Default)]
+struct PathBatchState {
+    active: bool,
+    pending: HashSet<PathBuf>,
+}
+
+impl PathBatchFlight {
+    fn schedule<F, Fut>(&self, paths: Vec<PathBuf>, debounce: Duration, mut run: F)
+    where
+        F: FnMut(Vec<PathBuf>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = bool> + Send + 'static,
+    {
+        if paths.is_empty() || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        {
+            let mut state = self.0.locked();
+            state.pending.extend(paths);
+            if state.active {
+                return;
+            }
+            state.active = true;
+        }
+        let flight = self.clone();
+        sikemux_base::runtime::spawn_task(async move {
+            loop {
+                if !debounce.is_zero() {
+                    tokio::time::sleep(debounce).await;
+                }
+                let batch: Vec<PathBuf> = {
+                    let mut state = flight.0.locked();
+                    if state.pending.is_empty() {
+                        state.active = false;
+                        break;
+                    }
+                    state.pending.drain().collect()
+                };
+                if !run(batch).await {
+                    let mut state = flight.0.locked();
+                    state.active = false;
+                    break;
+                }
+                let again = {
+                    let mut state = flight.0.locked();
+                    if state.pending.is_empty() {
+                        state.active = false;
+                        false
+                    } else {
+                        true
+                    }
+                };
+                if !again {
+                    break;
+                }
+            }
+        });
+    }
+
+    fn remove_pending(&self, paths: &[PathBuf]) {
+        let mut state = self.0.locked();
+        for path in paths {
+            state.pending.remove(path);
+        }
+    }
+}
+
 /// What the core keeps of its projects' git: their watches, branch chips and
 /// code hosts, each by project folder.
 #[derive(Default)]
@@ -434,6 +571,8 @@ pub(crate) struct Projects {
     /// The projects whose code hosts were asked again lately, and whether their refs moved
     /// since, so a burst of commits or staging asks them once.
     refreshes: Mutex<HashMap<String, bool>>,
+    follow: SingleFlight,
+    identity_refresh: PathBatchFlight,
 }
 
 impl Projects {
@@ -667,16 +806,8 @@ pub(crate) fn pause_project(core: &Core, old_root: &Path, old_worktrees: &Path) 
     core.git().refreshes.locked().retain(|key, _| !matches(key));
 }
 
-pub(crate) fn follow_projects(core: &Core) {
-    // Immediately sync workspace identities (`ws:<uuid>`) and Space bindings into boards & memory
-    // before background git discovery runs, so non-git projects never observe a cold folder key.
-    super::board::rekey(core);
-    super::memory::rekey(core, &[]);
-    let Some(core) = core.arc() else {
-        return;
-    };
-    let weak: Weak<Core> = core.weak();
-    let changed: watch::Changed = Arc::new(move |projects, paths| {
+fn project_watch_changed(weak: Weak<Core>) -> watch::Changed {
+    Arc::new(move |projects, paths| {
         let Some(core) = weak.upgrade() else { return };
         let tracked: HashSet<String> = core
             .workspaces()
@@ -715,21 +846,46 @@ pub(crate) fn follow_projects(core: &Core) {
                 core.collisions().head_moved(&core, project);
             }
         }
-    });
-    if tokio::runtime::Handle::try_current().is_err() {
+    })
+}
+
+fn run_follow_projects(core: &Arc<Core>) {
+    let changed = project_watch_changed(Arc::downgrade(core));
+    core.git()
+        .watches
+        .follow(|| core.workspaces().watched_paths(), &changed);
+    let tracked = core.workspaces().tracked_paths();
+    core.git().identity_refresh.remove_pending(&tracked);
+    set_identities(core, identities_of(tracked));
+    super::org_catalog::sync::wake_local_reconcile(core);
+}
+
+pub(crate) fn follow_projects(core: &Core) {
+    // Immediately sync workspace identities (`ws:<uuid>`) and Space bindings into boards & memory
+    // before background git discovery runs, so non-git projects never observe a cold folder key.
+    super::board::rekey(core);
+    super::memory::rekey(core, &[]);
+    let Some(core) = core.arc() else {
         return;
-    }
-    sikemux_process::lanes::spawn(
-        sikemux_process::lanes::Lane::Git,
-        "git.follow_projects",
-        move || {
-            core.git()
-                .watches
-                .follow(|| core.workspaces().watched_paths(), &changed);
-            set_identities(&core, identities_of(core.workspaces().tracked_paths()));
-            super::org_catalog::sync::wake_local_reconcile(&core);
-        },
-    );
+    };
+    let weak: Weak<Core> = Arc::downgrade(&core);
+    core.git()
+        .follow
+        .schedule(FOLLOW_PROJECTS_DEBOUNCE, move || {
+            let weak = weak.clone();
+            async move {
+                let Some(core) = weak.upgrade() else {
+                    return false;
+                };
+                let _ = sikemux_process::lanes::run(
+                    sikemux_process::lanes::Lane::Git,
+                    "git.follow_projects",
+                    move || run_follow_projects(&core),
+                )
+                .await;
+                true
+            }
+        });
 }
 
 fn canonical_same_path(a: &Path, b: &Path) -> bool {
@@ -898,24 +1054,43 @@ fn git_config_moved(paths: Option<&[String]>) -> bool {
 /// Works out again what the projects at `paths` are known by, as a remote added, renamed or
 /// pointed elsewhere changes it.
 fn refresh_identities(core: &Arc<Core>, paths: Vec<PathBuf>) {
-    let core = core.clone();
-    sikemux_process::lanes::spawn(
-        sikemux_process::lanes::Lane::Git,
-        "git.refresh_identities",
-        move || {
-            let known = core.workspaces().tracked_paths();
-            let paths = paths
-                .into_iter()
-                .filter(|path| known.contains(path))
-                .collect();
-            set_identities(&core, identities_of(paths));
-        },
-    );
+    let weak = Arc::downgrade(core);
+    core.git()
+        .identity_refresh
+        .schedule(paths, REFRESH_IDENTITIES_DEBOUNCE, move |batch| {
+            let weak = weak.clone();
+            async move {
+                let Some(core) = weak.upgrade() else {
+                    return false;
+                };
+                let _ = sikemux_process::lanes::run(
+                    sikemux_process::lanes::Lane::Git,
+                    "git.refresh_identities",
+                    move || {
+                        let known = core.workspaces().tracked_paths();
+                        let paths = batch
+                            .into_iter()
+                            .filter(|path| known.contains(path))
+                            .collect();
+                        set_identities(&core, identities_of(paths));
+                    },
+                )
+                .await;
+                true
+            }
+        });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::git_config_moved;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use tokio::sync::Notify;
+
+    use super::{git_config_moved, PathBatchFlight, SingleFlight};
 
     #[test]
     fn git_config_moved_detects_root_child_and_rescan() {
@@ -926,5 +1101,122 @@ mod tests {
             "nested/deep/.git/config".to_owned()
         ])));
         assert!(!git_config_moved(Some(&["src/main.rs".to_owned()])));
+    }
+
+    #[tokio::test]
+    async fn single_flight_coalesces_bursts_and_re_runs_once_for_mid_flight_triggers() {
+        let flight = SingleFlight::default();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let finished = Arc::new(Notify::new());
+
+        // Burst of 20 triggers collapses into 1 debounced run.
+        for _ in 0..20 {
+            let runs = Arc::clone(&runs);
+            let in_flight = Arc::clone(&in_flight);
+            let max_in_flight = Arc::clone(&max_in_flight);
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            let finished = Arc::clone(&finished);
+            flight.schedule(Duration::from_millis(20), move || {
+                let runs = Arc::clone(&runs);
+                let in_flight = Arc::clone(&in_flight);
+                let max_in_flight = Arc::clone(&max_in_flight);
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                let finished = Arc::clone(&finished);
+                async move {
+                    let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_in_flight.fetch_max(active, Ordering::SeqCst);
+                    let run_num = runs.fetch_add(1, Ordering::SeqCst) + 1;
+                    if run_num == 1 {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    finished.notify_one();
+                    true
+                }
+            });
+        }
+
+        tokio::time::timeout(Duration::from_secs(1), entered.notified())
+            .await
+            .expect("first run started");
+
+        // Trigger 10 more times while run #1 is blocked in flight; must collapse into 1 follow-up.
+        for _ in 0..10 {
+            flight.schedule(Duration::from_millis(20), || async { true });
+        }
+        release.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(1), finished.notified())
+            .await
+            .expect("first run finished");
+        tokio::time::timeout(Duration::from_secs(1), finished.notified())
+            .await
+            .expect("follow-up run finished");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            2,
+            "burst + mid-flight burst must coalesce into exactly 2 runs"
+        );
+        assert_eq!(
+            max_in_flight.load(Ordering::SeqCst),
+            1,
+            "single-flight must never overlap runs"
+        );
+    }
+
+    #[tokio::test]
+    async fn path_batch_flight_deduplicates_paths_and_coalesces_bursts() {
+        let flight = PathBatchFlight::default();
+        let batches = Arc::new(Mutex::new(Vec::<Vec<PathBuf>>::new()));
+        let done = Arc::new(Notify::new());
+
+        let repo_a = PathBuf::from("/tmp/repo-a");
+        let repo_b = PathBuf::from("/tmp/repo-b");
+        let repo_c = PathBuf::from("/tmp/repo-c");
+
+        for _ in 0..15 {
+            let batches = Arc::clone(&batches);
+            let done = Arc::clone(&done);
+            flight.schedule(
+                vec![repo_a.clone(), repo_b.clone(), repo_a.clone()],
+                Duration::from_millis(25),
+                move |mut batch| {
+                    let batches = Arc::clone(&batches);
+                    let done = Arc::clone(&done);
+                    async move {
+                        batch.sort();
+                        batches.lock().unwrap().push(batch);
+                        done.notify_one();
+                        true
+                    }
+                },
+            );
+        }
+        // Adding repo_c joins the active batch; removing repo_b drops it before flush.
+        flight.schedule(vec![repo_c.clone()], Duration::from_millis(25), |_| async {
+            true
+        });
+        flight.remove_pending(std::slice::from_ref(&repo_b));
+
+        tokio::time::timeout(Duration::from_secs(1), done.notified())
+            .await
+            .expect("deduped batch ran");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let seen = batches.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![vec![repo_a, repo_c]],
+            "burst must run once with deduplicated paths minus cleared pending paths"
+        );
     }
 }

@@ -131,11 +131,48 @@ fn ssh_target(alias: &str) -> Option<(String, u16)> {
     Some((host, port))
 }
 
-/// The address of the remote a repository is known by.
+/// The address of the remote a repository is known by: `upstream`, else `origin`, else the first
+/// remote by name.
 pub fn identity_url(path: &str) -> Option<String> {
-    identity_remote(path)
+    if !Path::new(path).exists() {
+        return None;
+    }
+    match git2::Repository::discover(path) {
+        Ok(repo) => identity_url_in(&repo),
+        Err(error) if error.code() == git2::ErrorCode::NotFound => None,
+        Err(_) => identity_url_via_git(path),
+    }
+}
+
+fn identity_url_in(repo: &git2::Repository) -> Option<String> {
+    for preferred in ["upstream", "origin"] {
+        if let Ok(remote) = repo.find_remote(preferred) {
+            if let Some(url) = remote.url().ok().map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(url.to_owned());
+            }
+        }
+    }
+    let remotes = repo.remotes().ok()?;
+    let mut names: Vec<&str> = remotes.iter().flatten().collect();
+    names.sort_unstable();
+    for name in names {
+        if matches!(name, "upstream" | "origin") {
+            continue;
+        }
+        if let Ok(remote) = repo.find_remote(name) {
+            if let Some(url) = remote.url().ok().map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(url.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn identity_url_via_git(path: &str) -> Option<String> {
+    identity_remote_via_git(path)
         .and_then(|remote| git_ok(path, &["remote", "get-url", &remote]).ok())
-        .filter(|url| !url.trim().is_empty())
+        .map(|url| url.trim().to_owned())
+        .filter(|url| !url.is_empty())
 }
 
 /// Whether any remote of the repository at `path` is `wanted`, as [`normalized_remote`] reads
@@ -151,7 +188,7 @@ pub fn has_remote(path: &str, wanted: &str) -> bool {
 }
 
 /// The remote a repository is known by: `upstream`, else `origin`, else the first by name.
-fn identity_remote(path: &str) -> Option<String> {
+fn identity_remote_via_git(path: &str) -> Option<String> {
     let mut names: Vec<String> = git_ok(path, &["remote"])
         .ok()?
         .lines()
@@ -261,11 +298,18 @@ fn root_commit_via_git(path: &str) -> Option<String> {
 /// The earliest root commit of the repository at `path`, shared across clones regardless of
 /// remote URL spelling.
 pub fn root_commit(path: &str) -> Option<String> {
+    if !Path::new(path).exists() {
+        return None;
+    }
     let repo = match git2::Repository::discover(path) {
         Ok(repo) => repo,
         Err(error) if error.code() == git2::ErrorCode::NotFound => return None,
         Err(_) => return root_commit_via_git(path),
     };
+    root_commit_in(path, &repo)
+}
+
+fn root_commit_in(path: &str, repo: &git2::Repository) -> Option<String> {
     let head_ref = match repo.head() {
         Ok(head) => head,
         Err(error)
@@ -364,21 +408,59 @@ pub enum ProjectIdentities {
     Children(Vec<ChildRepo>),
 }
 
+fn repo_subdir_prefix(repo: &git2::Repository, path: &str) -> Option<String> {
+    let workdir = repo.workdir()?;
+    let root = sikemux_process::files::real_path(workdir).ok()?;
+    let target = sikemux_process::files::real_path(path).ok()?;
+    if let Ok(git_dir) = sikemux_process::files::real_path(repo.path()) {
+        if target.starts_with(&git_dir) {
+            return None;
+        }
+    }
+    let rel = target.strip_prefix(&root).ok()?;
+    let parts: Vec<String> = rel
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn project_identity_via_git(path: &str) -> Option<String> {
+    let repository = match identity_url_via_git(path) {
+        Some(url) => normalized_remote(&url),
+        None => root_commit_via_git(path)?,
+    };
+    let within = git_ok(path, &["rev-parse", "--show-prefix"]).unwrap_or_default();
+    match within.trim().trim_end_matches('/') {
+        "" => Some(repository),
+        within => Some(format!("{repository}//{within}")),
+    }
+}
+
 /// What a project is known by on every host (ADR 0023): its `upstream`, else
 /// `origin`, else first remote, normalised, else its repository's first commit, which every copy shares,
 /// then its folder within the repository when it is not the top, so one
 /// package of a monorepo stays a project of its own. A folder outside git has
 /// none.
 pub fn project_identity(path: &str) -> Option<String> {
-    let remote = identity_url(path);
-    let repository = match remote {
-        Some(url) => normalized_remote(&url),
-        None => root_commit(path)?,
+    if !Path::new(path).exists() {
+        return None;
+    }
+    let repo = match git2::Repository::discover(path) {
+        Ok(repo) => repo,
+        Err(error) if error.code() == git2::ErrorCode::NotFound => return None,
+        Err(_) => return project_identity_via_git(path),
     };
-    let within = git_ok(path, &["rev-parse", "--show-prefix"]).unwrap_or_default();
-    match within.trim().trim_end_matches('/') {
-        "" => Some(repository),
-        within => Some(format!("{repository}//{within}")),
+    let repository = match identity_url_in(&repo) {
+        Some(url) => normalized_remote(&url),
+        None => root_commit_in(path, &repo)?,
+    };
+    match repo_subdir_prefix(&repo, path) {
+        Some(within) => Some(format!("{repository}//{within}")),
+        None => Some(repository),
     }
 }
 
@@ -709,6 +791,155 @@ mod tests {
         assert_eq!(
             super::root_commit(&orphan_str).as_deref(),
             Some(expected_min.as_str())
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn project_identity_resolves_remotes_subdirs_worktrees_and_non_git_in_process() {
+        let base = std::env::temp_dir().join(format!(
+            "sikemux-project-identity-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let plain = base.join("plain");
+        let repo = base.join("mono");
+        let pkg = repo.join("packages/web");
+        let worktree = base.join("mono-wt");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::create_dir_all(&pkg).unwrap();
+
+        let plain_str = plain.to_string_lossy().into_owned();
+        let missing_str = base.join("does-not-exist").to_string_lossy().into_owned();
+        let repo_str = repo.to_string_lossy().into_owned();
+        let pkg_str = pkg.to_string_lossy().into_owned();
+        let git_dir_str = repo.join(".git").to_string_lossy().into_owned();
+
+        assert_eq!(super::identity_url(&plain_str), None);
+        assert_eq!(super::project_identity(&plain_str), None);
+        assert_eq!(super::identity_url(&missing_str), None);
+        assert_eq!(super::project_identity(&missing_str), None);
+
+        git(&repo, &["init", "-q", "-b", "main"]);
+        // Unborn repo with no remotes has no identity.
+        assert_eq!(super::project_identity(&repo_str), None);
+
+        std::fs::write(pkg.join("index.ts"), "export const x = 1;\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "initial"]);
+
+        // Without remotes, falls back to root commit + subdir prefix.
+        let root = super::root_commit(&repo_str).expect("root commit");
+        assert_eq!(
+            super::project_identity(&repo_str).as_deref(),
+            Some(root.as_str())
+        );
+        assert_eq!(
+            super::project_identity(&pkg_str),
+            Some(format!("{root}//packages/web"))
+        );
+
+        // Alphabetically first remote when neither `upstream` nor `origin` exists.
+        git(
+            &repo,
+            &[
+                "remote",
+                "add",
+                "zebra",
+                "https://github.com/acme/zebra.git",
+            ],
+        );
+        git(
+            &repo,
+            &[
+                "remote",
+                "add",
+                "alpha",
+                "https://github.com/acme/alpha.git",
+            ],
+        );
+        assert_eq!(
+            super::identity_url(&repo_str).as_deref(),
+            Some("https://github.com/acme/alpha.git")
+        );
+        assert_eq!(
+            super::project_identity(&repo_str).as_deref(),
+            Some("github.com/acme/alpha")
+        );
+        assert_eq!(
+            super::project_identity(&pkg_str).as_deref(),
+            Some("github.com/acme/alpha//packages/web")
+        );
+
+        // `origin` beats alphabetical remotes.
+        git(
+            &repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/acme/mono.git",
+            ],
+        );
+        assert_eq!(
+            super::identity_url(&repo_str).as_deref(),
+            Some("https://github.com/acme/mono.git")
+        );
+        assert_eq!(
+            super::project_identity(&repo_str).as_deref(),
+            Some("github.com/acme/mono")
+        );
+
+        // `upstream` beats `origin`.
+        git(
+            &repo,
+            &[
+                "remote",
+                "add",
+                "upstream",
+                "https://github.com/upstream-org/mono.git",
+            ],
+        );
+        assert_eq!(
+            super::identity_url(&repo_str).as_deref(),
+            Some("https://github.com/upstream-org/mono.git")
+        );
+        assert_eq!(
+            super::project_identity(&repo_str).as_deref(),
+            Some("github.com/upstream-org/mono")
+        );
+        assert_eq!(
+            super::project_identity(&pkg_str).as_deref(),
+            Some("github.com/upstream-org/mono//packages/web")
+        );
+        // Inside `.git/` returns repository identity without a `//.git` prefix.
+        assert_eq!(
+            super::project_identity(&git_dir_str).as_deref(),
+            Some("github.com/upstream-org/mono")
+        );
+
+        // Linked worktree and subdir inside linked worktree match main checkout identity.
+        let wt_str = worktree.to_string_lossy().into_owned();
+        git(
+            &repo,
+            &["worktree", "add", "-q", "-b", "wt-branch", &wt_str],
+        );
+        let wt_pkg_str = worktree.join("packages/web").to_string_lossy().into_owned();
+        assert_eq!(
+            super::identity_url(&wt_str).as_deref(),
+            Some("https://github.com/upstream-org/mono.git")
+        );
+        assert_eq!(
+            super::project_identity(&wt_str).as_deref(),
+            Some("github.com/upstream-org/mono")
+        );
+        assert_eq!(
+            super::project_identity(&wt_pkg_str).as_deref(),
+            Some("github.com/upstream-org/mono//packages/web")
         );
 
         let _ = std::fs::remove_dir_all(&base);

@@ -1119,3 +1119,88 @@ async fn antigravity_degraded_session_retired_model_and_asleep_picker_stay_popul
     assert_eq!(effort.current, "xhigh");
     assert_eq!(effort.choices.len(), 4);
 }
+
+#[tokio::test]
+async fn racing_warm_fold_with_attach_subscribe_and_hold_clears_warm_cleanly() {
+    let core = crate::server::Core::new(Default::default(), None).unwrap();
+    let (client_a, mut frames_a) = ClientConn::inside(&core, crate::server::access::Peer::Local);
+    let (client_b, _frames_b) = ClientConn::inside(&core, crate::server::access::Peer::Local);
+    let feed = Feed::new("warm-race".into(), PermissionMode::WorkspaceWrite, None);
+    feed.set_start(ChatStart {
+        session_id: "s".into(),
+        capabilities: json!({}),
+        setup: json!({}),
+    });
+
+    // Seed enough turns so attach JSON serialization takes noticeable time while emitters race.
+    for n in 0..8 {
+        said_turn(&feed, n);
+    }
+
+    // 1. Direct attach / subscribe / hold after detaching into warm state must clear `warm_fold`.
+    let _ = attached(&feed, &client_a, &mut frames_a, None);
+    assert!(!feed.is_warm(), "attach must clear warm_fold");
+    feed.unsubscribe(client_a.id);
+    assert!(feed.is_warm(), "detaching last subscriber marks feed warm");
+
+    feed.subscribe(&client_b);
+    assert!(!feed.is_warm(), "subscribe must clear warm_fold");
+    feed.drop_fold();
+    assert!(!feed.is_warm(), "drop_fold clears warm_fold");
+    assert!(
+        !feed.unfolded(),
+        "drop_fold keeps fold while client is subscribed"
+    );
+    feed.unsubscribe(client_b.id);
+    assert!(feed.is_warm());
+
+    feed.hold();
+    assert!(!feed.is_warm(), "hold must clear warm_fold");
+    feed.let_out();
+    assert!(feed.is_warm(), "let_out without subscribers restores warm");
+
+    // 2. Race concurrent emitters (calling `keep_warm` via `let_go`) against `attach`, `subscribe`,
+    // `unsubscribe`, and `hold`/`let_out` across tasks.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let emitter_feed = feed.clone();
+    let emitter_stop = stop.clone();
+    let emitter = tokio::spawn(async move {
+        let mut seq = 0u64;
+        while !emitter_stop.load(std::sync::atomic::Ordering::Relaxed) {
+            emitter_feed.emit(
+                ChatEventKind::Prompt,
+                json!({ "text": format!("race {seq}"), "paths": [] }),
+            );
+            seq += 1;
+            tokio::task::yield_now().await;
+        }
+    });
+
+    for round in 0..25 {
+        let _ = attached(&feed, &client_a, &mut frames_a, None);
+        assert!(
+            !feed.is_warm(),
+            "attach must leave warm_fold cleared under lock (round {round})"
+        );
+        feed.unsubscribe(client_a.id);
+
+        feed.subscribe(&client_b);
+        assert!(
+            !feed.is_warm(),
+            "subscribe must leave warm_fold cleared under lock (round {round})"
+        );
+        feed.hold();
+        assert!(
+            !feed.is_warm(),
+            "hold must leave warm_fold cleared under lock (round {round})"
+        );
+        feed.let_out();
+        feed.unsubscribe(client_b.id);
+    }
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    emitter.await.unwrap();
+    feed.drop_fold();
+    assert!(!feed.is_warm());
+    assert!(feed.unfolded());
+}

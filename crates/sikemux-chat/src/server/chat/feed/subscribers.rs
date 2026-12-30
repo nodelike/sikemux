@@ -362,8 +362,8 @@ impl Feed {
 
     pub fn subscribe(&self, client: &Arc<ClientConn>) {
         self.viewed();
-        self.clear_warm();
         let mut inner = self.inner.locked();
+        self.clear_warm(&inner);
         self.fold(&mut inner);
         inner.subscribers.insert(
             client.id,
@@ -417,7 +417,6 @@ impl Feed {
         since: Option<ChatMark>,
     ) {
         self.viewed();
-        self.clear_warm();
         let (snapshot, mark_seq) = {
             let mut inner = self.inner.locked();
             if inner.closed {
@@ -425,6 +424,7 @@ impl Feed {
                 client.answer::<ask::AcpAttach>(request_id, Ok(ChatAttachment::Missing));
                 return;
             }
+            self.clear_warm(&inner);
             let fold = self.fold(&mut inner);
             fold.set_turned(standing.turned);
             fold.set_draft(standing.draft);
@@ -456,6 +456,8 @@ impl Feed {
             client.answer::<ask::AcpAttach>(request_id, Ok(ChatAttachment::Missing));
             return;
         }
+        self.clear_warm(&inner);
+        self.fold(&mut inner);
         deliver_encoded_attachment(client, request_id, encoded);
         let behind = (inner.replay.seq > mark_seq).then_some(mark_seq);
         inner.subscribers.insert(
