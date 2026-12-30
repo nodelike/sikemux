@@ -117,7 +117,7 @@ function verbOf(entry: DecryptedExternalRequestEntry): ReactNode {
     case "forward":
       return (
         <>
-          passed this to <b>{entry.forwardedToLabel ?? "someone else"}</b>
+          forwarded this to <b>{entry.forwardedToLabel ?? "someone else"}</b>
         </>
       );
     case "reply":
@@ -168,7 +168,11 @@ function Uploads({
     a.filename.localeCompare(b.filename, undefined, { numeric: true }),
   );
   return byName.map((upload) =>
-    upload.decryptionError ? null : (
+    upload.decryptionError ? (
+      <p key={upload.id} className="rq-due rq-unopened">
+        This file couldn’t be opened.
+      </p>
+    ) : (
       <FileChip
         key={upload.id}
         icon={iconForName(upload.filename)}

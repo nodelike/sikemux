@@ -735,7 +735,8 @@
 }
 
 @media (max-width: 760px) {
-  .sh-signin {
+  /* One way in fits beside the title, and signing in is the one that keeps the link open. */
+  .sh-signin + .sh-btn {
     display: none;
   }
 

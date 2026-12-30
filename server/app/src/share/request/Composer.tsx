@@ -28,7 +28,7 @@ import {
   type Decision,
   DECISIONS,
   fileSize,
-  lastDecision,
+  outcomeOf,
   permissions,
 } from "./words.ts";
 
@@ -49,11 +49,8 @@ let nextId = 0;
 /** Why there is nothing left to write. */
 function closedLine(view: DecryptedExternalRequestView): string {
   const may = permissions(view);
-  const decision = lastDecision(view);
-  if (decision && view.status !== "pending") {
-    const by = decision.actorName ?? "a guest";
-    return `${view.status === "approved" ? "Approved" : "Changes requested"} by ${by}. ${afterDecision(view)}`.trim();
-  }
+  const outcome = outcomeOf(view);
+  if (outcome) return `${outcome}. ${afterDecision(view)}`.trim();
   if (view.responses?.some(({ authorRole }) => authorRole === "recipient")) {
     if (may.takesFiles && view.canRespond && view.remainingUploads === 0)
       return view.maxUploads === 1
@@ -65,7 +62,7 @@ function closedLine(view: DecryptedExternalRequestView): string {
   if (!view.canRespond) return "No more replies can be sent with this link.";
   if (may.takesFiles) return "This link can’t take any files.";
   return may.passesOn
-    ? "This link can’t be passed on again."
+    ? "This link can’t be forwarded again."
     : "There’s nothing to answer here.";
 }
 
