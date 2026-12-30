@@ -863,18 +863,22 @@ export interface ListAskInboxParams {
 async function verifyRequestedDeviceOwnership(
   db: Db,
   caller: AskInboxCaller,
-): Promise<void> {
-  if (!caller.requestedDeviceId || caller.deviceKey !== null) return;
-  assertDeviceKey(caller.requestedDeviceId, "deviceId");
+): Promise<string | null> {
+  if (!caller.requestedDeviceId || caller.deviceKey !== null) return null;
+  const requestedDeviceId = assertDeviceKey(
+    caller.requestedDeviceId,
+    "deviceId",
+  );
   const owned = await db
     .selectFrom("devices")
     .select("key")
     .where("user_id", "=", caller.userId)
-    .where("key", "=", caller.requestedDeviceId)
+    .where("key", "=", requestedDeviceId)
     .executeTakeFirst();
   if (!owned) {
     throw forbidden("Requested deviceId does not belong to this account.");
   }
+  return requestedDeviceId;
 }
 
 export async function listAskInboxItems(
@@ -883,7 +887,7 @@ export async function listAskInboxItems(
   params: ListAskInboxParams,
   extension?: ServerExtension,
 ): Promise<AskInboxListResponse> {
-  await verifyRequestedDeviceOwnership(db, caller);
+  const requestedDeviceId = await verifyRequestedDeviceOwnership(db, caller);
 
   let since: Date | null = null;
   if (params.since !== undefined) {
@@ -919,6 +923,7 @@ export async function listAskInboxItems(
     action: "read",
     ...(originHostId ? { originHostId } : {}),
     orgId,
+    ...(requestedDeviceId !== null ? { requestedDeviceId } : {}),
   });
 
   let query = db
@@ -976,6 +981,7 @@ export async function listAskInboxItems(
           askId: row.ask_id,
           originHostId: row.origin_host_id,
           orgId: row.org_id,
+          ...(requestedDeviceId !== null ? { requestedDeviceId } : {}),
         });
         ok = decision.allowed;
         scopeAllowed.set(cacheKey, ok);
@@ -1012,7 +1018,7 @@ export async function getAskInboxItem(
   extension?: ServerExtension,
 ): Promise<AskInboxItem> {
   const askId = assertAskId(rawAskId);
-  await verifyRequestedDeviceOwnership(db, caller);
+  const requestedDeviceId = await verifyRequestedDeviceOwnership(db, caller);
 
   const row = await db
     .selectFrom("ask_inbox")
@@ -1032,6 +1038,7 @@ export async function getAskInboxItem(
     askId,
     originHostId: row.origin_host_id,
     orgId: row.org_id,
+    ...(requestedDeviceId !== null ? { requestedDeviceId } : {}),
   });
 
   const slotsMap = await loadKeySlotsForAsks(db, caller.userId, [row], caller);

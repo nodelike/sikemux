@@ -25,7 +25,11 @@ import {
 import { sweepAskInbox } from "../src/ask-inbox/sweeper.ts";
 import type { Database } from "../src/db.ts";
 import { bodySha256, requestMessage } from "../src/devices/signature.ts";
-import type { AskInboxAction, ServerExtension } from "../src/extension.ts";
+import type {
+  AskInboxAccessInput,
+  AskInboxAction,
+  ServerExtension,
+} from "../src/extension.ts";
 import { Presence } from "../src/live/hub.ts";
 import { LAST_SEEN_HEARTBEAT_MS } from "../src/live/socket.ts";
 import {
@@ -1040,6 +1044,225 @@ describe("ServerExtension.inboxAccess enforcement", () => {
     const finalItem = await body(allowedAns, "AskInboxItem");
     expect(finalItem.version).toBe(2);
     expect(finalItem.status).toBe("answered");
+  });
+
+  it("passes validated requestedDeviceId on session reads so revoked devices cannot fetch org wrapped DEKs", async () => {
+    const orgId = "org_revoked_device_4598";
+    let revokedDeviceKey = "";
+    let denyGlobally = false;
+    const seenReadInputs: AskInboxAccessInput[] = [];
+
+    const extension: ServerExtension = {
+      inboxAccess: {
+        async authorize(_db, params) {
+          if (params.action === "read") {
+            seenReadInputs.push(params);
+            if (denyGlobally && params.requestedDeviceId === revokedDeviceKey) {
+              return {
+                allowed: false,
+                status: 403,
+                code: "device_pending_approval",
+                message: "Requested device is revoked or pending approval.",
+              };
+            }
+            if (
+              params.orgId === orgId &&
+              params.requestedDeviceId === revokedDeviceKey
+            ) {
+              return {
+                allowed: false,
+                status: 403,
+                code: "org_access_denied",
+                message: "Requested device is revoked for this organization.",
+              };
+            }
+          }
+          return { allowed: true };
+        },
+      },
+    };
+
+    const eeApp = testApp(database, undefined, { extension });
+    const mac = await registered(eeApp, ALICE, "host");
+    const approvedPhone = await registered(eeApp, ALICE, "client");
+    const revokedPhone = await registered(eeApp, ALICE, "client");
+    revokedDeviceKey = revokedPhone.key;
+
+    const slots: AskInboxKeySlotInput[] = [
+      {
+        recipientDeviceId: mac.key,
+        envelopeVersion: 1,
+        wrappedDek: makeWrappedDek(1, 0x31),
+      },
+      {
+        recipientDeviceId: approvedPhone.key,
+        envelopeVersion: 1,
+        wrappedDek: makeWrappedDek(1, 0x32),
+      },
+      {
+        recipientDeviceId: revokedPhone.key,
+        envelopeVersion: 1,
+        wrappedDek: makeWrappedDek(1, 0x33),
+      },
+    ];
+
+    const personalAsk = await createSampleAsk(eeApp, {
+      userId: ALICE,
+      originHost: mac,
+      keySlots: slots,
+    });
+    const orgAsk = await createSampleAsk(eeApp, {
+      userId: ALICE,
+      originHost: mac,
+      orgId,
+      keySlots: slots,
+    });
+    expect(personalAsk.response.status).toBe(201);
+    expect(orgAsk.response.status).toBe(201);
+
+    const aliceSession = await sessionToken(ALICE);
+
+    // 1. Mixed list on session with ?deviceId=<revokedPhone>: passes requestedDeviceId,
+    // filters out the org ask, and still returns the personal ask with revokedPhone's slot.
+    seenReadInputs.length = 0;
+    const mixedRevokedList = await body(
+      await caller(eeApp)(
+        `/v1/ask-inbox?deviceId=${revokedPhone.key}`,
+        aliceSession,
+      ),
+      "AskInboxListResponse",
+    );
+    expect(mixedRevokedList.items.map((i) => i.askId)).toEqual([
+      personalAsk.askId,
+    ]);
+    expect(mixedRevokedList.items[0]?.keySlots).toHaveLength(1);
+    expect(mixedRevokedList.items[0]?.keySlots[0]?.recipientDeviceId).toBe(
+      revokedPhone.key,
+    );
+    expect(seenReadInputs.length).toBeGreaterThanOrEqual(3);
+    for (const input of seenReadInputs) {
+      expect(input.via).toBe("session");
+      expect(input.deviceKey).toBeNull();
+      expect(input.requestedDeviceId).toBe(revokedPhone.key);
+    }
+    expect(seenReadInputs.some((i) => i.orgId === orgId)).toBe(true);
+
+    // 2. Org-filtered list on session with ?orgId=<orgId>&deviceId=<revokedPhone> -> 403.
+    seenReadInputs.length = 0;
+    const orgListDenied = await caller(eeApp)(
+      `/v1/ask-inbox?orgId=${orgId}&deviceId=${revokedPhone.key}`,
+      aliceSession,
+    );
+    expect(orgListDenied.status).toBe(403);
+    const orgListErr = await body(orgListDenied, "ApiError");
+    expect(orgListErr.error.code).toBe("org_access_denied");
+    expect(seenReadInputs).toHaveLength(1);
+    expect(seenReadInputs[0]).toMatchObject({
+      via: "session",
+      deviceKey: null,
+      orgId,
+      requestedDeviceId: revokedPhone.key,
+    });
+
+    // 3. Single-ask GET on session with ?deviceId=<revokedPhone> denies org ask (403)
+    // and still allows personal ask (200).
+    seenReadInputs.length = 0;
+    const orgSingleDenied = await caller(eeApp)(
+      `/v1/ask-inbox/${orgAsk.askId}?deviceId=${revokedPhone.key}`,
+      aliceSession,
+    );
+    expect(orgSingleDenied.status).toBe(403);
+    expect(seenReadInputs).toHaveLength(1);
+    expect(seenReadInputs[0]).toMatchObject({
+      via: "session",
+      deviceKey: null,
+      askId: orgAsk.askId,
+      orgId,
+      requestedDeviceId: revokedPhone.key,
+    });
+
+    const personalSingleAllowed = await body(
+      await caller(eeApp)(
+        `/v1/ask-inbox/${personalAsk.askId}?deviceId=${revokedPhone.key}`,
+        aliceSession,
+      ),
+      "AskInboxItem",
+    );
+    expect(personalSingleAllowed.askId).toBe(personalAsk.askId);
+    expect(personalSingleAllowed.keySlots).toHaveLength(1);
+    expect(personalSingleAllowed.keySlots[0]?.recipientDeviceId).toBe(
+      revokedPhone.key,
+    );
+
+    // 4. Global device denial on unfiltered list -> 403 from pre-query check.
+    denyGlobally = true;
+    const globalDenied = await caller(eeApp)(
+      `/v1/ask-inbox?deviceId=${revokedPhone.key}`,
+      aliceSession,
+    );
+    expect(globalDenied.status).toBe(403);
+    const globalErr = await body(globalDenied, "ApiError");
+    expect(globalErr.error.code).toBe("device_pending_approval");
+    denyGlobally = false;
+
+    // 5. Approved device on session receives both asks with only its wrapped DEK slot.
+    seenReadInputs.length = 0;
+    const approvedList = await body(
+      await caller(eeApp)(
+        `/v1/ask-inbox?deviceId=${approvedPhone.key}`,
+        aliceSession,
+      ),
+      "AskInboxListResponse",
+    );
+    expect(approvedList.items.map((i) => i.askId).sort()).toEqual(
+      [personalAsk.askId, orgAsk.askId].sort(),
+    );
+    for (const item of approvedList.items) {
+      expect(item.keySlots).toHaveLength(1);
+      expect(item.keySlots[0]?.recipientDeviceId).toBe(approvedPhone.key);
+    }
+    for (const input of seenReadInputs) {
+      expect(input.requestedDeviceId).toBe(approvedPhone.key);
+    }
+
+    // 6. Session without deviceId omits requestedDeviceId and returns empty keySlots.
+    seenReadInputs.length = 0;
+    const sessionNoDevice = await body(
+      await caller(eeApp)("/v1/ask-inbox", aliceSession),
+      "AskInboxListResponse",
+    );
+    expect(sessionNoDevice.items.map((i) => i.askId).sort()).toEqual(
+      [personalAsk.askId, orgAsk.askId].sort(),
+    );
+    for (const item of sessionNoDevice.items) {
+      expect(item.keySlots).toEqual([]);
+    }
+    for (const input of seenReadInputs) {
+      expect(input.requestedDeviceId).toBeUndefined();
+    }
+
+    // 7. Signed device callers ignore ?deviceId and do not pass requestedDeviceId.
+    seenReadInputs.length = 0;
+    const signedDeviceList = await body(
+      await deviceRequest(
+        eeApp,
+        approvedPhone,
+        "GET",
+        `/v1/ask-inbox?deviceId=${revokedPhone.key}`,
+      ),
+      "AskInboxListResponse",
+    );
+    expect(signedDeviceList.items.map((i) => i.askId).sort()).toEqual(
+      [personalAsk.askId, orgAsk.askId].sort(),
+    );
+    for (const item of signedDeviceList.items) {
+      expect(item.keySlots).toHaveLength(1);
+      expect(item.keySlots[0]?.recipientDeviceId).toBe(approvedPhone.key);
+    }
+    for (const input of seenReadInputs) {
+      expect(input.deviceKey).toBe(approvedPhone.key);
+      expect(input.requestedDeviceId).toBeUndefined();
+    }
   });
 });
 

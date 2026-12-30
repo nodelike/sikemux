@@ -251,6 +251,7 @@ export interface AskInboxAccessInput {
   originHostId?: string;
   orgId?: string | null;
   recipientDeviceIds?: readonly string[];
+  requestedDeviceId?: string | null;
 }
 
 export interface AskInboxAccessDecision {
