@@ -16,18 +16,9 @@ import {
   type Slide,
   type TextBox,
 } from "./pptx.ts";
+import { useMedia } from "../useMedia.ts";
 
-export function useNarrow(): boolean {
-  const query = "(max-width: 700px)";
-  const [narrow, setNarrow] = useState(() => matchMedia(query).matches);
-  useEffect(() => {
-    const list = matchMedia(query);
-    const change = () => setNarrow(list.matches);
-    list.addEventListener("change", change);
-    return () => list.removeEventListener("change", change);
-  }, []);
-  return narrow;
-}
+export const useNarrow = () => useMedia("(max-width: 700px)");
 
 function background(paint: Paint | undefined): string | undefined {
   if (!paint) return undefined;

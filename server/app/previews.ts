@@ -61,6 +61,12 @@ const PREVIEWS: Record<string, Preview> = {
     picture: ICON,
     card: "summary",
   },
+  "shared-request.html": {
+    title: "Shared request · Sikemux",
+    description: "Someone is asking for your answer. Open the link to see it.",
+    picture: ICON,
+    card: "summary",
+  },
 };
 
 const SLOT = "<!--preview-->";
@@ -68,6 +74,7 @@ const SLOT = "<!--preview-->";
 function pageAt(path: string): string {
   if (path.startsWith("/p/")) return "shared-artifact.html";
   if (path.startsWith("/s/")) return "shared-chat.html";
+  if (path.startsWith("/r/")) return "shared-request.html";
   return "index.html";
 }
 

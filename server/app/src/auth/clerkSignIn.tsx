@@ -23,6 +23,7 @@ import { buildJoinDeepLink } from "../joinLink.ts";
 import {
   HOST,
   isPagePath,
+  isRequestPath,
   isSharePath,
   JOIN,
   noteSignUpReason,
@@ -114,10 +115,11 @@ export const UNSUPPORTED_SIGN_IN = {
   signUp: "The account needs more than this page asks for; try again.",
 };
 
-/** On a shared chat's or page's page or an invite a finished sign-in stays there, where what was shared or the invite then opens, instead of going to the account pages. */
+/** On a shared chat, artifact or request, or an invite, a finished sign-in stays there, where what was shared or the invite then opens, instead of going to the account pages. */
 function staying() {
   return isSharePath(location.pathname) ||
     isPagePath(location.pathname) ||
+    isRequestPath(location.pathname) ||
     location.pathname === HOST ||
     location.pathname === JOIN
     ? { navigate: () => undefined }

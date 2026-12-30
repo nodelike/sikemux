@@ -5,11 +5,14 @@ import { config } from "./config.ts";
 const TRACES_SAMPLE_RATE = 0.05;
 const KEPT_HEADERS = ["User-Agent"];
 
-/** Without its query, fragment, or share/page id. */
+/** Without its query, fragment, or share, artifact or request id. */
 const bare = (url: string) =>
   url
     .replace(/[?#].*$/, "")
-    .replace(/(\/(?:p|s|v1\/pages|v1\/shares)\/)[^/?#]+/g, "$1[id]");
+    .replace(
+      /(\/(?:p|s|r|v1\/pages|v1\/shares|v1\/requests)\/)[^/?#]+/g,
+      "$1[id]",
+    );
 
 function scrub(fields: Record<string, unknown> | undefined) {
   if (!fields) return;

@@ -1,7 +1,9 @@
 import type { Dots, DotsMark } from "@shared/signin/dots.js";
-import { useEffect, useRef } from "react";
+import { type ReactNode, useEffect, useRef } from "react";
 
+import sikemuxLockupBlack from "../../../../brand/wordmark/lockup-black.svg";
 import sikemuxLockup from "../../../../brand/wordmark/lockup-purple.svg";
+import { useLight } from "./look.ts";
 import { GET_SIKEMUX } from "./ReaderBar.tsx";
 
 export type GateIcon =
@@ -24,16 +26,15 @@ const PATHS: Record<GateIcon, string> = {
     '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
 };
 
-const LOOKS: Record<
-  GateTone,
-  {
-    tint: string;
-    alt: string;
-    bright: string;
-    deep: string;
-    tone: "worked" | "failed" | "waiting";
-  }
-> = {
+type GateLook = {
+  tint: string;
+  alt: string;
+  bright: string;
+  deep: string;
+  tone: "worked" | "failed" | "waiting";
+};
+
+const LOOKS: Record<GateTone, GateLook> = {
   waiting: {
     tint: "#a277ff",
     alt: "#ff6ac1",
@@ -57,6 +58,31 @@ const LOOKS: Record<
   },
 };
 
+/* On white the brightest dots are the darkest ones. */
+const LIGHT_LOOKS: Record<GateTone, GateLook> = {
+  waiting: {
+    tint: "#7450c7",
+    alt: "#c2407f",
+    bright: "#4a2ca8",
+    deep: "#cfc2ee",
+    tone: "waiting",
+  },
+  amber: {
+    tint: "#a8650a",
+    alt: "#c0602a",
+    bright: "#7a4704",
+    deep: "#ecd6b4",
+    tone: "worked",
+  },
+  failed: {
+    tint: "#7450c7",
+    alt: "#c2407f",
+    bright: "#4a2ca8",
+    deep: "#cfc2ee",
+    tone: "failed",
+  },
+};
+
 function iconSvg(icon: GateIcon): string {
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${PATHS[icon]}</svg>`;
 }
@@ -74,6 +100,7 @@ export function ShareGate({
   tone,
   action,
   foot = true,
+  children,
 }: {
   title: string;
   lede?: string;
@@ -81,7 +108,10 @@ export function ShareGate({
   tone: GateTone;
   action?: GateAction;
   foot?: boolean;
+  /** A form under the words. The page is then something to fill in, not a notice. */
+  children?: ReactNode;
 }) {
+  const light = useLight();
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const spotRef = useRef<HTMLDivElement>(null);
   const textRef = useRef<HTMLDivElement>(null);
@@ -93,8 +123,8 @@ export function ShareGate({
 
     const svg = iconSvg(icon);
     spot.innerHTML = svg;
-    const mark: DotsMark = { svg, color: "#e7e5ef" };
-    const look = LOOKS[tone];
+    const mark: DotsMark = { svg, color: light ? "#4b4b52" : "#e7e5ef" };
+    const look = (light ? LIGHT_LOOKS : LOOKS)[tone];
 
     let cancelled = false;
     let dots: Dots | null = null;
@@ -109,7 +139,7 @@ export function ShareGate({
       if (!dots) return;
       dots.look({
         ...look,
-        glow: 0.16,
+        glow: light ? 0 : 0.16,
         reach: 0.58,
         rich: 0.9,
         clearing: 0.5,
@@ -127,7 +157,7 @@ export function ShareGate({
       observer?.disconnect();
       dots?.stop();
     };
-  }, [icon, tone]);
+  }, [icon, tone, light]);
 
   return (
     <div className={`sh-gate-wrap tone-${tone}`}>
@@ -136,7 +166,7 @@ export function ShareGate({
         <div className="sh-gate-top" />
         <main
           className="sh-gate-in"
-          role={tone === "failed" ? "alert" : "status"}
+          role={children ? undefined : tone === "failed" ? "alert" : "status"}
         >
           <div className="sh-gate-tx" ref={textRef}>
             <h1>{title}</h1>
@@ -158,6 +188,7 @@ export function ShareGate({
                 )}
               </div>
             ) : null}
+            {children}
           </div>
           <div className="sh-markbox" aria-hidden="true">
             <div className="sh-spot" ref={spotRef} />
@@ -166,7 +197,7 @@ export function ShareGate({
         {foot ? (
           <footer className="sh-gate-foot">
             <a className="sh-brand" href={GET_SIKEMUX} aria-label="Sikemux">
-              <img src={sikemuxLockup} alt="" />
+              <img src={light ? sikemuxLockupBlack : sikemuxLockup} alt="" />
             </a>
             <span className="sh-gap" />
             <a href="https://sikemux.com/privacy">Privacy</a>
