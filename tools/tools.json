@@ -11,7 +11,7 @@
     {"name": "browser", "description": "Signed-in WebKit desk tabs (browser_drive JS, handoff)."},
     {"name": "sim", "description": "The simulator or Android device you attach, live on your desk."},
     {"name": "process", "description": "Managed servers, builds, tests (ports, readyWhen, wake)."},
-    {"name": "agent", "description": "Agents, capability/host spawn, agent_read, teammates, resume."},
+    {"name": "agent", "description": "Agents, spawn, read, teammates (work_request via call agent_teammate)."},
     {"name": "page", "description": "Show .md/.html artifacts (preview .html); keep images inline."},
     {"name": "doc", "description": "Read/write Office (.xlsx, .docx) and extract PDF text/metadata."},
     {"name": "task", "description": "Shared task board (add, claim, update, close)."},
@@ -1314,7 +1314,7 @@
       "name": "agent_teammate",
       "row": {"verb": "send", "kind": "edit", "icon": "share", "target": ["to {to}"], "detail": ["{kind}", "{title}"]},
       "method": "agent.teammate",
-      "description": "Send work request, artifact, status to teammate.",
+      "description": "Send typed Story Deck work_request (with pages/files), artifact, or status to teammate.",
       "properties": {
         "to": {"type": "string", "minLength": 1, "maxLength": 120},
         "kind": {"type": "string", "enum": ["work_request", "artifact", "status"]},
@@ -1325,6 +1325,11 @@
           "type": "array",
           "maxItems": 4,
           "items": {"type": "string", "minLength": 32, "maxLength": 32}
+        },
+        "files": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {"type": "string", "minLength": 1, "maxLength": 240}
         },
         "requestId": {"type": "string", "minLength": 32, "maxLength": 32},
         "status": {"type": "string", "enum": ["accepted", "declined", "done"]},

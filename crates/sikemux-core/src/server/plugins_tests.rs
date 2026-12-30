@@ -660,3 +660,169 @@ fn search_external_tools_rpc_indexes_and_updates_incrementally_from_disk(
         .is_some_and(Vec::is_empty));
     Ok(())
 }
+
+#[tokio::test]
+async fn viewer_org_project_refuses_git_pr_connector_writes_while_allowing_reads_and_contributors()
+{
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use sikemux_view::org_catalog::{GitPermission, OrgProjectLink, OrgSyncState, ProjectRole};
+
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let plugins_dir = data_dir.join("plugins");
+    let viewer_dir = dir.path().join("viewer-org");
+    let contrib_dir = dir.path().join("contrib-org");
+    let personal_dir = dir.path().join("personal-local");
+    for path in [&plugins_dir, &viewer_dir, &contrib_dir, &personal_dir] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+
+    // Configure a connected GitHub Remote MCP server to verify remote Git/PR enforcement too.
+    std::fs::write(
+        plugins_dir.join("remote_mcp.json"),
+        serde_json::to_vec_pretty(&json!({
+            "servers": {
+                "mcp.github": {
+                    "id": "mcp.github",
+                    "slug": "github",
+                    "connected": true,
+                    "tools": [
+                        { "name": "list_pull_requests", "annotations": { "readOnlyHint": true } },
+                        { "name": "create_pull_request", "annotations": { "readOnlyHint": false } },
+                        { "name": "merge_pull_request", "annotations": { "readOnlyHint": true } }
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let core = Core::new(Default::default(), Some(&data_dir)).unwrap();
+    let viewer_proj = add_project(&core, AddProjectParams::at(viewer_dir.clone()))
+        .await
+        .unwrap();
+    let contrib_proj = add_project(&core, AddProjectParams::at(contrib_dir.clone()))
+        .await
+        .unwrap();
+    let _personal_proj = add_project(&core, AddProjectParams::at(personal_dir.clone()))
+        .await
+        .unwrap();
+
+    let mk_link = |slug: &str, role: ProjectRole, can_write: bool| OrgProjectLink {
+        org_id: "org-swishx".into(),
+        org_name: Some("SwishX".into()),
+        org_logo: None,
+        org_project_id: format!("op-{slug}"),
+        slug: slug.into(),
+        role,
+        can_write,
+        can_manage: false,
+        can_approve_production: false,
+        git_permission: if can_write {
+            GitPermission::Write
+        } else {
+            GitPermission::Read
+        },
+        org_sync_state: OrgSyncState::Active,
+        execution_policy: None,
+        access_source: None,
+        via_break_glass: false,
+        vault_epoch: None,
+        last_synced_at: None,
+        discoverable: false,
+        paused: false,
+        pending_server_move: None,
+    };
+
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            for p in projects.iter_mut() {
+                if p.id == viewer_proj.id {
+                    p.org_project = Some(mk_link("viewer-org", ProjectRole::Viewer, false));
+                } else if p.id == contrib_proj.id {
+                    p.org_project = Some(mk_link("contrib-org", ProjectRole::Contributor, true));
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let make_req = |project: &Path, tool: &str| HarnessRequest {
+        id: "1".into(),
+        project: project.to_string_lossy().into_owned(),
+        agent_id: Some("agent-1".into()),
+        method: "plugins.call".into(),
+        params: json!({ "tool": tool, "arguments": {} }),
+    };
+
+    // 1. Viewer org project refuses every Git/PR write action across Bitbucket/GitHub/GitLab/Forgejo.
+    for write_tool in [
+        "bitbucket_create_pull",
+        "bitbucket_edit_pull",
+        "bitbucket_merge",
+        "bitbucket_decline",
+        "bitbucket_comment",
+        "bitbucket_review",
+        "bitbucket_create_issue",
+        "bitbucket_issue_state",
+        "bitbucket_rerun",
+        "bitbucket_stop_pipeline",
+        "github_create_pull_request",
+        "github_merge_pull_request",
+        "gitlab_create_merge_request",
+        "forgejo_create_pull",
+    ] {
+        let err = call_agent_tool(&core, &make_req(&viewer_dir, write_tool))
+            .await
+            .expect_err(&format!("viewer must refuse {write_tool}"));
+        assert!(
+            err.contains("read-only") && err.contains("agent_teammate"),
+            "{write_tool} returned unexpected error: {err}"
+        );
+    }
+
+    // 2. Viewer org project keeps all read-only Git/PR connector actions and non-Git connectors allowed.
+    for read_tool in [
+        "bitbucket_pulls",
+        "bitbucket_pull",
+        "bitbucket_pull_files",
+        "bitbucket_comments",
+        "bitbucket_issues",
+        "bitbucket_pipelines",
+        "bitbucket_pipeline",
+        "bitbucket_step_log",
+        "gitlab_merge_requests",
+        "gitlab_job_log",
+        "forgejo_pulls",
+        "github_list_pull_requests",
+        "signoz_logs",
+    ] {
+        let err = call_agent_tool(&core, &make_req(&viewer_dir, read_tool))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err, "plugins are not loaded",
+            "read-only tool {read_tool} must pass viewer RBAC guard, got: {err}"
+        );
+    }
+
+    // 3. Contributor org project and personal (non-org) project remain completely unaffected.
+    for project in [&contrib_dir, &personal_dir] {
+        for write_tool in [
+            "bitbucket_create_pull",
+            "bitbucket_merge",
+            "github_create_pull_request",
+        ] {
+            let err = call_agent_tool(&core, &make_req(project, write_tool))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err,
+                "plugins are not loaded",
+                "{write_tool} on {} must pass viewer guard, got: {err}",
+                project.display()
+            );
+        }
+    }
+}

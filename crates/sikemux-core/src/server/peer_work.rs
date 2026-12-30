@@ -1479,6 +1479,23 @@ pub(crate) async fn agent_teammate_tool(
             pages.insert(0, single.clone());
         }
     }
+    let files: Vec<String> = match params.get("files") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => {
+            let mut parsed = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(path) = item.as_str() else {
+                    return Err("files must be an array of file path strings".into());
+                };
+                let trimmed = path.trim();
+                if !trimmed.is_empty() {
+                    parsed.push(trimmed.to_owned());
+                }
+            }
+            parsed
+        }
+        Some(_) => return Err("files must be an array of file path strings".into()),
+    };
     let request_id = params
         .get("requestId")
         .and_then(Value::as_str)
@@ -1508,6 +1525,9 @@ pub(crate) async fn agent_teammate_tool(
     }
     if let Some(t) = text.as_deref() {
         scan_texts.push(t);
+    }
+    for file in &files {
+        scan_texts.push(file.as_str());
     }
     check_agent_egress_and_rate_limit(core, &agent_id, &scan_texts)?;
 
@@ -1680,7 +1700,7 @@ pub(crate) async fn agent_teammate_tool(
                     details: text.unwrap_or_default(),
                     project: (!project.is_empty()).then_some(project),
                     page_ids: pages,
-                    files: Vec::new(),
+                    files,
                 },
                 Some((agent_id, agent_name)),
             )

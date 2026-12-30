@@ -3813,3 +3813,210 @@ async fn multi_repo_chief_resolves_attached_repo_alias_when_project_root_is_git_
     let (docs_top, _) = checkout_for(&core, chief, &main_repo, &["docs/guide.md".into()]).unwrap();
     assert_eq!(docs_top, main_repo);
 }
+
+#[tokio::test]
+async fn viewer_org_project_refuses_all_git_commit_mutations_while_contributor_and_personal_allow()
+{
+    use sikemux_view::org_catalog::{GitPermission, OrgProjectLink, OrgSyncState, ProjectRole};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = sikemux_process::files::real_path(tmp.path()).unwrap();
+
+    let init_repo = |name: &str| {
+        let repo = root.join(name);
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        git_in(&repo, &["config", "user.name", "t"]);
+        git_in(&repo, &["config", "user.email", "t@t"]);
+        std::fs::write(repo.join("README.md"), format!("{name}\n")).unwrap();
+        git_in(&repo, &["add", "README.md"]);
+        git_in(&repo, &["commit", "-qm", "init"]);
+        repo
+    };
+
+    let viewer_dir = init_repo("viewer-org");
+    let explicit_ro_dir = init_repo("explicit-ro-org");
+    let revoked_dir = init_repo("revoked-org");
+    let contrib_dir = init_repo("contrib-org");
+    let personal_dir = init_repo("personal-local");
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let viewer_proj =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(viewer_dir.clone()))
+            .await
+            .unwrap();
+    let explicit_ro_proj =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(explicit_ro_dir.clone()))
+            .await
+            .unwrap();
+    let revoked_proj =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(revoked_dir.clone()))
+            .await
+            .unwrap();
+    let contrib_proj =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(contrib_dir.clone()))
+            .await
+            .unwrap();
+    let personal_proj =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(personal_dir.clone()))
+            .await
+            .unwrap();
+
+    let mk_link =
+        |slug: &str, role: ProjectRole, can_write: bool, state: OrgSyncState| OrgProjectLink {
+            org_id: "org-swishx".into(),
+            org_name: Some("SwishX".into()),
+            org_logo: None,
+            org_project_id: format!("op-{slug}"),
+            slug: slug.into(),
+            role,
+            can_write,
+            can_manage: false,
+            can_approve_production: false,
+            git_permission: if can_write {
+                GitPermission::Write
+            } else {
+                GitPermission::Read
+            },
+            org_sync_state: state,
+            execution_policy: None,
+            access_source: None,
+            via_break_glass: false,
+            vault_epoch: None,
+            last_synced_at: None,
+            discoverable: false,
+            paused: false,
+            pending_server_move: None,
+        };
+
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            for p in projects.iter_mut() {
+                if p.id == viewer_proj.id {
+                    p.org_project = Some(mk_link(
+                        "viewer-org",
+                        ProjectRole::Viewer,
+                        false,
+                        OrgSyncState::Active,
+                    ));
+                } else if p.id == explicit_ro_proj.id {
+                    p.org_project = Some(mk_link(
+                        "explicit-ro-org",
+                        ProjectRole::Contributor,
+                        false,
+                        OrgSyncState::Active,
+                    ));
+                } else if p.id == revoked_proj.id {
+                    p.org_project = Some(mk_link(
+                        "revoked-org",
+                        ProjectRole::Contributor,
+                        false,
+                        OrgSyncState::Revoked,
+                    ));
+                } else if p.id == contrib_proj.id {
+                    p.org_project = Some(mk_link(
+                        "contrib-org",
+                        ProjectRole::Contributor,
+                        true,
+                        OrgSyncState::Active,
+                    ));
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    for (agent_id, proj_id, dir) in [
+        ("agent-viewer", &viewer_proj.id, &viewer_dir),
+        ("agent-ro", &explicit_ro_proj.id, &explicit_ro_dir),
+        ("agent-revoked", &revoked_proj.id, &revoked_dir),
+        ("agent-contrib", &contrib_proj.id, &contrib_dir),
+        ("agent-personal", &personal_proj.id, &personal_dir),
+    ] {
+        core.names().name_chief(agent_id, &dir.to_string_lossy());
+        core.workspaces()
+            .put_agent_draft(
+                serde_json::from_value(serde_json::json!({
+                    "id": agent_id,
+                    "title": "antigravity",
+                    "provider": "antigravity",
+                    "project": proj_id,
+                    "cwd": dir,
+                    "permissionMode": "workspace-write",
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        std::fs::write(dir.join("note.txt"), "hello\n").unwrap();
+    }
+
+    // 1. Viewer role refuses every mutating action (commit, sync, push, land, force).
+    for params in [
+        serde_json::json!({ "message": "feat: attempt commit" }),
+        serde_json::json!({ "sync": true }),
+        serde_json::json!({ "push": true }),
+        serde_json::json!({ "land": true }),
+        serde_json::json!({ "push": true, "force": true }),
+    ] {
+        let err = call(
+            &core,
+            &HarnessRequest {
+                id: "v".into(),
+                project: viewer_dir.to_string_lossy().into_owned(),
+                agent_id: Some("agent-viewer".into()),
+                method: "git.commit".into(),
+                params: params.clone(),
+            },
+        )
+        .await
+        .expect_err(&format!("viewer must be refused for {params}"));
+        assert!(err.contains("read-only"), "{err}");
+        assert!(err.contains("viewer"), "{err}");
+        assert!(err.contains("agent_teammate"), "{err}");
+        assert!(err.contains("work_request"), "{err}");
+    }
+
+    // 2. Explicit `!can_write` and revoked org projects are also refused.
+    for (agent_id, dir) in [
+        ("agent-ro", &explicit_ro_dir),
+        ("agent-revoked", &revoked_dir),
+    ] {
+        let err = call(
+            &core,
+            &HarnessRequest {
+                id: "ro".into(),
+                project: dir.to_string_lossy().into_owned(),
+                agent_id: Some(agent_id.into()),
+                method: "git.commit".into(),
+                params: serde_json::json!({ "message": "feat: attempt" }),
+            },
+        )
+        .await
+        .expect_err("non-writable org project must be refused");
+        assert!(err.contains("read-only"), "{err}");
+        assert!(err.contains("work_request"), "{err}");
+    }
+
+    // 3. Active Contributor org project and personal (non-org) project commit normally.
+    for (agent_id, dir) in [
+        ("agent-contrib", &contrib_dir),
+        ("agent-personal", &personal_dir),
+    ] {
+        let ok = call(
+            &core,
+            &HarnessRequest {
+                id: "ok".into(),
+                project: dir.to_string_lossy().into_owned(),
+                agent_id: Some(agent_id.into()),
+                method: "git.commit".into(),
+                params: serde_json::json!({
+                    "message": "feat: allowed commit",
+                    "paths": ["note.txt"],
+                }),
+            },
+        )
+        .await
+        .expect("contributor and personal projects must commit cleanly");
+        assert!(ok["commit"].as_str().is_some(), "{ok}");
+    }
+}

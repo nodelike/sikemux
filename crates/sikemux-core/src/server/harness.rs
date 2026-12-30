@@ -873,6 +873,7 @@ async fn dispatch(
             }
         }
     }
+    check_org_viewer_harness_policy(core, &request)?;
     let mut matched_mandate = super::action_mandate::check_harness_mandate(
         core,
         &request,
@@ -2060,6 +2061,35 @@ fn check_egress_taint_in_project(
             return Err(format!(
                 "Blocked by untrusted-taint guard: this session read untrusted content and cannot run `{method}`."
             ));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn check_org_viewer_harness_policy(core: &Core, request: &HarnessRequest) -> Result<(), String> {
+    match request.method.as_str() {
+        "git.commit" => {
+            if let Some((project_name, link)) = super::caller::read_only_org_project(core, request)
+            {
+                return Err(super::caller::read_only_org_project_error(
+                    &project_name,
+                    &link,
+                    "`git_commit` (commit, sync, push, land, force)",
+                    None,
+                ));
+            }
+        }
+        "plugins.call" => {
+            if let Some(tool) = request
+                .params
+                .get("tool")
+                .or_else(|| request.params.get("name"))
+                .and_then(Value::as_str)
+            {
+                let args = request.params.get("arguments").unwrap_or(&Value::Null);
+                super::plugins::check_org_viewer_git_pr_write(core, request, tool, args)?;
+            }
         }
         _ => {}
     }

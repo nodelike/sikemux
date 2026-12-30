@@ -154,6 +154,15 @@ enum CallResult {
 /// when asked brings a checkout of its own up to the branch it was cut from,
 /// lands them on that branch, and pushes its unpushed commits.
 pub async fn call(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
+    if let Some((project_name, link)) = crate::server::caller::read_only_org_project(core, request)
+    {
+        return Err(crate::server::caller::read_only_org_project_error(
+            &project_name,
+            &link,
+            "`git_commit` (commit, sync, push, land, force)",
+            None,
+        ));
+    }
     let agent_id = crate::server::caller::agent_of(request, "git_commit")?;
     let flag = |name: &str| request.params.get(name).and_then(Value::as_bool) == Some(true);
     let (sync, land, push, force) = (flag("sync"), flag("land"), flag("push"), flag("force"));
@@ -187,6 +196,17 @@ pub async fn call(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
                     && crate::server::worktree::snapshot::in_git(&tree.path)
             });
         if !has_git_worktree && crate::server::worktree::snapshot::find_root(&agent_dir).is_some() {
+            if let Some((project_name, link)) =
+                crate::server::caller::read_only_org_project_at(&core, &agent_dir)
+            {
+                return Err(crate::server::caller::read_only_org_project_error(
+                    &project_name,
+                    &link,
+                    "`git_commit` (commit, sync, push, land, force)",
+                    None,
+                )
+                .into());
+            }
             if land {
                 if let Some(sent) = (core.repo_above().hosts_land_at_lead)(&core, &agent_id, push) {
                     return Ok(CallResult::Git(Box::new(Done {
@@ -244,6 +264,17 @@ pub async fn call(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
             }
             Err(error) => return Err(error.into()),
         };
+        if let Some((project_name, link)) =
+            crate::server::caller::read_only_org_project_at(&core, &dir)
+        {
+            return Err(crate::server::caller::read_only_org_project_error(
+                &project_name,
+                &link,
+                "`git_commit` (commit, sync, push, land, force)",
+                None,
+            )
+            .into());
+        }
         let message = message.or_else(|| Underway::of(&dir).ok()?.message);
         if message.is_none() && !(sync || land || push) {
             return Err("message must be the commit message".to_owned().into());

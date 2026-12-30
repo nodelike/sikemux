@@ -1291,3 +1291,117 @@ fn batch_spawn_handing_inherits_taint_and_binds_per_item_work_and_a2a_caps() {
         "child-b2 must bind per-item tasks[2].task override #305 even when tasks[0] failed"
     );
 }
+
+#[tokio::test]
+async fn harness_policy_blocks_viewer_git_commit_and_git_pr_writes_before_dispatch() {
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use sikemux_view::org_catalog::{GitPermission, OrgProjectLink, OrgSyncState, ProjectRole};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let viewer_dir = tmp.path().join("viewer-org");
+    let contrib_dir = tmp.path().join("contrib-org");
+    std::fs::create_dir_all(&viewer_dir).unwrap();
+    std::fs::create_dir_all(&contrib_dir).unwrap();
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let viewer_proj = add_project(&core, AddProjectParams::at(viewer_dir.clone()))
+        .await
+        .unwrap();
+    let contrib_proj = add_project(&core, AddProjectParams::at(contrib_dir.clone()))
+        .await
+        .unwrap();
+
+    let mk_link = |slug: &str, role: ProjectRole, can_write: bool| OrgProjectLink {
+        org_id: "org-swishx".into(),
+        org_name: Some("SwishX".into()),
+        org_logo: None,
+        org_project_id: format!("op-{slug}"),
+        slug: slug.into(),
+        role,
+        can_write,
+        can_manage: false,
+        can_approve_production: false,
+        git_permission: if can_write {
+            GitPermission::Write
+        } else {
+            GitPermission::Read
+        },
+        org_sync_state: OrgSyncState::Active,
+        execution_policy: None,
+        access_source: None,
+        via_break_glass: false,
+        vault_epoch: None,
+        last_synced_at: None,
+        discoverable: false,
+        paused: false,
+        pending_server_move: None,
+    };
+
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            for p in projects.iter_mut() {
+                if p.id == viewer_proj.id {
+                    p.org_project = Some(mk_link("viewer-org", ProjectRole::Viewer, false));
+                } else if p.id == contrib_proj.id {
+                    p.org_project = Some(mk_link("contrib-org", ProjectRole::Contributor, true));
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let viewer_commit = HarnessRequest {
+        id: "h1".into(),
+        project: viewer_dir.to_string_lossy().into_owned(),
+        agent_id: Some("agent-viewer".into()),
+        method: "git.commit".into(),
+        params: json!({ "push": true }),
+    };
+    let err = check_org_viewer_harness_policy(&core, &viewer_commit).unwrap_err();
+    assert!(
+        err.contains("read-only") && err.contains("agent_teammate"),
+        "{err}"
+    );
+
+    let viewer_pr_write = HarnessRequest {
+        id: "h2".into(),
+        project: viewer_dir.to_string_lossy().into_owned(),
+        agent_id: Some("agent-viewer".into()),
+        method: "plugins.call".into(),
+        params: json!({ "tool": "bitbucket_create_pull", "arguments": {} }),
+    };
+    let err = check_org_viewer_harness_policy(&core, &viewer_pr_write).unwrap_err();
+    assert!(
+        err.contains("read-only") && err.contains("bitbucket_create_pull"),
+        "{err}"
+    );
+
+    let viewer_pr_read = HarnessRequest {
+        id: "h3".into(),
+        project: viewer_dir.to_string_lossy().into_owned(),
+        agent_id: Some("agent-viewer".into()),
+        method: "plugins.call".into(),
+        params: json!({ "tool": "bitbucket_pulls", "arguments": {} }),
+    };
+    check_org_viewer_harness_policy(&core, &viewer_pr_read).expect("read-only PR list allowed");
+
+    let contrib_commit = HarnessRequest {
+        id: "h4".into(),
+        project: contrib_dir.to_string_lossy().into_owned(),
+        agent_id: Some("agent-contrib".into()),
+        method: "git.commit".into(),
+        params: json!({ "push": true }),
+    };
+    check_org_viewer_harness_policy(&core, &contrib_commit)
+        .expect("contributor git_commit allowed");
+
+    let contrib_pr_write = HarnessRequest {
+        id: "h5".into(),
+        project: contrib_dir.to_string_lossy().into_owned(),
+        agent_id: Some("agent-contrib".into()),
+        method: "plugins.call".into(),
+        params: json!({ "tool": "bitbucket_create_pull", "arguments": {} }),
+    };
+    check_org_viewer_harness_policy(&core, &contrib_pr_write)
+        .expect("contributor PR write allowed");
+}

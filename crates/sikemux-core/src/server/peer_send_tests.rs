@@ -1860,3 +1860,198 @@ async fn p1_4_pull_only_and_org_policy_clamp_disable_auto_triage_chief() {
         WorkIntakeMode::AskFirst
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_teammate_work_request_wires_cleans_and_scans_files() {
+    use crate::accounts::protocol::{OrgShareList, ShareMember, ShareRegistry, SharedProject};
+    use crate::cli::protocol::HarnessRequest;
+    use crate::server::peer_work;
+    use crate::server::workspace::{self, AddProjectParamsExt};
+    use sikemux_calls::workspace::AddProjectParams;
+    use sikemux_view::device::{AccountInfo, AccountOrg, OrgRole};
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let proj = dir.path().join("viewer-workspace");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+
+    let core = Arc::new(Core::new(Default::default(), Some(&data)).unwrap());
+    core.remote()
+        .stand_in(iroh::SecretKey::generate(), Some("user_1"), Vec::new());
+    let added = workspace::add_project(&core, AddProjectParams::at(proj.clone()))
+        .await
+        .unwrap();
+    let folder = added.path.to_string_lossy().into_owned();
+    core.account().stand_in(AccountInfo {
+        name: Some("Product PM".into()),
+        email: None,
+        picture_hash: None,
+        staff: false,
+        flags: Vec::new(),
+        features: None,
+        last_fold_id: None,
+        pending_approval: false,
+        pending_approval_reason: None,
+        orgs: vec![AccountOrg {
+            id: "org-1".into(),
+            name: "SwishX".into(),
+            role: OrgRole::Member,
+            active: true,
+            preview: false,
+            hidden: false,
+            logo: None,
+        }],
+    });
+    peer::note_registry(
+        &core,
+        ShareRegistry {
+            orgs: vec![OrgShareList {
+                org: "org-1".into(),
+                members: vec![ShareMember {
+                    id: "mem-1".into(),
+                    name: "Alice".into(),
+                    image_url: None,
+                    you: false,
+                    online: Some(true),
+                }],
+                shares: vec![SharedProject {
+                    project: shares::org_space_key("org-1"),
+                    member: "mem-1".into(),
+                    host: "host-1".into(),
+                }],
+                mine: Vec::new(),
+                allowed_repos: None,
+                pending_repo_requests: None,
+            }],
+        },
+    );
+
+    // 1. Non-array or non-string `files` entries are cleanly rejected.
+    let bad_type = HarnessRequest {
+        id: "bad-1".into(),
+        method: "agent.teammate".into(),
+        params: serde_json::json!({
+            "to": "Alice",
+            "kind": "work_request",
+            "title": "Bad files type",
+            "files": "src/main.rs",
+        }),
+        agent_id: Some("agent-viewer".into()),
+        project: folder.clone(),
+    };
+    let err = peer_work::agent_teammate_tool(&core, &bad_type)
+        .await
+        .unwrap_err();
+    assert!(err.contains("files must be an array"), "{err}");
+
+    let bad_entry = HarnessRequest {
+        id: "bad-2".into(),
+        method: "agent.teammate".into(),
+        params: serde_json::json!({
+            "to": "Alice",
+            "kind": "work_request",
+            "title": "Bad file element",
+            "files": ["docs/spec.md", 42],
+        }),
+        agent_id: Some("agent-viewer".into()),
+        project: folder.clone(),
+    };
+    let err = peer_work::agent_teammate_tool(&core, &bad_entry)
+        .await
+        .unwrap_err();
+    assert!(err.contains("files must be an array"), "{err}");
+
+    // 2. Secret embedded in `files` (even past the 16-item cap) is blocked by egress scan.
+    let mut secret_files: Vec<String> = (0..18).map(|i| format!("docs/file-{i}.md")).collect();
+    secret_files.push("ghp_1234567890abcdefghijklmnopqrstuvwxyz1234".to_owned());
+    let secret_req = HarnessRequest {
+        id: "secret-1".into(),
+        method: "agent.teammate".into(),
+        params: serde_json::json!({
+            "to": "Alice",
+            "kind": "work_request",
+            "title": "Check docs",
+            "files": secret_files,
+        }),
+        agent_id: Some("agent-viewer".into()),
+        project: folder.clone(),
+    };
+    let err = peer_work::agent_teammate_tool(&core, &secret_req)
+        .await
+        .unwrap_err();
+    assert!(err.contains("secret"), "{err}");
+
+    // 3. Valid `files` pass through, trim/dedup/clip to 240 chars, and enforce the 16-item cap.
+    let overlong = format!("docs/{}.md", "a".repeat(260));
+    let mut raw_files = vec![
+        "  docs/prd.md  ".to_owned(),
+        "   ".to_owned(),
+        "docs/prd.md".to_owned(),
+        overlong.clone(),
+    ];
+    for i in 0..20 {
+        raw_files.push(format!("src/mod_{i}.rs"));
+    }
+    let ok_req = HarnessRequest {
+        id: "ok-1".into(),
+        method: "agent.teammate".into(),
+        params: serde_json::json!({
+            "to": "Alice",
+            "kind": "work_request",
+            "title": "Implement billing export",
+            "text": "See referenced PRD and target modules.",
+            "files": raw_files,
+        }),
+        agent_id: Some("agent-viewer".into()),
+        project: folder.clone(),
+    };
+    let res = peer_work::agent_teammate_tool(&core, &ok_req)
+        .await
+        .expect("work_request with valid files should queue/send");
+    let req_id = res["requestId"].as_str().expect("requestId").to_owned();
+
+    let outbox_items = core
+        .peer()
+        .outbox
+        .snapshot_for(Some("org-1"), Some("mem-1"));
+    let sent_files = outbox_items
+        .iter()
+        .find_map(|entry| match &entry.payload {
+            QueuedKind::AgentMessage { message }
+                if message.kind == sikemux_accounts::peer::PeerAgentMessageKind::WorkRequest
+                    && message
+                        .work
+                        .as_ref()
+                        .is_some_and(|w| w.request_id == req_id) =>
+            {
+                message.work.as_ref().map(|w| w.files.clone())
+            }
+            _ => None,
+        })
+        .expect("queued WorkRequest message must carry files");
+
+    assert!(
+        sent_files.len() <= 16,
+        "clean_files cap must hold: {sent_files:?}"
+    );
+    assert_eq!(sent_files[0], "docs/prd.md");
+    assert_eq!(sent_files[1].chars().count(), 240);
+    assert_eq!(
+        sent_files
+            .iter()
+            .filter(|path| path.as_str() == "docs/prd.md")
+            .count(),
+        1,
+        "duplicate file paths must be deduplicated"
+    );
+    assert!(
+        sent_files.iter().all(|path| !path.trim().is_empty()),
+        "blank file entries must be stripped"
+    );
+    assert!(sent_files.iter().any(|path| path == "src/mod_0.rs"));
+    assert!(
+        !sent_files.iter().any(|path| path == "src/mod_19.rs"),
+        "entries past MAX_WORK_FILES (16) must be dropped"
+    );
+}

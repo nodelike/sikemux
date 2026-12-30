@@ -403,6 +403,7 @@ pub(crate) async fn call_agent_tool_with_mandate(
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
+    check_org_viewer_git_pr_write(core, request, name, &arguments)?;
     if name == "db_query" {
         if let Some(map) = arguments.as_object_mut() {
             map.remove("forceReadOnly");
@@ -1444,6 +1445,208 @@ pub(crate) fn is_read_only_tool_call(core: &Core, tool: &str, arguments: &Value)
             .is_some_and(is_read_only_sql);
     }
     is_read_only_tool(core, tool)
+}
+
+fn is_git_pr_connector_slug(slug: &str) -> bool {
+    matches!(
+        slug.trim().to_ascii_lowercase().as_str(),
+        "bitbucket" | "github" | "gitlab" | "forgejo" | "gitea" | "codeberg" | "azure_devops"
+    )
+}
+
+fn split_git_pr_tool_name(tool: &str) -> Option<(&str, &str)> {
+    let stripped = tool
+        .strip_prefix("mcp_")
+        .or_else(|| tool.strip_prefix("mcp."))
+        .unwrap_or(tool);
+    for provider in [
+        "bitbucket",
+        "github",
+        "gitlab",
+        "forgejo",
+        "gitea",
+        "codeberg",
+        "azure_devops",
+    ] {
+        if let Some(rest) = stripped
+            .strip_prefix(provider)
+            .and_then(|rest| rest.strip_prefix('_').or_else(|| rest.strip_prefix('.')))
+        {
+            if !rest.is_empty() {
+                return Some((provider, rest));
+            }
+        }
+    }
+    None
+}
+
+fn is_read_only_git_pr_action(action: &str, arguments: &Value) -> bool {
+    let action_lower = action.trim().to_ascii_lowercase();
+    if let Some(arg_action) = arguments
+        .get("action")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    {
+        if !is_read_only_git_pr_action(&arg_action, &Value::Null) {
+            return false;
+        }
+    }
+    const READ_ONLY_EXACT: &[&str] = &[
+        "pulls",
+        "pull",
+        "pull_files",
+        "pull_commits",
+        "pull_reviews",
+        "commit_pulls",
+        "commit_authors",
+        "review_feedback",
+        "comments",
+        "issues",
+        "issue",
+        "pipelines",
+        "pipeline",
+        "step_log",
+        "merge_requests",
+        "mr_files",
+        "job_log",
+        "runs",
+        "run",
+        "run_attempt",
+        "run_timing",
+        "workflows",
+        "workflow_file",
+        "workflow_file_at",
+        "annotations",
+        "job_summary",
+        "checks",
+        "artifacts",
+        "pending_approvals",
+        "releases",
+        "branches",
+        "commits",
+        "files",
+        "diff",
+        "timeline",
+        "status",
+        "inbox",
+        "my_repos",
+        "repos",
+        "repositories",
+        "tags",
+        "labels",
+        "milestones",
+        "pull_counts",
+        "issue_counts",
+    ];
+    if READ_ONLY_EXACT.contains(&action_lower.as_str()) {
+        return true;
+    }
+    const READ_PREFIXES: &[&str] = &[
+        "get_",
+        "list_",
+        "read_",
+        "search_",
+        "view_",
+        "show_",
+        "inspect_",
+        "fetch_",
+        "describe_",
+        "find_",
+        "check_",
+        "count_",
+        "download_",
+        "diff_",
+    ];
+    const COMPOUND_WRITE_MARKERS: &[&str] = &[
+        "_or_create",
+        "_or_update",
+        "_or_edit",
+        "_or_delete",
+        "_or_merge",
+        "_and_create",
+        "_and_update",
+        "_and_merge",
+        "_and_close",
+    ];
+    READ_PREFIXES
+        .iter()
+        .any(|prefix| action_lower.starts_with(prefix))
+        && !COMPOUND_WRITE_MARKERS
+            .iter()
+            .any(|marker| action_lower.contains(marker))
+}
+
+/// Returns `true` when `tool` is a write-mode Git/PR connector action (built-in code host
+/// plugins such as Bitbucket/GitHub/GitLab/Forgejo, Remote MCP Git/PR servers, or prefix-matched
+/// Git/PR tools when manifests are unavailable). Read-only inspection actions return `false`.
+pub(crate) fn is_git_pr_connector_write(core: &Core, tool: &str, arguments: &Value) -> bool {
+    let trimmed = tool.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some((is_code_host, method, row_kind)) =
+        manifests(core).into_iter().find_map(|manifest| {
+            let found = manifest
+                .tools
+                .iter()
+                .find(|each| each.name.eq_ignore_ascii_case(trimmed))?;
+            let kind = found
+                .row
+                .as_ref()
+                .and_then(|row| row.get("kind"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            Some((manifest.code_host.is_some(), found.method.clone(), kind))
+        })
+    {
+        if !is_code_host {
+            return false;
+        }
+        return sikemux_plugin_api::codehost::writes(&method)
+            || !matches!(row_kind.as_deref(), Some("read" | "search"));
+    }
+    if let Some(meta) = remote_tool_info(core, trimmed) {
+        let slug = sikemux_repo::server::attention::plugin_slug(&meta.plugin);
+        if !is_git_pr_connector_slug(slug) {
+            return false;
+        }
+        return !meta.read_only || !is_read_only_git_pr_action(&meta.action, arguments);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some((_, action)) = split_git_pr_tool_name(&lower) {
+        return !is_read_only_git_pr_action(action, arguments);
+    }
+    if is_git_pr_connector_slug(&lower) {
+        return !arguments
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|action| is_read_only_git_pr_action(action, &Value::Null));
+    }
+    false
+}
+
+/// Refuses write-mode Git/PR connector calls when the active org project is read-only
+/// (`viewer` / `!can_write` / inactive). Read-only connector actions remain allowed, and
+/// non-org or active contributor/lead org projects are unaffected.
+pub(crate) fn check_org_viewer_git_pr_write(
+    core: &Core,
+    request: &HarnessRequest,
+    tool: &str,
+    arguments: &Value,
+) -> Result<(), String> {
+    if !is_git_pr_connector_write(core, tool, arguments) {
+        return Ok(());
+    }
+    if let Some((project_name, link)) = super::caller::read_only_org_project(core, request) {
+        return Err(super::caller::read_only_org_project_error(
+            &project_name,
+            &link,
+            &format!("Write-mode Git/PR connector action `{tool}`"),
+            Some("(read-only connector actions remain available)"),
+        ));
+    }
+    Ok(())
 }
 
 /// Explicit allowlist of audited first-party read-only inspection plugin tools permitted during
