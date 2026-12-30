@@ -50,6 +50,19 @@ pub(crate) fn pin(core: &Core) {
     core.names().pin(core.hosts().team.ids());
 }
 
+fn record_closed_foreign(core: &Core, foreign: &Foreign) {
+    core.names().close_foreign(
+        crate::server::names::LineageEntry {
+            agent_id: foreign.agent_id.clone(),
+            name: Some(foreign.name.clone()),
+            lead: foreign.parent.clone(),
+            project: Some(foreign.project.clone()),
+            active_elsewhere: false,
+        },
+        &core.open_agents(),
+    );
+}
+
 /// The hosts that know `agent_id`, an agent here, as one of a team's: the one
 /// its lead runs on, and those its workers run on.
 fn watchers(core: &Core, agent_id: &str) -> HashSet<String> {
@@ -485,6 +498,7 @@ pub(super) fn happened_here(core: &Core, host: &str, params: HappenedParams) -> 
         if closed && !leads {
             super::super::questions::updating_turn_ended(core, &foreign.agent_id, true);
             core.hosts().peers.forget(&foreign.agent_id);
+            record_closed_foreign(core, &foreign);
             core.hosts().team.close(&foreign.agent_id);
             super::super::now::asks::closing(core, &foreign.agent_id);
             pin(core);
@@ -677,6 +691,7 @@ pub(super) fn team_here(core: &Core, host: &str, params: TeamParams) -> CoreResu
                     &foreign.agent_id,
                 );
                 core.hosts().peers.forget(&foreign.agent_id);
+                record_closed_foreign(core, &foreign);
                 core.hosts().team.close(&foreign.agent_id);
                 super::super::now::asks::closing(core, &foreign.agent_id);
                 super::super::messages::group::close_member_and_notify(core, &foreign.agent_id);
@@ -774,6 +789,9 @@ pub(super) fn host_gone(core: &Core, host: &str, why: &str) {
     let gone = core.hosts().team.remove_host(host);
     if gone.is_empty() {
         return;
+    }
+    for foreign in &gone {
+        record_closed_foreign(core, foreign);
     }
     pin(core);
     for foreign in gone {
@@ -1041,6 +1059,7 @@ fn close_local_foreign(core: &Core, agent_ids: &[String]) {
             continue;
         }
         if let Some(worker) = core.hosts().team.close(agent_id) {
+            record_closed_foreign(core, &worker);
             core.harness()
                 .note_agent(&worker.project, Happened::Gone.kind(), agent_id);
             super::super::now::asks::closing(core, agent_id);

@@ -285,24 +285,49 @@ fn push_from(
     let (main_checkout, release) = (is_main_checkout(dir), on_release_line(dir));
     let all_or_none = main_checkout && !release && landing.is_none();
     let whole_branch = (main_checkout || release) && !all_or_none;
+    let is_shared_branch = match landing {
+        Some(landing) => shared(dir, remote, landing.branch),
+        None => git(dir, &["symbolic-ref", "--short", "-q", "HEAD"])
+            .ok()
+            .map(line)
+            .is_none_or(|branch| shared(dir, remote, &branch)),
+    };
     let sessions: Vec<String> = (agents.iter())
         .filter_map(|agent| core.names().last_session(agent))
         .collect();
+    let caller_leads: Vec<String> = (agents.iter())
+        .flat_map(|agent| (core.repo_above().agent_leads)(core, agent))
+        .collect();
+    let allow_closed_sibling = !whole_branch
+        && !all_or_none
+        && !main_checkout
+        && !is_shared_branch
+        && !caller_leads.is_empty();
     let whose = |commit: &str| {
         let is_me = |chat: &str, of: Option<&str>| {
-            let leads = core.names().leads_of(chat);
+            let leads = (core.repo_above().agent_leads)(core, chat);
             agents
                 .iter()
                 .any(|agent| chat == agent || leads.contains(agent))
                 || of.is_some_and(|of| sessions.iter().any(|session| session == of))
         };
-        let agents = verified(core, dir, commit)?;
+        let commit_authors = verified(core, dir, commit)?;
+        let closed_same_lead_sibling = allow_closed_sibling
+            && !commit_authors.is_empty()
+            && commit_authors.iter().all(|author| {
+                is_me(&author.chat, author.session.as_deref())
+                    || (!(core.repo_above().agent_is_active)(core, &author.chat)
+                        && (core.repo_above().agent_leads)(core, &author.chat)
+                            .iter()
+                            .any(|lead| caller_leads.contains(lead)))
+            });
         let mine = whole_branch
-            || (all_or_none && agents.is_empty())
-            || agents
+            || (all_or_none && commit_authors.is_empty())
+            || commit_authors
                 .iter()
-                .any(|agent| is_me(&agent.chat, agent.session.as_deref()));
-        let names: Vec<String> = (agents.iter())
+                .any(|author| is_me(&author.chat, author.session.as_deref()))
+            || closed_same_lead_sibling;
+        let names: Vec<String> = (commit_authors.iter())
             .map(|agent| crate::server::names::called(&agent.name, &agent.chat))
             .collect();
         Ok((mine, names.join(", ")))
@@ -341,7 +366,13 @@ fn push_from(
 /// Who can push a branch whole when the caller's commits can't go without `commits`, made by
 /// others.
 fn way_out(core: &Core, dir: &Path, agents: &[String], commits: &[String]) -> String {
-    let chain = |agent: &str| [vec![agent.to_owned()], core.names().leads_of(agent)].concat();
+    let chain = |agent: &str| {
+        [
+            vec![agent.to_owned()],
+            (core.repo_above().agent_leads)(core, agent),
+        ]
+        .concat()
+    };
     let authors = (commits.iter())
         .map(|commit| {
             let made_by = verified(core, dir, commit).unwrap_or_default();
@@ -354,7 +385,7 @@ fn way_out(core: &Core, dir: &Path, agents: &[String], commits: &[String]) -> St
     let open = core.names().open_with(core.open_agents());
     let lead = agents
         .iter()
-        .flat_map(|agent| core.names().leads_of(agent))
+        .flat_map(|agent| (core.repo_above().agent_leads)(core, agent))
         .find(|lead| {
             open.contains(lead)
                 && authors

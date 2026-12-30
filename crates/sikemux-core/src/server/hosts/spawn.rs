@@ -46,6 +46,86 @@ const PENDING_AGAIN: Duration = Duration::from_secs(20);
 pub(super) const MAX_PROMPT_BYTES: usize = 64 * 1024;
 const MAX_RESEARCH_CATCHUP_CARDS: usize = 32;
 const MAX_RESEARCH_CATCHUP_BYTES: usize = 128 * 1024;
+const MAX_PROPAGATED_LINEAGE: usize = 256;
+
+pub(crate) fn collect_lead_lineage(
+    core: &Core,
+    lead_id: &str,
+) -> Vec<crate::server::names::LineageEntry> {
+    let mut active = core.open_agents();
+    for foreign in core.hosts().team.all() {
+        if core.hosts().connected(&foreign.host).is_some() {
+            active.insert(foreign.agent_id);
+        }
+    }
+    let mut entries = core
+        .names()
+        .lineage_for_lead(lead_id, &active, MAX_PROPAGATED_LINEAGE);
+    if entries.len() < MAX_PROPAGATED_LINEAGE {
+        let mut seen: std::collections::HashSet<String> =
+            entries.iter().map(|e| e.agent_id.clone()).collect();
+        for extra in core.hosts().team.lineage_entries(
+            lead_id,
+            |host| core.hosts().connected(host).is_some(),
+            MAX_PROPAGATED_LINEAGE,
+        ) {
+            if entries.len() >= MAX_PROPAGATED_LINEAGE {
+                break;
+            }
+            if seen.insert(extra.agent_id.clone()) {
+                entries.push(extra);
+            }
+        }
+    }
+    entries
+}
+
+pub(crate) fn apply_lead_lineage(
+    core: &Core,
+    lead_id: &str,
+    entries: Vec<crate::server::names::LineageEntry>,
+) {
+    if !is_tool_agent_id(lead_id) || entries.is_empty() {
+        return;
+    }
+    let valid: Vec<_> = entries
+        .into_iter()
+        .take(MAX_PROPAGATED_LINEAGE)
+        .filter(|entry| {
+            is_tool_agent_id(&entry.agent_id)
+                && entry.lead.as_deref().is_none_or(is_tool_agent_id)
+                && entry.lead.as_deref() != Some(entry.agent_id.as_str())
+        })
+        .collect();
+    let parents: std::collections::HashMap<&str, Option<&str>> = valid
+        .iter()
+        .map(|entry| (entry.agent_id.as_str(), entry.lead.as_deref()))
+        .collect();
+    let under_lead = |start: &str| {
+        if start == lead_id {
+            return true;
+        }
+        let mut seen = std::collections::HashSet::from([start]);
+        let mut current = start;
+        while let Some(Some(parent)) = parents.get(current) {
+            if *parent == lead_id {
+                return true;
+            }
+            if !seen.insert(*parent) {
+                return false;
+            }
+            current = parent;
+        }
+        false
+    };
+    let open = core.open_agents();
+    let filtered: Vec<_> = valid
+        .iter()
+        .filter(|entry| !open.contains(&entry.agent_id) && under_lead(&entry.agent_id))
+        .cloned()
+        .collect();
+    core.names().record_lineages(filtered);
+}
 
 /// Lightweight Iroh delta catchup carried on `hosts/spawn` so remote workers (`temple` / Org
 /// Sheds) materialize fresh Living Topic Cards into their own OS-local disposable Markdown mirror
@@ -757,6 +837,7 @@ pub(crate) async fn hand_over(
             .and_then(|mode| sikemux_wire::protocol::PermissionMode::parse(mode).ok()),
     });
     pin(core);
+    let lead_lineage = collect_lead_lineage(core, &lead.agent_id);
     let spawn_params = SpawnParams {
         agent_id: agent_id.clone(),
         name: given.clone(),
@@ -771,6 +852,7 @@ pub(crate) async fn hand_over(
         code: packed.code.clone(),
         dynamic_tail,
         research_delta,
+        lead_lineage,
     };
     let task = params_of::<asks::Spawn>(&spawn_params);
     let started = match call(core, &link.id, asks::Spawn::METHOD, task, None, wait, &id).await {
@@ -1087,6 +1169,8 @@ pub(super) struct SpawnParams {
     dynamic_tail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     research_delta: Option<ResearchDeltaCatchup>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lead_lineage: Vec<crate::server::names::LineageEntry>,
 }
 
 /// A linked host asks this one to start a worker for its agent.
@@ -1192,6 +1276,7 @@ pub(super) async fn start_here(
     }
     let lead = &params.lead;
     take_lead(core, host, lead, &project);
+    apply_lead_lineage(core, &lead.agent_id, params.lead_lineage.clone());
     let _ = core
         .hosts()
         .outbox

@@ -352,6 +352,116 @@ impl Team {
         edges
     }
 
+    /// Direct parent/lead of `agent_id`, across active, closed, and evicted remote workers.
+    pub(crate) fn lead_of(&self, agent_id: &str) -> Option<String> {
+        let record = self.record.locked();
+        record
+            .agents
+            .iter()
+            .chain(&record.closed)
+            .find(|foreign| foreign.agent_id == agent_id)
+            .and_then(|foreign| foreign.parent.clone())
+            .or_else(|| {
+                record
+                    .closed_leads
+                    .iter()
+                    .find(|(worker, _)| worker == agent_id)
+                    .map(|(_, parent)| parent.clone())
+            })
+    }
+
+    /// Whether `agent_id` is known as an active, closed, or historically recorded remote agent.
+    pub(crate) fn knows(&self, agent_id: &str) -> bool {
+        let record = self.record.locked();
+        record.agents.iter().any(|f| f.agent_id == agent_id)
+            || record.closed.iter().any(|f| f.agent_id == agent_id)
+            || record.closed_leads.iter().any(|(w, _)| w == agent_id)
+    }
+
+    /// Lineage entries for remote workers descending from `lead`, with `active_elsewhere` set
+    /// only when the worker is still in `agents` on a currently connected host.
+    pub(crate) fn lineage_entries(
+        &self,
+        lead: &str,
+        connected: impl Fn(&str) -> bool,
+        limit: usize,
+    ) -> Vec<crate::server::names::LineageEntry> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let record = self.record.locked();
+        let parent_of = |id: &str| -> Option<&str> {
+            record
+                .agents
+                .iter()
+                .chain(&record.closed)
+                .find(|f| f.agent_id == id)
+                .and_then(|f| f.parent.as_deref())
+                .or_else(|| {
+                    record
+                        .closed_leads
+                        .iter()
+                        .find(|(w, _)| w == id)
+                        .map(|(_, p)| p.as_str())
+                })
+        };
+        let descends = |id: &str| -> bool {
+            let mut seen = HashSet::from([id]);
+            let mut cursor = id;
+            while let Some(parent) = parent_of(cursor) {
+                if parent == lead {
+                    return true;
+                }
+                if !seen.insert(parent) {
+                    break;
+                }
+                cursor = parent;
+            }
+            false
+        };
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push = |entry: crate::server::names::LineageEntry| {
+            if out.len() < limit && seen.insert(entry.agent_id.clone()) {
+                out.push(entry);
+            }
+        };
+        for foreign in &record.agents {
+            if foreign.agent_id != lead && descends(&foreign.agent_id) {
+                push(crate::server::names::LineageEntry {
+                    agent_id: foreign.agent_id.clone(),
+                    name: Some(foreign.name.clone()),
+                    lead: foreign.parent.clone(),
+                    project: Some(foreign.project.clone()),
+                    active_elsewhere: connected(&foreign.host),
+                });
+            }
+        }
+        for foreign in &record.closed {
+            if foreign.agent_id != lead && descends(&foreign.agent_id) {
+                push(crate::server::names::LineageEntry {
+                    agent_id: foreign.agent_id.clone(),
+                    name: Some(foreign.name.clone()),
+                    lead: foreign.parent.clone(),
+                    project: Some(foreign.project.clone()),
+                    active_elsewhere: false,
+                });
+            }
+        }
+        for (worker, parent) in &record.closed_leads {
+            if worker != lead && descends(worker) {
+                push(crate::server::names::LineageEntry {
+                    agent_id: worker.clone(),
+                    name: None,
+                    lead: Some(parent.clone()),
+                    project: None,
+                    active_elsewhere: false,
+                });
+            }
+        }
+        out
+    }
+
     pub(crate) fn remove(&self, agent_id: &str) -> Option<Foreign> {
         self.change(|record| {
             let index = record
@@ -413,11 +523,26 @@ impl Team {
 
     pub(crate) fn remove_host(&self, host: &str) -> Vec<Foreign> {
         self.change(|record| {
-            let (gone, kept) = std::mem::take(&mut record.agents)
+            let (gone, kept): (Vec<Foreign>, Vec<Foreign>) = std::mem::take(&mut record.agents)
                 .into_iter()
                 .partition(|agent| agent.host == host);
             record.agents = kept;
-            record.closed.retain(|closed| closed.host != host);
+            let (gone_closed, kept_closed): (Vec<Foreign>, Vec<Foreign>) =
+                std::mem::take(&mut record.closed)
+                    .into_iter()
+                    .partition(|closed| closed.host == host);
+            record.closed = kept_closed;
+            for foreign in gone.iter().chain(&gone_closed) {
+                if let Some(parent) = &foreign.parent {
+                    record
+                        .closed_leads
+                        .retain(|(worker, _)| worker != &foreign.agent_id);
+                    record
+                        .closed_leads
+                        .insert(0, (foreign.agent_id.clone(), parent.clone()));
+                    record.closed_leads.truncate(MAX_CLOSED_LEADS);
+                }
+            }
             gone
         })
     }

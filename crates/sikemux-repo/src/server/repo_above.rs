@@ -82,6 +82,12 @@ pub struct RepoAbove {
     pub hosts_land_at_lead: fn(&Core, &str, bool) -> Option<Result<String, String>>,
     /// The status of an agent that runs on a linked host, as that host last said it.
     pub foreign_status: fn(&Core, &str) -> Option<AgentStatus>,
+    /// Chain of leads above an agent across local names, closed lineage, and linked-host teams.
+    pub agent_leads: fn(&Core, &str) -> Vec<String>,
+    /// Whether `agent_id` is known from linked-host team records (active, closed, or historical).
+    pub knows_foreign_agent: fn(&Core, &str) -> bool,
+    /// Whether `agent_id` is currently active locally or on a connected linked host.
+    pub agent_is_active: fn(&Core, &str) -> bool,
     /// The watch credited the agent with files it wrote outside an edit tool, which can come to
     /// light after its turn ended.
     pub turn_state_wrote: fn(&Core, &str),

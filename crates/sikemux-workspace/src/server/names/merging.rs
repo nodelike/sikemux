@@ -152,6 +152,13 @@ impl Book {
                 }
             }
         }
+        for closed in &mut self.closed_lineage {
+            if let Some(lead) = closed.lead.as_mut() {
+                if closed.agent_id != chief && leads.contains(lead) {
+                    chief.clone_into(lead);
+                }
+            }
+        }
         for (agent, lead) in &mut self.closed_leads {
             if agent != chief && leads.contains(lead) {
                 chief.clone_into(lead);

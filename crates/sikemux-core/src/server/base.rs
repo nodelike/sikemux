@@ -8,7 +8,7 @@ use crate::server::parts::PartCore;
 use crate::server::remote_state::RemoteParts;
 use crate::server::repo_state::RepoParts;
 use crate::server::serving::{ServeCore, ServeParts};
-use crate::server::workspace_state::WorkspaceParts;
+use crate::server::workspace_state::{WorkspaceCore, WorkspaceParts};
 use sikemux_wire::protocol::{AgentState, Event, SessionId};
 
 use super::above::Above;
@@ -658,6 +658,39 @@ pub(super) fn repo_above() -> RepoAbove {
         messages_reopened: |core, to| Box::pin(messages::reopened(core, to)),
         hosts_land_at_lead: super::hosts::spawn::land_at_lead,
         foreign_status: |core, agent| core.hosts().team.get(agent).map(|foreign| foreign.status),
+        agent_leads: |core, agent| {
+            let mut leads = Vec::new();
+            let mut seen = std::collections::HashSet::from([agent.to_owned()]);
+            let mut current = agent.to_owned();
+            while let Some(parent) = core
+                .names()
+                .leads_of(&current)
+                .into_iter()
+                .next()
+                .or_else(|| core.hosts().team.lead_of(&current))
+            {
+                if !seen.insert(parent.clone()) {
+                    break;
+                }
+                leads.push(parent.clone());
+                current = parent;
+            }
+            leads
+        },
+        knows_foreign_agent: |core, agent| core.hosts().team.knows(agent),
+        agent_is_active: |core, agent| {
+            let open = core.open_agents();
+            if core.names().still_open(agent, &open) {
+                return true;
+            }
+            if let Some(foreign) = core.hosts().team.get(agent) {
+                return core.hosts().is_connected(&foreign.host);
+            }
+            if core.names().get(agent).is_some() {
+                return true;
+            }
+            core.names().is_active_elsewhere(agent)
+        },
         turn_state_wrote: turn_state::wrote,
         pushed: finished::moved,
         triggers_pushed: triggers::pushed,

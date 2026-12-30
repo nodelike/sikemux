@@ -118,6 +118,7 @@ pub(crate) async fn reopen(
         .await
         .unwrap_or_default()
     };
+    let lead_lineage = remote::collect_lead_lineage(core, &lead_id);
     let params = params_of::<asks::Reopen>(&ReopenParams {
         agent_id: closed.agent_id.clone(),
         name: named.name.clone(),
@@ -131,6 +132,7 @@ pub(crate) async fn reopen(
         prompt,
         dynamic_tail: None,
         research_delta,
+        lead_lineage,
     });
     let handle = |name: &str| crate::server::names::at_name(name);
     match call(
@@ -196,6 +198,8 @@ pub(super) struct ReopenParams {
     dynamic_tail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     research_delta: Option<remote::ResearchDeltaCatchup>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lead_lineage: Vec<crate::server::names::LineageEntry>,
 }
 
 /// A linked host asks this one to take up again the session of a worker of its agent that
@@ -243,6 +247,7 @@ pub(super) async fn reopen_here(
         .await;
     }
     remote::take_lead(core, host, &params.lead, &project);
+    remote::apply_lead_lineage(core, &params.lead.agent_id, params.lead_lineage.clone());
     if core.hosts().team.tree(&params.agent_id).is_none() {
         if let Some(wt) = resumed.worktree {
             core.hosts().team.add_tree(Tree {

@@ -2011,3 +2011,972 @@ async fn secondary_attached_repo_worktree_commits_with_marker_syncs_and_pushes()
         "empty workspace provider must not produce a known agent"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closed_and_disconnected_remote_worker_lineage_enables_lead_and_same_lead_replacement_push()
+{
+    use crate::server::chat::Origin;
+    use crate::server::chat_state::ChatParts;
+    use crate::server::hosts::team::{Foreign, Role};
+    use crate::server::remote::StoredLink;
+    use sikemux_wire::protocol::{AgentStatus, ChatLaunch, PermissionMode};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = sikemux_process::files::real_path(tmp.path()).unwrap();
+    let lead_data = root.join("lead-data");
+    let throne_data = root.join("throne-data");
+    let studio_root = root.join("studio");
+    let ai_remote = root.join("ai-service.git");
+    let ai_repo = studio_root.join("ai-service");
+    std::fs::create_dir_all(&ai_repo).unwrap();
+
+    git_in(
+        &root,
+        &["init", "-q", "--bare", "-b", "main", "ai-service.git"],
+    );
+    git_in(&ai_repo, &["init", "-q", "-b", "main"]);
+    git_in(&ai_repo, &["config", "user.name", "t"]);
+    git_in(&ai_repo, &["config", "user.email", "t@t"]);
+    std::fs::write(ai_repo.join("README.md"), "base\n").unwrap();
+    git_in(&ai_repo, &["add", "README.md"]);
+    git_in(&ai_repo, &["commit", "-qm", "init"]);
+    git_in(
+        &ai_repo,
+        &["remote", "add", "origin", ai_remote.to_str().unwrap()],
+    );
+    git_in(&ai_repo, &["push", "-q", "-u", "origin", "main"]);
+
+    let wt_feature = root.join("ai-service.worktrees/feat-ciq-1591");
+    git_in(
+        &ai_repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/ciq-1591-email-header-storyboard",
+            wt_feature.to_str().unwrap(),
+        ],
+    );
+
+    let wt_disconnected = root.join("ai-service.worktrees/feat-ciq-1596");
+    git_in(
+        &ai_repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/ciq-1596-ai-intent-parity",
+            wt_disconnected.to_str().unwrap(),
+        ],
+    );
+
+    let wt_main_guard = root.join("ai-service.worktrees/main-sibling-guard");
+    git_in(
+        &ai_repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/other-checks",
+            wt_main_guard.to_str().unwrap(),
+        ],
+    );
+
+    // Helper: create a signed agent commit in `dir` as `author_name`/`author_id` signed by `signer`.
+    let make_agent_commit = |dir: &Path,
+                             file: &str,
+                             body: &str,
+                             subject: &str,
+                             name: &str,
+                             id: &str,
+                             key: &iroh::SecretKey| {
+        std::fs::write(dir.join(file), body).unwrap();
+        git_in(dir, &["add", file]);
+        let tree = git_in(dir, &["write-tree"]).trim().to_owned();
+        let parent = git_in(dir, &["rev-parse", "HEAD"]).trim().to_owned();
+        let agent = trailers::Agent {
+            name: name.into(),
+            cli: "claude".into(),
+            cli_version: None,
+            model: None,
+            sikemux: None,
+            session: None,
+            chat: id.into(),
+        };
+        let parents = vec![parent.clone()];
+        let footer = trailers::footer(
+            &[agent],
+            &Commit {
+                tree: &tree,
+                parents: &parents,
+            },
+            Some(key),
+        );
+        let msg = trailers::append(subject, &footer);
+        let commit_sha = String::from_utf8(
+            run(
+                dir,
+                &["commit-tree", &tree, "-p", &parent, "-F", "-"],
+                None,
+                Some(msg.as_bytes()),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        let branch = git_in(dir, &["symbolic-ref", "-q", "HEAD"])
+            .trim()
+            .to_owned();
+        git_in(dir, &["update-ref", &branch, &commit_sha]);
+        commit_sha
+    };
+
+    let temple_key = iroh::SecretKey::generate();
+    let temple_id = temple_key.public().to_string();
+    let throne_key = iroh::SecretKey::generate();
+    let lead_key = iroh::SecretKey::generate();
+
+    // --- 1. Lead host setup ---
+    let lead_core = Core::new(Default::default(), Some(&lead_data)).unwrap();
+    lead_core.remote().inner.lock().unwrap().secret = Some(lead_key.clone());
+    lead_core
+        .remote()
+        .inner
+        .lock()
+        .unwrap()
+        .stored
+        .links
+        .push(StoredLink {
+            id: temple_id.clone(),
+            name: "temple".into(),
+            platform: "linux".into(),
+            kind: None,
+            linked_at: 1,
+            last_seen: Some(1),
+            addresses: Vec::new(),
+        });
+    let lead_project = crate::server::workspace::add_project(
+        &lead_core,
+        AddProjectParams::at(studio_root.clone()),
+    )
+    .await
+    .unwrap();
+    lead_core
+        .workspaces()
+        .attach_project_repo(
+            &lead_project.id,
+            ai_repo.clone(),
+            Some("ai-service".into()),
+            true,
+        )
+        .unwrap();
+
+    let chief_id = "agent-chief1";
+    let other_lead_id = "agent-otherlead";
+    let yugi_id = "agent-yugi1";
+    let kikoru_id = "agent-kikoru1";
+    let aoyama_id = "agent-aoyama1";
+    let active_sib_id = "agent-activesib";
+    let other_worker_id = "agent-otherworker";
+    let stray_id = "agent-stray1";
+
+    let open_all = HashSet::from(
+        [
+            chief_id,
+            other_lead_id,
+            aoyama_id,
+            active_sib_id,
+            other_worker_id,
+            stray_id,
+        ]
+        .map(str::to_owned),
+    );
+    for id in [chief_id, other_lead_id, stray_id] {
+        lead_core.names().give(
+            Starting {
+                agent_id: id,
+                project: studio_root.to_string_lossy().into_owned(),
+                provider: Some("antigravity"),
+                resume_id: None,
+            },
+            open_all.clone(),
+        );
+    }
+    lead_core
+        .names()
+        .name_chief(chief_id, &studio_root.to_string_lossy());
+    for (id, lead) in [
+        (yugi_id, chief_id),
+        (kikoru_id, chief_id),
+        (aoyama_id, chief_id),
+        (active_sib_id, chief_id),
+        (other_worker_id, other_lead_id),
+    ] {
+        lead_core
+            .names()
+            .hire(
+                Worker {
+                    agent_id: id,
+                    lead,
+                    project: None,
+                    provider: "claude",
+                    session: None,
+                    reports: true,
+                    task: None,
+                },
+                open_all.clone(),
+            )
+            .unwrap();
+    }
+    lead_core.names().set_name(yugi_id, "Yugi");
+    lead_core.names().set_name(kikoru_id, "Kikoru");
+    lead_core.names().set_name(aoyama_id, "Aoyama");
+    lead_core.names().set_name(active_sib_id, "ActiveSib");
+    lead_core.names().set_name(other_worker_id, "OtherWorker");
+
+    // Register remote workers Yugi and Kikoru on temple.
+    for (id, name) in [(yugi_id, "Yugi"), (kikoru_id, "Kikoru")] {
+        lead_core.hosts().team.add(Foreign {
+            agent_id: id.into(),
+            host: temple_id.clone(),
+            name: name.into(),
+            cli: "claude".into(),
+            project: studio_root.to_string_lossy().into_owned(),
+            parent: Some(chief_id.into()),
+            role: Role::Worker,
+            status: AgentStatus::Working,
+            said: None,
+            active_at: Some(1),
+            last_heard: Some(1),
+            repo: Some(ai_repo.clone()),
+            landed: None,
+            landed_head: None,
+            branch: None,
+            remote_only: false,
+            pending: None,
+            permission_mode: None,
+        });
+    }
+    crate::server::hosts::route::pin(&lead_core);
+    lead_core.names().settle(open_all.clone());
+
+    // Yugi commits on feat/ciq-1591-email-header-storyboard (signed by temple), then closes.
+    let yugi_sha = make_agent_commit(
+        &wt_feature,
+        "storyboard.py",
+        "v1\n",
+        "feat: email header storyboard",
+        "Yugi",
+        yugi_id,
+        &temple_key,
+    );
+    lead_core.hosts().team.close(yugi_id);
+    crate::server::hosts::route::pin(&lead_core);
+    lead_core.names().settle(open_all.clone());
+
+    // Kikoru commits on feat/ciq-1596-ai-intent-parity (signed by temple), then temple disconnects/unlinks.
+    let kikoru_sha = make_agent_commit(
+        &wt_disconnected,
+        "intent.py",
+        "v1\n",
+        "feat: ai intent parity",
+        "Kikoru",
+        kikoru_id,
+        &temple_key,
+    );
+    lead_core.hosts().team.remove_host(&temple_id);
+    crate::server::hosts::route::pin(&lead_core);
+    lead_core.names().settle(open_all.clone());
+
+    // Verify closed & disconnected remote workers NEVER lose attribution to `(no agent)`.
+    let yugi_verified =
+        crate::server::edits::footer::verified(&lead_core, &wt_feature, &yugi_sha).unwrap();
+    assert_eq!(yugi_verified.len(), 1, "{yugi_verified:?}");
+    assert_eq!(yugi_verified[0].chat, yugi_id);
+    assert_eq!(
+        (lead_core.repo_above().agent_leads)(&lead_core, yugi_id),
+        vec![chief_id.to_owned()]
+    );
+    assert!(!(lead_core.repo_above().agent_is_active)(
+        &lead_core, yugi_id
+    ));
+
+    let kikoru_verified =
+        crate::server::edits::footer::verified(&lead_core, &wt_disconnected, &kikoru_sha).unwrap();
+    assert_eq!(kikoru_verified.len(), 1, "{kikoru_verified:?}");
+    assert_eq!(kikoru_verified[0].chat, kikoru_id);
+    assert_eq!(
+        (lead_core.repo_above().agent_leads)(&lead_core, kikoru_id),
+        vec![chief_id.to_owned()]
+    );
+    assert!(!(lead_core.repo_above().agent_is_active)(
+        &lead_core, kikoru_id
+    ));
+
+    // Register local chats on lead host so `open_agents()` sees active_sib as open.
+    let register_chat = |core: &Arc<Core>, project_id: &str, id: &str, cwd: &Path| {
+        core.workspaces()
+            .put_agent_draft(
+                serde_json::from_value(serde_json::json!({
+                    "id": id,
+                    "title": "claude",
+                    "provider": "claude",
+                    "project": project_id,
+                    "cwd": cwd,
+                    "permissionMode": "bypass",
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        core.chats()
+            .insert(
+                core,
+                ChatLaunch {
+                    agent_id: id.into(),
+                    provider: "claude".into(),
+                    cwd: cwd.to_path_buf(),
+                    program: "/bin/false".into(),
+                    args: Vec::new(),
+                    env: Default::default(),
+                    mcp_servers: Vec::new(),
+                    resume_id: None,
+                    permission_mode: PermissionMode::Bypass,
+                    model: None,
+                    model_provider: None,
+                    effort: None,
+                    account: None,
+                    fallbacks: Vec::new(),
+                },
+                Origin::default(),
+                None,
+            )
+            .unwrap()
+    };
+    let _chief_chat = register_chat(&lead_core, &lead_project.id, chief_id, &studio_root);
+    let _active_sib_chat =
+        register_chat(&lead_core, &lead_project.id, active_sib_id, &wt_main_guard);
+    let _other_worker_chat = register_chat(
+        &lead_core,
+        &lead_project.id,
+        other_worker_id,
+        &wt_main_guard,
+    );
+    let _stray_chat = register_chat(&lead_core, &lead_project.id, stray_id, &wt_main_guard);
+
+    // Lead (@Chief) can push disconnected worker Kikoru's branch cleanly!
+    let lead_push_kikoru = call(
+        &lead_core,
+        &HarnessRequest {
+            id: "1".into(),
+            project: studio_root.to_string_lossy().into_owned(),
+            agent_id: Some(chief_id.into()),
+            method: "git.commit".into(),
+            params: serde_json::json!({
+                "push": true,
+                "paths": [wt_disconnected.to_string_lossy()],
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        lead_push_kikoru.get("notPushed").is_none(),
+        "lead push of disconnected worker branch must succeed: {lead_push_kikoru}"
+    );
+    assert_eq!(
+        git_in(
+            &ai_remote,
+            &["rev-parse", "refs/heads/feat/ciq-1596-ai-intent-parity"]
+        )
+        .trim(),
+        kikoru_sha
+    );
+
+    // --- 2. Remote replacement worker host (`throne`) with propagated lineage ---
+    let lineage_payload = crate::server::hosts::spawn::collect_lead_lineage(&lead_core, chief_id);
+    assert!(
+        lineage_payload.iter().any(|e| e.agent_id == yugi_id
+            && e.lead.as_deref() == Some(chief_id)
+            && !e.active_elsewhere),
+        "propagated lineage must include closed Yugi as inactive: {lineage_payload:?}"
+    );
+    assert!(
+        lineage_payload
+            .iter()
+            .any(|e| e.agent_id == active_sib_id && e.lead.as_deref() == Some(chief_id) && e.active_elsewhere),
+        "propagated lineage must mark open sibling ActiveSib as active_elsewhere: {lineage_payload:?}"
+    );
+
+    let throne_core = Core::new(Default::default(), Some(&throne_data)).unwrap();
+    throne_core.remote().inner.lock().unwrap().secret = Some(throne_key.clone());
+    // Note: throne intentionally does NOT have temple's link key (hub-and-spoke topology) to prove
+    // propagated lineage works even without a direct temple<->throne link; AND we test linked-host
+    // signature verification separately below.
+    let throne_project =
+        crate::server::workspace::add_project(&throne_core, AddProjectParams::at(ai_repo.clone()))
+            .await
+            .unwrap();
+    // Adopt @Chief and @Aoyama on throne, and apply lead_lineage from SpawnParams.
+    throne_core.names().adopt(
+        crate::server::names::Adopted {
+            agent_id: chief_id,
+            name: "Chief",
+            project: ai_repo.to_string_lossy().into_owned(),
+            parent: None,
+            provider: "antigravity",
+            reports: true,
+            task: None,
+        },
+        HashSet::new(),
+    );
+    throne_core.names().adopt(
+        crate::server::names::Adopted {
+            agent_id: aoyama_id,
+            name: "Aoyama",
+            project: ai_repo.to_string_lossy().into_owned(),
+            parent: Some(chief_id),
+            provider: "claude",
+            reports: true,
+            task: None,
+        },
+        HashSet::from([aoyama_id.to_owned()]),
+    );
+    crate::server::hosts::spawn::apply_lead_lineage(&throne_core, chief_id, lineage_payload);
+    let _aoyama_chat = register_chat(&throne_core, &throne_project.id, aoyama_id, &wt_feature);
+
+    // Aoyama adds follow-up audit fix commit on top of Yugi's commit on feat/ciq-1591.
+    let aoyama_sha = make_agent_commit(
+        &wt_feature,
+        "storyboard.py",
+        "v2-fixed\n",
+        "fix: audit findings on email header storyboard",
+        "Aoyama",
+        aoyama_id,
+        &throne_key,
+    );
+
+    // Same-lead replacement worker @Aoyama pushes feat/ciq-1591 cleanly!
+    let aoyama_push = call(
+        &throne_core,
+        &HarnessRequest {
+            id: "2".into(),
+            project: ai_repo.to_string_lossy().into_owned(),
+            agent_id: Some(aoyama_id.into()),
+            method: "git.commit".into(),
+            params: serde_json::json!({
+                "push": true,
+                "paths": [wt_feature.to_string_lossy()],
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        aoyama_push.get("notPushed").is_none(),
+        "same-lead replacement worker push must succeed: {aoyama_push}"
+    );
+    assert_eq!(
+        git_in(
+            &ai_remote,
+            &[
+                "rev-parse",
+                "refs/heads/feat/ciq-1591-email-header-storyboard"
+            ]
+        )
+        .trim(),
+        aoyama_sha
+    );
+
+    // --- 3. Security invariants: active sibling, unrelated agent, different-lead, and human commits MUST STAY BLOCKED ---
+    let check_blocked = |branch_name: &str, setup_commit: &dyn Fn(&Path)| {
+        let wt = root.join(format!("ai-service.worktrees/{branch_name}"));
+        git_in(
+            &ai_repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                branch_name,
+                wt.to_str().unwrap(),
+            ],
+        );
+        setup_commit(&wt);
+        // Aoyama builds on top of the blocked commit (same file so replay cannot drop it).
+        make_agent_commit(
+            &wt,
+            "guarded.py",
+            "line1\nline2-aoyama\n",
+            "feat: aoyama follow-up",
+            "Aoyama",
+            aoyama_id,
+            &throne_key,
+        );
+        wt
+    };
+
+    // 3a. Active sibling (open elsewhere) MUST be blocked.
+    let wt_active = check_blocked("feat-block-active-sib", &|wt| {
+        make_agent_commit(
+            wt,
+            "guarded.py",
+            "line1\n",
+            "wip: active sibling commit",
+            "ActiveSib",
+            active_sib_id,
+            &lead_key,
+        );
+    });
+    let err_active = call(
+        &throne_core,
+        &HarnessRequest {
+            id: "3a".into(),
+            project: ai_repo.to_string_lossy().into_owned(),
+            agent_id: Some(aoyama_id.into()),
+            method: "git.commit".into(),
+            params: serde_json::json!({ "push": true, "paths": [wt_active.to_string_lossy()] }),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err_active.contains("ActiveSib") && !err_active.contains("(no agent)"),
+        "active sibling commit must be blocked with named agent: {err_active}"
+    );
+
+    // 3b. Different-lead worker MUST be blocked (and when signed by linked host, shows agent name, not `(no agent)`).
+    throne_core
+        .remote()
+        .inner
+        .lock()
+        .unwrap()
+        .stored
+        .links
+        .push(StoredLink {
+            id: lead_key.public().to_string(),
+            name: "lead-host".into(),
+            platform: "macos".into(),
+            kind: None,
+            linked_at: 1,
+            last_seen: Some(1),
+            addresses: Vec::new(),
+        });
+    let wt_other_lead = check_blocked("feat-block-other-lead", &|wt| {
+        make_agent_commit(
+            wt,
+            "guarded.py",
+            "line1\n",
+            "feat: other lead worker commit",
+            "OtherWorker",
+            other_worker_id,
+            &lead_key,
+        );
+    });
+    let err_other_lead = call(
+        &throne_core,
+        &HarnessRequest {
+            id: "3b".into(),
+            project: ai_repo.to_string_lossy().into_owned(),
+            agent_id: Some(aoyama_id.into()),
+            method: "git.commit".into(),
+            params: serde_json::json!({ "push": true, "paths": [wt_other_lead.to_string_lossy()] }),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err_other_lead.contains("OtherWorker") && !err_other_lead.contains("(no agent)"),
+        "different-lead worker must be blocked with named owner: {err_other_lead}"
+    );
+
+    // 3c. Unattributed human commit MUST be blocked.
+    let wt_human = check_blocked("feat-block-human", &|wt| {
+        std::fs::write(wt.join("guarded.py"), "line1\n").unwrap();
+        git_in(wt, &["add", "guarded.py"]);
+        git_in(wt, &["commit", "-qm", "human commit without trailer"]);
+    });
+    let err_human = call(
+        &throne_core,
+        &HarnessRequest {
+            id: "3c".into(),
+            project: ai_repo.to_string_lossy().into_owned(),
+            agent_id: Some(aoyama_id.into()),
+            method: "git.commit".into(),
+            params: serde_json::json!({ "push": true, "paths": [wt_human.to_string_lossy()] }),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err_human.contains("(no agent)"),
+        "human unattributed commit must remain blocked: {err_human}"
+    );
+
+    // 3d. Shared branch (`main`) MUST NOT allow a replacement worker to push a closed sibling's commit.
+    git_in(&ai_repo, &["checkout", "-q", "-b", "temp-holder"]);
+    let wt_shared_main = root.join("ai-service.worktrees/shared-main-guard");
+    git_in(
+        &ai_repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            wt_shared_main.to_str().unwrap(),
+            "main",
+        ],
+    );
+    make_agent_commit(
+        &wt_shared_main,
+        "shared-guard.py",
+        "v1-yugi\n",
+        "feat: closed sibling commit on main",
+        "Yugi",
+        yugi_id,
+        &temple_key,
+    );
+    make_agent_commit(
+        &wt_shared_main,
+        "shared-guard.py",
+        "v1-yugi\nv2-aoyama\n",
+        "feat: aoyama follow-up on main",
+        "Aoyama",
+        aoyama_id,
+        &throne_key,
+    );
+    let err_main = call(
+        &throne_core,
+        &HarnessRequest {
+            id: "3d".into(),
+            project: ai_repo.to_string_lossy().into_owned(),
+            agent_id: Some(aoyama_id.into()),
+            method: "git.commit".into(),
+            params: serde_json::json!({ "push": true, "paths": [wt_shared_main.to_string_lossy()] }),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err_main.contains("Yugi") && !err_main.contains("(no agent)"),
+        "closed sibling commit on shared branch main must stay blocked for replacement worker: {err_main}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multi_repo_chief_git_commit_offered_and_repo_targeted_paths() {
+    use crate::server::chat::Origin;
+    use crate::server::chat_state::ChatParts;
+    use sikemux_wire::protocol::{ChatLaunch, PermissionMode};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = sikemux_process::files::real_path(tmp.path()).unwrap();
+    let data_dir = root.join("data");
+    let studio_dir = root.join("studio");
+    let non_git_dir = root.join("non-git-workspace");
+    let outside_dir = root.join("outside-repo");
+    std::fs::create_dir_all(&studio_dir).unwrap();
+    std::fs::create_dir_all(&non_git_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    let init_repo_with_remote = |name: &str, dir: &Path| -> PathBuf {
+        let bare = root.join(format!("{name}.git"));
+        std::fs::create_dir_all(dir).unwrap();
+        git_in(
+            &root,
+            &["init", "-q", "--bare", "-b", "main", &format!("{name}.git")],
+        );
+        git_in(dir, &["init", "-q", "-b", "main"]);
+        git_in(dir, &["config", "user.name", "t"]);
+        git_in(dir, &["config", "user.email", "t@t"]);
+        std::fs::write(dir.join("seed.txt"), "seed\n").unwrap();
+        git_in(dir, &["add", "seed.txt"]);
+        git_in(dir, &["commit", "-qm", "init"]);
+        git_in(dir, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        git_in(dir, &["push", "-q", "-u", "origin", "main"]);
+        bare
+    };
+
+    let ai_repo = studio_dir.join("ai-service");
+    let web_repo = studio_dir.join("web");
+    let ai_remote = init_repo_with_remote("ai-service", &ai_repo);
+    let web_remote = init_repo_with_remote("web", &web_repo);
+    let _outside_remote = init_repo_with_remote("outside", &outside_dir);
+
+    let ai_worker_wt = root.join("ai-service.worktrees/feat-worker-branch");
+    git_in(
+        &ai_repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/worker-branch",
+            ai_worker_wt.to_str().unwrap(),
+        ],
+    );
+
+    let core = Core::new(Default::default(), Some(&data_dir)).unwrap();
+    let host_key = iroh::SecretKey::generate();
+    core.remote().inner.lock().unwrap().secret = Some(host_key);
+
+    // 1. 0-repo non-git workspace must NOT be offered git tools (Rule #134).
+    let non_git_project =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(non_git_dir.clone()))
+            .await
+            .unwrap();
+    core.workspaces()
+        .put_agent_draft(
+            serde_json::from_value(serde_json::json!({
+                "id": "agent-nongit-chief",
+                "title": "antigravity",
+                "provider": "antigravity",
+                "project": non_git_project.id,
+                "cwd": non_git_dir,
+                "permissionMode": "bypass",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(
+        !crate::server::launching::project_has_git(&core, &non_git_dir),
+        "0-repo non-git workspace must not be offered git tools"
+    );
+
+    // 2. Multi-repo Studio project (non-git root dir + 2 attached repos) MUST be offered git tools.
+    let studio_project =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(studio_dir.clone()))
+            .await
+            .unwrap();
+    core.workspaces()
+        .attach_project_repo(
+            &studio_project.id,
+            ai_repo.clone(),
+            Some("ai-service".into()),
+            true,
+        )
+        .unwrap();
+    core.workspaces()
+        .attach_project_repo(
+            &studio_project.id,
+            web_repo.clone(),
+            Some("web".into()),
+            false,
+        )
+        .unwrap();
+
+    let chief_id = "agent-studio-chief";
+    let worker_id = "agent-studio-worker";
+    let open = HashSet::from([chief_id.to_owned(), worker_id.to_owned()]);
+    core.names().give(
+        Starting {
+            agent_id: chief_id,
+            project: studio_dir.to_string_lossy().into_owned(),
+            provider: Some("antigravity"),
+            resume_id: None,
+        },
+        open.clone(),
+    );
+    core.names()
+        .name_chief(chief_id, &studio_dir.to_string_lossy());
+    core.names()
+        .hire(
+            Worker {
+                agent_id: worker_id,
+                lead: chief_id,
+                project: None,
+                provider: "claude",
+                session: None,
+                reports: true,
+                task: None,
+            },
+            open,
+        )
+        .unwrap();
+
+    let register = |id: &str, cwd: &Path, wt: Option<(&Path, &Path, &str)>| {
+        let mut draft = serde_json::json!({
+            "id": id,
+            "title": "claude",
+            "provider": "claude",
+            "project": studio_project.id,
+            "cwd": cwd,
+            "permissionMode": "bypass",
+        });
+        if let Some((repo, path, branch)) = wt {
+            draft["worktree"] = serde_json::json!({
+                "repo": repo,
+                "path": path,
+                "branch": branch,
+                "base": "main",
+                "startSha": "",
+            });
+        }
+        core.workspaces()
+            .put_agent_draft(serde_json::from_value(draft).unwrap())
+            .unwrap();
+        core.chats()
+            .insert(
+                &core,
+                ChatLaunch {
+                    agent_id: id.into(),
+                    provider: "claude".into(),
+                    cwd: cwd.to_path_buf(),
+                    program: "/bin/false".into(),
+                    args: Vec::new(),
+                    env: Default::default(),
+                    mcp_servers: Vec::new(),
+                    resume_id: None,
+                    permission_mode: PermissionMode::Bypass,
+                    model: None,
+                    model_provider: None,
+                    effort: None,
+                    account: None,
+                    fallbacks: Vec::new(),
+                },
+                Origin::default(),
+                None,
+            )
+            .unwrap()
+    };
+    let _chief_chat = register(chief_id, &studio_dir, None);
+    let _worker_chat = register(
+        worker_id,
+        &ai_worker_wt,
+        Some((&ai_repo, &ai_worker_wt, "feat/worker-branch")),
+    );
+
+    assert!(
+        crate::server::launching::project_has_git(&core, &studio_dir),
+        "multi-repo Studio project with attached repos must be offered git tools"
+    );
+
+    // Worker commits in its ai-service worktree; Chief pushes via worker worktree path.
+    let worker_file = ai_worker_wt.join("feature.py");
+    std::fs::write(&worker_file, "print('hi')\n").unwrap();
+    core.edits().record_formatted(
+        &core,
+        &ai_worker_wt,
+        worker_id,
+        &worker_file,
+        "",
+        "print('hi')\n",
+    );
+    let committed = call(
+        &core,
+        &HarnessRequest {
+            id: "c1".into(),
+            project: studio_dir.to_string_lossy().into_owned(),
+            agent_id: Some(worker_id.into()),
+            method: "git.commit".into(),
+            params: serde_json::json!({ "message": "feat: worker change" }),
+        },
+    )
+    .await
+    .unwrap();
+    let worker_sha = committed["commit"].as_str().unwrap().to_owned();
+
+    let chief_push_wt = call(
+        &core,
+        &HarnessRequest {
+            id: "p1".into(),
+            project: studio_dir.to_string_lossy().into_owned(),
+            agent_id: Some(chief_id.into()),
+            method: "git.commit".into(),
+            params: serde_json::json!({
+                "push": true,
+                "paths": [ai_worker_wt.to_string_lossy()],
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        chief_push_wt.get("notPushed").is_none(),
+        "multi-repo @Chief pushing worker worktree must succeed: {chief_push_wt}"
+    );
+    assert_eq!(
+        git_in(&ai_remote, &["rev-parse", "refs/heads/feat/worker-branch"]).trim(),
+        worker_sha
+    );
+
+    // Chief commits & pushes in attached `web` repo using repo alias `paths: ["web/page.tsx"]` and `paths: ["web"]`.
+    let web_file = web_repo.join("page.tsx");
+    std::fs::write(
+        &web_file,
+        "export default function Page() { return null; }\n",
+    )
+    .unwrap();
+    core.edits().record_formatted(
+        &core,
+        &web_repo,
+        chief_id,
+        &web_file,
+        "",
+        "export default function Page() { return null; }\n",
+    );
+    let web_committed = call(
+        &core,
+        &HarnessRequest {
+            id: "c2".into(),
+            project: studio_dir.to_string_lossy().into_owned(),
+            agent_id: Some(chief_id.into()),
+            method: "git.commit".into(),
+            params: serde_json::json!({
+                "message": "feat(web): add page",
+                "paths": ["web/page.tsx"],
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    let web_sha = web_committed["commit"].as_str().unwrap().to_owned();
+    let web_pushed = call(
+        &core,
+        &HarnessRequest {
+            id: "p2".into(),
+            project: studio_dir.to_string_lossy().into_owned(),
+            agent_id: Some(chief_id.into()),
+            method: "git.commit".into(),
+            params: serde_json::json!({
+                "push": true,
+                "paths": ["web"],
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        web_pushed.get("notPushed").is_none(),
+        "multi-repo @Chief pushing attached repo by alias must succeed: {web_pushed}"
+    );
+    assert_eq!(
+        git_in(&web_remote, &["rev-parse", "refs/heads/main"]).trim(),
+        web_sha
+    );
+
+    // Out-of-project path MUST be rejected for multi-repo @Chief!
+    let outside_err = call(
+        &core,
+        &HarnessRequest {
+            id: "p3".into(),
+            project: studio_dir.to_string_lossy().into_owned(),
+            agent_id: Some(chief_id.into()),
+            method: "git.commit".into(),
+            params: serde_json::json!({
+                "push": true,
+                "paths": [outside_dir.to_string_lossy()],
+            }),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        outside_err.contains("outside project")
+            && outside_err.contains("ai-service")
+            && outside_err.contains("web"),
+        "out-of-project path must be rejected naming attached repos: {outside_err}"
+    );
+}

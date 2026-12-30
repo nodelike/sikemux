@@ -687,6 +687,14 @@ pub fn checkout_for(
         .as_ref()
         .map(|info| info.local_repos().map(|(_, p)| p.to_path_buf()).collect())
         .unwrap_or_default();
+    let attached_named: Vec<(String, PathBuf)> = project_info
+        .as_ref()
+        .map(|info| {
+            info.local_repos()
+                .map(|(repo, p)| (repo.name.clone(), p.to_path_buf()))
+                .collect()
+        })
+        .unwrap_or_default();
     let workspace_root =
         workspace_project_root(core, agent_id).filter(|root| root != project && root.is_dir());
     let mut edited: Option<HashSet<String>> = None;
@@ -702,6 +710,7 @@ pub fn checkout_for(
         project,
         workspace_root: workspace_root.as_deref(),
         attached_repos: &attached_repos,
+        attached_named: &attached_named,
     };
     let named: Vec<String> = named
         .iter()
@@ -785,7 +794,11 @@ pub fn checkout_for(
                 )),
             }
         }
-        1 => Ok((tops.into_iter().next().unwrap_or_default(), found)),
+        1 => {
+            let top = tops.into_iter().next().unwrap_or_default();
+            validate_multi_repo_target(core, agent_id, project_info.as_ref(), &top)?;
+            Ok((top, found))
+        }
         _ => Err(format!(
             "Nothing was committed: the paths lie in {} checkouts ({}). Commit each checkout's paths in a call of its own.",
             tops.len(),
@@ -858,12 +871,127 @@ fn exact_in_root(folder: &Path, given: &Path) -> Option<PathBuf> {
     in_git_tree_or_index(top, &super::git_path(inside)).then_some(candidate)
 }
 
+fn repo_common_dir(dir: &Path) -> Option<PathBuf> {
+    let raw = git(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    Some(sikemux_process::files::real_path(&path).unwrap_or(path))
+}
+
+/// For multi-repo projects (or projects whose root is not a git repo but has attached repos),
+/// ensures `top` belongs to one of the project's attached repositories or a worker worktree in
+/// that project, rejecting unrelated out-of-project paths.
+fn validate_multi_repo_target(
+    core: &Core,
+    agent_id: &str,
+    project_info: Option<&sikemux_view::workspace::ProjectInfo>,
+    top: &Path,
+) -> Result<(), String> {
+    let Some(info) = project_info else {
+        return Ok(());
+    };
+    let enforce = info.local_repo_count() > 1
+        || (info.has_repos() && !crate::server::worktree::snapshot::in_git(&info.path));
+    if !enforce {
+        return Ok(());
+    }
+    let real_top = sikemux_process::files::real_path(top).unwrap_or_else(|_| top.to_path_buf());
+    let target_common = repo_common_dir(&real_top);
+
+    let matches_repo = |candidate: &Path| -> bool {
+        let real_cand = sikemux_process::files::real_path(candidate)
+            .unwrap_or_else(|_| candidate.to_path_buf());
+        if real_cand == real_top {
+            return true;
+        }
+        match (&target_common, repo_common_dir(&real_cand)) {
+            (Some(a), Some(b)) => a == &b,
+            _ => false,
+        }
+    };
+
+    if info.local_repos().any(|(_, path)| matches_repo(path)) {
+        return Ok(());
+    }
+    if crate::server::worktree::snapshot::in_git(&info.path) && matches_repo(&info.path) {
+        return Ok(());
+    }
+    for candidate_id in core.workspaces().agent_ids() {
+        let Some(ws_agent) = core.workspaces().agent(&candidate_id) else {
+            continue;
+        };
+        let in_project_or_led = ws_agent.project == info.id
+            || ws_agent.id == agent_id
+            || (core.repo_above().agent_leads)(core, &ws_agent.id)
+                .iter()
+                .any(|lead| lead == agent_id);
+        if !in_project_or_led {
+            continue;
+        }
+        if let Some(wt) = ws_agent.worktree.as_ref() {
+            if matches_repo(&wt.path) {
+                return Ok(());
+            }
+        }
+        if crate::server::worktree::snapshot::in_git(&ws_agent.cwd) && matches_repo(&ws_agent.cwd) {
+            return Ok(());
+        }
+    }
+
+    Err(format!(
+        "{} is outside project \"{}\"'s attached repositories ({}). Name a path inside one of this project's attached repositories or worker worktrees.",
+        real_top.display(),
+        info.name,
+        info.repo_names_summary()
+    ))
+}
+
 struct Placement<'a> {
     own: &'a Path,
     worktree: Option<&'a Path>,
     project: &'a Path,
     workspace_root: Option<&'a Path>,
     attached_repos: &'a [PathBuf],
+    attached_named: &'a [(String, PathBuf)],
+}
+
+fn match_attached_repo_alias(
+    attached_named: &[(String, PathBuf)],
+    given: &Path,
+) -> Option<PathBuf> {
+    let mut normal = Vec::new();
+    for comp in given.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => normal.push(part.to_str()?),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    let (&first, rest_parts) = normal.split_first()?;
+    let rest: PathBuf = rest_parts.iter().collect();
+    let mut matches = attached_named.iter().filter(|(name, path)| {
+        name.eq_ignore_ascii_case(first)
+            || path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(first))
+    });
+    let (_, repo_path) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    if rest.as_os_str().is_empty() {
+        Some(repo_path.clone())
+    } else {
+        Some(clean_join(repo_path, &rest))
+    }
 }
 
 /// Where the relative `path` an agent in `own` named lies: in its folder (or
@@ -884,6 +1012,7 @@ fn placed(
         project,
         workspace_root,
         attached_repos,
+        attached_named,
     } = *scope;
     let given = Path::new(path);
     if given.is_absolute() {
@@ -913,6 +1042,9 @@ fn placed(
             if let Some(found) = exact_in_root(top, given) {
                 return found.to_string_lossy().into_owned();
             }
+        }
+        if let Some(found) = match_attached_repo_alias(attached_named, given) {
+            return found.to_string_lossy().into_owned();
         }
         let mut attached_matches = attached_repos
             .iter()
