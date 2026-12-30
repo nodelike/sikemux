@@ -164,10 +164,10 @@ made for other apps.
 - A permission card says who asks first, then what: a command wraps in a sunken mono well, a path
   in the title's own face. Past 162 tall it scrolls, or sooner (down to 54) in a short pane or
   beside other waiting cards, cut mid-line and fading so a cut never reads as its end. Tab reaches
-  a text that scrolls, with the focus ring, for the arrows, Page Up and Page Down. The answers sit
-  below the scroll: one row at the right, or lines as wide as the card when they don't fit on one.
-  When even that is too tall the cards scroll together, their bar always showing; the message box
-  under them is never cut.
+  a text that scrolls, with the focus ring, for the arrows, Page Up, Page Down, Home and End. The
+  answers sit below the scroll: one row at the right, or lines as wide as the card when they don't
+  fit on one. When even that is too tall, the card or cards scroll above the message box, which is
+  never cut, and the bar shows while part of a card is out of sight.
 - A filed report is one line over the composer. Under 500 wide it is two: the issue as only its
   number, then the title, with × over a Copy link icon at the right. Under 220 the title goes.
 - A selection on any artifact floats a small "Add to chat" pill above it (below near the top,
