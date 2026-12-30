@@ -1,4 +1,4 @@
-// Puts the chosen look on the page before it is drawn. A shared chat or page stays dark.
+// Puts the chosen look on the page before it is drawn. A shared chat stays dark.
 (function () {
   var light = matchMedia("(prefers-color-scheme: light)");
   var root = document.documentElement;
@@ -9,7 +9,7 @@
     } catch {
       /* storage is shut off here, so the system decides */
     }
-    var shared = /^\/[sp]\//.test(location.pathname);
+    var shared = /^\/s\//.test(location.pathname);
     var theme =
       !shared && (look === "light" || (look !== "dark" && light.matches))
         ? "light"

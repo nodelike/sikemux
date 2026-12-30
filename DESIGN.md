@@ -436,8 +436,12 @@ those parts and has no colours or sizes of its own.
   opens over `--veil`. A radio is a fixed 18px circle, whatever text is beside it.
 - **Light and dark** are one ramp under the same names. In light, cards are white with
   `--shadow-card`, and `--accent` deepens to `#7450c7` to stay readable. Account's Appearance picks
-  Dark, Light or System for that browser, set before the first paint. Shared chats and pages stay
-  dark.
+  Dark, Light or System for that browser, set before the first paint. Shared artifacts and
+  request links follow the same choice; shared chats stay dark.
+- **Request links** (`/r/`) put the artifact on the left and its thread in a 400px rail on the
+  right, with no header of its own: the question comes first. Under 860px the thread is a sheet
+  over the artifact, opened from a bar that holds the question. With no artifact the thread is
+  the page. A decision that can't be taken back asks once more in place.
 - An email address is masked wherever it isn't being typed.
 
 ## Tokens

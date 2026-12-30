@@ -29,6 +29,7 @@ import {
   DELETE_ACCOUNT,
   HOST,
   isPagePath,
+  isRequestPath,
   isSharePath,
   PAY,
   takeReturn,
@@ -115,7 +116,11 @@ export function App() {
 
   const returnTo = (to: string) => {
     const resolved = restorePageKeyInTarget(to);
-    if (isSharePath(resolved) || isPagePath(resolved))
+    if (
+      isSharePath(resolved) ||
+      isPagePath(resolved) ||
+      isRequestPath(resolved)
+    )
       location.replace(resolved);
     else go(resolved, { replace: true });
   };

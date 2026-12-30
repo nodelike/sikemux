@@ -102,15 +102,18 @@ const BY_KIND: Record<string, string> = {
   video: "video",
 };
 
+const suffixOf = (name: string) => /\.([^.]+)$/.exec(name)?.[1] ?? "";
+
 export function extensionOf(item: SharedDeliverableItem): string {
-  return (
-    item.extension ??
-    /\.([^.]+)$/.exec(item.name)?.[1] ??
-    ""
-  ).toLowerCase();
+  return (item.extension ?? suffixOf(item.name)).toLowerCase();
 }
 
 export function iconOf(item: SharedDeliverableItem): string {
   const name = BY_EXTENSION[extensionOf(item)] ?? BY_KIND[item.kind] ?? "file";
   return `/file-icons/${name}.svg`;
+}
+
+/** The icon for a file known only by its name. */
+export function iconForName(name: string): string {
+  return `/file-icons/${BY_EXTENSION[suffixOf(name).toLowerCase()] ?? "file"}.svg`;
 }
