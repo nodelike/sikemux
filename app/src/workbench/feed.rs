@@ -535,6 +535,27 @@ impl Workbench {
         if here && (prev.load != next.load || crate::freeze::chip_moved(prev, next)) {
             dirty |= PartSet::BAR;
         }
+        if let Place::Account(host) = place {
+            let is_freeze_origin = self
+                .this_view()
+                .and_then(|view| view.swarm_safety.as_ref())
+                .is_some_and(|safety| {
+                    safety.frozen && safety.freeze_origin_host_id.as_deref() == Some(host.as_str())
+                });
+            if is_freeze_origin && prev.swarm_safety != next.swarm_safety {
+                dirty |= PartSet::BAR;
+            }
+        }
+        if here
+            && prev.swarm_safety.as_ref().map(|s| s.breaker_spend())
+                != next.swarm_safety.as_ref().map(|s| s.breaker_spend())
+            && self
+                .settings
+                .read(cx)
+                .showing(crate::settings::Page::Notifications)
+        {
+            dirty |= PartSet::STAGE;
+        }
         if prev.alerts != next.alerts {
             dirty |= PartSet::SIDE;
             if self.hosts_page_in_front() {
@@ -683,6 +704,7 @@ impl Workbench {
             }
             Place::Account(host) => {
                 self.feeds.host_mut(host).view = Some(Arc::clone(&view));
+                self.limit_card &= self.stopped_at_limit().is_some();
             }
         }
         dirty |= self.reconcile_optimistic_front(&place, &view, cx);

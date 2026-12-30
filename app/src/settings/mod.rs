@@ -73,6 +73,12 @@ impl Settings {
     pub fn is_open(&self) -> bool {
         self.open.is_some()
     }
+
+    pub fn showing(&self, page: Page) -> bool {
+        self.open
+            .as_ref()
+            .is_some_and(|open| open.page == page && open.sub.is_none())
+    }
 }
 
 /// Changes Settings while they are open, and draws them again.

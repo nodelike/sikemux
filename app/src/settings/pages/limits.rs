@@ -460,7 +460,7 @@ fn agent_use(
 ) -> AnyElement {
     let spent = (bench.this_view())
         .and_then(|view| view.swarm_safety.as_ref())
-        .map_or(0., |safety| safety.session_spend_usd);
+        .map_or(0., |safety| safety.breaker_spend());
     let pause = t!(
         "Once agents here spend this much, every agent on every host stops. {spent} since Sikemux last started.",
         spent = money(spent)

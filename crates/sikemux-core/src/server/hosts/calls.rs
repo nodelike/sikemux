@@ -347,6 +347,7 @@ async fn dispatch(
         FreezeSwarm::METHOD => {
             return super::super::swarm_safety::host_freeze_here(
                 core,
+                host,
                 read::<FreezeSwarm>(params)?,
             );
         }

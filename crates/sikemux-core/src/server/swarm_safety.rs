@@ -103,6 +103,7 @@ struct State {
     frozen_at: Option<u64>,
     freeze_reason: Option<FreezeReason>,
     freeze_detail: Option<String>,
+    freeze_origin: Option<FreezeOrigin>,
     frozen_agents: u32,
     halted_queued: u32,
     frozen_projects: Vec<FrozenProjectCount>,
@@ -130,10 +131,21 @@ struct State {
     last_sync_by_project: HashMap<String, SwarmProjectSyncView>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct FreezeOrigin {
+    host_id: String,
+    host_name: String,
+    spend_usd: Option<f64>,
+    spend_limit_usd: Option<f64>,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct SummarySig {
     frozen: bool,
     freeze_reason: Option<FreezeReason>,
+    freeze_origin_host_id: Option<String>,
+    freeze_spend_cents: Option<u64>,
+    freeze_spend_limit_cents: Option<u64>,
     active_workers: u32,
     effective_cap: u32,
     queued_spawns: u32,
@@ -141,22 +153,28 @@ struct SummarySig {
     memory_pressure: MemoryPressureLevel,
     burn_cents_per_hour: u64,
     session_cents: u64,
+    breaker_cents: u64,
     soft_warn_tripped: bool,
     hard_limit_tripped: bool,
 }
 
 impl SummarySig {
     fn of(summary: &SwarmSafetySummary) -> Self {
+        let cents = |usd: f64| (usd.max(0.0) * 100.0).round() as u64;
         Self {
             frozen: summary.frozen,
             freeze_reason: summary.freeze_reason,
+            freeze_origin_host_id: summary.freeze_origin_host_id.clone(),
+            freeze_spend_cents: summary.freeze_spend_usd.map(cents),
+            freeze_spend_limit_cents: summary.freeze_spend_limit_usd.map(cents),
             active_workers: summary.active_workers,
             effective_cap: summary.effective_cap,
             queued_spawns: summary.queued_spawns,
             throttled: summary.throttled,
             memory_pressure: summary.memory_pressure,
-            burn_cents_per_hour: (summary.burn_rate_usd_per_hour.max(0.0) * 100.0).round() as u64,
-            session_cents: (summary.session_spend_usd.max(0.0) * 100.0).round() as u64,
+            burn_cents_per_hour: cents(summary.burn_rate_usd_per_hour),
+            session_cents: cents(summary.session_spend_usd),
+            breaker_cents: cents(summary.breaker_spend()),
             soft_warn_tripped: summary.soft_warn_tripped,
             hard_limit_tripped: summary.hard_limit_tripped,
         }
@@ -322,6 +340,10 @@ pub(crate) struct HostFreezeParams {
     pub(crate) detail: Option<String>,
     #[serde(default = "default_true")]
     pub(crate) cancel_queued: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) spend_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) spend_limit_usd: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1168,6 +1190,16 @@ pub(crate) fn freeze_local(
     detail: Option<String>,
     cancel_queued: bool,
 ) -> FreezeAllResult {
+    freeze_local_with_origin(core, reason, detail, cancel_queued, None)
+}
+
+fn freeze_local_with_origin(
+    core: &Core,
+    reason: FreezeReason,
+    detail: Option<String>,
+    cancel_queued: bool,
+    origin: Option<FreezeOrigin>,
+) -> FreezeAllResult {
     let now = epoch_ms();
     let cancel_msg = match reason {
         FreezeReason::SpendLimit => detail
@@ -1187,6 +1219,7 @@ pub(crate) fn freeze_local(
         state.frozen_at = Some(now);
         state.freeze_reason = Some(reason);
         state.freeze_detail = detail.clone();
+        state.freeze_origin = origin;
         if cancel_queued {
             state.queued.drain(..).map(|entry| entry.release).collect()
         } else {
@@ -1285,6 +1318,8 @@ pub(crate) async fn freeze_all(core: &Arc<Core>, params: FreezeAllParams) -> Fre
                 reason,
                 detail: params.detail,
                 cancel_queued: params.cancel_queued,
+                spend_usd: None,
+                spend_limit_usd: None,
             },
         )
         .await;
@@ -1292,35 +1327,123 @@ pub(crate) async fn freeze_all(core: &Arc<Core>, params: FreezeAllParams) -> Fre
     result
 }
 
+fn spend_limit_refusal(breaker_spend: f64, limit: f64) -> String {
+    format!(
+        "Cannot unfreeze while spend (${breaker_spend:.2}) is at or above the hard limit (${limit:.2}). Raise the limit above ${breaker_spend:.2} (--raise-limit) or reset the spend counter (--reset-spend)."
+    )
+}
+
 pub(crate) async fn unfreeze_all(
     core: &Arc<Core>,
     params: UnfreezeAllParams,
 ) -> Result<SwarmSafetyView, String> {
     if let Some(limit) = params.raise_spend_limit_usd {
-        let next = (limit.is_finite() && limit > 0.0).then_some(limit);
-        preferences::set(core, PreferenceChange::SwarmSpendLimitUsd(next))
-            .map_err(|error| error.to_string())?;
+        if !limit.is_finite() {
+            return Err("Spend limit must be a finite USD amount".to_owned());
+        }
     }
+
+    let current_prefs = core.preferences().get();
+    let (remote_spend_origin, local_breaker_spend) = {
+        let state = core.swarm_safety().state.locked();
+        let breaker_spend = (state.session_spend_usd - state.breaker_baseline_usd).max(0.0);
+        let local_hard_tripped = current_prefs
+            .swarm_spend_limit_usd
+            .is_some_and(|limit| breaker_spend >= limit)
+            || state.hard_limit_tripped;
+        let remote_origin = (params.include_hosts
+            && state.frozen
+            && state.freeze_reason == Some(FreezeReason::SpendLimit)
+            && !local_hard_tripped)
+            .then(|| state.freeze_origin.clone())
+            .flatten();
+        (remote_origin, breaker_spend)
+    };
+
+    // When frozen solely by a remote linked host's spend ceiling, route any limit raise to that
+    // origin host instead of overwriting this host's own limit preference, and verify the origin
+    // accepts the unfreeze before clearing this host's freeze latch.
+    let mut handled_peer: Option<String> = None;
+    if let Some(origin) = remote_spend_origin {
+        let origin_linked = core
+            .remote()
+            .links()
+            .iter()
+            .any(|link| link.id == origin.host_id);
+        if origin_linked && core.hosts().reachable(&origin.host_id) {
+            let origin_params = HostUnfreezeParams {
+                reset_spend_breaker: params.reset_spend_breaker,
+                raise_spend_limit_usd: params.raise_spend_limit_usd,
+            };
+            hosts::unfreeze_peer(core, &origin.host_id, origin_params, REMOTE_FREEZE_WAIT)
+                .await
+                .map_err(|error| format!("{}: {error}", origin.host_name))?;
+            handled_peer = Some(origin.host_id);
+        } else if params.raise_spend_limit_usd.is_some() {
+            let why = if origin_linked {
+                "is unreachable"
+            } else {
+                "is no longer linked"
+            };
+            return Err(format!(
+                "{} {why}; could not raise its spend limit (use --local-only to resume only this host)",
+                origin.host_name
+            ));
+        }
+    } else {
+        let target_limit = match params.raise_spend_limit_usd {
+            Some(limit) => (limit > 0.0).then_some(limit),
+            None => current_prefs.swarm_spend_limit_usd,
+        };
+        if !params.reset_spend_breaker {
+            if let Some(limit) = target_limit {
+                if local_breaker_spend >= limit {
+                    return Err(spend_limit_refusal(local_breaker_spend, limit));
+                }
+            }
+        }
+        if let Some(limit) = params.raise_spend_limit_usd {
+            let next = (limit > 0.0).then_some(limit);
+            let prev_baseline = params.reset_spend_breaker.then(|| {
+                let mut state = core.swarm_safety().state.locked();
+                let prev = state.breaker_baseline_usd;
+                state.breaker_baseline_usd = state.session_spend_usd;
+                prev
+            });
+            if let Err(error) = preferences::set(core, PreferenceChange::SwarmSpendLimitUsd(next)) {
+                if let Some(prev) = prev_baseline {
+                    core.swarm_safety().state.locked().breaker_baseline_usd = prev;
+                }
+                return Err(error.to_string());
+            }
+        }
+    }
+
     let prefs = core.preferences().get();
     {
         let mut state = core.swarm_safety().state.locked();
-        state.frozen = false;
-        state.frozen_at = None;
-        state.freeze_reason = None;
-        state.freeze_detail = None;
         if params.reset_spend_breaker {
             state.breaker_baseline_usd = state.session_spend_usd;
             state.soft_warn_tripped = false;
             state.hard_limit_tripped = false;
         } else {
             let breaker_spend = (state.session_spend_usd - state.breaker_baseline_usd).max(0.0);
+            if let Some(limit) = prefs.swarm_spend_limit_usd {
+                if breaker_spend >= limit {
+                    state.hard_limit_tripped = true;
+                    return Err(spend_limit_refusal(breaker_spend, limit));
+                }
+            }
             state.soft_warn_tripped = prefs
                 .swarm_spend_warn_usd
                 .is_some_and(|warn| breaker_spend >= warn);
-            state.hard_limit_tripped = prefs
-                .swarm_spend_limit_usd
-                .is_some_and(|limit| breaker_spend >= limit);
+            state.hard_limit_tripped = false;
         }
+        state.frozen = false;
+        state.frozen_at = None;
+        state.freeze_reason = None;
+        state.freeze_detail = None;
+        state.freeze_origin = None;
     }
     recheck(core);
     core.triggers().wake.now();
@@ -1328,14 +1451,25 @@ pub(crate) async fn unfreeze_all(
     publish_now(core);
 
     if params.include_hosts {
-        unfreeze_linked_hosts(
+        let failures = unfreeze_linked_hosts(
             core,
             HostUnfreezeParams {
                 reset_spend_breaker: params.reset_spend_breaker,
-                raise_spend_limit_usd: params.raise_spend_limit_usd,
+                raise_spend_limit_usd: None,
             },
+            handled_peer.as_deref(),
         )
         .await;
+        if !failures.is_empty() {
+            let detail = failures
+                .into_iter()
+                .map(|(host, error)| format!("{host}: {error}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(format!(
+                "Unfroze this host, but linked host(s) stayed frozen: {detail}"
+            ));
+        }
     }
 
     Ok(view(core))
@@ -1378,8 +1512,25 @@ pub(crate) fn preference_changed(core: &Core, change: &PreferenceChange) {
     }
 }
 
-pub(crate) fn host_freeze_here(core: &Core, params: HostFreezeParams) -> Result<Value, String> {
-    let result = freeze_local(core, params.reason, params.detail, params.cancel_queued);
+pub(crate) fn host_freeze_here(
+    core: &Core,
+    host_id: &str,
+    params: HostFreezeParams,
+) -> Result<Value, String> {
+    let host_name = hosts::name_of(core, host_id);
+    let origin = FreezeOrigin {
+        host_id: host_id.to_owned(),
+        host_name,
+        spend_usd: params.spend_usd.filter(|v| v.is_finite() && *v >= 0.0),
+        spend_limit_usd: params.spend_limit_usd.filter(|v| v.is_finite() && *v > 0.0),
+    };
+    let result = freeze_local_with_origin(
+        core,
+        params.reason,
+        params.detail,
+        params.cancel_queued,
+        Some(origin),
+    );
     serde_json::to_value(HostFreezeReply {
         stopped_agents: result.stopped_agents,
         halted_queued_spawns: result.halted_queued_spawns,
@@ -1464,18 +1615,40 @@ async fn freeze_linked_hosts(
     results
 }
 
-async fn unfreeze_linked_hosts(core: &Arc<Core>, params: HostUnfreezeParams) {
+async fn unfreeze_linked_hosts(
+    core: &Arc<Core>,
+    params: HostUnfreezeParams,
+    skip_host_id: Option<&str>,
+) -> Vec<(String, String)> {
     let mut asking = JoinSet::new();
     for link in core.remote().links() {
+        if skip_host_id == Some(link.id.as_str()) {
+            continue;
+        }
         if !core.hosts().reachable(&link.id) {
             continue;
         }
-        let (core, host_id, params) = (core.clone(), link.id.clone(), params.clone());
+        let (core, host_id, host_name, params) = (
+            core.clone(),
+            link.id.clone(),
+            link.name.clone(),
+            params.clone(),
+        );
         asking.spawn(async move {
-            let _ = hosts::unfreeze_peer(&core, &host_id, params, REMOTE_FREEZE_WAIT).await;
+            hosts::unfreeze_peer(&core, &host_id, params, REMOTE_FREEZE_WAIT)
+                .await
+                .err()
+                .map(|error| (host_name, error))
         });
     }
-    while asking.join_next().await.is_some() {}
+    let mut failures = Vec::new();
+    while let Some(joined) = asking.join_next().await {
+        if let Ok(Some(failure)) = joined {
+            failures.push(failure);
+        }
+    }
+    failures.sort_by(|a, b| a.0.cmp(&b.0));
+    failures
 }
 
 /// Records live cumulative USD cost emitted directly by a chat driver (`update.cost`).
@@ -1647,6 +1820,8 @@ fn record_spend_delta(core: &Arc<Core>, agent_id: &str, project: &str, delta_usd
                     reason: FreezeReason::SpendLimit,
                     detail: Some(detail),
                     cancel_queued: true,
+                    spend_usd: Some(round4(spent)),
+                    spend_limit_usd: Some(round4(limit)),
                 },
             )
             .await;
@@ -1694,6 +1869,8 @@ fn evaluate_spend_after_config(core: &Arc<Core>) {
                     reason: FreezeReason::SpendLimit,
                     detail: Some(detail),
                     cancel_queued: true,
+                    spend_usd: Some(round4(spent)),
+                    spend_limit_usd: Some(round4(limit)),
                 },
             )
             .await;
@@ -2007,6 +2184,8 @@ pub(crate) fn view(core: &Core) -> SwarmSafetyView {
             frozen_at: state.frozen_at,
             reason: state.freeze_reason,
             detail: state.freeze_detail.clone(),
+            origin_host_id: state.freeze_origin.as_ref().map(|o| o.host_id.clone()),
+            origin_host_name: state.freeze_origin.as_ref().map(|o| o.host_name.clone()),
             frozen_agents: state.frozen_agents,
             halted_queued: state.halted_queued,
             projects: state.frozen_projects.clone(),
@@ -2640,9 +2819,21 @@ fn build_summary_locked(core: &Core, state: &mut State, now: u64) -> SwarmSafety
     let eval = evaluate(core, state);
     let bucket_now = (now / SUMMARY_BURN_BUCKET_MS) * SUMMARY_BURN_BUCKET_MS;
     let (_, _, burn_rate_usd_per_hour) = spend_window_rate_locked(state, bucket_now);
+    let breaker_spend = (state.session_spend_usd - state.breaker_baseline_usd).max(0.0);
+    let origin = state
+        .frozen
+        .then_some(state.freeze_origin.as_ref())
+        .flatten();
+    let remote_spend_limit = (state.freeze_reason == Some(FreezeReason::SpendLimit))
+        .then_some(origin)
+        .flatten();
     SwarmSafetySummary {
         frozen: state.frozen,
         freeze_reason: state.freeze_reason,
+        freeze_origin_host_id: origin.map(|origin| origin.host_id.clone()),
+        freeze_origin_host_name: origin.map(|origin| origin.host_name.clone()),
+        freeze_spend_usd: remote_spend_limit.and_then(|origin| origin.spend_usd),
+        freeze_spend_limit_usd: remote_spend_limit.and_then(|origin| origin.spend_limit_usd),
         active_workers: eval.active_workers,
         effective_cap: eval.effective_cap,
         queued_spawns: state.queued.len() as u32,
@@ -2650,6 +2841,7 @@ fn build_summary_locked(core: &Core, state: &mut State, now: u64) -> SwarmSafety
         memory_pressure: eval.memory_pressure,
         burn_rate_usd_per_hour,
         session_spend_usd: round4(state.session_spend_usd),
+        breaker_spend_usd: Some(round4(breaker_spend)),
         soft_warn_tripped: state.soft_warn_tripped,
         hard_limit_tripped: state.hard_limit_tripped,
     }
@@ -3354,5 +3546,172 @@ mod tests {
         );
         drop(queued);
         drop(ro_permits);
+    }
+
+    #[tokio::test]
+    async fn plain_unfreeze_refuses_over_spend_limit_and_rearms_after_raise_or_reset() {
+        let core = Arc::new(Core::new(Default::default(), None).expect("core"));
+        set_config(
+            &core,
+            SwarmSafetyConfigParams {
+                max_workers: None,
+                spend_warn_usd: None,
+                spend_limit_usd: Some(50.0),
+            },
+        )
+        .expect("set spend limit");
+
+        record_estimated_cost(&core, "worker-1", "/tmp/proj", 52.0);
+        let tripped = summary(&core);
+        assert!(tripped.frozen);
+        assert_eq!(tripped.freeze_reason, Some(FreezeReason::SpendLimit));
+        assert!(tripped.hard_limit_tripped);
+        assert_eq!(tripped.session_spend_usd, 52.0);
+        assert_eq!(tripped.breaker_spend_usd, Some(52.0));
+
+        // Plain unfreeze must refuse while spend >= hard limit instead of disarming the breaker.
+        let refused = unfreeze_all(
+            &core,
+            UnfreezeAllParams {
+                include_hosts: false,
+                reset_spend_breaker: false,
+                raise_spend_limit_usd: None,
+            },
+        )
+        .await
+        .expect_err("plain unfreeze must refuse while over limit");
+        assert!(
+            refused.contains("--raise-limit") && refused.contains("--reset-spend"),
+            "unexpected refusal message: {refused}"
+        );
+        let still_frozen = summary(&core);
+        assert!(still_frozen.frozen);
+        assert!(still_frozen.hard_limit_tripped);
+
+        // Raising to a value still <= breaker_spend must refuse without mutating preferences.
+        assert!(unfreeze_all(
+            &core,
+            UnfreezeAllParams {
+                include_hosts: false,
+                reset_spend_breaker: false,
+                raise_spend_limit_usd: Some(51.0),
+            },
+        )
+        .await
+        .is_err());
+        assert_eq!(core.preferences().get().swarm_spend_limit_usd, Some(50.0));
+        assert!(summary(&core).frozen);
+
+        // Raising strictly above breaker_spend unfreezes and re-arms the circuit breaker.
+        unfreeze_all(
+            &core,
+            UnfreezeAllParams {
+                include_hosts: false,
+                reset_spend_breaker: false,
+                raise_spend_limit_usd: Some(100.0),
+            },
+        )
+        .await
+        .expect("raise above spend unfreezes");
+        let after_raise = summary(&core);
+        assert!(!after_raise.frozen);
+        assert!(!after_raise.hard_limit_tripped);
+        assert_eq!(after_raise.breaker_spend_usd, Some(52.0));
+
+        // Subsequent spend hitting the raised ceiling must re-freeze.
+        record_estimated_cost(&core, "worker-1", "/tmp/proj", 48.0);
+        let retripped = summary(&core);
+        assert!(retripped.frozen);
+        assert!(retripped.hard_limit_tripped);
+        assert_eq!(retripped.breaker_spend_usd, Some(100.0));
+
+        // Resetting the spend breaker zeroes breaker_spend_usd while keeping session_spend_usd.
+        unfreeze_all(
+            &core,
+            UnfreezeAllParams {
+                include_hosts: false,
+                reset_spend_breaker: true,
+                raise_spend_limit_usd: None,
+            },
+        )
+        .await
+        .expect("reset spend unfreezes");
+        let after_reset = summary(&core);
+        assert!(!after_reset.frozen);
+        assert!(!after_reset.hard_limit_tripped);
+        assert_eq!(after_reset.session_spend_usd, 100.0);
+        assert_eq!(after_reset.breaker_spend_usd, Some(0.0));
+
+        // Further spend reaching $100 past the reset baseline must trip again.
+        record_estimated_cost(&core, "worker-1", "/tmp/proj", 100.0);
+        let retripped_again = summary(&core);
+        assert!(retripped_again.frozen);
+        assert!(retripped_again.hard_limit_tripped);
+        assert_eq!(retripped_again.session_spend_usd, 200.0);
+        assert_eq!(retripped_again.breaker_spend_usd, Some(100.0));
+    }
+
+    #[tokio::test]
+    async fn remote_spend_limit_freeze_tracks_origin_without_clobbering_local_limit() {
+        let core = Arc::new(Core::new(Default::default(), None).expect("core"));
+        host_freeze_here(
+            &core,
+            "peer-monolith",
+            HostFreezeParams {
+                reason: FreezeReason::SpendLimit,
+                detail: Some("Session spend $52.00 reached hard ceiling $50.00".to_owned()),
+                cancel_queued: true,
+                spend_usd: Some(52.0),
+                spend_limit_usd: Some(50.0),
+            },
+        )
+        .expect("remote freeze applied");
+
+        let snap = summary(&core);
+        assert!(snap.frozen);
+        assert_eq!(snap.freeze_reason, Some(FreezeReason::SpendLimit));
+        assert!(!snap.hard_limit_tripped);
+        assert_eq!(snap.freeze_origin_host_id.as_deref(), Some("peer-monolith"));
+        assert_eq!(snap.freeze_spend_usd, Some(52.0));
+        assert_eq!(snap.freeze_spend_limit_usd, Some(50.0));
+        assert_eq!(
+            view(&core).freeze.origin_host_id.as_deref(),
+            Some("peer-monolith")
+        );
+
+        // Raising while the origin host is no longer linked refuses instead of overwriting local prefs.
+        let unreachable_err = unfreeze_all(
+            &core,
+            UnfreezeAllParams {
+                include_hosts: true,
+                reset_spend_breaker: false,
+                raise_spend_limit_usd: Some(150.0),
+            },
+        )
+        .await
+        .expect_err("unlinked origin must refuse raise");
+        assert!(
+            unreachable_err.contains("no longer linked")
+                && unreachable_err.contains("--local-only"),
+            "unexpected error: {unreachable_err}"
+        );
+        assert_eq!(core.preferences().get().swarm_spend_limit_usd, None);
+        assert!(summary(&core).frozen);
+
+        // Local-only unfreeze clears the local freeze and origin metadata.
+        unfreeze_all(
+            &core,
+            UnfreezeAllParams {
+                include_hosts: false,
+                reset_spend_breaker: false,
+                raise_spend_limit_usd: None,
+            },
+        )
+        .await
+        .expect("local-only unfreeze succeeds");
+        let cleared = summary(&core);
+        assert!(!cleared.frozen);
+        assert_eq!(cleared.freeze_origin_host_id, None);
+        assert_eq!(cleared.freeze_spend_limit_usd, None);
     }
 }

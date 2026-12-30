@@ -25,6 +25,14 @@ use crate::workbench::{actions, PartSet, Workbench};
 /// How much more agents may spend each time the limit that stopped them is raised.
 const RAISE_USD: f64 = 100.;
 
+/// The spending limit that stopped every agent, locally or on a linked host.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct StoppedAtLimit {
+    pub(crate) limit: f64,
+    pub(crate) spent: f64,
+    pub(crate) host_name: Option<String>,
+}
+
 /// Whether the chip draws differently in `next`.
 pub(crate) fn chip_moved(shown: &DeviceView, next: &DeviceView) -> bool {
     let frozen = |view: &DeviceView| view.swarm_safety.clone().filter(|safety| safety.frozen);
@@ -36,18 +44,25 @@ pub(crate) fn chip(bench: &Workbench, cx: &mut Context<Workbench>) -> Option<Any
     let safety = bench.safety().filter(|safety| safety.frozen)?;
     let t = Tokens::get(cx).clone();
     let keys = crate::keymap::hint(actions::ToggleFreeze::ID, cx);
-    if let Some(limit) = bench.stopped_at_limit() {
-        return Some(over_limit(limit, bench.limit_card, t, cx));
+    if let Some(stopped) = bench.stopped_at_limit() {
+        return Some(over_limit(stopped, bench.limit_card, t, cx));
     }
     let why = match safety.freeze_reason {
         Some(FreezeReason::MemoryCritical) => {
-            t!("Every agent stopped when this host ran out of memory")
+            t!("Every agent stopped when this host ran out of memory").to_owned()
         }
-        _ => t!("Every agent is stopped until you resume"),
+        Some(FreezeReason::SpendLimit) => match safety.freeze_origin_host_name.as_deref() {
+            Some(host) if !host.is_empty() => t!(
+                "Every agent stopped at {host}'s spending limit",
+                host = host
+            ),
+            _ => t!("Every agent stopped at your spending limit").to_owned(),
+        },
+        _ => t!("Every agent is stopped until you resume").to_owned(),
     };
     let tip = match keys {
         Some(keys) => format!("{why} · {keys}"),
-        None => why.to_owned(),
+        None => why,
     };
     let braking = bench.braking;
     Some(
@@ -96,13 +111,25 @@ fn frozen(id: &'static str, open: bool, t: &Tokens) -> Stateful<Div> {
 }
 
 /// The chip once spending reached `limit`: it opens the way to raise it and go on.
-fn over_limit(limit: f64, open: bool, t: Tokens, cx: &mut Context<Workbench>) -> AnyElement {
+fn over_limit(
+    stopped: StoppedAtLimit,
+    open: bool,
+    t: Tokens,
+    cx: &mut Context<Workbench>,
+) -> AnyElement {
     let this = cx.entity().downgrade();
     let told = this.clone();
-    let tip = t!(
-        "Every agent stopped at your {limit} limit",
-        limit = dollars(limit)
-    );
+    let tip = match stopped.host_name.as_deref() {
+        Some(host) if !host.is_empty() => t!(
+            "Every agent stopped at {host}'s {limit} limit",
+            host = host,
+            limit = dollars(stopped.limit)
+        ),
+        _ => t!(
+            "Every agent stopped at your {limit} limit",
+            limit = dollars(stopped.limit)
+        ),
+    };
     Popover::new("freeze-limit")
         .anchor(Anchor::TopRight)
         .offset(SPACE_1H)
@@ -121,21 +148,33 @@ fn over_limit(limit: f64, open: bool, t: Tokens, cx: &mut Context<Workbench>) ->
             let Some(bench) = this.upgrade() else {
                 return div().into_any_element();
             };
-            raise(&bench, limit, close, cx)
+            raise(&bench, stopped.clone(), close, cx)
         })
         .into_any_element()
 }
 
 fn raise(
     this: &Entity<Workbench>,
-    limit: f64,
+    stopped: StoppedAtLimit,
     close: list_picker::Dismiss,
     cx: &App,
 ) -> AnyElement {
     let t = Tokens::get(cx);
     let bench = this.read(cx);
-    let spent = (bench.safety()).map_or(limit, |safety| safety.session_spend_usd);
+    let limit = stopped.limit;
+    let spent = stopped.spent;
     let raised = limit + RAISE_USD * (((spent - limit) / RAISE_USD).floor().max(0.) + 1.);
+    let heading = match stopped.host_name.as_deref() {
+        Some(host) if !host.is_empty() => t!(
+            "Every agent stopped at {host}'s {limit} limit",
+            host = host,
+            limit = dollars(limit)
+        ),
+        _ => t!(
+            "Every agent stopped at your {limit} limit",
+            limit = dollars(limit)
+        ),
+    };
     let told: WeakEntity<Workbench> = this.downgrade();
     let settings = {
         let told = told.clone();
@@ -192,16 +231,9 @@ fn raise(
                 .flex_col()
                 .gap(SPACE_1)
                 .child(
-                    ui::text(
-                        t!(
-                            "Every agent stopped at your {limit} limit",
-                            limit = dollars(limit)
-                        ),
-                        TEXT_SM,
-                        FontWeight::MEDIUM,
-                    )
-                    .whitespace_normal()
-                    .text_color(t.text_primary),
+                    ui::text(heading, TEXT_SM, FontWeight::MEDIUM)
+                        .whitespace_normal()
+                        .text_color(t.text_primary),
                 )
                 .child(
                     ui::text(
@@ -234,10 +266,44 @@ impl Workbench {
 
     /// The spending limit that has every agent stopped. Resuming without raising it would leave
     /// it reached, and nothing would stop the agents again.
-    pub(crate) fn stopped_at_limit(&self) -> Option<f64> {
-        self.safety()
-            .filter(|safety| safety.frozen && safety.hard_limit_tripped)
-            .and(self.preferences().swarm_spend_limit_usd)
+    pub(crate) fn stopped_at_limit(&self) -> Option<StoppedAtLimit> {
+        let safety = self.safety().filter(|safety| safety.frozen)?;
+        if safety.hard_limit_tripped {
+            let limit = self
+                .preferences()
+                .swarm_spend_limit_usd
+                .filter(|limit| limit.is_finite() && *limit > 0.)?;
+            return Some(StoppedAtLimit {
+                limit,
+                spent: safety.breaker_spend(),
+                host_name: None,
+            });
+        }
+        if safety.freeze_reason == Some(FreezeReason::SpendLimit) {
+            let remote_safety = safety
+                .freeze_origin_host_id
+                .as_deref()
+                .and_then(|host| self.feeds.host(host))
+                .and_then(|feed| feed.view.as_deref())
+                .and_then(|view| view.swarm_safety.as_ref());
+            if remote_safety.is_some_and(|remote| !remote.hard_limit_tripped) {
+                return None;
+            }
+            let limit = safety
+                .freeze_spend_limit_usd
+                .filter(|limit| limit.is_finite() && *limit > 0.)?;
+            let spent = remote_safety
+                .map(|remote| remote.breaker_spend())
+                .or(safety.freeze_spend_usd)
+                .filter(|spent| spent.is_finite() && *spent >= 0.)
+                .unwrap_or(limit);
+            return Some(StoppedAtLimit {
+                limit,
+                spent,
+                host_name: safety.freeze_origin_host_name.clone(),
+            });
+        }
+        None
     }
 
     /// Stops every agent, or lets them work again when they are stopped. Stopped at the spending
@@ -394,6 +460,110 @@ mod tests {
         send(view(true));
         settle(window);
         assert!(!card_shows(window), "the next stop starts with it closed");
+
+        while let Ok(ask) = asked.try_recv() {
+            if let Ask::Request(method, _) = ask {
+                assert_ne!(method.name(), "unfreezeAll", "nothing resumed by itself");
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn remote_spend_limit_opens_limit_card_and_local_uses_breaker_spend(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(cx);
+        });
+        let (link, updates, mut asked) = link();
+        let mut made = None;
+        let (_, window) = cx.add_window_view(|window, cx| {
+            let bench = cx.new(|cx| Workbench::new(link, window, cx));
+            made = Some(bench.clone());
+            gpui_kit::base::Root::new(bench, window, cx)
+        });
+        let bench: Entity<Workbench> = made.expect("workbench made");
+        window.simulate_resize(size(px(1200.), px(800.)));
+        let send = |update| updates.send(update).expect("window listens");
+
+        // Local spend limit uses breaker_spend_usd rather than overstated session_spend_usd.
+        let limited = Preferences {
+            swarm_spend_limit_usd: Some(50.),
+            ..Preferences::default()
+        };
+        send(Update::Read(Place::This, Read::Preferences, json!(limited)));
+        let mut local_view = view_with_project();
+        local_view.swarm_safety = Some(SwarmSafetySummary {
+            frozen: true,
+            freeze_reason: Some(FreezeReason::SpendLimit),
+            hard_limit_tripped: true,
+            session_spend_usd: 172.,
+            breaker_spend_usd: Some(52.),
+            ..SwarmSafetySummary::default()
+        });
+        send(Update::View(Place::This, Box::new(local_view)));
+        settle(window);
+        let local_stopped = bench.read_with(window, |bench, _| bench.stopped_at_limit());
+        assert_eq!(
+            local_stopped,
+            Some(StoppedAtLimit {
+                limit: 50.,
+                spent: 52.,
+                host_name: None,
+            })
+        );
+
+        // Remote linked host SpendLimit opens the limit card even when this host has no limit set.
+        send(Update::Read(
+            Place::This,
+            Read::Preferences,
+            json!(Preferences::default()),
+        ));
+        let mut remote_frozen = view_with_project();
+        remote_frozen.swarm_safety = Some(SwarmSafetySummary {
+            frozen: true,
+            freeze_reason: Some(FreezeReason::SpendLimit),
+            freeze_origin_host_id: Some("peer-monolith".to_owned()),
+            freeze_origin_host_name: Some("monolith".to_owned()),
+            freeze_spend_usd: Some(52.),
+            freeze_spend_limit_usd: Some(50.),
+            hard_limit_tripped: false,
+            ..SwarmSafetySummary::default()
+        });
+        send(Update::View(Place::This, Box::new(remote_frozen)));
+        settle(window);
+        assert_eq!(
+            bench.read_with(window, |bench, _| bench.stopped_at_limit()),
+            Some(StoppedAtLimit {
+                limit: 50.,
+                spent: 52.,
+                host_name: Some("monolith".to_owned()),
+            })
+        );
+
+        press(window);
+        assert!(
+            card_shows(window),
+            "remote SpendLimit must open the card instead of plain-resuming"
+        );
+
+        // Once the origin host's live view reports its hard limit cleared, the card closes.
+        let mut peer_cleared = view_with_project();
+        peer_cleared.swarm_safety = Some(SwarmSafetySummary {
+            frozen: true,
+            freeze_reason: Some(FreezeReason::SpendLimit),
+            hard_limit_tripped: false,
+            ..SwarmSafetySummary::default()
+        });
+        send(Update::View(
+            Place::Account("peer-monolith".to_owned()),
+            Box::new(peer_cleared),
+        ));
+        settle(window);
+        assert!(!card_shows(window));
+        assert_eq!(
+            bench.read_with(window, |bench, _| bench.stopped_at_limit()),
+            None
+        );
 
         while let Ok(ask) = asked.try_recv() {
             if let Ask::Request(method, _) = ask {

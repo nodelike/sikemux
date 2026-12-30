@@ -260,6 +260,10 @@ pub struct SwarmFreezeView {
     pub reason: Option<FreezeReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_host_name: Option<String>,
     #[serde(default)]
     pub frozen_agents: u32,
     #[serde(default)]
@@ -326,6 +330,14 @@ pub struct SwarmSafetySummary {
     pub frozen: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freeze_reason: Option<FreezeReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freeze_origin_host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freeze_origin_host_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freeze_spend_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freeze_spend_limit_usd: Option<f64>,
     pub active_workers: u32,
     pub effective_cap: u32,
     #[serde(default)]
@@ -336,8 +348,18 @@ pub struct SwarmSafetySummary {
     pub memory_pressure: MemoryPressureLevel,
     pub burn_rate_usd_per_hour: f64,
     pub session_spend_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breaker_spend_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub soft_warn_tripped: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hard_limit_tripped: bool,
+}
+
+impl SwarmSafetySummary {
+    /// Spend currently counted against the hard limit circuit breaker, falling back to
+    /// `session_spend_usd` when `breaker_spend_usd` is omitted.
+    pub fn breaker_spend(&self) -> f64 {
+        self.breaker_spend_usd.unwrap_or(self.session_spend_usd)
+    }
 }
