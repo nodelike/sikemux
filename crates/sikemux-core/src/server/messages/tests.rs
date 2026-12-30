@@ -4339,6 +4339,7 @@ async fn unsteered_refusal_is_turn_scoped_and_after_turn_clears_when_turn_ends()
     );
     delivery::person_wrote(&core, "chief");
     assert!(!chat.start_prompted());
+    chat.begin_turn();
     delivery::settle(&core);
     tokio::time::sleep(std::time::Duration::from_millis(80)).await;
     assert_eq!(
@@ -4375,4 +4376,192 @@ async fn unsteered_refusal_is_turn_scoped_and_after_turn_clears_when_turn_ends()
     assert!(waiting_texts(&core, "chief").is_empty());
 
     driver.abort();
+}
+
+/// Verifies Decision #1083 across turn boundaries and P2 backoff on closed chat channels:
+/// 1. When `person_wrote()` fires right before Turn 1's `finish_turn()`, Turn 1's `turn_ended()`
+///    preserves the unexpired `prompt_until` & `after_turn = true`, so Turn 2's `start_prompted()`
+///    + `begin_turn()` clears `prompt_until` while keeping waiting background triggers out of the
+///    person's Turn 2; once Turn 2 finishes, `after_turn` clears cleanly.
+/// 2. If a ready idle chat's command channel closes (`chat::letter() => Err(_)`), `Pending::Chat`
+///    records `refused_until` backoff instead of tight-spinning at 0 ms.
+#[tokio::test(flavor = "multi_thread")]
+async fn person_prompt_at_turn_boundary_preserves_after_turn_and_closed_channel_backs_off() {
+    use sikemux_chat::server::chat::{ChatCommand, Origin as ChatOrigin};
+    use sikemux_chat::server::chat_state::ChatParts;
+    use sikemux_wire::protocol::{ChatLaunch, ChatStart, PermissionMode};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::server::names::Starting;
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let project = add_project(&core, AddProjectParams::at(repo.clone()))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+    let open =
+        |ids: &[&str]| -> HashSet<String> { ids.iter().map(|id| (*id).to_owned()).collect() };
+    core.names().give(
+        Starting {
+            agent_id: "chief",
+            project: folder,
+            provider: Some("antigravity"),
+            resume_id: None,
+        },
+        open(&["chief"]),
+    );
+    core.names().settle(open(&["chief"]));
+
+    let launch = ChatLaunch {
+        agent_id: "chief".into(),
+        provider: "antigravity".into(),
+        cwd: repo,
+        program: "/bin/false".into(),
+        args: Vec::new(),
+        env: Default::default(),
+        mcp_servers: Vec::new(),
+        resume_id: None,
+        permission_mode: PermissionMode::Auto,
+        model: None,
+        model_provider: None,
+        effort: None,
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    let mut running = core
+        .chats()
+        .insert(&core, launch, ChatOrigin::default(), None)
+        .unwrap();
+    running.chat.mark_ready(ChatStart {
+        session_id: "ses-chief-boundary".into(),
+        capabilities: json!({ "steering": true }),
+        setup: json!({}),
+    });
+    let chat = running.chat.clone();
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_driver = attempts.clone();
+    let driver = tokio::spawn(async move {
+        while let Some(cmd) = running.queue.recv().await {
+            if let ChatCommand::Letter { reply, .. } = cmd {
+                attempts_driver.fetch_add(1, Ordering::AcqRel);
+                let _ = reply.send(Delivery::Steered);
+            }
+        }
+    });
+
+    let mailbox = &core.harness().mailbox;
+
+    // 1. Turn 1 is running with a waiting background trigger; the person queues a prompt / clicks
+    //    Steer right before Turn 1 finishes.
+    assert!(!chat.start_prompted());
+    chat.begin_turn();
+    mailbox.wait(
+        "chief",
+        Queued {
+            text: "Background cron trigger".into(),
+            origin: Some(Origin {
+                from: Sender::Trigger.id().to_owned(),
+                kind: MessageKind::Message,
+                awaited: false,
+                prompt_wake: false,
+                calm: None,
+                group: None,
+            }),
+            mark: None,
+            paths: Vec::new(),
+            coalesce: None,
+            delayed_since: None,
+            coalesced: 0,
+            after_turn: false,
+        },
+    );
+    delivery::person_wrote(&core, "chief");
+    assert!(!mailbox.has_urgent_waiting("chief"));
+    assert!(mailbox.prompt_until("chief").is_some());
+
+    // Turn 1 ends immediately after `person_wrote()`: unexpired `prompt_until` shields `after_turn`
+    // from being cleared before the person's Turn 2 starts.
+    chat.finish_turn(json!({}));
+    assert!(
+        !mailbox.has_urgent_waiting("chief"),
+        "Turn 1 ending must preserve after_turn while prompt_until shields the queued person prompt"
+    );
+    assert!(mailbox.prompt_until("chief").is_some());
+
+    // Turn 2 (the person's queued prompt) starts: `begin_turn()` -> `turn_started()` clears
+    // `prompt_until` while keeping `after_turn = true`, so the background trigger must NOT steer
+    // into Turn 2.
+    assert!(!chat.start_prompted());
+    chat.begin_turn();
+    assert!(mailbox.prompt_until("chief").is_none());
+    assert!(!mailbox.has_urgent_waiting("chief"));
+
+    delivery::settle(&core);
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(
+        attempts.load(Ordering::Acquire),
+        0,
+        "waiting background trigger must not steer into the person's Turn 2"
+    );
+
+    // Once Turn 2 finishes, `prompt_until` is already gone so `turn_ended()` clears `after_turn`.
+    chat.finish_turn(json!({}));
+    assert!(
+        mailbox.has_urgent_waiting("chief"),
+        "after_turn must clear once the person's Turn 2 ends"
+    );
+
+    // 2. If the chat command channel closes while registered ready & idle, `Pending::Chat` must
+    //    record `refused_until` backoff rather than tight-spinning at 0 ms.
+    driver.abort();
+    let _ = driver.await;
+    let _ = mailbox.take("chief");
+    mailbox.wait(
+        "chief",
+        Queued {
+            text: "Prompt-wake trigger on closed channel".into(),
+            origin: Some(Origin {
+                from: Sender::Trigger.id().to_owned(),
+                kind: MessageKind::Message,
+                awaited: false,
+                prompt_wake: true,
+                calm: None,
+                group: None,
+            }),
+            mark: None,
+            paths: Vec::new(),
+            coalesce: None,
+            delayed_since: None,
+            coalesced: 0,
+            after_turn: false,
+        },
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(SETTLE_MS + 100)).await;
+
+    delivery::settle(&core);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if mailbox
+                .state
+                .locked()
+                .refused_until
+                .get("chief")
+                .is_some_and(|until| *until > epoch_ms())
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("closed chat command channel must back off via refused_until instead of 0-ms spinning");
+    assert!(
+        !mailbox.state.locked().unsteered.contains_key("chief"),
+        "closed channel backoff must not poison unsteered"
+    );
 }

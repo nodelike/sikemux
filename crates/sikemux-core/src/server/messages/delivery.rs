@@ -555,7 +555,7 @@ async fn hand(core: &Core, agent_id: &str, queued: &[Queued]) -> Result<Delivery
                 Err(HandError::Backoff(REFUSED_MID_TURN))
             }
         }
-        Err(_) => Err(HandError::Transient("is not running")),
+        Err(_) => Err(HandError::Backoff("is not running")),
     }
 }
 

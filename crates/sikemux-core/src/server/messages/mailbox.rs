@@ -975,6 +975,7 @@ impl Mailbox {
     pub(crate) fn turn_started(&self, agent_id: &str) {
         let wake = {
             let mut state = self.state.locked();
+            state.prompt_until.remove(agent_id);
             let cleared = state.refused_until.remove(agent_id).is_some();
             let has_urgent = state
                 .waiting
@@ -987,16 +988,24 @@ impl Mailbox {
         }
     }
 
-    /// The agent's turn finished: clear turn-scoped deferral and backoff state so items held
-    /// behind a person prompt do not stay stuck across later turns.
+    /// The agent's turn finished: clear turn-scoped refusal/backoff state, and clear `after_turn`
+    /// unless an unexpired `prompt_until` is actively shielding a queued person prompt for the
+    /// next turn (Decision #1083).
     pub(crate) fn turn_ended(&self, agent_id: &str) {
+        let now = epoch_ms();
         let mut state = self.state.locked();
         state.unsteered.remove(agent_id);
-        state.prompt_until.remove(agent_id);
         state.refused_until.remove(agent_id);
-        if let Some(waiting) = state.waiting.get_mut(agent_id) {
-            for queued in waiting.iter_mut() {
-                queued.after_turn = false;
+        let shielding_next_prompt = state
+            .prompt_until
+            .get(agent_id)
+            .is_some_and(|until| *until > now);
+        if !shielding_next_prompt {
+            state.prompt_until.remove(agent_id);
+            if let Some(waiting) = state.waiting.get_mut(agent_id) {
+                for queued in waiting.iter_mut() {
+                    queued.after_turn = false;
+                }
             }
         }
     }

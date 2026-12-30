@@ -110,7 +110,10 @@ impl Chat {
         let generation = self.generation;
         sikemux_base::runtime::spawn_task(async move {
             tokio::time::sleep(SETTLE).await;
-            let Some(chat) = core.upgrade().and_then(|core| core.chats().get(&agent_id)) else {
+            let Some(core) = core.upgrade() else {
+                return;
+            };
+            let Some(chat) = core.chats().get(&agent_id) else {
                 return;
             };
             if chat.generation != generation
@@ -120,8 +123,13 @@ impl Chat {
                 return;
             }
             let batch = chat.feed.take_queued(None);
-            if !batch.is_empty() && send(&chat, batch.clone(), false).is_err() {
-                chat.feed.restore_queued(batch);
+            if !batch.is_empty() {
+                if batch.first().is_some_and(|message| message.whose.person) {
+                    (core.chat_above().messages_person_wrote)(&core, &agent_id);
+                }
+                if send(&chat, batch.clone(), false).is_err() {
+                    chat.feed.restore_queued(batch);
+                }
             }
         });
     }
@@ -211,6 +219,9 @@ pub async fn steer(
         }
     };
     if steered == super::Steered::PromptRequired {
+        if whose.person {
+            (core.chat_above().messages_person_wrote)(core, agent_id);
+        }
         if let Err(error) = send(&chat, taken, false) {
             chat.feed.restore_queued(queued_taken);
             return Err(error);
