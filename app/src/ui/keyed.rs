@@ -176,7 +176,7 @@ impl KeyedRows {
 }
 
 /// Scrolls the list so `row` shows whole, and whether it had to.
-fn reveal(scroll: &ScrollHandle, row: Bounds<Pixels>) -> bool {
+pub(crate) fn reveal(scroll: &ScrollHandle, row: Bounds<Pixels>) -> bool {
     let view = scroll.bounds();
     let by = if row.top() < view.top() {
         view.top() - row.top()

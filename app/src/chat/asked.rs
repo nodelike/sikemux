@@ -1,0 +1,285 @@
+//! What a permission card asks about, its command or path. Each shows as much as the chat has
+//! room for and scrolls the rest, by pointer or key. When that is still too much the cards scroll
+//! together, so the message box under them stays whole.
+
+use super::*;
+
+use gpui_kit::base::ScrollbarMode;
+use gpui_kit::component::ThemeStyled;
+use gpui_kit::{point, Bounds, FocusHandle, Pixels, RenderOnce, ScrollHandle};
+
+use crate::theme::{SPACE_2, SPACE_2H, SPACE_3, SPACE_4, TEXT_XS};
+
+/// The least and most of a long text that shows before it scrolls.
+const LEAST: Pixels = px(54.);
+const MOST: Pixels = px(162.);
+const LINE: Pixels = px(18.);
+
+const CONTEXT: &str = "PermissionAsked";
+
+/// How far a key scrolls a long text, down when positive.
+#[derive(Clone, Copy, PartialEq)]
+enum Step {
+    Lines(f32),
+    Pages(f32),
+    Whole(f32),
+}
+
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(name = "permission.scroll", no_json)]
+struct Scroll(Step);
+
+pub(super) fn install(cx: &mut App) {
+    cx.bind_keys(
+        [
+            ("up", Step::Lines(-1.)),
+            ("down", Step::Lines(1.)),
+            ("pageup", Step::Pages(-1.)),
+            ("pagedown", Step::Pages(1.)),
+            ("home", Step::Whole(-1.)),
+            ("end", Step::Whole(1.)),
+        ]
+        .map(|(key, step)| KeyBinding::new(key, Scroll(step), Some(CONTEXT))),
+    );
+}
+
+/// The room a chat's permission cards share.
+pub(super) struct CardRoom {
+    scroll: ScrollHandle,
+    /// How much of each asked text shows.
+    each: Cell<Pixels>,
+    /// How much of each showed in this drawing, and how tall it is whole.
+    drawn: RefCell<Vec<(Pixels, Pixels)>>,
+}
+
+impl Default for CardRoom {
+    fn default() -> Self {
+        Self {
+            scroll: ScrollHandle::new(),
+            each: Cell::new(MOST),
+            drawn: RefCell::default(),
+        }
+    }
+}
+
+impl CardRoom {
+    /// The cards one under another, giving way before the message box does.
+    pub fn holds(&self, cards: Vec<AnyElement>) -> Option<Div> {
+        (!cards.is_empty()).then(|| {
+            // With no text left to shorten a whole card can be out of sight, so the bar stays.
+            let hides = cards.len() > 1 && self.each.get() <= LEAST;
+            let bar = Scrollbar::vertical(&self.scroll).map(|bar| match hides {
+                true => bar.mode(ScrollbarMode::Always),
+                false => bar,
+            });
+            let cards = div()
+                .id("permission-cards")
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .children(cards);
+            div()
+                .relative()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .fade_edges(SPACE_3, SPACE_3)
+                        .child(cards),
+                )
+                .child(div().absolute().top_0().right_0().bottom_0().child(bar))
+        })
+    }
+
+    /// Shares the height out again, once a drawing has left `rows` of it to the transcript. A
+    /// short text leaves what it doesn't need to the longer ones.
+    pub fn share(&self, rows: Pixels, window: &Window, cx: &mut App) {
+        let drawn = self.drawn.take();
+        if drawn.is_empty() {
+            return;
+        }
+        let shown: Pixels = drawn.iter().map(|(shown, _)| *shown).sum();
+        let left = rows - self.scroll.max_offset().y + shown;
+        let mut wanted: Vec<Pixels> = drawn.iter().map(|(_, whole)| *whole.min(&MOST)).collect();
+        sikemux_base::sort::ord(&mut wanted);
+        // Heights round to the screen's pixels, so growing asks for a little to spare or two
+        // drawings could take turns for ever.
+        let was = self.each.get();
+        let each = was.clamp(even(&wanted, left - px(2.)), even(&wanted, left));
+        if each != was {
+            self.each.set(each);
+            ui::redraw_after_paint(window, cx);
+        }
+    }
+
+    /// Scrolls the cards to what the keys have just moved to, clear of their faded edges.
+    pub fn reveal(&self, at: Bounds<Pixels>, window: &Window, cx: &mut App) {
+        if ui::keyed::reveal(&self.scroll, at.dilate(SPACE_4)) {
+            ui::redraw_after_paint(window, cx);
+        }
+    }
+}
+
+/// How much of each text shows when they share `left`, shortest first. It goes up a line at a time
+/// from the least, which cuts through the middle of a line, so a cut never reads as the end.
+fn even(wanted: &[Pixels], mut left: Pixels) -> Pixels {
+    for (at, whole) in wanted.iter().enumerate() {
+        let even = left / (wanted.len() - at) as f32;
+        if *whole > even {
+            return LEAST + LINE * ((even - LEAST) / LINE).floor().max(0.);
+        }
+        left -= *whole;
+    }
+    MOST
+}
+
+/// One card's command, in a well of its own, or its path, in the title's face.
+#[derive(IntoElement)]
+pub(super) struct Asked {
+    pub request: SharedString,
+    pub text: SharedString,
+    pub command: bool,
+    pub room: Rc<CardRoom>,
+}
+
+/// What an asked text keeps from one drawing to the next.
+struct Kept {
+    focus: FocusHandle,
+    /// The keys were on it.
+    keyed: Cell<bool>,
+    scroll: ScrollHandle,
+    /// Where it was scrolled to.
+    at: Cell<Pixels>,
+    /// How tall it would be with nothing to scroll.
+    whole: Cell<Pixels>,
+}
+
+impl Kept {
+    fn step(&self, step: Step) {
+        let (offset, end) = (self.scroll.offset(), self.scroll.max_offset().y);
+        let by = match step {
+            Step::Lines(way) => LINE * way,
+            Step::Pages(way) => (self.scroll.bounds().size.height - LINE).max(LINE) * way,
+            Step::Whole(way) => end * way,
+        };
+        let to = (offset.y - by).clamp(-end, px(0.));
+        self.scroll.set_offset(point(offset.x, to));
+    }
+
+    /// Whether the pointer has scrolled it since it was last drawn.
+    fn moved(&self) -> bool {
+        let end = self.scroll.max_offset().y;
+        self.scroll.offset().y.clamp(-end, px(0.)) != self.at.get()
+    }
+}
+
+impl RenderOnce for Asked {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            request,
+            text,
+            command,
+            room,
+        } = self;
+        let id = SharedString::from(format!("permission-asked-{request}"));
+        let kept = window
+            .use_keyed_state(id.clone(), cx, |_, cx| {
+                Rc::new(Kept {
+                    focus: cx.focus_handle(),
+                    keyed: Cell::default(),
+                    scroll: ScrollHandle::new(),
+                    at: Cell::default(),
+                    whole: Cell::default(),
+                })
+            })
+            .read(cx)
+            .clone();
+        let t = Tokens::get(cx).clone();
+        let each = room.each.get();
+        let long = kept.whole.get() > each;
+        // Room for a long title's last line to scroll clear of the fade.
+        let foot = if long && !command { SPACE_2 } else { px(0.) };
+        let focused = kept.focus.is_focused(window);
+        let keyed = focused && window.last_input_was_keyboard();
+        let words = div()
+            .on_children_prepainted({
+                let (kept, room) = (kept.clone(), room.clone());
+                move |_, window, cx| {
+                    let shown = kept.scroll.bounds().size.height;
+                    let whole = shown + kept.scroll.max_offset().y - foot;
+                    kept.whole.set(whole);
+                    kept.at.set(kept.scroll.offset().y);
+                    room.drawn.borrow_mut().push((shown, whole));
+                    if (whole > each) != long {
+                        ui::redraw_after_paint(window, cx);
+                    }
+                }
+            })
+            .id(id.clone())
+            .max_h(each)
+            .overflow_y_scroll()
+            .track_scroll(&kept.scroll)
+            // The cards around it scroll only once it has no further to go.
+            .on_scroll({
+                let kept = kept.clone();
+                move |_, _, cx| {
+                    if kept.moved() {
+                        cx.stop_propagation();
+                    }
+                }
+            })
+            .text_size(crate::theme::ui_text(TEXT_XS))
+            .text_color(t.text_primary)
+            .map(|words| match command {
+                true => words
+                    .px(SPACE_2H)
+                    .py(SPACE_2)
+                    .font(theme::mono())
+                    .line_height(LINE),
+                false => words.font_weight(FontWeight::SEMIBOLD).pb(foot),
+            })
+            .child(text.clone());
+        div()
+            .on_children_prepainted({
+                let kept = kept.clone();
+                move |at, window, cx| {
+                    let came = keyed && !kept.keyed.get();
+                    kept.keyed.set(keyed);
+                    if let Some(at) = at.first().filter(|_| came) {
+                        room.reveal(*at, window, cx);
+                    }
+                }
+            })
+            .id(SharedString::from(format!("{id}-box")))
+            .rounded(theme::radius_2())
+            .when(command, |asked| {
+                asked
+                    .mt(SPACE_2)
+                    .border(crate::theme::border())
+                    .border_color(t.border)
+                    .bg(t.surface_sunken)
+            })
+            .when(long || focused, |asked| {
+                asked
+                    .role(gpui::Role::ScrollView)
+                    .aria_label(text)
+                    .track_focus(&kept.focus.clone().tab_index(0).tab_stop(long))
+                    .key_context(CONTEXT)
+                    .on_action(move |scroll: &Scroll, window, _| {
+                        kept.step(scroll.0);
+                        window.refresh();
+                    })
+            })
+            .when(keyed, |asked| asked.focus_ring_style(window, cx))
+            .child(
+                div()
+                    // A text that runs on below fades out, so a cut never reads as its end.
+                    .when(long, |words| words.fade_edges(px(0.), SPACE_2))
+                    .child(words),
+            )
+    }
+}

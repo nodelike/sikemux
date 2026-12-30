@@ -2,38 +2,21 @@
 
 use super::*;
 
-use gpui_kit::{Pixels, RenderOnce};
+use gpui_kit::component::ThemeStyled;
+use gpui_kit::{FocusHandle, RenderOnce};
 
-use crate::theme::{
-    SPACE_0, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, TEXT_2XS, TEXT_3XS_H, TEXT_XS,
-};
-
-/// The least and most of a long command or path that shows before it scrolls.
-const ASKED_HEIGHTS: (f32, f32) = (54., 168.);
-
-/// What the composer takes of a chat, and what each card takes beside its command.
-const COMPOSER_TAKES: f32 = 182.;
-const CARD_TAKES: f32 = 118.;
+use super::asked::{Asked, CardRoom};
+use crate::theme::{SPACE_0, SPACE_1, SPACE_1H, SPACE_2H, SPACE_3, TEXT_2XS, TEXT_3XS_H, TEXT_XS};
 
 /// Words with less room than this beside the shield go under it.
 const HEAD_WIDTH: f32 = 120.;
-
-/// How much of a command shows on each of `cards` in a chat `tall` high, so the answers and the
-/// composer stay in view.
-pub(super) fn asked_most(tall: Option<Pixels>, cards: usize) -> Pixels {
-    let (least, most) = ASKED_HEIGHTS;
-    tall.map_or(px(most), |tall| {
-        let each = (tall - px(COMPOSER_TAKES)) / cards.max(1) as f32;
-        (each - px(CARD_TAKES)).clamp(px(least), px(most))
-    })
-}
 
 /// What stands where the composer would, in a chat that can only be read here.
 pub(super) fn permission(
     agent: &str,
     ask: &PermissionAsk,
     busy: bool,
-    most: Pixels,
+    room: &Rc<CardRoom>,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
     let t = Tokens::get(cx).clone();
@@ -105,16 +88,13 @@ pub(super) fn permission(
                 )
         })
         .collect();
-    let asked = div()
-        .id(SharedString::from(format!(
-            "permission-asked-{}",
-            ask.request_id
-        )))
-        .max_h(most)
-        .overflow_y_scroll()
-        .text_size(crate::theme::ui_text(TEXT_XS))
-        .text_color(t.text_primary)
-        .child(ask.tool_call.title.clone());
+    let command = ask.tool_call.kind.as_deref() == Some("execute");
+    let asked = Asked {
+        request: ask.request_id.clone().into(),
+        text: ask.tool_call.title.clone().into(),
+        command,
+        room: Rc::clone(room),
+    };
     let why = div().child(t!("Agent needs permission before this tool can continue."));
     let head = div()
         .flex_grow(1.)
@@ -123,35 +103,17 @@ pub(super) fn permission(
         .flex()
         .flex_col()
         .gap(SPACE_0);
-    let (head, command) = match ask.tool_call.kind.as_deref() {
-        Some("execute") => (
+    let (head, well) = match command {
+        true => (
             head.child(
                 why.text_size(crate::theme::ui_text(TEXT_XS))
                     .text_color(t.text_primary)
                     .font_weight(FontWeight::SEMIBOLD),
             ),
-            Some(
-                div()
-                    .mt(SPACE_2)
-                    .rounded(theme::radius_2())
-                    .border(crate::theme::border())
-                    .border_color(t.border)
-                    .bg(t.surface_sunken)
-                    .overflow_hidden()
-                    // A command that runs on below fades out, so a cut never reads as its end.
-                    .child(
-                        div().fade_edges(px(0.), SPACE_2).child(
-                            asked
-                                .px(SPACE_2H)
-                                .py(SPACE_2)
-                                .font(theme::mono())
-                                .line_height(px(18.)),
-                        ),
-                    ),
-            ),
+            Some(asked),
         ),
-        _ => (
-            head.child(asked.font_weight(FontWeight::SEMIBOLD)).child(
+        false => (
+            head.child(asked).child(
                 why.text_size(crate::theme::ui_text(TEXT_2XS))
                     .text_color(t.text_tertiary),
             ),
@@ -182,10 +144,11 @@ pub(super) fn permission(
                     )
                     .child(head),
             )
-            .children(command)
+            .children(well)
             .child(Answers {
                 request: ask.request_id.clone().into(),
                 buttons,
+                room: Rc::clone(room),
             }),
     )
 }
@@ -195,33 +158,69 @@ pub(super) fn permission(
 struct Answers {
     request: SharedString,
     buttons: Vec<BaseButton>,
+    room: Rc<CardRoom>,
+}
+
+/// What a card's answers keep from one drawing to the next.
+struct Kept {
+    wrapped: Cell<bool>,
+    focus: RefCell<Vec<FocusHandle>>,
+    /// The answer the keys were on.
+    keyed: Cell<Option<usize>>,
 }
 
 impl RenderOnce for Answers {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let id = SharedString::from(format!("permission-answers-{}", self.request));
-        let wrapped = window
-            .use_keyed_state(id, cx, |_, _| Rc::new(Cell::new(false)))
+        let kept = window
+            .use_keyed_state(id, cx, |_, _| {
+                Rc::new(Kept {
+                    wrapped: Cell::default(),
+                    focus: RefCell::default(),
+                    keyed: Cell::default(),
+                })
+            })
             .read(cx)
             .clone();
-        let fill = wrapped.get();
+        let fill = kept.wrapped.get();
+        let focus = {
+            let mut focus = kept.focus.borrow_mut();
+            focus.resize_with(self.buttons.len(), || cx.focus_handle());
+            focus.clone()
+        };
+        let keyed = (focus.iter())
+            .position(|focus| focus.is_focused(window))
+            .filter(|_| window.last_input_was_keyboard());
+        let buttons: Vec<_> = (self.buttons.into_iter().zip(&focus).enumerate())
+            .map(|(at, (button, focus))| {
+                button
+                    .track_focus(focus)
+                    .when(fill, |button| button.flex_grow(1.))
+                    .when(keyed == Some(at), |button| {
+                        button.focus_ring_style(window, cx)
+                    })
+            })
+            .collect();
+        let room = self.room;
         div()
             .mt(px(11.))
             .flex()
             .flex_wrap()
             .justify_end()
             .gap(SPACE_1H)
-            .children(
-                (self.buttons.into_iter())
-                    .map(move |button| button.when(fill, |button| button.flex_grow(1.))),
-            )
+            .children(buttons)
             .on_children_prepainted(move |bounds, window, cx| {
                 let now = match (bounds.first(), bounds.last()) {
                     (Some(first), Some(last)) => last.top() >= first.bottom(),
                     _ => false,
                 };
-                if wrapped.replace(now) != now {
+                if kept.wrapped.replace(now) != now {
                     ui::redraw_after_paint(window, cx);
+                }
+                if kept.keyed.replace(keyed) != keyed {
+                    if let Some(at) = keyed.and_then(|at| bounds.get(at)) {
+                        room.reveal(*at, window, cx);
+                    }
                 }
             })
     }

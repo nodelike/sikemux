@@ -52,6 +52,7 @@ use crate::{motion, syntax, theme, ui};
 
 mod announce;
 mod app;
+mod asked;
 mod attach;
 mod cards;
 pub mod changes;
@@ -169,6 +170,7 @@ pub struct Choose(pub usize);
 pub fn install(cx: &mut App) {
     gpui_transcript::init(cx);
     crate::ui::find_bar::install(cx);
+    asked::install(cx);
     let find = if cfg!(target_os = "macos") {
         "cmd-f"
     } else {
@@ -338,8 +340,7 @@ pub struct Chat {
     folded: Option<String>,
     groups_folded: HashSet<String>,
     waiting_seen: RefCell<motion::ListMemory<Waiting>>,
-    /// How high the chat was last drawn while it asked for a permission.
-    tall: Rc<Cell<Option<gpui_kit::Pixels>>>,
+    card_room: Rc<asked::CardRoom>,
     cursor: Option<(String, usize)>,
     recalled: Option<(usize, String)>,
     replying: Option<String>,
@@ -548,7 +549,7 @@ impl Chat {
             folded: None,
             groups_folded: HashSet::new(),
             waiting_seen: RefCell::default(),
-            tall: Rc::default(),
+            card_room: Rc::default(),
             cursor: None,
             recalled: None,
             replying: None,
