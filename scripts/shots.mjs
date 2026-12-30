@@ -68,6 +68,7 @@ import {
   isShallowRepo,
   SAFE_SHOOTER,
 } from "./lib/shots-checkout.mjs";
+import { filmEnv } from "./lib/shots-env.mjs";
 
 const HELP = `Usage:
   node scripts/shots.mjs mac <commit> <scene>...            snap steps of film/scenes/<scene>.film on throwaway core
@@ -284,13 +285,19 @@ for (const [signal, code] of [
   });
 }
 
-async function run(command, args, cwd, env = {}, { timeoutMs = 0 } = {}) {
+async function run(
+  command,
+  args,
+  cwd,
+  env = {},
+  { timeoutMs = 0, replaceEnv = false } = {},
+) {
   const started = Date.now();
   const child = spawn(command, args, {
     cwd,
     stdio: "inherit",
     detached: true,
-    env: { ...process.env, ...env },
+    env: replaceEnv ? env : { ...process.env, ...env },
   });
   if (child.pid) activeChildren.add(child.pid);
   let timedOut = false;
@@ -630,6 +637,15 @@ async function runMac(side) {
         // macOS /etc/zshrc resets HISTFILE and SAVEHIST after env inheritance; .zlogin runs after
         // /etc/zshrc and prevents exiting login zsh shells from writing .zsh_history mid-cleanup.
         mkdirSync(join(work, "run/home"), { recursive: true });
+        for (const rel of [
+          "config",
+          "xdg/config",
+          "xdg/data",
+          "xdg/cache",
+          "xdg/state",
+        ]) {
+          mkdirSync(join(work, rel), { recursive: true });
+        }
         writeFileSync(
           join(work, "run/home/.zlogin"),
           "unset HISTFILE\nSAVEHIST=0\n",
@@ -659,12 +675,8 @@ async function runMac(side) {
             join(prepared.binDir, "examples/film"),
             filmArgs,
             captureCheckout,
-            {
-              SIKEMUX_CONFIG_DIR: join(work, "config"),
-              HISTFILE: "/dev/null",
-              SAVEHIST: "0",
-            },
-            { timeoutMs: SCENE_TIMEOUT_MS },
+            filmEnv(work),
+            { timeoutMs: SCENE_TIMEOUT_MS, replaceEnv: true },
           );
         } finally {
           activeWorkDirs.delete(work);

@@ -19,6 +19,7 @@ import {
   isShallowRepo,
   SAFE_SHOOTER,
 } from "./lib/shots-checkout.mjs";
+import { filmEnv } from "./lib/shots-env.mjs";
 
 // On 22 Nov a teammate ran the shots.mjs of its own branch, behind the fix, and the throwaway core
 // it started opened Google's Antigravity sign-in page in the person's browser.
@@ -302,3 +303,67 @@ test(
     }
   },
 );
+
+test("filmEnv strips host model, provider, XDG, and Sikemux env vars while isolating paths", () => {
+  const work = "/tmp/sxshot-test";
+  const env = filmEnv(work, {
+    HOME: "/Users/alice",
+    PATH: "/usr/bin:/bin",
+    TMPDIR: "/tmp",
+    SIKEMUX_SANDBOX_LOOPBACK_PORTS: "41001,41002",
+    SIKEMUX_DATA_DIR: "/Users/alice/private-data",
+    SIKEMUX_CORE_SOCKET: "/Users/alice/live.sock",
+    SIKEMUX_API_URL: "https://internal.example",
+    XDG_CONFIG_HOME: "/Users/alice/.config",
+    XDG_DATA_HOME: "/Users/alice/.local/share",
+    XDG_CACHE_HOME: "/Users/alice/.cache",
+    ZDOTDIR: "/Users/alice/.zsh",
+    GH_TOKEN: "ghp_secret",
+    OLLAMA_HOST: "http://127.0.0.1:11434",
+    OMLX_API_KEY: "omlx-secret",
+    LMSTUDIO_API_TOKEN: "lms-secret",
+    ANTHROPIC_API_KEY: "sk-ant-secret",
+    CLAUDE_CONFIG_DIR: "/Users/alice/.claude",
+    OPENAI_API_KEY: "sk-openai-secret",
+    OPENROUTER_API_KEY: "sk-or-secret",
+    GEMINI_API_KEY: "gem-secret",
+    GOOGLE_API_KEY: "goog-secret",
+    ZHIPU_API_KEY: "zhipu-secret",
+    DEEPSEEK_API_KEY: "ds-secret",
+  });
+
+  assert.equal(env.HOME, "/Users/alice");
+  assert.equal(env.PATH, "/usr/bin:/bin");
+  assert.equal(env.TMPDIR, "/tmp");
+  assert.equal(env.SIKEMUX_SANDBOX_LOOPBACK_PORTS, "41001,41002");
+
+  assert.equal(env.SIKEMUX_CONFIG_DIR, join(work, "config"));
+  assert.equal(env.XDG_CONFIG_HOME, join(work, "xdg/config"));
+  assert.equal(env.XDG_DATA_HOME, join(work, "xdg/data"));
+  assert.equal(env.XDG_CACHE_HOME, join(work, "xdg/cache"));
+  assert.equal(env.XDG_STATE_HOME, join(work, "xdg/state"));
+  assert.equal(env.SIKEMUX_DISABLE_LOCAL_MODEL_DISCOVERY, "1");
+  assert.equal(env.HISTFILE, "/dev/null");
+  assert.equal(env.SAVEHIST, "0");
+
+  for (const key of [
+    "SIKEMUX_DATA_DIR",
+    "SIKEMUX_CORE_SOCKET",
+    "SIKEMUX_API_URL",
+    "ZDOTDIR",
+    "GH_TOKEN",
+    "OLLAMA_HOST",
+    "OMLX_API_KEY",
+    "LMSTUDIO_API_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_CONFIG_DIR",
+    "OPENAI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "ZHIPU_API_KEY",
+    "DEEPSEEK_API_KEY",
+  ]) {
+    assert.equal(key in env, false, `expected ${key} to be stripped`);
+  }
+});
