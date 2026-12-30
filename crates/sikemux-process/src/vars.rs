@@ -11,6 +11,7 @@ pub const API_URL: &str = "SIKEMUX_API_URL";
 pub const AGENT_ID: &str = "SIKEMUX_AGENT_ID";
 pub const AGENT_TYPE: &str = "SIKEMUX_AGENT_TYPE";
 pub const TOOLS_AGENT_ID: &str = "SIKEMUX_TOOLS_AGENT_ID";
+pub const TOOLS_TOKEN: &str = "SIKEMUX_TOOLS_TOKEN";
 pub const CLI_ENDPOINT: &str = "SIKEMUX_CLI_ENDPOINT";
 pub const CONFIG_DIR: &str = "SIKEMUX_CONFIG_DIR";
 /// The file listing the person's own ACP agents, in place of `custom-agents.json` in the config folder.
@@ -79,7 +80,7 @@ pub const CLAUDE_ENTRYPOINT: (&str, &str) = ("CLAUDE_CODE_ENTRYPOINT", "sikemux"
 /// agent's transcript saving off and hand it the session's messaging socket, its Claude home, and
 /// Sikemux's names for that session's agent, which Sikemux sets afresh for each program. Claude
 /// Code's own settings, such as `CLAUDE_CODE_USE_BEDROCK`, are the person's and go through.
-pub const LAUNCHING_SESSION: [&str; 23] = [
+pub const LAUNCHING_SESSION: [&str; 24] = [
     "CLAUDECODE",
     "CLAUDE_CODE_CHILD_SESSION",
     "CLAUDE_CODE_ENTRYPOINT",
@@ -96,6 +97,7 @@ pub const LAUNCHING_SESSION: [&str; 23] = [
     AGENT_TYPE,
     AGENT_HOOKS,
     TOOLS_AGENT_ID,
+    TOOLS_TOKEN,
     CLI_ENDPOINT,
     SKILLS_DIR,
     REAL_GIT,

@@ -1,13 +1,14 @@
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::schema::v1::{
-    CancelNotification, ContentBlock, InitializeResponse, LoadSessionRequest, McpServer, Meta,
-    NewSessionRequest, PromptRequest, ResumeSessionRequest, SetSessionConfigOptionRequest,
-    SetSessionModeRequest, AGENT_METHOD_NAMES,
+    CancelNotification, ContentBlock, EnvVariable, InitializeResponse, LoadSessionRequest,
+    McpServer, Meta, NewSessionRequest, PromptRequest, ResumeSessionRequest,
+    SetSessionConfigOptionRequest, SetSessionModeRequest, AGENT_METHOD_NAMES,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sikemux_process::sync::Locked;
+use sikemux_process::vars;
 use sikemux_view::chat::StopReason;
 
 use crate::acp::failure::{session_gone, sounds_offline};
@@ -48,6 +49,45 @@ pub(super) struct Kept {
     pub(super) model_outside_config: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) brief: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) tools_token: Option<String>,
+}
+
+struct TokenGuard {
+    agent_id: String,
+    token: Option<String>,
+}
+
+impl TokenGuard {
+    fn issue(agent_id: &str) -> Self {
+        Self {
+            agent_id: agent_id.to_owned(),
+            token: crate::server::callers::issue_tools_token(agent_id),
+        }
+    }
+
+    fn armed(agent_id: &str, token: Option<String>) -> Self {
+        Self {
+            agent_id: agent_id.to_owned(),
+            token,
+        }
+    }
+
+    fn as_deref(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+
+    fn disarm(mut self) -> Option<String> {
+        self.token.take()
+    }
+}
+
+impl Drop for TokenGuard {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take() {
+            crate::server::callers::revoke_tools_token(&self.agent_id, &token);
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -284,7 +324,7 @@ impl Acp {
             },
             ended = process.exited() => Err(Refused::Other(ended)),
         };
-        let (session_id, setup) = match opened {
+        let (session_id, setup, tools_token) = match opened {
             Ok(opened) => opened,
             Err(Refused::SignIn(said)) if signs_in => {
                 // On wake or server restart, an already-authenticated Antigravity session can
@@ -308,6 +348,7 @@ impl Acp {
                 return Err(BeginError::Other(failed(error)));
             }
         };
+        let tools_token = TokenGuard::armed(&launch.agent_id, tools_token);
         let opened_at = tokio::time::Instant::now();
         let embedded_context = initialized
             .agent_capabilities
@@ -383,6 +424,7 @@ impl Acp {
                 images,
                 can_load: !matches!(reopens, Reopens::No),
                 brief: brief.map(str::to_owned),
+                tools_token: None,
             },
             mcp_ready_after: (is_antigravity(launch) && offers_tools)
                 .then(|| opened_at + antigravity::MCP_SETTLE),
@@ -403,6 +445,7 @@ impl Acp {
             acp.driver.turns.locked().model_catalog_empty =
                 !pickers::offers_any(&acp.kept.setup, "model");
         }
+        acp.kept.tools_token = tools_token.disarm();
 
         let opened = Opened {
             session_id: acp.kept.session_id.clone(),
@@ -428,6 +471,9 @@ impl Acp {
             .and_then(|id| pickers::current_choice(&self.kept.setup, id))
             .or(launch.effort);
         self.process.stop().await;
+        if let Some(token) = self.kept.tools_token.take() {
+            crate::server::callers::revoke_tools_token(&self.launch.agent_id, &token);
+        }
         self.driver.sink.hush();
         let (prev_baseline, prev_turns) = {
             let turns = self.driver.turns.locked();
@@ -535,65 +581,122 @@ impl Acp {
         Ok((session_id, setup))
     }
 
+    pub(super) fn session_mcp_servers(
+        launch: &ChatLaunch,
+        tools_token: Option<&str>,
+    ) -> Vec<McpServer> {
+        let mut servers = servers::tool_servers(launch);
+        let project = launch
+            .env
+            .get(vars::PROJECT)
+            .cloned()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| launch.cwd.to_string_lossy().into_owned());
+        let config_dir = launch
+            .env
+            .get(vars::CONFIG_DIR)
+            .cloned()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| {
+                std::env::var(vars::CONFIG_DIR)
+                    .ok()
+                    .filter(|value| !value.trim().is_empty())
+            });
+        for server in &mut servers {
+            let McpServer::Stdio(stdio) = server else {
+                continue;
+            };
+            if stdio.name != crate::launch::tools::TOOLS_SERVER {
+                continue;
+            }
+            upsert_env(&mut stdio.env, vars::TOOLS_AGENT_ID, &launch.agent_id);
+            upsert_env(&mut stdio.env, vars::AGENT_ID, &launch.agent_id);
+            if let Some(endpoint) = launch.env.get(vars::CLI_ENDPOINT) {
+                upsert_env(&mut stdio.env, vars::CLI_ENDPOINT, endpoint);
+            }
+            if let Some(git) = launch.env.get(vars::PROJECT_GIT) {
+                upsert_env(&mut stdio.env, vars::PROJECT_GIT, git);
+            }
+            upsert_env(&mut stdio.env, vars::PROJECT, &project);
+            if let Some(config_dir) = config_dir.as_deref() {
+                upsert_env(&mut stdio.env, vars::CONFIG_DIR, config_dir);
+            }
+            if let Some(token) = tools_token {
+                upsert_env(&mut stdio.env, vars::TOOLS_TOKEN, token);
+            }
+        }
+        servers
+    }
+
     pub(super) async fn open(
         driver: &Driver,
         launch: &ChatLaunch,
         brief: Option<&str>,
         reopens: Reopens,
-    ) -> Result<(String, Value), Refused> {
-        let servers = servers::tool_servers(launch);
-        let Some(existing) = launch.resume_id.clone() else {
-            return Self::open_new(driver, launch, brief, servers).await;
+    ) -> Result<(String, Value, Option<String>), Refused> {
+        let offers_tools = servers::offers_sikemux_tools(&servers::tool_servers(launch));
+        let token_guard = if offers_tools && !launch.agent_id.is_empty() {
+            TokenGuard::issue(&launch.agent_id)
+        } else {
+            TokenGuard::armed(&launch.agent_id, None)
         };
-        let meta = Self::session_meta(driver, launch, &servers, brief);
-        let (method, request) = match reopens {
-            Reopens::Load => (
-                AGENT_METHOD_NAMES.session_load,
-                params(
-                    LoadSessionRequest::new(existing.clone(), &launch.cwd)
-                        .mcp_servers(servers.clone())
-                        .meta(meta),
-                )?,
-            ),
-            Reopens::Resume => {
-                driver.sink.hush();
-                (
-                    AGENT_METHOD_NAMES.session_resume,
-                    params(
-                        ResumeSessionRequest::new(existing.clone(), &launch.cwd)
-                            .mcp_servers(servers.clone())
-                            .meta(meta),
-                    )?,
-                )
+        let servers = Self::session_mcp_servers(launch, token_guard.as_deref());
+        let opened = match launch.resume_id.clone() {
+            None => Self::open_new(driver, launch, brief, servers).await,
+            Some(existing) => {
+                let meta = Self::session_meta(driver, launch, &servers, brief);
+                let (method, request) = match reopens {
+                    Reopens::Load => (
+                        AGENT_METHOD_NAMES.session_load,
+                        params(
+                            LoadSessionRequest::new(existing.clone(), &launch.cwd)
+                                .mcp_servers(servers.clone())
+                                .meta(meta),
+                        )?,
+                    ),
+                    Reopens::Resume => {
+                        driver.sink.hush();
+                        (
+                            AGENT_METHOD_NAMES.session_resume,
+                            params(
+                                ResumeSessionRequest::new(existing.clone(), &launch.cwd)
+                                    .mcp_servers(servers.clone())
+                                    .meta(meta),
+                            )?,
+                        )
+                    }
+                    Reopens::No => return Err("This agent cannot load existing sessions".into()),
+                };
+                let loaded = driver
+                    .rpc
+                    .start(method, request)
+                    .map_err(|error| describe(&error))?
+                    .answer(Some(ANSWER_WAIT))
+                    .await;
+                match loaded {
+                    Ok(setup) => Ok((existing, setup)),
+                    // Fall back to a new session when all prior turns failed and nothing was saved.
+                    Err(_) if driver.sink.reloading() && !driver.sink.has_answered() => {
+                        Self::open_new(driver, launch, brief, servers).await
+                    }
+                    Err(error) => match Refused::of(&error) {
+                        Refused::Other(said) | Refused::SignIn(said) if session_gone(&said) => {
+                            Self::open_new(driver, launch, brief, servers).await
+                        }
+                        Refused::Other(said) | Refused::SignIn(said)
+                            if driver.antigravity
+                                && driver.sink.account_moved()
+                                && !sounds_offline(&said) =>
+                        {
+                            Self::open_new(driver, launch, brief, servers).await
+                        }
+                        refused => Err(refused),
+                    },
+                }
             }
-            Reopens::No => return Err("This agent cannot load existing sessions".into()),
         };
-        let loaded = driver
-            .rpc
-            .start(method, request)
-            .map_err(|error| describe(&error))?
-            .answer(Some(ANSWER_WAIT))
-            .await;
-        match loaded {
-            Ok(setup) => Ok((existing, setup)),
-            // Fall back to a new session when all prior turns failed and nothing was saved.
-            Err(_) if driver.sink.reloading() && !driver.sink.has_answered() => {
-                Self::open_new(driver, launch, brief, servers).await
-            }
-            Err(error) => match Refused::of(&error) {
-                Refused::Other(said) | Refused::SignIn(said) if session_gone(&said) => {
-                    Self::open_new(driver, launch, brief, servers).await
-                }
-                Refused::Other(said) | Refused::SignIn(said)
-                    if driver.antigravity
-                        && driver.sink.account_moved()
-                        && !sounds_offline(&said) =>
-                {
-                    Self::open_new(driver, launch, brief, servers).await
-                }
-                refused => Err(refused),
-            },
-        }
+        let (session_id, setup) = opened?;
+        Ok((session_id, setup, token_guard.disarm()))
     }
 
     async fn set_model(&mut self, model: &str) -> Result<(), String> {
@@ -954,11 +1057,14 @@ impl Backend for Acp {
             process,
             driver,
             reading,
-            launch: _,
+            launch,
             launched_permission_mode: _,
-            kept: _,
+            kept,
             mcp_ready_after: _,
         } = self;
+        if let Some(token) = kept.tools_token {
+            crate::server::callers::revoke_tools_token(&launch.agent_id, &token);
+        }
         drop(reading);
         drop(driver);
         process.stop().await;
@@ -992,6 +1098,9 @@ impl Backend for Acp {
     ) -> Result<Self, String> {
         let mut state: AcpState =
             serde_json::from_value(state).map_err(|error| error.to_string())?;
+        if let Some(token) = state.kept.tools_token.as_deref() {
+            crate::server::callers::register_tools_token(&launch.agent_id, token);
+        }
         if state.turns.session_id.is_empty() {
             state.turns.session_id = state.kept.session_id.clone();
         }
@@ -1042,6 +1151,27 @@ impl Backend for Acp {
 
     fn responder(&self, reply: Asked) -> Respond {
         self.driver.responder(reply)
+    }
+}
+
+fn upsert_env(env: &mut Vec<EnvVariable>, name: &str, value: &str) {
+    if value.trim().is_empty() {
+        return;
+    }
+    let mut updated = false;
+    env.retain_mut(|entry| {
+        if entry.name != name {
+            return true;
+        }
+        if updated {
+            return false;
+        }
+        entry.value = value.to_owned();
+        updated = true;
+        true
+    });
+    if !updated {
+        env.push(EnvVariable::new(name, value));
     }
 }
 

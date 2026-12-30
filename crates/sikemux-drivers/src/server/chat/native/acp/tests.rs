@@ -2257,7 +2257,7 @@ async fn antigravity_open_recovers_with_new_session_when_trajectory_db_is_missin
             "result": { "sessionId": "fresh-session-1" }
         }));
 
-        let (session_id, _setup) = opening
+        let (session_id, _setup, _tools_token) = opening
             .await
             .expect("open task completes")
             .expect("recovers with fresh session");
@@ -2321,7 +2321,7 @@ async fn antigravity_account_move_falls_back_to_new_session_on_auth_error() {
         }));
     });
 
-    let (session_id, _) = Acp::open(&driver, &launch, None, super::backend::Reopens::Load)
+    let (session_id, _, _) = Acp::open(&driver, &launch, None, super::backend::Reopens::Load)
         .await
         .expect("cross-account auth failure on session/load falls back to session/new");
     responder.await.expect("responder finishes");
@@ -2909,4 +2909,182 @@ fn adopted_stale_compacting_with_acted_unprompted_clears_and_signals_work_ended(
     assert!(live_compact_unprompted.compacting);
     assert!(live_compact_unprompted.compact_acted);
     assert!(live_compact_unprompted.unprompted);
+}
+
+#[tokio::test]
+async fn acp_session_new_load_and_resume_pass_sikemux_tools_session_env() {
+    use agent_client_protocol::schema::v1::{EnvVariable, McpServer, McpServerStdio};
+    use sikemux_process::vars;
+    use std::collections::BTreeMap;
+
+    let env_entries = |req: &Value| -> BTreeMap<String, String> {
+        let servers = req["params"]["mcpServers"]
+            .as_array()
+            .expect("mcpServers array");
+        let tools = servers
+            .iter()
+            .find(|server| server["name"] == crate::launch::tools::TOOLS_SERVER)
+            .expect("sikemux-tools server");
+        let mut map = BTreeMap::new();
+        for item in tools["env"].as_array().expect("env array") {
+            let name = item["name"].as_str().expect("name").to_owned();
+            let value = item["value"].as_str().expect("value").to_owned();
+            assert!(
+                map.insert(name.clone(), value).is_none(),
+                "duplicate env var {name} in {req}"
+            );
+        }
+        map
+    };
+
+    let build_launch = |resume_id: Option<&str>, cwd: &str, agent_id: &str| {
+        let mut launch = test_launch("hermes");
+        launch.agent_id = agent_id.to_owned();
+        launch.cwd = cwd.into();
+        launch.resume_id = resume_id.map(str::to_owned);
+        launch
+            .env
+            .insert(vars::AGENT_ID.into(), agent_id.to_owned());
+        launch
+            .env
+            .insert(vars::CLI_ENDPOINT.into(), "/tmp/live-cli.json".into());
+        launch.env.insert(vars::PROJECT_GIT.into(), "1".into());
+        launch
+            .env
+            .insert(vars::CONFIG_DIR.into(), "/tmp/cfg-dir".into());
+        launch
+            .env
+            .insert("OPENAI_API_KEY".into(), "sk-secret-do-not-bleed".into());
+
+        // Seed sikemux-tools with stale values + an unrelated custom env var, alongside a second server.
+        let mut tools = McpServerStdio::new(
+            crate::launch::tools::TOOLS_SERVER,
+            "/Apps/Sikemux.app/sikemux-host",
+        );
+        tools.args = vec!["--tools-mcp".into()];
+        tools.env = vec![
+            EnvVariable::new(vars::TOOLS_AGENT_ID, "stale-agent"),
+            EnvVariable::new(vars::AGENT_ID, "stale-agent"),
+            EnvVariable::new(vars::CLI_ENDPOINT, "/tmp/stale-cli.json"),
+            EnvVariable::new(vars::PROJECT, "/stale/dir"),
+            EnvVariable::new("CUSTOM_KEEP", "keep-me"),
+        ];
+        let other = McpServerStdio::new("user-mcp", "/usr/local/bin/user-mcp");
+        launch.mcp_servers = vec![
+            serde_json::to_value(McpServer::Stdio(tools)).unwrap(),
+            serde_json::to_value(McpServer::Stdio(other)).unwrap(),
+        ];
+        launch
+    };
+
+    for (method, resume_id, reopens) in [
+        (AGENT_METHOD_NAMES.session_new, None, backend::Reopens::Load),
+        (
+            AGENT_METHOD_NAMES.session_load,
+            Some("ses-781-load"),
+            backend::Reopens::Load,
+        ),
+        (
+            AGENT_METHOD_NAMES.session_resume,
+            Some("ses-781-resume"),
+            backend::Reopens::Resume,
+        ),
+    ] {
+        let (mut driver, _sink, mut rx) = test_driver();
+        let launch = build_launch(resume_id, "/work/hermes-project", "agent-hermes-781");
+        let open_driver = driver.clone();
+        let open_launch = launch.clone();
+        let opening =
+            tokio::spawn(async move { Acp::open(&open_driver, &open_launch, None, reopens).await });
+
+        let req = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("session request sent")
+            .expect("session payload");
+        assert_eq!(req["method"], method);
+
+        let servers = req["params"]["mcpServers"].as_array().unwrap();
+        assert_eq!(servers.len(), 2, "must keep unrelated MCP servers");
+        assert!(servers.iter().any(|s| s["name"] == "user-mcp"));
+
+        let env = env_entries(&req);
+        assert_eq!(
+            env.get(vars::AGENT_ID).map(String::as_str),
+            Some("agent-hermes-781")
+        );
+        assert_eq!(
+            env.get(vars::TOOLS_AGENT_ID).map(String::as_str),
+            Some("agent-hermes-781")
+        );
+        assert_eq!(
+            env.get(vars::CLI_ENDPOINT).map(String::as_str),
+            Some("/tmp/live-cli.json")
+        );
+        assert_eq!(
+            env.get(vars::PROJECT).map(String::as_str),
+            Some("/work/hermes-project")
+        );
+        assert_eq!(env.get(vars::PROJECT_GIT).map(String::as_str), Some("1"));
+        assert_eq!(
+            env.get(vars::CONFIG_DIR).map(String::as_str),
+            Some("/tmp/cfg-dir")
+        );
+        assert_eq!(env.get("CUSTOM_KEEP").map(String::as_str), Some("keep-me"));
+        assert!(!env.contains_key("OPENAI_API_KEY"));
+        let sent_token = env
+            .get(vars::TOOLS_TOKEN)
+            .cloned()
+            .expect("SIKEMUX_TOOLS_TOKEN present");
+        assert!(!sent_token.is_empty());
+
+        let result = if resume_id.is_some() {
+            json!({})
+        } else {
+            json!({ "sessionId": "ses-781-new" })
+        };
+        driver.message(json!({
+            "jsonrpc": "2.0",
+            "id": req["id"],
+            "result": result,
+        }));
+
+        let (_session_id, _setup, issued_token) = opening
+            .await
+            .expect("open completes")
+            .expect("open succeeds");
+        assert_eq!(issued_token.as_deref(), Some(sent_token.as_str()));
+        if let Some(token) = issued_token {
+            crate::server::callers::revoke_tools_token("agent-hermes-781", &token);
+        }
+    }
+
+    // Verify optional empty/absent vars (like SIKEMUX_CONFIG_DIR) are omitted cleanly.
+    let mut launch = test_launch("hermes");
+    launch.agent_id = "agent-hermes-min".into();
+    launch.cwd = "/work/min".into();
+    launch.env.remove(vars::CONFIG_DIR);
+    let tools = McpServerStdio::new(
+        crate::launch::tools::TOOLS_SERVER,
+        "/Apps/Sikemux.app/sikemux-host",
+    );
+    launch.mcp_servers = vec![serde_json::to_value(McpServer::Stdio(tools)).unwrap()];
+    let prev_cfg = std::env::var(vars::CONFIG_DIR).ok();
+    std::env::remove_var(vars::CONFIG_DIR);
+    let built = Acp::session_mcp_servers(&launch, None);
+    if let Some(prev) = prev_cfg {
+        std::env::set_var(vars::CONFIG_DIR, prev);
+    }
+    let McpServer::Stdio(stdio) = &built[0] else {
+        panic!("expected stdio server");
+    };
+    assert!(!stdio.env.iter().any(|e| e.name == vars::CONFIG_DIR));
+    assert!(!stdio.env.iter().any(|e| e.name == vars::TOOLS_TOKEN));
+    assert!(stdio
+        .env
+        .iter()
+        .any(|e| e.name == vars::AGENT_ID && e.value == "agent-hermes-min"));
+    assert!(stdio
+        .env
+        .iter()
+        .any(|e| e.name == vars::PROJECT && e.value == "/work/min"));
 }

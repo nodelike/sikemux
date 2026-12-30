@@ -472,6 +472,7 @@ async fn space_org_scope_auto_resolves_org_id_from_shared_project() {
     let inspected = crate::server::harness::call(
         &core,
         req(&folder, "workspace.inspect", json!({})),
+        None,
         "127.0.0.1:0".parse().unwrap(),
         0,
     )

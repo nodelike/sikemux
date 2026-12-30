@@ -4,11 +4,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use sikemux_core::cli::client::{attempt, Failure};
+use sikemux_core::cli::client::{attempt_with_tools_token, Failure};
 use sikemux_core::cli::protocol::CUT_BY_UPDATE;
 pub use sikemux_core::cli::protocol::TOOLS_REPLY_TIMEOUT;
 use sikemux_host::cli_client::current_project;
 use sikemux_process::paths::handed_cli_endpoint;
+use sikemux_process::vars;
 
 use super::manifest::Manifest;
 
@@ -91,6 +92,13 @@ pub fn instance() -> Option<Vec<u8>> {
     std::fs::read(endpoint().ok()?).ok()
 }
 
+fn tools_token() -> Option<String> {
+    std::env::var(vars::TOOLS_TOKEN)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
 /// Tries again, re-reading the endpoint file, while Sikemux cannot be reached
 /// for up to `patience`. A request Sikemux may have received is never sent twice.
 pub fn relay(
@@ -103,8 +111,17 @@ pub fn relay(
     patience: Duration,
 ) -> Result<Value, String> {
     let give_up = Instant::now() + patience;
+    let tools_token = tools_token();
     loop {
-        match attempt(endpoint, project, Some(agent_id), method, params, timeout) {
+        match attempt_with_tools_token(
+            endpoint,
+            project,
+            Some(agent_id),
+            tools_token.as_deref(),
+            method,
+            params,
+            timeout,
+        ) {
             Ok(value) => return Ok(value),
             Err(Failure::NotSent(_)) if Instant::now() + RETRY_GAP < give_up => {
                 std::thread::sleep(RETRY_GAP);

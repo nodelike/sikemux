@@ -64,7 +64,11 @@ pub fn run(gateway: bool, omit_instructions: bool) -> i32 {
     let advisor = (!omit_instructions).then(|| advisor_offered(&agent_id));
     let space_chief = (!omit_instructions).then(|| space_chief_offered(&agent_id));
     let org_offer = (!omit_instructions).then(|| org_offer_offered(&agent_id));
-    let cwd = std::env::current_dir().ok();
+    let cwd = std::env::var(sikemux_process::vars::PROJECT)
+        .ok()
+        .filter(|path| !path.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::current_dir().ok());
     let resources = cwd
         .as_deref()
         .is_some_and(sikemux_core::tasks::config::names_resources_near);
@@ -177,7 +181,16 @@ fn space_chief_offered_within(agent_id: &str, timeout: Duration) -> bool {
 }
 
 fn agent_id() -> Result<String, String> {
-    validate_agent_id(&std::env::var(sikemux_process::vars::TOOLS_AGENT_ID).unwrap_or_default())
+    let value = std::env::var(sikemux_process::vars::TOOLS_AGENT_ID)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            std::env::var(sikemux_process::vars::AGENT_ID)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        })
+        .unwrap_or_default();
+    validate_agent_id(&value)
 }
 
 fn validate_agent_id(value: &str) -> Result<String, String> {

@@ -238,16 +238,18 @@ impl Tools {
         gateway: bool,
         omit_instructions: bool,
     ) -> Result<Value, String> {
-        self.chat_server_for_workspace(agent_id, gateway, omit_instructions, true)
+        self.chat_server_for_workspace(agent_id, gateway, omit_instructions, true, None)
     }
 
-    /// The tools as a chat is handed them, tagged with whether its project is Git-backed.
+    /// The tools as a chat is handed them, tagged with whether its project is Git-backed
+    /// and its workspace folder when known.
     pub fn chat_server_for_workspace(
         &self,
         agent_id: &str,
         gateway: bool,
         omit_instructions: bool,
         git: bool,
+        cwd: Option<&Path>,
     ) -> Result<Value, String> {
         valid_agent_id(agent_id)?;
         let mut server = McpServerStdio::new(TOOLS_SERVER, absolute_command(&self.executable)?);
@@ -260,7 +262,14 @@ impl Tools {
         }
         server.args = args;
         let mut env = self.base_environment(agent_id);
-        env.push((vars::PROJECT_GIT.into(), if git { "1" } else { "0" }.into()));
+        push_env(&mut env, vars::AGENT_ID, agent_id);
+        push_env(&mut env, vars::PROJECT_GIT, if git { "1" } else { "0" });
+        if let Some(cwd) = cwd {
+            push_env(&mut env, vars::PROJECT, &cwd.to_string_lossy());
+        }
+        if let Ok(config_dir) = std::env::var(vars::CONFIG_DIR) {
+            push_env(&mut env, vars::CONFIG_DIR, &config_dir);
+        }
         server.env = env
             .into_iter()
             .map(|(name, value)| EnvVariable::new(name, value))
@@ -431,6 +440,17 @@ impl Tools {
         let destination = self.state_dir()?.join(host).join(agent_id);
         let login = homes::private_home(kind, &destination, None)?;
         Ok((home.variable, destination, login))
+    }
+}
+
+fn push_env(env: &mut Vec<(String, String)>, name: &str, value: &str) {
+    if value.trim().is_empty() {
+        return;
+    }
+    if let Some((_, existing)) = env.iter_mut().find(|(key, _)| key == name) {
+        *existing = value.to_owned();
+    } else {
+        env.push((name.to_owned(), value.to_owned()));
     }
 }
 

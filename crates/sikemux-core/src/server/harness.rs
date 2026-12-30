@@ -655,6 +655,7 @@ pub(crate) async fn forward(core: &Core, request: HarnessRequest) -> Result<Valu
 pub(crate) async fn call(
     core: &Arc<Core>,
     mut request: HarnessRequest,
+    tools_token: Option<&str>,
     peer: std::net::SocketAddr,
     port: u16,
 ) -> Result<Value, String> {
@@ -683,12 +684,21 @@ pub(crate) async fn call(
     } else {
         None
     };
+    let claimed_agent_id = request.agent_id.clone();
+    let tools_token = tools_token.map(str::to_owned);
     request.agent_id = match grant {
         Some(_) => None,
-        None => tokio::task::spawn_blocking(move || super::callers::identify(peer, port))
-            .await
-            .ok()
-            .flatten(),
+        None => tokio::task::spawn_blocking(move || {
+            // Process-tree identity wins so one agent can never impersonate another via a token.
+            super::callers::identify(peer, port).or_else(|| {
+                tools_token.as_deref().and_then(|token| {
+                    super::callers::identify_tools_token(token, claimed_agent_id.as_deref())
+                })
+            })
+        })
+        .await
+        .ok()
+        .flatten(),
     };
     if request.agent_id.is_none() && grant.is_none() && methods::of(&request.method).as_agent {
         return Err(format!(

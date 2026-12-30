@@ -131,6 +131,8 @@ pub enum CliClientCommand {
     Harness {
         protocol: u16,
         token: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tools_token: Option<String>,
         request: HarnessRequest,
     },
     Ping {

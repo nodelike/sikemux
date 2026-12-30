@@ -22,7 +22,7 @@ use crate::agent_accounts::{by_hand, BUILT_IN};
 use crate::agent_catalog::AgentKind;
 use crate::launch::homes;
 use crate::launch::terminal::{self, TerminalRun};
-use crate::launch::tools::Tools;
+use crate::launch::tools::{Tools, TOOLS_SERVER};
 use crate::launch::{AgentSpec, PermissionMode};
 use crate::sessions::roots::account_root;
 use serde_json::{json, Value};
@@ -462,8 +462,19 @@ pub(crate) fn own_tools(core: &Core, launch: &mut ChatLaunch) {
         }
     }
     let antigravity = AgentKind::from_name(&launch.provider) == Some(AgentKind::Antigravity);
-    match tools.chat_server_for_workspace(&launch.agent_id, false, antigravity, git) {
-        Ok(server) => launch.mcp_servers = vec![server],
+    match tools.chat_server_for_workspace(
+        &launch.agent_id,
+        false,
+        antigravity,
+        git,
+        Some(&launch.cwd),
+    ) {
+        Ok(server) => {
+            launch
+                .mcp_servers
+                .retain(|entry| entry.get("name").and_then(Value::as_str) != Some(TOOLS_SERVER));
+            launch.mcp_servers.push(server);
+        }
         Err(error) => {
             eprintln!("sikemux core: Sikemux tools are unavailable to this chat: {error}")
         }

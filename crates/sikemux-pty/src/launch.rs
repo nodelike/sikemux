@@ -164,6 +164,7 @@ pub const OPTIONAL_PTY_ENV: &[&str] = &[
     vars::TOOLS_MCP_COMMAND,
     vars::TOOLS_MCP_ARGS,
     vars::TOOLS_AGENT_ID,
+    vars::TOOLS_TOKEN,
 ];
 
 fn non_empty(value: &Option<String>) -> Option<&str> {

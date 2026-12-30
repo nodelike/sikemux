@@ -302,11 +302,12 @@ async fn serve(core: Arc<Core>, stream: TcpStream, secret: &str, port: u16) {
         CliClientCommand::Harness {
             protocol,
             token,
+            tools_token,
             request,
         } => match authenticate(protocol, &token, secret) {
             Ok(()) => {
                 let answer = tokio::select! {
-                    answer = harness::call(&core, request, peer, port) => answer,
+                    answer = harness::call(&core, request, tools_token.as_deref(), peer, port) => answer,
                     () = core.updating().until_frozen() => Err(CUT_BY_UPDATE.into()),
                     () = closed(&mut reader) => return,
                 };

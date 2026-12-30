@@ -20,8 +20,10 @@ use std::net::SocketAddr;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use sikemux_corekit::cli::auth::same_secret;
 use sikemux_process::procs;
 use sikemux_process::sync::Locked;
+use uuid::Uuid;
 
 /// Processes that made calls lately, looked at first: an agent's tool server
 /// makes every call it sends from the one process.
@@ -57,6 +59,10 @@ struct Known {
     roots: HashMap<u32, Root>,
     recent: VecDeque<(u32, u64)>,
     commits: HashMap<u32, Grant>,
+    /// Per-agent capability tokens handed exclusively to ACP `sikemux-tools` MCP
+    /// servers so daemon-backed ACP agents (whose MCP child sits outside the
+    /// agent's process tree) can prove which live agent they belong to.
+    tools_tokens: HashMap<String, String>,
 }
 
 static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Mutex::default);
@@ -169,6 +175,69 @@ pub fn agent_roots() -> HashMap<u32, String> {
         .into_iter()
         .map(|(pid, (_, agent_id))| (pid, agent_id))
         .collect()
+}
+
+/// Issues a fresh per-agent capability token for an ACP `sikemux-tools` MCP server.
+pub fn issue_tools_token(agent_id: &str) -> Option<String> {
+    if agent_id.is_empty() {
+        return None;
+    }
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    known()
+        .tools_tokens
+        .insert(agent_id.to_owned(), token.clone());
+    Some(token)
+}
+
+/// Re-registers an existing tools token across an in-place core upgrade handover.
+pub fn register_tools_token(agent_id: &str, token: &str) {
+    if agent_id.is_empty() || token.is_empty() {
+        return;
+    }
+    known()
+        .tools_tokens
+        .insert(agent_id.to_owned(), token.to_owned());
+}
+
+/// Revokes `agent_id`'s tools token when it still matches `token`.
+pub fn revoke_tools_token(agent_id: &str, token: &str) {
+    if agent_id.is_empty() || token.is_empty() {
+        return;
+    }
+    let mut known = known();
+    if known
+        .tools_tokens
+        .get(agent_id)
+        .is_some_and(|current| same_secret(current, token))
+    {
+        known.tools_tokens.remove(agent_id);
+    }
+}
+
+/// Identifies a caller outside every agent's process tree by its per-session
+/// tools capability token, only while that agent still has a live root process.
+pub fn identify_tools_token(token: &str, claimed_agent_id: Option<&str>) -> Option<String> {
+    if token.is_empty() {
+        return None;
+    }
+    let matched = {
+        let known = known();
+        let mut found: Option<String> = None;
+        for (agent_id, expected) in &known.tools_tokens {
+            if same_secret(expected, token) {
+                found = Some(agent_id.clone());
+            }
+        }
+        found
+    }?;
+    if claimed_agent_id != Some(matched.as_str()) {
+        return None;
+    }
+    let roots = live_roots();
+    roots
+        .values()
+        .any(|(_, agent_id)| agent_id == &matched)
+        .then_some(matched)
 }
 
 /// The agent whose process holds the client end of the loopback connection
@@ -485,5 +554,69 @@ mod platform {
         pub fn held_by(&self, pid: u32) -> bool {
             self.owner == pid
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    struct ChildGuard(sikemux_process::command::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn tools_token_identifies_only_matching_live_agent_and_respects_rotation_and_revocation() {
+        let mut child = ChildGuard(
+            sikemux_process::user_environment::command("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .expect("spawn sleep"),
+        );
+        let agent_id = format!("agent-token-test-{}", uuid::Uuid::new_v4().simple());
+        started(child.0.id(), &agent_id);
+
+        let token1 = issue_tools_token(&agent_id).expect("issue first token");
+        assert_eq!(
+            identify_tools_token(&token1, Some(&agent_id)).as_deref(),
+            Some(agent_id.as_str())
+        );
+        assert_eq!(identify_tools_token(&token1, Some("other-agent")), None);
+        assert_eq!(identify_tools_token(&token1, None), None);
+        assert_eq!(identify_tools_token("wrong-token", Some(&agent_id)), None);
+        assert_eq!(identify_tools_token("", Some(&agent_id)), None);
+
+        let token2 = issue_tools_token(&agent_id).expect("issue rotated token");
+        assert_ne!(token1, token2);
+        assert_eq!(identify_tools_token(&token1, Some(&agent_id)), None);
+        assert_eq!(
+            identify_tools_token(&token2, Some(&agent_id)).as_deref(),
+            Some(agent_id.as_str())
+        );
+
+        // Revoking the old token must not disturb the active rotated token.
+        revoke_tools_token(&agent_id, &token1);
+        assert_eq!(
+            identify_tools_token(&token2, Some(&agent_id)).as_deref(),
+            Some(agent_id.as_str())
+        );
+
+        revoke_tools_token(&agent_id, &token2);
+        assert_eq!(identify_tools_token(&token2, Some(&agent_id)), None);
+
+        // Re-registering works while the root PID is live, and stops once the root exits.
+        register_tools_token(&agent_id, &token2);
+        assert_eq!(
+            identify_tools_token(&token2, Some(&agent_id)).as_deref(),
+            Some(agent_id.as_str())
+        );
+        let _ = child.0.kill();
+        let _ = child.0.wait();
+        assert_eq!(identify_tools_token(&token2, Some(&agent_id)), None);
+        revoke_tools_token(&agent_id, &token2);
     }
 }

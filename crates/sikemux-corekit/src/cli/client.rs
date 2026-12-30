@@ -148,6 +148,20 @@ pub fn attempt(
     params: &Value,
     timeout: Duration,
 ) -> Result<Value, Failure> {
+    attempt_with_tools_token(endpoint, project, agent_id, None, method, params, timeout)
+}
+
+/// As [`attempt`], attaching an optional per-session `tools_token` for daemon-backed
+/// MCP servers spawned outside the agent's process tree.
+pub fn attempt_with_tools_token(
+    endpoint: &Path,
+    project: &str,
+    agent_id: Option<&str>,
+    tools_token: Option<&str>,
+    method: &str,
+    params: &Value,
+    timeout: Duration,
+) -> Result<Value, Failure> {
     let descriptor = read_endpoint(endpoint).map_err(Failure::NotSent)?;
     let mut session =
         Session::open(&descriptor, CONNECT_TIMEOUT, timeout).map_err(Failure::NotSent)?;
@@ -155,6 +169,7 @@ pub fn attempt(
         .send(&CliClientCommand::Harness {
             protocol: descriptor.protocol,
             token: descriptor.token,
+            tools_token: tools_token.map(str::to_owned),
             request: HarnessRequest {
                 id: Uuid::new_v4().to_string(),
                 project: project.to_owned(),

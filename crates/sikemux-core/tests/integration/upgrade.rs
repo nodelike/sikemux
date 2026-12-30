@@ -401,6 +401,7 @@ fn tool(endpoint: &Path, project: &Path, method: &str, params: Value) -> Result<
         &CliClientCommand::Harness {
             protocol: CLI_PROTOCOL_VERSION,
             token: descriptor.token,
+            tools_token: None,
             request: HarnessRequest {
                 id: uuid::Uuid::new_v4().to_string(),
                 project: project.to_string_lossy().into_owned(),

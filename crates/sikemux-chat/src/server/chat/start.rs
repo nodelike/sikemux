@@ -411,9 +411,16 @@ pub async fn until_started(core: &Arc<Core>, chat: Arc<Chat>) -> CoreResult<Chat
     }
 }
 
+fn has_tools_server(launch: &ChatLaunch) -> bool {
+    launch.mcp_servers.iter().any(|server| {
+        server.get("name").and_then(Value::as_str)
+            == Some(sikemux_agents::launch::tools::TOOLS_SERVER)
+    })
+}
+
 /// Starts again a chat an earlier core handed over. Its events wait in its
 /// replay for a client to attach.
-pub fn resume(core: &Arc<Core>, record: ChatRecord) {
+pub fn resume(core: &Arc<Core>, mut record: ChatRecord) {
     let agent_id = record.launch.agent_id.clone();
     if agent_id.starts_with("a2a-") {
         eprintln!(
@@ -424,6 +431,9 @@ pub fn resume(core: &Arc<Core>, record: ChatRecord) {
     if let Err(error) = validate(&record.launch) {
         eprintln!("sikemux core: chat {agent_id} was not resumed after the update: {error}");
         return;
+    }
+    if has_tools_server(&record.launch) {
+        (core.chat_above().launching_own_tools)(core, &mut record.launch);
     }
     let notice = record.notice.as_deref().map(update_notice);
     match core
@@ -589,7 +599,12 @@ pub fn take_up(core: &Arc<Core>, dir: &std::path::Path, kept: KeptChat) -> CoreR
                 chat.feed.recover(history);
             }
             chat.saved_reading.send_replace(false);
-            kept.unsealed(&core).map(|launch| (launch, kept))
+            kept.unsealed(&core).map(|mut launch| {
+                if has_tools_server(&launch) {
+                    (core.chat_above().launching_own_tools)(&core, &mut launch);
+                }
+                (launch, kept)
+            })
         })
         .await
         .map_err(|error| error.to_string())

@@ -284,6 +284,7 @@ async fn boundary_org_and_project_org_link_stay_strictly_separated() {
     let local_inspect = crate::server::harness::call(
         &core,
         local_req("workspace.inspect"),
+        None,
         "127.0.0.1:0".parse().unwrap(),
         0,
     )
@@ -325,6 +326,7 @@ async fn boundary_org_and_project_org_link_stay_strictly_separated() {
     let active_inspect = crate::server::harness::call(
         &core,
         active_req("workspace.inspect"),
+        None,
         "127.0.0.1:0".parse().unwrap(),
         0,
     )
