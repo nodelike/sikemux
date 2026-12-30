@@ -49,7 +49,10 @@ pub(crate) fn local_repos_for(core: &Core) -> Vec<(String, PathBuf)> {
         }
     };
 
-    for (path, ids) in collect_in_memory_identities(core) {
+    let mut known: Vec<(PathBuf, Vec<String>)> =
+        collect_in_memory_identities(core).into_iter().collect();
+    known.sort_by(|a, b| a.0.cmp(&b.0));
+    for (path, ids) in known {
         for id in ids {
             push(&id, path.clone());
         }
@@ -68,6 +71,14 @@ pub(crate) fn local_repos_for(core: &Core) -> Vec<(String, PathBuf)> {
             }
         }
     }
+
+    let snapshot = out.clone();
+    out.retain(|(id, path)| {
+        !snapshot.iter().any(|(other_id, other_path)| {
+            other_id == id && other_path != path && other_path.starts_with(path)
+        })
+    });
+    out.sort();
 
     out
 }

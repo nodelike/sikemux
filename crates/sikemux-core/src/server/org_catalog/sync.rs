@@ -839,19 +839,114 @@ pub(crate) fn build_org_link(
     }
 }
 
+fn build_known_paths_by_id(
+    known_identities: &HashMap<PathBuf, Vec<String>>,
+) -> HashMap<String, Vec<&Path>> {
+    let mut by_id: HashMap<String, Vec<&Path>> = HashMap::new();
+    for (path, ids) in known_identities {
+        for id in ids {
+            let lower = id.trim().to_ascii_lowercase();
+            if !lower.is_empty() {
+                by_id.entry(lower).or_default().push(path.as_path());
+            }
+        }
+    }
+    by_id
+}
+
+fn is_strict_descendant(candidate: &Path, existing: &Path) -> bool {
+    candidate != existing && candidate.starts_with(existing)
+}
+
+fn has_strict_descendant_for_id(
+    paths_by_id: &HashMap<String, Vec<&Path>>,
+    path: &Path,
+    lower_id: &str,
+) -> bool {
+    paths_by_id.get(lower_id).is_some_and(|paths| {
+        paths
+            .iter()
+            .any(|candidate| is_strict_descendant(candidate, path))
+    })
+}
+
+fn path_has_child_for_identity(
+    known_identities: &HashMap<PathBuf, Vec<String>>,
+    path: &Path,
+    identity: &str,
+) -> bool {
+    let lower = identity.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    known_identities.iter().any(|(candidate, ids)| {
+        is_strict_descendant(candidate, path)
+            && ids.iter().any(|id| id.trim().eq_ignore_ascii_case(&lower))
+    })
+}
+
+fn record_identity_path(
+    lookup: &mut HashMap<String, (PathBuf, bool)>,
+    id: &str,
+    path: &Path,
+    from_project: bool,
+) {
+    let lower = id.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return;
+    }
+    match lookup.get_mut(&lower) {
+        None => {
+            lookup.insert(lower, (path.to_path_buf(), from_project));
+        }
+        Some((existing, existing_from_project)) => {
+            if is_strict_descendant(path, existing) {
+                *existing = path.to_path_buf();
+                *existing_from_project |= from_project;
+            } else if is_strict_descendant(existing, path) {
+                // Keep strictly deeper repo path over an ancestor container folder.
+            } else if !from_project && !*existing_from_project && path < existing.as_path() {
+                *existing = path.to_path_buf();
+            }
+        }
+    }
+}
+
+fn fallback_local_path_for(
+    project: &ProjectInfo,
+    known_identities: &HashMap<PathBuf, Vec<String>>,
+    is_managed: &impl Fn(&Path) -> bool,
+) -> Option<(PathBuf, Option<String>)> {
+    if is_managed(&project.path) {
+        return None;
+    }
+    let fallback_id = project
+        .identity
+        .as_deref()
+        .filter(|id| !is_synthetic_project_identity(id))
+        .map(str::to_owned)
+        .or_else(|| {
+            known_identities.get(&project.path).and_then(|ids| {
+                ids.iter()
+                    .find(|id| !path_has_child_for_identity(known_identities, &project.path, id))
+                    .cloned()
+            })
+        })
+        .filter(|id| !path_has_child_for_identity(known_identities, &project.path, id));
+    Some((project.path.clone(), fallback_id))
+}
+
 fn build_identity_to_path(
     projects: &[ProjectInfo],
     known_identities: &HashMap<PathBuf, Vec<String>>,
     is_managed: &impl Fn(&Path) -> bool,
 ) -> HashMap<String, PathBuf> {
-    let mut lookup: HashMap<String, PathBuf> = HashMap::new();
+    let mut lookup: HashMap<String, (PathBuf, bool)> = HashMap::new();
     for project in projects {
         if !is_managed(&project.path) {
             if let Some(id) = project.identity.as_deref() {
                 if !is_synthetic_project_identity(id) {
-                    lookup
-                        .entry(id.to_ascii_lowercase())
-                        .or_insert_with(|| project.path.clone());
+                    record_identity_path(&mut lookup, id, &project.path, true);
                 }
             }
         }
@@ -860,29 +955,32 @@ fn build_identity_to_path(
                 continue;
             };
             if let Some(id) = repo.identity.as_deref() {
-                lookup
-                    .entry(id.to_ascii_lowercase())
-                    .or_insert_with(|| path.clone());
+                record_identity_path(&mut lookup, id, path, true);
             }
             if let Some(url) = repo.remote_url.as_deref() {
                 let norm = fast_normalized_remote(url);
                 if !norm.is_empty() {
-                    lookup.entry(norm).or_insert_with(|| path.clone());
+                    record_identity_path(&mut lookup, &norm, path, true);
                 }
             }
         }
     }
-    for (path, ids) in known_identities {
+    let paths_by_id = build_known_paths_by_id(known_identities);
+    let mut sorted_known: Vec<(&PathBuf, &Vec<String>)> = known_identities.iter().collect();
+    sorted_known.sort_by_key(|(a, _)| *a);
+    for (path, ids) in sorted_known {
         if is_managed(path) {
             continue;
         }
         for id in ids {
-            lookup
-                .entry(id.to_ascii_lowercase())
-                .or_insert_with(|| path.clone());
+            let lower = id.trim().to_ascii_lowercase();
+            if lower.is_empty() || has_strict_descendant_for_id(&paths_by_id, path, &lower) {
+                continue;
+            }
+            record_identity_path(&mut lookup, &lower, path, false);
         }
     }
-    lookup
+    lookup.into_iter().map(|(k, (path, _))| (k, path)).collect()
 }
 
 /// Like [`build_identity_to_path`], excluding paths owned by unlinked projects outside the org
@@ -893,7 +991,7 @@ fn build_viewer_identity_to_path(
     is_managed: &impl Fn(&Path) -> bool,
     is_excluded_project: &impl Fn(&ProjectInfo) -> bool,
 ) -> HashMap<String, PathBuf> {
-    let mut lookup: HashMap<String, PathBuf> = HashMap::new();
+    let mut lookup: HashMap<String, (PathBuf, bool)> = HashMap::new();
     let mut allowed_roots: Vec<&Path> = Vec::new();
     let mut excluded_roots: Vec<&Path> = Vec::new();
     let mut allowed_repo_paths: HashSet<&Path> = HashSet::new();
@@ -918,9 +1016,7 @@ fn build_viewer_identity_to_path(
             allowed_roots.push(project.path.as_path());
             if let Some(id) = project.identity.as_deref() {
                 if !is_synthetic_project_identity(id) {
-                    lookup
-                        .entry(id.to_ascii_lowercase())
-                        .or_insert_with(|| project.path.clone());
+                    record_identity_path(&mut lookup, id, &project.path, true);
                 }
             }
         }
@@ -933,20 +1029,21 @@ fn build_viewer_identity_to_path(
                 allowed_roots.push(path.as_path());
             }
             if let Some(id) = repo.identity.as_deref() {
-                lookup
-                    .entry(id.to_ascii_lowercase())
-                    .or_insert_with(|| path.clone());
+                record_identity_path(&mut lookup, id, path, true);
             }
             if let Some(url) = repo.remote_url.as_deref() {
                 let norm = fast_normalized_remote(url);
                 if !norm.is_empty() {
-                    lookup.entry(norm).or_insert_with(|| path.clone());
+                    record_identity_path(&mut lookup, &norm, path, true);
                 }
             }
         }
     }
 
-    for (path, ids) in known_identities {
+    let paths_by_id = build_known_paths_by_id(known_identities);
+    let mut sorted_known: Vec<(&PathBuf, &Vec<String>)> = known_identities.iter().collect();
+    sorted_known.sort_by_key(|(a, _)| *a);
+    for (path, ids) in sorted_known {
         if is_managed(path) {
             continue;
         }
@@ -974,12 +1071,14 @@ fn build_viewer_identity_to_path(
             continue;
         }
         for id in ids {
-            lookup
-                .entry(id.to_ascii_lowercase())
-                .or_insert_with(|| path.clone());
+            let lower = id.trim().to_ascii_lowercase();
+            if lower.is_empty() || has_strict_descendant_for_id(&paths_by_id, path, &lower) {
+                continue;
+            }
+            record_identity_path(&mut lookup, &lower, path, false);
         }
     }
-    lookup
+    lookup.into_iter().map(|(k, (path, _))| (k, path)).collect()
 }
 
 /// A folder attached before its remote was known sits beside the org's own row for it; once both
@@ -1052,21 +1151,29 @@ fn merge_catalog_repos(
         });
 
         if let Some(repo) = existing {
-            if repo.path.is_none() {
-                if let Some(found) = norm_id
-                    .as_deref()
-                    .and_then(|id| identity_to_path.get(id))
-                    .cloned()
-                    .or_else(|| {
-                        fallback_local_path.and_then(|(p, pid)| {
-                            norm_id
-                                .as_deref()
-                                .zip(pid)
-                                .filter(|(want, have)| want.eq_ignore_ascii_case(have))
-                                .map(|_| p.to_path_buf())
-                        })
+            let resolved = norm_id
+                .as_deref()
+                .and_then(|id| identity_to_path.get(id))
+                .cloned()
+                .or_else(|| {
+                    fallback_local_path.and_then(|(p, pid)| {
+                        norm_id
+                            .as_deref()
+                            .zip(pid)
+                            .filter(|(want, have)| want.eq_ignore_ascii_case(have))
+                            .map(|_| p.to_path_buf())
                     })
-                {
+                });
+            if let Some(found) = resolved {
+                let upgraded = match repo.path.as_deref() {
+                    None => true,
+                    Some(current) => is_strict_descendant(&found, current),
+                };
+                if upgraded {
+                    if repo.path.is_some() {
+                        repo.git = None;
+                        repo.code_host = None;
+                    }
                     repo.path = Some(found);
                     matched_count += 1;
                 }
@@ -1188,20 +1295,29 @@ pub(crate) fn merge_single_org_repo(
                         .as_deref()
                         .is_some_and(|u| fast_normalized_remote(u).eq_ignore_ascii_case(want))
                     || repo.path.as_ref().is_some_and(|p| {
-                        known_identities
-                            .get(p)
-                            .is_some_and(|ids| ids.iter().any(|id| id.eq_ignore_ascii_case(want)))
+                        !path_has_child_for_identity(known_identities, p, want)
+                            && known_identities.get(p).is_some_and(|ids| {
+                                ids.iter().any(|id| id.eq_ignore_ascii_case(want))
+                            })
                     })
             })
     });
 
     if let Some(repo) = existing {
-        if repo.path.is_none() {
-            if let Some(found) = norm_id
-                .as_deref()
-                .and_then(|id| identity_to_path.get(id))
-                .cloned()
-            {
+        if let Some(found) = norm_id
+            .as_deref()
+            .and_then(|id| identity_to_path.get(id))
+            .cloned()
+        {
+            let upgraded = match repo.path.as_deref() {
+                None => true,
+                Some(current) => is_strict_descendant(&found, current),
+            };
+            if upgraded {
+                if repo.path.is_some() {
+                    repo.git = None;
+                    repo.code_host = None;
+                }
                 repo.path = Some(found);
             }
         }
@@ -1724,21 +1840,14 @@ fn rebind_project_across_org(
     }
 
     let prev_identity = existing.identity.clone();
-    let fallback_id = (!is_managed(&existing.path))
-        .then(|| {
-            known_identities
-                .get(&existing.path)
-                .and_then(|v| v.first().cloned())
-        })
-        .flatten();
-    let fallback_path = (!is_managed(&existing.path)).then(|| existing.path.clone());
+    let fallback = fallback_local_path_for(existing, known_identities, is_managed);
     let matched = merge_catalog_repos(
         &mut existing.repos,
         &cproj.repos,
         identity_to_path,
-        fallback_path
-            .as_deref()
-            .map(|p| (p, fallback_id.as_deref())),
+        fallback
+            .as_ref()
+            .map(|(p, id)| (p.as_path(), id.as_deref())),
     );
     outcome.repos_matched_in_memory += matched;
     existing.name = cproj.name.clone();
@@ -1949,10 +2058,14 @@ pub(crate) fn reconcile_org_catalog_with_hints(
                         }
                         let local_ids =
                             project_identities_in_memory(candidate, known_identities, &is_managed);
-                        if let Some(matched_id) = unique_repo_ids
-                            .iter()
-                            .find(|want| local_ids.contains(want.as_str()))
-                        {
+                        if let Some(matched_id) = unique_repo_ids.iter().find(|want| {
+                            local_ids.contains(want.as_str())
+                                && !path_has_child_for_identity(
+                                    known_identities,
+                                    &candidate.path,
+                                    want,
+                                )
+                        }) {
                             to_absorb.push((
                                 candidate.id.clone(),
                                 candidate.path.clone(),
@@ -1967,28 +2080,14 @@ pub(crate) fn reconcile_org_catalog_with_hints(
                 continue;
             };
             let prev_identity = existing.identity.clone();
-            let fallback_id = (!is_managed(&existing.path))
-                .then(|| {
-                    existing
-                        .identity
-                        .as_deref()
-                        .filter(|id| !is_synthetic_project_identity(id))
-                        .map(str::to_owned)
-                        .or_else(|| {
-                            known_identities
-                                .get(&existing.path)
-                                .and_then(|v| v.first().cloned())
-                        })
-                })
-                .flatten();
-            let fallback_path = (!is_managed(&existing.path)).then(|| existing.path.clone());
+            let fallback = fallback_local_path_for(existing, known_identities, &is_managed);
             let matched = merge_catalog_repos(
                 &mut existing.repos,
                 &cproj.repos,
                 repo_identity_to_path,
-                fallback_path
-                    .as_deref()
-                    .map(|p| (p, fallback_id.as_deref())),
+                fallback
+                    .as_ref()
+                    .map(|(p, id)| (p.as_path(), id.as_deref())),
             );
             outcome.repos_matched_in_memory += matched;
 
@@ -2151,28 +2250,14 @@ pub(crate) fn reconcile_org_catalog_with_hints(
             // Unambiguous match: link in place without duplicating the rail entry.
             if let Some(existing) = projects.get_mut(*idx) {
                 let prev_identity = existing.identity.clone();
-                let fallback_id = (!is_managed(&existing.path))
-                    .then(|| {
-                        existing
-                            .identity
-                            .as_deref()
-                            .filter(|id| !is_synthetic_project_identity(id))
-                            .map(str::to_owned)
-                            .or_else(|| {
-                                known_identities
-                                    .get(&existing.path)
-                                    .and_then(|v| v.first().cloned())
-                            })
-                    })
-                    .flatten();
-                let fallback_path = (!is_managed(&existing.path)).then(|| existing.path.clone());
+                let fallback = fallback_local_path_for(existing, known_identities, &is_managed);
                 let matched = merge_catalog_repos(
                     &mut existing.repos,
                     &cproj.repos,
                     repo_identity_to_path,
-                    fallback_path
-                        .as_deref()
-                        .map(|p| (p, fallback_id.as_deref())),
+                    fallback
+                        .as_ref()
+                        .map(|(p, id)| (p.as_path(), id.as_deref())),
                 );
                 outcome.repos_matched_in_memory += matched;
                 existing.name = cproj.name.clone();
@@ -2892,29 +2977,15 @@ pub(crate) fn connect_local_project_with_context(
         }
     }
 
-    let fallback_id = (!is_managed(&target.path))
-        .then(|| {
-            target
-                .identity
-                .as_deref()
-                .filter(|id| !is_synthetic_project_identity(id))
-                .map(str::to_owned)
-                .or_else(|| {
-                    known_identities
-                        .get(&target.path)
-                        .and_then(|v| v.first().cloned())
-                })
-        })
-        .flatten();
-    let fallback_path = (!is_managed(&target.path)).then(|| target.path.clone());
+    let fallback = fallback_local_path_for(target, known_identities, &is_managed);
 
     merge_catalog_repos(
         &mut target.repos,
         &cproj.repos,
         &identity_to_path,
-        fallback_path
-            .as_deref()
-            .map(|p| (p, fallback_id.as_deref())),
+        fallback
+            .as_ref()
+            .map(|(p, id)| (p.as_path(), id.as_deref())),
     );
     let identity = org_project_identity(canonical_org, &cproj.id);
     target.kept_separate.retain(|kept| {
@@ -3019,7 +3090,12 @@ pub(crate) fn keep_project_local(
     } else if project.repos.is_empty() && !is_managed(&project.path) {
         known_identities
             .get(&project.path)
-            .and_then(|ids| ids.iter().find(|id| !shares::is_non_git_identity(id)))
+            .and_then(|ids| {
+                ids.iter().find(|id| {
+                    !shares::is_non_git_identity(id)
+                        && !path_has_child_for_identity(known_identities, &project.path, id)
+                })
+            })
             .cloned()
     } else {
         None
@@ -10932,6 +11008,422 @@ mod tests {
         assert!(
             chat.feed.snapshot_view().head.permission_policy.is_none(),
             "disconnecting to Personal must immediately clear ChatHead.permissionPolicy"
+        );
+    }
+
+    #[test]
+    fn multi_repo_parent_folder_binds_child_repos_deterministically_and_links_project() {
+        use sikemux_git::remote::ChildRepo;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let parent = dir.path().join("swishx-backend");
+        let managed_root = dir.path().join("managed");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&parent).unwrap();
+
+        let service_names = [
+            "analytics-service",
+            "auth-service",
+            "billing-service",
+            "notification-service",
+            "wallet-service",
+        ];
+        let children: Vec<ChildRepo> = service_names
+            .iter()
+            .map(|name| ChildRepo {
+                name: (*name).into(),
+                rel_path: (*name).into(),
+                identity: format!("github.com/swishx/{name}"),
+            })
+            .collect();
+
+        let core = Core::new(Default::default(), Some(&data)).unwrap();
+        shares::set_identities(
+            &core,
+            &[(parent.clone(), Some(ProjectIdentities::Children(children)))],
+        );
+
+        let catalog_repos: Vec<(&str, String, String)> = service_names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                (
+                    match i {
+                        0 => "r-analytics",
+                        1 => "r-auth",
+                        2 => "r-billing",
+                        3 => "r-notification",
+                        _ => "r-wallet",
+                    },
+                    format!("swishx/{name}"),
+                    format!("https://github.com/swishx/{name}.git"),
+                )
+            })
+            .collect();
+        let catalog = catalog_response(
+            1,
+            vec![catalog_project(
+                "op-channeliq",
+                "channeliq",
+                "ChannelIQ",
+                OrgProjectStatus::Active,
+                ProjectRole::Contributor,
+                ProjectAccessSource::Direct,
+                catalog_repos
+                    .iter()
+                    .map(|(id, slug, url)| (*id, slug.as_str(), url.as_str()))
+                    .collect(),
+            )],
+        );
+
+        // Run repeatedly across fresh HashMap seeds to confirm 100% deterministic child binding.
+        for _ in 0..8 {
+            let known_identities = collect_in_memory_identities(&core);
+            let mut projects = vec![ProjectInfo {
+                id: "local-swishx-backend".into(),
+                name: "swishx-backend".into(),
+                path: parent.clone(),
+                space: Some("space-swishx".into()),
+                ..ProjectInfo::default()
+            }];
+
+            let out = reconcile_org_catalog(
+                &mut projects,
+                &known_identities,
+                "org-swishx",
+                Some("space-swishx"),
+                &catalog,
+                1_000,
+                |p| p.starts_with(&managed_root),
+                |id| managed_root.join(id),
+            );
+            assert_eq!(out.projects_materialized, 0);
+            assert_eq!(out.projects_updated, 1);
+            assert_eq!(projects.len(), 1);
+
+            let linked = &projects[0];
+            assert_eq!(linked.id, "local-swishx-backend");
+            assert_eq!(linked.path, parent);
+            assert_eq!(
+                linked
+                    .org_project
+                    .as_ref()
+                    .map(|l| l.org_project_id.as_str()),
+                Some("op-channeliq")
+            );
+            assert_eq!(linked.repos.len(), service_names.len());
+            for name in &service_names {
+                let expected = parent.join(name);
+                let repo = linked
+                    .repos
+                    .iter()
+                    .find(|r| r.name == *name)
+                    .unwrap_or_else(|| panic!("missing org repo {name}"));
+                assert_eq!(
+                    repo.path.as_deref(),
+                    Some(expected.as_path()),
+                    "repo {name} must bind to child dir, never parent container folder"
+                );
+            }
+        }
+
+        // Trigger repo-path resolution must also map child identities to child dirs, never parent.
+        let trigger_repos = crate::server::triggers::repo_path::local_repos_for(&core);
+        for name in &service_names {
+            let expected = parent.join(name);
+            let resolved = crate::server::triggers::repo_path::resolve_repo_path(
+                &format!("repo:github.com/swishx/{name}"),
+                &trigger_repos,
+            );
+            assert_eq!(
+                resolved,
+                crate::server::triggers::repo_path::RepoPathResolution::Resolved(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn poisoned_parent_folder_repo_paths_auto_heal_while_monorepo_stays_intact() {
+        use sikemux_view::workspace::ProjectGit;
+
+        let managed_root = PathBuf::from("/data/projects");
+        let parent = PathBuf::from("/Users/dev/Documents/swishx/swishx-backend");
+        let mono = PathBuf::from("/Users/dev/Documents/swishx/shared-monorepo");
+
+        let services = [
+            ("r-analytics", "analytics-service"),
+            ("r-auth", "auth-service"),
+            ("r-billing", "billing-service"),
+            ("r-notification", "notification-service"),
+            ("r-wallet", "wallet-service"),
+        ];
+
+        let mut known_identities: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        known_identities.insert(
+            parent.clone(),
+            services
+                .iter()
+                .map(|(_, name)| format!("github.com/swishx/{name}"))
+                .collect(),
+        );
+        for (_, name) in &services {
+            known_identities.insert(parent.join(name), vec![format!("github.com/swishx/{name}")]);
+        }
+        known_identities.insert(
+            mono.clone(),
+            vec![
+                "github.com/swishx/mono-api".into(),
+                "github.com/swishx/mono-web".into(),
+            ],
+        );
+
+        let c_channeliq = catalog_project(
+            "op-channeliq",
+            "channeliq",
+            "ChannelIQ",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![
+                (
+                    "r-analytics",
+                    "swishx/analytics-service",
+                    "https://github.com/swishx/analytics-service.git",
+                ),
+                (
+                    "r-auth",
+                    "swishx/auth-service",
+                    "https://github.com/swishx/auth-service.git",
+                ),
+                (
+                    "r-billing",
+                    "swishx/billing-service",
+                    "https://github.com/swishx/billing-service.git",
+                ),
+                (
+                    "r-notification",
+                    "swishx/notification-service",
+                    "https://github.com/swishx/notification-service.git",
+                ),
+                (
+                    "r-wallet",
+                    "swishx/wallet-service",
+                    "https://github.com/swishx/wallet-service.git",
+                ),
+            ],
+        );
+        let c_mono = catalog_project(
+            "op-mono",
+            "monorepo",
+            "Monorepo",
+            OrgProjectStatus::Active,
+            ProjectRole::Contributor,
+            ProjectAccessSource::Direct,
+            vec![
+                (
+                    "r-mono-api",
+                    "swishx/mono-api",
+                    "https://github.com/swishx/mono-api.git",
+                ),
+                (
+                    "r-mono-web",
+                    "swishx/mono-web",
+                    "https://github.com/swishx/mono-web.git",
+                ),
+            ],
+        );
+
+        let stale_git = ProjectGit {
+            branch: "stale".into(),
+            upstream: false,
+            ahead: 0,
+            behind: 0,
+            dirty: false,
+            files: 0,
+            pull: None,
+            needs_pull: false,
+        };
+        let make_attached =
+            |id: &str, name: &str, path: Option<PathBuf>, primary: bool| AttachedRepo {
+                id: format!("org-repo-{id}"),
+                name: name.into(),
+                path,
+                primary,
+                identity: Some(format!("github.com/swishx/{name}")),
+                git: Some(stale_git.clone()),
+                code_host: None,
+                org_repo_id: Some(id.into()),
+                remote_url: Some(format!("https://github.com/swishx/{name}.git")),
+                repo_slug: Some(format!("swishx/{name}")),
+                provider: Some(GitProvider::Github),
+                default_branch: Some("main".into()),
+                suggested_local_path: None,
+                existing_project: None,
+            };
+
+        let mut projects = vec![
+            ProjectInfo {
+                id: "proj-channeliq".into(),
+                name: "ChannelIQ".into(),
+                path: parent.clone(),
+                space: Some("space-swishx".into()),
+                identity: Some(org_project_identity("org-swishx", "op-channeliq")),
+                org_project: Some(build_org_link("org-swishx", &c_channeliq, 500)),
+                repos: vec![
+                    // Poisoned to parent folder
+                    make_attached(
+                        "r-analytics",
+                        "analytics-service",
+                        Some(parent.clone()),
+                        true,
+                    ),
+                    make_attached("r-auth", "auth-service", Some(parent.clone()), false),
+                    make_attached("r-billing", "billing-service", Some(parent.clone()), false),
+                    // Already bound properly
+                    make_attached(
+                        "r-notification",
+                        "notification-service",
+                        Some(parent.join("notification-service")),
+                        false,
+                    ),
+                    // Previously truncated / unbound
+                    make_attached("r-wallet", "wallet-service", None, false),
+                ],
+                ..ProjectInfo::default()
+            },
+            ProjectInfo {
+                id: "proj-mono".into(),
+                name: "Monorepo".into(),
+                path: mono.clone(),
+                space: Some("space-swishx".into()),
+                identity: Some(org_project_identity("org-swishx", "op-mono")),
+                org_project: Some(build_org_link("org-swishx", &c_mono, 500)),
+                repos: vec![
+                    make_attached("r-mono-api", "mono-api", Some(mono.clone()), true),
+                    make_attached("r-mono-web", "mono-web", Some(mono.clone()), false),
+                ],
+                ..ProjectInfo::default()
+            },
+        ];
+
+        let catalog = catalog_response(2, vec![c_channeliq, c_mono]);
+        let out = reconcile_org_catalog(
+            &mut projects,
+            &known_identities,
+            "org-swishx",
+            Some("space-swishx"),
+            &catalog,
+            2_000,
+            |p| p.starts_with(&managed_root),
+            |id| managed_root.join(id),
+        );
+        assert_eq!(out.projects_updated, 2);
+        // 3 poisoned healed + 1 previously unbound matched = 4.
+        assert_eq!(out.repos_matched_in_memory, 4);
+
+        let channeliq = projects.iter().find(|p| p.id == "proj-channeliq").unwrap();
+        assert_eq!(channeliq.repos.len(), 5);
+        for (id, name) in &services {
+            let repo = channeliq
+                .repos
+                .iter()
+                .find(|r| r.org_repo_id.as_deref() == Some(*id))
+                .unwrap();
+            assert_eq!(repo.path.as_deref(), Some(parent.join(name).as_path()));
+            if *name == "notification-service" {
+                assert!(repo.git.is_some(), "unchanged repo keeps its git metadata");
+            } else if *name != "wallet-service" {
+                assert!(
+                    repo.git.is_none(),
+                    "healed repo clears stale parent git metadata"
+                );
+            }
+        }
+
+        // Legitimate monorepo entries without a strictly deeper child checkout stay intact.
+        let monorepo = projects.iter().find(|p| p.id == "proj-mono").unwrap();
+        assert_eq!(monorepo.repos.len(), 2);
+        for repo in &monorepo.repos {
+            assert_eq!(repo.path.as_deref(), Some(mono.as_path()));
+            assert!(repo.git.is_some());
+        }
+    }
+
+    #[test]
+    fn viewer_identity_to_path_resolves_allowed_children_and_blocks_personal_checkouts() {
+        let managed_root = PathBuf::from("/data/projects");
+        let org_parent = PathBuf::from("/code/swishx-backend");
+        let allowed_child = org_parent.join("analytics-service");
+        let excluded_nested_child = org_parent.join("personal-nested");
+        let excluded_outside = PathBuf::from("/code/personal/secret-service");
+
+        let mut known_identities: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        known_identities.insert(
+            org_parent.clone(),
+            vec![
+                "github.com/swishx/analytics-service".into(),
+                "github.com/swishx/personal-nested".into(),
+            ],
+        );
+        known_identities.insert(
+            allowed_child.clone(),
+            vec!["github.com/swishx/analytics-service".into()],
+        );
+        known_identities.insert(
+            excluded_nested_child.clone(),
+            vec!["github.com/swishx/personal-nested".into()],
+        );
+        known_identities.insert(
+            excluded_outside.clone(),
+            vec!["github.com/swishx/secret-service".into()],
+        );
+
+        let projects = vec![
+            ProjectInfo {
+                id: "org-parent".into(),
+                name: "swishx-backend".into(),
+                path: org_parent,
+                space: Some("space-swishx".into()),
+                ..ProjectInfo::default()
+            },
+            ProjectInfo {
+                id: "personal-nested".into(),
+                name: "personal-nested".into(),
+                path: excluded_nested_child,
+                space: Some("space-personal".into()),
+                ..ProjectInfo::default()
+            },
+            ProjectInfo {
+                id: "personal-outside".into(),
+                name: "secret-service".into(),
+                path: excluded_outside,
+                space: Some("space-personal".into()),
+                ..ProjectInfo::default()
+            },
+        ];
+
+        let lookup = build_viewer_identity_to_path(
+            &projects,
+            &known_identities,
+            &|p| p.starts_with(&managed_root),
+            &|p| p.org_project.is_none() && p.space.as_deref() != Some("space-swishx"),
+        );
+
+        assert_eq!(
+            lookup
+                .get("github.com/swishx/analytics-service")
+                .map(PathBuf::as_path),
+            Some(allowed_child.as_path()),
+            "allowed child repo must resolve to child directory, never parent container folder"
+        );
+        assert!(
+            !lookup.contains_key("github.com/swishx/personal-nested"),
+            "excluded Personal child must not leak via parent container folder"
+        );
+        assert!(
+            !lookup.contains_key("github.com/swishx/secret-service"),
+            "excluded Personal checkout outside org Space must never be auto-bound"
         );
     }
 }

@@ -251,26 +251,54 @@ impl ProjectInfo {
             roots.push(root);
         };
 
-        if let Some((primary, path)) = self.primary_local_repo() {
-            push_unique(LocalRoot {
-                id: primary.id.clone(),
-                name: primary.name.clone(),
-                path: path.to_path_buf(),
-                kind: LocalRootKind::Repo,
-            });
-        }
-        for (repo, path) in self.local_repos() {
-            push_unique(LocalRoot {
+        let folder_label = |path: &std::path::Path, fallback: &str| -> String {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| fallback.to_owned())
+        };
+        let has_project_dir =
+            !self.space_home && !self.kept_by_sikemux() && !self.path.as_os_str().is_empty();
+        let repo_root = |repo: &AttachedRepo, path: &std::path::Path| -> LocalRoot {
+            let shared_count = self
+                .local_repos()
+                .filter(|(_, other)| *other == path)
+                .count();
+            if shared_count > 1 {
+                if has_project_dir && path == self.path.as_path() {
+                    return LocalRoot {
+                        id: self.id.clone(),
+                        name: folder_label(&self.path, &self.name),
+                        path: self.path.clone(),
+                        kind: LocalRootKind::Project,
+                    };
+                }
+                return LocalRoot {
+                    id: repo.id.clone(),
+                    name: folder_label(path, &repo.name),
+                    path: path.to_path_buf(),
+                    kind: LocalRootKind::Repo,
+                };
+            }
+            LocalRoot {
                 id: repo.id.clone(),
                 name: repo.name.clone(),
                 path: path.to_path_buf(),
                 kind: LocalRootKind::Repo,
-            });
+            }
+        };
+
+        if let Some((primary, path)) = self.primary_local_repo() {
+            push_unique(repo_root(primary, path));
         }
-        if !self.space_home && !self.kept_by_sikemux() && !self.path.as_os_str().is_empty() {
+        for (repo, path) in self.local_repos() {
+            push_unique(repo_root(repo, path));
+        }
+        if has_project_dir {
             push_unique(LocalRoot {
                 id: self.id.clone(),
-                name: self.name.clone(),
+                name: folder_label(&self.path, &self.name),
                 path: self.path.clone(),
                 kind: LocalRootKind::Project,
             });
@@ -1130,5 +1158,128 @@ mod tests {
 
         let future_policy: HomePolicy = serde_json::from_str(r#""regionPinned""#).unwrap();
         assert_eq!(future_policy, HomePolicy::Unknown);
+    }
+
+    #[test]
+    fn local_roots_uses_folder_name_when_multiple_repos_share_path_or_project_dir() {
+        let parent = PathBuf::from("/Users/dev/Documents/swishx/swishx-backend");
+        let notif = parent.join("notification-service");
+        let make_repo = |id: &str, name: &str, path: PathBuf, primary: bool| AttachedRepo {
+            id: id.into(),
+            name: name.into(),
+            path: Some(path),
+            primary,
+            identity: None,
+            git: None,
+            code_host: None,
+            org_repo_id: Some(id.into()),
+            remote_url: None,
+            repo_slug: None,
+            provider: None,
+            default_branch: None,
+            suggested_local_path: None,
+            existing_project: None,
+        };
+
+        // Pre-heal stale state: multiple repos pointing at project.path must never label
+        // project.path with the first repo's name ("analytics-service").
+        let stale = ProjectInfo {
+            id: "proj-channeliq".into(),
+            name: "ChannelIQ".into(),
+            path: parent.clone(),
+            repos: vec![
+                make_repo("r-1", "analytics-service", parent.clone(), true),
+                make_repo("r-2", "auth-service", parent.clone(), false),
+                make_repo("r-3", "notification-service", notif.clone(), false),
+            ],
+            ..ProjectInfo::default()
+        };
+        let stale_roots = stale.local_roots();
+        assert_eq!(stale_roots.len(), 2);
+        assert_eq!(
+            stale_roots[0],
+            LocalRoot {
+                id: "proj-channeliq".into(),
+                name: "swishx-backend".into(),
+                path: parent.clone(),
+                kind: LocalRootKind::Project,
+            }
+        );
+        assert_eq!(
+            stale_roots[1],
+            LocalRoot {
+                id: "r-3".into(),
+                name: "notification-service".into(),
+                path: notif.clone(),
+                kind: LocalRootKind::Repo,
+            }
+        );
+
+        // Healed multi-repo parent folder: child repos keep their names, project folder uses its
+        // own folder name instead of repeating the project header name.
+        let analytics = parent.join("analytics-service");
+        let healed = ProjectInfo {
+            id: "proj-channeliq".into(),
+            name: "ChannelIQ".into(),
+            path: parent.clone(),
+            repos: vec![
+                make_repo("r-1", "analytics-service", analytics.clone(), true),
+                make_repo("r-3", "notification-service", notif.clone(), false),
+            ],
+            ..ProjectInfo::default()
+        };
+        let healed_roots = healed.local_roots();
+        assert_eq!(healed_roots.len(), 3);
+        assert_eq!(healed_roots[0].name, "analytics-service");
+        assert_eq!(healed_roots[0].kind, LocalRootKind::Repo);
+        assert_eq!(healed_roots[1].name, "notification-service");
+        assert_eq!(healed_roots[1].kind, LocalRootKind::Repo);
+        assert_eq!(
+            healed_roots[2],
+            LocalRoot {
+                id: "proj-channeliq".into(),
+                name: "swishx-backend".into(),
+                path: parent,
+                kind: LocalRootKind::Project,
+            }
+        );
+
+        // Managed monorepo with two org repos sharing one checkout directory uses directory name.
+        let mono = PathBuf::from("/code/acme-monorepo");
+        let managed = ProjectInfo {
+            id: "managed-id".into(),
+            name: "Platform".into(),
+            path: PathBuf::from("/data/projects/managed-id"),
+            repos: vec![
+                make_repo("r-api", "platform-api", mono.clone(), true),
+                make_repo("r-web", "platform-web", mono.clone(), false),
+            ],
+            ..ProjectInfo::default()
+        };
+        let managed_roots = managed.local_roots();
+        assert_eq!(managed_roots.len(), 1);
+        assert_eq!(
+            managed_roots[0],
+            LocalRoot {
+                id: "r-api".into(),
+                name: "acme-monorepo".into(),
+                path: mono,
+                kind: LocalRootKind::Repo,
+            }
+        );
+
+        // Classic single-repo project keeps repo name and LocalRootKind::Repo.
+        let single_dir = PathBuf::from("/code/marketingiq");
+        let single = ProjectInfo {
+            id: "proj-miq".into(),
+            name: "MarketingIQ".into(),
+            path: single_dir.clone(),
+            repos: vec![make_repo("r-miq", "marketingiq", single_dir.clone(), true)],
+            ..ProjectInfo::default()
+        };
+        let single_roots = single.local_roots();
+        assert_eq!(single_roots.len(), 1);
+        assert_eq!(single_roots[0].name, "marketingiq");
+        assert_eq!(single_roots[0].kind, LocalRootKind::Repo);
     }
 }

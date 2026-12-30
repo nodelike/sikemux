@@ -393,7 +393,7 @@ fn root_commit_in(path: &str, repo: &git2::Repository) -> Option<String> {
     Some(root)
 }
 
-pub const MAX_CHILD_REPOS: usize = 20;
+pub const MAX_CHILD_REPOS: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ChildRepo {
@@ -940,6 +940,56 @@ mod tests {
         assert_eq!(
             super::project_identity(&wt_pkg_str).as_deref(),
             Some("github.com/upstream-org/mono//packages/web")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn project_identities_discovers_more_than_twenty_child_repos_without_truncation() {
+        let base = std::env::temp_dir().join(format!(
+            "sikemux-child-repos-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        let mut expected_names: Vec<String> = (0..23).map(|i| format!("svc-{i:02}")).collect();
+        expected_names.push("user-service".into());
+        expected_names.push("wallet-service".into());
+
+        for name in &expected_names {
+            let child = base.join(name);
+            std::fs::create_dir_all(&child).unwrap();
+            git(&child, &["init", "-q", "-b", "main"]);
+            git(
+                &child,
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    &format!("https://github.com/swishx/{name}.git"),
+                ],
+            );
+        }
+
+        let found = super::project_identities(&base.to_string_lossy());
+        let Some(super::ProjectIdentities::Children(children)) = found else {
+            panic!("expected ProjectIdentities::Children, got {found:?}");
+        };
+        assert_eq!(children.len(), expected_names.len());
+        let found_names: Vec<&str> = children.iter().map(|c| c.name.as_str()).collect();
+        assert!(found_names.contains(&"user-service"));
+        assert!(found_names.contains(&"wallet-service"));
+        assert_eq!(
+            children
+                .iter()
+                .find(|c| c.name == "wallet-service")
+                .map(|c| (c.rel_path.as_str(), c.identity.as_str())),
+            Some(("wallet-service", "github.com/swishx/wallet-service"))
         );
 
         let _ = std::fs::remove_dir_all(&base);
