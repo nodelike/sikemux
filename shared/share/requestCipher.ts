@@ -55,19 +55,9 @@ export interface RequestCipher {
     openPreview(sealed: string): Promise<SealedRequestPreview | null>;
     sealOpening(payload: SealedRequestOpening, iv?: Uint8Array<ArrayBuffer>): Promise<string>;
     openOpening(sealed: string): Promise<SealedRequestOpening | null>;
-    sealEntry(
-        entryId: string,
-        role: RequestCipherRole,
-        payload: SealedRequestEntry,
-        iv?: Uint8Array<ArrayBuffer>,
-    ): Promise<string>;
+    sealEntry(entryId: string, role: RequestCipherRole, payload: SealedRequestEntry, iv?: Uint8Array<ArrayBuffer>): Promise<string>;
     openEntry(entryId: string, role: RequestCipherRole, sealed: string): Promise<SealedRequestEntry | null>;
-    sealUploadMeta(
-        uploadId: string,
-        role: RequestCipherRole,
-        meta: SealedRequestUploadMeta,
-        iv?: Uint8Array<ArrayBuffer>,
-    ): Promise<string>;
+    sealUploadMeta(uploadId: string, role: RequestCipherRole, meta: SealedRequestUploadMeta, iv?: Uint8Array<ArrayBuffer>): Promise<string>;
     openUploadMeta(uploadId: string, role: RequestCipherRole, sealed: string): Promise<SealedRequestUploadMeta | null>;
     sealUploadBytes(
         uploadId: string,

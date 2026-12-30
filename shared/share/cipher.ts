@@ -215,11 +215,7 @@ export async function sealBytesWithAad(
         throw new Error(`Expected a ${NONCE_BYTES}-byte IV.`);
     }
     const plainCopy = new Uint8Array(plain);
-    const sealed = await crypto.subtle.encrypt(
-        { name: "AES-GCM", iv, additionalData: textEncoder.encode(aad) },
-        key,
-        plainCopy,
-    );
+    const sealed = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: textEncoder.encode(aad) }, key, plainCopy);
     const out = new Uint8Array(NONCE_BYTES + sealed.byteLength);
     out.set(iv);
     out.set(new Uint8Array(sealed), NONCE_BYTES);
@@ -227,20 +223,12 @@ export async function sealBytesWithAad(
 }
 
 /** Decrypts `12B IV || ciphertext || 16B tag` under AES-256-GCM and AAD, returning null on any tamper or key mismatch. */
-export async function openBytesWithAad(
-    key: WebCryptoKey,
-    aad: string,
-    sealed: Uint8Array,
-): Promise<Uint8Array<ArrayBuffer> | null> {
+export async function openBytesWithAad(key: WebCryptoKey, aad: string, sealed: Uint8Array): Promise<Uint8Array<ArrayBuffer> | null> {
     if (sealed.byteLength < NONCE_BYTES + CHUNK_TAG_BYTES) return null;
     try {
         const iv = new Uint8Array(sealed.subarray(0, NONCE_BYTES));
         const body = new Uint8Array(sealed.subarray(NONCE_BYTES));
-        const plain = await crypto.subtle.decrypt(
-            { name: "AES-GCM", iv, additionalData: textEncoder.encode(aad) },
-            key,
-            body,
-        );
+        const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: textEncoder.encode(aad) }, key, body);
         return new Uint8Array(plain);
     } catch {
         return null;
@@ -248,12 +236,7 @@ export async function openBytesWithAad(
 }
 
 /** Encrypts UTF-8 text into unpadded base64url `12B IV || ciphertext || 16B tag` bound to `aad`. */
-export async function sealTextWithAad(
-    key: WebCryptoKey,
-    aad: string,
-    text: string,
-    iv?: Uint8Array<ArrayBuffer>,
-): Promise<string> {
+export async function sealTextWithAad(key: WebCryptoKey, aad: string, text: string, iv?: Uint8Array<ArrayBuffer>): Promise<string> {
     const sealed = await sealBytesWithAad(key, aad, textEncoder.encode(text), iv);
     return toBase64Url(sealed);
 }
