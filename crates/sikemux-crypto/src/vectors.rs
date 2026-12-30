@@ -1,20 +1,24 @@
-//! Fixed inputs and what they seal to, which the web client checks its own sealing against. A new
-//! file is written with SIKEMUX_WRITE_CLOUD_VECTORS=1.
+//! Cross-language golden vector parity tests shared with `server/protocol/vectors/`.
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde_json::{json, Value};
 
-use crate::aead::{hkdf_key, Key};
+use crate::aead::{hkdf_key, open_bound, Key};
 use crate::asset::{chunk_count, CHUNK_PLAIN_BYTES};
 use crate::epoch::EpochKey;
 use crate::identity::PersonalStateKek;
 use crate::keybag::*;
 use crate::object::{ObjectDek, ObjectPlace, SealsObjects};
+use crate::wrap::{open_from, public_of, unwrap_from_holder, x25519_public, x25519_secret};
 
-const FILE: &str = concat!(
+const CLOUD_STATE_FILE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/tests/vectors/cloud_state_v1.json"
+    "/../../server/protocol/vectors/cloud-state.json"
+);
+const ORG_SHARE_KEYS_FILE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../server/protocol/vectors/org-share-keys.json"
 );
 const ACCOUNT: &str = "user_2x7Kq9";
 const PLACE: RootPlace = RootPlace {
@@ -37,6 +41,11 @@ fn prf(root: &AccountRootKey) -> Value {
     let slot = PrfSlot::seal_with(root, PLACE, &credential, &output, salt, nonce).unwrap();
     let opened = slot.open(PLACE, &output).unwrap();
     assert_eq!(opened.as_bytes(), root.as_bytes());
+    let wrong_place = RootPlace {
+        account: "user_other",
+        generation: 1,
+    };
+    assert!(slot.open(wrong_place, &output).is_none());
     let context = format!("sikemux-cloud-ark-prf|v1|{ACCOUNT}|1|{credential}");
     json!({
         "description": "key = HKDF-SHA256(ikm prfOutput, salt, info context). wrapped = nonce | AES-256-GCM(key, nonce, aad context, rootKey) | tag.",
@@ -54,6 +63,7 @@ fn passphrase(root: &AccountRootKey, typed: &str) -> Value {
     let slot = PassphraseSlot::seal_with(root, PLACE, "passphrase-1", typed, salt, nonce).unwrap();
     let opened = slot.open(PLACE, typed).unwrap();
     assert_eq!(opened.as_bytes(), root.as_bytes());
+    assert!(slot.open(PLACE, "wrong passphrase").is_none());
     json!({
         "description": "key = Argon2id v1.3(NFC(passphrase) in UTF-8, salt), 32 bytes. wrapped = nonce | AES-256-GCM(key, nonce, aad context, rootKey) | tag.",
         "memoryKib": ARGON2_MEMORY_KIB,
@@ -78,6 +88,15 @@ fn object_wrap(kek: &impl SealsObjects, scope_id: &str, epoch: u32, nonce_from: 
     let wrapped = dek.wrap_with(kek, place, nonce).unwrap();
     let opened = ObjectDek::unwrap(kek, place, &wrapped).unwrap();
     assert_eq!(opened.as_bytes(), dek.as_bytes());
+    assert!(ObjectDek::unwrap(
+        kek,
+        ObjectPlace {
+            epoch: epoch + 1,
+            ..place
+        },
+        &wrapped
+    )
+    .is_none());
     json!({
         "description": "wrapped = nonce | AES-256-GCM(kek, nonce, aad context, dek) | tag.",
         "kek": text(kek.key()),
@@ -105,6 +124,7 @@ fn blob() -> Value {
             let sealed = seal.encrypt_chunk(index, index == last, chunk).unwrap();
             let opened = seal.decrypt_chunk(index, index == last, &sealed).unwrap();
             assert_eq!(opened, chunk);
+            assert!(seal.decrypt_chunk(index, index != last, &sealed).is_none());
             text(sealed)
         })
         .collect();
@@ -126,21 +146,161 @@ fn blob() -> Value {
 #[test]
 fn cloud_state_seals_to_the_shared_vectors() {
     let root = AccountRootKey::from_bytes(bytes(0));
-    let vectors = json!({
-        "description": "Cloud state v1, sealed from fixed inputs by crates/sikemux-crypto. Byte strings are unpadded base64url; contexts are UTF-8.",
-        "account": ACCOUNT,
-        "generation": PLACE.generation,
-        "rootKey": text(root.as_bytes()),
-        "prfSlot": prf(&root),
-        "passphraseSlot": passphrase(&root, "correct horse battery staple"),
-        "passphraseSlotDecomposed": passphrase(&root, "cafe\u{301} au lait"),
-        "objectDek": object_wrap(&EpochKey::from_bytes(bytes(0xa0)), "org_acme", 3, 0xd0),
-        "personalObjectDek": object_wrap(&PersonalStateKek::from_bytes(bytes(0xb0)), ACCOUNT, 1, 0xd8),
-        "assetSeal": blob(),
-    });
-    let written = serde_json::to_string_pretty(&vectors).unwrap() + "\n";
-    if std::env::var_os("SIKEMUX_WRITE_CLOUD_VECTORS").is_some() {
-        std::fs::write(FILE, &written).unwrap();
+    let disk: Value = serde_json::from_str(
+        &std::fs::read_to_string(CLOUD_STATE_FILE).expect("read shared cloud-state.json"),
+    )
+    .expect("parse shared cloud-state.json");
+
+    assert_eq!(disk["account"], json!(ACCOUNT));
+    assert_eq!(disk["generation"], json!(PLACE.generation));
+    assert_eq!(disk["rootKey"], json!(text(root.as_bytes())));
+    assert_eq!(disk["prfSlot"], prf(&root));
+    assert_eq!(
+        disk["passphraseSlot"],
+        passphrase(&root, "correct horse battery staple")
+    );
+    assert_eq!(
+        disk["passphraseSlotDecomposed"],
+        passphrase(&root, "cafe\u{301} au lait")
+    );
+    assert_eq!(
+        disk["objectDek"],
+        object_wrap(&EpochKey::from_bytes(bytes(0xa0)), "org_acme", 3, 0xd0)
+    );
+    assert_eq!(
+        disk["personalObjectDek"],
+        object_wrap(&PersonalStateKek::from_bytes(bytes(0xb0)), ACCOUNT, 1, 0xd8)
+    );
+
+    let expected_blob = blob();
+    for field in [
+        "dek",
+        "scopeId",
+        "objectId",
+        "blobId",
+        "share",
+        "assetId",
+        "defaultChunkSize",
+        "chunkSize",
+        "plain",
+        "chunks",
+    ] {
+        assert_eq!(
+            disk["assetSeal"][field], expected_blob[field],
+            "assetSeal.{field} drifted"
+        );
     }
-    assert_eq!(std::fs::read_to_string(FILE).unwrap(), written);
+}
+
+#[test]
+fn org_share_keys_x25519_wrap_and_aead_match_shared_vectors() {
+    let decode32 = |s: &str| -> Key {
+        hex::decode(s)
+            .expect("valid hex")
+            .try_into()
+            .expect("32 bytes")
+    };
+    let disk: Value = serde_json::from_str(
+        &std::fs::read_to_string(ORG_SHARE_KEYS_FILE).expect("read shared org-share-keys.json"),
+    )
+    .expect("parse shared org-share-keys.json");
+
+    let sender_seed = decode32(
+        disk["hosts"]["sender"]["testFixtureEd25519SeedHex"]
+            .as_str()
+            .unwrap(),
+    );
+    let recipient_seed = decode32(
+        disk["hosts"]["recipient"]["testFixtureEd25519SeedHex"]
+            .as_str()
+            .unwrap(),
+    );
+    let untrusted_seed = decode32(
+        disk["hosts"]["untrusted"]["testFixtureEd25519SeedHex"]
+            .as_str()
+            .unwrap(),
+    );
+
+    let sender_ed_pub = disk["hosts"]["sender"]["ed25519PublicKeyHex"]
+        .as_str()
+        .unwrap();
+    let recipient_ed_pub = disk["hosts"]["recipient"]["ed25519PublicKeyHex"]
+        .as_str()
+        .unwrap();
+    let untrusted_ed_pub = disk["hosts"]["untrusted"]["ed25519PublicKeyHex"]
+        .as_str()
+        .unwrap();
+
+    let sender_x_secret = x25519_secret(&sender_seed);
+    let recipient_x_secret = x25519_secret(&recipient_seed);
+    let untrusted_x_secret = x25519_secret(&untrusted_seed);
+
+    assert_eq!(
+        hex::encode(public_of(&sender_x_secret).as_bytes()),
+        disk["hosts"]["sender"]["x25519PublicKeyHex"]
+            .as_str()
+            .unwrap()
+    );
+    assert_eq!(
+        hex::encode(x25519_public(sender_ed_pub).unwrap().as_bytes()),
+        disk["hosts"]["sender"]["x25519PublicKeyHex"]
+            .as_str()
+            .unwrap()
+    );
+    assert_eq!(
+        hex::encode(x25519_public(recipient_ed_pub).unwrap().as_bytes()),
+        disk["hosts"]["recipient"]["x25519PublicKeyHex"]
+            .as_str()
+            .unwrap()
+    );
+
+    // 1. Org vault key wrap (wrap_from / unwrap_from_holder)
+    let wrap = &disk["orgVaultKeyWrap"];
+    let wrapped = wrap["wrappedBase64Url"].as_str().unwrap();
+    let context = wrap["contextV2"].as_str().unwrap();
+    let expected_vault_key = decode32(wrap["vaultKeyHex"].as_str().unwrap());
+
+    let unwrapped = unwrap_from_holder(wrapped, &recipient_x_secret, context, [sender_ed_pub])
+        .expect("unwrap org vault key from trusted sender");
+    assert_eq!(unwrapped, expected_vault_key);
+
+    // Negative: untrusted holder list, wrong recipient, wrong context, tampered payload.
+    assert!(
+        unwrap_from_holder(wrapped, &recipient_x_secret, context, [untrusted_ed_pub]).is_none()
+    );
+    assert!(unwrap_from_holder(wrapped, &untrusted_x_secret, context, [sender_ed_pub]).is_none());
+    assert!(unwrap_from_holder(
+        wrapped,
+        &recipient_x_secret,
+        &format!("{context}|tampered"),
+        [sender_ed_pub]
+    )
+    .is_none());
+
+    // 2. Org vault entry AEAD (open_bound)
+    let entry = &disk["orgVaultEntry"];
+    let entry_sealed = entry["sealedBase64Url"].as_str().unwrap();
+    let entry_aad = entry["aad"].as_str().unwrap();
+    let entry_plain = entry["plaintextUtf8"].as_str().unwrap();
+    let opened_entry =
+        open_bound(&expected_vault_key, entry_aad, entry_sealed).expect("open org vault entry");
+    assert_eq!(String::from_utf8(opened_entry).unwrap(), entry_plain);
+    assert!(open_bound(
+        &expected_vault_key,
+        &format!("{entry_aad}|wrong"),
+        entry_sealed
+    )
+    .is_none());
+
+    // 3. Dead-drop E2EE ciphertext (open_from)
+    let dd = &disk["deadDropEnvelope"];
+    let dd_ctx = dd["context"].as_str().unwrap();
+    let dd_ct = dd["envelope"]["ciphertext"].as_str().unwrap();
+    let dd_plain = dd["plaintextJson"].as_str().unwrap();
+    let (opened_dd, actual_sender) =
+        open_from(dd_ct, &recipient_x_secret, dd_ctx).expect("open dead-drop ciphertext");
+    assert_eq!(String::from_utf8(opened_dd).unwrap(), dd_plain);
+    assert_eq!(actual_sender, x25519_public(sender_ed_pub).unwrap());
+    assert!(open_from(dd_ct, &untrusted_x_secret, dd_ctx).is_none());
+    assert!(open_from(dd_ct, &recipient_x_secret, &format!("{dd_ctx}|bad")).is_none());
 }

@@ -2780,4 +2780,56 @@ mod tests {
         assert_eq!(without.orgs["org"].key, None);
         sikemux_keychain::delete(&service, ITEM).unwrap();
     }
+
+    #[test]
+    fn shared_golden_vector_org_vault_ids_and_contexts() {
+        let raw = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../server/protocol/vectors/org-share-keys.json"
+        ));
+        let vec: serde_json::Value =
+            serde_json::from_str(raw).expect("parse shared org-share-keys.json");
+
+        for case in vec["projectShareKeys"].as_array().unwrap() {
+            let share_key = case["shareKey"].as_str().unwrap();
+            assert_eq!(
+                project_entry_id("project-memory", share_key),
+                case["memoryEntryId"].as_str().unwrap()
+            );
+            assert_eq!(
+                waiting_entry_id("project-memory-waiting", share_key, "mem_alice_01"),
+                case["waitingEntryId"].as_str().unwrap()
+            );
+        }
+
+        let wrap = &vec["orgVaultKeyWrap"];
+        assert_eq!(
+            wrap_context(
+                wrap["orgId"].as_str().unwrap(),
+                wrap["generation"].as_i64().unwrap(),
+                wrap["holderHostKey"].as_str().unwrap(),
+            ),
+            wrap["contextV2"].as_str().unwrap()
+        );
+        assert_eq!(
+            wrap_context_v3(
+                wrap["orgId"].as_str().unwrap(),
+                wrap["generation"].as_i64().unwrap(),
+                wrap["holderHostKey"].as_str().unwrap(),
+            ),
+            wrap["contextV3"].as_str().unwrap()
+        );
+
+        let entry = &vec["orgVaultEntry"];
+        assert_eq!(
+            entry_context(
+                entry["orgId"].as_str().unwrap(),
+                entry["entryId"].as_str().unwrap(),
+                entry["kind"].as_str().unwrap(),
+                entry["generation"].as_i64().unwrap(),
+                entry["revision"].as_i64().unwrap(),
+            ),
+            entry["aad"].as_str().unwrap()
+        );
+    }
 }

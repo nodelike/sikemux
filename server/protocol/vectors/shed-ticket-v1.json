@@ -1,0 +1,201 @@
+{
+  "description": "Canonical ShedAccessTicket v1 and Shed PoP/request signing vectors shared across MIT TS, EE TS, crates/sikemux-accounts, and EE crates/sikemux-ee-org.",
+  "testFixtureOnly": true,
+  "fixtureKeyNote": "Deterministic test-only Ed25519 fixture seeds; never used in any production environment.",
+  "issuerKey": {
+    "testFixtureSeedHex": "5152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f70",
+    "publicKeyHex": "14c70c7e0c4c7712756ebbdfd33317be8fdf76358824e636098912ced81c1fb1",
+    "publicKeyBase64Url": "FMcMfgxMdxJ1brvf0zMXvo_fdjWIJOY2CYkSztgcH7E"
+  },
+  "validTicket": {
+    "ticket": {
+      "orgId": "org_acme_golden",
+      "shedId": "shed_01JABCDEF0123456789",
+      "memberId": "usr_alice_01",
+      "memberDisplayName": "Alice Chen",
+      "role": "admin",
+      "allowedSpaces": ["space_core", "space_ops"],
+      "scopes": ["read", "run", "a2a"],
+      "clientPublicKey": "882d0ea3b2864e7a587f3e698cea4459998312e655e05fa5e8b5119d8baac8cd",
+      "revocationEpoch": 4,
+      "issuedAt": 1760000000,
+      "expiresAt": 1760003600,
+      "sig": "LhQ9vSeae-8iFo22GBoTgeLQOGjuqko392g6x2PEdxDh2s_2QZWrMIV5Oiu4GiO0LNqXLl24wUZu62lbjczqBw"
+    },
+    "canonicalPayload": "sikemux-shed-ticket|v1|{\"allowedSpaces\":[\"space_core\",\"space_ops\"],\"clientPublicKey\":\"882d0ea3b2864e7a587f3e698cea4459998312e655e05fa5e8b5119d8baac8cd\",\"expiresAt\":1760003600,\"issuedAt\":1760000000,\"memberDisplayName\":\"Alice Chen\",\"memberId\":\"usr_alice_01\",\"orgId\":\"org_acme_golden\",\"revocationEpoch\":4,\"role\":\"admin\",\"scopes\":[\"read\",\"run\",\"a2a\"],\"shedId\":\"shed_01JABCDEF0123456789\"}",
+    "canonicalPayloadHex": "73696b656d75782d736865642d7469636b65747c76317c7b22616c6c6f776564537061636573223a5b2273706163655f636f7265222c2273706163655f6f7073225d2c22636c69656e745075626c69634b6579223a2238383264306561336232383634653761353837663365363938636561343435393939383331326536353565303566613565386235313139643862616163386364222c22657870697265734174223a313736303030333630302c226973737565644174223a313736303030303030302c226d656d626572446973706c61794e616d65223a22416c696365204368656e222c226d656d6265724964223a227573725f616c6963655f3031222c226f72674964223a226f72675f61636d655f676f6c64656e222c227265766f636174696f6e45706f6368223a342c22726f6c65223a2261646d696e222c2273636f706573223a5b2272656164222c2272756e222c22613261225d2c22736865644964223a22736865645f30314a41424344454630313233343536373839227d",
+    "expected": {
+      "orgId": "org_acme_golden",
+      "shedId": "shed_01JABCDEF0123456789",
+      "minRevocationEpoch": 4,
+      "nowSecs": 1760001000
+    }
+  },
+  "enrollPop": {
+    "testFixtureSeedHex": "65666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f8081828384",
+    "publicKeyHex": "da29e95b02e00ffa15645775fb1d2ba222a1943395eea06b94e2c057b7be69d0",
+    "publicKeyBase64Url": "2inpWwLgD_oVZFd1-x0roiKhlDOV7qBrlOLAV7e-adA",
+    "orgId": "org_acme_golden",
+    "tokenHashHex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "timestampSecs": 1760000120,
+    "canonicalMessage": "enroll|org_acme_golden|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|1760000120|2inpWwLgD_oVZFd1-x0roiKhlDOV7qBrlOLAV7e-adA",
+    "signatureBase64Url": "HSZcGjmSB1wkPlQIS6dJa44lkJfqPM_a0rRhexAIpoqGC_xQAKCFUpNXmCs0Oz516satSgF0F29JYaHL3zcmCQ"
+  },
+  "requestSignature": {
+    "testFixtureSeedHex": "65666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f8081828384",
+    "publicKeyHex": "da29e95b02e00ffa15645775fb1d2ba222a1943395eea06b94e2c057b7be69d0",
+    "publicKeyBase64Url": "2inpWwLgD_oVZFd1-x0roiKhlDOV7qBrlOLAV7e-adA",
+    "method": "post",
+    "path": "/ee/v1/sheds/shed_01JABCDEF0123456789/heartbeat",
+    "timestampSecs": 1760000150,
+    "bodySha256Hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "canonicalMessage": "POST|/ee/v1/sheds/shed_01JABCDEF0123456789/heartbeat|1760000150|e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "signatureBase64Url": "jC7qqhGaF9tbRuVAVyx66xIbBdXVCgRelBx6fMSNZq4EtYsUDdHeFQi-nSZpJhySUkm8P-DvX0CcN_0MO8biCg"
+  },
+  "negativeCases": [
+    {
+      "name": "tampered_role",
+      "ticket": {
+        "orgId": "org_acme_golden",
+        "shedId": "shed_01JABCDEF0123456789",
+        "memberId": "usr_alice_01",
+        "memberDisplayName": "Alice Chen",
+        "role": "owner",
+        "allowedSpaces": ["space_core", "space_ops"],
+        "scopes": ["read", "run", "a2a"],
+        "clientPublicKey": "882d0ea3b2864e7a587f3e698cea4459998312e655e05fa5e8b5119d8baac8cd",
+        "revocationEpoch": 4,
+        "issuedAt": 1760000000,
+        "expiresAt": 1760003600,
+        "sig": "LhQ9vSeae-8iFo22GBoTgeLQOGjuqko392g6x2PEdxDh2s_2QZWrMIV5Oiu4GiO0LNqXLl24wUZu62lbjczqBw"
+      },
+      "expected": {
+        "orgId": "org_acme_golden",
+        "shedId": "shed_01JABCDEF0123456789",
+        "minRevocationEpoch": 4,
+        "nowSecs": 1760001000
+      },
+      "expectedCode": "invalid_crypto"
+    },
+    {
+      "name": "tampered_allowed_spaces",
+      "ticket": {
+        "orgId": "org_acme_golden",
+        "shedId": "shed_01JABCDEF0123456789",
+        "memberId": "usr_alice_01",
+        "memberDisplayName": "Alice Chen",
+        "role": "admin",
+        "allowedSpaces": ["space_core", "space_secret"],
+        "scopes": ["read", "run", "a2a"],
+        "clientPublicKey": "882d0ea3b2864e7a587f3e698cea4459998312e655e05fa5e8b5119d8baac8cd",
+        "revocationEpoch": 4,
+        "issuedAt": 1760000000,
+        "expiresAt": 1760003600,
+        "sig": "LhQ9vSeae-8iFo22GBoTgeLQOGjuqko392g6x2PEdxDh2s_2QZWrMIV5Oiu4GiO0LNqXLl24wUZu62lbjczqBw"
+      },
+      "expected": {
+        "orgId": "org_acme_golden",
+        "shedId": "shed_01JABCDEF0123456789",
+        "minRevocationEpoch": 4,
+        "nowSecs": 1760001000
+      },
+      "expectedCode": "invalid_crypto"
+    },
+    {
+      "name": "cross_org_mismatch",
+      "ticket": {
+        "orgId": "org_acme_golden",
+        "shedId": "shed_01JABCDEF0123456789",
+        "memberId": "usr_alice_01",
+        "memberDisplayName": "Alice Chen",
+        "role": "admin",
+        "allowedSpaces": ["space_core", "space_ops"],
+        "scopes": ["read", "run", "a2a"],
+        "clientPublicKey": "882d0ea3b2864e7a587f3e698cea4459998312e655e05fa5e8b5119d8baac8cd",
+        "revocationEpoch": 4,
+        "issuedAt": 1760000000,
+        "expiresAt": 1760003600,
+        "sig": "LhQ9vSeae-8iFo22GBoTgeLQOGjuqko392g6x2PEdxDh2s_2QZWrMIV5Oiu4GiO0LNqXLl24wUZu62lbjczqBw"
+      },
+      "expected": {
+        "orgId": "org_other",
+        "shedId": "shed_01JABCDEF0123456789",
+        "minRevocationEpoch": 4,
+        "nowSecs": 1760001000
+      },
+      "expectedCode": "cross_org_forbidden"
+    },
+    {
+      "name": "shed_mismatch",
+      "ticket": {
+        "orgId": "org_acme_golden",
+        "shedId": "shed_01JABCDEF0123456789",
+        "memberId": "usr_alice_01",
+        "memberDisplayName": "Alice Chen",
+        "role": "admin",
+        "allowedSpaces": ["space_core", "space_ops"],
+        "scopes": ["read", "run", "a2a"],
+        "clientPublicKey": "882d0ea3b2864e7a587f3e698cea4459998312e655e05fa5e8b5119d8baac8cd",
+        "revocationEpoch": 4,
+        "issuedAt": 1760000000,
+        "expiresAt": 1760003600,
+        "sig": "LhQ9vSeae-8iFo22GBoTgeLQOGjuqko392g6x2PEdxDh2s_2QZWrMIV5Oiu4GiO0LNqXLl24wUZu62lbjczqBw"
+      },
+      "expected": {
+        "orgId": "org_acme_golden",
+        "shedId": "shed_other",
+        "minRevocationEpoch": 4,
+        "nowSecs": 1760001000
+      },
+      "expectedCode": "shed_mismatch"
+    },
+    {
+      "name": "revoked_epoch",
+      "ticket": {
+        "orgId": "org_acme_golden",
+        "shedId": "shed_01JABCDEF0123456789",
+        "memberId": "usr_alice_01",
+        "memberDisplayName": "Alice Chen",
+        "role": "admin",
+        "allowedSpaces": ["space_core", "space_ops"],
+        "scopes": ["read", "run", "a2a"],
+        "clientPublicKey": "882d0ea3b2864e7a587f3e698cea4459998312e655e05fa5e8b5119d8baac8cd",
+        "revocationEpoch": 4,
+        "issuedAt": 1760000000,
+        "expiresAt": 1760003600,
+        "sig": "LhQ9vSeae-8iFo22GBoTgeLQOGjuqko392g6x2PEdxDh2s_2QZWrMIV5Oiu4GiO0LNqXLl24wUZu62lbjczqBw"
+      },
+      "expected": {
+        "orgId": "org_acme_golden",
+        "shedId": "shed_01JABCDEF0123456789",
+        "minRevocationEpoch": 5,
+        "nowSecs": 1760001000
+      },
+      "expectedCode": "ticket_revoked"
+    },
+    {
+      "name": "expired_at_boundary",
+      "ticket": {
+        "orgId": "org_acme_golden",
+        "shedId": "shed_01JABCDEF0123456789",
+        "memberId": "usr_alice_01",
+        "memberDisplayName": "Alice Chen",
+        "role": "admin",
+        "allowedSpaces": ["space_core", "space_ops"],
+        "scopes": ["read", "run", "a2a"],
+        "clientPublicKey": "882d0ea3b2864e7a587f3e698cea4459998312e655e05fa5e8b5119d8baac8cd",
+        "revocationEpoch": 4,
+        "issuedAt": 1760000000,
+        "expiresAt": 1760003600,
+        "sig": "LhQ9vSeae-8iFo22GBoTgeLQOGjuqko392g6x2PEdxDh2s_2QZWrMIV5Oiu4GiO0LNqXLl24wUZu62lbjczqBw"
+      },
+      "expected": {
+        "orgId": "org_acme_golden",
+        "shedId": "shed_01JABCDEF0123456789",
+        "minRevocationEpoch": 4,
+        "nowSecs": 1760003600
+      },
+      "expectedCode": "ticket_expired"
+    }
+  ]
+}

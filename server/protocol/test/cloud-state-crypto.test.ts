@@ -4,58 +4,89 @@ import { describe, expect, it } from "vitest";
 
 import {
   arkFingerprintHex,
+  assetSealAssetId,
   assetSealChunkCount,
   assetSealCipherSize,
+  assetSealShareName,
   base64UrlToBytes,
   bytesToBase64Url,
-  bytesToHex,
   CLOUD_STATE_CHUNK_PLAIN_BYTES,
+  CLOUD_STATE_PRF_INPUT,
   computeContentHmac,
   createAssetSealCipher,
   derivePrfSlotKek,
-  hexToBytes,
-  objectDekAadString,
-  prfSlotAadString,
+  objectDekContextString,
+  openChunkedEnvelope,
+  parseChunkedEnvelopeHeader,
+  prfSlotContextString,
+  sealChunkedEnvelope,
   unwrapArkWithPrfSlot,
   unwrapObjectDek,
+  verifyContentHmac,
   wrapArkWithPrfSlot,
   wrapObjectDek,
 } from "../src/cloud-state-crypto.ts";
 
 interface CloudStateVector {
-  version: number;
+  account: string;
+  generation: number;
+  rootKey: string;
+  arkFingerprintHex: string;
   prfSlot: {
-    userId: string;
-    slotId: string;
-    slotType: "prf";
-    arkHex: string;
-    arkFingerprint: string;
-    prfOutputHex: string;
-    saltHex: string;
-    nonceHex: string;
-    aad: string;
-    expectedKekHex: string;
-    expectedWrappedArk: string;
+    prfInput: string;
+    prfOutput: string;
+    context: string;
+    key: string;
+    nonce: string;
+    slot: {
+      kind: "prf";
+      credentialId: string;
+      salt: string;
+      wrapped: string;
+    };
   };
-  objectDekEnvelope: {
+  objectDek: {
+    kek: string;
+    dek: string;
     objectId: string;
     scopeId: string;
     epoch: number;
-    scopeEpochKeyHex: string;
-    objectDekHex: string;
-    nonceHex: string;
-    aad: string;
-    expectedWrappedDek: string;
+    context: string;
+    nonce: string;
+    wrapped: string;
+  };
+  personalObjectDek: {
+    kek: string;
+    dek: string;
+    objectId: string;
+    scopeId: string;
+    epoch: number;
+    context: string;
+    nonce: string;
+    wrapped: string;
   };
   assetSeal: {
-    objectId: string;
+    dek: string;
     scopeId: string;
-    epoch: number;
-    chunkPlainBytes: number;
-    objectDekHex: string;
-    plaintextUtf8: string;
-    expectedCiphertextBase64Url: string;
-    expectedContentHmac: string;
+    objectId: string;
+    blobId: string;
+    share: string;
+    assetId: string;
+    defaultChunkSize: number;
+    chunkSize: number;
+    plain: string;
+    chunks: string[];
+    rawCiphertextContentHmacHex: string;
+  };
+  chunkedEnvelope: {
+    dek: string;
+    scopeId: string;
+    objectId: string;
+    blobId: string;
+    chunkSize: number;
+    plain: string;
+    envelope: string;
+    contentHmacHex: string;
   };
 }
 
@@ -66,139 +97,136 @@ const vector: CloudStateVector = JSON.parse(
   ),
 );
 
-describe("cloud-state WebCrypto helpers", () => {
-  it("matches the deterministic PrfSlot HKDF-SHA256 + AES-256-GCM vector", async () => {
+describe("cloud-state WebCrypto parity with crates/sikemux-crypto", () => {
+  it("matches the shared PrfSlot HKDF-SHA256 + AES-256-GCM vector and ARK fingerprint", async () => {
     const v = vector.prfSlot;
     expect(
-      prfSlotAadString({
-        userId: v.userId,
-        slotId: v.slotId,
-        slotType: v.slotType,
-      }),
-    ).toBe(v.aad);
+      bytesToBase64Url(new TextEncoder().encode(CLOUD_STATE_PRF_INPUT)),
+    ).toBe(v.prfInput);
+
+    const ctx = {
+      account: vector.account,
+      generation: vector.generation,
+      credentialId: v.slot.credentialId,
+    };
+    expect(prfSlotContextString(ctx)).toBe(v.context);
 
     const kek = await derivePrfSlotKek(
-      hexToBytes(v.prfOutputHex),
-      hexToBytes(v.saltHex),
-      { userId: v.userId, slotId: v.slotId },
+      base64UrlToBytes(v.prfOutput),
+      base64UrlToBytes(v.slot.salt),
+      ctx,
     );
-    expect(bytesToHex(kek)).toBe(v.expectedKekHex);
+    expect(bytesToBase64Url(kek)).toBe(v.key);
 
-    const ark = hexToBytes(v.arkHex);
-    expect(await arkFingerprintHex(ark)).toBe(v.arkFingerprint);
+    const ark = base64UrlToBytes(vector.rootKey);
+    expect(await arkFingerprintHex(ark)).toBe(vector.arkFingerprintHex);
 
     const wrapped = await wrapArkWithPrfSlot(
       ark,
       kek,
-      { userId: v.userId, slotId: v.slotId, slotType: v.slotType },
-      hexToBytes(v.nonceHex),
+      ctx,
+      base64UrlToBytes(v.nonce),
     );
-    expect(wrapped).toBe(v.expectedWrappedArk);
+    expect(wrapped).toBe(v.slot.wrapped);
 
-    const unwrapped = await unwrapArkWithPrfSlot(v.expectedWrappedArk, kek, {
-      userId: v.userId,
-      slotId: v.slotId,
-      slotType: v.slotType,
-    });
-    expect(bytesToHex(unwrapped)).toBe(v.arkHex);
+    const unwrapped = await unwrapArkWithPrfSlot(v.slot.wrapped, kek, ctx);
+    expect(bytesToBase64Url(unwrapped)).toBe(vector.rootKey);
 
-    // Binding checks: wrong userId, wrong slotId, or wrong slotType must fail GCM auth.
+    // Binding checks: wrong account, wrong generation, or wrong credentialId must fail GCM auth.
     await expect(
-      unwrapArkWithPrfSlot(v.expectedWrappedArk, kek, {
-        userId: "user_other",
-        slotId: v.slotId,
-        slotType: v.slotType,
+      unwrapArkWithPrfSlot(v.slot.wrapped, kek, {
+        ...ctx,
+        account: "user_other",
       }),
     ).rejects.toThrow();
     await expect(
-      unwrapArkWithPrfSlot(v.expectedWrappedArk, kek, {
-        userId: v.userId,
-        slotId: v.slotId,
-        slotType: "device",
+      unwrapArkWithPrfSlot(v.slot.wrapped, kek, {
+        ...ctx,
+        generation: ctx.generation + 1,
+      }),
+    ).rejects.toThrow();
+    await expect(
+      unwrapArkWithPrfSlot(v.slot.wrapped, kek, {
+        ...ctx,
+        credentialId: "other_cred",
       }),
     ).rejects.toThrow();
   });
 
-  it("matches the deterministic ObjectDEK envelope vector and binds AAD to objectId/scopeId/epoch", async () => {
-    const v = vector.objectDekEnvelope;
-    expect(
-      objectDekAadString({
+  it("matches the shared ObjectDEK vectors (org + personal) and binds AAD", async () => {
+    for (const v of [vector.objectDek, vector.personalObjectDek]) {
+      const ctx = {
         objectId: v.objectId,
         scopeId: v.scopeId,
         epoch: v.epoch,
-      }),
-    ).toBe(v.aad);
+      };
+      expect(objectDekContextString(ctx)).toBe(v.context);
 
-    const scopeEpochKey = hexToBytes(v.scopeEpochKeyHex);
-    const objectDek = hexToBytes(v.objectDekHex);
-    const wrapped = await wrapObjectDek(
-      objectDek,
-      scopeEpochKey,
-      { objectId: v.objectId, scopeId: v.scopeId, epoch: v.epoch },
-      hexToBytes(v.nonceHex),
-    );
-    expect(wrapped).toBe(v.expectedWrappedDek);
+      const kek = base64UrlToBytes(v.kek);
+      const dek = base64UrlToBytes(v.dek);
+      const wrapped = await wrapObjectDek(
+        dek,
+        kek,
+        ctx,
+        base64UrlToBytes(v.nonce),
+      );
+      expect(wrapped).toBe(v.wrapped);
 
-    const unwrapped = await unwrapObjectDek(
-      v.expectedWrappedDek,
-      scopeEpochKey,
-      {
-        objectId: v.objectId,
-        scopeId: v.scopeId,
-        epoch: v.epoch,
-      },
-    );
-    expect(bytesToHex(unwrapped)).toBe(v.objectDekHex);
+      const unwrapped = await unwrapObjectDek(v.wrapped, kek, ctx);
+      expect(bytesToBase64Url(unwrapped)).toBe(v.dek);
 
-    // Swapping objectId, scopeId, or epoch must be cryptographically rejected.
-    await expect(
-      unwrapObjectDek(v.expectedWrappedDek, scopeEpochKey, {
-        objectId: "00000000-0000-4000-8000-000000000000",
-        scopeId: v.scopeId,
-        epoch: v.epoch,
-      }),
-    ).rejects.toThrow();
-    await expect(
-      unwrapObjectDek(v.expectedWrappedDek, scopeEpochKey, {
-        objectId: v.objectId,
-        scopeId: "org:other",
-        epoch: v.epoch,
-      }),
-    ).rejects.toThrow();
-    await expect(
-      unwrapObjectDek(v.expectedWrappedDek, scopeEpochKey, {
-        objectId: v.objectId,
-        scopeId: v.scopeId,
-        epoch: v.epoch + 1,
-      }),
-    ).rejects.toThrow();
+      await expect(
+        unwrapObjectDek(v.wrapped, kek, { ...ctx, objectId: "obj_other" }),
+      ).rejects.toThrow();
+      await expect(
+        unwrapObjectDek(v.wrapped, kek, { ...ctx, scopeId: "org_other" }),
+      ).rejects.toThrow();
+      await expect(
+        unwrapObjectDek(v.wrapped, kek, { ...ctx, epoch: ctx.epoch + 1 }),
+      ).rejects.toThrow();
+    }
   });
 
-  it("matches the deterministic AssetSeal vector and rejects truncation, reorder, and tampering", async () => {
+  it("matches the shared AssetSeal v2 chunks and rejects truncation and tampering", async () => {
     const v = vector.assetSeal;
-    const objectDek = hexToBytes(v.objectDekHex);
+    expect(assetSealShareName(v.scopeId)).toBe(v.share);
+    expect(assetSealAssetId(v.objectId, v.blobId)).toBe(v.assetId);
+    expect(CLOUD_STATE_CHUNK_PLAIN_BYTES).toBe(v.defaultChunkSize);
+
+    const dek = base64UrlToBytes(v.dek);
+    const plain = base64UrlToBytes(v.plain);
     const cipher = await createAssetSealCipher({
-      objectDek,
-      objectId: v.objectId,
+      objectDek: dek,
       scopeId: v.scopeId,
-      epoch: v.epoch,
-      chunkPlainBytes: v.chunkPlainBytes,
+      objectId: v.objectId,
+      blobId: v.blobId,
+      chunkPlainBytes: v.chunkSize,
     });
-    const plain = new TextEncoder().encode(v.plaintextUtf8);
+
     const sealed = await cipher.sealBytes(plain);
-
-    expect(bytesToBase64Url(sealed)).toBe(v.expectedCiphertextBase64Url);
-    expect(await computeContentHmac(objectDek, sealed)).toBe(
-      v.expectedContentHmac,
+    const expectedChunks = v.chunks.map((c) => base64UrlToBytes(c));
+    const expectedRaw = new Uint8Array(
+      expectedChunks.reduce((sum, c) => sum + c.byteLength, 0),
     );
+    let offset = 0;
+    for (const chunk of expectedChunks) {
+      expectedRaw.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
 
-    const opened = await cipher.openBytes(
-      base64UrlToBytes(v.expectedCiphertextBase64Url),
+    expect(bytesToBase64Url(sealed)).toBe(bytesToBase64Url(expectedRaw));
+    expect(await computeContentHmac(dek, sealed)).toBe(
+      v.rawCiphertextContentHmacHex,
     );
-    expect(new TextDecoder().decode(opened)).toBe(v.plaintextUtf8);
+    expect(
+      await verifyContentHmac(dek, sealed, v.rawCiphertextContentHmacHex),
+    ).toBe(true);
 
-    // Truncating the final chunk fails because chunk 0 has isFinal=0 in its AAD.
-    const truncated = sealed.subarray(0, v.chunkPlainBytes + 16);
+    const opened = await cipher.openBytes(expectedRaw);
+    expect(bytesToBase64Url(opened)).toBe(v.plain);
+
+    // Truncating final chunks fails because non-final chunk AAD has isFinal=0.
+    const truncated = sealed.subarray(0, v.chunkSize + 16);
     await expect(cipher.openBytes(truncated)).rejects.toThrow();
 
     // Flipping any byte fails GCM authentication.
@@ -208,13 +236,75 @@ describe("cloud-state WebCrypto helpers", () => {
     await expect(cipher.openBytes(tampered)).rejects.toThrow();
   });
 
+  it("matches the shared SKCS v1 chunked envelope + content HMAC vector", async () => {
+    const v = vector.chunkedEnvelope;
+    const dek = base64UrlToBytes(v.dek);
+    const plain = base64UrlToBytes(v.plain);
+    const expectedEnvelope = base64UrlToBytes(v.envelope);
+
+    const sealed = await sealChunkedEnvelope({
+      objectDek: dek,
+      scopeId: v.scopeId,
+      objectId: v.objectId,
+      blobId: v.blobId,
+      plaintext: plain,
+      chunkPlainBytes: v.chunkSize,
+    });
+    expect(bytesToBase64Url(sealed.envelope)).toBe(v.envelope);
+    expect(sealed.contentHmac).toBe(v.contentHmacHex);
+
+    const header = parseChunkedEnvelopeHeader(expectedEnvelope);
+    expect(header.chunkSize).toBe(v.chunkSize);
+    expect(header.plainLen).toBe(plain.byteLength);
+    expect(header.blobId).toBe(v.blobId);
+
+    const opened = await openChunkedEnvelope({
+      objectDek: dek,
+      scopeId: v.scopeId,
+      objectId: v.objectId,
+      envelope: expectedEnvelope,
+      expectedHmac: v.contentHmacHex,
+    });
+    expect(bytesToBase64Url(opened)).toBe(v.plain);
+
+    // Negative: bad HMAC, wrong scope, tampered header version, truncated envelope.
+    await expect(
+      openChunkedEnvelope({
+        objectDek: dek,
+        scopeId: v.scopeId,
+        objectId: v.objectId,
+        envelope: expectedEnvelope,
+        expectedHmac: "0".repeat(64),
+      }),
+    ).rejects.toThrow("HMAC");
+
+    await expect(
+      openChunkedEnvelope({
+        objectDek: dek,
+        scopeId: "org_other",
+        objectId: v.objectId,
+        envelope: expectedEnvelope,
+      }),
+    ).rejects.toThrow();
+
+    const badVersion = new Uint8Array(expectedEnvelope);
+    badVersion[4] = 2;
+    await expect(
+      openChunkedEnvelope({
+        objectDek: dek,
+        scopeId: v.scopeId,
+        objectId: v.objectId,
+        envelope: badVersion,
+      }),
+    ).rejects.toThrow("version");
+  });
+
   it("encrypts, decrypts, and range-reads across 1 MiB AssetSeal chunks", async () => {
     const objectDek = crypto.getRandomValues(new Uint8Array(32));
     const objectId = "11111111-2222-4333-8444-555555555555";
     const scopeId = "space:space_alpha";
-    const epoch = 2;
+    const blobId = "blob_range_01";
 
-    // 2.25 MiB -> 3 chunks at default 1 MiB chunk size.
     const plainSize = CLOUD_STATE_CHUNK_PLAIN_BYTES * 2 + 256 * 1024;
     const plain = new Uint8Array(plainSize);
     for (let i = 0; i < plain.byteLength; i++) plain[i] = (i * 31) & 0xff;
@@ -226,7 +316,7 @@ describe("cloud-state WebCrypto helpers", () => {
       objectDek,
       objectId,
       scopeId,
-      epoch,
+      blobId,
     });
     const sealed = await cipher.sealBytes(plain);
     expect(sealed.byteLength).toBe(assetSealCipherSize(plainSize));
@@ -234,7 +324,6 @@ describe("cloud-state WebCrypto helpers", () => {
     const opened = await cipher.openBytes(sealed);
     expect(Buffer.compare(opened, plain)).toBe(0);
 
-    // Range-decrypt spanning the boundary between chunk 0 and chunk 1.
     const rangeStart = CLOUD_STATE_CHUNK_PLAIN_BYTES - 128;
     const rangeEnd = CLOUD_STATE_CHUNK_PLAIN_BYTES + 255;
     const ranged = await cipher.decryptRange(
@@ -247,7 +336,6 @@ describe("cloud-state WebCrypto helpers", () => {
       Buffer.compare(ranged, plain.subarray(rangeStart, rangeEnd + 1)),
     ).toBe(0);
 
-    // Empty payload round-trip (single 0-byte chunk with 16-byte GCM tag).
     const emptySealed = await cipher.sealBytes(new Uint8Array(0));
     expect(emptySealed.byteLength).toBe(16);
     expect((await cipher.openBytes(emptySealed)).byteLength).toBe(0);

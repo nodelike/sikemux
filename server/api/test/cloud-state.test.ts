@@ -6,7 +6,7 @@ import {
   computeContentHmac,
   createAssetSealCipher,
   derivePrfSlotKek,
-  prfSlotAadString,
+  prfSlotContextString,
   unwrapArkWithPrfSlot,
   unwrapObjectDek,
   wrapArkWithPrfSlot,
@@ -234,15 +234,13 @@ describe("Cloud State Wave 1B API", () => {
     const prfOutput = randomBytes(32);
     const prfSalt = randomBytes(32);
     const slotId = randomUUID();
-    const kek = await derivePrfSlotKek(prfOutput, prfSalt, {
-      userId: ALICE,
-      slotId,
-    });
-    const wrappedArk = await wrapArkWithPrfSlot(ark, kek, {
-      userId: ALICE,
-      slotId,
-      slotType: "prf",
-    });
+    const prfCtx = {
+      account: ALICE,
+      generation: 1,
+      credentialId: "cred_passkey_1",
+    };
+    const kek = await derivePrfSlotKek(prfOutput, prfSalt, prfCtx);
+    const wrappedArk = await wrapArkWithPrfSlot(ark, kek, prfCtx);
 
     const putPayload = JSON.stringify({
       expectedVersion: 0,
@@ -258,11 +256,7 @@ describe("Cloud State Wave 1B API", () => {
             salt: bytesToBase64Url(prfSalt),
             prfCredentialId: "cred_passkey_1",
           },
-          aadContext: prfSlotAadString({
-            userId: ALICE,
-            slotId,
-            slotType: "prf",
-          }),
+          aadContext: prfSlotContextString(prfCtx),
         },
       ],
     });
@@ -308,9 +302,9 @@ describe("Cloud State Wave 1B API", () => {
     expect(prfSlot).toBeDefined();
     if (!prfSlot) throw new Error("missing prf slot");
     const unwrappedArk = await unwrapArkWithPrfSlot(prfSlot.wrappedArk, kek, {
-      userId: ALICE,
-      slotId: prfSlot.id,
-      slotType: prfSlot.slotType,
+      account: ALICE,
+      generation: 1,
+      credentialId: prfSlot.slotRef ?? "cred_passkey_1",
     });
     expect(Buffer.compare(unwrappedArk, ark)).toBe(0);
 
@@ -634,11 +628,12 @@ describe("Cloud State Wave 1B API", () => {
     const plaintext = new TextEncoder().encode(
       JSON.stringify({ kind: "brain_thread", turns: ["hello cloud state"] }),
     );
+    const blobId = "blob_brain_01";
     const cipher = await createAssetSealCipher({
       objectDek,
       objectId,
       scopeId,
-      epoch: 1,
+      blobId,
     });
     const ciphertext = await cipher.sealBytes(plaintext);
     const wrappedDek = await wrapObjectDek(objectDek, scopeEpochKey, {
@@ -768,7 +763,7 @@ describe("Cloud State Wave 1B API", () => {
       objectDek: recoveredDek,
       objectId,
       scopeId,
-      epoch: 1,
+      blobId,
     });
     expect(
       new TextDecoder().decode(await readCipher.openBytes(downloaded)),

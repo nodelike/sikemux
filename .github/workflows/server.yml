@@ -6,6 +6,12 @@ on:
     paths: &paths
       - "server/**"
       - "crates/sikemux-accounts/**"
+      - "crates/sikemux-crypto/**"
+      - "crates/sikemux-remote/src/server/account/orgs.rs"
+      - "crates/sikemux-remote/src/server/cloud_state/blob.rs"
+      - "crates/sikemux-remote/src/server/dead_drop.rs"
+      - "crates/sikemux-remote/src/server/vault/org.rs"
+      - "crates/sikemux-core/src/server/shares.rs"
       - "crates/sikemux-wire/src/accounts/**"
       # A shared chat's page draws with shared/ and its fonts, the core's themes and markdown, and the mark.
       - "shared/**"

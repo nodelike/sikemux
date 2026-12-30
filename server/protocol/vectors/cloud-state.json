@@ -1,36 +1,106 @@
 {
-  "version": 1,
+  "description": "Unified Cloud State v1 golden vectors shared across crates/sikemux-crypto, crates/sikemux-remote, and server/protocol. Byte strings are unpadded base64url unless suffixed Hex; contexts are UTF-8.",
+  "testFixtureOnly": true,
+  "fixtureKeyNote": "Deterministic counting-byte fixture keys only; never used in any production environment.",
+  "account": "user_2x7Kq9",
+  "generation": 1,
+  "rootKey": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+  "arkFingerprintHex": "9772daa5ef5174ba6dff670f775d380939ce6fce906c58f883bdbeaa4c5061e9",
   "prfSlot": {
-    "userId": "user_vector_01",
-    "slotId": "11111111-2222-4333-8444-555555555555",
-    "slotType": "prf",
-    "arkHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
-    "arkFingerprint": "9772daa5ef5174ba6dff670f775d380939ce6fce906c58f883bdbeaa4c5061e9",
-    "prfOutputHex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
-    "saltHex": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
-    "nonceHex": "a1a2a3a4a5a6a7a8a9aaabac",
-    "aad": "sikemux-cloud-state|keybag-slot|v1|user_vector_01|11111111-2222-4333-8444-555555555555|prf",
-    "expectedKekHex": "e9b79446322838671304fdf1a681ecde891a935b7a8386f1a834a4665a8a4e96",
-    "expectedWrappedArk": "AaGio6SlpqeoqaqrrDvt9DcEWSyGGCpPwgbL11v0PsZs2fOjNRxXOhHisphgO9VphSKo9kAVaqH2TYv-Nw"
+    "description": "key = HKDF-SHA256(ikm prfOutput, salt, info context). wrapped = nonce | AES-256-GCM(key, nonce, aad context, rootKey) | tag.",
+    "prfInput": "c2lrZW11eC1jbG91ZC1hcmstcHJmfHYx",
+    "prfOutput": "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
+    "context": "sikemux-cloud-ark-prf|v1|user_2x7Kq9|1|cHFyc3R1dnd4eXp7fH1-fw",
+    "key": "3xILO1lmFR4FJqTASq1IQUg2f_27u0MGrfREgTJtk5U",
+    "nonce": "YGFiY2RlZmdoaWpr",
+    "slot": {
+      "kind": "prf",
+      "credentialId": "cHFyc3R1dnd4eXp7fH1-fw",
+      "salt": "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8",
+      "wrapped": "YGFiY2RlZmdoaWprYlrumUkt8fhzs7ABqeSBTtoaGrE5_HZTWuxr5vjsQisluUgPlL7Gd9WcdevD_90Z"
+    }
   },
-  "objectDekEnvelope": {
-    "objectId": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
-    "scopeId": "org:org_vector_01",
+  "passphraseSlot": {
+    "description": "key = Argon2id v1.3(NFC(passphrase) in UTF-8, salt), 32 bytes. wrapped = nonce | AES-256-GCM(key, nonce, aad context, rootKey) | tag.",
+    "memoryKib": 65536,
+    "passes": 3,
+    "lanes": 1,
+    "passphrase": "correct horse battery staple",
+    "context": "sikemux-cloud-ark-passphrase|v1|user_2x7Kq9|1|passphrase-1",
+    "key": "q4HhUgNNr6HT2NA28WZmtbkz8pVmzlCID940Yh-Beeo",
+    "nonce": "kJGSk5SVlpeYmZqb",
+    "slot": {
+      "kind": "passphrase",
+      "id": "passphrase-1",
+      "salt": "gIGCg4SFhoeIiYqLjI2Ojw",
+      "wrapped": "kJGSk5SVlpeYmZqbTnK1s8qVXwMeTouTzKFObx2v1gLVWEyEsYFcNMHu493hOBRU1RkgkJwYgHtdkO1-"
+    }
+  },
+  "passphraseSlotDecomposed": {
+    "description": "key = Argon2id v1.3(NFC(passphrase) in UTF-8, salt), 32 bytes. wrapped = nonce | AES-256-GCM(key, nonce, aad context, rootKey) | tag.",
+    "memoryKib": 65536,
+    "passes": 3,
+    "lanes": 1,
+    "passphrase": "café au lait",
+    "context": "sikemux-cloud-ark-passphrase|v1|user_2x7Kq9|1|passphrase-1",
+    "key": "brOMkmb4gqMrie1kp7adlFaAD9rqRsA5wZ2c8cMAhao",
+    "nonce": "kJGSk5SVlpeYmZqb",
+    "slot": {
+      "kind": "passphrase",
+      "id": "passphrase-1",
+      "salt": "gIGCg4SFhoeIiYqLjI2Ojw",
+      "wrapped": "kJGSk5SVlpeYmZqbrrZjTy0I3WBiS-x3XdRc3Irjn5thWZ9uVDQLiJSRfLMOyXuzTSB48tTWZokhGCj2"
+    }
+  },
+  "objectDek": {
+    "description": "wrapped = nonce | AES-256-GCM(kek, nonce, aad context, dek) | tag.",
+    "kek": "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8",
+    "dek": "wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t8",
+    "objectId": "obj_chat_01",
+    "scopeId": "org_acme",
     "epoch": 3,
-    "scopeEpochKeyHex": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
-    "objectDekHex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
-    "nonceHex": "b1b2b3b4b5b6b7b8b9babbbc",
-    "aad": "sikemux-cloud-state|object-dek|v1|org:org_vector_01|3|aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
-    "expectedWrappedDek": "AbGys7S1tre4ubq7vCtX2Xp6V2KGANaDKmSpHIrZuIFju9H7HKlXrssadCDX6ogEq5oe2kCyxgqGFWxSMg"
+    "context": "sikemux-cloud-dek|v1|obj_chat_01|org_acme|3",
+    "nonce": "0NHS09TV1tfY2drb",
+    "wrapped": "0NHS09TV1tfY2drbRVHUOaT44ORE2MXtsF97r4Vh97-uZAR6koQSZosNQzlmwC-S1uChTs-rA15wgGe2"
+  },
+  "personalObjectDek": {
+    "description": "wrapped = nonce | AES-256-GCM(kek, nonce, aad context, dek) | tag.",
+    "kek": "sLGys7S1tre4ubq7vL2-v8DBwsPExcbHyMnKy8zNzs8",
+    "dek": "wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t8",
+    "objectId": "obj_chat_01",
+    "scopeId": "user_2x7Kq9",
+    "epoch": 1,
+    "context": "sikemux-cloud-dek|v1|obj_chat_01|user_2x7Kq9|1",
+    "nonce": "2Nna29zd3t_g4eLj",
+    "wrapped": "2Nna29zd3t_g4eLjPWdSp4KKKb3E3yZy6W_fjSE3cq2-NUx1VlQXXHoHzMSfT2QF4bqiMyctGNycki6j"
   },
   "assetSeal": {
-    "objectId": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
-    "scopeId": "org:org_vector_01",
-    "epoch": 3,
-    "chunkPlainBytes": 32,
-    "objectDekHex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
-    "plaintextUtf8": "Cloud-Canonical State Wave 1B deterministic AssetSeal test payload across multiple chunks.",
-    "expectedCiphertextBase64Url": "7sUytLyKJK48Ye0ehl93ySBOOAhu2ScedNS9JFfP7M1J3tEEU5l5D3EczYyOrKhB8YnWGwGkDbESjGTV0xNh1x4kqOajdXRhx_WsZLhWu2eEOWqLpgxKrbRt75RrJoUp4j9ToLgUMYi3pglj-u2DaWK1cp_e7TJ1oFWth2T91-TYgMtjPuhXZGGB",
-    "expectedContentHmac": "a8df54daaabd0ffdd76c07c9ecaa3aebb54ca397ec4855ce4c880193c10c5be9"
+    "description": "The share asset v2 scheme with share = `cloud|scopeId` and assetId = `object|objectId|blobId`: key | noncePrefix = HKDF-SHA256(ikm dek, salt `sikemux-share-asset|v2|share`, info assetId), 36 bytes. Chunk i = AES-256-GCM(key, noncePrefix | i as a big-endian u64, aad `sikemux-share-chunk|v2|share|assetId|i|final`) | tag. Real chunks hold defaultChunkSize bytes.",
+    "dek": "wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t8",
+    "scopeId": "org_acme",
+    "objectId": "obj_chat_01",
+    "blobId": "4OHi4-Tl5ufo6err7O3u7w",
+    "share": "cloud|org_acme",
+    "assetId": "object|obj_chat_01|4OHi4-Tl5ufo6err7O3u7w",
+    "defaultChunkSize": 1048576,
+    "chunkSize": 16,
+    "plain": "MDEyMzQ1Njc4OTo7PD0-P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWVw",
+    "chunks": [
+      "U2jX4-Vb3ZPtV3xxrghQj8rOjQMu9kR9sIE0rkhYeaA",
+      "D20mstk4ojGc13Vi5c8M_MgWs8SfDzbcJkJsy-GS3ao",
+      "JTZT1dHBKsr_AtcNTbvi90jKxLaF4NEc"
+    ],
+    "rawCiphertextContentHmacHex": "6469989c935ac319bd03fbe21c70b1d5359a9ad2c31745da09475b9dd410a8e4"
+  },
+  "chunkedEnvelope": {
+    "description": "SKCS v1 envelope = 'SKCS' | 0x01 | chunkSize(u32be) | plainLen(u64be) | blobIdLen(u16be) | blobId(utf8) | AssetSeal chunks. contentHmacHex = HMAC-SHA256(HKDF-SHA256(dek, 'sikemux-cloud-state|content-hmac|v1', 'hmac'), envelope).",
+    "dek": "wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t8",
+    "scopeId": "org_acme",
+    "objectId": "obj_chat_01",
+    "blobId": "4OHi4-Tl5ufo6err7O3u7w",
+    "chunkSize": 16,
+    "plain": "MDEyMzQ1Njc4OTo7PD0-P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWVw",
+    "envelope": "U0tDUwEAAAAQAAAAAAAAACgAFjRPSGk0LVRsNXVmbzZlcnI3TzN1N3dTaNfj5Vvdk-1XfHGuCFCPys6NAy72RH2wgTSuSFh5oA9tJrLZOKIxnNd1YuXPDPzIFrPEnw823CZCbMvhkt2qJTZT1dHBKsr_AtcNTbvi90jKxLaF4NEc",
+    "contentHmacHex": "f4f24c81111d5c53632f365c0a250b5b2be97805c8fc0dd34349240cd96cd975"
   }
 }

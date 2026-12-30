@@ -6129,4 +6129,475 @@ mod tests {
             Some(("swishx-v2".to_owned(), key_v2))
         );
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn self_hosted_join_key_rotation_dead_drop_and_policy_auto_refresh_end_to_end() {
+        use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+        use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+        use base64::Engine as _;
+        use sikemux_accounts::peer::{check_v2, ExpectedV2};
+        use sikemux_corekit::join::Refusal;
+        use sikemux_drivers::policy::PolicyIntegrityFailure;
+        use sikemux_remote::server::account::{
+            autonomy_policy_verified, refresh_auth_config_on, refresh_org_policy_if_expired,
+            refresh_orgs_single_flight_on, PolicyVerification,
+        };
+        use sikemux_remote::server::registry::ServerEntry;
+        use sikemux_view::device::{AccountInfo, AccountOrg, OrgRole};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Mutex as StdMutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Freshly generated non-Cloud Ed25519 keys (zero `feature = "testing"` bypass, zero Cloud fallback).
+        let sender_secret = SecretKey::from_bytes(&[0x61u8; 32]);
+        let recipient_secret = SecretKey::from_bytes(&[0x62u8; 32]);
+        let join_signer_k1 = SecretKey::from_bytes(&[0x63u8; 32]);
+        let join_signer_k2 = SecretKey::from_bytes(&[0x64u8; 32]);
+        let policy_kp = Ed25519KeyPair::from_seed_unchecked(&[0x65u8; 32]).unwrap();
+
+        let from_host = sender_secret.public().to_string();
+        let to_host = recipient_secret.public().to_string();
+        let join_k1_pub_hex = to_hex(join_signer_k1.public().as_bytes());
+        let join_k2_pub_hex = to_hex(join_signer_k2.public().as_bytes());
+        let policy_pub_hex = to_hex(policy_kp.public_key().as_ref());
+
+        let raw_org_id = "org-selfhost-e2e";
+        let project_uid = "proj:01SELFHOSTE2E";
+        let now_ms = epoch_ms();
+        let now_secs = (now_ms / 1000) as i64;
+
+        let sign_policy_json =
+            |version: u64, issued_at: i64, expires_at: i64| -> serde_json::Value {
+                let canonical_obj = serde_json::json!({
+                    "a2aEnabled": true,
+                    "a2aMaxHops": 2,
+                    "a2aMaxTrust": "pull_only",
+                    "a2aMaxTurns": 6,
+                    "a2aMaxWakesPerHour": 12,
+                    "allowedCliProviders": ["claude"],
+                    "allowedEgressDomains": ["api.selfhost.internal"],
+                    "autoModePolicy": "allow_with_caps",
+                    "egressMode": "allowlist",
+                    "enforceFailClosed": true,
+                    "expiresAt": expires_at,
+                    "insightSharingLevel": "org_private",
+                    "issuedAt": issued_at,
+                    "keyId": "selfhost-pol-k1",
+                    "maxAutonomousShellRisk": "workspace_write",
+                    "offlineGraceSecs": 86_400,
+                    "orgId": raw_org_id,
+                    "policyVersion": version,
+                    "updatedAt": "2026-12-30T12:00:00Z",
+                    "yoloMode": "approval_required"
+                });
+                let canonical_payload = format!("sikemux-org-policy|v1|{canonical_obj}");
+                let sig_b64 =
+                    BASE64_STANDARD.encode(policy_kp.sign(canonical_payload.as_bytes()).as_ref());
+                let mut obj = canonical_obj;
+                obj["policyKeyId"] = serde_json::json!("selfhost-pol-k1");
+                obj["policySignature"] = serde_json::json!(sig_b64);
+                obj["ruleAdding"] = serde_json::json!("every_member");
+                obj["asking"] = serde_json::json!(true);
+                obj["dailyQuestions"] = serde_json::json!(30);
+                obj
+            };
+
+        // Two dead-drops queued on the self-hosted server:
+        // 1. `msg-k2-rotated`: valid ticket signed by rotated `selfhost-k2` (unknown before rotation)
+        // 2. `msg-bad-sig`: corrupted signature under `selfhost-k1` (must NEVER be deleted)
+        let make_msg = |id: &str, body: &str| PeerAgentMessage {
+            message_id: id.into(),
+            thread_id: format!("thr-{id}"),
+            kind: PeerAgentMessageKind::Chat,
+            reply_to: None,
+            from_org: raw_org_id.into(),
+            from_org_slug: None,
+            from_member: "usr_alice".into(),
+            from_member_name: "Alice".into(),
+            from_agent: "Chief".into(),
+            from_agent_cli: None,
+            to_agent: Some("Chief".into()),
+            project: ProjectBinding::ProjectUid(project_uid.into()),
+            project_name: Some("Selfhost Core".into()),
+            body: body.into(),
+            work: None,
+            hop: 0,
+            turn: 1,
+            max_hops: None,
+            max_turns: None,
+            created_at_ms: now_ms,
+        };
+
+        let mut ticket_k1 = signed_v2_ticket(
+            &join_signer_k1,
+            raw_org_id,
+            raw_org_id,
+            Some(project_uid),
+            "usr_alice",
+            &from_host,
+            &to_host,
+            1,
+        );
+        ticket_k1.key_id = "selfhost-k1".into();
+        let sig_k1 = join_signer_k1.sign(ticket_v2_message(&ticket_k1).as_bytes());
+        ticket_k1.signature = to_hex(&sig_k1.to_bytes());
+
+        let mut ticket_k2 = signed_v2_ticket(
+            &join_signer_k2,
+            raw_org_id,
+            raw_org_id,
+            Some(project_uid),
+            "usr_alice",
+            &from_host,
+            &to_host,
+            1,
+        );
+        ticket_k2.key_id = "selfhost-k2".into();
+        let sig_k2 = join_signer_k2.sign(ticket_v2_message(&ticket_k2).as_bytes());
+        ticket_k2.signature = to_hex(&sig_k2.to_bytes());
+
+        let mut ticket_bad_sig = ticket_k1.clone();
+        ticket_bad_sig.signature = "00".repeat(64);
+
+        let env_k2 = seal_dead_drop(
+            &sender_secret,
+            &to_host,
+            &ticket_k2,
+            &make_msg("msg-k2-rotated", "Rotated-key offline handoff payload"),
+            now_ms,
+            3600,
+        )
+        .unwrap();
+        let env_bad_sig = seal_dead_drop(
+            &sender_secret,
+            &to_host,
+            &ticket_bad_sig,
+            &make_msg("msg-bad-sig", "Corrupted signature payload"),
+            now_ms,
+            3600,
+        )
+        .unwrap();
+
+        let rotated = Arc::new(AtomicBool::new(false));
+        let auth_config_fetches = Arc::new(AtomicUsize::new(0));
+        let orgs_fetches = Arc::new(AtomicUsize::new(0));
+        let mailbox: Arc<StdMutex<Vec<DeadDropEnvelope>>> =
+            Arc::new(StdMutex::new(vec![env_k2, env_bad_sig]));
+        let acked_ids: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+
+        let policy_v1_expired = sign_policy_json(1, now_secs - 3600, now_secs - 300);
+        let policy_v2_fresh = sign_policy_json(2, now_secs - 10, now_secs + 3600);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://127.0.0.1:{}", addr.port());
+
+        let srv_origin = origin.clone();
+        let srv_rotated = rotated.clone();
+        let srv_auth_fetches = auth_config_fetches.clone();
+        let srv_orgs_fetches = orgs_fetches.clone();
+        let srv_mailbox = mailbox.clone();
+        let srv_acked = acked_ids.clone();
+        let srv_k1_hex = join_k1_pub_hex.clone();
+        let srv_k2_hex = join_k2_pub_hex.clone();
+        let srv_pol_hex = policy_pub_hex.clone();
+
+        let mock_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let origin = srv_origin.clone();
+                let rotated = srv_rotated.clone();
+                let auth_fetches = srv_auth_fetches.clone();
+                let orgs_fetches = srv_orgs_fetches.clone();
+                let mailbox = srv_mailbox.clone();
+                let acked = srv_acked.clone();
+                let k1_hex = srv_k1_hex.clone();
+                let k2_hex = srv_k2_hex.clone();
+                let pol_hex = srv_pol_hex.clone();
+                let pol_v1 = policy_v1_expired.clone();
+                let pol_v2 = policy_v2_fresh.clone();
+
+                tokio::spawn(async move {
+                    let mut req_bytes = Vec::with_capacity(1024);
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        let n = stream.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        req_bytes.extend_from_slice(&chunk[..n]);
+                        if req_bytes.windows(4).any(|w| w == b"\r\n\r\n")
+                            || req_bytes.len() >= 16_384
+                        {
+                            break;
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&req_bytes);
+                    let first_line = head.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+
+                    let (status, body) = if method == "GET" && path == "/v1/auth/config" {
+                        auth_fetches.fetch_add(1, Ordering::SeqCst);
+                        let (kid, pub_hex) = if rotated.load(Ordering::SeqCst) {
+                            ("selfhost-k2", k2_hex.as_str())
+                        } else {
+                            ("selfhost-k1", k1_hex.as_str())
+                        };
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "provider": "oidc",
+                                "apiOrigin": origin,
+                                "appOrigin": origin,
+                                "joinKeyId": kid,
+                                "joinPublicKey": pub_hex,
+                                "policyKeyId": "selfhost-pol-k1",
+                                "policyPublicKey": pol_hex,
+                                "oidc": {
+                                    "providerKind": "microsoft",
+                                    "label": "Selfhost SSO",
+                                    "authorizeUrl": format!("{origin}/v1/auth/oidc/start")
+                                }
+                            })
+                            .to_string(),
+                        )
+                    } else if method == "GET" && path.starts_with("/v1/account/dead-drops") {
+                        let items = mailbox.lock().unwrap().clone();
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "envelopes": items,
+                                "hasMore": false,
+                            })
+                            .to_string(),
+                        )
+                    } else if method == "DELETE" && path.starts_with("/v1/account/dead-drops/") {
+                        let id = path
+                            .trim_start_matches("/v1/account/dead-drops/")
+                            .to_owned();
+                        mailbox.lock().unwrap().retain(|e| e.message_id != id);
+                        acked.lock().unwrap().push(id.clone());
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "acknowledged": true,
+                                "deleted": true,
+                                "messageId": id,
+                            })
+                            .to_string(),
+                        )
+                    } else if method == "GET" && path == "/v1/account/orgs" {
+                        let fetch_num = orgs_fetches.fetch_add(1, Ordering::SeqCst);
+                        let policy = if fetch_num == 0 { pol_v1 } else { pol_v2 };
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "orgs": [{
+                                    "id": raw_org_id,
+                                    "name": "Selfhost Org",
+                                    "role": "member",
+                                    "plan": "active",
+                                    "policy": policy
+                                }]
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        ("404 Not Found", "{}".to_owned())
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("selfhost-workspace");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let folder = project_dir.to_string_lossy().into_owned();
+
+        let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
+
+        let ee_entry = ServerEntry::from_origin(&origin, None, None, false).unwrap();
+        let ee = core.servers().add_or_update(ee_entry, false).unwrap();
+        let qualified_org_id = ee.canonical_org_id(raw_org_id);
+        ee.remote
+            .stand_in(recipient_secret, Some("usr_recipient"), Vec::new());
+        ee.account.stand_in(AccountInfo {
+            name: Some("Recipient".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: vec![AccountOrg {
+                id: raw_org_id.into(),
+                name: "Selfhost Org".into(),
+                role: OrgRole::Member,
+                active: true,
+                preview: false,
+                hidden: false,
+                logo: None,
+            }],
+        });
+        core.peer()
+            .a2a
+            .bind_project_uid(&qualified_org_id, project_uid, &folder);
+        core.harness().mailbox.asks.teammates.set_a2a_trust(
+            &qualified_org_id,
+            "usr_alice",
+            Some(&qualified_org_id),
+            Some("Alice"),
+            A2ATrustPosture::Allowed {
+                level: A2ATrustLevel::PullOnly,
+            },
+            now_ms,
+        );
+
+        // (a) Self-hosted joinPublicKey + joinKeyId bootstrap without Cloud fallback.
+        assert_eq!(ee.join_signing_key(), None);
+        assert!(
+            ee.remote.join_keys().get("prod-1").is_none(),
+            "non-Cloud server must never fall back to Cloud prod-1 join key"
+        );
+        assert!(refresh_auth_config_on(&core, &ee).await);
+        assert_eq!(
+            ee.join_signing_key(),
+            Some((
+                "selfhost-k1".to_owned(),
+                *join_signer_k1.public().as_bytes()
+            ))
+        );
+        assert!(
+            ee.remote.join_keys().get("prod-1").is_none(),
+            "Cloud prod-1 key must remain untrusted after self-hosted discovery"
+        );
+        let expected_v2 = ExpectedV2 {
+            from: &from_host,
+            to: &to_host,
+            now: now_secs,
+            min_revocation_epoch: 1,
+            offline_grace_secs: 0,
+        };
+        assert_eq!(
+            check_v2(&ticket_k1, &ee.remote.join_keys(), &expected_v2),
+            Ok(())
+        );
+        assert_eq!(
+            check_v2(&ticket_k2, &ee.remote.join_keys(), &expected_v2),
+            Err(Refusal::UnknownKey)
+        );
+
+        // (b) Online org policy auto-refresh recovers expired TTL without fail-closed lockout.
+        assert_eq!(
+            ee.policy_signing_key(),
+            Some((Some("selfhost-pol-k1".to_owned()), policy_pub_hex))
+        );
+        assert!(refresh_orgs_single_flight_on(&core, &ee, None).await);
+        assert_eq!(orgs_fetches.load(Ordering::SeqCst), 1);
+
+        let (pol1, reachable1, ver1) = autonomy_policy_verified(&core, &qualified_org_id);
+        assert!(reachable1);
+        assert_eq!(pol1.as_ref().and_then(|p| p.policy_version), Some(1));
+        assert!(
+            matches!(ver1, PolicyVerification::Stale { .. }),
+            "initial expired signed policy should verify signature and report Stale, got {ver1:?}"
+        );
+        let resolved_before =
+            yolo_policy::resolve_for_org(&core, &qualified_org_id).expect("resolved org policy");
+        assert!(matches!(
+            resolved_before.integrity_failure,
+            Some(PolicyIntegrityFailure::Stale { .. })
+        ));
+        assert!(
+            !resolved_before.effective_a2a_enabled(),
+            "expired signed org policy must fail closed on A2A until refreshed"
+        );
+
+        // Auto-refresh before lockout fetches policyVersion 2 with fresh TTL.
+        assert!(refresh_org_policy_if_expired(&core, &qualified_org_id).await);
+        assert_eq!(orgs_fetches.load(Ordering::SeqCst), 2);
+
+        let (pol2, reachable2, ver2) = autonomy_policy_verified(&core, &qualified_org_id);
+        assert!(reachable2);
+        assert_eq!(pol2.as_ref().and_then(|p| p.policy_version), Some(2));
+        assert_eq!(
+            ver2,
+            PolicyVerification::Valid,
+            "auto-refreshed policy must verify cleanly without fail-closed lockout"
+        );
+        let resolved_after = yolo_policy::resolve_for_org(&core, &qualified_org_id)
+            .expect("resolved refreshed org policy");
+        assert_eq!(resolved_after.integrity_failure, None);
+        assert_eq!(resolved_after.policy_version, Some(2));
+        assert!(resolved_after.effective_a2a_enabled());
+
+        // (c) Offline dead-drop pull before key rotation preserves both `unknown_key` and `bad_signature`.
+        assert_eq!(auth_config_fetches.load(Ordering::SeqCst), 1);
+        pull_dead_drops_once(&core, &ee.server_id).await;
+        assert!(
+            acked_ids.lock().unwrap().is_empty(),
+            "unknown_key and bad_signature dead-drops must not be destructively acked"
+        );
+        assert!(core.peer().a2a.pull_queue_for(&folder).is_empty());
+
+        // `Refusal::UnknownKey` schedules a background `/v1/auth/config` probe; wait for that
+        // pre-rotation probe to finish before flipping the server key so rotation is deterministic.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while auth_config_fetches.load(Ordering::SeqCst) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("unknown_key should trigger background /v1/auth/config refresh");
+
+        // Rotate self-hosted server join key `selfhost-k1` -> `selfhost-k2` and refresh config.
+        rotated.store(true, Ordering::SeqCst);
+        assert!(refresh_auth_config_on(&core, &ee).await);
+        assert_eq!(
+            ee.join_signing_key(),
+            Some((
+                "selfhost-k2".to_owned(),
+                *join_signer_k2.public().as_bytes()
+            ))
+        );
+        assert_eq!(
+            check_v2(&ticket_k1, &ee.remote.join_keys(), &expected_v2),
+            Err(Refusal::UnknownKey)
+        );
+        assert_eq!(
+            check_v2(&ticket_k2, &ee.remote.join_keys(), &expected_v2),
+            Ok(())
+        );
+
+        // Retry dead-drop pull: rotated-key envelope delivers to pull_queue and ACKs; bad_sig stays preserved.
+        pull_dead_drops_once(&core, &ee.server_id).await;
+        assert_eq!(
+            acked_ids.lock().unwrap().clone(),
+            vec!["msg-k2-rotated".to_owned()],
+            "valid rotated-key dead-drop must be acked while bad_signature stays preserved"
+        );
+        let queued = core.peer().a2a.pull_queue_for(&folder);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].message_id, "msg-k2-rotated");
+        assert!(queued[0]
+            .wrapped_xml
+            .contains("Rotated-key offline handoff payload"));
+
+        mock_server.abort();
+    }
 }

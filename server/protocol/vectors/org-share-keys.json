@@ -1,0 +1,106 @@
+{
+  "description": "Canonical org project share keys, org vault key wrapping (wrap_from), org vault entry AEAD sealing, and A2A dead-drop E2EE envelopes shared across MIT TS, EE TS, and Rust crates.",
+  "testFixtureOnly": true,
+  "fixtureKeyNote": "Deterministic test-only Ed25519/X25519 fixture seeds and symmetric keys; never used in any production environment.",
+  "hosts": {
+    "sender": {
+      "testFixtureEd25519SeedHex": "7172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f90",
+      "ed25519PublicKeyHex": "11d624e49226d43c8c28e937f362640aaec1e00215fd6534b461118059220a5b",
+      "x25519PublicKeyHex": "2160b6de90b65d4892a367d1164478e059c2d55eb7b72b66261a809ee7c9fc5f"
+    },
+    "recipient": {
+      "testFixtureEd25519SeedHex": "8182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0",
+      "ed25519PublicKeyHex": "020bd427446b723424d80d2cad352ba3df3649d0ef8faae0ca7eb25443941b29",
+      "x25519PublicKeyHex": "387b93ac33340f44b4a3e2c25d89cfb223c5027a982b797ec40533fae19dae55"
+    },
+    "untrusted": {
+      "testFixtureEd25519SeedHex": "9192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0",
+      "ed25519PublicKeyHex": "ba3c735cdbe4235e6cadf81c412b883a3472d1045faea189f584f8beca46e343"
+    }
+  },
+  "ticketSigner": {
+    "keyId": "test-fixture-k1",
+    "testFixtureSeedHex": "1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30",
+    "publicKeyHex": "ed54a59fb1ac3a51239351362941b868e85a60e3d7b2485d828821dc7a69c279"
+  },
+  "projectShareKeys": [
+    {
+      "label": "cloud_clerk_org",
+      "orgId": "org_2x7Kq9AbC",
+      "projectId": "proj_01JABCDEF0123456789",
+      "identity": "orgproj:org_2x7Kq9AbC:proj_01JABCDEF0123456789",
+      "shareKey": "63b0031b80838da09f10948123d930b2631b9e786b0695664b1b98eed2f21d3e",
+      "memoryEntryId": "f09f67e5ef90d02a94b4a69b8ab76508",
+      "waitingEntryId": "41bd21f579d197d8d9da1a40e7bfa8c9"
+    },
+    {
+      "label": "self_hosted_uuid_org_mixed_case",
+      "orgId": "A1B2C3D4-E5F6-4789-ABCD-0123456789EF",
+      "projectId": "proj_alpha",
+      "identity": "orgproj:a1b2c3d4-e5f6-4789-abcd-0123456789ef:proj_alpha",
+      "shareKey": "76e6a643843cfa0854645e4f95bea2c53712ffb5b5bc53dac73a725e5fc2ed57",
+      "memoryEntryId": "0e1757cdcbb05f1f1e78427b9d429f7d",
+      "waitingEntryId": "eea68d8a4096da2c61fd2d930c398eeb"
+    },
+    {
+      "label": "qualified_self_hosted_org_ref",
+      "orgId": "srv_0123456789abcdef/ORG_MixedCase",
+      "projectId": "proj_beta",
+      "identity": "orgproj:org_mixedcase:proj_beta",
+      "shareKey": "b5b72e29cff147548a1d05c426d8daba0bbb00bfc3940bbf407980424811b739",
+      "memoryEntryId": "8ef163593b73e953f072d0b79c2df813",
+      "waitingEntryId": "aa7d7f1642d607792caa0dd9dd149798"
+    },
+    {
+      "label": "qualified_cloud_org_ref_preserves_case",
+      "orgId": "cloud/org_2x7Kq9AbC",
+      "projectId": "proj_01JABCDEF0123456789",
+      "identity": "orgproj:org_2x7Kq9AbC:proj_01JABCDEF0123456789",
+      "shareKey": "63b0031b80838da09f10948123d930b2631b9e786b0695664b1b98eed2f21d3e",
+      "memoryEntryId": "f09f67e5ef90d02a94b4a69b8ab76508",
+      "waitingEntryId": "41bd21f579d197d8d9da1a40e7bfa8c9"
+    }
+  ],
+  "orgVaultKeyWrap": {
+    "orgId": "org_acme_golden",
+    "generation": 3,
+    "holderHostKey": "020bd427446b723424d80d2cad352ba3df3649d0ef8faae0ca7eb25443941b29",
+    "vaultKeyHex": "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0",
+    "ephemeralSecretHex": "b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0",
+    "nonceHex": "c1c2c3c4c5c6c7c8c9cacbcc",
+    "contextV2": "sikemux-org-vault-key|v2|org_acme_golden|3|020bd427446b723424d80d2cad352ba3df3649d0ef8faae0ca7eb25443941b29",
+    "contextV3": "sikemux-org-vault-key|v3|org_acme_golden|3|020bd427446b723424d80d2cad352ba3df3649d0ef8faae0ca7eb25443941b29",
+    "wrappedBase64Url": "IWC23pC2XUiSo2fRFkR44FnC1V63tytmJhqAnufJ_F_NcA6I-embGcGoqNzVgYL9EB5eAyppzjF_3iPo7iZcUcHCw8TFxsfIycrLzFe7IfpyFNWJXVlZY7Yf2bB8TjfC9uqRHomsuG__Epq3PROASFdu1lqqsJm8y6gMxQ"
+  },
+  "orgVaultEntry": {
+    "orgId": "org_acme_golden",
+    "entryId": "f09f67e5ef90d02a94b4a69b8ab76508",
+    "kind": "project-memory",
+    "generation": 3,
+    "revision": 12,
+    "vaultKeyHex": "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0",
+    "nonceHex": "c9cacbcccdcecfd0d1d2d3d4",
+    "aad": "sikemux-org-vault-entry|v1|org_acme_golden|f09f67e5ef90d02a94b4a69b8ab76508|project-memory|3|12",
+    "plaintextUtf8": "{\"kind\":\"project-memory\",\"summary\":\"Shared org vault golden vector entry\"}",
+    "sealedBase64Url": "ycrLzM3Oz9DR0tPUriTp_q0XGX4taPPzV_le8CS9LWTrFZC8LVRosmoitXAdGcdbnDcAH9f-WcIR_JUldgDHXxtjR-qj-xPNtl8kNyIORL7m691oGFOSDZkmvvNGxHj6O6QiqtzU"
+  },
+  "deadDropEnvelope": {
+    "context": "sikemux-a2a-deaddrop|v1|org_acme_golden|11d624e49226d43c8c28e937f362640aaec1e00215fd6534b461118059220a5b|020bd427446b723424d80d2cad352ba3df3649d0ef8faae0ca7eb25443941b29|msg_golden_01",
+    "ephemeralSecretHex": "d1d2d3d4d5d6d7d8d9dadbdcdddedfe0e1e2e3e4e5e6e7e8e9eaebecedeeeff0",
+    "nonceHex": "e1e2e3e4e5e6e7e8e9eaebec",
+    "plaintextJson": "{\"ticket\":{\"v\":2,\"keyId\":\"test-fixture-k1\",\"fromOrg\":\"org_acme_golden\",\"toOrg\":\"org_acme_golden\",\"projectScope\":\"proj_01JABCDEF0123456789\",\"member\":\"usr_alice_01\",\"memberName\":\"Alice\",\"from\":\"11d624e49226d43c8c28e937f362640aaec1e00215fd6534b461118059220a5b\",\"to\":\"020bd427446b723424d80d2cad352ba3df3649d0ef8faae0ca7eb25443941b29\",\"caps\":[\"a2a\"],\"revocationEpoch\":2,\"issuedAt\":1760000000,\"expiresAt\":1760000900,\"signature\":\"752fdcc135ca1318df223c4a9bae74f4a46ce250a9055ce28bc1ce136f77780e9ff68bf8f25049a638b09e57aedb9d0e092e3068d0946d3a209875d8db75360a\"},\"message\":{\"messageId\":\"msg_golden_01\",\"threadId\":\"thr_golden_01\",\"kind\":\"chat\",\"fromOrg\":\"org_acme_golden\",\"fromMember\":\"usr_alice_01\",\"fromMemberName\":\"Alice\",\"fromAgent\":\"Chief\",\"toAgent\":\"Chief\",\"project\":{\"kind\":\"projectUid\",\"value\":\"proj_01JABCDEF0123456789\"},\"projectName\":\"Acme Core\",\"body\":\"Golden vector offline A2A handoff payload\",\"hop\":0,\"turn\":1,\"createdAtMs\":1760000100000}}",
+    "validNowMs": 1760000200000,
+    "expiredNowMs": 1760003700001,
+    "envelope": {
+      "v": 1,
+      "messageId": "msg_golden_01",
+      "threadId": "thr_golden_01",
+      "scopeId": "org_acme_golden",
+      "fromHost": "11d624e49226d43c8c28e937f362640aaec1e00215fd6534b461118059220a5b",
+      "toHost": "020bd427446b723424d80d2cad352ba3df3649d0ef8faae0ca7eb25443941b29",
+      "createdAtMs": 1760000100000,
+      "expiresAtMs": 1760003700000,
+      "ciphertext": "IWC23pC2XUiSo2fRFkR44FnC1V63tytmJhqAnufJ_F8hwzMrYb5qe2q4Rh4VVlGxdQG24HUy7PmrZmG9WiyldeHi4-Tl5ufo6err7Bp50VuWvezZoEc-bZLYpsNaQ5Rg-MbxXr2PLewJO_0pb1UyPh86O7X9UEK5UGuLzRBv0XBk4DqEw_vkZuOkGmgba_rR4wde8EVz-CrC_SlFPTep5tXx3XvZqiA7PLWNW9dkKHqFWEQoSeNlaFAGCX-WLbF-ecDsrbHFN2wowhcCsa45TcwyZcQwTs3EnZtKn8Mp2BCUg34W-uQb3jdo2TZpbvQPltK-rSN_V2Sq6vtmTh9aNibufSBSTdDMXdM9IDt4EVhBbhJotzuLQhKJPEebMRtROjIqVGqgPK2K2hsRtS1-P3rB51UCvuNZQcXvzjMRzpfOX-vfLjuXrM8q5pwqREOhvGUY05lzKV4MToUSQMEmRuFkm3ha7oHxvu27EAAx8S9GZXKebr0gljDLqebVHHmOe2sm25jSmmoNoqLq5OXsf0BNVU7yjVXzCRouRaigsCpiGCJXC8WXq02YnQAuSnULn77ydWWQCBvQX-NpqQlghl0FG69bxRtj9F7BIZ0910kmSiunfJJnZvQ_eb8Lqkz-4osTz-UD9XOvtkdG_FVdaiJ15XMoO68CevamChS3sgnAP5n_KtM7b2R5uDKJLePWZKDJAY-0WSWp8AV0R4lxJDhZDueZmHMY4R3MhtBJCARI9qir3cwQcN7YUt-kEdceuzVgBQpLq2t1cfyW4INkEcW9t24dH9v9erpw-vEzB41JwgmBzjLPaQdPIWECxBGAcZMoQVF2o5rBsR3F5wBFIlYNaPwVnJ0XAD_Wsv_6ja2oA7KAsrIxIRUPtihY_mPCVQHwFfUi7uIxwsOjC9bNS_seJhpBv-KcLdQam4ChjSGEOk16MZViqMPLT7k7vWoInPsvj6xdGpbhOr4C_GRpkO6Uykxv7l4rU0ODjIdsv-VRyx5S3x8cItnh7v7EkczDgi-uR439joqZDMBqDwZVWT8ELy63F_nVvn7zGCe_SgZHNypczAsXRS3piEkqu_o8gg2Ejor0-HWpOcqgzSV1yEx8ERegDrvytcRj3vE1qyAS95-KE7aSRAQR8T3IqamflTm9_v9Zh9IcBwXhe0fmBufHZkvKoFfKVchsJl-QcebY_fPRK6tUGmcFpd05cNt0yV7lSdTj6g3Wd4c-udW4LCW6OU2Kj4R2f-uMxVdxVdYoSp4Iw2zV8000c8mvPjjCLZ0fWIl3Zth27SyG709OaOwB6sBPrVB2X2XCkgTTubzeEB1ekMY0M2vfS2nSm8-Tny0UKelIJxZmZEwkYV0gZp0clI1WoJ61cYal"
+    }
+  }
+}

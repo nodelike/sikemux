@@ -435,4 +435,87 @@ mod tests {
         )
         .is_err());
     }
+
+    #[test]
+    fn shared_golden_vector_cloud_state_envelope() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+
+        let raw = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../server/protocol/vectors/cloud-state.json"
+        ));
+        let vec: serde_json::Value =
+            serde_json::from_str(raw).expect("parse shared cloud-state.json");
+
+        let root_bytes: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(vec["rootKey"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let ark = AccountRootKey::from_bytes(root_bytes);
+        assert_eq!(
+            ark_fingerprint_hex(&ark),
+            vec["arkFingerprintHex"].as_str().unwrap()
+        );
+
+        let ce = &vec["chunkedEnvelope"];
+        let dek_bytes: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(ce["dek"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let dek = ObjectDek::from_bytes(dek_bytes);
+        let scope_id = ce["scopeId"].as_str().unwrap();
+        let object_id = ce["objectId"].as_str().unwrap();
+        let blob_id = ce["blobId"].as_str().unwrap();
+        let chunk_size = ce["chunkSize"].as_u64().unwrap() as usize;
+        let expected_plain = URL_SAFE_NO_PAD
+            .decode(ce["plain"].as_str().unwrap())
+            .unwrap();
+        let envelope = URL_SAFE_NO_PAD
+            .decode(ce["envelope"].as_str().unwrap())
+            .unwrap();
+        let expected_hmac = ce["contentHmacHex"].as_str().unwrap();
+
+        let header = parse_chunked_envelope_header(&envelope).expect("parse SKCS header");
+        assert_eq!(header.chunk_size, chunk_size);
+        assert_eq!(header.plain_len, expected_plain.len() as u64);
+        assert_eq!(header.blob_id, blob_id);
+
+        assert_eq!(
+            compute_content_hmac(&dek, &envelope).expect("compute hmac"),
+            expected_hmac
+        );
+        verify_content_hmac(&dek, &envelope, expected_hmac).expect("verify hmac");
+
+        let opened =
+            open_chunked_envelope(&dek, scope_id, object_id, &envelope, Some(expected_hmac))
+                .expect("open shared SKCS envelope");
+        assert_eq!(opened, expected_plain);
+
+        // Raw AssetSeal chunks content HMAC parity.
+        let mut raw_chunks = Vec::new();
+        for chunk_b64 in vec["assetSeal"]["chunks"].as_array().unwrap() {
+            raw_chunks
+                .extend_from_slice(&URL_SAFE_NO_PAD.decode(chunk_b64.as_str().unwrap()).unwrap());
+        }
+        assert_eq!(
+            compute_content_hmac(&dek, &raw_chunks).expect("raw chunks hmac"),
+            vec["assetSeal"]["rawCiphertextContentHmacHex"]
+                .as_str()
+                .unwrap()
+        );
+
+        // Negative: bad HMAC, wrong scope, tampered version, truncated envelope.
+        assert!(
+            open_chunked_envelope(&dek, scope_id, object_id, &envelope, Some(&"0".repeat(64)),)
+                .is_err()
+        );
+        assert!(open_chunked_envelope(&dek, "org_other", object_id, &envelope, None).is_err());
+        let mut bad_ver = envelope.clone();
+        bad_ver[4] = 2;
+        assert!(open_chunked_envelope(&dek, scope_id, object_id, &bad_ver, None).is_err());
+        assert!(open_chunked_envelope(&dek, scope_id, object_id, &envelope[..10], None).is_err());
+    }
 }

@@ -10,6 +10,7 @@ pub mod live;
 pub mod orgvault;
 pub mod peer;
 pub mod share;
+pub mod shed;
 pub mod socket;
 pub mod triggers;
 pub mod vault;

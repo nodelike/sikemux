@@ -2353,4 +2353,154 @@ mod tests {
             PolicyVerification::Valid
         );
     }
+
+    #[test]
+    fn shared_golden_vector_org_policy_v1() {
+        let raw = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../server/protocol/vectors/org-policy-v1.json"
+        ));
+        let vec: serde_json::Value =
+            serde_json::from_str(raw).expect("parse shared org-policy-v1.json");
+        let key_id = vec["signingKey"]["keyId"].as_str().unwrap();
+        let pub_bytes: [u8; 32] = hex::decode(vec["signingKey"]["publicKeyHex"].as_str().unwrap())
+            .expect("valid hex")
+            .try_into()
+            .expect("32-byte key");
+        let keys_required = PolicySigningKeys::new()
+            .with_key_id(key_id, pub_bytes)
+            .require_signed(true);
+
+        let parse_record = |val: &serde_json::Value| -> OrgAutonomyPolicyRecord {
+            OrgAutonomyPolicyRecord {
+                org_id: val["orgId"].as_str().unwrap().to_owned(),
+                org_name: "Acme Golden".to_owned(),
+                yolo_mode: val["yoloMode"].as_str().map(str::to_owned),
+                enforce_fail_closed: val["enforceFailClosed"].as_bool().unwrap(),
+                max_autonomous_shell_risk: val["maxAutonomousShellRisk"]
+                    .as_str()
+                    .map(str::to_owned),
+                allowed_cli_providers: val["allowedCliProviders"].as_array().map(|arr| {
+                    arr.iter()
+                        .map(|item| item.as_str().unwrap().to_owned())
+                        .collect()
+                }),
+                auto_mode_policy: val["autoModePolicy"].as_str().map(str::to_owned),
+                egress_mode: val["egressMode"].as_str().map(str::to_owned),
+                allowed_egress_domains: val["allowedEgressDomains"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|item| item.as_str().unwrap().to_owned())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                insight_sharing_level: val
+                    .get("insightSharingLevel")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+                policy_version: val["policyVersion"].as_u64(),
+                updated_at: val["updatedAt"].as_str().map(str::to_owned),
+                issued_at: val["issuedAt"].as_i64(),
+                expires_at: val["expiresAt"].as_i64(),
+                offline_grace_secs: val["offlineGraceSecs"].as_i64(),
+                policy_key_id: val["keyId"].as_str().map(str::to_owned),
+                policy_signature: val
+                    .get("signature")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+                synced_at: None,
+                a2a_enabled: val.get("a2aEnabled").and_then(serde_json::Value::as_bool),
+                a2a_max_trust: val
+                    .get("a2aMaxTrust")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+                a2a_max_wakes_per_hour: val
+                    .get("a2aMaxWakesPerHour")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|v| v as u32),
+                a2a_max_hops: val
+                    .get("a2aMaxHops")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|v| v as u8),
+                a2a_max_turns: val
+                    .get("a2aMaxTurns")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|v| v as u8),
+                require_device_approval: None,
+            }
+        };
+
+        // 1. Both 20-key full and 14-key pre-A2A canonical payloads & signatures match byte-for-byte.
+        for key in ["fullEnvelope20Keys", "baseEnvelope14Keys"] {
+            let entry = &vec[key];
+            let record = parse_record(&entry["record"]);
+            let payload_bytes = canonical_policy_payload(&record);
+            assert_eq!(
+                String::from_utf8(payload_bytes.clone()).unwrap(),
+                entry["canonicalPayload"].as_str().unwrap(),
+                "{key} canonical payload drifted"
+            );
+            assert_eq!(
+                hex::encode(&payload_bytes),
+                entry["canonicalPayloadHex"].as_str().unwrap(),
+                "{key} canonical payload hex drifted"
+            );
+            let now = entry["validOnlineNowSecs"].as_i64().unwrap();
+            assert_eq!(
+                verify_policy_record(&record, Some(&keys_required), true, now),
+                PolicyVerification::Valid,
+                "{key} online verification"
+            );
+        }
+
+        // Offline within grace window remains valid.
+        let full_rec = parse_record(&vec["fullEnvelope20Keys"]["record"]);
+        let offline_now = vec["fullEnvelope20Keys"]["validOfflineGraceNowSecs"]
+            .as_i64()
+            .unwrap();
+        assert_eq!(
+            verify_policy_record(&full_rec, Some(&keys_required), false, offline_now),
+            PolicyVerification::Valid
+        );
+
+        // 2. All negative cases fail closed.
+        for tc in vec["negativeCases"].as_array().unwrap() {
+            let name = tc["name"].as_str().unwrap();
+            let record = parse_record(&tc["record"]);
+            let reachable = tc["reachable"].as_bool().unwrap();
+            let now = tc["nowSecs"].as_i64().unwrap();
+            let require_signed = tc["requireSigned"].as_bool().unwrap();
+            let expected = tc["expectedStatus"].as_str().unwrap();
+            let keys = PolicySigningKeys::new()
+                .with_key_id(key_id, pub_bytes)
+                .require_signed(require_signed);
+            let mut result = verify_policy_record(&record, Some(&keys), reachable, now);
+            if matches!(result, PolicyVerification::Valid) {
+                if let Some(min_ver) = tc
+                    .get("minPolicyVersion")
+                    .and_then(serde_json::Value::as_u64)
+                {
+                    if let Some(ver) = record.policy_version {
+                        if ver < min_ver {
+                            result = PolicyVerification::Tampered {
+                                reason: format!("rollback v{ver} < v{min_ver}"),
+                            };
+                        }
+                    }
+                }
+            }
+            match expected {
+                "tampered" => assert!(
+                    matches!(result, PolicyVerification::Tampered { .. }),
+                    "case {name}: expected Tampered, got {result:?}"
+                ),
+                "stale" => assert!(
+                    matches!(result, PolicyVerification::Stale { .. }),
+                    "case {name}: expected Stale, got {result:?}"
+                ),
+                other => panic!("unexpected expectedStatus {other} in case {name}"),
+            }
+        }
+    }
 }

@@ -882,4 +882,128 @@ mod tests {
         assert_eq!(decoded_legacy.kind, PeerAgentMessageKind::Chat);
         assert!(decoded_legacy.work.is_none());
     }
+
+    #[test]
+    fn shared_golden_vector_peer_ticket_v2() {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SigningKey {
+            key_id: String,
+            public_key_hex: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ExpectedJson {
+            from: String,
+            to: String,
+            now: i64,
+            min_revocation_epoch: u64,
+            #[serde(default)]
+            offline_grace_secs: i64,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ValidCase {
+            ticket: PeerTicketV2,
+            canonical_message: String,
+            canonical_message_hex: String,
+            expected: ExpectedJson,
+            offline_grace_expected: ExpectedJson,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct NoScopeCase {
+            ticket: PeerTicketV2,
+            canonical_message: String,
+            expected: ExpectedJson,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct NegativeCase {
+            name: String,
+            ticket: PeerTicketV2,
+            expected: ExpectedJson,
+            expected_refusal: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct VectorFile {
+            signing_key: SigningKey,
+            valid: ValidCase,
+            valid_without_project_scope: NoScopeCase,
+            negative_cases: Vec<NegativeCase>,
+        }
+
+        let raw = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../server/protocol/vectors/peer-ticket-v2.json"
+        ));
+        let vec: VectorFile = serde_json::from_str(raw).expect("parse peer-ticket-v2.json");
+        let pub_bytes: [u8; 32] = hex::decode(&vec.signing_key.public_key_hex)
+            .expect("valid hex")
+            .try_into()
+            .expect("32-byte key");
+        let mut keys = TrustedKeys::default();
+        keys.insert(&vec.signing_key.key_id, pub_bytes);
+
+        let msg = ticket_v2_message(&vec.valid.ticket);
+        assert_eq!(msg, vec.valid.canonical_message);
+        assert_eq!(hex::encode(msg.as_bytes()), vec.valid.canonical_message_hex);
+
+        fn to_expected(e: &ExpectedJson) -> ExpectedV2<'_> {
+            ExpectedV2 {
+                from: &e.from,
+                to: &e.to,
+                now: e.now,
+                min_revocation_epoch: e.min_revocation_epoch,
+                offline_grace_secs: e.offline_grace_secs,
+            }
+        }
+        assert_eq!(
+            check_v2(&vec.valid.ticket, &keys, &to_expected(&vec.valid.expected)),
+            Ok(())
+        );
+        assert_eq!(
+            check_v2(
+                &vec.valid.ticket,
+                &keys,
+                &to_expected(&vec.valid.offline_grace_expected)
+            ),
+            Ok(())
+        );
+
+        assert_eq!(
+            ticket_v2_message(&vec.valid_without_project_scope.ticket),
+            vec.valid_without_project_scope.canonical_message
+        );
+        assert_eq!(
+            check_v2(
+                &vec.valid_without_project_scope.ticket,
+                &keys,
+                &to_expected(&vec.valid_without_project_scope.expected)
+            ),
+            Ok(())
+        );
+
+        for tc in &vec.negative_cases {
+            let err = check_v2(&tc.ticket, &keys, &to_expected(&tc.expected))
+                .expect_err(&format!("expected refusal for {}", tc.name));
+            let actual = match err {
+                Refusal::UnsupportedVersion => "unsupported_version",
+                Refusal::Unreadable => "unreadable",
+                Refusal::UnknownKey => "unknown_key",
+                Refusal::BadSignature => "bad_signature",
+                Refusal::TooLong => "too_long",
+                Refusal::NotYetValid => "not_yet_valid",
+                Refusal::Expired => "expired",
+                Refusal::Revoked => "revoked",
+                Refusal::WrongHost => "wrong_host",
+                Refusal::WrongPhone => "wrong_phone",
+                Refusal::SignedOut => "signed_out",
+                Refusal::WrongAccount => "wrong_account",
+                Refusal::LookOnly => "look_only",
+            };
+            assert_eq!(actual, tc.expected_refusal, "case {}", tc.name);
+        }
+    }
 }

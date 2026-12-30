@@ -10,8 +10,12 @@ on:
       - CLAUDE.md
       - DESIGN.md
       - RELEASE_NOTES.md
-      # server.yml checks and deploys the backend.
+      # server.yml checks and deploys the backend, except shared cross-language vectors/fixtures
+      # which Rust parity tests read directly and must always trigger CI on main pushes.
       - "server/**"
+      - "!server/protocol/vectors/**"
+      - "!server/protocol/fixtures/**"
+      - "!server/protocol/fixtures-core/**"
       # The phone workflows check the phone app.
       - "mobile/**"
       - ".github/workflows/mobile-*.yml"

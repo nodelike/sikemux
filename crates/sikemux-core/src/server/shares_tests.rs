@@ -597,3 +597,24 @@ async fn org_project_uses_orgproj_share_key_preserves_identity_and_purges_plaint
         .unwrap();
     assert!(share_keys(&core, &managed).is_empty());
 }
+
+#[test]
+fn shared_golden_vector_org_project_share_keys() {
+    let raw = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../server/protocol/vectors/org-share-keys.json"
+    ));
+    let vec: serde_json::Value =
+        serde_json::from_str(raw).expect("parse shared org-share-keys.json");
+    for case in vec["projectShareKeys"].as_array().unwrap() {
+        let label = case["label"].as_str().unwrap();
+        let org_id = case["orgId"].as_str().unwrap();
+        let project_id = case["projectId"].as_str().unwrap();
+        let expected_share_key = case["shareKey"].as_str().unwrap();
+        assert_eq!(
+            org_project_key(org_id, project_id),
+            expected_share_key,
+            "org_project_key drifted for {label}"
+        );
+    }
+}

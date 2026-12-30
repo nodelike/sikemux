@@ -1,25 +1,40 @@
-import type { CloudStateSlotType } from "../generated/types.ts";
-
+export const CLOUD_STATE_PRF_INPUT = "sikemux-cloud-ark-prf|v1";
+export const CLOUD_STATE_ENVELOPE_MAGIC = "SKCS";
 export const CLOUD_STATE_ENVELOPE_VERSION = 1;
 export const CLOUD_STATE_KEY_BYTES = 32;
 export const CLOUD_STATE_NONCE_BYTES = 12;
 export const CLOUD_STATE_TAG_BYTES = 16;
 export const CLOUD_STATE_NONCE_PREFIX_BYTES = 4;
-/** 1 MiB plaintext chunk size, aligned with shared/share/cipher.ts AssetSeal layout. */
+/** 1 MiB plaintext chunk size, matching `sikemux_crypto::asset::CHUNK_PLAIN_BYTES`. */
 export const CLOUD_STATE_CHUNK_PLAIN_BYTES = 1024 * 1024;
+const ENVELOPE_FIXED_HEADER_LEN = 4 + 1 + 4 + 8 + 2;
 
 const encoder = new TextEncoder();
+const decoder = new TextDecoder();
 
 export interface PrfSlotContext {
-  userId: string;
-  slotId: string;
-  slotType?: CloudStateSlotType;
+  account: string;
+  generation: number;
+  credentialId: string;
 }
 
 export interface ObjectDekContext {
   objectId: string;
   scopeId: string;
   epoch: number;
+}
+
+export interface AssetSealContext {
+  scopeId: string;
+  objectId: string;
+  blobId: string;
+}
+
+export interface ChunkedEnvelopeHeader {
+  chunkSize: number;
+  plainLen: number;
+  blobId: string;
+  bodyStart: number;
 }
 
 export interface AssetSealCipher {
@@ -118,9 +133,9 @@ function assertKeyLength(bytes: Uint8Array, label: string): void {
   }
 }
 
-function assertPositiveEpoch(epoch: number): void {
-  if (!Number.isSafeInteger(epoch) || epoch < 1) {
-    throw new Error(`epoch must be a positive integer, got ${epoch}`);
+function assertPositiveInt(value: number, label: string): void {
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`${label} must be a positive integer, got ${value}`);
   }
 }
 
@@ -151,7 +166,11 @@ async function hkdfDeriveBytes(
   return new Uint8Array(bits);
 }
 
-async function sealEnvelope(
+/**
+ * Matches `sikemux_crypto::aead::seal_with_nonce`:
+ * `base64url_nopad(nonce (12) || AES-256-GCM(key, nonce, aad, plaintext) || tag (16))`.
+ */
+async function sealBoundBytes(
   plaintext: Uint8Array,
   keyBytes: Uint8Array,
   aad: Uint8Array,
@@ -183,31 +202,25 @@ async function sealEnvelope(
     toArrayBuffer(plaintext),
   );
   const cipherBytes = new Uint8Array(cipherBuf);
-  const out = new Uint8Array(
-    1 + CLOUD_STATE_NONCE_BYTES + cipherBytes.byteLength,
-  );
-  out[0] = CLOUD_STATE_ENVELOPE_VERSION;
-  out.set(nonce, 1);
-  out.set(cipherBytes, 1 + CLOUD_STATE_NONCE_BYTES);
+  const out = new Uint8Array(CLOUD_STATE_NONCE_BYTES + cipherBytes.byteLength);
+  out.set(nonce, 0);
+  out.set(cipherBytes, CLOUD_STATE_NONCE_BYTES);
   return bytesToBase64Url(out);
 }
 
-async function openEnvelope(
-  envelope: string,
+async function openBoundBytes(
+  wrapped: string,
   keyBytes: Uint8Array,
   aad: Uint8Array,
 ): Promise<Uint8Array> {
   assertKeyLength(keyBytes, "unwrapping key");
-  const raw = base64UrlToBytes(envelope);
-  const minBytes = 1 + CLOUD_STATE_NONCE_BYTES + CLOUD_STATE_TAG_BYTES;
+  const raw = base64UrlToBytes(wrapped);
+  const minBytes = CLOUD_STATE_NONCE_BYTES + CLOUD_STATE_TAG_BYTES;
   if (raw.byteLength < minBytes) {
-    throw new Error("Encrypted envelope is truncated");
+    throw new Error("Encrypted payload is truncated");
   }
-  if (raw[0] !== CLOUD_STATE_ENVELOPE_VERSION) {
-    throw new Error(`Unsupported envelope version ${raw[0]}`);
-  }
-  const nonce = raw.subarray(1, 1 + CLOUD_STATE_NONCE_BYTES);
-  const ciphertext = raw.subarray(1 + CLOUD_STATE_NONCE_BYTES);
+  const nonce = raw.subarray(0, CLOUD_STATE_NONCE_BYTES);
+  const ciphertext = raw.subarray(CLOUD_STATE_NONCE_BYTES);
   const { subtle } = getCrypto();
   const key = await subtle.importKey(
     "raw",
@@ -229,17 +242,17 @@ async function openEnvelope(
   return new Uint8Array(plainBuf);
 }
 
-// --- PrfSlot (HKDF-SHA256 + AES-256-GCM) ---
+// --- PrfSlot (HKDF-SHA256 + AES-256-GCM, 1:1 with crates/sikemux-crypto/src/keybag.rs) ---
 
-export function prfSlotAadString(context: PrfSlotContext): string {
-  const slotType = context.slotType ?? "prf";
-  return `sikemux-cloud-state|keybag-slot|v1|${context.userId}|${context.slotId}|${slotType}`;
+export function prfSlotContextString(context: PrfSlotContext): string {
+  assertPositiveInt(context.generation, "generation");
+  return `sikemux-cloud-ark-prf|v1|${context.account}|${context.generation}|${context.credentialId}`;
 }
 
 export async function derivePrfSlotKek(
   prfOutput: Uint8Array,
   salt: Uint8Array,
-  context: Pick<PrfSlotContext, "userId" | "slotId">,
+  context: PrfSlotContext,
 ): Promise<Uint8Array> {
   if (prfOutput.byteLength < 16) {
     throw new Error("prfOutput must be at least 16 bytes");
@@ -247,9 +260,7 @@ export async function derivePrfSlotKek(
   if (salt.byteLength < 16) {
     throw new Error("salt must be at least 16 bytes");
   }
-  const info = encoder.encode(
-    `sikemux-cloud-state|prf-slot|v1|${context.userId}|${context.slotId}`,
-  );
+  const info = encoder.encode(prfSlotContextString(context));
   return hkdfDeriveBytes(prfOutput, salt, info, CLOUD_STATE_KEY_BYTES);
 }
 
@@ -260,8 +271,8 @@ export async function wrapArkWithPrfSlot(
   nonce?: Uint8Array,
 ): Promise<string> {
   assertKeyLength(ark, "ARK");
-  const aad = encoder.encode(prfSlotAadString(context));
-  return sealEnvelope(ark, kek, aad, nonce);
+  const aad = encoder.encode(prfSlotContextString(context));
+  return sealBoundBytes(ark, kek, aad, nonce);
 }
 
 export async function unwrapArkWithPrfSlot(
@@ -269,8 +280,8 @@ export async function unwrapArkWithPrfSlot(
   kek: Uint8Array,
   context: PrfSlotContext,
 ): Promise<Uint8Array> {
-  const aad = encoder.encode(prfSlotAadString(context));
-  const ark = await openEnvelope(wrappedArk, kek, aad);
+  const aad = encoder.encode(prfSlotContextString(context));
+  const ark = await openBoundBytes(wrappedArk, kek, aad);
   assertKeyLength(ark, "unwrapped ARK");
   return ark;
 }
@@ -288,11 +299,11 @@ export async function arkFingerprintHex(ark: Uint8Array): Promise<string> {
   return bytesToHex(new Uint8Array(digest));
 }
 
-// --- ObjectDEK Envelope (AAD-bound to objectId, scopeId, epoch) ---
+// --- ObjectDEK (AAD-bound to objectId, scopeId, epoch, 1:1 with crates/sikemux-crypto/src/object.rs) ---
 
-export function objectDekAadString(context: ObjectDekContext): string {
-  assertPositiveEpoch(context.epoch);
-  return `sikemux-cloud-state|object-dek|v1|${context.scopeId}|${context.epoch}|${context.objectId}`;
+export function objectDekContextString(context: ObjectDekContext): string {
+  assertPositiveInt(context.epoch, "epoch");
+  return `sikemux-cloud-dek|v1|${context.objectId}|${context.scopeId}|${context.epoch}`;
 }
 
 export async function wrapObjectDek(
@@ -302,8 +313,8 @@ export async function wrapObjectDek(
   nonce?: Uint8Array,
 ): Promise<string> {
   assertKeyLength(objectDek, "ObjectDEK");
-  const aad = encoder.encode(objectDekAadString(context));
-  return sealEnvelope(objectDek, scopeEpochKey, aad, nonce);
+  const aad = encoder.encode(objectDekContextString(context));
+  return sealBoundBytes(objectDek, scopeEpochKey, aad, nonce);
 }
 
 export async function unwrapObjectDek(
@@ -311,13 +322,21 @@ export async function unwrapObjectDek(
   scopeEpochKey: Uint8Array,
   context: ObjectDekContext,
 ): Promise<Uint8Array> {
-  const aad = encoder.encode(objectDekAadString(context));
-  const dek = await openEnvelope(wrappedDek, scopeEpochKey, aad);
+  const aad = encoder.encode(objectDekContextString(context));
+  const dek = await openBoundBytes(wrappedDek, scopeEpochKey, aad);
   assertKeyLength(dek, "unwrapped ObjectDEK");
   return dek;
 }
 
-// --- AssetSeal 1 MiB Chunked Encryption & Decryption ---
+// --- AssetSeal v2 1 MiB Chunked Encryption (1:1 with crates/sikemux-crypto/src/asset.rs) ---
+
+export function assetSealShareName(scopeId: string): string {
+  return `cloud|${scopeId}`;
+}
+
+export function assetSealAssetId(objectId: string, blobId: string): string {
+  return `object|${objectId}|${blobId}`;
+}
 
 export function assetSealChunkCount(
   plainSize: number,
@@ -371,33 +390,31 @@ function buildChunkNonce(prefix: Uint8Array, chunkIndex: number): Uint8Array {
 }
 
 function buildChunkAad(
-  context: ObjectDekContext,
+  share: string,
+  assetId: string,
   chunkIndex: number,
   isFinal: boolean,
 ): Uint8Array {
   return encoder.encode(
-    `sikemux-cloud-state|asset-chunk|v1|${context.scopeId}|${context.epoch}|${context.objectId}|${chunkIndex}|${isFinal ? 1 : 0}`,
+    `sikemux-share-chunk|v2|${share}|${assetId}|${chunkIndex}|${isFinal ? 1 : 0}`,
   );
 }
 
 export async function createAssetSealCipher(
-  params: ObjectDekContext & {
+  params: AssetSealContext & {
     objectDek: Uint8Array;
     chunkPlainBytes?: number;
   },
 ): Promise<AssetSealCipher> {
   assertKeyLength(params.objectDek, "ObjectDEK");
-  assertPositiveEpoch(params.epoch);
   const chunkPlainBytes =
     params.chunkPlainBytes ?? CLOUD_STATE_CHUNK_PLAIN_BYTES;
-  if (!Number.isSafeInteger(chunkPlainBytes) || chunkPlainBytes < 1) {
-    throw new Error(`chunkPlainBytes must be a positive integer`);
-  }
+  assertPositiveInt(chunkPlainBytes, "chunkPlainBytes");
 
-  const salt = encoder.encode(
-    `sikemux-cloud-state|asset-seal|v1|${params.scopeId}|${params.epoch}`,
-  );
-  const info = encoder.encode(params.objectId);
+  const share = assetSealShareName(params.scopeId);
+  const assetId = assetSealAssetId(params.objectId, params.blobId);
+  const salt = encoder.encode(`sikemux-share-asset|v2|${share}`);
+  const info = encoder.encode(assetId);
   const material = await hkdfDeriveBytes(
     params.objectDek,
     salt,
@@ -418,12 +435,6 @@ export async function createAssetSealCipher(
     ["encrypt", "decrypt"],
   );
 
-  const context: ObjectDekContext = {
-    objectId: params.objectId,
-    scopeId: params.scopeId,
-    epoch: params.epoch,
-  };
-
   async function encryptChunk(
     chunkIndex: number,
     plain: Uint8Array,
@@ -435,7 +446,7 @@ export async function createAssetSealCipher(
       );
     }
     const iv = buildChunkNonce(noncePrefix, chunkIndex);
-    const aad = buildChunkAad(context, chunkIndex, isFinal);
+    const aad = buildChunkAad(share, assetId, chunkIndex, isFinal);
     const buf = await subtle.encrypt(
       {
         name: "AES-GCM",
@@ -458,7 +469,7 @@ export async function createAssetSealCipher(
       throw new Error(`chunk ${chunkIndex} is shorter than the GCM tag`);
     }
     const iv = buildChunkNonce(noncePrefix, chunkIndex);
-    const aad = buildChunkAad(context, chunkIndex, isFinal);
+    const aad = buildChunkAad(share, assetId, chunkIndex, isFinal);
     const buf = await subtle.decrypt(
       {
         name: "AES-GCM",
@@ -590,6 +601,129 @@ export async function createAssetSealCipher(
   };
 }
 
+// --- SKCS v1 Chunked Envelope & Content HMAC (1:1 with crates/sikemux-remote/src/server/cloud_state/blob.rs) ---
+
+export function parseChunkedEnvelopeHeader(
+  prefix: Uint8Array,
+): ChunkedEnvelopeHeader {
+  if (prefix.byteLength < ENVELOPE_FIXED_HEADER_LEN) {
+    throw new Error("cloud state envelope is truncated");
+  }
+  const magic = decoder.decode(prefix.subarray(0, 4));
+  if (magic !== CLOUD_STATE_ENVELOPE_MAGIC) {
+    throw new Error("cloud state envelope has invalid magic");
+  }
+  const version = prefix[4];
+  if (version !== CLOUD_STATE_ENVELOPE_VERSION) {
+    throw new Error("unsupported cloud state envelope version");
+  }
+  const view = new DataView(
+    prefix.buffer,
+    prefix.byteOffset,
+    ENVELOPE_FIXED_HEADER_LEN,
+  );
+  const chunkSize = view.getUint32(5, false);
+  if (chunkSize === 0) {
+    throw new Error("cloud state envelope has zero chunk size");
+  }
+  const plainLenBig = view.getBigUint64(9, false);
+  const plainLen = Number(plainLenBig);
+  if (!Number.isSafeInteger(plainLen)) {
+    throw new Error("cloud state envelope plaintext exceeds safe integer");
+  }
+  const blobIdLen = view.getUint16(17, false);
+  const bodyStart = ENVELOPE_FIXED_HEADER_LEN + blobIdLen;
+  if (prefix.byteLength < bodyStart) {
+    throw new Error("cloud state envelope header exceeds payload length");
+  }
+  const blobId = decoder.decode(
+    prefix.subarray(ENVELOPE_FIXED_HEADER_LEN, bodyStart),
+  );
+  return { chunkSize, plainLen, blobId, bodyStart };
+}
+
+export async function sealChunkedEnvelope(params: {
+  objectDek: Uint8Array;
+  scopeId: string;
+  objectId: string;
+  blobId: string;
+  plaintext: Uint8Array;
+  chunkPlainBytes?: number;
+}): Promise<{ envelope: Uint8Array; contentHmac: string }> {
+  const chunkSize = params.chunkPlainBytes ?? CLOUD_STATE_CHUNK_PLAIN_BYTES;
+  assertPositiveInt(chunkSize, "chunkPlainBytes");
+  if (chunkSize > 0xffff_ffff) {
+    throw new Error("invalid cloud state chunk size");
+  }
+  const blobIdBytes = encoder.encode(params.blobId);
+  if (blobIdBytes.byteLength > 0xffff) {
+    throw new Error("cloud state blob id too long");
+  }
+  const cipher = await createAssetSealCipher({
+    objectDek: params.objectDek,
+    scopeId: params.scopeId,
+    objectId: params.objectId,
+    blobId: params.blobId,
+    chunkPlainBytes: chunkSize,
+  });
+  const body = await cipher.sealBytes(params.plaintext);
+  const envelope = new Uint8Array(
+    ENVELOPE_FIXED_HEADER_LEN + blobIdBytes.byteLength + body.byteLength,
+  );
+  envelope.set(encoder.encode(CLOUD_STATE_ENVELOPE_MAGIC), 0);
+  envelope[4] = CLOUD_STATE_ENVELOPE_VERSION;
+  const view = new DataView(
+    envelope.buffer,
+    envelope.byteOffset,
+    ENVELOPE_FIXED_HEADER_LEN,
+  );
+  view.setUint32(5, chunkSize, false);
+  view.setBigUint64(9, BigInt(params.plaintext.byteLength), false);
+  view.setUint16(17, blobIdBytes.byteLength, false);
+  envelope.set(blobIdBytes, ENVELOPE_FIXED_HEADER_LEN);
+  envelope.set(body, ENVELOPE_FIXED_HEADER_LEN + blobIdBytes.byteLength);
+  const contentHmac = await computeContentHmac(params.objectDek, envelope);
+  return { envelope, contentHmac };
+}
+
+export async function openChunkedEnvelope(params: {
+  objectDek: Uint8Array;
+  scopeId: string;
+  objectId: string;
+  envelope: Uint8Array;
+  expectedHmac?: string;
+}): Promise<Uint8Array> {
+  if (params.expectedHmac !== undefined) {
+    const ok = await verifyContentHmac(
+      params.objectDek,
+      params.envelope,
+      params.expectedHmac,
+    );
+    if (!ok) {
+      throw new Error("cloud state object content HMAC mismatch");
+    }
+  }
+  const header = parseChunkedEnvelopeHeader(params.envelope);
+  const body = params.envelope.subarray(header.bodyStart);
+  const expectedCipherLen = assetSealCipherSize(
+    header.plainLen,
+    header.chunkSize,
+  );
+  if (body.byteLength !== expectedCipherLen) {
+    throw new Error(
+      "cloud state envelope ciphertext length does not match header",
+    );
+  }
+  const cipher = await createAssetSealCipher({
+    objectDek: params.objectDek,
+    scopeId: params.scopeId,
+    objectId: params.objectId,
+    blobId: header.blobId,
+    chunkPlainBytes: header.chunkSize,
+  });
+  return cipher.openBytes(body);
+}
+
 export async function computeContentHmac(
   objectDek: Uint8Array,
   ciphertext: Uint8Array,
@@ -611,4 +745,18 @@ export async function computeContentHmac(
   );
   const mac = await subtle.sign("HMAC", key, toArrayBuffer(ciphertext));
   return bytesToHex(new Uint8Array(mac));
+}
+
+export async function verifyContentHmac(
+  objectDek: Uint8Array,
+  ciphertext: Uint8Array,
+  expectedHex: string,
+): Promise<boolean> {
+  const actual = await computeContentHmac(objectDek, ciphertext);
+  if (actual.length !== expectedHex.length) return false;
+  let diff = 0;
+  for (let i = 0; i < actual.length; i++) {
+    diff |= actual.charCodeAt(i) ^ expectedHex.charCodeAt(i);
+  }
+  return diff === 0;
 }
