@@ -102,12 +102,9 @@ fn resolve_org_id_for_cwd(core: &Core, cwd: &Path) -> Option<String> {
         return Some(org_id);
     }
     let folder = core.workspaces().project_of(cwd);
-    let folder_path = Path::new(&folder);
     let space_id = core
         .workspaces()
-        .projects()
-        .into_iter()
-        .find(|project| project.path == folder_path)
+        .project_by_path_or_id(&folder)
         .and_then(|project| project.space)?;
     let org_id = core
         .workspaces()
@@ -330,7 +327,12 @@ fn agent_project_and_cwd(core: &Core, agent_id: &str) -> Option<(Option<String>,
     if let Some(chat) = core.chats().get(agent_id) {
         return Some((project, chat.launch.cwd.clone()));
     }
-    agent.map(|a| (Some(a.project), a.cwd))
+    if let Some(agent) = agent {
+        return Some((Some(agent.project), agent.cwd));
+    }
+    core.chats()
+        .resting_snapshot(agent_id)
+        .map(|(launch, _, _)| (None, launch.cwd))
 }
 
 fn agent_provider(core: &Core, agent_id: &str) -> Option<String> {

@@ -846,6 +846,15 @@ pub(crate) fn mark_read_only(core: &Core, agent_id: &str) {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn is_read_only(core: &Core, agent_id: &str) -> bool {
+    core.swarm_safety()
+        .state
+        .locked()
+        .read_only_agents
+        .contains(agent_id)
+}
+
 pub(crate) fn is_queued_agent(core: &Core, agent_id: &str) -> bool {
     core.swarm_safety()
         .state

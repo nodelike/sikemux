@@ -2320,23 +2320,12 @@ mod tests {
             launcher: None,
             resume: None,
             dynamic_tail: None,
-            read_only: false,
         };
 
         // Invalid mode string must fail closed with an error instead of falling back to Bypass.
         assert!(
             start_for_host(&core, make_plan("ag-bad-mode", Some("not-a-mode"))).is_err(),
             "unrecognized permission mode must fail closed"
-        );
-
-        // Read-only remote workers must explicitly refuse PermissionMode::Bypass.
-        let mut ro_bypass = make_plan("ag-ro-bypass", Some("bypass"));
-        ro_bypass.read_only = true;
-        let ro_err = start_for_host(&core, ro_bypass)
-            .expect_err("read-only remote worker must refuse bypass permission mode");
-        assert!(
-            ro_err.contains("bypass"),
-            "unexpected read-only bypass error: {ro_err}"
         );
 
         // Legacy peer with mode: None targeting an untracked host mirror must fail closed to Safe.

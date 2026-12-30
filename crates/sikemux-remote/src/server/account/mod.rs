@@ -122,6 +122,7 @@ pub struct Account {
     /// The orgs in what clients are sent are what the account answered, not empty because this
     /// host has not heard.
     orgs_heard: AtomicBool,
+    stood_in: AtomicBool,
     /// Whether the most recent org policy sync reached the server.
     orgs_policy_reachable: AtomicBool,
     /// True when the persisted `orgs-policy.json` file was unreadable or corrupt on disk.
@@ -151,6 +152,7 @@ impl Default for Account {
             saved: Mutex::new(None),
             shown: Mutex::new(None),
             orgs_heard: AtomicBool::new(false),
+            stood_in: AtomicBool::new(false),
             orgs_policy_reachable: AtomicBool::new(true),
             orgs_policy_corrupt: AtomicBool::new(false),
             org_policies: Mutex::new(None),
@@ -321,6 +323,7 @@ impl Account {
 
     /// Sets the account view directly for in-process tests without contacting the accounts server.
     pub fn stand_in(&self, info: AccountInfo) {
+        self.stood_in.store(true, Ordering::Release);
         *self.shown.locked() = Some(info);
         self.orgs_heard.store(true, Ordering::Release);
     }
@@ -410,6 +413,9 @@ pub async fn show(core: &Core) {
 /// changed. A sign-in the account let go of while the host was not looking
 /// is forgotten here.
 pub async fn show_on(core: &Core, server: &ServerContext) {
+    if server.account.stood_in.load(Ordering::Acquire) {
+        return;
+    }
     let owner = server.remote.owner();
     let mut saved = saved_on(server).await;
     let has_key = server.remote.host_key().is_some();

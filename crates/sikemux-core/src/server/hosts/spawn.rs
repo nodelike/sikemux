@@ -640,20 +640,7 @@ pub(crate) async fn spawn_on(
     } else {
         named.project.as_str()
     };
-    let wanted_mode = core.workspaces().worker_permission_mode(&lead, &provider);
-    let wanted_mode =
-        if is_read_only && wanted_mode == sikemux_wire::protocol::PermissionMode::Bypass {
-            sikemux_wire::protocol::PermissionMode::WorkspaceWrite
-        } else {
-            wanted_mode
-        };
-    let (clamped_mode, _) = crate::server::yolo_policy::enforce_launch_for_project(
-        core,
-        Some(project_key),
-        &cwd,
-        wanted_mode,
-        &provider,
-    );
+    let clamped_mode = remote_worker_permission_mode(core, &lead, project_key, &cwd, &provider);
     let Handed {
         name,
         answer,
@@ -1216,12 +1203,6 @@ pub(super) async fn start_here(
     if params.cli.trim().is_empty() {
         return Err("the worker needs a cli".into());
     }
-    if params.code.read_only
-        && params.lead.mode.as_deref()
-            == Some(sikemux_wire::protocol::PermissionMode::Bypass.as_str())
-    {
-        return Err("read-only remote workers cannot run with permission mode bypass".into());
-    }
     if core.names().get(&params.agent_id).is_some() {
         return Err("that agent already runs here".into());
     }
@@ -1334,7 +1315,6 @@ pub(super) async fn start_here(
         launcher,
         resume: None,
         dynamic_tail: params.dynamic_tail.clone(),
-        read_only: tree.read_only,
     };
     let started = {
         let core = core.clone();
@@ -2087,6 +2067,27 @@ pub(crate) async fn hire_elsewhere(
     }))
 }
 
+/// Resolves the permission mode for a worker spawned on a linked host, inheriting the lead's
+/// mode (including YOLO for read-only workers, which stay isolated via detached worktrees and
+/// zero commit return) while still enforcing provider caps and org autonomy policy.
+fn remote_worker_permission_mode(
+    core: &Core,
+    lead: &crate::server::workspace::Lead,
+    project_key: &str,
+    cwd: &std::path::Path,
+    provider: &str,
+) -> sikemux_wire::protocol::PermissionMode {
+    let wanted_mode = core.workspaces().worker_permission_mode(lead, provider);
+    let (clamped_mode, _) = crate::server::yolo_policy::enforce_launch_for_project(
+        core,
+        Some(project_key),
+        cwd,
+        wanted_mode,
+        provider,
+    );
+    clamped_mode
+}
+
 /// A worker named for a spawn that never started, which frees its name.
 pub(crate) fn never_started(core: &Core, hired: &Hired) {
     match &hired.host {
@@ -2203,5 +2204,404 @@ mod remote_only_tests {
             bundle_count, 0,
             "remote_only must never create local bundles"
         );
+    }
+
+    fn init_git_repo(path: &std::path::Path) {
+        std::fs::create_dir_all(path).expect("repo dir");
+        Git::quick(path)
+            .trimmed(&["init", "--quiet"])
+            .expect("git init");
+        Git::quick(path)
+            .trimmed(&["config", "user.email", "test@sikemux.local"])
+            .expect("git email");
+        Git::quick(path)
+            .trimmed(&["config", "user.name", "Test"])
+            .expect("git name");
+        std::fs::write(path.join("README.md"), "hello\n").expect("write readme");
+        Git::quick(path).trimmed(&["add", "."]).expect("git add");
+        Git::quick(path)
+            .trimmed(&["commit", "--quiet", "-m", "init"])
+            .expect("git commit");
+    }
+
+    fn enable_test_launchers(core: &Core, dir: &std::path::Path) {
+        let stub = dir.join("stub-agent.sh");
+        std::fs::write(&stub, "#!/bin/sh\nexec sleep 30\n").expect("write stub");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod stub");
+        }
+        let launchers: Vec<_> = core
+            .workspaces()
+            .offered()
+            .into_iter()
+            .filter(|l| matches!(l.agent.provider.as_str(), "antigravity" | "claude"))
+            .map(|mut l| {
+                l.program = Some(stub.clone());
+                l
+            })
+            .collect();
+        core.workspaces().set_launchers(launchers);
+    }
+
+    fn launched_permission_mode(
+        core: &Core,
+        agent_id: &str,
+    ) -> sikemux_wire::protocol::PermissionMode {
+        use crate::server::chat_state::ChatParts;
+        core.chats()
+            .get(agent_id)
+            .map(|chat| chat.current_launch().permission_mode)
+            .or_else(|| {
+                core.chats()
+                    .resting_snapshot(agent_id)
+                    .map(|(launch, _, _)| launch.permission_mode)
+            })
+            .expect("worker chat launched")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remote_readonly_worker_inherits_bypass_on_sender_and_receiver_with_isolation() {
+        use sikemux_wire::protocol::PermissionMode;
+
+        use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt, Lead};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data = tmp.path().join("data");
+        let repo = tmp.path().join("sikemux-repo");
+        std::fs::create_dir_all(&data).expect("data dir");
+        init_git_repo(&repo);
+
+        let core = Core::new(Default::default(), Some(&data)).expect("core");
+        enable_test_launchers(&core, tmp.path());
+        let project = add_project(&core, AddProjectParams::at(repo.clone()))
+            .await
+            .expect("add project");
+
+        // Sender side: YOLO lead spawning a remote read_only worker preserves Bypass.
+        let yolo_lead = Lead {
+            provider: "claude".into(),
+            launch: None,
+            launcher: Some("claude".into()),
+            permission_mode: Some(PermissionMode::Bypass),
+        };
+        let sender_mode =
+            remote_worker_permission_mode(&core, &yolo_lead, &project.id, &repo, "antigravity");
+        assert_eq!(sender_mode, PermissionMode::Bypass);
+
+        // Receiver side: start_here with code.read_only=true and lead.mode=Some("bypass")
+        // starts in Bypass while cutting an isolated detached worktree and marking read_only.
+        let packed = code::package_for_read_only(&repo, project.identity.clone()).expect("pack");
+        assert!(packed.code.read_only);
+        let agent_id = "agent-ro-yolo-worker".to_owned();
+        let params = SpawnParams {
+            agent_id: agent_id.clone(),
+            name: "Yagami".into(),
+            lead: LeadParams {
+                agent_id: "agent-chief-lead".into(),
+                name: "Chief".into(),
+                cli: "claude".into(),
+                mode: Some(sender_mode.as_str().to_owned()),
+            },
+            cli: "antigravity".into(),
+            model: None,
+            effort: None,
+            title: Some("Inspect read-only".into()),
+            reports: true,
+            prompt: "Run ls and cargo --version".into(),
+            branch: None,
+            code: packed.code,
+            dynamic_tail: None,
+            research_delta: None,
+            lead_lineage: Vec::new(),
+        };
+        start_here(&core, "host-lead", params, None)
+            .await
+            .expect("remote read_only worker must start in Bypass");
+
+        assert_eq!(
+            launched_permission_mode(&core, &agent_id),
+            PermissionMode::Bypass,
+            "remote read_only worker must inherit YOLO (Bypass), not downgrade to Safe"
+        );
+        let tree = core
+            .hosts()
+            .team
+            .tree(&agent_id)
+            .expect("read_only worker tree tracked");
+        assert!(tree.read_only, "tree must stay marked read_only");
+        assert_ne!(
+            tree.path, repo,
+            "read_only worker must run in an isolated detached worktree"
+        );
+        assert!(
+            tree.branch.is_empty(),
+            "detached read_only worktree must not create a named branch"
+        );
+        assert!(
+            crate::server::swarm_safety::is_read_only(&core, &agent_id),
+            "read_only worker must be marked in swarm_safety"
+        );
+        crate::server::chat_state::ChatParts::chats(&*core)
+            .stop_and_wait(&agent_id)
+            .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remote_readonly_worker_still_clamps_under_org_yolo_policy() {
+        use std::collections::HashMap;
+
+        use sikemux_calls::workspace::{AddProjectParams, SpacesParams, UpdateProjectParams};
+        use sikemux_drivers::policy::ActionScope;
+        use sikemux_view::device::{AccountInfo, AccountOrg, OrgRole};
+        use sikemux_view::workspace::SpaceInfo;
+        use sikemux_wire::protocol::PermissionMode;
+
+        use crate::server::account::OrgAutonomyPolicyRecord;
+        use crate::server::remote_state::RemoteParts;
+        use crate::server::workspace::{
+            add_project, set_spaces, update_project, AddProjectParamsExt, Lead,
+        };
+        use crate::server::yolo_policy;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let data = tmp.path().join("data");
+        let repo = tmp.path().join("acme-repo");
+        std::fs::create_dir_all(&data).expect("data dir");
+        init_git_repo(&repo);
+
+        let core = Core::new(Default::default(), Some(&data)).expect("core");
+        enable_test_launchers(&core, tmp.path());
+        core.account().stand_in(AccountInfo {
+            name: Some("Tester".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: vec![AccountOrg {
+                id: "org-acme".into(),
+                name: "Acme".into(),
+                role: OrgRole::Member,
+                active: true,
+                preview: false,
+                hidden: false,
+                logo: None,
+            }],
+        });
+        core.account().set_orgs_policy_reachable(true);
+
+        let project = add_project(&core, AddProjectParams::at(repo.clone()))
+            .await
+            .expect("add project");
+        set_spaces(
+            &core,
+            SpacesParams {
+                spaces: vec![SpaceInfo {
+                    id: "space-acme".into(),
+                    name: "Acme".into(),
+                    icon: String::new(),
+                    browser_profile: None,
+                    org_id: Some("org-acme".into()),
+                    chief: None,
+                    overlap_spaces: Vec::new(),
+                }],
+            },
+        )
+        .expect("set spaces");
+        update_project(
+            &core,
+            UpdateProjectParams::space(project.id.clone(), Some("space-acme".into())),
+        )
+        .expect("attach project to org space");
+
+        let yolo_lead = Lead {
+            provider: "claude".into(),
+            launch: None,
+            launcher: Some("claude".into()),
+            permission_mode: Some(PermissionMode::Bypass),
+        };
+        let packed = code::package_for_read_only(&repo, project.identity.clone()).expect("pack");
+
+        // 1. Org policy `yolo_mode: "disabled"` clamps both sender and receiver.
+        let mut disabled_map = HashMap::new();
+        disabled_map.insert(
+            "org-acme".to_owned(),
+            OrgAutonomyPolicyRecord {
+                org_id: "org-acme".into(),
+                org_name: "Acme".into(),
+                yolo_mode: Some("disabled".into()),
+                enforce_fail_closed: false,
+                ..OrgAutonomyPolicyRecord::default()
+            },
+        );
+        core.account().set_autonomy_policies(disabled_map);
+
+        assert_eq!(
+            remote_worker_permission_mode(&core, &yolo_lead, &project.id, &repo, "antigravity"),
+            PermissionMode::WorkspaceWrite
+        );
+        assert_eq!(
+            remote_worker_permission_mode(&core, &yolo_lead, &project.id, &repo, "claude"),
+            PermissionMode::Auto
+        );
+
+        let disabled_agent = "agent-ro-org-disabled".to_owned();
+        start_here(
+            &core,
+            "host-lead",
+            SpawnParams {
+                agent_id: disabled_agent.clone(),
+                name: "Veldora".into(),
+                lead: LeadParams {
+                    agent_id: "agent-chief-lead".into(),
+                    name: "Chief".into(),
+                    cli: "claude".into(),
+                    mode: Some(PermissionMode::Bypass.as_str().to_owned()),
+                },
+                cli: "antigravity".into(),
+                model: None,
+                effort: None,
+                title: Some("Disabled org check".into()),
+                reports: true,
+                prompt: "Inspect repo".into(),
+                branch: None,
+                code: packed.code.clone(),
+                dynamic_tail: None,
+                research_delta: None,
+                lead_lineage: Vec::new(),
+            },
+            None,
+        )
+        .await
+        .expect("start_here with org disabled policy");
+        assert_eq!(
+            launched_permission_mode(&core, &disabled_agent),
+            PermissionMode::WorkspaceWrite
+        );
+
+        // 2. Org policy `yolo_mode: "internal_only"` allows internal launch in Bypass while
+        //    blocking ExternalOrProduction actions; adding a `read_only` shell risk cap clamps
+        //    even read_only remote workers down to Safe on both sender and receiver.
+        let mut internal_map = HashMap::new();
+        internal_map.insert(
+            "org-acme".to_owned(),
+            OrgAutonomyPolicyRecord {
+                org_id: "org-acme".into(),
+                org_name: "Acme".into(),
+                yolo_mode: Some("internal_only".into()),
+                enforce_fail_closed: false,
+                ..OrgAutonomyPolicyRecord::default()
+            },
+        );
+        core.account().set_autonomy_policies(internal_map);
+        assert_eq!(
+            remote_worker_permission_mode(&core, &yolo_lead, &project.id, &repo, "antigravity"),
+            PermissionMode::Bypass
+        );
+        let internal_agent = "agent-ro-org-internal".to_owned();
+        start_here(
+            &core,
+            "host-lead",
+            SpawnParams {
+                agent_id: internal_agent.clone(),
+                name: "Rimuru".into(),
+                lead: LeadParams {
+                    agent_id: "agent-chief-lead".into(),
+                    name: "Chief".into(),
+                    cli: "claude".into(),
+                    mode: Some(PermissionMode::Bypass.as_str().to_owned()),
+                },
+                cli: "antigravity".into(),
+                model: None,
+                effort: None,
+                title: Some("Internal-only org check".into()),
+                reports: true,
+                prompt: "Inspect repo".into(),
+                branch: None,
+                code: packed.code.clone(),
+                dynamic_tail: None,
+                research_delta: None,
+                lead_lineage: Vec::new(),
+            },
+            None,
+        )
+        .await
+        .expect("start_here with internal_only policy");
+        assert_eq!(
+            launched_permission_mode(&core, &internal_agent),
+            PermissionMode::Bypass
+        );
+        assert!(
+            yolo_policy::check_agent_bypass(&core, &internal_agent, ActionScope::Internal)
+                .is_allowed()
+        );
+        assert!(!yolo_policy::check_agent_bypass(
+            &core,
+            &internal_agent,
+            ActionScope::ExternalOrProduction,
+        )
+        .is_allowed());
+
+        let mut capped_map = HashMap::new();
+        capped_map.insert(
+            "org-acme".to_owned(),
+            OrgAutonomyPolicyRecord {
+                org_id: "org-acme".into(),
+                org_name: "Acme".into(),
+                yolo_mode: Some("internal_only".into()),
+                max_autonomous_shell_risk: Some("read_only".into()),
+                enforce_fail_closed: false,
+                ..OrgAutonomyPolicyRecord::default()
+            },
+        );
+        core.account().set_autonomy_policies(capped_map);
+        assert_eq!(
+            remote_worker_permission_mode(&core, &yolo_lead, &project.id, &repo, "antigravity"),
+            PermissionMode::WorkspaceWrite
+        );
+        let capped_agent = "agent-ro-org-capped".to_owned();
+        start_here(
+            &core,
+            "host-lead",
+            SpawnParams {
+                agent_id: capped_agent.clone(),
+                name: "Benimaru".into(),
+                lead: LeadParams {
+                    agent_id: "agent-chief-lead".into(),
+                    name: "Chief".into(),
+                    cli: "claude".into(),
+                    mode: Some(PermissionMode::Bypass.as_str().to_owned()),
+                },
+                cli: "antigravity".into(),
+                model: None,
+                effort: None,
+                title: Some("Shell-capped org check".into()),
+                reports: true,
+                prompt: "Inspect repo".into(),
+                branch: None,
+                code: packed.code,
+                dynamic_tail: None,
+                research_delta: None,
+                lead_lineage: Vec::new(),
+            },
+            None,
+        )
+        .await
+        .expect("start_here with shell-capped policy");
+        assert_eq!(
+            launched_permission_mode(&core, &capped_agent),
+            PermissionMode::WorkspaceWrite
+        );
+        for id in [&disabled_agent, &internal_agent, &capped_agent] {
+            crate::server::chat_state::ChatParts::chats(&*core)
+                .stop_and_wait(id)
+                .await;
+        }
     }
 }
