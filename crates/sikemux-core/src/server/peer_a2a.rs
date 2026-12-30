@@ -1772,6 +1772,10 @@ pub(crate) fn resolve_bound_folder(
     binding: &ProjectBinding,
 ) -> Result<String, String> {
     let scope_id = ticket.scope_id();
+    let has_project_scope = ticket
+        .project_scope
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
     match binding {
         ProjectBinding::RepoHash(hash) => {
             if let Some(folder) = core.peer().a2a.bound_project_uid(scope_id, hash) {
@@ -1796,10 +1800,12 @@ pub(crate) fn resolve_bound_folder(
                     return authorize_bound_folder(core, &ticket.to_org, &folder, false);
                 }
             }
-            if let Some(folder) =
-                crate::server::peer_work::org_space_home_folder(core, &ticket.to_org)
-            {
-                return authorize_bound_folder(core, &ticket.to_org, &folder, true);
+            if has_project_scope && !shares::hidden(core, &ticket.to_org) {
+                if let Some(folder) =
+                    crate::server::peer_work::org_space_home_folder(core, &ticket.to_org)
+                {
+                    return authorize_bound_folder(core, &ticket.to_org, &folder, false);
+                }
             }
             Err("no local project is bound to this repository hash".into())
         }
@@ -1808,12 +1814,33 @@ pub(crate) fn resolve_bound_folder(
                 return authorize_bound_folder(core, &ticket.to_org, &folder, true);
             }
             if uid == &shares::org_space_key(&ticket.to_org) {
-                if let Some(folder) =
-                    crate::server::peer_work::org_space_home_folder(core, &ticket.to_org)
-                {
-                    return authorize_bound_folder(core, &ticket.to_org, &folder, true);
+                if !shares::hidden(core, &ticket.to_org) {
+                    if let Some(folder) =
+                        crate::server::peer_work::org_space_home_folder(core, &ticket.to_org)
+                    {
+                        return authorize_bound_folder(core, &ticket.to_org, &folder, false);
+                    }
                 }
+                return Err("no local project is bound to this project UID".into());
             }
+            let normalized_uid = if let Some(rest) = uid.strip_prefix("orgproj:") {
+                let Some((org, id)) = rest.split_once(':') else {
+                    return Err("invalid org project UID".into());
+                };
+                if org.trim().is_empty() || id.trim().is_empty() {
+                    return Err("invalid org project UID".into());
+                }
+                if !orgs_match(core, org, &ticket.to_org) {
+                    return Err("project belongs to a different organization".into());
+                }
+                id
+            } else {
+                let stripped = uid.strip_prefix("proj:").unwrap_or(uid.as_str());
+                if stripped.trim().is_empty() {
+                    return Err("invalid project UID".into());
+                }
+                stripped
+            };
             for known in core.workspaces().projects() {
                 if core.hosts().copies.home_of(core, &known).is_some() || known.space_home {
                     continue;
@@ -1821,7 +1848,7 @@ pub(crate) fn resolve_bound_folder(
                 let matches_org_project = known
                     .org_project
                     .as_ref()
-                    .is_some_and(|link| link.org_project_id == *uid);
+                    .is_some_and(|link| link.org_project_id == normalized_uid);
                 let matches_local =
                     known.id == *uid || known.identity.as_deref() == Some(uid.as_str());
                 if !matches_org_project && !matches_local {
@@ -1830,10 +1857,12 @@ pub(crate) fn resolve_bound_folder(
                 let folder = known.path.to_string_lossy().into_owned();
                 return authorize_bound_folder(core, &ticket.to_org, &folder, false);
             }
-            if let Some(folder) =
-                crate::server::peer_work::org_space_home_folder(core, &ticket.to_org)
-            {
-                return authorize_bound_folder(core, &ticket.to_org, &folder, true);
+            if has_project_scope && !shares::hidden(core, &ticket.to_org) {
+                if let Some(folder) =
+                    crate::server::peer_work::org_space_home_folder(core, &ticket.to_org)
+                {
+                    return authorize_bound_folder(core, &ticket.to_org, &folder, false);
+                }
             }
             Err("no local project is bound to this project UID".into())
         }

@@ -1018,12 +1018,11 @@ pub(crate) async fn flush_outbox(core: &Arc<Core>, org: Option<&str>, member: Op
                         }
                     }
                 }
-                let org_space = shares::org_space_key(&entry.org);
                 let local_project_id = match &msg.project {
                     sikemux_accounts::peer::ProjectBinding::ProjectUid(uid)
-                        if !uid.trim().is_empty() && uid != &org_space =>
+                        if uuid::Uuid::parse_str(uid.trim()).is_ok() =>
                     {
-                        Some(uid.clone())
+                        Some(uid.trim().to_owned())
                     }
                     _ => None,
                 };

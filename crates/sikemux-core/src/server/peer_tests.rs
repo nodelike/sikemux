@@ -1766,5 +1766,143 @@ async fn resolve_bound_folder_routes_uncloned_org_project_to_org_space_but_respe
     let err = crate::server::peer_a2a::resolve_bound_folder(&core, &ticket, &binding)
         .expect_err("paused local org project must reject instead of falling back");
     assert!(err.contains("paused"), "{err}");
+
+    // P1-1: prefixed `proj:` and `orgproj:<org>:<id>` bindings must hit the local paused project
+    // and reject instead of falling back to org space home.
+    let err_proj = crate::server::peer_a2a::resolve_bound_folder(
+        &core,
+        &ticket,
+        &ProjectBinding::ProjectUid("proj:org-proj-academy".into()),
+    )
+    .expect_err("proj:-prefixed paused local project must reject instead of falling back");
+    assert!(err_proj.contains("paused"), "{err_proj}");
+
+    let err_orgproj = crate::server::peer_a2a::resolve_bound_folder(
+        &core,
+        &ticket,
+        &ProjectBinding::ProjectUid(format!("orgproj:{org_id}:org-proj-academy")),
+    )
+    .expect_err("orgproj:-prefixed paused local project must reject instead of falling back");
+    assert!(err_orgproj.contains("paused"), "{err_orgproj}");
+
+    // Malformed or cross-org `orgproj:` bindings fail closed immediately without falling back.
+    assert!(crate::server::peer_a2a::resolve_bound_folder(
+        &core,
+        &ticket,
+        &ProjectBinding::ProjectUid("orgproj:malformed".into()),
+    )
+    .is_err());
+    let err_cross = crate::server::peer_a2a::resolve_bound_folder(
+        &core,
+        &ticket,
+        &ProjectBinding::ProjectUid("orgproj:org-other:org-proj-other".into()),
+    )
+    .expect_err("cross-org orgproj UID must reject immediately");
+    assert!(err_cross.contains("different organization"), "{err_cross}");
+
+    // P2-2: unscoped tickets (`project_scope: None`) must not trigger uncloned-project fallback.
+    let mut unscoped_ticket = ticket.clone();
+    unscoped_ticket.project_scope = None;
+    assert!(crate::server::peer_a2a::resolve_bound_folder(
+        &core,
+        &unscoped_ticket,
+        &ProjectBinding::ProjectUid("org-proj-uncloned".into()),
+    )
+    .is_err());
+    assert!(crate::server::peer_a2a::resolve_bound_folder(
+        &core,
+        &unscoped_ticket,
+        &ProjectBinding::RepoHash("deadbeef".into()),
+    )
+    .is_err());
+    // Explicit org_space_key still routes cleanly without project_scope.
+    let explicit_space = crate::server::peer_a2a::resolve_bound_folder(
+        &core,
+        &unscoped_ticket,
+        &ProjectBinding::ProjectUid(shares::org_space_key(&org_id)),
+    )
+    .expect("explicit org_space_key must still route to active org space home");
+    assert_eq!(explicit_space, space_home);
+
+    // P1-2: hidden org fails closed on inbound uncloned-project and org-space fallbacks.
+    core.account().stand_in(AccountInfo {
+        name: Some("Kishore".into()),
+        email: None,
+        picture_hash: None,
+        staff: false,
+        flags: Vec::new(),
+        features: None,
+        last_fold_id: None,
+        pending_approval: false,
+        pending_approval_reason: None,
+        orgs: vec![AccountOrg {
+            id: org_id.clone(),
+            name: "SwishX".into(),
+            role: OrgRole::Owner,
+            active: true,
+            preview: false,
+            hidden: true,
+            logo: None,
+        }],
+    });
+    assert!(
+        crate::server::peer_a2a::resolve_bound_folder(
+            &core,
+            &ticket,
+            &ProjectBinding::ProjectUid("org-proj-uncloned".into()),
+        )
+        .is_err(),
+        "hidden org must fail closed on uncloned ProjectUid fallback"
+    );
+    assert!(
+        crate::server::peer_a2a::resolve_bound_folder(
+            &core,
+            &ticket,
+            &ProjectBinding::RepoHash("deadbeef".into()),
+        )
+        .is_err(),
+        "hidden org must fail closed on uncloned RepoHash fallback"
+    );
+    assert!(
+        crate::server::peer_a2a::resolve_bound_folder(
+            &core,
+            &ticket,
+            &ProjectBinding::ProjectUid(shares::org_space_key(&org_id)),
+        )
+        .is_err(),
+        "hidden org must fail closed on explicit org_space_key fallback"
+    );
+
+    // Inactive Team plan (non-hidden) must also fail closed via `authorize_bound_folder(..., false)`.
+    core.account().stand_in(AccountInfo {
+        name: Some("Kishore".into()),
+        email: None,
+        picture_hash: None,
+        staff: false,
+        flags: Vec::new(),
+        features: None,
+        last_fold_id: None,
+        pending_approval: false,
+        pending_approval_reason: None,
+        orgs: vec![AccountOrg {
+            id: org_id.clone(),
+            name: "SwishX".into(),
+            role: OrgRole::Owner,
+            active: false,
+            preview: false,
+            hidden: false,
+            logo: None,
+        }],
+    });
+    assert!(
+        crate::server::peer_a2a::resolve_bound_folder(
+            &core,
+            &ticket,
+            &ProjectBinding::ProjectUid("org-proj-uncloned".into()),
+        )
+        .is_err(),
+        "inactive org must fail closed on org space fallback"
+    );
+
     let _ = local_folder;
 }
