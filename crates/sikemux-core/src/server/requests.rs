@@ -1165,13 +1165,13 @@ impl Dispatcher<'_> {
                 spawn_core(permit, async move {
                     let started_at = Instant::now();
                     let result = blocking(move || {
-                        let dir = core.config().attachment_dir.clone().ok_or_else(|| {
-                            CoreError::from("this host has nowhere to keep files")
-                        })?;
                         core.chats().running(&agent_id).map(drop).or_else(|error| {
                             (agent_id == THOUGHTS_OWNER || core.open_agents().contains(&agent_id))
                                 .then_some(())
                                 .ok_or(error)
+                        })?;
+                        let dir = core.config().attachment_dir.clone().ok_or_else(|| {
+                            CoreError::from("this host has nowhere to keep files")
                         })?;
                         attachments::save(&dir, &name, &mime, &data)
                     })
