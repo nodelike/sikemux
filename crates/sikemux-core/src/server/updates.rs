@@ -79,6 +79,25 @@ const STARTS_BEFORE_ROLL_BACK: u32 = 3;
 /// How long an update may download or install before it counts as failed.
 const WORKING_LIMIT: Duration = Duration::from_secs(30 * 60);
 const WATCH_EVERY: Duration = Duration::from_secs(30);
+/// Maximum zstd window log (2^27 = 128 MiB) matching `zstd -19 --long=27`.
+const ZSTD_WINDOW_LOG_MAX: u32 = 27;
+/// Hard cap on uncompressed bytes streamed out of a desktop update archive (512 MiB).
+const MAX_UNCOMPRESSED_UPDATE_BYTES: u64 = sikemux_release::LARGEST_FILE;
+const MAX_TAR_STDERR_BYTES: u64 = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MacArchiveFormat {
+    Gzip,
+    Zstd,
+}
+
+fn select_mac_update(asset: &Asset) -> (Product, Asset, MacArchiveFormat) {
+    if let Some(zst) = asset.zst_asset() {
+        (Product::MacAppZst, zst, MacArchiveFormat::Zstd)
+    } else {
+        (Product::MacApp, asset.clone(), MacArchiveFormat::Gzip)
+    }
+}
 
 /// Where to fetch the release `available` names.
 #[derive(Clone)]
@@ -1183,6 +1202,16 @@ impl Drop for RemoveOnDrop {
     }
 }
 
+struct RemoveDirOnDrop(Option<PathBuf>);
+
+impl Drop for RemoveDirOnDrop {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
 async fn put_in_place(
     core: &Core,
     app: &OwnApp,
@@ -1202,13 +1231,18 @@ async fn put_in_place(
             .edit_for(core, id, |held| held.installed = true);
         return Ok(());
     }
+    let (product, download_asset, mac_format) = match app {
+        OwnApp::Bundle(_) => {
+            let (product, asset, format) = select_mac_update(&found.asset);
+            (product, asset, Some(format))
+        }
+        OwnApp::AppImage(_) => (Product::AppImage, found.asset.clone(), None),
+        OwnApp::Installer => (Product::Installer, found.asset.clone(), None),
+        OwnApp::Host => (Product::HostCore, found.asset.clone(), None),
+    };
+    release_feed::validate_asset_url(&download_asset.url)?;
     let update = Update {
-        product: match app {
-            OwnApp::Bundle(_) => Product::MacApp,
-            OwnApp::AppImage(_) => Product::AppImage,
-            OwnApp::Installer => Product::Installer,
-            OwnApp::Host => Product::HostCore,
-        },
+        product,
         version: found.version.clone(),
         running: Version::parse(&core.config().build.version).map_err(|error| error.to_string())?,
         channel: release_feed::takes(channel(core)),
@@ -1223,7 +1257,11 @@ async fn put_in_place(
             setup
         }
         OwnApp::Bundle(_) => {
-            std::env::temp_dir().join(format!("sikemux-update-{}-{id}.tar.gz", std::process::id()))
+            let ext = match mac_format {
+                Some(MacArchiveFormat::Zstd) => "tar.zst",
+                _ => "tar.gz",
+            };
+            std::env::temp_dir().join(format!("sikemux-update-{}-{id}.{ext}", std::process::id()))
         }
         // Beside the AppImage, so putting it in place is one rename on the same disk.
         OwnApp::AppImage(file) => beside(file, "update")?,
@@ -1233,7 +1271,7 @@ async fn put_in_place(
     };
     let mut cleanup = RemoveOnDrop(Some(archive.clone()));
     let mut last = Instant::now();
-    release_feed::fetch_verified(&update, &found.asset, &key, &archive, |done, total| {
+    release_feed::fetch_verified(&update, &download_asset, &key, &archive, |done, total| {
         if last.elapsed() >= PROGRESS_EVERY || total == Some(done) {
             last = Instant::now();
             core.updates().edit_for(core, id, |held| {
@@ -1255,9 +1293,10 @@ async fn put_in_place(
     #[cfg(target_os = "macos")]
     let bundle = matches!(app, OwnApp::Bundle(_));
     let (app, unpack) = (app.clone(), archive.clone());
+    let format = mac_format.unwrap_or(MacArchiveFormat::Gzip);
     let swapped = blocking(move || {
         match &app {
-            OwnApp::Bundle(bundle) => swap(bundle, &unpack),
+            OwnApp::Bundle(bundle) => swap(bundle, &unpack, format),
             OwnApp::AppImage(file) => replace_appimage(file, &unpack),
             OwnApp::Installer => Err("the installer replaces the app".to_owned()),
             OwnApp::Host => Err("root puts a host's core in place".to_owned()),
@@ -1329,7 +1368,16 @@ pub(crate) fn previous_bundle(bundle: &Path) -> Option<PathBuf> {
 
 /// Puts the app in `archive` in place of `bundle`, keeping the old one beside it to go back
 /// to, so a failure leaves the app as it was.
-fn swap(bundle: &Path, archive: &Path) -> Result<(), String> {
+fn swap(bundle: &Path, archive: &Path, format: MacArchiveFormat) -> Result<(), String> {
+    swap_with_limit(bundle, archive, format, MAX_UNCOMPRESSED_UPDATE_BYTES)
+}
+
+fn swap_with_limit(
+    bundle: &Path,
+    archive: &Path,
+    format: MacArchiveFormat,
+    max_uncompressed_bytes: u64,
+) -> Result<(), String> {
     let parent = bundle.parent().ok_or("the app is not in a folder")?;
     let name = bundle
         .file_name()
@@ -1343,38 +1391,264 @@ fn swap(bundle: &Path, archive: &Path) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(&staging);
     let _ = std::fs::remove_dir_all(&old);
     std::fs::create_dir(&staging).map_err(cannot)?;
-    let unpacked = sikemux_process::user_environment::command("/usr/bin/tar")
-        .arg("-xzf")
-        .arg(archive)
-        .arg("-C")
-        .arg(&staging)
-        .output()
-        .map_err(|error| error.to_string())?;
-    if !unpacked.status.success() {
-        let _ = std::fs::remove_dir_all(&staging);
-        let detail = String::from_utf8_lossy(&unpacked.stderr).trim().to_owned();
+    let _cleanup_staging = RemoveDirOnDrop(Some(staging.clone()));
+
+    unpack_archive(archive, &staging, format, max_uncompressed_bytes)?;
+    let new = validate_unpacked_bundle(&staging)?;
+
+    std::fs::rename(bundle, &old).map_err(cannot)?;
+    if let Err(error) = std::fs::rename(&new, bundle) {
+        let _ = std::fs::rename(&old, bundle);
+        return Err(cannot(error));
+    }
+    Ok(())
+}
+
+fn unpack_archive(
+    archive: &Path,
+    staging: &Path,
+    format: MacArchiveFormat,
+    max_uncompressed_bytes: u64,
+) -> Result<(), String> {
+    match format {
+        MacArchiveFormat::Gzip => {
+            let unpacked = sikemux_process::user_environment::command("/usr/bin/tar")
+                .arg("-xzf")
+                .arg(archive)
+                .arg("-C")
+                .arg(staging)
+                .output()
+                .map_err(|error| error.to_string())?;
+            if !unpacked.status.success() {
+                let detail = String::from_utf8_lossy(&unpacked.stderr).trim().to_owned();
+                return Err(if detail.is_empty() {
+                    format!("could not unpack update ({})", unpacked.status)
+                } else {
+                    format!("could not unpack update: {detail}")
+                });
+            }
+            Ok(())
+        }
+        MacArchiveFormat::Zstd => unpack_zstd_tar(archive, staging, max_uncompressed_bytes),
+    }
+}
+
+/// Streams a verified `.tar.zst` archive through libzstd (128 MiB `--long=27` window) into
+/// `/usr/bin/tar -xf -`, enforcing `max_uncompressed_bytes` so a crafted stream cannot OOM
+/// or fill disk.
+fn unpack_zstd_tar(
+    archive: &Path,
+    staging: &Path,
+    max_uncompressed_bytes: u64,
+) -> Result<(), String> {
+    use std::io::{ErrorKind, Read, Write};
+
+    let file = std::fs::File::open(archive)
+        .map_err(|error| format!("could not open update archive: {error}"))?;
+    let mut decoder = zstd::stream::read::Decoder::new(file)
+        .map_err(|error| format!("could not initialize zstd decoder: {error}"))?;
+    decoder
+        .window_log_max(ZSTD_WINDOW_LOG_MAX)
+        .map_err(|error| format!("could not configure zstd window limit: {error}"))?;
+
+    let mut child = sikemux_process::user_environment::command("/usr/bin/tar")
+        .args(["-xf", "-", "-C"])
+        .arg(staging)
+        .stdin(sikemux_process::command::Stdio::piped())
+        .stdout(sikemux_process::command::Stdio::null())
+        .stderr(sikemux_process::command::Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("could not start tar: {error}"))?;
+
+    let tar_stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "tar did not expose stdin".to_owned())?;
+    let tar_stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "tar did not expose stderr".to_owned())?;
+
+    let mut total_uncompressed: u64 = 0;
+    let mut size_exceeded = false;
+    let mut decode_err: Option<std::io::Error> = None;
+    let mut write_err: Option<std::io::Error> = None;
+
+    let (status, stderr_bytes) = std::thread::scope(|scope| {
+        let stderr_reader = scope.spawn(move || {
+            let mut out = Vec::new();
+            let _ = tar_stderr.take(MAX_TAR_STDERR_BYTES).read_to_end(&mut out);
+            out
+        });
+
+        let mut buf = [0u8; 64 * 1024];
+        let mut stdin_opt = Some(tar_stdin);
+        loop {
+            match decoder.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total_uncompressed = total_uncompressed.saturating_add(n as u64);
+                    if total_uncompressed > max_uncompressed_bytes {
+                        size_exceeded = true;
+                        break;
+                    }
+                    if let Some(stdin) = stdin_opt.as_mut() {
+                        let Some(chunk) = buf.get(..n) else {
+                            decode_err = Some(std::io::Error::other(
+                                "zstd decoder returned more bytes than buffer length",
+                            ));
+                            break;
+                        };
+                        if let Err(error) = stdin.write_all(chunk) {
+                            if error.kind() == ErrorKind::BrokenPipe {
+                                // tar may exit early after its two zero EOF blocks before
+                                // trailing record padding; close stdin and keep draining zstd
+                                // within the cap unless tar already exited with an error.
+                                stdin_opt = None;
+                                if child
+                                    .try_wait()
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|st| !st.success())
+                                {
+                                    break;
+                                }
+                            } else {
+                                write_err = Some(error);
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    decode_err = Some(error);
+                    break;
+                }
+            }
+        }
+        drop(stdin_opt);
+        if size_exceeded || decode_err.is_some() || write_err.is_some() {
+            let _ = child.kill();
+        }
+        let status = child.wait();
+        let stderr_bytes = stderr_reader.join().unwrap_or_default();
+        (status, stderr_bytes)
+    });
+
+    if size_exceeded {
+        return Err(format!(
+            "update archive exceeds maximum uncompressed size ({max_uncompressed_bytes} bytes)"
+        ));
+    }
+    if let Some(error) = decode_err {
+        return Err(format!("could not decompress update archive: {error}"));
+    }
+    if let Some(error) = write_err {
+        return Err(format!("could not feed update archive to tar: {error}"));
+    }
+    let status = status.map_err(|error| format!("could not wait for tar: {error}"))?;
+    if !status.success() {
+        let detail = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
         return Err(if detail.is_empty() {
-            format!("could not unpack update ({})", unpacked.status)
+            format!("could not unpack update ({status})")
         } else {
             format!("could not unpack update: {detail}")
         });
     }
-    let new = std::fs::read_dir(&staging)
-        .map_err(|error| error.to_string())?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .find(|path| path.extension().is_some_and(|extension| extension == "app"));
-    let Some(new) = new else {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err("the download holds no app".into());
-    };
-    std::fs::rename(bundle, &old).map_err(cannot)?;
-    if let Err(error) = std::fs::rename(&new, bundle) {
-        let _ = std::fs::rename(&old, bundle);
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(cannot(error));
+    Ok(())
+}
+
+/// Ensures `staging` holds a single `.app` directory with no escaping symlinks or special files
+/// before touching the live bundle.
+fn validate_unpacked_bundle(staging: &Path) -> Result<PathBuf, String> {
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(staging).map_err(|error| error.to_string())? {
+        entries.push(entry.map_err(|error| error.to_string())?.path());
     }
-    let _ = std::fs::remove_dir_all(&staging);
+    if entries.len() != 1 {
+        return Err(if entries.is_empty() {
+            "the download holds no app".into()
+        } else {
+            "the download holds unexpected entries beside the app".into()
+        });
+    }
+    let app_path = entries.remove(0);
+    let meta = std::fs::symlink_metadata(&app_path).map_err(|error| error.to_string())?;
+    if meta.file_type().is_symlink()
+        || !meta.is_dir()
+        || !app_path
+            .extension()
+            .is_some_and(|extension| extension == "app")
+    {
+        return Err("the download holds no app".into());
+    }
+    let canonical_app_root =
+        sikemux_process::files::real_path(&app_path).map_err(|error| error.to_string())?;
+    validate_bundle_tree(&app_path, 0, &canonical_app_root)?;
+    Ok(app_path)
+}
+
+fn validate_bundle_tree(dir: &Path, depth: usize, canonical_app_root: &Path) -> Result<(), String> {
+    use std::path::Component;
+
+    for entry in std::fs::read_dir(dir).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
+        let file_type = meta.file_type();
+        if file_type.is_dir() {
+            validate_bundle_tree(&path, depth + 1, canonical_app_root)?;
+        } else if file_type.is_file() {
+            continue;
+        } else if file_type.is_symlink() {
+            let target = std::fs::read_link(&path).map_err(|error| error.to_string())?;
+            if target.is_absolute() {
+                return Err(format!(
+                    "update archive contains an absolute symlink: {}",
+                    path.display()
+                ));
+            }
+            let mut cur_depth = depth;
+            for component in target.components() {
+                match component {
+                    Component::CurDir => {}
+                    Component::Normal(_) => cur_depth += 1,
+                    Component::ParentDir => {
+                        if cur_depth == 0 {
+                            return Err(format!(
+                                "update archive contains a symlink escaping the app bundle: {}",
+                                path.display()
+                            ));
+                        }
+                        cur_depth -= 1;
+                    }
+                    Component::RootDir | Component::Prefix(_) => {
+                        return Err(format!(
+                            "update archive contains an absolute symlink: {}",
+                            path.display()
+                        ));
+                    }
+                }
+            }
+            let resolved = sikemux_process::files::real_path(&path).map_err(|error| {
+                format!(
+                    "update archive contains a broken symlink: {} ({error})",
+                    path.display()
+                )
+            })?;
+            if !resolved.starts_with(canonical_app_root) {
+                return Err(format!(
+                    "update archive contains a symlink escaping the app bundle: {}",
+                    path.display()
+                ));
+            }
+        } else {
+            return Err(format!(
+                "update archive contains an unsupported special file: {}",
+                path.display()
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1397,6 +1671,7 @@ mod tests {
         Asset {
             signature: "sig".into(),
             url: format!("https://example.invalid/{name}"),
+            zst: None,
         }
     }
 
@@ -1451,5 +1726,241 @@ mod tests {
         assert!(!escalate_in_flight(&mut held, false, false));
         assert!(escalate_in_flight(&mut held, true, false));
         assert!(held.status.forced);
+    }
+
+    #[test]
+    fn mac_update_prefers_zst_and_falls_back_to_gzip() {
+        let gz_only = Asset {
+            signature: "gz-sig".into(),
+            url: "https://github.com/nodelike/sikemux/releases/download/v0.6.11/Sikemux.app.tar.gz"
+                .into(),
+            zst: None,
+        };
+        let (product, chosen, format) = select_mac_update(&gz_only);
+        assert_eq!(product, Product::MacApp);
+        assert_eq!(format, MacArchiveFormat::Gzip);
+        assert_eq!(chosen.signature, "gz-sig");
+        assert!(chosen.url.ends_with("Sikemux.app.tar.gz"));
+
+        let dual = Asset {
+            zst: Some(release_feed::AssetFile {
+                signature: "zst-sig".into(),
+                url: "https://github.com/nodelike/sikemux/releases/download/v0.6.11/Sikemux.app.tar.zst"
+                    .into(),
+            }),
+            ..gz_only
+        };
+        let (product, chosen, format) = select_mac_update(&dual);
+        assert_eq!(product, Product::MacAppZst);
+        assert_eq!(format, MacArchiveFormat::Zstd);
+        assert_eq!(chosen.signature, "zst-sig");
+        assert!(chosen.url.ends_with("Sikemux.app.tar.zst"));
+    }
+
+    #[cfg(unix)]
+    fn pack_tar_zst_long27(src_parent: &Path, entries: &[&str], out_path: &Path) {
+        use std::io::Write;
+
+        let tar_out = sikemux_process::user_environment::command("/usr/bin/tar")
+            .arg("-cf")
+            .arg("-")
+            .arg("-C")
+            .arg(src_parent)
+            .args(entries)
+            .output()
+            .expect("run /usr/bin/tar");
+        assert!(
+            tar_out.status.success(),
+            "tar failed: {}",
+            String::from_utf8_lossy(&tar_out.stderr)
+        );
+        let out_file = std::fs::File::create(out_path).expect("create zst file");
+        let mut encoder = zstd::stream::write::Encoder::new(out_file, 3).expect("zstd encoder");
+        encoder.include_checksum(true).expect("zstd checksum");
+        encoder
+            .long_distance_matching(true)
+            .expect("zstd long distance matching");
+        encoder
+            .window_log(ZSTD_WINDOW_LOG_MAX)
+            .expect("zstd window_log(27)");
+        encoder.write_all(&tar_out.stdout).expect("encode tar");
+        encoder.finish().expect("finish zstd");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zstd_long27_roundtrip_swaps_bundle_and_preserves_internal_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let live_bundle = dir.path().join("Sikemux.app");
+        std::fs::create_dir_all(live_bundle.join("Contents/MacOS")).unwrap();
+        std::fs::write(live_bundle.join("Contents/version.txt"), b"0.6.10").unwrap();
+
+        // Build a mock new bundle with >16 MiB separation between matching chunks so
+        // --long=27 (128 MiB window) is genuinely exercised end-to-end.
+        let build_root = dir.path().join("build");
+        let new_app = build_root.join("Sikemux.app");
+        let core_dir = new_app.join("Contents/Helpers/Sikemux Core.app/Contents/MacOS");
+        let app_dir = new_app.join("Contents/MacOS");
+        std::fs::create_dir_all(&core_dir).unwrap();
+        std::fs::create_dir_all(&app_dir).unwrap();
+
+        let shared_pattern: Vec<u8> = (0usize..1024 * 1024)
+            .map(|i| ((i * 31) & 0xff) as u8)
+            .collect();
+        let filler: Vec<u8> = (0usize..17 * 1024 * 1024)
+            .map(|i| ((i.wrapping_mul(17) ^ (i >> 7)) & 0xff) as u8)
+            .collect();
+        std::fs::write(app_dir.join("sikemux"), &shared_pattern).unwrap();
+        std::fs::write(new_app.join("Contents/spacer.bin"), &filler).unwrap();
+        std::fs::write(core_dir.join("sikemux-host"), &shared_pattern).unwrap();
+        std::fs::write(new_app.join("Contents/version.txt"), b"0.6.11").unwrap();
+        std::os::unix::fs::symlink(
+            "../Helpers/Sikemux Core.app/Contents/MacOS/sikemux-host",
+            app_dir.join("sikemux-host"),
+        )
+        .unwrap();
+
+        let archive = dir.path().join("Sikemux.app.tar.zst");
+        pack_tar_zst_long27(&build_root, &["Sikemux.app"], &archive);
+
+        swap(&live_bundle, &archive, MacArchiveFormat::Zstd).expect("swap .tar.zst");
+
+        assert_eq!(
+            std::fs::read(live_bundle.join("Contents/version.txt")).unwrap(),
+            b"0.6.11"
+        );
+        assert_eq!(
+            std::fs::read(live_bundle.join("Contents/MacOS/sikemux")).unwrap(),
+            shared_pattern
+        );
+        assert_eq!(
+            std::fs::read_link(live_bundle.join("Contents/MacOS/sikemux-host")).unwrap(),
+            PathBuf::from("../Helpers/Sikemux Core.app/Contents/MacOS/sikemux-host")
+        );
+        let previous = previous_bundle(&live_bundle).unwrap();
+        assert_eq!(
+            std::fs::read(previous.join("Contents/version.txt")).unwrap(),
+            b"0.6.10"
+        );
+        assert!(!dir.path().join(".Sikemux.app.update").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zstd_decompression_bomb_and_corrupt_stream_leave_live_bundle_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let live_bundle = dir.path().join("Sikemux.app");
+        std::fs::create_dir_all(&live_bundle).unwrap();
+        std::fs::write(live_bundle.join("version.txt"), b"keep-me").unwrap();
+
+        let build_root = dir.path().join("build");
+        let bomb_app = build_root.join("Sikemux.app");
+        std::fs::create_dir_all(&bomb_app).unwrap();
+        std::fs::write(bomb_app.join("zeros.bin"), vec![0u8; 512 * 1024]).unwrap();
+
+        let archive = dir.path().join("bomb.tar.zst");
+        pack_tar_zst_long27(&build_root, &["Sikemux.app"], &archive);
+        assert!(
+            std::fs::metadata(&archive).unwrap().len() < 4096,
+            "compressed bomb fixture should be tiny"
+        );
+
+        let err = swap_with_limit(&live_bundle, &archive, MacArchiveFormat::Zstd, 64 * 1024)
+            .expect_err("must reject archive exceeding uncompressed size cap");
+        assert!(err.contains("maximum uncompressed size"), "{err}");
+        assert_eq!(
+            std::fs::read(live_bundle.join("version.txt")).unwrap(),
+            b"keep-me"
+        );
+        assert!(!dir.path().join(".Sikemux.app.update").exists());
+
+        // Truncated/corrupt zstd stream must also fail without modifying live_bundle.
+        let corrupt = dir.path().join("corrupt.tar.zst");
+        let mut bytes = std::fs::read(&archive).unwrap();
+        bytes.truncate(bytes.len() / 2);
+        std::fs::write(&corrupt, &bytes).unwrap();
+        let err = swap(&live_bundle, &corrupt, MacArchiveFormat::Zstd)
+            .expect_err("must reject truncated zstd stream");
+        assert!(
+            err.contains("decompress") || err.contains("unpack"),
+            "{err}"
+        );
+        assert_eq!(
+            std::fs::read(live_bundle.join("version.txt")).unwrap(),
+            b"keep-me"
+        );
+        assert!(!dir.path().join(".Sikemux.app.update").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zstd_escaping_symlink_and_unexpected_entries_rejected_before_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let live_bundle = dir.path().join("Sikemux.app");
+        std::fs::create_dir_all(&live_bundle).unwrap();
+        std::fs::write(live_bundle.join("version.txt"), b"original").unwrap();
+
+        // 1. Escaping relative symlink inside bundle.
+        let rel_root = dir.path().join("rel");
+        std::fs::create_dir_all(rel_root.join("Sikemux.app/Contents")).unwrap();
+        std::os::unix::fs::symlink(
+            "../../../etc/passwd",
+            rel_root.join("Sikemux.app/Contents/evil"),
+        )
+        .unwrap();
+        let rel_archive = dir.path().join("rel-escape.tar.zst");
+        pack_tar_zst_long27(&rel_root, &["Sikemux.app"], &rel_archive);
+        let err = swap(&live_bundle, &rel_archive, MacArchiveFormat::Zstd)
+            .expect_err("must reject escaping relative symlink");
+        assert!(err.contains("escaping"), "{err}");
+        assert_eq!(
+            std::fs::read(live_bundle.join("version.txt")).unwrap(),
+            b"original"
+        );
+
+        // 2. Absolute symlink inside bundle.
+        let abs_root = dir.path().join("abs");
+        std::fs::create_dir_all(abs_root.join("Sikemux.app/Contents")).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", abs_root.join("Sikemux.app/Contents/abs"))
+            .unwrap();
+        let abs_archive = dir.path().join("abs-escape.tar.zst");
+        pack_tar_zst_long27(&abs_root, &["Sikemux.app"], &abs_archive);
+        let err = swap(&live_bundle, &abs_archive, MacArchiveFormat::Zstd)
+            .expect_err("must reject absolute symlink");
+        assert!(err.contains("absolute symlink"), "{err}");
+        assert_eq!(
+            std::fs::read(live_bundle.join("version.txt")).unwrap(),
+            b"original"
+        );
+
+        // 3. Chained relative symlinks that lexically appear inside .app but resolve outside.
+        let chain_root = dir.path().join("chain");
+        std::fs::create_dir_all(chain_root.join("Sikemux.app/Contents")).unwrap();
+        std::os::unix::fs::symlink("..", chain_root.join("Sikemux.app/Contents/up")).unwrap();
+        std::os::unix::fs::symlink("up/..", chain_root.join("Sikemux.app/Contents/escape"))
+            .unwrap();
+        let chain_archive = dir.path().join("chain-escape.tar.zst");
+        pack_tar_zst_long27(&chain_root, &["Sikemux.app"], &chain_archive);
+        let err = swap(&live_bundle, &chain_archive, MacArchiveFormat::Zstd)
+            .expect_err("must reject chained escaping symlink");
+        assert!(err.contains("escaping"), "{err}");
+        assert_eq!(
+            std::fs::read(live_bundle.join("version.txt")).unwrap(),
+            b"original"
+        );
+
+        // 4. Extra sibling entry beside Sikemux.app.
+        let extra_root = dir.path().join("extra");
+        std::fs::create_dir_all(extra_root.join("Sikemux.app")).unwrap();
+        std::fs::write(extra_root.join("rogue.txt"), b"nope").unwrap();
+        let extra_archive = dir.path().join("extra.tar.zst");
+        pack_tar_zst_long27(&extra_root, &["Sikemux.app", "rogue.txt"], &extra_archive);
+        let err = swap(&live_bundle, &extra_archive, MacArchiveFormat::Zstd)
+            .expect_err("must reject extra entries beside .app");
+        assert!(err.contains("unexpected entries"), "{err}");
+        assert_eq!(
+            std::fs::read(live_bundle.join("version.txt")).unwrap(),
+            b"original"
+        );
     }
 }

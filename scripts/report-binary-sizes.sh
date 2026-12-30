@@ -15,12 +15,22 @@ entries=()
 
 while (($# > 0)); do
   case "$1" in
-    --baseline) baseline="$2"; shift 2 ;;
-    --write-baseline) write_baseline="$2"; shift 2 ;;
-    --sha) current_sha="$2"; shift 2 ;;
-    --title) title="$2"; shift 2 ;;
-    --raw-warn-bytes) raw_warn_bytes="$2"; shift 2 ;;
-    --gz-warn-bytes) gz_warn_bytes="$2"; shift 2 ;;
+    --baseline|--write-baseline|--sha|--title|--raw-warn-bytes|--gz-warn-bytes)
+      if (($# < 2)); then
+        echo "Ignoring option without value: $1" >&2
+        shift
+        continue
+      fi
+      case "$1" in
+        --baseline) baseline="$2" ;;
+        --write-baseline) write_baseline="$2" ;;
+        --sha) current_sha="$2" ;;
+        --title) title="$2" ;;
+        --raw-warn-bytes) raw_warn_bytes="$2" ;;
+        --gz-warn-bytes) gz_warn_bytes="$2" ;;
+      esac
+      shift 2
+      ;;
     --*) echo "Ignoring unknown option: $1" >&2; shift ;;
     *) entries+=("$1"); shift ;;
   esac
@@ -36,7 +46,7 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 0
 fi
 
-python3 - "$baseline" "$write_baseline" "$current_sha" "$title" "$raw_warn_bytes" "$gz_warn_bytes" "${GITHUB_STEP_SUMMARY:-}" "${entries[@]}" <<'PY'
+python3 - "$baseline" "$write_baseline" "$current_sha" "$title" "$raw_warn_bytes" "$gz_warn_bytes" "${GITHUB_STEP_SUMMARY:-}" "${entries[@]}" <<'PY' || true
 from __future__ import annotations
 
 import json
@@ -45,14 +55,17 @@ import pathlib
 import subprocess
 import sys
 
-baseline_path = sys.argv[1]
-write_baseline_path = sys.argv[2]
-current_sha = sys.argv[3] or "unknown"
-title = sys.argv[4] or "Binary sizes"
-raw_warn_bytes = int(sys.argv[5])
-gz_warn_bytes = int(sys.argv[6])
-summary_path = sys.argv[7]
-entry_args = sys.argv[8:]
+
+def parse_nonneg_int(raw: str, default: int) -> int:
+    try:
+        val = int(raw)
+        return val if val >= 0 else default
+    except ValueError:
+        return default
+
+
+def is_plain_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def fmt_mib(num_bytes: int) -> str:
@@ -70,7 +83,7 @@ def fmt_delta_kib(delta: int | None) -> str:
 
 def gzip_size_bytes(file_path: pathlib.Path) -> int:
     proc = subprocess.Popen(
-        ["gzip", "-6", "-c", str(file_path)],
+        ["gzip", "-6", "-c", "--", str(file_path)],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
@@ -87,103 +100,131 @@ def gzip_size_bytes(file_path: pathlib.Path) -> int:
     return total
 
 
-baseline_data: dict | None = None
-if baseline_path:
-    bp = pathlib.Path(baseline_path)
-    if bp.is_file():
+def main() -> None:
+    baseline_path = sys.argv[1]
+    write_baseline_path = sys.argv[2]
+    current_sha = sys.argv[3] or "unknown"
+    title = sys.argv[4] or "Binary sizes"
+    raw_warn_bytes = parse_nonneg_int(sys.argv[5], 400 * 1024)
+    gz_warn_bytes = parse_nonneg_int(sys.argv[6], 150 * 1024)
+    summary_path = sys.argv[7]
+    entry_args = sys.argv[8:]
+
+    baseline_data: dict | None = None
+    if baseline_path:
+        bp = pathlib.Path(baseline_path)
+        if bp.is_file():
+            try:
+                loaded = json.loads(bp.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict) and isinstance(loaded.get("binaries"), dict):
+                    baseline_data = loaded
+                else:
+                    print(f"Ignoring malformed baseline JSON at {baseline_path}", file=sys.stderr)
+            except Exception as exc:
+                print(f"Ignoring unreadable baseline JSON at {baseline_path}: {exc}", file=sys.stderr)
+
+    raw_sha = baseline_data.get("sha") if baseline_data else None
+    base_sha = raw_sha if isinstance(raw_sha, str) else ""
+    base_short = base_sha[:9] if base_sha else ""
+    base_binaries = baseline_data.get("binaries", {}) if baseline_data else {}
+
+    measured: dict[str, dict[str, int]] = {}
+    rows: list[tuple[str, int, int | None, int, int | None, str]] = []
+    warnings: list[str] = []
+
+    for item in entry_args:
+        if "=" in item:
+            label, raw_path = item.split("=", 1)
+        else:
+            raw_path = item
+            label = os.path.basename(item)
+        file_path = pathlib.Path(raw_path)
+        if not file_path.is_file():
+            print(f"Skipping missing binary {label} ({raw_path})", file=sys.stderr)
+            continue
         try:
-            loaded = json.loads(bp.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict) and isinstance(loaded.get("binaries"), dict):
-                baseline_data = loaded
-            else:
-                print(f"Ignoring malformed baseline JSON at {baseline_path}", file=sys.stderr)
+            raw_bytes = file_path.stat().st_size
+            gz_bytes = gzip_size_bytes(file_path)
         except Exception as exc:
-            print(f"Ignoring unreadable baseline JSON at {baseline_path}: {exc}", file=sys.stderr)
+            print(f"Skipping unreadable binary {label} ({raw_path}): {exc}", file=sys.stderr)
+            continue
+        measured[label] = {"raw_bytes": raw_bytes, "gz_bytes": gz_bytes}
 
-base_sha = str(baseline_data.get("sha", "")) if baseline_data else ""
-base_short = base_sha[:9] if base_sha else ""
-base_binaries = baseline_data.get("binaries", {}) if baseline_data else {}
+        prev = base_binaries.get(label) if isinstance(base_binaries, dict) else None
+        delta_raw: int | None = None
+        delta_gz: int | None = None
+        status = "ok"
+        if (
+            isinstance(prev, dict)
+            and is_plain_int(prev.get("raw_bytes"))
+            and is_plain_int(prev.get("gz_bytes"))
+        ):
+            delta_raw = raw_bytes - prev["raw_bytes"]
+            delta_gz = gz_bytes - prev["gz_bytes"]
+            if delta_raw > raw_warn_bytes or delta_gz > gz_warn_bytes:
+                status = "⚠️ regression"
+                reasons = []
+                if delta_raw > raw_warn_bytes:
+                    reasons.append(f"raw {fmt_delta_kib(delta_raw)} (> +{raw_warn_bytes // 1024} KiB)")
+                if delta_gz > gz_warn_bytes:
+                    reasons.append(f"gzip {fmt_delta_kib(delta_gz)} (> +{gz_warn_bytes // 1024} KiB)")
+                ref_note = f" vs baseline {base_short}" if base_short else ""
+                warnings.append(
+                    f"Binary size regression in {label}{ref_note}: {', '.join(reasons)} "
+                    f"(now {fmt_mib(raw_bytes)} raw / {fmt_mib(gz_bytes)} gzip)"
+                )
+        rows.append((label, raw_bytes, delta_raw, gz_bytes, delta_gz, status))
 
-measured: dict[str, dict[str, int]] = {}
-rows: list[tuple[str, int, int | None, int, int | None, str]] = []
-warnings: list[str] = []
+    if not rows:
+        print("No built binaries found for size reporting.", file=sys.stderr)
+        return
 
-for item in entry_args:
-    if "=" in item:
-        label, raw_path = item.split("=", 1)
+    heading = f"### {title}"
+    if base_short:
+        heading += f" (vs `{base_short}`)"
     else:
-        raw_path = item
-        label = os.path.basename(item)
-    file_path = pathlib.Path(raw_path)
-    if not file_path.is_file():
-        print(f"Skipping missing binary {label} ({raw_path})", file=sys.stderr)
-        continue
-    raw_bytes = file_path.stat().st_size
-    gz_bytes = gzip_size_bytes(file_path)
-    measured[label] = {"raw_bytes": raw_bytes, "gz_bytes": gz_bytes}
+        heading += " (no cached baseline yet)"
 
-    prev = base_binaries.get(label) if isinstance(base_binaries, dict) else None
-    delta_raw: int | None = None
-    delta_gz: int | None = None
-    status = "ok"
-    if isinstance(prev, dict) and isinstance(prev.get("raw_bytes"), int) and isinstance(prev.get("gz_bytes"), int):
-        delta_raw = raw_bytes - prev["raw_bytes"]
-        delta_gz = gz_bytes - prev["gz_bytes"]
-        if delta_raw > raw_warn_bytes or delta_gz > gz_warn_bytes:
-            status = "⚠️ regression"
-            reasons = []
-            if delta_raw > raw_warn_bytes:
-                reasons.append(f"raw {fmt_delta_kib(delta_raw)} (> +{raw_warn_bytes // 1024} KiB)")
-            if delta_gz > gz_warn_bytes:
-                reasons.append(f"gzip {fmt_delta_kib(delta_gz)} (> +{gz_warn_bytes // 1024} KiB)")
-            ref_note = f" vs baseline {base_short}" if base_short else ""
-            warnings.append(
-                f"Binary size regression in {label}{ref_note}: {', '.join(reasons)} "
-                f"(now {fmt_mib(raw_bytes)} raw / {fmt_mib(gz_bytes)} gzip)"
-            )
-    rows.append((label, raw_bytes, delta_raw, gz_bytes, delta_gz, status))
+    lines = [
+        heading,
+        "",
+        "| Binary | Raw | Raw Δ | Gzip (-6) | Gzip Δ | Status |",
+        "| --- | ---: | ---: | ---: | ---: | --- |",
+    ]
+    for label, raw_bytes, delta_raw, gz_bytes, delta_gz, status in rows:
+        lines.append(
+            f"| `{label}` | {fmt_mib(raw_bytes)} ({raw_bytes:,} B) | {fmt_delta_kib(delta_raw)} "
+            f"| {fmt_mib(gz_bytes)} ({gz_bytes:,} B) | {fmt_delta_kib(delta_gz)} | {status} |"
+        )
 
-if not rows:
-    print("No built binaries found for size reporting.", file=sys.stderr)
-    sys.exit(0)
+    report = "\n".join(lines) + "\n"
+    sys.stdout.write(report)
+    for warning in warnings:
+        sys.stdout.write(f"::warning::{warning}\n")
 
-heading = f"### {title}"
-if base_short:
-    heading += f" (vs `{base_short}`)"
-else:
-    heading += " (no cached baseline yet)"
+    if summary_path:
+        try:
+            with open(summary_path, "a", encoding="utf-8") as handle:
+                handle.write("\n" + report)
+        except OSError as exc:
+            print(f"Could not append to GITHUB_STEP_SUMMARY: {exc}", file=sys.stderr)
 
-lines = [
-    heading,
-    "",
-    "| Binary | Raw | Raw Δ | Gzip (-6) | Gzip Δ | Status |",
-    "| --- | ---: | ---: | ---: | ---: | --- |",
-]
-for label, raw_bytes, delta_raw, gz_bytes, delta_gz, status in rows:
-    lines.append(
-        f"| `{label}` | {fmt_mib(raw_bytes)} ({raw_bytes:,} B) | {fmt_delta_kib(delta_raw)} "
-        f"| {fmt_mib(gz_bytes)} ({gz_bytes:,} B) | {fmt_delta_kib(delta_gz)} | {status} |"
-    )
+    if write_baseline_path:
+        try:
+            out_path = pathlib.Path(write_baseline_path)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "schema_version": 1,
+                "sha": current_sha,
+                "binaries": measured,
+            }
+            out_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        except OSError as exc:
+            print(f"Could not write baseline JSON to {write_baseline_path}: {exc}", file=sys.stderr)
 
-report = "\n".join(lines) + "\n"
-sys.stdout.write(report)
-for warning in warnings:
-    sys.stdout.write(f"::warning::{warning}\n")
 
-if summary_path:
-    try:
-        with open(summary_path, "a", encoding="utf-8") as handle:
-            handle.write("\n" + report)
-    except OSError as exc:
-        print(f"Could not append to GITHUB_STEP_SUMMARY: {exc}", file=sys.stderr)
-
-if write_baseline_path:
-    out_path = pathlib.Path(write_baseline_path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "schema_version": 1,
-        "sha": current_sha,
-        "binaries": measured,
-    }
-    out_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+try:
+    main()
+except Exception as exc:
+    print(f"Binary size report failed (non-fatal): {exc}", file=sys.stderr)
 PY

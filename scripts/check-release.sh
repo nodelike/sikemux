@@ -98,7 +98,19 @@ if (!macBuild.includes('"$ROOT/packaging/dmg/DS_Store" "$LAYOUT/.DS_Store"')) fa
 if (!fs.existsSync("packaging/dmg/DS_Store")) fail("packaging/dmg/DS_Store is missing");
 const macSign = fs.readFileSync("scripts/sign-mac.sh", "utf8");
 if (!macSign.includes('"$MOUNT/.DS_Store" "$ROOT/packaging/dmg/DS_Store"')) fail("macOS signing does not verify the DMG's .DS_Store layout");
+if (!macSign.includes('pack_updater_zst_archive "$APP" "$TAR_ZST"')) fail("macOS signing does not pack Sikemux.app.tar.zst");
+if (!macSign.includes('"$TAURI_CLI" signer sign --app-version "$VERSION" "$TAR_ZST"')) fail("macOS signing does not sign Sikemux.app.tar.zst");
+const releaseShape = fs.readFileSync("scripts/release-shape.sh", "utf8");
+if (!releaseShape.includes('/usr/bin/stat -f%z "$path"')) fail("scripts/release-shape.sh does not pin /usr/bin/stat on macOS");
 const verifyRelease = fs.readFileSync("scripts/verify-release.sh", "utf8");
+if (!verifyRelease.includes('node "$ROOT/scripts/verify-updater-signature.mjs" "$TAR_ZST" "$SIG_ZST" "$VERSION"')) {
+  fail("scripts/verify-release.sh does not verify the zstd updater signature");
+}
+if (!verifyRelease.includes('"zst": {')) fail("scripts/verify-release.sh does not emit additive zst entry in latest.json");
+if (!publish.includes('"$TAR_ZST" "$SIG_ZST"')) fail("releases do not publish Sikemux.app.tar.zst and its signature");
+if (!releaseWorkflow.includes("brew install zstd") || !releaseWorkflow.includes("target/release/bundle/macos/*.app.tar.zst")) {
+  fail("the Release workflow does not install zstd or upload Sikemux.app.tar.zst");
+}
 for (const snippet of [
   "cdhash H\"",
   'certificate leaf[subject.OU] = $expected_team',
@@ -512,5 +524,17 @@ if node scripts/verify-updater-signature.mjs "$TMP/artifact.tar.gz" "$TMP/test.s
   echo "updater verifier accepted a modified artifact" >&2
   exit 1
 fi
+
+# Verify scripts/report-binary-sizes.sh strictly exits 0 on edge cases (trailing flag,
+# null sha, boolean baseline values, dash-prefixed path, unwritable baseline output).
+printf 'fixture-binary-bytes\n' >"$TMP/-dash-bin"
+cat >"$TMP/weird-baseline.json" <<'JSON'
+{"schema_version":1,"sha":null,"binaries":{"dash":{"raw_bytes":true,"gz_bytes":false}}}
+JSON
+./scripts/report-binary-sizes.sh \
+  --baseline "$TMP/weird-baseline.json" \
+  --write-baseline "/dev/null/impossible/baseline.json" \
+  "dash=$TMP/-dash-bin" \
+  --sha >/dev/null 2>&1
 
 echo "✓ Release tooling static checks passed"

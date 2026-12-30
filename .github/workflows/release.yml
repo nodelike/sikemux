@@ -895,10 +895,12 @@ jobs:
           restore-keys: |
             notch-build-v1-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Install libdeflate for exact pre-upload updater size check
+      - name: Install libdeflate and zstd for exact pre-upload updater size checks
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
-        run: command -v libdeflate-gzip >/dev/null || brew install libdeflate
+        run: |
+          command -v libdeflate-gzip >/dev/null || brew install libdeflate
+          command -v zstd >/dev/null || brew install zstd
 
       - name: Pack the app around the core and the signed helpers
         env:
@@ -973,10 +975,12 @@ jobs:
           certificate: ${{ secrets.APPLE_CERTIFICATE }}
           password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
 
-      - name: Install libdeflate, which packs the updater archive
+      - name: Install libdeflate and zstd, which pack the updater archives
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
-        run: command -v libdeflate-gzip >/dev/null || brew install libdeflate
+        run: |
+          command -v libdeflate-gzip >/dev/null || brew install libdeflate
+          command -v zstd >/dev/null || brew install zstd
 
       - name: Sign, notarize and pack the app
         env:
@@ -1026,6 +1030,8 @@ jobs:
             target/release/bundle/dmg/*.dmg
             target/release/bundle/macos/*.app.tar.gz
             target/release/bundle/macos/*.app.tar.gz.sig
+            target/release/bundle/macos/*.app.tar.zst
+            target/release/bundle/macos/*.app.tar.zst.sig
             target/release/bundle/latest.json
             packaging/binaries/*
             latest.json

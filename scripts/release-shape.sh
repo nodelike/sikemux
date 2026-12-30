@@ -11,11 +11,16 @@ PUBLISHED_HELPER_FILES=("${PUBLISHED_HELPERS[@]/%/-$MAC_TARGET}")
 # Two-tier macOS release size budgets (ratcheted down in Phases 1 & 2):
 # - Soft budget: warns (+ ::warning:: annotation) without failing the build.
 # - Hard cap: fails the build non-zero.
-# ULMO DMG uses SI MB (matches README / sikemux.com); updater .tar.gz uses MiB.
+# ULMO DMG uses SI MB (matches README / sikemux.com); updater archives use MiB.
 DMG_SOFT_BUDGET_BYTES=33000000
 DMG_HARD_CAP_BYTES=35000000
 UPDATE_SOFT_BUDGET_BYTES=$((41 * 1024 * 1024))
 UPDATE_HARD_CAP_BYTES=$((44 * 1024 * 1024))
+UPDATE_ZST_SOFT_BUDGET_BYTES=$((31 * 1024 * 1024))
+UPDATE_ZST_HARD_CAP_BYTES=$((34 * 1024 * 1024))
+# zstd long-distance matching window log (2^27 = 128 MiB) matches across the
+# app and bundled core Mach-O binaries; must stay <= ZSTD_WINDOW_LOG_MAX in updates.rs.
+UPDATER_ZSTD_WINDOW_LOG=27
 
 # Conservative lower-bound size overhead added after pre-upload / pre-notarization
 # checks: two provisioning profiles (~25 KB) + 3 Developer ID CMS signatures (~30 KB)
@@ -36,7 +41,7 @@ SIGNING_SECRETS=(TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD AP
 file_size_bytes() {
   local path="$1"
   if [[ "$(uname -s)" == "Darwin" ]]; then
-    stat -f%z "$path"
+    /usr/bin/stat -f%z "$path"
   else
     stat -c%s "$path"
   fi
@@ -99,6 +104,27 @@ check_dmg_size_budget() {
 check_update_size_budget() {
   local label="$1" actual="$2" overhead="${3:-0}"
   check_size_budget "$label" "$actual" "$UPDATE_SOFT_BUDGET_BYTES" "$UPDATE_HARD_CAP_BYTES" "MiB" "$overhead"
+}
+
+check_update_zst_size_budget() {
+  local label="$1" actual="$2" overhead="${3:-0}"
+  check_size_budget "$label" "$actual" "$UPDATE_ZST_SOFT_BUDGET_BYTES" "$UPDATE_ZST_HARD_CAP_BYTES" "MiB" "$overhead"
+}
+
+# Pack an .app bundle into a .tar.zst updater archive with cross-binary long-distance matching.
+pack_updater_zst_archive() {
+  local app_path="$1" out_path="$2"
+  COPYFILE_DISABLE=1 /usr/bin/tar --no-mac-metadata --no-xattrs --no-acls --no-fflags \
+    -cf - -C "$(dirname "$app_path")" "$(basename "$app_path")" |
+    zstd -19 "--long=$UPDATER_ZSTD_WINDOW_LOG" -T0 --quiet -f -o "$out_path"
+}
+
+# Measure zstd -19 --long=27 updater archive byte size for an .app bundle without writing it to disk.
+measure_updater_zst_archive_bytes() {
+  local app_path="$1"
+  COPYFILE_DISABLE=1 /usr/bin/tar --no-mac-metadata --no-xattrs --no-acls --no-fflags \
+    -cf - -C "$(dirname "$app_path")" "$(basename "$app_path")" |
+    zstd -19 "--long=$UPDATER_ZSTD_WINDOW_LOG" -T0 -c | wc -c | tr -d '[:space:]'
 }
 
 # Measure compressed updater archive byte size for an .app bundle without writing it to disk.

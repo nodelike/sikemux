@@ -292,7 +292,7 @@ if [[ "$STAGE" != "helpers" ]]; then
   for helper in "${HELPERS[@]}"; do
     [[ -x "$helper" ]] || fail "the signed $(basename "$helper") is missing"
   done
-  rm -rf "$APP" "$BUNDLE/macos/${APP_NAME}.app.tar.gz" "$BUNDLE/macos/${APP_NAME}.app.tar.gz.sig" "$BUNDLE/dmg"
+  rm -rf "$APP" "$BUNDLE/macos/${APP_NAME}.app.tar.gz" "$BUNDLE/macos/${APP_NAME}.app.tar.gz.sig" "$BUNDLE/macos/${APP_NAME}.app.tar.zst" "$BUNDLE/macos/${APP_NAME}.app.tar.zst.sig" "$BUNDLE/dmg"
   echo "→ Building v$VERSION"
   step=all
   [[ "$STAGE" == "compile" || "$STAGE" == "package" ]] && step="$STAGE"

@@ -33,23 +33,53 @@ const UNNAMED: (&str, &str) = (
     "2VdvKUzo1RF2agHfU7SNtw5h/YFey18YgfpaXI1yuJ33wCLh5WpmvUqudlTn+44i7ZQWtTo9YQau5VbiCaKXDA==",
 );
 
-async fn offer(
+const ZST_KEY: &str = "RWQRIjNEVWZ3iDbQLepY2TL+5mkTqfARK+OQJmg+AEUPiJu9+F6jtaxO";
+const ZST_BUILD: &[u8] = b"zstd-updater-test-payload";
+const ZST_SIGNATURE: &str =
+    "RUQRIjNEVWZ3iONlVzqdSnh/JJ+jLMfV2wNZf+uOjZ5MxPkkk6wWwlgNRVtKYy7DRwSI/ZYokIyhDga7FpKgJopz7ElvucjHlQg=";
+const ZST_NEWER: (&str, &str) = (
+    "timestamp:0\tfile:Sikemux.app.tar.zst\tversion:0.6.11",
+    "2s5+sR/T+axIDZmriKcoo3KiggPHfNKKi+B2N1y451ribA+Wzt8boKLfguNWCbK0zX1TJOG0a98blZutE9FAAg==",
+);
+const ZST_NIGHTLY: (&str, &str) = (
+    "timestamp:0\tfile:Sikemux.app.tar.zst\tversion:0.6.12-nightly.1",
+    "wNlV97IGSnnQ4jR8+xGzwZiDn2BT8W0I9k95JfBL+XgZ3u7aoXztVb215Jg6sBkQ09vVyxSZZSfAwyp/ERfqAg==",
+);
+const ZST_WRONG_FILE_GZ: (&str, &str) = (
+    "timestamp:0\tfile:Sikemux.app.tar.gz\tversion:0.6.11",
+    "uD3yiaV4LnAZXoymtRIVpO+9uvIz3WHUw8gE1dr88SaeV8/GNtg+jUk0LBBTQlimP9rm0+46J3zm8uy20LM6Bg==",
+);
+
+#[derive(Clone, Copy)]
+struct SignedBlob<'a> {
+    key: &'a str,
+    body: &'static [u8],
+    sig_line: &'a str,
+}
+
+async fn offer_with(
+    blob: SignedBlob<'_>,
     claimed: &str,
     running: &str,
     channel: Channel,
     product: Product,
     (comment, over_comment): (&str, &str),
 ) -> Result<(), String> {
+    let SignedBlob {
+        key,
+        body,
+        sig_line,
+    } = blob;
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/build", server.local_addr().unwrap());
     std::thread::spawn(move || {
         let (mut asked, _) = server.accept().unwrap();
         let _ = asked.read(&mut [0; 4096]);
-        let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", BUILD.len());
-        asked.write_all(&[head.as_bytes(), BUILD].concat()).unwrap();
+        let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len());
+        asked.write_all(&[head.as_bytes(), body].concat()).unwrap();
     });
     let signature = base64::engine::general_purpose::STANDARD.encode(format!(
-        "untrusted comment: test\n{SIGNATURE}\ntrusted comment: {comment}\n{over_comment}\n"
+        "untrusted comment: test\n{sig_line}\ntrusted comment: {comment}\n{over_comment}\n"
     ));
     let update = Update {
         product,
@@ -60,10 +90,36 @@ async fn offer(
     let folder = tempfile::tempdir().unwrap();
     fetch_verified(
         &update,
-        &Asset { signature, url },
-        &PublicKey::from_base64(KEY).unwrap(),
+        &Asset {
+            signature,
+            url,
+            zst: None,
+        },
+        &PublicKey::from_base64(key).unwrap(),
         &folder.path().join("build"),
         |_, _| {},
+    )
+    .await
+}
+
+async fn offer(
+    claimed: &str,
+    running: &str,
+    channel: Channel,
+    product: Product,
+    signed: (&str, &str),
+) -> Result<(), String> {
+    offer_with(
+        SignedBlob {
+            key: KEY,
+            body: BUILD,
+            sig_line: SIGNATURE,
+        },
+        claimed,
+        running,
+        channel,
+        product,
+        signed,
     )
     .await
 }
@@ -104,4 +160,106 @@ async fn an_older_signed_build_is_not_an_update() {
             "{claimed} over {running} {product:?} {signed:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn zstd_mac_archive_verifies_signature_and_rejects_tampering_or_substitution() {
+    use Channel::{Nightly, Stable};
+    use Product::{MacApp, MacAppZst};
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+    let valid_zst = SignedBlob {
+        key: ZST_KEY,
+        body: ZST_BUILD,
+        sig_line: ZST_SIGNATURE,
+    };
+
+    assert_eq!(
+        offer_with(
+            SignedBlob { ..valid_zst },
+            "0.6.11",
+            "0.6.10",
+            Stable,
+            MacAppZst,
+            ZST_NEWER
+        )
+        .await,
+        Ok(())
+    );
+    assert_eq!(
+        offer_with(
+            SignedBlob { ..valid_zst },
+            "0.6.12-nightly.1",
+            "0.6.11",
+            Nightly,
+            MacAppZst,
+            ZST_NIGHTLY
+        )
+        .await,
+        Ok(())
+    );
+
+    // Tampered payload bytes must fail signature verification.
+    assert!(offer_with(
+        SignedBlob {
+            body: b"zstd-updater-tampered-payload",
+            ..valid_zst
+        },
+        "0.6.11",
+        "0.6.10",
+        Stable,
+        MacAppZst,
+        ZST_NEWER
+    )
+    .await
+    .is_err());
+
+    // Wrong key must fail.
+    assert!(offer_with(
+        SignedBlob {
+            key: KEY,
+            ..valid_zst
+        },
+        "0.6.11",
+        "0.6.10",
+        Stable,
+        MacAppZst,
+        ZST_NEWER
+    )
+    .await
+    .is_err());
+
+    // Cross-format substitution (.tar.gz signature offered for MacAppZst or vice versa) must fail.
+    assert!(offer_with(
+        SignedBlob { ..valid_zst },
+        "0.6.11",
+        "0.6.10",
+        Stable,
+        MacAppZst,
+        ZST_WRONG_FILE_GZ
+    )
+    .await
+    .is_err());
+    assert!(offer_with(
+        SignedBlob { ..valid_zst },
+        "0.6.11",
+        "0.6.10",
+        Stable,
+        MacApp,
+        ZST_NEWER
+    )
+    .await
+    .is_err());
+
+    // Nightly zst archive on stable channel must fail.
+    assert!(offer_with(
+        SignedBlob { ..valid_zst },
+        "0.6.12-nightly.1",
+        "0.6.11",
+        Stable,
+        MacAppZst,
+        ZST_NIGHTLY
+    )
+    .await
+    .is_err());
 }

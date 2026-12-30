@@ -249,6 +249,7 @@ mod tests {
         Asset {
             signature: "sig".into(),
             url: format!("https://example.invalid/{name}"),
+            zst: None,
         }
     }
 

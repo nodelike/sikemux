@@ -27,6 +27,8 @@ APP_NAME="$(node scripts/app-metadata.mjs name)"
 APP_IDENTIFIER="$(node scripts/app-metadata.mjs identifier)"
 TAR="$BUNDLE/macos/${APP_NAME}.app.tar.gz"
 SIG="$TAR.sig"
+TAR_ZST="$BUNDLE/macos/${APP_NAME}.app.tar.zst"
+SIG_ZST="$TAR_ZST.sig"
 APP="$BUNDLE/macos/${APP_NAME}.app"
 shopt -s nullglob
 DMG_CANDIDATES=("$BUNDLE"/dmg/*.dmg)
@@ -36,11 +38,13 @@ HELPERS=("${PUBLISHED_HELPER_FILES[@]/#/$ROOT/packaging/binaries/}")
 DMG="${DMG_CANDIDATES[0]}"
 
 EXTRACTED=""
+EXTRACTED_ZST=""
 DMG_MOUNT=""
 DMG_ATTACHED=0
 cleanup() {
   [[ "$DMG_ATTACHED" == "1" ]] && /usr/bin/hdiutil detach "$DMG_MOUNT" -quiet >/dev/null 2>&1
   [[ -n "$EXTRACTED" ]] && rm -rf "$EXTRACTED"
+  [[ -n "$EXTRACTED_ZST" ]] && rm -rf "$EXTRACTED_ZST"
   [[ -n "$DMG_MOUNT" ]] && rm -rf "$DMG_MOUNT"
   return 0
 }
@@ -79,16 +83,29 @@ if [[ "$NOTARIZED" == "1" ]]; then
   APP_TEAM="$(team_of "$APP")"
   [[ -n "$APP_TEAM" && "$APP_TEAM" != "not set" ]] || fail "release app has no TeamIdentifier"
 fi
+command -v zstd >/dev/null || fail "zstd is missing: brew install zstd"
 [[ -s "$TAR" ]] || fail "updater archive was not produced"
 [[ -s "$SIG" ]] || fail "updater signature was not produced"
+[[ -s "$TAR_ZST" ]] || fail "zstd updater archive was not produced"
+[[ -s "$SIG_ZST" ]] || fail "zstd updater signature was not produced"
 [[ -s "$DMG" ]] || fail "DMG is empty"
 /usr/bin/hdiutil verify "$DMG" >/dev/null || fail "DMG verification failed"
 node "$ROOT/scripts/verify-updater-signature.mjs" "$TAR" "$SIG" "$VERSION"
+node "$ROOT/scripts/verify-updater-signature.mjs" "$TAR_ZST" "$SIG_ZST" "$VERSION"
 TAR_BYTES="$(file_size_bytes "$TAR")"
 check_update_size_budget "Updater archive ($(basename "$TAR"))" "$TAR_BYTES" ||
   fail "updater archive exceeds hard cap"
-if grep -Eqv "^${APP_NAME}\.app(/|\$)" <<<"$(/usr/bin/tar -tzf "$TAR")"; then
+TAR_ZST_BYTES="$(file_size_bytes "$TAR_ZST")"
+check_update_zst_size_budget "Updater archive ($(basename "$TAR_ZST"))" "$TAR_ZST_BYTES" ||
+  fail "zstd updater archive exceeds hard cap"
+TAR_LISTING="$(/usr/bin/tar -tzf "$TAR")" || fail "could not list updater archive"
+if grep -Eqv "^${APP_NAME}\.app(/|\$)" <<<"$TAR_LISTING"; then
   fail "updater archive holds more than ${APP_NAME}.app"
+fi
+ZST_LISTING="$(zstd -dc "--long=$UPDATER_ZSTD_WINDOW_LOG" "$TAR_ZST" | /usr/bin/tar -tf -)" ||
+  fail "could not list zstd updater archive"
+if grep -Eqv "^${APP_NAME}\.app(/|\$)" <<<"$ZST_LISTING"; then
+  fail "zstd updater archive holds more than ${APP_NAME}.app"
 fi
 
 EXTRACTED="$(mktemp -d)"
@@ -100,6 +117,17 @@ if [[ "$NOTARIZED" == "1" ]]; then
   /usr/sbin/spctl --assess --type execute --verbose=4 "$ARCHIVE_APP" || fail "updater app failed Gatekeeper assessment"
   /usr/bin/xcrun stapler validate "$ARCHIVE_APP" || fail "updater app has no valid notarization ticket"
 fi
+EXTRACTED_ZST="$(mktemp -d)"
+zstd -dc "--long=$UPDATER_ZSTD_WINDOW_LOG" "$TAR_ZST" | /usr/bin/tar -xf - -C "$EXTRACTED_ZST"
+ZST_ARCHIVE_APP="$EXTRACTED_ZST/${APP_NAME}.app"
+[[ -d "$ZST_ARCHIVE_APP" ]] || fail "zstd updater archive does not contain ${APP_NAME}.app"
+/usr/bin/codesign --verify --deep --strict --verbose=2 "$ZST_ARCHIVE_APP" || fail "zstd archived app code signature is invalid"
+if [[ "$NOTARIZED" == "1" ]]; then
+  /usr/sbin/spctl --assess --type execute --verbose=4 "$ZST_ARCHIVE_APP" || fail "zstd updater app failed Gatekeeper assessment"
+  /usr/bin/xcrun stapler validate "$ZST_ARCHIVE_APP" || fail "zstd updater app has no valid notarization ticket"
+fi
+diff -rq "$ARCHIVE_APP" "$ZST_ARCHIVE_APP" >/dev/null ||
+  fail "zstd updater archive contents differ from gzip updater archive"
 ARCHIVE_PLIST="$ARCHIVE_APP/Contents/Info.plist"
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$ARCHIVE_PLIST")" == "$VERSION" ]] || fail "archived app version is wrong"
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconName' "$ARCHIVE_PLIST")" == "sikemux" ]] || fail "archived app icon metadata is wrong"
@@ -107,6 +135,7 @@ EXECUTABLE_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$ARCH
 ARCHS="$(/usr/bin/lipo -archs "$ARCHIVE_APP/Contents/MacOS/$EXECUTABLE_NAME")"
 APP_CDHASH="$(cdhash_of "$APP")"
 [[ -n "$APP_CDHASH" && "$(cdhash_of "$ARCHIVE_APP")" == "$APP_CDHASH" ]] || fail "updater archive does not contain the exact signed app"
+[[ "$(cdhash_of "$ZST_ARCHIVE_APP")" == "$APP_CDHASH" ]] || fail "zstd updater archive does not contain the exact signed app"
 
 CORE_APP="$ARCHIVE_APP/Contents/Helpers/Sikemux Core.app"
 CLI_EXECUTABLE="$CORE_APP/Contents/MacOS/sikemux-host"
@@ -218,6 +247,7 @@ PUB_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 # latest.json, because shipped clients resolve that URL and cannot be repointed.
 RELEASE_TAG="v$VERSION"
 TAR_URL="https://github.com/nodelike/sikemux/releases/download/$RELEASE_TAG/${APP_NAME}.app.tar.gz"
+TAR_ZST_URL="https://github.com/nodelike/sikemux/releases/download/$RELEASE_TAG/${APP_NAME}.app.tar.zst"
 # Only a stable cut owns the tracked manifest. A nightly one lands beside its
 # artifacts, which git ignores, so it cannot overwrite the stable feed.
 if [[ "$CHANNEL" == "stable" ]]; then
@@ -230,7 +260,7 @@ CREDITS="$(node scripts/release-credits.mjs "$VERSION" "$(git rev-parse HEAD)")"
   echo "! Could not gather release credits; latest.json ships without them." >&2
   CREDITS=""
 }
-VERSION="$VERSION" NOTES="$NOTES" PUB_DATE="$PUB_DATE" SIG="$SIG" TAR_URL="$TAR_URL" MANIFEST="$MANIFEST" CREDITS="$CREDITS" python3 - <<'PY'
+VERSION="$VERSION" NOTES="$NOTES" PUB_DATE="$PUB_DATE" SIG="$SIG" TAR_URL="$TAR_URL" SIG_ZST="$SIG_ZST" TAR_ZST_URL="$TAR_ZST_URL" MANIFEST="$MANIFEST" CREDITS="$CREDITS" python3 - <<'PY'
 import json, os, pathlib
 manifest = {
     "version": os.environ["VERSION"],
@@ -240,6 +270,10 @@ manifest = {
         "darwin-aarch64": {
             "signature": pathlib.Path(os.environ["SIG"]).read_text().strip(),
             "url": os.environ["TAR_URL"],
+            "zst": {
+                "signature": pathlib.Path(os.environ["SIG_ZST"]).read_text().strip(),
+                "url": os.environ["TAR_ZST_URL"],
+            },
         },
     },
 }
@@ -248,10 +282,19 @@ if os.environ["CREDITS"]:
 pathlib.Path(os.environ["MANIFEST"]).write_text(json.dumps(manifest, indent=2) + "\n")
 PY
 python3 -m json.tool "$MANIFEST" >/dev/null
+MANIFEST="$MANIFEST" TAR_URL="$TAR_URL" TAR_ZST_URL="$TAR_ZST_URL" python3 - <<'PY'
+import json, os, pathlib
+m = json.loads(pathlib.Path(os.environ["MANIFEST"]).read_text())
+mac = m["platforms"]["darwin-aarch64"]
+assert mac["url"] == os.environ["TAR_URL"] and mac["signature"], "missing tar.gz entry in latest.json"
+assert mac["zst"]["url"] == os.environ["TAR_ZST_URL"] and mac["zst"]["signature"], "missing tar.zst entry in latest.json"
+PY
 
 echo "✓ Verified $CHANNEL release v$VERSION ($ARCHS)"
 echo "  $DMG"
 echo "  $TAR"
 echo "  $SIG"
+echo "  $TAR_ZST"
+echo "  $SIG_ZST"
 printf '  %s\n' "${HELPERS[@]}"
 echo "  $MANIFEST"

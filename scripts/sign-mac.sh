@@ -49,6 +49,8 @@ BUNDLE="$ROOT/target/release/bundle"
 APP="$BUNDLE/macos/${APP_NAME}.app"
 TAR="$BUNDLE/macos/${APP_NAME}.app.tar.gz"
 SIG="$TAR.sig"
+TAR_ZST="$BUNDLE/macos/${APP_NAME}.app.tar.zst"
+SIG_ZST="$TAR_ZST.sig"
 NOTCH_APP="$APP/Contents/Helpers/Sikemux Notch.app"
 CORE_APP="$APP/Contents/Helpers/Sikemux Core.app"
 CORE_LINK="$APP/Contents/MacOS/sikemux-host"
@@ -155,6 +157,7 @@ fi
   --entitlements "$WORK/app.entitlements" --sign "$IDENTITY" "$APP"
 /usr/bin/codesign --verify --deep --strict --verbose=2 "$APP" || fail "app signature is invalid"
 command -v libdeflate-gzip >/dev/null || fail "libdeflate-gzip is missing: brew install libdeflate"
+command -v zstd >/dev/null || fail "zstd is missing: brew install zstd"
 if [[ "$NOTARIZED" == "1" ]]; then
   # Check both ULMO DMG and updater archive budgets before Apple notarization so oversized
   # builds fail in seconds instead of waiting 15-45 min on notarytool.
@@ -166,19 +169,22 @@ if [[ "$NOTARIZED" == "1" ]]; then
     fail "pre-notarization ULMO DMG exceeds hard cap"
   PREFLIGHT_TAR_INFO="$(measure_updater_archive_bytes "$APP")"
   read -r PREFLIGHT_TAR_BYTES _ <<<"$PREFLIGHT_TAR_INFO"
-  check_update_size_budget "Pre-notarization updater archive" "$PREFLIGHT_TAR_BYTES" "$PRENOTARIZE_STAPLE_OVERHEAD_BYTES" ||
+  check_update_size_budget "Pre-notarization updater archive (.tar.gz)" "$PREFLIGHT_TAR_BYTES" "$PRENOTARIZE_STAPLE_OVERHEAD_BYTES" ||
     fail "pre-notarization updater archive exceeds hard cap"
+  PREFLIGHT_ZST_BYTES="$(measure_updater_zst_archive_bytes "$APP")"
+  check_update_zst_size_budget "Pre-notarization updater archive (.tar.zst)" "$PREFLIGHT_ZST_BYTES" "$PRENOTARIZE_STAPLE_OVERHEAD_BYTES" ||
+    fail "pre-notarization updater zstd archive exceeds hard cap"
   /usr/bin/ditto -c -k --keepParent "$APP" "$WORK/app.zip"
   notarize "$WORK/app.zip"
   /usr/bin/xcrun stapler staple "$APP" || fail "could not staple the notarization ticket to the app"
 fi
 
-echo "→ Packing and signing the updater archive"
-rm -f "$TAR" "$SIG"
+echo "→ Packing and signing the updater archives"
+rm -f "$TAR" "$SIG" "$TAR_ZST" "$SIG_ZST"
 # The updater drops the first path component of every entry, so the archive
 # holds the app alone, without macOS metadata entries beside it.
-# libdeflate's slowest gzip level packs the archive about 1.3 MB smaller than tar's own, in seconds,
-# and stays plain gzip, which every updater already unpacks.
+# Publish both .tar.gz (for already-installed clients during the dual-publish
+# rollout) and .tar.zst (--long=27, preferred by updated clients).
 COPYFILE_DISABLE=1 /usr/bin/tar --no-mac-metadata --no-xattrs --no-acls --no-fflags \
   -cf - -C "$(dirname "$APP")" "$(basename "$APP")" | libdeflate-gzip -12 >"$TAR"
 TAR_BYTES="$(file_size_bytes "$TAR")"
@@ -186,6 +192,13 @@ check_update_size_budget "Updater archive ($(basename "$TAR"))" "$TAR_BYTES" || 
 TAURI_SIGNING_PRIVATE_KEY="$UPDATER_KEY" TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$UPDATER_KEY_PASSWORD" \
   "$TAURI_CLI" signer sign --app-version "$VERSION" "$TAR" >/dev/null
 node "$ROOT/scripts/verify-updater-signature.mjs" "$TAR" "$SIG" "$VERSION"
+
+pack_updater_zst_archive "$APP" "$TAR_ZST"
+TAR_ZST_BYTES="$(file_size_bytes "$TAR_ZST")"
+check_update_zst_size_budget "Updater archive ($(basename "$TAR_ZST"))" "$TAR_ZST_BYTES" || fail "$TAR_ZST exceeds hard cap"
+TAURI_SIGNING_PRIVATE_KEY="$UPDATER_KEY" TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$UPDATER_KEY_PASSWORD" \
+  "$TAURI_CLI" signer sign --app-version "$VERSION" "$TAR_ZST" >/dev/null
+node "$ROOT/scripts/verify-updater-signature.mjs" "$TAR_ZST" "$SIG_ZST" "$VERSION"
 
 echo "→ Packing the signed app in $(basename "$DMG")"
 pack_dmg "$DMG"
@@ -207,3 +220,5 @@ echo "  $APP"
 echo "  $DMG"
 echo "  $TAR"
 echo "  $SIG"
+echo "  $TAR_ZST"
+echo "  $SIG_ZST"

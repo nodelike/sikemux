@@ -136,7 +136,7 @@ else
     fail "pre-sign ULMO DMG exceeds hard cap (aborting before upload/notarization)"
 fi
 
-echo "→ Checking pre-sign updater archive size budget"
+echo "→ Checking pre-sign updater archive size budgets"
 PREFLIGHT_TAR_INFO="$(measure_updater_archive_bytes "$APP_PATH")"
 read -r PREFLIGHT_TAR_BYTES PREFLIGHT_TAR_COMPRESSOR <<<"$PREFLIGHT_TAR_INFO"
 if [[ "$PREFLIGHT_TAR_COMPRESSOR" == "libdeflate-gzip" ]]; then
@@ -146,6 +146,13 @@ else
 fi
 check_update_size_budget "Pre-sign updater archive ($PREFLIGHT_TAR_COMPRESSOR)" "$PREFLIGHT_TAR_BYTES" "$TAR_OVERHEAD" ||
   fail "pre-sign updater archive exceeds hard cap (aborting before upload/notarization)"
+if command -v zstd >/dev/null 2>&1; then
+  PREFLIGHT_ZST_BYTES="$(measure_updater_zst_archive_bytes "$APP_PATH")"
+  check_update_zst_size_budget "Pre-sign updater archive (zstd -19 --long=$UPDATER_ZSTD_WINDOW_LOG)" "$PREFLIGHT_ZST_BYTES" "$PRESIGN_OVERHEAD_BYTES" ||
+    fail "pre-sign updater zstd archive exceeds hard cap (aborting before upload/notarization)"
+else
+  echo "  ! zstd not installed locally; skipping pre-sign .tar.zst budget check (brew install zstd)" >&2
+fi
 
 [[ -d "$APP_PATH" ]] || fail "missing app at $APP_PATH"
 [[ -f "$PLIST" ]] || fail "missing $PLIST"
