@@ -1204,6 +1204,7 @@ async fn start_local_after_permit(
         }
         _ => None,
     };
+    let group_registered = pre_hired.is_some();
     let (hired, freshen_provider) = match (&saved, &request.agent_id, pre_hired) {
         (None, Some(lead), Some(existing)) => {
             let provider = explicit_cli
@@ -1265,6 +1266,7 @@ async fn start_local_after_permit(
                 resumed.as_ref(),
                 named.as_ref(),
                 resolved_role.as_ref(),
+                group_registered,
             )
             .map_err(Into::into)
         })

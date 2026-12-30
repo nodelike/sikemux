@@ -391,6 +391,7 @@ pub(super) fn start(
     resume: Option<&Saved>,
     hired: Option<&Hired>,
     resolved_role: Option<&super::super::role_routing::ResolvedRole>,
+    group_registered: bool,
 ) -> Result<Opened, String> {
     let lead_id = request
         .agent_id
@@ -659,7 +660,7 @@ pub(super) fn start(
             eprintln!("sikemux core: a worker's metadata was not kept on its record: {error}");
         }
     }
-    if reports {
+    if reports && !group_registered {
         if let Some(spec) = &group {
             messages::group::register_member(core, &lead_id, &agent_id, &named.name, spec);
         }

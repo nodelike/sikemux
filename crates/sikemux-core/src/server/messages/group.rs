@@ -219,6 +219,10 @@ pub(crate) fn reserve_batch(core: &Core, lead_id: &str, spec: &GroupSpec, count:
             std::collections::hash_map::Entry::Occupied(occupied) => {
                 let existing = occupied.into_mut();
                 if existing.disarmed {
+                    if existing.pending_spawns > 0 {
+                        existing.pending_spawns = existing.pending_spawns.saturating_add(count);
+                        return None;
+                    }
                     *existing = GroupBarrier {
                         group_id: spec.id.clone(),
                         lead_id: lead_id.to_owned(),
@@ -246,32 +250,36 @@ pub(crate) fn reserve_batch(core: &Core, lead_id: &str, spec: &GroupSpec, count:
                 disarmed: false,
             }),
         };
-        barrier.deadline_ms
+        Some(barrier.deadline_ms)
     });
-    core.harness().mailbox.wake.at(effective_deadline);
+    if let Some(deadline) = effective_deadline {
+        core.harness().mailbox.wake.at(deadline);
+    }
 }
 
 /// Decrements `pending_spawns` after a reserved batch child finishes launching (whether it
-/// registered or failed to start). Cleans up an empty barrier if all spawns failed, and flushes
-/// the consolidated digest if all registered members have already settled.
+/// registered or failed to start). Cleans up an empty or already-disarmed barrier once all
+/// in-flight spawns drain, and flushes the consolidated digest if all registered members settled.
 pub(crate) fn release_pending_spawn_and_notify(core: &Core, lead_id: &str, group_id: &str) {
     let key = GroupBarrier::key(lead_id, group_id);
     let mut ready = None;
     core.harness().mailbox.change(|state| {
-        let mut remove_empty = false;
+        let mut remove = false;
         if let Some(barrier) = state.group_barriers.get_mut(&key) {
             barrier.pending_spawns = barrier.pending_spawns.saturating_sub(1);
-            if !barrier.disarmed {
-                if barrier.pending_spawns == 0 && barrier.members.is_empty() {
-                    barrier.disarmed = true;
-                    remove_empty = true;
-                } else if barrier.all_settled() {
-                    barrier.disarmed = true;
-                    ready = Some(barrier.clone());
+            if barrier.disarmed {
+                if barrier.pending_spawns == 0 {
+                    remove = true;
                 }
+            } else if barrier.pending_spawns == 0 && barrier.members.is_empty() {
+                barrier.disarmed = true;
+                remove = true;
+            } else if barrier.all_settled() {
+                barrier.disarmed = true;
+                ready = Some(barrier.clone());
             }
         }
-        if remove_empty {
+        if remove {
             state.group_barriers.remove(&key);
         }
     });
@@ -307,6 +315,10 @@ pub(crate) fn register_member(
             std::collections::hash_map::Entry::Occupied(occupied) => {
                 let existing = occupied.into_mut();
                 if existing.disarmed {
+                    // Late sibling from an already-disarmed batch must not re-arm the barrier.
+                    if existing.pending_spawns > 0 {
+                        return None;
+                    }
                     *existing = GroupBarrier {
                         group_id: spec.id.clone(),
                         lead_id: lead_id.to_owned(),
@@ -343,9 +355,11 @@ pub(crate) fn register_member(
                 status: GroupMemberStatus::Active,
             });
         }
-        barrier.deadline_ms
+        Some(barrier.deadline_ms)
     });
-    core.harness().mailbox.wake.at(effective_deadline);
+    if let Some(deadline) = effective_deadline {
+        core.harness().mailbox.wake.at(deadline);
+    }
 }
 
 pub(crate) fn active_group_of(core: &Core, worker_id: &str) -> Option<(String, String)> {
@@ -526,7 +540,7 @@ async fn fail_member_inner(
     match action {
         None => false,
         Some(FailAction::Flush(barrier, worker_name)) => {
-            let kind = if barrier.counts().running > 0 {
+            let kind = if barrier.counts().running > 0 || barrier.pending_spawns > 0 {
                 DigestKind::FirstFail {
                     trigger_name: worker_name,
                     reason: clean_reason,
@@ -807,9 +821,9 @@ pub(super) fn sweep_barriers(
     let mut next_deadline: Option<u64> = None;
 
     core.harness().mailbox.change(|state| {
-        state
-            .group_barriers
-            .retain(|_, b| !b.disarmed || !closed_leads.contains(&b.lead_id));
+        state.group_barriers.retain(|_, b| {
+            !b.disarmed || b.pending_spawns > 0 || !closed_leads.contains(&b.lead_id)
+        });
         for barrier in state.group_barriers.values_mut() {
             if barrier.disarmed {
                 continue;
@@ -881,12 +895,15 @@ pub(super) fn format_digest(barrier: &GroupBarrier, kind: &DigestKind) -> String
             escape_cell(reason),
             counts.done,
             counts.failed,
-            counts.running,
+            counts.running.saturating_add(barrier.pending_spawns),
         ),
         DigestKind::TimedOut => {
             let mut summary = format!(
                 "done: {}, still_running: {}, failed: {}, awaiting_person_ask: {}",
-                counts.done, counts.running, counts.failed, counts.awaiting_person_ask
+                counts.done,
+                counts.running.saturating_add(barrier.pending_spawns),
+                counts.failed,
+                counts.awaiting_person_ask
             );
             if counts.closed > 0 {
                 summary.push_str(&format!(", closed: {}", counts.closed));
@@ -1014,6 +1031,8 @@ fn record_barrier_watermarks(core: &Core, barrier: &GroupBarrier, kind: &DigestK
         return;
     }
     let counts = barrier.counts();
+    let in_flight = counts.running.saturating_add(barrier.pending_spawns);
+    let total = counts.total.saturating_add(barrier.pending_spawns);
     let settled = counts.total.saturating_sub(counts.running);
     let (outcome, summary) = match kind {
         DigestKind::Settled => (
@@ -1029,7 +1048,7 @@ fn record_barrier_watermarks(core: &Core, barrier: &GroupBarrier, kind: &DigestK
         } => ("first_fail", format!("@{trigger_name}: {reason}")),
         DigestKind::TimedOut => (
             "timed_out",
-            format!("{} done, {} running", counts.done, counts.running),
+            format!("{} done, {} running", counts.done, in_flight),
         ),
     };
     for work_id in work_ids {
@@ -1040,7 +1059,7 @@ fn record_barrier_watermarks(core: &Core, barrier: &GroupBarrier, kind: &DigestK
             &barrier.group_id,
             outcome,
             settled,
-            counts.total,
+            total,
             Some(&summary),
         );
     }
