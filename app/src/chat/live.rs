@@ -255,7 +255,7 @@ pub fn dock(
         let mut words: Vec<AnyElement> = Vec::new();
         let mut action = None;
         let mut groups = groups;
-        groups.sort_by_key(|group| group.key != RUNNING);
+        sikemux_base::sort::by_key(&mut groups, |group| group.key != RUNNING);
         for (at, group) in groups.into_iter().enumerate() {
             if at > 0 {
                 words.push(

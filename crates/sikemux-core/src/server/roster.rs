@@ -197,7 +197,7 @@ pub(crate) fn listed(core: &Core) -> Vec<Listed> {
             agent_id: agent.id,
         });
     }
-    agents.sort_by_key(|agent| agent.rank);
+    sikemux_base::sort::by_key(&mut agents, |agent| agent.rank);
     agents.extend(core.hosts().team.all().into_iter().map(|foreign| {
         let shown = super::inbox::foreign_shown(core, &foreign);
         Listed {

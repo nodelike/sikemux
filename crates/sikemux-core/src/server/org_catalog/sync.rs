@@ -967,7 +967,7 @@ fn build_identity_to_path(
     }
     let paths_by_id = build_known_paths_by_id(known_identities);
     let mut sorted_known: Vec<(&PathBuf, &Vec<String>)> = known_identities.iter().collect();
-    sorted_known.sort_by_key(|(a, _)| *a);
+    sikemux_base::sort::by_key(&mut sorted_known, |(a, _)| *a);
     for (path, ids) in sorted_known {
         if is_managed(path) {
             continue;
@@ -1042,7 +1042,7 @@ fn build_viewer_identity_to_path(
 
     let paths_by_id = build_known_paths_by_id(known_identities);
     let mut sorted_known: Vec<(&PathBuf, &Vec<String>)> = known_identities.iter().collect();
-    sorted_known.sort_by_key(|(a, _)| *a);
+    sikemux_base::sort::by_key(&mut sorted_known, |(a, _)| *a);
     for (path, ids) in sorted_known {
         if is_managed(path) {
             continue;

@@ -302,7 +302,7 @@ impl Triggers {
             .filter(|trigger| keep(trigger))
             .map(Trigger::shown)
             .collect();
-        shown.sort_by_key(|trigger| trigger.next_at.unwrap_or(u64::MAX));
+        sikemux_base::sort::by_key(&mut shown, |trigger| trigger.next_at.unwrap_or(u64::MAX));
         shown
     }
 
@@ -533,7 +533,7 @@ impl Triggers {
             }
         }
         for (_, triggers) in &mut held {
-            triggers.sort_by_key(|trigger| trigger.next_at.unwrap_or(u64::MAX));
+            sikemux_base::sort::by_key(triggers, |trigger| trigger.next_at.unwrap_or(u64::MAX));
         }
         held
     }

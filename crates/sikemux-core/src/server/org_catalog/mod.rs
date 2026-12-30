@@ -1523,7 +1523,7 @@ fn scan_git_repos_under(root: &Path, max_depth: usize) -> Vec<ScannedGitRepo> {
                 .map(|entry| (entry.path(), depth + 1)),
         );
     }
-    found.sort_by(|a, b| (a.0, &a.1.path).cmp(&(b.0, &b.1.path)));
+    sikemux_base::sort::by(&mut found, |a, b| (a.0, &a.1.path).cmp(&(b.0, &b.1.path)));
     found.into_iter().map(|(_, repo)| repo).collect()
 }
 

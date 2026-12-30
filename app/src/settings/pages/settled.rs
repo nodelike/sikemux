@@ -102,7 +102,7 @@ pub fn render(
                     .is_some_and(|name| name.to_lowercase().contains(&query))
         })
         .collect();
-    found.sort_by_key(|agent| std::cmp::Reverse(agent.settled_at));
+    sikemux_base::sort::by_key(&mut found, |agent| std::cmp::Reverse(agent.settled_at));
     if !any {
         return vec![rows::note(t!("Nothing is archived."), cx)];
     }

@@ -409,7 +409,7 @@ fn runs_of(uri: &str, quote: &str) -> Vec<String> {
             })
             .filter(|run| !run.is_empty())
             .collect();
-        runs.sort_by_key(|run| std::cmp::Reverse(run.chars().count()));
+        sikemux_base::sort::by_key(&mut runs, |run| std::cmp::Reverse(run.chars().count()));
         runs.dedup();
         runs.truncate(MOST_RUNS);
         if !runs.is_empty() {
@@ -422,7 +422,7 @@ fn runs_of(uri: &str, quote: &str) -> Vec<String> {
         .flat_map(|text| text.lines().map(opening_run).collect::<Vec<_>>())
         .filter(|run| !run.is_empty())
         .collect();
-    runs.sort_by_key(|run| std::cmp::Reverse(run.chars().count()));
+    sikemux_base::sort::by_key(&mut runs, |run| std::cmp::Reverse(run.chars().count()));
     runs.truncate(MOST_RUNS);
     runs
 }

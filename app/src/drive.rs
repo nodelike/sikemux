@@ -360,7 +360,7 @@ fn frame_times(frames: &[std::time::Instant]) -> Value {
     let mut gaps: Vec<f64> = pairs()
         .map(|(before, after)| (*after - *before).as_secs_f64() * 1000.)
         .collect();
-    gaps.sort_by(f64::total_cmp);
+    sikemux_base::sort::by(&mut gaps, f64::total_cmp);
     let at = |share: f64| {
         gaps.get(((gaps.len() as f64 * share) as usize).min(gaps.len().saturating_sub(1)))
             .copied()

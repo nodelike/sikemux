@@ -942,7 +942,7 @@ pub(crate) fn pending_org_approvals(core: &Core) -> Vec<PendingOrgApproval> {
             not_kept: refused,
         });
     }
-    out.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut out, |a, b| {
         a.org_name
             .cmp(&b.org_name)
             .then_with(|| a.repo_name.cmp(&b.repo_name))

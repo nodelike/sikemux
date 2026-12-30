@@ -602,7 +602,7 @@ pub(crate) async fn fetch_snapshot(
                         })
                     })
                     .collect();
-                grants.sort_by(|a, b| a.id.cmp(&b.id));
+                sikemux_base::sort::by(&mut grants, |a, b| a.id.cmp(&b.id));
                 snap.project_grants.insert(project_id.clone(), grants);
             }
         }

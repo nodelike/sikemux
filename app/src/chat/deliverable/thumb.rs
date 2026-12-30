@@ -28,8 +28,9 @@ pub(super) async fn of(path: std::path::PathBuf, band: Band) -> Option<Arc<Image
 }
 
 /// The band of `page` a tile shows, no wider than a tile keeps.
-fn kept(page: &[u8], band: Band) -> Option<Arc<Image>> {
-    let decoded = image::load_from_memory(page).ok()?;
+#[allow(clippy::ptr_arg)]
+fn kept(page: &Vec<u8>, band: Band) -> Option<Arc<Image>> {
+    let decoded = crate::picture::decode_bytes(page, None).ok()?;
     let (width, height) = (decoded.width(), decoded.height());
     let tall = ((width as f32 / KEPT_SHAPE) as u32).clamp(1, height.max(1));
     let from = match band {
@@ -42,12 +43,8 @@ fn kept(page: &[u8], band: Band) -> Option<Arc<Image>> {
     } else {
         shown
     };
-    let mut bytes = std::io::Cursor::new(Vec::new());
-    small.write_to(&mut bytes, image::ImageFormat::Png).ok()?;
-    Some(Arc::new(Image::from_bytes(
-        ImageFormat::Png,
-        bytes.into_inner(),
-    )))
+    let bytes = crate::picture::encode_png(&small).ok()?;
+    Some(Arc::new(Image::from_bytes(ImageFormat::Png, bytes)))
 }
 
 #[cfg(target_os = "macos")]

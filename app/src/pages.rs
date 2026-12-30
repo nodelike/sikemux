@@ -662,7 +662,7 @@ impl Workbench {
                     }
                 })
                 .collect();
-            items.sort_by(|a, b| {
+            sikemux_base::sort::by(&mut items, |a, b| {
                 b.is_pinned
                     .cmp(&a.is_pinned)
                     .then_with(|| b.shown_at.cmp(&a.shown_at))
@@ -705,7 +705,7 @@ impl Workbench {
                 })
             })
             .collect();
-        items.sort_by(|a, b| {
+        sikemux_base::sort::by(&mut items, |a, b| {
             b.is_pinned
                 .cmp(&a.is_pinned)
                 .then_with(|| b.shown_at.cmp(&a.shown_at))
@@ -960,7 +960,7 @@ fn same_page_group(a: &ListedPage, b: &ListedPage) -> bool {
 }
 
 fn sort_listed_vec(pages: &mut [ListedPage]) {
-    pages.sort_by(|a, b| {
+    sikemux_base::sort::by(pages, |a, b| {
         b.pinned
             .cmp(&a.pinned)
             .then_with(|| b.shown_at.cmp(&a.shown_at))

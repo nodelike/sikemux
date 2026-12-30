@@ -392,7 +392,9 @@ fn scan_tree_with_budget(
         }
     } else {
         // Prioritize smaller source/config files so large media/binary assets never block checkpoints.
-        entries_found.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+        sikemux_base::sort::by(&mut entries_found, |a, b| {
+            a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0))
+        });
         let mut budgeted_bytes = 0u64;
         for (rel, path, len) in entries_found {
             if len > MAX_SINGLE_ASSET_COPY_BYTES {

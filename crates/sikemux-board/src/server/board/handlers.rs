@@ -84,7 +84,7 @@ pub async fn list(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
             .iter()
             .filter(|card| card.listed() && card.is_closed())
             .collect();
-        closed.sort_by_key(|card| std::cmp::Reverse((card.ended_at().max(card.at()), card.id)));
+        sikemux_base::sort::by_key(&mut closed, |card| std::cmp::Reverse((card.ended_at().max(card.at()), card.id)));
         let hidden_done = if all_done {
             0
         } else {
@@ -117,7 +117,7 @@ pub async fn list(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
             .filter(|card| card.listed())
             .filter(|card| !card.is_closed() || shown_closed.contains(&card.id))
             .collect();
-        cards.sort_by_key(|card| rank(card));
+        sikemux_base::sort::by_key(&mut cards, |card| rank(card));
         board.place_cards();
         let listed: Vec<Value> = cards
             .iter()

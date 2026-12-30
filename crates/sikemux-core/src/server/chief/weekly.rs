@@ -166,7 +166,7 @@ fn prune(core: &Core) {
                     .iter()
                     .map(|(agent, (_, at))| (agent.clone(), *at))
                     .collect();
-                by_age.sort_by_key(|(_, at)| *at);
+                sikemux_base::sort::by_key(&mut by_age, |(_, at)| *at);
                 let drop_n = saved.last_pages.len() - MAX_LAST_ENTRIES;
                 for (agent, _) in by_age.into_iter().take(drop_n) {
                     saved.last_pages.remove(&agent);
@@ -188,7 +188,7 @@ fn prune(core: &Core) {
                         (agent.clone(), newest)
                     })
                     .collect();
-                by_age.sort_by_key(|(_, at)| *at);
+                sikemux_base::sort::by_key(&mut by_age, |(_, at)| *at);
                 let drop_n = saved.last_opened.len() - MAX_LAST_ENTRIES;
                 for (agent, _) in by_age.into_iter().take(drop_n) {
                     saved.last_opened.remove(&agent);

@@ -130,7 +130,7 @@ impl Remote {
     /// Everyone let in, newest first.
     pub fn admissions(&self) -> Vec<Admission> {
         let mut admissions = self.inner.locked().stored.admissions.clone();
-        admissions.sort_by_key(|admission| std::cmp::Reverse(admission.at));
+        sikemux_base::sort::by_key(&mut admissions, |admission| std::cmp::Reverse(admission.at));
         admissions
     }
 

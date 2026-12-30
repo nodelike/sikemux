@@ -879,7 +879,7 @@ pub async fn read_edits(core: &Arc<Core>, filter: Filter) -> CoreResult<Vec<Edit
                 }
             }
         }
-        all.sort_by_key(|edit| edit.at);
+        sikemux_base::sort::by_key(&mut all, |edit| edit.at);
         Ok(all)
     })
     .await

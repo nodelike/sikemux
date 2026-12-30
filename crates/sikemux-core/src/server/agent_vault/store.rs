@@ -414,7 +414,7 @@ impl VaultStore {
             })
             .map(StoredEntry::summary)
             .collect();
-        out.sort_by(|a, b| {
+        sikemux_base::sort::by(&mut out, |a, b| {
             b.updated_at
                 .cmp(&a.updated_at)
                 .then_with(|| a.title.cmp(&b.title))
@@ -803,7 +803,7 @@ impl VaultStore {
             .take(limit)
             .cloned()
             .collect();
-        entries.sort_by_key(|entry| std::cmp::Reverse(entry.at));
+        sikemux_base::sort::by_key(&mut entries, |entry| std::cmp::Reverse(entry.at));
         Ok(entries)
     }
 
@@ -832,7 +832,9 @@ impl VaultStore {
                 }
             }
         }
-        tokens.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        sikemux_base::sort::by(&mut tokens, |a, b| {
+            b.len().cmp(&a.len()).then_with(|| a.cmp(b))
+        });
         tokens.dedup();
         tokens
     }
@@ -918,7 +920,7 @@ impl VaultStore {
             })
             .collect();
 
-        matched.sort_by(|(a, ca), (b, cb)| {
+        sikemux_base::sort::by(&mut matched, |(a, ca), (b, cb)| {
             cb.username_matches
                 .cmp(&ca.username_matches)
                 .then_with(|| b.updated_at.cmp(&a.updated_at))
@@ -1062,7 +1064,9 @@ impl VaultStore {
                 }
             }
         }
-        tokens.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        sikemux_base::sort::by(&mut tokens, |a, b| {
+            b.len().cmp(&a.len()).then_with(|| a.cmp(b))
+        });
         tokens.dedup();
         tokens
     }

@@ -379,7 +379,7 @@ fn core_pictures(
 
 /// `jpeg` at most [`PICTURE_PIXELS`] wide, so a desktop-wide picture is not kept at full size.
 fn shrunk(jpeg: Vec<u8>) -> Vec<u8> {
-    let Ok(picture) = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg) else {
+    let Ok(picture) = crate::picture::decode_bytes(&jpeg, Some(image::ImageFormat::Jpeg)) else {
         return jpeg;
     };
     if picture.width() <= PICTURE_PIXELS {
@@ -392,10 +392,9 @@ fn shrunk(jpeg: Vec<u8>) -> Vec<u8> {
         image::imageops::FilterType::Triangle,
     );
     let mut out = Vec::new();
-    match smaller.to_rgb8().write_to(
-        &mut std::io::Cursor::new(&mut out),
-        image::ImageFormat::Jpeg,
-    ) {
+    match image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85)
+        .encode_image(&smaller.to_rgb8())
+    {
         Ok(()) => out,
         Err(_) => jpeg,
     }

@@ -210,7 +210,9 @@ pub(crate) fn scrub(text: &str, ctx: &ScrubContext) -> ScrubResult {
 
     // Layer 1: Dynamic host & workspace literals (longest paths before shorter prefixes).
     let mut roots = ctx.workspace_roots.clone();
-    roots.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    sikemux_base::sort::by(&mut roots, |a, b| {
+        b.len().cmp(&a.len()).then_with(|| a.cmp(b))
+    });
     roots.dedup();
     for root in &roots {
         if root.len() >= 3 {
@@ -240,7 +242,9 @@ pub(crate) fn scrub(text: &str, ctx: &ScrubContext) -> ScrubResult {
     }
 
     let mut remotes = ctx.git_remotes.clone();
-    remotes.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    sikemux_base::sort::by(&mut remotes, |a, b| {
+        b.len().cmp(&a.len()).then_with(|| a.cmp(b))
+    });
     remotes.dedup();
     for remote in &remotes {
         if remote.len() >= 6 {
@@ -256,7 +260,9 @@ pub(crate) fn scrub(text: &str, ctx: &ScrubContext) -> ScrubResult {
     }
 
     let mut slugs = ctx.repo_slugs.clone();
-    slugs.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    sikemux_base::sort::by(&mut slugs, |a, b| {
+        b.len().cmp(&a.len()).then_with(|| a.cmp(b))
+    });
     slugs.dedup();
     for slug in &slugs {
         if slug.len() >= 4 && !slug.eq_ignore_ascii_case("nodelike/sikemux") {
@@ -300,7 +306,9 @@ pub(crate) fn scrub(text: &str, ctx: &ScrubContext) -> ScrubResult {
     }
 
     let mut hostnames = ctx.hostnames.clone();
-    hostnames.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    sikemux_base::sort::by(&mut hostnames, |a, b| {
+        b.len().cmp(&a.len()).then_with(|| a.cmp(b))
+    });
     hostnames.dedup();
     for host in &hostnames {
         let h = host.trim();
@@ -318,7 +326,9 @@ pub(crate) fn scrub(text: &str, ctx: &ScrubContext) -> ScrubResult {
 
     // Layer 2: Vault literals (sorted longest-first by VaultStore::local_redaction_tokens).
     let mut vault_tokens = ctx.vault_tokens.clone();
-    vault_tokens.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    sikemux_base::sort::by(&mut vault_tokens, |a, b| {
+        b.len().cmp(&a.len()).then_with(|| a.cmp(b))
+    });
     vault_tokens.dedup();
     for token in &vault_tokens {
         if token.chars().count() >= 3 {

@@ -56,7 +56,7 @@ pub(super) fn pi_sessions(cwd: &str) -> Vec<AgentSession> {
                 .map(|found| found.session)
         })
         .collect();
-    out.sort_by_key(|item| std::cmp::Reverse(item.mtime));
+    sikemux_base::sort::by_key(&mut out, |item| std::cmp::Reverse(item.mtime));
     out
 }
 

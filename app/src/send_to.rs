@@ -449,7 +449,9 @@ impl Workbench {
                         if let Some(member) = &state.only {
                             targets.retain(|target| &target.person.member == member);
                         }
-                        targets.sort_by_key(|target| (!target.online, !target.connected));
+                        sikemux_base::sort::by_key(&mut targets, |target| {
+                            (!target.online, !target.connected)
+                        });
                         state.targets = Some(targets);
                         state.choose_first(cx);
                     }

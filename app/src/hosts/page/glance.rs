@@ -37,7 +37,7 @@ impl Render for Glance {
         let mut apps: Vec<&ProcessUse> = host
             .stats()
             .map_or_else(Vec::new, |stats| stats.top.iter().collect());
-        apps.sort_by_key(|app| std::cmp::Reverse(app.cpu));
+        sikemux_base::sort::by_key(&mut apps, |app| std::cmp::Reverse(app.cpu));
         apps.truncate(APPS_SHOWN);
         let frame = div().w(px(264.)).py(SPACE_1).flex().flex_col();
         if self.head {

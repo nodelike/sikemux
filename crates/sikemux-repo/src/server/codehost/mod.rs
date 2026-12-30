@@ -557,7 +557,7 @@ fn tracked_items(pulls: Vec<Pull>, issues: Vec<Issue>) -> Vec<TrackedItem> {
             url: issue.url,
         });
     let mut items: Vec<TrackedItem> = pulls.chain(issues).collect();
-    items.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut items, |a, b| {
         b.created_at
             .cmp(&a.created_at)
             .then(b.number.cmp(&a.number))

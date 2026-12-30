@@ -400,7 +400,7 @@ pub(crate) fn build_routing_directory(
             .map(|name| clean_meta(name, 32))
             .filter(|name| !name.is_empty());
     }
-    spaces.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut spaces, |a, b| {
         a.org_id
             .cmp(&b.org_id)
             .then_with(|| a.slug.cmp(&b.slug))
@@ -435,7 +435,7 @@ pub(crate) fn build_routing_directory(
             .map(|name| clean_meta(name, 32))
             .filter(|name| !name.is_empty());
     }
-    projects.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut projects, |a, b| {
         a.org_id
             .cmp(&b.org_id)
             .then_with(|| a.space_id.cmp(&b.space_id))
@@ -457,7 +457,7 @@ pub(crate) fn build_routing_directory(
     }
     let mut kept_works = Vec::new();
     for (_, mut bucket) in works_by_bucket {
-        bucket.sort_by(|a, b| {
+        sikemux_base::sort::by(&mut bucket, |a, b| {
             b.updated_at
                 .cmp(&a.updated_at)
                 .then_with(|| a.id.cmp(&b.id))
@@ -465,7 +465,7 @@ pub(crate) fn build_routing_directory(
         bucket.truncate(MAX_ACTIVE_WORKS_PER_SPACE);
         kept_works.extend(bucket);
     }
-    kept_works.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut kept_works, |a, b| {
         a.org_id
             .cmp(&b.org_id)
             .then_with(|| a.space_id.cmp(&b.space_id))
@@ -479,7 +479,7 @@ pub(crate) fn build_routing_directory(
             ask.nonce = ask_nonce(&ask.id);
         }
     }
-    asks.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut asks, |a, b| {
         a.org_id
             .cmp(&b.org_id)
             .then_with(|| a.space_id.cmp(&b.space_id))
@@ -517,7 +517,7 @@ fn render_directory_within_budget(
 
     // Trim oldest works first so spaces, projects, and open asks stay intact.
     let mut ranked_works: Vec<&DirectoryWork> = works.iter().collect();
-    ranked_works.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut ranked_works, |a, b| {
         b.updated_at
             .cmp(&a.updated_at)
             .then_with(|| a.id.cmp(&b.id))
@@ -531,7 +531,7 @@ fn render_directory_within_budget(
             .take(limit)
             .map(|w| (*w).clone())
             .collect();
-        subset.sort_by(|a, b| {
+        sikemux_base::sort::by(&mut subset, |a, b| {
             a.org_id
                 .cmp(&b.org_id)
                 .then_with(|| a.space_id.cmp(&b.space_id))

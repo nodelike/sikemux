@@ -408,7 +408,7 @@ pub fn on_hand(core: &Core, cwd: &Path) -> Vec<OnHand> {
                 .into_iter()
                 .filter(|(_, check)| check.works)
                 .collect();
-            checked.sort_by_key(|(_, check)| std::cmp::Reverse(check.at));
+            sikemux_base::sort::by_key(&mut checked, |(_, check)| std::cmp::Reverse(check.at));
             let picked = choices(&provider, &feed, served, Some(&discovered_facts));
             let mut models: Vec<String> = checked.into_iter().map(|(model, _)| model).collect();
             for model in (picked.model.iter()).chain(picked.defaults.values()) {

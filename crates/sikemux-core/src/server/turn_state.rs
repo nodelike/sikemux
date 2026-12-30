@@ -145,7 +145,7 @@ impl Gathered {
             });
         }
         for team in workers.values_mut() {
-            team.sort_by(|a, b| (a.since, &a.name).cmp(&(b.since, &b.name)));
+            sikemux_base::sort::by(team, |a, b| (a.since, &a.name).cmp(&(b.since, &b.name)));
         }
         Self {
             asks,
@@ -273,7 +273,9 @@ fn gathered_for(core: &Core, agent_id: &str) -> Gathered {
             since: (core.seen().started_at(worker)).unwrap_or_else(|| stable_since(core, worker)),
         })
         .collect();
-    working.sort_by(|a, b| (a.since, &a.name).cmp(&(b.since, &b.name)));
+    sikemux_base::sort::by(&mut working, |a, b| {
+        (a.since, &a.name).cmp(&(b.since, &b.name))
+    });
     let workers = match working.is_empty() {
         true => HashMap::new(),
         false => HashMap::from([(agent_id.to_owned(), working)]),

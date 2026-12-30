@@ -48,8 +48,227 @@ use super::process::Released;
 use super::process::{AgentRecord, Process};
 use crate::server::activity_log::{Compaction, ModelCall};
 pub use sikemux_drivers::server::chat::native::session::{
-    slim, Backend, Prompt, RestartReason, Sink, SinkPort, Steered, Telling, Told, TurnEnd,
+    slim, Backend, Opened, Prompt, RestartReason, Sink, SinkPort, Steered, Telling, Told, TurnEnd,
 };
+use std::future::Future;
+use std::marker::PhantomData;
+use std::pin::Pin;
+
+type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Type-erased [`Backend`] so [`run`] and [`Running`] compile once rather than
+/// once per driver (`Acp`, `Claude`, `Codex`, `Muse`, `Opencode`, `Pi`).
+trait DynBackend: Send {
+    fn prompt<'a>(&'a mut self, turn: u64, prompt: Prompt) -> BoxFut<'a, Result<(), String>>;
+    fn steer(&mut self, prompt: Prompt) -> BoxFut<'static, Result<Steered, String>>;
+    fn cancel<'a>(&'a mut self) -> BoxFut<'a, Result<(), String>>;
+    fn set_permission_mode<'a>(
+        &'a mut self,
+        mode: PermissionMode,
+    ) -> BoxFut<'a, Result<(), String>>;
+    fn needs_permission_sync(&self) -> bool;
+    fn sync_permission_mode<'a>(&'a mut self) -> BoxFut<'a, Result<(), String>>;
+    fn set_config<'a>(
+        &'a mut self,
+        config_id: &'a str,
+        value: &'a str,
+    ) -> BoxFut<'a, Result<Value, String>>;
+    fn stop_task<'a>(&'a mut self, task_id: &'a str) -> BoxFut<'a, Result<(), String>>;
+    fn supports_handoff(&self) -> bool;
+    fn supports_compact(&self) -> bool;
+    fn compact<'a>(&'a mut self) -> BoxFut<'a, Result<(), String>>;
+    fn suggest(&mut self);
+    fn handoff<'a>(&'a mut self) -> BoxFut<'a, Result<String, String>>;
+    fn end_handoff<'a>(&'a mut self) -> BoxFut<'a, ()>;
+    fn mcp_app(
+        &mut self,
+        request: crate::server::mcp_apps::ServerRequest,
+    ) -> BoxFut<'static, Result<Value, String>>;
+    fn answer_dialog(&mut self, id: &str, answer: String, choice: Option<usize>);
+    fn authenticate<'a>(&'a mut self, method_id: &'a str) -> BoxFut<'a, Result<(), String>>;
+    fn rewind<'a>(&'a mut self, message_id: &'a str) -> BoxFut<'a, Result<Option<String>, String>>;
+    fn closed<'a>(&'a self) -> BoxFut<'a, String>;
+    fn pid(&self) -> u32;
+    fn exit_watch(&self) -> Option<tokio::sync::watch::Receiver<Option<String>>>;
+    fn reloadable(&self) -> bool;
+    fn reach(&self) -> Option<Reach>;
+    fn stop<'a>(self: Box<Self>) -> BoxFut<'a, ()>
+    where
+        Self: 'a;
+    fn release<'a>(self: Box<Self>) -> BoxFut<'a, Result<(Value, Released), String>>
+    where
+        Self: 'a;
+    fn responder_from_value(&self, reply: Value) -> Result<Respond, String>;
+}
+
+struct BoxedBackend<B>(B);
+
+impl<B: Backend> DynBackend for BoxedBackend<B> {
+    fn prompt<'a>(&'a mut self, turn: u64, prompt: Prompt) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(self.0.prompt(turn, prompt))
+    }
+    fn steer(&mut self, prompt: Prompt) -> BoxFut<'static, Result<Steered, String>> {
+        Box::pin(self.0.steer(prompt))
+    }
+    fn cancel<'a>(&'a mut self) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(self.0.cancel())
+    }
+    fn set_permission_mode<'a>(
+        &'a mut self,
+        mode: PermissionMode,
+    ) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(self.0.set_permission_mode(mode))
+    }
+    fn needs_permission_sync(&self) -> bool {
+        self.0.needs_permission_sync()
+    }
+    fn sync_permission_mode<'a>(&'a mut self) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(self.0.sync_permission_mode())
+    }
+    fn set_config<'a>(
+        &'a mut self,
+        config_id: &'a str,
+        value: &'a str,
+    ) -> BoxFut<'a, Result<Value, String>> {
+        Box::pin(self.0.set_config(config_id, value))
+    }
+    fn stop_task<'a>(&'a mut self, task_id: &'a str) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(self.0.stop_task(task_id))
+    }
+    fn supports_handoff(&self) -> bool {
+        self.0.supports_handoff()
+    }
+    fn supports_compact(&self) -> bool {
+        self.0.supports_compact()
+    }
+    fn compact<'a>(&'a mut self) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(self.0.compact())
+    }
+    fn suggest(&mut self) {
+        self.0.suggest()
+    }
+    fn handoff<'a>(&'a mut self) -> BoxFut<'a, Result<String, String>> {
+        Box::pin(self.0.handoff())
+    }
+    fn end_handoff<'a>(&'a mut self) -> BoxFut<'a, ()> {
+        Box::pin(self.0.end_handoff())
+    }
+    fn mcp_app(
+        &mut self,
+        request: crate::server::mcp_apps::ServerRequest,
+    ) -> BoxFut<'static, Result<Value, String>> {
+        Box::pin(self.0.mcp_app(request))
+    }
+    fn answer_dialog(&mut self, id: &str, answer: String, choice: Option<usize>) {
+        self.0.answer_dialog(id, answer, choice)
+    }
+    fn authenticate<'a>(&'a mut self, method_id: &'a str) -> BoxFut<'a, Result<(), String>> {
+        Box::pin(self.0.authenticate(method_id))
+    }
+    fn rewind<'a>(&'a mut self, message_id: &'a str) -> BoxFut<'a, Result<Option<String>, String>> {
+        Box::pin(self.0.rewind(message_id))
+    }
+    fn closed<'a>(&'a self) -> BoxFut<'a, String> {
+        Box::pin(self.0.closed())
+    }
+    fn pid(&self) -> u32 {
+        self.0.pid()
+    }
+    fn exit_watch(&self) -> Option<tokio::sync::watch::Receiver<Option<String>>> {
+        self.0.exit_watch()
+    }
+    fn reloadable(&self) -> bool {
+        self.0.reloadable()
+    }
+    fn reach(&self) -> Option<Reach> {
+        self.0.reach()
+    }
+    fn stop<'a>(self: Box<Self>) -> BoxFut<'a, ()>
+    where
+        Self: 'a,
+    {
+        Box::pin(self.0.stop())
+    }
+    fn release<'a>(self: Box<Self>) -> BoxFut<'a, Result<(Value, Released), String>>
+    where
+        Self: 'a,
+    {
+        Box::pin(self.0.release())
+    }
+    fn responder_from_value(&self, reply: Value) -> Result<Respond, String> {
+        serde_json::from_value::<B::Reply>(reply)
+            .map(|reply| self.0.responder(reply))
+            .map_err(|error| error.to_string())
+    }
+}
+
+trait BackendFactory<'b>: Send + Sync {
+    fn supports_instructions(&self, launch: &ChatLaunch) -> bool;
+    fn effort_mid_turn(&self) -> bool;
+    fn start<'a>(
+        &'a self,
+        launch: &'a ChatLaunch,
+        brief: Option<&'a str>,
+        sink: Sink,
+    ) -> BoxFut<'a, Result<(Box<dyn DynBackend + 'b>, Opened), String>>
+    where
+        'b: 'a;
+    #[cfg(unix)]
+    fn adopt(
+        &self,
+        launch: &ChatLaunch,
+        sink: Sink,
+        state: Value,
+        agent: (
+            Process,
+            sikemux_drivers::server::chat::native::process::Writer,
+            sikemux_drivers::server::chat::native::process::Lines,
+        ),
+    ) -> Result<Box<dyn DynBackend + 'b>, String>;
+}
+
+struct Factory<B>(PhantomData<fn() -> B>);
+
+impl<'b, B: Backend + 'b> BackendFactory<'b> for Factory<B> {
+    fn supports_instructions(&self, launch: &ChatLaunch) -> bool {
+        B::supports_instructions(launch)
+    }
+    fn effort_mid_turn(&self) -> bool {
+        B::EFFORT_MID_TURN
+    }
+    fn start<'a>(
+        &'a self,
+        launch: &'a ChatLaunch,
+        brief: Option<&'a str>,
+        sink: Sink,
+    ) -> BoxFut<'a, Result<(Box<dyn DynBackend + 'b>, Opened), String>>
+    where
+        'b: 'a,
+    {
+        Box::pin(async move {
+            let (backend, opened) = B::start(launch, brief, sink).await?;
+            Ok((
+                Box::new(BoxedBackend(backend)) as Box<dyn DynBackend + 'b>,
+                opened,
+            ))
+        })
+    }
+    #[cfg(unix)]
+    fn adopt(
+        &self,
+        launch: &ChatLaunch,
+        sink: Sink,
+        state: Value,
+        agent: (
+            Process,
+            sikemux_drivers::server::chat::native::process::Writer,
+            sikemux_drivers::server::chat::native::process::Lines,
+        ),
+    ) -> Result<Box<dyn DynBackend + 'b>, String> {
+        let backend = B::adopt(launch, sink, state, agent)?;
+        Ok(Box::new(BoxedBackend(backend)))
+    }
+}
 
 impl From<&Replay> for Prompt {
     fn from(replay: &Replay) -> Self {
@@ -700,6 +919,17 @@ pub async fn run<B: Backend>(
     commands: &mut mpsc::UnboundedReceiver<ChatCommand>,
     opening: Begin,
 ) -> Result<Outcome, String> {
+    let factory = Factory::<B>(PhantomData);
+    run_dyn(&factory, chat, launch, commands, opening).await
+}
+
+async fn run_dyn<'b>(
+    factory: &'b dyn BackendFactory<'b>,
+    chat: Arc<Chat>,
+    launch: ChatLaunch,
+    commands: &mut mpsc::UnboundedReceiver<ChatCommand>,
+    opening: Begin,
+) -> Result<Outcome, String> {
     chat.at_rest.store(false, Ordering::Release);
     let provider = launch.provider.clone();
     let (failed_tx, mut failed_rx) = mpsc::unbounded_channel::<Failed>();
@@ -786,7 +1016,7 @@ pub async fn run<B: Backend>(
             if first && chat.history_in_place() {
                 chat.feed.let_out();
             }
-            let supports_instructions = B::supports_instructions(&launch);
+            let supports_instructions = factory.supports_instructions(&launch);
             let brief = supports_instructions.then(|| chat.brief()).flatten();
             let start_rev = chat
                 .core
@@ -795,7 +1025,7 @@ pub async fn run<B: Backend>(
             let reaching_provider = chat.with_model_token(&launch)?;
             let started = tokio::time::timeout(
                 super::super::START_TIMEOUT,
-                B::start(&reaching_provider, brief.as_deref(), sink.clone()),
+                factory.start(&reaching_provider, brief.as_deref(), sink.clone()),
             )
             .await
             .unwrap_or_else(|_| {
@@ -911,13 +1141,13 @@ pub async fn run<B: Backend>(
             let [stdin, stdout, stderr] = pipes;
             let adopted = Process::adopt(&launch, &agent, stdin, stdout, stderr)
                 .inspect_err(|_| super::process::kill_and_reap(agent.pid))
-                .and_then(|process| B::adopt(&launch, sink(false), kept, process));
+                .and_then(|process| factory.adopt(&launch, sink(false), kept, process));
             match adopted {
                 Ok(backend) => {
                     chat.note_agent(backend.pid(), backend.exit_watch());
                     for asked in asked {
-                        match serde_json::from_value(asked.reply.clone()) {
-                            Ok(reply) => chat.hold_again(asked, backend.responder(reply)),
+                        match backend.responder_from_value(asked.reply.clone()) {
+                            Ok(responder) => chat.hold_again(asked, responder),
                             Err(error) => eprintln!(
                                 "sikemux core: a question handed over could not be read: {error}"
                             ),
@@ -944,6 +1174,7 @@ pub async fn run<B: Backend>(
         chat,
         launch: &launch,
         provider: &provider,
+        factory,
         backend,
         state,
         stalled: stalled_tx,
@@ -1153,11 +1384,12 @@ pub async fn run<B: Backend>(
 }
 
 /// A chat's loop while its agent runs, which takes what woke it one at a time.
-struct Running<'a, B> {
+struct Running<'a, 'b> {
     chat: Arc<Chat>,
     launch: &'a ChatLaunch,
     provider: &'a str,
-    backend: B,
+    factory: &'b dyn BackendFactory<'b>,
+    backend: Box<dyn DynBackend + 'b>,
     state: SessionState,
     stalled: mpsc::UnboundedSender<u64>,
     broken: mpsc::UnboundedReceiver<String>,
@@ -1173,7 +1405,7 @@ enum Summarise {
     Stopped { broke: bool, reason: String },
 }
 
-impl<B: Backend> Running<'_, B> {
+impl<'a, 'b> Running<'a, 'b> {
     fn empty_antigravity_catalog(&self) -> bool {
         self.provider == "antigravity"
             && self.state.setup.get("configOptions").is_some()
@@ -1360,7 +1592,11 @@ impl<B: Backend> Running<'_, B> {
             )
         });
         let brief_rev = (core.chat_above().memory_revision)(&core);
-        let brief = rotation::brief_for(&core, &self.chat, B::supports_instructions(self.launch));
+        let brief = rotation::brief_for(
+            &core,
+            &self.chat,
+            self.factory.supports_instructions(self.launch),
+        );
         if !rotation::pays(&core, &self.chat, reason, &brief.whole) {
             rotation::stays(&self.chat, self.footing());
             return;
@@ -1372,7 +1608,8 @@ impl<B: Backend> Running<'_, B> {
         let started = match self.chat.model_token(&launch) {
             Ok((grant, launch)) => tokio::time::timeout(
                 STARTING,
-                B::start(&launch, Some(&brief.instructions), self.sink.clone()),
+                self.factory
+                    .start(&launch, Some(&brief.instructions), self.sink.clone()),
             )
             .await
             .unwrap_or_else(|_| Err("it took too long to start".to_owned()))
@@ -1394,7 +1631,7 @@ impl<B: Backend> Running<'_, B> {
         };
         self.sink.loaded();
         self.chat.set_seen_mem_rev(brief_rev);
-        if B::supports_instructions(self.launch) {
+        if self.factory.supports_instructions(self.launch) {
             let rotated_brief =
                 (!brief.instructions.is_empty()).then(|| brief.instructions.clone());
             self.chat.set_brief(rotated_brief.clone());
@@ -1608,7 +1845,8 @@ impl<B: Backend> Running<'_, B> {
                         value,
                         reply,
                     }) => {
-                        if self.chat.prompted() && !(B::EFFORT_MID_TURN && self.is_effort(&config_id))
+                        if self.chat.prompted()
+                            && !(self.factory.effort_mid_turn() && self.is_effort(&config_id))
                         {
                             let _ = reply.send(Err(
                                 "Stop the current turn before changing the model".into(),
@@ -1748,7 +1986,7 @@ impl<B: Backend> Running<'_, B> {
                 }
                 // Attach the frozen PinnedBrief before any dynamic per-turn sideband (`memory-delta`,
                 // `memory-jit`, `turn_digest`) so the prompt cache prefix stays 100% hot on Turn 1.
-                let carries = !B::supports_instructions(self.launch)
+                let carries = !self.factory.supports_instructions(self.launch)
                     && replay.context.len() < MAX_CONTEXT_ITEMS
                     && !replay.context.iter().any(rotation::is_brief);
                 if carries {
@@ -1799,7 +2037,7 @@ impl<B: Backend> Running<'_, B> {
                         .await,
                 );
             } else {
-                let carries = !B::supports_instructions(self.launch)
+                let carries = !self.factory.supports_instructions(self.launch)
                     && replay.context.len() < MAX_CONTEXT_ITEMS
                     && !replay.context.iter().any(rotation::is_brief);
                 if carries {
@@ -2089,8 +2327,8 @@ impl<B: Backend> Running<'_, B> {
         );
     }
 
-    async fn stopped(&self, broke: bool, reason: String) -> Outcome {
-        stopped(&self.chat, self.launch, &self.state, broke, reason).await
+    fn stopped(&self, broke: bool, reason: String) -> impl Future<Output = Outcome> + Send + '_ {
+        stopped(&self.chat, self.launch, &self.state, broke, reason)
     }
 
     /// A turn failed: the agent is started again signed in anew or on another account when
@@ -3001,7 +3239,8 @@ impl<B: Backend> Running<'_, B> {
                 return ControlFlow::Continue(());
             }
         }
-        let blocked = self.chat.prompted() && !(B::EFFORT_MID_TURN && self.is_effort(&config_id));
+        let blocked =
+            self.chat.prompted() && !(self.factory.effort_mid_turn() && self.is_effort(&config_id));
         let mut result = if blocked {
             Err("Stop the current turn before changing the model".into())
         } else {

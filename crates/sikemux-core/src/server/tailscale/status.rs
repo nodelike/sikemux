@@ -265,7 +265,7 @@ pub(crate) fn parse_status(bytes: &[u8]) -> Result<StatusSnapshot, serde_json::E
         }
     }
 
-    peers.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut peers, |a, b| {
         b.online
             .cmp(&a.online)
             .then_with(|| {
@@ -310,7 +310,7 @@ fn parse_tailnet_ips(raw: Option<&[String]>) -> Vec<IpAddr> {
         }
         out.push(ip);
     }
-    out.sort_by_key(|ip| match ip {
+    sikemux_base::sort::by_key(&mut out, |ip| match ip {
         IpAddr::V4(_) => 0u8,
         IpAddr::V6(_) => 1u8,
     });

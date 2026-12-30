@@ -234,7 +234,7 @@ impl DeviceViewCore for Core {
             .map(|s| s.info())
             .filter(|info| !self.spares().hides(info.pane_id.as_deref()))
             .collect();
-        sessions.sort_by_key(|info| info.id);
+        sikemux_base::sort::by_key(&mut sessions, |info| info.id);
         self.workspaces().place(&mut sessions);
         let saved = self.workspaces().saved_active_times();
         for info in &mut sessions {
@@ -293,7 +293,7 @@ impl DeviceViewCore for Core {
             let asking = self.needs_person(&chat.agent_id);
             display::show_chat(chat, asking);
         }
-        chats.sort_by(|a, b| {
+        sikemux_base::sort::by(&mut chats, |a, b| {
             std::cmp::Reverse(a.active_at)
                 .cmp(&std::cmp::Reverse(b.active_at))
                 .then_with(|| a.agent_id.cmp(&b.agent_id))
@@ -444,7 +444,7 @@ impl DeviceViewCore for Core {
             .any(|session| session.group == Some(AgentGroup::Working));
         let mut attentions = self.chats().attentions();
         attentions.extend(inbox::foreign_attentions(self));
-        attentions.sort_by(|a, b| (a.at, &a.id).cmp(&(b.at, &b.id)));
+        sikemux_base::sort::by(&mut attentions, |a, b| (a.at, &a.id).cmp(&(b.at, &b.id)));
         let mut recent = self.workspaces().recent(&chats, &self.triggers().held());
         title_chief_recents(self, &mut recent);
         let inbox = inbox::view(self, &chats, &sessions);

@@ -955,13 +955,13 @@ impl PersonCalls {
                 call
             })
             .collect();
-        open.sort_by_key(|call| call.raised_at);
+        sikemux_base::sort::by_key(&mut open, |call| call.raised_at);
         let mut closed: Vec<PersonCall> = (book.iter())
             .filter(|kept| kept.call.state != CallState::Open)
             .filter(|kept| now.saturating_sub(settled_at(&kept.call)) < SHOWN_AFTER_MS)
             .map(|kept| kept.call.clone())
             .collect();
-        closed.sort_by_key(|call| std::cmp::Reverse(settled_at(call)));
+        sikemux_base::sort::by_key(&mut closed, |call| std::cmp::Reverse(settled_at(call)));
         closed.truncate(MAX_SHOWN_CLOSED);
         open.into_iter().chain(closed).collect()
     }
@@ -1863,7 +1863,7 @@ pub fn history(core: &Core, project: &str) -> Option<Vec<PersonCall>> {
         apply_with(&mut book, entry, false);
     }
     let mut listed: Vec<PersonCall> = book.into_values().map(|kept| kept.call).collect();
-    listed.sort_by_key(|call| std::cmp::Reverse(call.raised_at));
+    sikemux_base::sort::by_key(&mut listed, |call| std::cmp::Reverse(call.raised_at));
     calls
         .history_cache
         .locked()
@@ -2073,7 +2073,9 @@ pub fn graduation_candidates(core: &Core, project: &str) -> Vec<GraduationCandid
             })
         })
         .collect();
-    candidates.sort_by_key(|a| std::cmp::Reverse((a.matches, a.last_at)));
+    sikemux_base::sort::by_key(&mut candidates, |a| {
+        std::cmp::Reverse((a.matches, a.last_at))
+    });
     candidates
 }
 

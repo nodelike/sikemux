@@ -51,7 +51,7 @@ pub(crate) fn local_repos_for(core: &Core) -> Vec<(String, PathBuf)> {
 
     let mut known: Vec<(PathBuf, Vec<String>)> =
         collect_in_memory_identities(core).into_iter().collect();
-    known.sort_by(|a, b| a.0.cmp(&b.0));
+    sikemux_base::sort::by(&mut known, |a, b| a.0.cmp(&b.0));
     for (path, ids) in known {
         for id in ids {
             push(&id, path.clone());

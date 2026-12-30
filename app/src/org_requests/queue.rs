@@ -124,7 +124,7 @@ impl Workbench {
                 open.requests = Some(match read {
                     Ok(mut read) => {
                         // What waits comes first, each part newest first.
-                        read.requests.sort_by(|a, b| {
+                        sikemux_base::sort::by(&mut read.requests, |a, b| {
                             (is_pending(b).cmp(&is_pending(a)))
                                 .then_with(|| b.created_at.cmp(&a.created_at))
                         });

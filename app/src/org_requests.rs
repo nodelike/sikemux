@@ -350,7 +350,7 @@ impl Workbench {
                         open.targets.push((id, row.name.into()));
                     }
                 }
-                open.targets.sort_by_key(|(_, name)| name.to_lowercase());
+                sikemux_base::sort::by_key(&mut open.targets, |(_, name)| name.to_lowercase());
                 cx.notify();
             });
         })

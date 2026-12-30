@@ -1207,7 +1207,9 @@ async fn resolve_credentials_for_browser(
             tokens.push(basic_token);
         }
     }
-    tokens.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    sikemux_base::sort::by(&mut tokens, |a, b| {
+        b.len().cmp(&a.len()).then_with(|| a.cmp(b))
+    });
     tokens.dedup();
 
     let masked_label = match username_field.as_ref() {

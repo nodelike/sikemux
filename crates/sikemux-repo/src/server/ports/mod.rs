@@ -166,7 +166,7 @@ fn attribute(
         }
     }
     let mut found: Vec<_> = best.into_values().collect();
-    found.sort_by_key(|(listener, _)| listener.port);
+    sikemux_base::sort::by_key(&mut found, |(listener, _)| listener.port);
     found
 }
 
@@ -385,7 +385,7 @@ pub fn for_project(core: &Core, found: Vec<ListeningPort>, project: &Path) -> Ve
         .filter(|port| belongs_to_project(core, port, &project_text))
         .map(|listening| project_port(core, listening, preview.as_deref()))
         .collect();
-    ports.sort_by_key(|port| (!port.preview, port.listening.port));
+    sikemux_base::sort::by_key(&mut ports, |port| (!port.preview, port.listening.port));
     ports
 }
 

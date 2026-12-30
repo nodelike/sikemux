@@ -124,7 +124,7 @@ pub(super) fn all(core: &Core) -> Vec<Journal> {
     let mut found: Vec<Journal> = (entries.flatten())
         .filter_map(|entry| read(&entry.path()))
         .collect();
-    found.sort_by_key(|journal| std::cmp::Reverse(journal.merged_at));
+    sikemux_base::sort::by_key(&mut found, |journal| std::cmp::Reverse(journal.merged_at));
     found
 }
 

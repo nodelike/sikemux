@@ -322,7 +322,7 @@ fn owners_key(core: &Core) -> Option<String> {
             return Some(owner.clone());
         }
     }
-    owners.sort_by(|a, b| a.0.cmp(&b.0));
+    sikemux_base::sort::by(&mut owners, |a, b| a.0.cmp(&b.0));
     Some(
         owners
             .into_iter()
@@ -588,7 +588,7 @@ pub(crate) fn batons(core: &Core, folder: &str) -> Vec<(Teammate, SharedBaton)> 
             }
         }
     }
-    out.sort_by_key(|(_, baton)| std::cmp::Reverse(baton.created_at));
+    sikemux_base::sort::by_key(&mut out, |(_, baton)| std::cmp::Reverse(baton.created_at));
     out
 }
 
@@ -636,7 +636,7 @@ fn tasks_from(copies: &[Copy]) -> Vec<TeammateTask> {
         }
     }
     let mut tasks: Vec<TeammateTask> = seen.into_values().collect();
-    tasks.sort_by(|one, other| {
+    sikemux_base::sort::by(&mut tasks, |one, other| {
         (one.row.section.cmp(&other.row.section)).then(other.row.since.cmp(&one.row.since))
     });
     tasks

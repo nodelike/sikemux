@@ -201,7 +201,7 @@ impl WindowRegistry {
         let mut listed: Vec<_> = (self.entries.iter())
             .map(|(id, entry)| (*id, entry))
             .collect();
-        listed.sort_by_key(|(_, entry)| (!entry.is_primary, entry.opened));
+        sikemux_base::sort::by_key(&mut listed, |(_, entry)| (!entry.is_primary, entry.opened));
         listed
     }
 
@@ -210,7 +210,9 @@ impl WindowRegistry {
         let mut latest: Vec<_> = (self.entries.iter())
             .map(|(id, entry)| (*id, entry))
             .collect();
-        latest.sort_by_key(|(_, entry)| std::cmp::Reverse((entry.active, entry.last_focused)));
+        sikemux_base::sort::by_key(&mut latest, |(_, entry)| {
+            std::cmp::Reverse((entry.active, entry.last_focused))
+        });
         latest
     }
 

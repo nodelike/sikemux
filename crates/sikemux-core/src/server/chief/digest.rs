@@ -276,7 +276,7 @@ fn hosts_untold(core: &Core, chief: &str) -> Option<ChatContext> {
     };
     let mut lines = vec![band_line("this", &status_here(core))];
     let mut sorted_links = links;
-    sorted_links.sort_by(|a, b| a.name.cmp(&b.name));
+    sikemux_base::sort::by(&mut sorted_links, |a, b| a.name.cmp(&b.name));
     for link in sorted_links {
         if core.hosts().is_connected(&link.id) {
             if let Some(status) = core.hosts().machines.get(&link.id) {
@@ -355,7 +355,7 @@ pub(crate) fn format_workspace_directory(
         return None;
     }
 
-    siblings.sort_by(|(a_ov, _, a), (b_ov, _, b)| {
+    sikemux_base::sort::by(&mut siblings, |(a_ov, _, a), (b_ov, _, b)| {
         a_ov.cmp(b_ov)
             .then_with(|| {
                 a.name
@@ -712,7 +712,7 @@ fn digest_text<const N: usize>(sections: [(&str, Vec<(u64, String)>); N]) -> Opt
     if all.is_empty() {
         return None;
     }
-    all.sort_by_key(|(at, _, _)| std::cmp::Reverse(*at));
+    sikemux_base::sort::by_key(&mut all, |(at, _, _)| std::cmp::Reverse(*at));
     let headings: usize = (sections.iter())
         .map(|(heading, _)| heading.chars().count() + 2)
         .sum();
@@ -728,7 +728,7 @@ fn digest_text<const N: usize>(sections: [(&str, Vec<(u64, String)>); N]) -> Opt
             _ => left_out += 1,
         }
     }
-    kept.sort_by_key(|(at, _, _)| *at);
+    sikemux_base::sort::by_key(&mut kept, |(at, _, _)| *at);
     let mut text = HEAD.to_owned();
     if left_out > 0 {
         text.push_str(&format!("\n({left_out} earlier lines left out.)"));

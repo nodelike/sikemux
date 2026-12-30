@@ -646,7 +646,7 @@ impl RunStore {
             .filter(|run| matches_filter(run, filter))
             .cloned()
             .collect();
-        ordered.sort_by(|left, right| {
+        sikemux_base::sort::by(&mut ordered, |left, right| {
             right
                 .started_at
                 .cmp(&left.started_at)

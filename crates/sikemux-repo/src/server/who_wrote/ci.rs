@@ -633,7 +633,7 @@ pub fn commits(top: &Path, ci: &Ci) -> Result<Found, String> {
             (rank, hash, why)
         })
         .collect();
-    ranked.sort_by_key(|(rank, ..)| std::cmp::Reverse(*rank));
+    sikemux_base::sort::by_key(&mut ranked, |(rank, ..)| std::cmp::Reverse(*rank));
     found.total = Some(total);
     if total > MAX_RANGE {
         found.notes.push(format!(

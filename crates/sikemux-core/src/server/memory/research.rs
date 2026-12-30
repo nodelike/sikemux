@@ -1251,7 +1251,7 @@ fn merge_claims(local: &[TopicClaim], remote: &[TopicClaim]) -> Vec<TopicClaim> 
     }
     let mut merged: Vec<TopicClaim> = by_id.into_values().collect();
     if merged.len() > MAX_CLAIMS {
-        merged.sort_by(|a, b| {
+        sikemux_base::sort::by(&mut merged, |a, b| {
             let a_active = a.status == ClaimStatus::Active;
             let b_active = b.status == ClaimStatus::Active;
             b_active
@@ -1260,7 +1260,7 @@ fn merge_claims(local: &[TopicClaim], remote: &[TopicClaim]) -> Vec<TopicClaim> 
                 .then_with(|| a.claim_id.cmp(&b.claim_id))
         });
         merged.truncate(MAX_CLAIMS);
-        merged.sort_by(|a, b| a.claim_id.cmp(&b.claim_id));
+        sikemux_base::sort::by(&mut merged, |a, b| a.claim_id.cmp(&b.claim_id));
     }
     merged
 }
@@ -1567,7 +1567,7 @@ pub(crate) fn collect_recent_topic_cards_conn(
             }
         }
     }
-    cards.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut cards, |a, b| {
         b.updated_at_ms
             .cmp(&a.updated_at_ms)
             .then_with(|| a.card_id.cmp(&b.card_id))

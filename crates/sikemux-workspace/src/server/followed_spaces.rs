@@ -187,7 +187,7 @@ impl Reaches {
             .enumerate()
             .map(|(idx, project)| (idx, lookup_or_resolve(&project.path, &mut resolved)))
             .collect();
-        indexed.sort_by_key(|(_, path)| path.components().count());
+        sikemux_base::sort::by_key(&mut indexed, |(_, path)| path.components().count());
 
         let mut placed: HashMap<PathBuf, Option<String>> = HashMap::new();
         for (idx, path) in indexed {

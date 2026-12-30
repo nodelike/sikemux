@@ -59,8 +59,12 @@ pub(super) fn open_work(core: &Core, agent_id: &str) -> Vec<String> {
         .into_iter()
         .filter(|call| call.state == CallState::Open && call.project == own.project)
         .partition(|call| call.snoozed_until.is_none());
-    unsnoozed_calls.sort_by(|a, b| b.raised_at.cmp(&a.raised_at).then_with(|| b.id.cmp(&a.id)));
-    snoozed_calls.sort_by(|a, b| b.raised_at.cmp(&a.raised_at).then_with(|| b.id.cmp(&a.id)));
+    sikemux_base::sort::by(&mut unsnoozed_calls, |a, b| {
+        b.raised_at.cmp(&a.raised_at).then_with(|| b.id.cmp(&a.id))
+    });
+    sikemux_base::sort::by(&mut snoozed_calls, |a, b| {
+        b.raised_at.cmp(&a.raised_at).then_with(|| b.id.cmp(&a.id))
+    });
 
     let mut lines: Vec<String> = unsnoozed_calls
         .iter()

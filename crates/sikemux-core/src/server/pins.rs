@@ -295,7 +295,7 @@ pub(crate) fn shown(core: &Core) -> Vec<Pin> {
                 ended.started_at != pin.turn.unwrap_or_default() || ended.at.is_none()
             });
     }
-    pins.sort_by_key(|pin| pin.since);
+    sikemux_base::sort::by_key(&mut pins, |pin| pin.since);
     pins
 }
 

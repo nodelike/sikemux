@@ -237,7 +237,7 @@ fn grok_sessions_in(
         .par_iter()
         .filter_map(|(path, mtime)| grok_session_with_mtime(path, *mtime, cwd))
         .collect();
-    out.sort_by_key(|item| std::cmp::Reverse(item.mtime));
+    sikemux_base::sort::by_key(&mut out, |item| std::cmp::Reverse(item.mtime));
     out
 }
 

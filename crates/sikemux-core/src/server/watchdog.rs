@@ -343,7 +343,7 @@ pub(crate) fn prune_stall_files(dir: &Path, keep: usize) {
     if files.len() <= keep {
         return;
     }
-    files.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut files, |a, b| {
         b.0.cmp(&a.0)
             .then_with(|| stall_timestamp(&b.1).cmp(&stall_timestamp(&a.1)))
             .then_with(|| b.1.cmp(&a.1))

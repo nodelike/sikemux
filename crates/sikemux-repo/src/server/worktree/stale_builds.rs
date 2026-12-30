@@ -155,7 +155,7 @@ fn trim_incremental(dir: &Path, dry_run: bool) -> u64 {
     }
     let mut freed = 0;
     for mut copies in by_crate.into_values() {
-        copies.sort_by_key(|(_, idle)| *idle);
+        sikemux_base::sort::by_key(&mut copies, |(_, idle)| *idle);
         for (path, idle) in copies.iter().skip(COPIES_KEEP) {
             if *idle > COPY_IDLE {
                 freed += remove(path, dry_run);
@@ -189,7 +189,7 @@ fn trim_kache_incremental(dir: &Path, dry_run: bool) -> u64 {
         by_crate.entry(krate).or_default().push((path, unit_idle));
     }
     for mut copies in by_crate.into_values() {
-        copies.sort_by_key(|(_, idle)| *idle);
+        sikemux_base::sort::by_key(&mut copies, |(_, idle)| *idle);
         for (at, (path, unit_idle)) in copies.iter().enumerate() {
             if *unit_idle > DEPS_IDLE || (at >= COPIES_KEEP && *unit_idle > COPY_IDLE) {
                 freed += remove(path, dry_run);
@@ -217,7 +217,7 @@ fn trim_build(dir: &Path, dry_run: bool) -> u64 {
     }
     let mut freed = 0;
     for mut copies in by_group.into_values() {
-        copies.sort_by_key(|(_, idle)| *idle);
+        sikemux_base::sort::by_key(&mut copies, |(_, idle)| *idle);
         for (path, idle) in copies.iter().skip(BUILD_COPIES_KEEP) {
             if *idle > COPY_IDLE {
                 freed += remove(path, dry_run);
@@ -248,7 +248,7 @@ fn trim_deps(dir: &Path, dry_run: bool) -> u64 {
     }
     let mut freed = 0;
     for mut copies in by_crate.into_values() {
-        copies.sort_by_key(|(_, unread)| *unread);
+        sikemux_base::sort::by_key(&mut copies, |(_, unread)| *unread);
         for (at, (files, unread)) in copies.iter().enumerate() {
             if *unread > DEPS_IDLE || (at >= COPIES_KEEP && *unread > COPY_IDLE) {
                 freed += files.iter().map(|file| remove(file, dry_run)).sum::<u64>();

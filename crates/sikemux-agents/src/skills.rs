@@ -210,7 +210,7 @@ pub fn list_in(folder: &Path) -> Vec<Skill> {
         .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
         .filter_map(|entry| read_skill(&entry.path()))
         .collect();
-    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    sikemux_base::sort::by(&mut skills, |a, b| a.name.cmp(&b.name));
     skills
 }
 

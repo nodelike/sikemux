@@ -171,7 +171,9 @@ pub(crate) fn on_project<'a>(
         .filter(|thread| thread.state != A2AThreadState::Closed)
         .filter(|thread| same_folder(&thread.bound_folder, folder))
         .collect();
-    shown.sort_by_key(|thread| (standing(bench, thread, cx), Reverse(thread.updated_at)));
+    sikemux_base::sort::by_key(&mut shown, |thread| {
+        (standing(bench, thread, cx), Reverse(thread.updated_at))
+    });
     shown
 }
 

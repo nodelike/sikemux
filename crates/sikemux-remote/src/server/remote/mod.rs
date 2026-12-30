@@ -186,7 +186,7 @@ fn without_defaults(value: serde_json::Value) -> Option<serde_json::Value> {
                 .into_iter()
                 .filter_map(|(key, value)| Some((key, without_defaults(value)?)))
                 .collect();
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            sikemux_base::sort::by(&mut entries, |a, b| a.0.cmp(&b.0));
             (!entries.is_empty()).then(|| Value::Object(entries.into_iter().collect()))
         }
         value => Some(value),

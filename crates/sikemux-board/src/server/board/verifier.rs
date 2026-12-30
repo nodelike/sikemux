@@ -417,7 +417,7 @@ impl ProjectReceipts {
             receipt.signature = receipt_signature(&receipt);
             self.receipts.push(receipt);
         }
-        self.receipts.sort_by_key(|receipt| receipt.ran_at);
+        sikemux_base::sort::by_key(&mut self.receipts, |receipt| receipt.ran_at);
     }
 
     pub(super) fn merge(&mut self, other: ProjectReceipts, card: impl Fn(u64) -> u64) {
@@ -432,7 +432,7 @@ impl ProjectReceipts {
                 self.receipts.push(receipt);
             }
         }
-        self.receipts.sort_by_key(|receipt| receipt.ran_at);
+        sikemux_base::sort::by_key(&mut self.receipts, |receipt| receipt.ran_at);
         let over = self.receipts.len().saturating_sub(MAX_PROJECT_RECEIPTS);
         if over > 0 {
             self.receipts.drain(..over);
@@ -651,7 +651,7 @@ pub fn facts(core: &Core, project: &str, goal_card: u64) -> Option<GoalFacts> {
             updated_at: card.updated_at,
         });
     }
-    commits.sort_by_key(|c| c.at);
+    sikemux_base::sort::by_key(&mut commits, |c| c.at);
     commits.dedup_by(|a, b| a.sha == b.sha);
     pulls.dedup_by(|a, b| a.number == b.number);
     Some(GoalFacts {
@@ -964,7 +964,7 @@ fn receipts_for_card<'a>(board: &'a Board, card: &'a Card) -> Vec<&'a VerifierRe
             matched.push(receipt);
         }
     }
-    matched.sort_by_key(|receipt| receipt.ran_at);
+    sikemux_base::sort::by_key(&mut matched, |receipt| receipt.ran_at);
     matched
 }
 

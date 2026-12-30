@@ -286,14 +286,14 @@ pub(super) fn in_teams_ranked(
         })
     };
     for team in &mut workers {
-        team.sort_by(|&a, &b| child_sort_key(a).cmp(&child_sort_key(b)));
+        sikemux_base::sort::by(team, |&a, &b| child_sort_key(a).cmp(&child_sort_key(b)));
     }
     let mut roots: Vec<usize> = lead_of
         .iter()
         .enumerate()
         .filter_map(|(ix, lead)| lead.is_none().then_some(ix))
         .collect();
-    roots.sort_by(|&a, &b| sort_key(a).cmp(&sort_key(b)));
+    sikemux_base::sort::by(&mut roots, |&a, &b| sort_key(a).cmp(&sort_key(b)));
     fn gather(lead: usize, workers: &[Vec<usize>], placed: &mut [bool], team: &mut Vec<usize>) {
         if let Some(seen) = placed.get_mut(lead) {
             *seen = true;
@@ -456,6 +456,8 @@ pub(super) fn shown(
             Some((session.attention_rank.unwrap_or(u32::MAX), shown))
         }),
     );
-    ranked.sort_by(|a, b| (a.0, &a.1.agent_id).cmp(&(b.0, &b.1.agent_id)));
+    sikemux_base::sort::by(&mut ranked, |a, b| {
+        (a.0, &a.1.agent_id).cmp(&(b.0, &b.1.agent_id))
+    });
     ranked.into_iter().map(|(_, shown)| shown).collect()
 }

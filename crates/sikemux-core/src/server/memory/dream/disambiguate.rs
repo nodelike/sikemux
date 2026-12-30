@@ -417,7 +417,7 @@ pub(crate) fn dismiss_candidate_as_one_off(
 /// Counts distinct qualifying sessions (`>= 2h` gap or distinct `work_id`), works, and authors.
 fn count_recurrence(evidence: &[CandidateEvidence]) -> (u32, u32, u32) {
     let mut sorted: Vec<&CandidateEvidence> = evidence.iter().collect();
-    sorted.sort_by_key(|e| e.observed_at);
+    sikemux_base::sort::by_key(&mut sorted, |e| e.observed_at);
 
     let mut qualifying_sessions: Vec<(&str, Option<&str>, u64)> = Vec::new();
     let mut works: HashSet<&str> = HashSet::new();

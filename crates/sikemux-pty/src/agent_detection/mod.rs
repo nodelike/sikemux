@@ -474,8 +474,10 @@ fn compile_manifest(
             json.len()
         )));
     }
-    let parsed: AgentManifest =
+    let raw: serde_json::Value =
         serde_json::from_str(json).map_err(|error| ManifestError::Json(error.to_string()))?;
+    let parsed: AgentManifest =
+        serde_json::from_value(raw).map_err(|error| ManifestError::Json(error.to_string()))?;
     validate_manifest(&parsed, expected)?;
 
     let mut rules = parsed

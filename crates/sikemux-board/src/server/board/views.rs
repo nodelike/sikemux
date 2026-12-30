@@ -1275,7 +1275,9 @@ pub fn open_person_requests(core: &Core, project: &str, limit: usize) -> Vec<Ope
         .iter()
         .filter(|card| card.listed() && !card.is_closed() && card.is_person_requested(board))
         .collect();
-    cards.sort_by_key(|card| std::cmp::Reverse((card.updated_at().max(card.at()), card.id)));
+    sikemux_base::sort::by_key(&mut cards, |card| {
+        std::cmp::Reverse((card.updated_at().max(card.at()), card.id))
+    });
     cards
         .into_iter()
         .take(limit)
@@ -1338,7 +1340,9 @@ pub fn working_state_snapshot(
         !closed_ids.contains(&state.work_id)
             && (is_chief || agent_work_ids.contains(&state.work_id))
     });
-    states.sort_by_key(|state| std::cmp::Reverse((state.updated_at, state.work_id)));
+    sikemux_base::sort::by_key(&mut states, |state| {
+        std::cmp::Reverse((state.updated_at, state.work_id))
+    });
     let mut blocks = Vec::new();
     for state in states {
         if blocks.len() >= max_works {

@@ -339,7 +339,7 @@ pub(super) fn opens_page_pinned(id: &str, looks: &Looks) -> Opens {
 /// The top of a desk tab's picture, as its row in the reply shows it, in base64.
 pub(crate) fn thumbnail(jpeg: &[u8]) -> Option<String> {
     use base64::Engine as _;
-    let decoded = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg).ok()?;
+    let decoded = crate::picture::decode_slice(jpeg, Some(image::ImageFormat::Jpeg)).ok()?;
     let width = decoded.width();
     let top = (width as f32 / THUMB_KEPT_SHAPE) as u32;
     let kept = decoded.crop_imm(0, 0, width, top.min(decoded.height()));

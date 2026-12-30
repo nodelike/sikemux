@@ -101,7 +101,7 @@ pub fn projects_folder(core: &Core) -> Option<PathBuf> {
         .collect();
     parents.sort();
     let mut groups: Vec<&[PathBuf]> = parents.chunk_by(|a, b| a == b).collect();
-    groups.sort_by_key(|same| std::cmp::Reverse(same.len()));
+    sikemux_base::sort::by_key(&mut groups, |same| std::cmp::Reverse(same.len()));
     let beside = groups.iter().filter_map(|same| same.first().cloned());
     roots
         .chain(beside)

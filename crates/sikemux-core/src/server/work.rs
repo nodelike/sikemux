@@ -186,7 +186,7 @@ pub(crate) fn feed_sync(core: &Core, params: WorkFeedParams) -> WorkFeedResult {
         }
     }
 
-    entries.sort_by(|left, right| {
+    sikemux_base::sort::by(&mut entries, |left, right| {
         left.item
             .state
             .sort_rank()

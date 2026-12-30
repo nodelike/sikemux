@@ -230,7 +230,7 @@ pub(crate) fn replace_process(core: &Core, binary: &Path, handed: &mut [HandOver
         Err(error) => return error.into(),
     };
     let mut sessions = core.all_sessions();
-    sessions.sort_by_key(|session| session.id);
+    sikemux_base::sort::by_key(&mut sessions, |session| session.id);
     // Held until the exec, so nothing reaps a process whose exit the
     // replacement has to report. A waiter that already holds one is reaping
     // it now; the replacement reports that exit without its code.

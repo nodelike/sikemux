@@ -163,13 +163,13 @@ impl SpecLedger {
             .iter()
             .filter(|rule| rule.learned.agent.is_none() && rule.superseded_by.is_none())
             .collect();
-        active_rules.sort_by_key(|rule| rule.id);
+        sikemux_base::sort::by_key(&mut active_rules, |rule| rule.id);
 
         let mut standing_decisions: Vec<&Decision> = decisions
             .iter()
             .filter(|decision| decision.retired.is_none() && decision.superseded_by.is_none())
             .collect();
-        standing_decisions.sort_by_key(|decision| decision.id);
+        sikemux_base::sort::by_key(&mut standing_decisions, |decision| decision.id);
 
         let mut hasher = Sha256::new();
         for rule in active_rules {
@@ -346,7 +346,9 @@ pub(crate) fn all_decisions(core: &Core, project: &str) -> Vec<Decision> {
             }
         }
     }
-    decisions.sort_by_key(|decision| std::cmp::Reverse(decision.learned.at));
+    sikemux_base::sort::by_key(&mut decisions, |decision| {
+        std::cmp::Reverse(decision.learned.at)
+    });
     decisions
 }
 

@@ -665,7 +665,7 @@ pub fn brief_line(core: &Core, project: &str) -> Option<String> {
         Some(reaches),
     );
     let mut ordered: Vec<_> = profiles.iter().collect();
-    ordered.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut ordered, |a, b| {
         (b.id == default.profile.id)
             .cmp(&(a.id == default.profile.id))
             .then_with(|| a.slug.cmp(&b.slug))

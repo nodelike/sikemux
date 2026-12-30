@@ -1039,7 +1039,7 @@ fn run_search(
             recency,
         ));
     }
-    ranked.sort_by(|(a, a_rec), (b, b_rec)| {
+    sikemux_base::sort::by(&mut ranked, |(a, a_rec), (b, b_rec)| {
         b.score
             .total_cmp(&a.score)
             .then_with(|| b_rec.cmp(a_rec))

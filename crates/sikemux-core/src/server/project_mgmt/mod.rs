@@ -459,7 +459,7 @@ fn scoped_projects_from(
         })
         .cloned()
         .collect();
-    list.sort_by(|a, b| a.id.cmp(&b.id));
+    sikemux_base::sort::by(&mut list, |a, b| a.id.cmp(&b.id));
     list
 }
 
@@ -596,7 +596,7 @@ fn adoptable_local_projects_from(
         })
         .cloned()
         .collect();
-    list.sort_by(|a, b| a.id.cmp(&b.id));
+    sikemux_base::sort::by(&mut list, |a, b| a.id.cmp(&b.id));
     list
 }
 
@@ -737,7 +737,7 @@ impl SpacePathScope {
         }
 
         // Longest path first so the first prefix match is the nearest ancestor; strictest wins ties.
-        project_roots.sort_by(|(a, a_own, _), (b, b_own, _)| {
+        sikemux_base::sort::by(&mut project_roots, |(a, a_own, _), (b, b_own, _)| {
             b.components()
                 .count()
                 .cmp(&a.components().count())
@@ -1166,7 +1166,7 @@ fn discover_child_repos_sync(
                     Some((name, entry.path()))
                 })
                 .collect();
-            child_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+            sikemux_base::sort::by(&mut child_dirs, |a, b| a.0.cmp(&b.0));
 
             for (_name, child_path) in child_dirs {
                 if discovered.len() >= CHILD_DISCOVERY_MAX_REPOS {
@@ -1218,7 +1218,9 @@ fn discover_child_repos_sync(
             }
         }
 
-        discovered.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
+        sikemux_base::sort::by(&mut discovered, |a, b| {
+            a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path))
+        });
         results.insert(input.project_id, discovered);
     }
     results
@@ -4280,7 +4282,7 @@ pub(crate) async fn tool_plan(core: &Arc<Core>, request: &HarnessRequest) -> Res
     }
 
     // Canonical ordering: stable sort by phase so local creates -> renames -> repos -> merges -> org creates -> connect/publish -> org updates.
-    planned.sort_by_key(|op| (op.phase, op.index));
+    sikemux_base::sort::by_key(&mut planned, |op| (op.phase, op.index));
     let mut has_org_write = false;
     let mut has_merge_or_connect = false;
     let mut local_op_count = 0usize;

@@ -1902,7 +1902,9 @@ pub(crate) fn list_active_theses_for_stores(
             EntryKind::Rule | EntryKind::Decision => {}
         }
     }
-    theses.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| b.id.cmp(&a.id)));
+    sikemux_base::sort::by(&mut theses, |a, b| {
+        b.pinned.cmp(&a.pinned).then_with(|| b.id.cmp(&a.id))
+    });
     theses
 }
 

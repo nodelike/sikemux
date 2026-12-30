@@ -537,7 +537,9 @@ pub(crate) fn prioritize_addresses(
             unique.push(addr);
         }
     }
-    unique.sort_by_key(|addr| address_tier(addr.ip(), peer_tailnet_ips));
+    sikemux_base::sort::by_key(&mut unique, |addr| {
+        address_tier(addr.ip(), peer_tailnet_ips)
+    });
     unique.truncate(MAX_ADDRESSES);
     unique.into_iter().map(|addr| addr.to_string()).collect()
 }

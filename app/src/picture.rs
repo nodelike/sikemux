@@ -362,6 +362,35 @@ fn downsample_rgba(mut rgba: image::RgbaImage, dst_w: u32, dst_h: u32) -> image:
     resized
 }
 
+/// Decodes an image through `Cursor<&Vec<u8>>` so `app` shares `gpui`'s decoder
+/// monomorphizations instead of compiling a second full set for `Cursor<&[u8]>`.
+#[allow(clippy::ptr_arg)]
+pub(crate) fn decode_bytes(
+    bytes: &Vec<u8>,
+    format: Option<image::ImageFormat>,
+) -> image::ImageResult<image::DynamicImage> {
+    let reader = match format {
+        Some(format) => image::ImageReader::with_format(std::io::Cursor::new(bytes), format),
+        None => image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?,
+    };
+    reader.decode()
+}
+
+pub(crate) fn decode_slice(
+    bytes: &[u8],
+    format: Option<image::ImageFormat>,
+) -> image::ImageResult<image::DynamicImage> {
+    decode_bytes(&bytes.to_vec(), format)
+}
+
+/// Encodes directly with `PngEncoder` so `DynamicImage::write_to` does not pull in
+/// unused BMP/TIFF/GIF/WebP encoders.
+pub(crate) fn encode_png(image: &image::DynamicImage) -> image::ImageResult<Vec<u8>> {
+    let mut png = Vec::new();
+    image.write_with_encoder(image::codecs::png::PngEncoder::new(&mut png))?;
+    Ok(png)
+}
+
 /// Decodes a static raster picture and downsamples it to `side` device pixels when larger.
 pub(crate) fn render_raster_at(
     bytes: &[u8],
@@ -371,9 +400,10 @@ pub(crate) fn render_raster_at(
 ) -> Result<Arc<RenderImage>, String> {
     use image::ImageDecoder as _;
 
+    let owned = bytes.to_vec();
     let reader = match format {
-        Some(format) => image::ImageReader::with_format(std::io::Cursor::new(bytes), format),
-        None => image::ImageReader::new(std::io::Cursor::new(bytes))
+        Some(format) => image::ImageReader::with_format(std::io::Cursor::new(&owned), format),
+        None => image::ImageReader::new(std::io::Cursor::new(&owned))
             .with_guessed_format()
             .map_err(|error| error.to_string())?,
     };
@@ -419,10 +449,11 @@ pub fn sharp_contain(image: Arc<Image>, points: f32) -> ImageSource {
 }
 
 /// The picture in `bytes` no larger than `longest` along its longer side.
-fn shrink(bytes: &[u8], longest: u32) -> Result<Arc<RenderImage>, String> {
+#[allow(clippy::ptr_arg)]
+fn shrink(bytes: &Vec<u8>, longest: u32) -> Result<Arc<RenderImage>, String> {
     let decoded = match jpeg_near(bytes, longest) {
         Some(decoded) => decoded,
-        None => image::load_from_memory(bytes).map_err(|error| error.to_string())?,
+        None => decode_bytes(bytes, None).map_err(|error| error.to_string())?,
     };
     let fitted = match decoded.width().max(decoded.height()) > longest {
         true => decoded.thumbnail(longest, longest),
@@ -534,8 +565,8 @@ pub struct OrgLogo {
 impl OrgLogo {
     /// Reads every pixel, so a window makes one off its main thread.
     pub fn new(image: Arc<Image>) -> Self {
-        let pale = image::load_from_memory(&image.bytes)
-            .is_ok_and(|decoded| is_pale(&decoded.into_rgba8()));
+        let pale =
+            decode_bytes(&image.bytes, None).is_ok_and(|decoded| is_pale(&decoded.into_rgba8()));
         Self { image, pale }
     }
 }
@@ -930,7 +961,8 @@ fn natural_size(thumb: &Thumb, cx: &mut App) -> Option<Size<Pixels>> {
     Some(natural)
 }
 
-fn dimensions_from_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
+#[allow(clippy::ptr_arg)]
+fn dimensions_from_bytes(bytes: &Vec<u8>) -> Option<(u32, u32)> {
     image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?
@@ -938,8 +970,8 @@ fn dimensions_from_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
         .ok()
 }
 
-/// Reads an image's pixel dimensions via `Cursor<&[u8]>` so callers share `render_raster_at`'s
-/// image codec instantiations instead of pulling in `BufReader<File>` decoders.
+/// Reads an image's pixel dimensions via `Cursor<&Vec<u8>>` so callers share `gpui`'s
+/// image codec instantiations instead of pulling in `BufReader<File>` or `Cursor<&[u8]>` decoders.
 pub(crate) fn file_dimensions(path: &Path) -> Option<(u32, u32)> {
     use std::io::Read as _;
 

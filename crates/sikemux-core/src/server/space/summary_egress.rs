@@ -312,7 +312,7 @@ fn load_strict_egress_policies(data_dir: Option<&Path>) -> (StoredEgressPolicies
     };
     let path = dir.join(POLICY_FILE);
     match std::fs::read(&path) {
-        Ok(bytes) => match serde_json::from_slice::<StoredEgressPolicies>(&bytes) {
+        Ok(bytes) => match sikemux_base::json::from_slice::<StoredEgressPolicies>(&bytes) {
             Ok(stored) => {
                 for policy in stored.policies.values() {
                     if let Err(err) = policy.validate() {

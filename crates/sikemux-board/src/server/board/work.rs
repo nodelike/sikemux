@@ -378,7 +378,7 @@ fn match_calls_for_card<'a>(
         .filter(|call| is_linked(call))
         .collect();
     if !linked.is_empty() {
-        linked.sort_by_key(|call| call_priority_rank(call, now_ms));
+        sikemux_base::sort::by_key(&mut linked, |call| call_priority_rank(call, now_ms));
         return linked;
     }
     if card.status != CardStatus::Progress {
@@ -405,7 +405,7 @@ fn match_calls_for_card<'a>(
         .copied()
         .filter(|call| by_agent(call))
         .collect();
-    matched.sort_by_key(|call| call_priority_rank(call, now_ms));
+    sikemux_base::sort::by_key(&mut matched, |call| call_priority_rank(call, now_ms));
     matched
 }
 
@@ -2073,7 +2073,7 @@ fn short_sha(sha: &str) -> &str {
 
 fn normalize_hops(mut hops: Vec<BatonHop>) -> Vec<BatonHop> {
     // Preserve lifecycle ordering (Started -> Picked up -> Completed) when timestamps tie.
-    hops.sort_by_key(|hop| hop.at);
+    sikemux_base::sort::by_key(&mut hops, |hop| hop.at);
     let mut unique: Vec<BatonHop> = Vec::with_capacity(hops.len());
     for hop in hops {
         let duplicate = unique.iter().any(|existing| {

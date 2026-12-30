@@ -348,7 +348,8 @@ fn parse_bundled_history(changes: &str) -> Option<BundledHistory> {
     let (markdown, after_start) = changes.split_once(MANIFEST_START)?;
     let (_, after_line) = after_start.split_once('\n')?;
     let (json_block, _) = after_line.rsplit_once(MANIFEST_END)?;
-    let manifest: HistoryManifest = serde_json::from_str(json_block.trim()).ok()?;
+    let raw: serde_json::Value = serde_json::from_slice(json_block.trim().as_bytes()).ok()?;
+    let manifest: HistoryManifest = serde_json::from_value(raw).ok()?;
     if manifest.v != 1
         || manifest.releases.is_empty()
         || parse_release_tag(&manifest.target).is_none()

@@ -1393,7 +1393,7 @@ fn agents(
                 .sum()
         };
         let mut people: Vec<(&String, &Vec<&AgentLine>)> = people.iter().collect();
-        people.sort_by_key(|(_, lines)| std::cmp::Reverse(share(lines)));
+        sikemux_base::sort::by_key(&mut people, |(_, lines)| std::cmp::Reverse(share(lines)));
         for (person, lines) in people {
             let folded = bench.hosts_page.folded.contains(person);
             rows.push(person_row(person, lines, folded, t, cx));

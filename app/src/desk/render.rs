@@ -630,7 +630,7 @@ fn head(
         )));
         tabs.push((arrival(SIM_TAB), shown, tab.into_any_element()));
     }
-    tabs.sort_by_key(|(arrived, ..)| *arrived);
+    sikemux_base::sort::by_key(&mut tabs, |(arrived, ..)| *arrived);
     let front = tabs.iter().position(|(_, shown, _)| *shown);
     let row = (tabs.into_iter()).fold(tab_row(bench, agent, cx), |row, (.., tab)| row.child(tab));
     let has_switch = !bench.is_child_agent(agent);

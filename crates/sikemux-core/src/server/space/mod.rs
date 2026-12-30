@@ -382,8 +382,10 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
         .map(str::to_owned);
     let holder = caller_id.clone().unwrap_or_else(|| "person".to_owned());
 
-    match action.as_str() {
-        "read" => {
+    let caller_id = &caller_id;
+    let holder = &holder;
+    let fut: std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + '_>> = match action.as_str() {
+        "read" => Box::pin(async move {
             let scope = parse_scope(core, request, false)?;
             let ns = scope.namespace();
             let collection = str_param(&request.params, "collection")?.to_owned();
@@ -434,8 +436,8 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                     "value": Value::Null,
                 }),
             })
-        }
-        "list" => {
+        }),
+        "list" => Box::pin(async move {
             let scope = parse_scope(core, request, false)?;
             let ns = scope.namespace();
             let collection = opt_str(&request.params, "collection").map(str::to_owned);
@@ -500,8 +502,8 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                     "activeLeases": leases,
                 }))
             }
-        }
-        "write" => {
+        }),
+        "write" => Box::pin(async move {
             let scope = parse_scope(core, request, true)?;
             check_boundary_for_scope(core, request, caller_id.as_deref(), &scope)?;
             let ns = scope.namespace();
@@ -609,8 +611,8 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                 "id": id,
                 "value": result.into_iter().next().flatten().unwrap_or(Value::Null),
             }))
-        }
-        "delete" => {
+        }),
+        "delete" => Box::pin(async move {
             let scope = parse_scope(core, request, true)?;
             check_boundary_for_scope(core, request, caller_id.as_deref(), &scope)?;
             let ns = scope.namespace();
@@ -646,8 +648,8 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                 "collection": collection,
                 "id": id,
             }))
-        }
-        "blob_put" => {
+        }),
+        "blob_put" => Box::pin(async move {
             let scope = parse_scope(core, request, true)?;
             check_boundary_for_scope(core, request, caller_id.as_deref(), &scope)?;
             let path_param = opt_str(&request.params, "path").map(str::to_owned);
@@ -737,8 +739,8 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             )
             .await;
             Ok(serde_json::to_value(meta).unwrap_or_else(|_| json!({})))
-        }
-        "blob_get" => {
+        }),
+        "blob_get" => Box::pin(async move {
             let id = str_param(&request.params, "id")?.to_owned();
             if !blobs::is_sha256(&id) {
                 return Err("blob id must be 64 lowercase hex characters".into());
@@ -798,8 +800,8 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
             })
             .await
             .map_err(|error| error.to_string())
-        }
-        "lease_acquire" => {
+        }),
+        "lease_acquire" => return {
             let scope = parse_scope(core, request, true)?;
             check_boundary_for_scope(core, request, caller_id.as_deref(), &scope)?;
             let resource = str_param(&request.params, "resource")?;
@@ -809,8 +811,8 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                     .leases()
                     .acquire(&scope.namespace(), resource, &holder, ttl_ms)?;
             Ok(serde_json::to_value(result).unwrap_or_else(|_| json!({})))
-        }
-        "lease_renew" => {
+        },
+        "lease_renew" => return {
             let scope = parse_scope(core, request, true)?;
             check_boundary_for_scope(core, request, caller_id.as_deref(), &scope)?;
             let resource = str_param(&request.params, "resource")?;
@@ -825,8 +827,8 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                     .leases()
                     .renew(&scope.namespace(), resource, &holder, token, ttl_ms)?;
             Ok(serde_json::to_value(lease).unwrap_or_else(|_| json!({})))
-        }
-        "lease_release" => {
+        },
+        "lease_release" => return {
             let scope = parse_scope(core, request, true)?;
             check_boundary_for_scope(core, request, caller_id.as_deref(), &scope)?;
             let resource = str_param(&request.params, "resource")?;
@@ -840,11 +842,12 @@ pub(crate) async fn tool(core: &Arc<Core>, request: &HarnessRequest) -> Result<V
                     .leases()
                     .release(&scope.namespace(), resource, &holder, token)?;
             Ok(json!({ "released": released }))
-        }
-        other => Err(format!(
+        },
+        other => return Err(format!(
             "unknown space action '{other}'; use read, write, delete, list, blob_put, blob_get, lease_acquire, lease_renew, or lease_release"
         )),
-    }
+    };
+    fut.await
 }
 
 fn blob_inline_json(bytes: Vec<u8>, path: Option<String>) -> Value {

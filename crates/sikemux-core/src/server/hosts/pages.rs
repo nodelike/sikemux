@@ -950,7 +950,7 @@ pub(crate) fn merge_listed(
         }
     }
     let mut merged: Vec<ListedPage> = by_group.into_values().map(|entry| entry.page).collect();
-    merged.sort_by_key(|page| (!page.pinned, Reverse(page.shown_at)));
+    sikemux_base::sort::by_key(&mut merged, |page| (!page.pinned, Reverse(page.shown_at)));
     merged.truncate(limit);
     merged
 }

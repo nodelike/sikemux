@@ -248,7 +248,7 @@ fn rank(item: &InboxItem) -> (InboxTier, bool, i128, &str) {
 }
 
 pub(super) fn ranked(mut items: Vec<InboxItem>) -> Vec<InboxItem> {
-    items.sort_by(|a, b| rank(a).cmp(&rank(b)));
+    sikemux_base::sort::by(&mut items, |a, b| rank(a).cmp(&rank(b)));
     items
 }
 

@@ -155,7 +155,7 @@ fn save_on(core: &Core, server: &ServerContext, inner: &Inner) {
         agent_id: String::new(),
         ..stored.clone()
     }));
-    shares.sort_by(|a, b| a.id.cmp(&b.id));
+    sikemux_base::sort::by(&mut shares, |a, b| a.id.cmp(&b.id));
     if let Err(error) = server.remote.keep_shares(shares) {
         eprintln!("sikemux core: could not save the shared chats: {error}");
     }
@@ -392,7 +392,7 @@ pub fn list(core: &Core) -> Vec<ShareView> {
                 .map(|running| view_of_on(&server, running)),
         );
     }
-    views.sort_by(|a, b| a.id.cmp(&b.id));
+    sikemux_base::sort::by(&mut views, |a, b| a.id.cmp(&b.id));
     views
 }
 

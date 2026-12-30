@@ -1020,7 +1020,7 @@ pub(crate) fn build_isolated_session_seed(
         .into_iter()
         .filter(|card| normalize_folder_key(&card.project) == norm_bound)
         .collect();
-    milestones.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut milestones, |a, b| {
         b.updated_at
             .cmp(&a.updated_at)
             .then_with(|| b.id.cmp(&a.id))
@@ -2641,7 +2641,7 @@ pub(crate) fn list_threads(core: &Core, params: A2AThreadsParams) -> Vec<A2AThre
         .iter()
         .map(|(thread, queued)| summarize_thread(core, thread, *queued))
         .collect();
-    out.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut out, |a, b| {
         b.updated_at
             .cmp(&a.updated_at)
             .then_with(|| a.thread_id.cmp(&b.thread_id))

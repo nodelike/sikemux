@@ -307,7 +307,7 @@ impl Board {
                     into_asked.said.push(entry);
                 }
             }
-            into_asked.said.sort_by_key(|entry| entry.at);
+            sikemux_base::sort::by_key(&mut into_asked.said, |entry| entry.at);
             while into_asked.said.len() > most_said && into_asked.said.len() > 1 {
                 into_asked.said.remove(1);
             }

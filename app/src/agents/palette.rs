@@ -256,7 +256,7 @@ impl Workbench {
                 row,
             ));
         }
-        taken_up.sort_by_key(|(key, _, _)| *key);
+        sikemux_base::sort::by_key(&mut taken_up, |(key, _, _)| *key);
         let mut said_yet = false;
         rows.extend(taken_up.into_iter().map(|(_, by, row)| {
             said_yet |= by == FoundBy::Said;

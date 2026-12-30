@@ -192,7 +192,7 @@ pub(crate) async fn project_repo(
             .buffer_unordered(4)
             .collect()
             .await;
-        indexed.sort_by_key(|(index, _)| *index);
+        sikemux_base::sort::by_key(&mut indexed, |(index, _)| *index);
         let repos: Vec<status::DiscoveredRepo> =
             indexed.into_iter().map(|(_, repo)| repo).collect();
         let resolved = chosen

@@ -201,7 +201,7 @@ fn ranked<'a>(candidates: &[Candidate<'a>], chat: Chat, now_ms: u64) -> Vec<Stan
         none if none.is_empty() && chat.model.is_none() => standings(false),
         wary => wary,
     };
-    ranked.sort_by(order);
+    sikemux_base::sort::by(&mut ranked, order);
     ranked
 }
 

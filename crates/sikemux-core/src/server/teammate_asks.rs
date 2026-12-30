@@ -1009,7 +1009,7 @@ fn open_trust_calls(core: &Core) -> HashMap<(String, String), String> {
 }
 
 fn sort_teammates(teammates: &mut [TeammateTrust]) {
-    teammates.sort_by(|a, b| {
+    sikemux_base::sort::by(teammates, |a, b| {
         a.state
             .cmp(&b.state)
             .then_with(|| {
@@ -1458,7 +1458,7 @@ pub(crate) async fn list_a2a_trust(
             })
             .map(|rec| hydrate_a2a_trust_entry(&core, rec))
             .collect();
-        entries.sort_by(|a, b| {
+        sikemux_base::sort::by(&mut entries, |a, b| {
             b.updated_at
                 .cmp(&a.updated_at)
                 .then_with(|| a.name.cmp(&b.name))

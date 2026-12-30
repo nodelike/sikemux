@@ -51,8 +51,8 @@ pub(super) fn project_asks(
             }
         }
     }
-    active.sort_by_key(|call| std::cmp::Reverse(call.raised_at));
-    snoozed.sort_by_key(|call| call.snoozed_until.unwrap_or(u64::MAX));
+    sikemux_base::sort::by_key(&mut active, |call| std::cmp::Reverse(call.raised_at));
+    sikemux_base::sort::by_key(&mut snoozed, |call| call.snoozed_until.unwrap_or(u64::MAX));
     (active, snoozed)
 }
 

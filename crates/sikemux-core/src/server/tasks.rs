@@ -388,7 +388,7 @@ fn offered(core: &Core, project: &Path) -> Offered {
         }
     }
     drop(state);
-    found.sort_by_key(|task| detect::rank(&task.id));
+    sikemux_base::sort::by_key(&mut found, |task| detect::rank(&task.id));
     tasks.extend(found);
     Offered { config, tasks }
 }

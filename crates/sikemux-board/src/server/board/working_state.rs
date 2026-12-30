@@ -554,7 +554,7 @@ impl WorkingStateStore {
             }
         }
         let mut out: Vec<WorkWorkingState> = by_work.into_values().collect();
-        out.sort_by_key(|state| state.work_id);
+        sikemux_base::sort::by_key(&mut out, |state| state.work_id);
         out
     }
 
@@ -638,7 +638,7 @@ pub fn enforce_bounds(state: &mut WorkWorkingState, now: u64) {
             MAX_WORKING_STATE_BELIEF_CHARS,
         );
     }
-    state.active_beliefs.sort_by(|left, right| {
+    sikemux_base::sort::by(&mut state.active_beliefs, |left, right| {
         right
             .updated_at
             .cmp(&left.updated_at)

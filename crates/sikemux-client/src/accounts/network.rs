@@ -113,7 +113,9 @@ pub async fn fetch_with_tls(
     let body = tokio::time::timeout(FETCH_TIMEOUT, get(&url, tls))
         .await
         .ok()??;
-    serde_json::from_slice(&body).ok()
+    serde_json::from_slice::<serde_json::Value>(&body)
+        .and_then(serde_json::from_value)
+        .ok()
 }
 
 async fn get(url: &str, tls: Option<Arc<tokio_rustls::rustls::ClientConfig>>) -> Option<Vec<u8>> {

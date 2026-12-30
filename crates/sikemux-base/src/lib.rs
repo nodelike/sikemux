@@ -8,4 +8,5 @@ pub mod http;
 pub mod json;
 pub mod redact;
 pub mod runtime;
+pub mod sort;
 pub mod text;

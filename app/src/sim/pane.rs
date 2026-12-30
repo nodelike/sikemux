@@ -1263,7 +1263,7 @@ fn listed_devices(answer: &Value) -> Vec<Device> {
             })
         })
         .collect();
-    devices.sort_by_key(|device| device_group(device) as u8);
+    sikemux_base::sort::by_key(&mut devices, |device| device_group(device) as u8);
     devices
 }
 

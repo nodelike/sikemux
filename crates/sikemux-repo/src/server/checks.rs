@@ -285,7 +285,7 @@ impl Checks {
                 .get(project)
                 .map_or(0, |standing| standing.started_at)
         };
-        ready.sort_by_key(last_started);
+        sikemux_base::sort::by_key(&mut ready, last_started);
         let limit = most_running();
         for project in ready {
             if self.slots_taken() >= limit {
@@ -1078,7 +1078,7 @@ fn newest_with(dir: &Path, commits: Vec<Commit>) -> (Vec<Commit>, Vec<Commit>) {
     let (mut held, others): (Vec<Commit>, Vec<Commit>) = commits
         .into_iter()
         .partition(|commit| holds(&newest, &commit.sha));
-    held.sort_by_key(|commit| commit.sha == newest);
+    sikemux_base::sort::by_key(&mut held, |commit| commit.sha == newest);
     (held, others)
 }
 

@@ -446,7 +446,7 @@ pub(crate) fn build_space_context(
     };
 
     let mut members = core.workspaces().projects_in_space(&space.id);
-    members.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut members, |a, b| {
         a.name
             .to_ascii_lowercase()
             .cmp(&b.name.to_ascii_lowercase())

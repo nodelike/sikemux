@@ -552,7 +552,9 @@ fn ordered_windows(windows: &[UsageWindow]) -> Vec<&UsageWindow> {
         .iter()
         .filter(|window| window.scope.is_none())
         .collect();
-    plan.sort_by_key(|window| window.window_minutes.unwrap_or(u64::MAX));
+    sikemux_base::sort::by_key(&mut plan, |window| {
+        window.window_minutes.unwrap_or(u64::MAX)
+    });
 
     let mut scoped_groups: Vec<(&str, Vec<&UsageWindow>)> = Vec::new();
     for window in windows.iter().filter(|window| window.scope.is_some()) {
@@ -563,7 +565,7 @@ fn ordered_windows(windows: &[UsageWindow]) -> Vec<&UsageWindow> {
         }
     }
     for (_, group) in &mut scoped_groups {
-        group.sort_by_key(|window| window.window_minutes.unwrap_or(u64::MAX));
+        sikemux_base::sort::by_key(group, |window| window.window_minutes.unwrap_or(u64::MAX));
     }
     plan.into_iter()
         .chain(scoped_groups.into_iter().flat_map(|(_, group)| group))

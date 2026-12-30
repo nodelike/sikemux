@@ -1207,7 +1207,7 @@ pub(crate) fn send_targets(core: &Core, params: SendTargetsParams) -> Vec<SendTe
     }
 
     let mut targets: Vec<SendTeammateTarget> = by_key.into_values().collect();
-    targets.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut targets, |a, b| {
         b.online
             .cmp(&a.online)
             .then_with(|| b.connected.cmp(&a.connected))

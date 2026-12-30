@@ -1537,13 +1537,13 @@ impl PageIndex {
             let Some(json) = raw else {
                 return Ok(Vec::new());
             };
-            if let Ok(structured) = serde_json::from_str::<Vec<ProvenanceRef>>(&json) {
+            if let Ok(structured) = sikemux_base::json::from_str::<Vec<ProvenanceRef>>(&json) {
                 return Ok(structured
                     .iter()
                     .map(ProvenanceRef::canonical_string)
                     .collect());
             }
-            Ok(serde_json::from_str::<Vec<String>>(&json).unwrap_or_default())
+            Ok(sikemux_base::json::from_str::<Vec<String>>(&json).unwrap_or_default())
         })
     }
 
@@ -3551,7 +3551,7 @@ fn share_of_with(connection: &Connection, id: &str) -> Result<Option<Link>, Stri
 fn listed_row(row: &rusqlite::Row) -> rusqlite::Result<ListedPage> {
     let from_teammate = row
         .get::<_, Option<String>>(14)?
-        .and_then(|json| serde_json::from_str::<PageSender>(&json).ok());
+        .and_then(|json| sikemux_base::json::from_str::<PageSender>(&json).ok());
     Ok(ListedPage {
         id: row.get(0)?,
         title: row.get(1)?,

@@ -717,7 +717,7 @@ pub(crate) fn list(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, 
         .iter()
         .filter(|trigger| yours(trigger, &agent_id, &project))
         .collect();
-    triggers.sort_by_key(|trigger| trigger.next_at.unwrap_or(u64::MAX));
+    sikemux_base::sort::by_key(&mut triggers, |trigger| trigger.next_at.unwrap_or(u64::MAX));
     let listed: Vec<Value> = triggers
         .into_iter()
         .map(|trigger| {

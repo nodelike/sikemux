@@ -130,7 +130,7 @@ pub(crate) fn move_project(core: &Core, moving: &ProjectMove, items: &mut Items)
         }
         let log = saved.closed.entry(moving.into.id.clone()).or_default();
         log.extend(took);
-        log.sort_by_key(|entry| std::cmp::Reverse(entry.at));
+        sikemux_base::sort::by_key(log, |entry| std::cmp::Reverse(entry.at));
     });
 }
 
@@ -219,7 +219,7 @@ pub(crate) fn projects<'a>(
     let mut projects: Vec<ProjectNow> = (workspace.projects().into_iter())
         .filter_map(|project| {
             let mut rows = strips.remove(&project.id).unwrap_or_default();
-            rows.sort_by_key(|row| (row.group, row.since));
+            sikemux_base::sort::by_key(&mut rows, |row| (row.group, row.since));
             let closed = closed.get(&project.id).cloned().unwrap_or_default();
             let release =
                 (reads.get(&*project.path.to_string_lossy())).and_then(|read| read.release.clone());
@@ -236,7 +236,7 @@ pub(crate) fn projects<'a>(
         })
         .collect();
     drop(reads);
-    projects.sort_by(|a, b| a.project.cmp(&b.project));
+    sikemux_base::sort::by(&mut projects, |a, b| a.project.cmp(&b.project));
     projects
 }
 

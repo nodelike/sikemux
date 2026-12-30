@@ -61,7 +61,7 @@ impl Audits {
             run.card = card(run.card);
             self.runs.push(run);
         }
-        self.runs.sort_by_key(|run| run.at);
+        sikemux_base::sort::by_key(&mut self.runs, |run| run.at);
         if self.runs.len() > KEEP {
             let over = self.runs.len() - KEEP;
             self.runs.drain(..over);
@@ -179,7 +179,7 @@ async fn start(core: &Arc<Core>, project: &str) -> Result<(), String> {
                             })
                             .map(|card| (card.updated_at, card.id, card.title.clone()))
                             .collect();
-                        done.sort_by_key(|a| std::cmp::Reverse(a.0));
+                        sikemux_base::sort::by_key(&mut done, |a| std::cmp::Reverse(a.0));
                         done.into_iter()
                             .take(20)
                             .map(|(_, id, title)| (id, title))

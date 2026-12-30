@@ -274,7 +274,7 @@ impl ReceiptStore {
             })
             .map(|rec| rec.view.clone())
             .collect();
-        filtered.sort_by(|a, b| {
+        sikemux_base::sort::by(&mut filtered, |a, b| {
             b.created_at
                 .cmp(&a.created_at)
                 .then_with(|| b.receipt_id.cmp(&a.receipt_id))

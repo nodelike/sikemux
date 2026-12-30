@@ -434,7 +434,7 @@ fn derive_trees(bench: &Workbench, input: TreeInput<'_>) -> DerivedTree {
         seq += 1;
     }
     if input.all_projects {
-        ranked_entries.sort_by_key(|(key, _, _)| *key);
+        sikemux_base::sort::by_key(&mut ranked_entries, |(key, _, _)| *key);
     }
     let mut trees = Vec::with_capacity(ranked_entries.len());
     let mut active = Vec::new();
@@ -476,7 +476,7 @@ fn by_reach(rows: Vec<AgentRow>) -> (Vec<AgentRow>, Vec<AgentRow>) {
 }
 
 fn sort_children(rows: &mut [AgentRow]) {
-    rows.sort_by(|a, b| {
+    sikemux_base::sort::by(rows, |a, b| {
         (std::cmp::Reverse(a.started_at.unwrap_or(0)), a.id.as_str())
             .cmp(&(std::cmp::Reverse(b.started_at.unwrap_or(0)), b.id.as_str()))
     });
@@ -589,7 +589,7 @@ fn ranked_projects(bench: &Workbench) -> Vec<ProjectInfo> {
         })
         .cloned()
         .collect();
-    projects.sort_by_key(rank);
+    sikemux_base::sort::by_key(&mut projects, rank);
     projects
 }
 

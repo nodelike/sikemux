@@ -664,7 +664,7 @@ pub fn project_compact_ledger(
         .collect();
 
     // Order eligible receipts by role relevance while preserving recency determinism.
-    eligible.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut eligible, |a, b| {
         role_priority(role, b)
             .cmp(&role_priority(role, a))
             .then_with(|| b.step_id.cmp(&a.step_id))

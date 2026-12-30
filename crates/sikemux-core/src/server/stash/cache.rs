@@ -227,7 +227,7 @@ fn sweep_cache_dir(dir: &Path, max_bytes: u64) {
     if total <= max_bytes {
         return;
     }
-    files.sort_by_key(|(modified, _, _)| *modified);
+    sikemux_base::sort::by_key(&mut files, |(modified, _, _)| *modified);
     for (_, len, path) in files {
         if total <= max_bytes {
             break;

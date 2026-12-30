@@ -2134,7 +2134,7 @@ fn merge_page_versions(local: PageVersions, remote: Vec<PageVersion>) -> PageVer
                 v
             })
             .collect::<Vec<_>>();
-        versions.sort_by_key(|a| std::cmp::Reverse(a.version));
+        sikemux_base::sort::by_key(&mut versions, |a| std::cmp::Reverse(a.version));
         let latest_id = versions
             .first()
             .map(|v| v.id.clone())
@@ -2152,7 +2152,7 @@ fn merge_page_versions(local: PageVersions, remote: Vec<PageVersion>) -> PageVer
             v
         })
         .collect();
-    versions.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut versions, |a, b| {
         a.created_at
             .cmp(&b.created_at)
             .then_with(|| a.id.cmp(&b.id))

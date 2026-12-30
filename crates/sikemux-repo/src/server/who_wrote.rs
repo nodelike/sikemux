@@ -462,7 +462,7 @@ fn test(top: &Path, target: &str) -> Result<Found, String> {
     }
     let out = git(top, &["grep", "-l", "-F", "-e", name]).unwrap_or_default();
     let mut files: Vec<&str> = out.lines().collect();
-    files.sort_by_key(|path| {
+    sikemux_base::sort::by_key(&mut files, |path| {
         let lower = path.to_lowercase();
         !(lower.contains("test") || lower.contains("spec"))
     });

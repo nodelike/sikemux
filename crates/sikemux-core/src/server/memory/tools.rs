@@ -1083,9 +1083,11 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
 
         if want_rules {
             if query_ref.is_some() {
-                rules.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
+                sikemux_base::sort::by(&mut rules, |a, b| {
+                    a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2))
+                });
             } else {
-                rules.sort_by_key(|a| std::cmp::Reverse(a.1));
+                sikemux_base::sort::by_key(&mut rules, |a| std::cmp::Reverse(a.1));
             }
             let rules_limit = explicit_limit.unwrap_or(DEFAULT_RULES_LIMIT);
             if let Some(total) = trim_with_limit(&mut rules, Some(rules_limit), false) {
@@ -1123,9 +1125,11 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
         }
         if want_knowledge {
             if query_ref.is_some() {
-                knowledge.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
+                sikemux_base::sort::by(&mut knowledge, |a, b| {
+                    a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2))
+                });
             } else {
-                knowledge.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
+                sikemux_base::sort::by(&mut knowledge, |a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
             }
             let knowledge_limit = explicit_limit.unwrap_or(DEFAULT_KNOWLEDGE_LIMIT);
             if let Some(total) = trim_with_limit(&mut knowledge, Some(knowledge_limit), false) {
@@ -1268,9 +1272,11 @@ pub(crate) async fn tool_list(core: &Arc<Core>, request: &HarnessRequest) -> Res
             })
             .collect();
         if query_ref.is_some() {
-            decisions.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
+            sikemux_base::sort::by(&mut decisions, |a, b| {
+                a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2))
+            });
         } else {
-            decisions.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
+            sikemux_base::sort::by(&mut decisions, |a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
         }
         let mut decisions: Vec<Value> = decisions.into_iter().map(|(_, _, _, v)| v).collect();
         let decisions_limit = explicit_limit.unwrap_or(DEFAULT_DECISIONS_LIMIT);

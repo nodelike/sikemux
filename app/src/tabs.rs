@@ -144,7 +144,7 @@ impl StripFit {
         let mut known: Vec<f32> = (tabs.iter())
             .filter_map(|tab| natural.get(tab).copied())
             .collect();
-        known.sort_by(f32::total_cmp);
+        sikemux_base::sort::by(&mut known, f32::total_cmp);
         let mut wanting = tabs.len();
         for width in known {
             if width * wanting as f32 > left {

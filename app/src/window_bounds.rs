@@ -181,7 +181,7 @@ pub fn initial_windows(cx: &App) -> Vec<InitialWindow> {
             first.is_primary = true;
         }
     }
-    entries.sort_by_key(|entry| !entry.is_primary);
+    sikemux_base::sort::by_key(&mut entries, |entry| !entry.is_primary);
     entries
         .into_iter()
         .map(|entry| {

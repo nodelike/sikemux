@@ -355,7 +355,7 @@ impl Machines {
                 });
             }
         }
-        status.clis.sort_by(|a, b| a.cli.cmp(&b.cli));
+        sikemux_base::sort::by(&mut status.clis, |a, b| a.cli.cmp(&b.cli));
     }
 
     pub(crate) fn mark_auth_expired(&self, host: &str, cli: &str, at: u64) {
@@ -415,7 +415,7 @@ impl Machines {
                         auth_expired: false,
                         auth_verified_at: Some(at),
                     });
-                    peer.status.clis.sort_by(|a, b| a.cli.cmp(&b.cli));
+                    sikemux_base::sort::by(&mut peer.status.clis, |a, b| a.cli.cmp(&b.cli));
                 }
             }
         }
@@ -920,7 +920,7 @@ fn signed_in_clis_here(core: &Core, now: u64) -> Vec<CliRoom> {
             });
         }
     }
-    clis.sort_by(|a, b| a.cli.cmp(&b.cli));
+    sikemux_base::sort::by(&mut clis, |a, b| a.cli.cmp(&b.cli));
     clis
 }
 

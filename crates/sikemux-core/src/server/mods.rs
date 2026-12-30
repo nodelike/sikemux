@@ -439,7 +439,7 @@ fn list_in(folder: &Path) -> Vec<ModInfo> {
             is_mod_id(&id).then(|| info(id, &entry.path()))
         })
         .collect();
-    mods.sort_by_key(|shown| shown.name.to_lowercase());
+    sikemux_base::sort::by_key(&mut mods, |shown| shown.name.to_lowercase());
     mods.truncate(MAX_MODS);
     mods
 }

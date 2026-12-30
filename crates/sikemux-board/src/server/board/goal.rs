@@ -143,7 +143,7 @@ impl Decided {
     /// Takes in `other`'s decisions after its own, oldest first, on the goals `card` renumbers.
     pub(super) fn fold(&mut self, other: Decided, card: impl Fn(u64) -> u64) {
         let mut decisions = other.decisions;
-        decisions.sort_by_key(|decision| decision.learned.at);
+        sikemux_base::sort::by_key(&mut decisions, |decision| decision.learned.at);
         for mut decision in decisions {
             decision.goal = decision.goal.map(&card);
             self.add(decision);
@@ -154,7 +154,7 @@ impl Decided {
     /// one it lacks gets a new id.
     pub(super) fn merge(&mut self, other: Decided, card: impl Fn(u64) -> u64) {
         let mut decisions = other.decisions;
-        decisions.sort_by_key(|decision| decision.learned.at);
+        sikemux_base::sort::by_key(&mut decisions, |decision| decision.learned.at);
         for mut decision in decisions {
             decision.goal = decision.goal.map(&card);
             let said = Said::decision(&decision);
@@ -336,7 +336,9 @@ pub fn all_decisions(core: &Core, project: &str) -> Vec<Decision> {
                 .collect()
         })
         .unwrap_or_default();
-    decisions.sort_by_key(|decision| std::cmp::Reverse(decision.learned.at));
+    sikemux_base::sort::by_key(&mut decisions, |decision| {
+        std::cmp::Reverse(decision.learned.at)
+    });
     decisions
 }
 
@@ -1188,7 +1190,7 @@ pub fn decided_since(core: &Core, since: Option<u64>, project: Option<&str>) -> 
             decision: decision.clone(),
         }));
     }
-    decided.sort_by_key(|swarm| swarm.decision.learned.at);
+    sikemux_base::sort::by_key(&mut decided, |swarm| swarm.decision.learned.at);
     decided
 }
 

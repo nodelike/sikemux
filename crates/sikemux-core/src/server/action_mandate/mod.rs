@@ -719,7 +719,7 @@ fn load_strict_mandates(data_dir: Option<&Path>) -> (StoredMandates, Option<Stri
     };
     let path = dir.join(RULES_FILE);
     match std::fs::read(&path) {
-        Ok(bytes) => match serde_json::from_slice::<StoredMandates>(&bytes) {
+        Ok(bytes) => match sikemux_base::json::from_slice::<StoredMandates>(&bytes) {
             Ok(stored) => {
                 for (scope_id, rules) in stored
                     .org_rules

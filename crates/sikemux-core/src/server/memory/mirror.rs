@@ -569,7 +569,7 @@ fn load_active_topic_cards(conn: &Connection, store_key: &str) -> Result<Vec<Top
             }
         }
     }
-    cards.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut cards, |a, b| {
         b.updated_at_ms
             .cmp(&a.updated_at_ms)
             .then_with(|| a.topic_key.cmp(&b.topic_key))

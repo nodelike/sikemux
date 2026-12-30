@@ -895,7 +895,7 @@ impl Workbench {
                 Some((view.target.clone(), shown.to_owned()))
             })
             .collect();
-        showing.sort_by_key(|(agent, _)| Some(agent) != front.as_ref());
+        sikemux_base::sort::by_key(&mut showing, |(agent, _)| Some(agent) != front.as_ref());
         showing
     }
 
@@ -916,7 +916,7 @@ impl Workbench {
         let mut hidden: Vec<(Instant, &gpui_kit::Entity<ModPane>)> = (self.mod_panes.values())
             .filter_map(|pane| Some((pane.read(cx).live_hidden_since()?, pane)))
             .collect();
-        hidden.sort_by_key(|(since, _)| std::cmp::Reverse(*since));
+        sikemux_base::sort::by_key(&mut hidden, |(since, _)| std::cmp::Reverse(*since));
         for (since, pane) in hidden.into_iter().skip(LIVE_HIDDEN) {
             if since.elapsed() >= DROP_AFTER {
                 pane.update(cx, |pane, _| pane.drop_page());

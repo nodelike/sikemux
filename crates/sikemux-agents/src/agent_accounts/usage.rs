@@ -1029,7 +1029,7 @@ fn parse_codex_usage_result(result: &Value) -> Usage {
                 .iter()
                 .map(|(key, value)| (key.as_str(), value))
                 .collect::<Vec<_>>();
-            rows.sort_by(|(left, _), (right, _)| {
+            sikemux_base::sort::by(&mut rows, |(left, _), (right, _)| {
                 (left != &"codex", *left).cmp(&(right != &"codex", *right))
             });
             rows

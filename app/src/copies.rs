@@ -198,7 +198,9 @@ fn fold_workspace(
         })
         .map(|project| {
             let mut copies: Vec<HostCopy> = project.copies.iter().map(copy_of).collect();
-            copies.sort_by_key(|copy| sikemux_view::workspace::is_worktree_path(&copy.path));
+            sikemux_base::sort::by_key(&mut copies, |copy| {
+                sikemux_view::workspace::is_worktree_path(&copy.path)
+            });
             let name = project
                 .copies
                 .iter()
@@ -229,7 +231,7 @@ fn fold_workspace(
                 .position(|kept| *kept == key)
                 .unwrap_or(usize::MAX)
         };
-        folded.sort_by_key(at);
+        sikemux_base::sort::by_key(&mut folded, at);
     }
     folded
 }
@@ -642,7 +644,7 @@ pub fn copy_to_menu(
             (key, label, reached, kind)
         })
         .collect();
-    targets.sort_by_key(|(_, _, reached, _)| !reached);
+    sikemux_base::sort::by_key(&mut targets, |(_, _, reached, _)| !reached);
     let leaves = bench.rails.copy_leaves_uncommitted;
     let identity = folded.identity.clone();
     let t = Tokens::get(cx).clone();

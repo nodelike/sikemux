@@ -773,7 +773,7 @@ pub(crate) fn list_batons(core: &Core, params: ListBatonsParams) -> CoreResult<V
             ));
         }
     }
-    out.sort_by_key(|baton| std::cmp::Reverse(baton.created_at));
+    sikemux_base::sort::by_key(&mut out, |baton| std::cmp::Reverse(baton.created_at));
     Ok(out)
 }
 

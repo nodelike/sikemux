@@ -734,7 +734,9 @@ async fn run_local(
         entry.handle.abort();
     }
 
-    trace.sort_by_key(|entry| entry.get("step").and_then(Value::as_u64).unwrap_or(0));
+    sikemux_base::sort::by_key(&mut trace, |entry| {
+        entry.get("step").and_then(Value::as_u64).unwrap_or(0)
+    });
     let captured_logs = logs.locked().clone();
     let duration_ms = started_all.elapsed().as_millis() as u64;
 

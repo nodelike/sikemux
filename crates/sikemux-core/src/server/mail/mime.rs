@@ -648,7 +648,7 @@ fn extract_rfc2231_param(header: &str, base_key: &str) -> Option<String> {
         }
     }
     if !continuations.is_empty() {
-        continuations.sort_by_key(|(idx, _, _)| *idx);
+        sikemux_base::sort::by_key(&mut continuations, |(idx, _, _)| *idx);
         let mut combined_bytes: Vec<u8> = Vec::new();
         for (pos, (idx, is_extended, val)) in continuations.into_iter().enumerate() {
             if is_extended {

@@ -137,8 +137,8 @@ pub(crate) fn sections(
     let (mut snoozed, main): (Vec<_>, Vec<_>) = rest
         .into_iter()
         .partition(|agent| agent.snoozed_until.is_some());
-    snoozed.sort_by_key(|agent| agent.snoozed_until);
-    settled.sort_by_key(|agent| std::cmp::Reverse(agent.settled_at));
+    sikemux_base::sort::by_key(&mut snoozed, |agent| agent.snoozed_until);
+    sikemux_base::sort::by_key(&mut settled, |agent| std::cmp::Reverse(agent.settled_at));
     (main, snoozed, settled)
 }
 

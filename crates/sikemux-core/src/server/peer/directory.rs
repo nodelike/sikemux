@@ -328,7 +328,9 @@ pub(crate) fn teammates_of(core: &Core, folder: &str) -> Vec<TeammateInfo> {
             let ask_target = preferred_ask_target(&people, &builder.person);
             let mut tasks: Vec<TeammateTaskRow> =
                 builder.tasks.into_values().map(|(_, row)| row).collect();
-            tasks.sort_by(|a, b| a.section.cmp(&b.section).then(a.id.cmp(&b.id)));
+            sikemux_base::sort::by(&mut tasks, |a, b| {
+                a.section.cmp(&b.section).then(a.id.cmp(&b.id))
+            });
             TeammateInfo {
                 person: builder.person,
                 ask_target,
@@ -345,7 +347,7 @@ pub(crate) fn teammates_of(core: &Core, folder: &str) -> Vec<TeammateInfo> {
             }
         })
         .collect();
-    out.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut out, |a, b| {
         a.status.cmp(&b.status).then_with(|| {
             a.person
                 .name
@@ -416,7 +418,7 @@ pub(crate) fn teammates_summary(
                     info
                 })
                 .collect();
-            list.sort_by(|a, b| {
+            sikemux_base::sort::by(&mut list, |a, b| {
                 a.status.cmp(&b.status).then_with(|| {
                     a.person
                         .name

@@ -323,7 +323,7 @@ pub fn newest(
                 .map(|session| saved_chat(launcher.clone(), session)),
         );
     }
-    found.sort_by_key(|chat| std::cmp::Reverse(chat.active_at));
+    sikemux_base::sort::by_key(&mut found, |chat| std::cmp::Reverse(chat.active_at));
     found.truncate(RECENT_LIMIT);
     (found, saved)
 }

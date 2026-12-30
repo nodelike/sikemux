@@ -276,7 +276,7 @@ fn shown_by_agent(sets: &[Set]) -> HashMap<String, Vec<TurnShown>> {
     }
     let mut before: HashMap<usize, usize> = HashMap::new();
     for taken in by_page.values_mut() {
-        taken.sort_by_key(|at| sets.get(*at).map(|set| set.at));
+        sikemux_base::sort::by_key(taken, |at| sets.get(*at).map(|set| set.at));
         for pair in taken.windows(2) {
             if let [earlier, later] = pair {
                 before.insert(*later, *earlier);
@@ -313,7 +313,7 @@ fn shown_by_agent(sets: &[Set]) -> HashMap<String, Vec<TurnShown>> {
     }
     (turns.into_iter())
         .map(|(agent, mut pages)| {
-            pages.sort_by_key(|(turn, _)| *turn);
+            sikemux_base::sort::by_key(&mut pages, |(turn, _)| *turn);
             let mut shown: Vec<TurnShown> = Vec::new();
             for (turn, page) in pages {
                 match shown.last_mut() {

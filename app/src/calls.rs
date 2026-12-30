@@ -64,7 +64,7 @@ fn open_in<'a>(calls: &'a [PersonCall], agent: &str) -> Vec<&'a PersonCall> {
                 && listed_in(call, agent)
         })
         .collect();
-    open.sort_by_key(|call| std::cmp::Reverse(call.raised_at));
+    sikemux_base::sort::by_key(&mut open, |call| std::cmp::Reverse(call.raised_at));
     open
 }
 
@@ -73,7 +73,7 @@ fn forwarded_in<'a>(calls: &'a [PersonCall], agent: &str) -> Vec<&'a PersonCall>
     let mut forwarded: Vec<&PersonCall> = (calls.iter())
         .filter(|call| call.is_forwarded() && listed_in(call, agent))
         .collect();
-    forwarded.sort_by_key(|call| {
+    sikemux_base::sort::by_key(&mut forwarded, |call| {
         std::cmp::Reverse(call.forwarded.as_ref().map_or(call.raised_at, |fwd| fwd.at))
     });
     forwarded
@@ -85,7 +85,9 @@ fn snoozed_in<'a>(calls: &'a [PersonCall], agent: &str) -> Vec<&'a PersonCall> {
     let mut snoozed: Vec<&PersonCall> = (calls.iter())
         .filter(|call| call.snoozed() && listed_in(call, agent))
         .collect();
-    snoozed.sort_by_key(|call| (call.snoozed_until, std::cmp::Reverse(call.raised_at)));
+    sikemux_base::sort::by_key(&mut snoozed, |call| {
+        (call.snoozed_until, std::cmp::Reverse(call.raised_at))
+    });
     snoozed
 }
 

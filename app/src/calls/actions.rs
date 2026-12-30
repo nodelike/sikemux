@@ -231,7 +231,7 @@ impl Workbench {
                     .map(move |call| (place.clone(), call))
             })
             .collect();
-        open.sort_by_key(|(_, call)| std::cmp::Reverse(call.raised_at));
+        sikemux_base::sort::by_key(&mut open, |(_, call)| std::cmp::Reverse(call.raised_at));
         open
     }
 
@@ -246,7 +246,9 @@ impl Workbench {
                     .map(move |call| (place.clone(), call))
             })
             .collect();
-        snoozed.sort_by_key(|(_, call)| (call.snoozed_until, std::cmp::Reverse(call.raised_at)));
+        sikemux_base::sort::by_key(&mut snoozed, |(_, call)| {
+            (call.snoozed_until, std::cmp::Reverse(call.raised_at))
+        });
         snoozed
     }
 
@@ -366,7 +368,7 @@ impl Workbench {
         }
         of.open
             .sort_by_key(|call| std::cmp::Reverse(call.raised_at));
-        of.settled.sort_by_key(settled_at);
+        sikemux_base::sort::by_key(&mut of.settled, settled_at);
         of
     }
 

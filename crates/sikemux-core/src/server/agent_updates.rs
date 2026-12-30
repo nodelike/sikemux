@@ -69,7 +69,7 @@ pub(super) fn add_versions(core: &Arc<Core>, agents: &mut [Installed]) {
             .filter(|chat| chat.provider() == def.kind)
             .filter_map(|chat| release(&chat.cli_version()?))
             .collect();
-        running.sort_by(|a, b| newer_first(a, b));
+        sikemux_base::sort::by(&mut running, |a, b| newer_first(a, b));
         running.dedup();
         agent.running = running;
         agent.latest = latest(core, def, program);

@@ -1206,7 +1206,9 @@ fn carry_on_with(
             (profile, name, left)
         })
         .collect();
-    others.sort_by(|a, b| b.2.unwrap_or(-1.).total_cmp(&a.2.unwrap_or(-1.)));
+    sikemux_base::sort::by(&mut others, |a, b| {
+        b.2.unwrap_or(-1.).total_cmp(&a.2.unwrap_or(-1.))
+    });
     (others.into_iter())
         .map(|(profile, name, left)| {
             let label = match left {

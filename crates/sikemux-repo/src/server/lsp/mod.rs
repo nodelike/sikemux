@@ -172,7 +172,7 @@ pub fn published_by(project: &str, tool: &str) -> Vec<LspDiagnosticsPayload> {
         .filter(|set| set.project == project && set.language == tool)
         .cloned()
         .collect();
-    found.sort_by(|a, b| a.path.cmp(&b.path));
+    sikemux_base::sort::by(&mut found, |a, b| a.path.cmp(&b.path));
     found
 }
 

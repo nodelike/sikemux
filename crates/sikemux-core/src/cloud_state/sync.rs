@@ -1371,7 +1371,7 @@ impl CloudStateSyncEngine {
             .await
             .map_err(|error| error.to_string())?
             .deltas;
-        deltas.sort_by_key(|delta| delta.seq);
+        sikemux_base::sort::by_key(&mut deltas, |delta| delta.seq);
 
         let mut delta_plains = Vec::with_capacity(deltas.len());
         for delta in &deltas {

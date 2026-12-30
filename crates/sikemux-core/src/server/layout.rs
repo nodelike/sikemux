@@ -516,7 +516,7 @@ fn fitted(
                     .any(|tab| holds(&tab.pane, PaneKind::Agent, &agent.id))
             })
             .collect();
-        created.sort_by_key(|agent| agent.created_at);
+        sikemux_base::sort::by_key(&mut created, |agent| agent.created_at);
         for agent in created {
             strip.tabs.push(tab(
                 format!("agent:{}", agent.id),

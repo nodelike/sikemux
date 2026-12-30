@@ -347,7 +347,7 @@ impl SpillStore {
             .iter()
             .filter(|f| !f.active && !is_just_written(&f.path))
             .collect();
-        tier1.sort_by(|a, b| {
+        sikemux_base::sort::by(&mut tier1, |a, b| {
             a.mtime_ms
                 .cmp(&b.mtime_ms)
                 .then_with(|| a.file_name.cmp(&b.file_name))
@@ -376,7 +376,7 @@ impl SpillStore {
                 .iter()
                 .filter(|f| f.active && f.session == writer && !is_just_written(&f.path))
                 .collect();
-            tier2.sort_by(|a, b| {
+            sikemux_base::sort::by(&mut tier2, |a, b| {
                 a.mtime_ms
                     .cmp(&b.mtime_ms)
                     .then_with(|| a.file_name.cmp(&b.file_name))
@@ -404,7 +404,7 @@ impl SpillStore {
                     && !is_just_written(&f.path)
             })
             .collect();
-        tier3.sort_by(|a, b| {
+        sikemux_base::sort::by(&mut tier3, |a, b| {
             a.mtime_ms
                 .cmp(&b.mtime_ms)
                 .then_with(|| a.file_name.cmp(&b.file_name))
@@ -1198,7 +1198,7 @@ fn eval_stage(value: &Value, stage: &str) -> Result<Value, String> {
         "keys" => match value {
             Value::Object(map) => {
                 let mut keys: Vec<Value> = map.keys().map(|k| Value::String(k.clone())).collect();
-                keys.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+                sikemux_base::sort::by(&mut keys, |a, b| a.as_str().cmp(&b.as_str()));
                 Ok(Value::Array(keys))
             }
             Value::Array(items) => Ok(Value::Array((0..items.len()).map(|i| json!(i)).collect())),

@@ -344,7 +344,7 @@ async fn files(core: &Arc<Core>, item: &StashItem) -> CoreResult<Vec<PathBuf>> {
                 let pair = joined.map_err(|error| CoreError::from(error.to_string()))??;
                 ordered.push(pair);
             }
-            ordered.sort_by_key(|(index, _)| *index);
+            sikemux_base::sort::by_key(&mut ordered, |(index, _)| *index);
             Ok(ordered.into_iter().map(|(_, path)| path).collect())
         }
         _ if has_file(item) => Ok(vec![download(core, item).await?]),
@@ -564,7 +564,7 @@ async fn upload_all(
         let pair = joined.map_err(|error| CoreError::from(error.to_string()))??;
         ordered.push(pair);
     }
-    ordered.sort_by_key(|(index, _)| *index);
+    sikemux_base::sort::by_key(&mut ordered, |(index, _)| *index);
     Ok(ordered.into_iter().map(|(_, item)| item).collect())
 }
 

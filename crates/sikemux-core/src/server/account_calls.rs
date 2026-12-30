@@ -352,7 +352,9 @@ fn call_for(
             picture: None,
         })
         .collect();
-    moves.sort_by_key(|option| option.id.strip_prefix(MOVE) != pick.as_deref());
+    sikemux_base::sort::by_key(&mut moves, |option| {
+        option.id.strip_prefix(MOVE) != pick.as_deref()
+    });
     let option = |id: &str, (label, detail): (&str, &str)| CallOption {
         id: id.to_owned(),
         label: label.to_owned(),

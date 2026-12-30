@@ -178,7 +178,7 @@ pub(crate) fn cards_for(
     let mut drafts: Vec<&Draft> = (bench.bug_cards.drafts.values())
         .filter(|draft| shows_in(agent, &draft.report.agent_id, &draft.report.shown_in))
         .collect();
-    drafts.sort_by(|a, b| {
+    sikemux_base::sort::by(&mut drafts, |a, b| {
         (a.report.created_at, &a.report.id).cmp(&(b.report.created_at, &b.report.id))
     });
     let drafts = (drafts.into_iter()).map(|draft| card(draft, agent, &handle, cx));

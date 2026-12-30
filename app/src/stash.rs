@@ -1086,7 +1086,7 @@ pub(crate) fn pieces(text: &str, named: &[crate::chat::Mention], pages: &[Page])
         let found = text.match_indices(page.url);
         marks.extend(found.map(|(at, url)| (at, at + url.len(), pill())));
     }
-    marks.sort_by_key(|(at, end, _)| (*at, std::cmp::Reverse(*end)));
+    sikemux_base::sort::by_key(&mut marks, |(at, end, _)| (*at, std::cmp::Reverse(*end)));
     let words = |text: &str| {
         text.split_whitespace()
             .map(|word| Piece::Word(word.to_owned()))

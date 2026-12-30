@@ -548,7 +548,7 @@ fn groups(bench: &Workbench, load: &HostLoad, cx: &App) -> Groups {
             }
         }
     }
-    in_line.sort_by_key(|heavy| heavy.place);
+    sikemux_base::sort::by_key(&mut in_line, |heavy| heavy.place);
     in_line.extend(waiting.into_iter().map(|waiting| Heavy {
         what: t!("a simulator").to_owned(),
         detail: vec![turn_line::in_line(waiting.ahead as u32 + 1)],

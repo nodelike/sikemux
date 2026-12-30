@@ -20,7 +20,7 @@ fn readable_within(image: Image, limit: usize) -> Image {
     if agents_read(image.format) && image.bytes.len() <= limit {
         return image;
     }
-    let Ok(decoded) = image::load_from_memory(&image.bytes) else {
+    let Ok(decoded) = crate::picture::decode_bytes(&image.bytes, None) else {
         return image;
     };
     if let Some(png) = png(&decoded).filter(|png| png.len() <= limit) {
@@ -40,11 +40,7 @@ fn agents_read(format: ImageFormat) -> bool {
 }
 
 fn png(picture: &DynamicImage) -> Option<Vec<u8>> {
-    let mut png = Vec::new();
-    picture
-        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-        .ok()?;
-    Some(png)
+    crate::picture::encode_png(picture).ok()
 }
 
 /// `picture` as a JPEG of at most `limit` bytes, shrunk a quarter at a time until it fits.

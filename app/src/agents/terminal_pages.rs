@@ -184,7 +184,7 @@ fn processes(bench: &Workbench) -> Vec<&RunView> {
                     && (listed.run.pty_id).is_none_or(|id| session_in_front(bench, id).is_some())
         })
         .collect();
-    listed.sort_by_key(|listed| !failed(listed));
+    sikemux_base::sort::by_key(&mut listed, |listed| !failed(listed));
     listed
 }
 

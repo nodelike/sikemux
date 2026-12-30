@@ -112,7 +112,7 @@ fn median_cut(mut pixels: Vec<[u8; 3]>, depth: u32) -> Vec<Vec<[u8; 3]>> {
     let spans = [span(0), span(1), span(2)];
     let widest = spans.iter().copied().max().unwrap_or(0);
     let channel = spans.iter().position(|span| *span == widest).unwrap_or(0);
-    pixels.sort_by_key(|pixel| pixel.get(channel).copied());
+    sikemux_base::sort::by_key(&mut pixels, |pixel| pixel.get(channel).copied());
     let upper = pixels.split_off(pixels.len() / 2);
     let mut boxes = median_cut(pixels, depth - 1);
     boxes.extend(median_cut(upper, depth - 1));
@@ -204,7 +204,7 @@ pub(crate) fn colours(rgba: &[u8]) -> Result<(Vec<String>, String), String> {
     let tint_c = ground.lch.c.min(0.035);
     let typical = {
         let mut chromas: Vec<f64> = vivid.iter().map(|cluster| cluster.lch.c).collect();
-        chromas.sort_by(f64::total_cmp);
+        sikemux_base::sort::by(&mut chromas, f64::total_cmp);
         chromas.get(chromas.len() / 2).copied().unwrap_or(0.1)
     };
     let chroma = typical.clamp(0.08, 0.17);

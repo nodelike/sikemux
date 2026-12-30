@@ -130,8 +130,6 @@ opt-level = 3
 opt-level = 3
 [profile.release.package.memchr]
 opt-level = 3
-[profile.release.package.serde_json]
-opt-level = 3
 [profile.release.package.ryu]
 opt-level = 3
 [profile.release.package.zmij]
@@ -176,12 +174,16 @@ opt-level = 3
 opt-level = 3
 
 # Git, SQLite, diffs, syntax highlighting, and heavily monomorphized generic/async
-# crates stay at "s" (fast without O3 loop-unroll and monomorphization bloat).
+# crates stay at "s" (fast without O3 loop-unroll and monomorphization bloat;
+# serde_json stays within ~1% of O3 while its inner primitives ryu/zmij/itoa/memchr
+# remain at O3).
 [profile.release.package.tokio]
 opt-level = "s"
 [profile.release.package.serde]
 opt-level = "s"
 [profile.release.package.serde_core]
+opt-level = "s"
+[profile.release.package.serde_json]
 opt-level = "s"
 [profile.release.package.hashbrown]
 opt-level = "s"

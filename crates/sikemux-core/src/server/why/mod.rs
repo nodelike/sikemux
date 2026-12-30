@@ -424,7 +424,7 @@ fn agent_facts(core: &Core, asked: &Asked, agent: &str, at: u64, facts: &mut Fac
 /// Every decision kept in `project` that still stands, newest first.
 fn decisions_newest_first(core: &Core, project: &str) -> Vec<sikemux_view::slice::Decision> {
     let mut decisions = memory::spec::standing_decisions(core, project);
-    decisions.sort_by_key(|decision| Reverse(decision.learned.at));
+    sikemux_base::sort::by_key(&mut decisions, |decision| Reverse(decision.learned.at));
     decisions
 }
 
@@ -622,7 +622,7 @@ fn ranked<T>(items: impl IntoIterator<Item = T>, score: impl Fn(&T) -> usize) ->
         .map(|item| (score(&item), item))
         .filter(|(score, _)| *score > 0)
         .collect();
-    scored.sort_by_key(|(score, _)| Reverse(*score));
+    sikemux_base::sort::by_key(&mut scored, |(score, _)| Reverse(*score));
     scored.into_iter().map(|(_, item)| item).collect()
 }
 
@@ -643,7 +643,7 @@ fn said_words(core: &Core, asked: &Asked, wanted: &[String], facts: &mut Facts) 
             .min_by_key(|(score, _)| Reverse(*score));
         said.extend(best.filter(|(score, _)| *score > 0));
     }
-    said.sort_by_key(|(score, _)| Reverse(*score));
+    sikemux_base::sort::by_key(&mut said, |(score, _)| Reverse(*score));
     for (_, (words, pointer, at)) in said.into_iter().take(MAX_WORDS_FOUND) {
         facts.add(Fact {
             said: format!("You said: \"{words}\""),

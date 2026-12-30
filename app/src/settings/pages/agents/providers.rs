@@ -1967,7 +1967,7 @@ pub fn render(
     let mut connected: Vec<&ModelProvider> = (fields.providers.iter())
         .filter(|provider| provider.org.is_none() && provider.connected)
         .collect();
-    connected.sort_by_key(|provider| provider.kind == Kind::Local);
+    sikemux_base::sort::by_key(&mut connected, |provider| provider.kind == Kind::Local);
     let orgs: Vec<AnyElement> = (fields.orgs.iter())
         .filter_map(|vault| org_group(bench, fields, vault, lit("Org keys"), this, cx))
         .collect();
@@ -2079,7 +2079,7 @@ pub fn add_models(
             .filter(|provider| provider.kind == kind && provider.org.is_none())
             .filter(|provider| query.is_empty() || provider.label.to_lowercase().contains(&query))
             .collect();
-        providers.sort_by_key(|provider| !provider.custom);
+        sikemux_base::sort::by_key(&mut providers, |provider| !provider.custom);
         providers
     };
     let quiet = |provider: &ModelProvider| {

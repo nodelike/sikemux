@@ -133,7 +133,7 @@ fn sweep_with(
     if total_bytes <= max_bytes {
         return;
     }
-    evictable.sort_by_key(|(modified, _, _)| *modified);
+    sikemux_base::sort::by_key(&mut evictable, |(modified, _, _)| *modified);
     for (_, len, path) in evictable {
         if total_bytes <= max_bytes {
             break;

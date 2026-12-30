@@ -411,7 +411,9 @@ fn merge_asked_siblings(canonical: &mut Value, siblings: &[Value]) {
             }
         }
     }
-    said.sort_by_key(|entry| entry.get("at").and_then(Value::as_u64).unwrap_or(0));
+    sikemux_base::sort::by_key(&mut said, |entry| {
+        entry.get("at").and_then(Value::as_u64).unwrap_or(0)
+    });
     while said.len() > 24 && said.len() > 1 {
         said.remove(1);
     }
@@ -598,7 +600,7 @@ fn decisions_to_one_list(board: &mut Value) {
         }
     }
     let at = |decision: &Value| decision.pointer("/learned/at").and_then(Value::as_u64);
-    decisions.sort_by_key(|decision| at(decision).unwrap_or(0));
+    sikemux_base::sort::by_key(&mut decisions, |decision| at(decision).unwrap_or(0));
     if last > 0 || !decisions.is_empty() {
         board["decided"] = json!({ "last": last, "decisions": decisions });
     }

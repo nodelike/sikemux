@@ -57,7 +57,7 @@ impl SaasIngest {
     pub(crate) fn new(data_dir: Option<&Path>) -> Self {
         let config = data_dir
             .and_then(|dir| std::fs::read(dir.join(CONFIG_FILE)).ok())
-            .and_then(|bytes| serde_json::from_slice::<SaasIngestConfig>(&bytes).ok())
+            .and_then(|bytes| sikemux_base::json::from_slice::<SaasIngestConfig>(&bytes).ok())
             .unwrap_or_default();
         Self {
             data_dir: data_dir.map(Path::to_path_buf),
@@ -103,7 +103,7 @@ impl SaasIngest {
             *guard = next.clone();
         }
         if let Some(dir) = &self.data_dir {
-            let bytes = serde_json::to_vec_pretty(&next)
+            let bytes = sikemux_base::json::to_vec_pretty(&next)
                 .map_err(|e| format!("failed to serialize saas-ingest config: {e}"))?;
             write_atomic(&dir.join(CONFIG_FILE), &bytes, true)
                 .map_err(|e| format!("failed to write saas-ingest config: {e}"))?;
@@ -576,7 +576,7 @@ fn discover_remote_mcp_accounts(data_dir: &Path) -> Vec<SaasAccountConfig> {
     let Ok(bytes) = std::fs::read(&path) else {
         return Vec::new();
     };
-    let Ok(parsed) = serde_json::from_slice::<RemoteMcpFile>(&bytes) else {
+    let Ok(parsed) = sikemux_base::json::from_slice::<RemoteMcpFile>(&bytes) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -648,7 +648,7 @@ fn discover_slack_plugin_accounts(data_dir: &Path) -> Vec<SaasAccountConfig> {
     let Ok(bytes) = std::fs::read(&path) else {
         return Vec::new();
     };
-    let Ok(parsed) = serde_json::from_slice::<SlackPluginFile>(&bytes) else {
+    let Ok(parsed) = sikemux_base::json::from_slice::<SlackPluginFile>(&bytes) else {
         return Vec::new();
     };
     parsed

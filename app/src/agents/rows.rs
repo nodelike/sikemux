@@ -284,7 +284,7 @@ impl Workbench {
             })
         };
         let mut folded = self.folded_all();
-        folded.sort_by_key(|folded| !holds_own(folded));
+        sikemux_base::sort::by_key(&mut folded, |folded| !holds_own(folded));
         let mut seen = HashSet::new();
         let mut rows = Vec::new();
         for folded in folded {
@@ -358,7 +358,7 @@ impl Workbench {
         let mut rows: Vec<(usize, AgentRow)> = (rows.into_iter())
             .filter_map(|row| Some((self.filter_place(Some(&row.id), None, &row.title)?, row)))
             .collect();
-        rows.sort_by_key(|(place, _)| *place);
+        sikemux_base::sort::by_key(&mut rows, |(place, _)| *place);
         let mut rows: Vec<AgentRow> = rows.into_iter().map(|(_, row)| row).collect();
         if let Some(tag) = &self.rails.tag {
             rows.retain(|row| row.tags.contains(tag));
@@ -402,7 +402,7 @@ impl Workbench {
             .into_iter()
             .filter(|recent| recent.pinned)
             .collect();
-        pins.sort_by_key(|pin| order.iter().position(|id| *id == pin.id));
+        sikemux_base::sort::by_key(&mut pins, |pin| order.iter().position(|id| *id == pin.id));
         pins
     }
 
@@ -471,7 +471,7 @@ impl Workbench {
                 Some((place, recent))
             })
             .collect();
-        chats.sort_by_key(|(place, _)| *place);
+        sikemux_base::sort::by_key(&mut chats, |(place, _)| *place);
         chats.into_iter().map(|(_, chat)| chat).collect()
     }
 }

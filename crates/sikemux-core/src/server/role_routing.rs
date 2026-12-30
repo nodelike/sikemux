@@ -243,7 +243,7 @@ fn leaf_chain_from(
         .iter()
         .filter(|provider| provider.kind == crate::launch::providers::Kind::Local)
         .collect();
-    locals.sort_by_key(|provider| {
+    sikemux_base::sort::by_key(&mut locals, |provider| {
         let lower = provider.id.to_ascii_lowercase();
         if lower == "omlx" || lower.contains("omlx") {
             0_u8
@@ -277,7 +277,7 @@ fn leaf_chain_from(
         .filter(|provider| provider.kind != crate::launch::providers::Kind::Local)
         .filter_map(|provider| Some((cheap_api_rank(provider)?, provider)))
         .collect();
-    cheap_apis.sort_by_key(|(rank, _)| *rank);
+    sikemux_base::sort::by_key(&mut cheap_apis, |(rank, _)| *rank);
     for (_, provider) in cheap_apis {
         let model = preferred_cheap_model(provider);
         if let Some(item) = provider_candidate(core, cwd, launchers, provider, model) {

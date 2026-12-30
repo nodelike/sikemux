@@ -290,7 +290,7 @@ impl ExternalMcpSearchIndex {
             }
         }
 
-        hits.sort_by(|a, b| {
+        sikemux_base::sort::by(&mut hits, |a, b| {
             b.score
                 .total_cmp(&a.score)
                 .then_with(|| a.tool_name.cmp(&b.tool_name))

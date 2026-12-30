@@ -452,7 +452,7 @@ async fn pull(core: &Arc<Core>, sealing: (&Key, i64), mut since: i64) -> CoreRes
                 .filter(|document| is_personal_sync_module(&document.r#mod))
                 .map(|document| (document.seq, arrival(sealing, copy_of(document)))),
         );
-        arrivals.sort_by_key(|(seq, _)| *seq);
+        sikemux_base::sort::by_key(&mut arrivals, |(seq, _)| *seq);
         take_in(
             core,
             arrivals.into_iter().map(|(_, arrival)| arrival).collect(),
