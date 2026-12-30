@@ -512,15 +512,12 @@ fn agent_header(
     let title = match editing {
         Some(field) => field.into_any_element(),
         None => {
-            let focused = !bench.rails.side_open && !bench.rails.tab_open;
             let title = match agent.chief {
                 true => {
                     let place = crate::rail::chief_of(bench, &agent.place, project);
-                    crate::recents::chief_title(view, place, focused, agent, cx)
+                    crate::recents::chief_title(view, place, agent, cx)
                 }
-                false => {
-                    crate::recents::title(view, focused.then(|| project.name.clone()), agent, cx)
-                }
+                false => crate::recents::title(view, agent, cx),
             };
             let renamed = !agent.chief;
             // The title takes the first press itself, so the second is caught on its way down.
