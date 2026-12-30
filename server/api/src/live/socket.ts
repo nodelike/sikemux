@@ -31,6 +31,8 @@ import type { Hub, Member } from "./hub.ts";
 import type { LiveOptions } from "./options.ts";
 
 const LAST_SEEN_MAX = 50_000;
+/** Periodic DB heartbeat for long-lived connections so devices.last_seen_at stays fresh across pods/restarts. */
+export const LAST_SEEN_HEARTBEAT_MS = 15 * 60_000;
 
 export class LastSeenBatcher {
   private pending = new Map<string, Date>();
@@ -137,6 +139,7 @@ export class LiveSocket extends ChallengedSocket<
   private member: Member | undefined;
   private cursorTimer: NodeJS.Timeout | undefined;
   private lastCursorWrite = 0;
+  private lastSeenTouch = 0;
   private finished: Promise<void>;
   private finish!: () => void;
 
@@ -182,6 +185,13 @@ export class LiveSocket extends ChallengedSocket<
   protected handle(message: Exclude<LiveDeviceMessage, LiveHello>, who: Who) {
     switch (message.type) {
       case "pong":
+        if (who.role !== "web") {
+          const now = Date.now();
+          if (now - this.lastSeenTouch >= LAST_SEEN_HEARTBEAT_MS) {
+            this.lastSeenTouch = now;
+            this.context.lastSeen.touch(who.key, new Date(now));
+          }
+        }
         return;
       case "ack":
         this.onAck(message.id, who);
@@ -281,7 +291,9 @@ export class LiveSocket extends ChallengedSocket<
         authExpiresAt: who.expiresAt.toISOString(),
       });
     } else {
-      this.context.lastSeen.touch(who.key);
+      const now = Date.now();
+      this.lastSeenTouch = now;
+      this.context.lastSeen.touch(who.key, new Date(now));
       this.send({ type: "ready", latest, heartbeatMs: options.heartbeatMs });
       const user = await db
         .selectFrom("users")

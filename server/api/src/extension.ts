@@ -233,7 +233,14 @@ export interface PageAccessExtension {
 }
 
 export type AskInboxAction =
-  "create" | "read" | "add_keys" | "answer" | "snooze" | "withdraw" | "edit";
+  | "create"
+  | "read"
+  | "add_keys"
+  | "answer"
+  | "snooze"
+  | "unsnooze"
+  | "withdraw"
+  | "edit";
 
 export interface AskInboxAccessInput {
   userId: string;

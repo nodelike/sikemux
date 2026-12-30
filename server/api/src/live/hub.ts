@@ -90,6 +90,11 @@ export class Hub {
     return this.byDevice.has(deviceKey);
   }
 
+  /** Device keys currently connected on this process. */
+  onlineKeys(): string[] {
+    return [...this.byDevice.keys()];
+  }
+
   /** Whether the user currently has at least one connected host. */
   hasHost(userId: string): boolean {
     return (this.hostsByUser.get(userId)?.size ?? 0) > 0;
@@ -188,6 +193,7 @@ const WINDOWS: PresenceWindows = {
 
 export interface PresenceSource {
   online(deviceKey: string): boolean;
+  onlineKeys?(): readonly string[];
   hasHost?(userId: string): boolean;
 }
 
@@ -208,6 +214,10 @@ export class Presence {
 
   online(deviceKey: string): boolean {
     return this.hub?.online(deviceKey) ?? false;
+  }
+
+  onlineKeys(): readonly string[] {
+    return this.hub?.onlineKeys?.() ?? [];
   }
 
   hasHost(userId: string): boolean {

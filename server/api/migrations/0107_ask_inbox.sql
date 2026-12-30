@@ -22,7 +22,7 @@ create table ask_inbox (
   origin_agent_id text not null
     check (char_length(origin_agent_id) between 1 and 128),
   org_id text
-    check (org_id is null or char_length(org_id) between 1 and 128),
+    check (org_id is null or org_id ~ '^[A-Za-z0-9_.:-]{1,128}$'),
   version integer not null default 1
     check (version >= 1),
   status text not null default 'open'
@@ -77,7 +77,7 @@ create table ask_inbox_keys (
     check (envelope_version in (1, 2, 3)),
   wrapped_dek text not null
     check (
-      char_length(wrapped_dek) between 40 and 8192
+      char_length(wrapped_dek) between 123 and 1618
       and wrapped_dek ~ '^[A-Za-z0-9_-]+$'
     ),
   created_at timestamptz not null default now(),
@@ -87,10 +87,10 @@ create table ask_inbox_keys (
 );
 
 create index ask_inbox_user_status_updated_idx
-  on ask_inbox (user_id, status, updated_at desc, ask_id);
+  on ask_inbox (user_id, status, updated_at desc, ask_id desc);
 
 create index ask_inbox_user_updated_idx
-  on ask_inbox (user_id, updated_at desc, ask_id);
+  on ask_inbox (user_id, updated_at desc, ask_id desc);
 
 create index ask_inbox_origin_host_status_idx
   on ask_inbox (origin_host_id, status);

@@ -415,7 +415,7 @@ export const schema = {
         askId: { $ref: "#/$defs/AskInboxId" },
         originHostId: { $ref: "#/$defs/DeviceKey" },
         originAgentId: { type: "string", minLength: 1, maxLength: 128 },
-        orgId: { type: "string", minLength: 1, maxLength: 128 },
+        orgId: { $ref: "#/$defs/AskInboxOrgId" },
         expectedVersion: {
           description:
             "When updating an existing ask via upsert, the expected current version for CAS.",
@@ -490,8 +490,7 @@ export const schema = {
           description:
             "Optional organization identifier when the ask originates in an org workspace.",
           type: ["string", "null"],
-          minLength: 1,
-          maxLength: 128,
+          pattern: "^[A-Za-z0-9_.:-]{1,128}$",
         },
         version: {
           description:
@@ -580,8 +579,8 @@ export const schema = {
         envelopeVersion: { type: "integer", minimum: 1, maximum: 3 },
         wrappedDek: {
           type: "string",
-          minLength: 40,
-          maxLength: 8192,
+          minLength: 123,
+          maxLength: 1618,
           pattern: "^[A-Za-z0-9_-]+$",
         },
         createdAt: { type: "string", format: "date-time" },
@@ -605,10 +604,10 @@ export const schema = {
         },
         wrappedDek: {
           description:
-            "Unpadded base64url wrapped DEK envelope sealed for recipientDeviceId.",
+            "Unpadded base64url wrapped DEK envelope sealed for recipientDeviceId (exact decoded size: 92 B v1, 124 B v2, or 1213 B v3).",
           type: "string",
-          minLength: 40,
-          maxLength: 8192,
+          minLength: 123,
+          maxLength: 1618,
           pattern: "^[A-Za-z0-9_-]+$",
         },
       },
@@ -684,8 +683,7 @@ export const schema = {
       description:
         "Optional organization identifier filter for GET /v1/ask-inbox.",
       type: "string",
-      minLength: 1,
-      maxLength: 128,
+      pattern: "^[A-Za-z0-9_.:-]{1,128}$",
     },
     AskInboxStatus: {
       description: "Lifecycle state of a person-scoped E2EE ask.",

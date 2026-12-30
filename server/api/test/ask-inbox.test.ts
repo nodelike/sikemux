@@ -3,6 +3,7 @@ import {
   ASK_INBOX_EVENT_TYPE,
   buildAskInboxAad,
   buildAskInboxAnswerAad,
+  isValidAskInboxItemAad,
   parseAskInboxSyncReceipt,
   type AskInboxConflictError,
   type AskInboxCreateRequest,
@@ -24,7 +25,9 @@ import {
 import { sweepAskInbox } from "../src/ask-inbox/sweeper.ts";
 import type { Database } from "../src/db.ts";
 import { bodySha256, requestMessage } from "../src/devices/signature.ts";
-import type { ServerExtension } from "../src/extension.ts";
+import type { AskInboxAction, ServerExtension } from "../src/extension.ts";
+import { Presence } from "../src/live/hub.ts";
+import { LAST_SEEN_HEARTBEAT_MS } from "../src/live/socket.ts";
 import {
   caller,
   emptyTables,
@@ -219,6 +222,7 @@ async function createSampleAsk(
   const dek = randomBytes(32);
   const aad = buildAskInboxAad({
     userId: params.userId,
+    orgId: params.orgId ?? null,
     askId,
     originHostId: params.originHost.key,
     version: 1,
@@ -300,7 +304,7 @@ describe("ask-inbox E2EE zero-plaintext storage and validation", () => {
       userId: ALICE,
       askId: created.askId,
       originHostId: mac.key,
-      version: 1,
+      version: 2,
       answeredByDeviceId: phone.key,
     });
     const sealedAnswer = await sealAskJson(created.dek, answerAad, {
@@ -612,14 +616,14 @@ describe("ask-inbox atomic CAS and concurrent answer conflict resolution", () =>
       userId: ALICE,
       askId: created.askId,
       originHostId: originHost.key,
-      version: 1,
+      version: 2,
       answeredByDeviceId: phone.key,
     });
     const hostAad = buildAskInboxAnswerAad({
       userId: ALICE,
       askId: created.askId,
       originHostId: originHost.key,
-      version: 1,
+      version: 2,
       answeredByDeviceId: secondHost.key,
     });
     const [phoneSealed, hostSealed] = await Promise.all([
@@ -746,7 +750,10 @@ describe("ask-inbox atomic CAS and concurrent answer conflict resolution", () =>
     );
     expect(phoneEdit.status).toBe(403);
 
-    // Origin host unsnoozes + edits ciphertext (v2 -> v3).
+    // Snoozed item retains body AAD from v1 while version is 2.
+    expect(isValidAskInboxItemAad(snoozed)).toBe(true);
+
+    // Mixing unsnooze and ciphertext edit in one PATCH is rejected (400).
     const v3Aad = buildAskInboxAad({
       userId: ALICE,
       askId: askA.askId,
@@ -756,6 +763,44 @@ describe("ask-inbox atomic CAS and concurrent answer conflict resolution", () =>
     const v3Sealed = await sealAskJson(askA.dek, v3Aad, {
       question: "Updated prompt",
     });
+    const mixedPatch = await hostRequest(
+      app,
+      originHost,
+      "PATCH",
+      `/v1/ask-inbox/${askA.askId}`,
+      {
+        expectedVersion: 2,
+        status: "open",
+        ciphertext: v3Sealed.ciphertext,
+        nonce: v3Sealed.nonce,
+        aad: v3Aad,
+      },
+    );
+    expect(mixedPatch.status).toBe(400);
+
+    // Phone unsnoozes askA cleanly (v2 -> v3); body AAD from v1 remains valid.
+    const unsnoozed = await body(
+      await deviceRequest(app, phone, "PATCH", `/v1/ask-inbox/${askA.askId}`, {
+        expectedVersion: 2,
+        status: "open",
+      }),
+      "AskInboxItem",
+    );
+    expect(unsnoozed.version).toBe(3);
+    expect(unsnoozed.status).toBe("open");
+    expect(unsnoozed.snoozedUntil).toBeNull();
+    expect(isValidAskInboxItemAad(unsnoozed)).toBe(true);
+
+    // Origin host edits ciphertext (v3 -> v4) with canonical v4 AAD.
+    const v4Aad = buildAskInboxAad({
+      userId: ALICE,
+      askId: askA.askId,
+      originHostId: originHost.key,
+      version: 4,
+    });
+    const v4Sealed = await sealAskJson(askA.dek, v4Aad, {
+      question: "Updated prompt",
+    });
     const edited = await body(
       await hostRequest(
         app,
@@ -763,18 +808,18 @@ describe("ask-inbox atomic CAS and concurrent answer conflict resolution", () =>
         "PATCH",
         `/v1/ask-inbox/${askA.askId}`,
         {
-          expectedVersion: 2,
-          status: "open",
-          ciphertext: v3Sealed.ciphertext,
-          nonce: v3Sealed.nonce,
-          aad: v3Aad,
+          expectedVersion: 3,
+          ciphertext: v4Sealed.ciphertext,
+          nonce: v4Sealed.nonce,
+          aad: v4Aad,
         },
       ),
       "AskInboxItem",
     );
-    expect(edited.version).toBe(3);
+    expect(edited.version).toBe(4);
     expect(edited.status).toBe("open");
     expect(edited.snoozedUntil).toBeNull();
+    expect(isValidAskInboxItemAad(edited)).toBe(true);
 
     // Pagination with limit=1 across the 2 active asks.
     const page1 = (await body(
@@ -799,7 +844,7 @@ describe("ask-inbox atomic CAS and concurrent answer conflict resolution", () =>
     expect(page2.items[0]?.askId).not.toBe(page1.items[0]?.askId);
     expect(page2.nextCursor).toBeNull();
 
-    // Withdraw askA (v3 -> v4) and confirm default list hides terminal while ?since= returns it.
+    // Withdraw askA (v4 -> v5) and confirm default list hides terminal while ?since= returns it.
     const beforeWithdraw = new Date(Date.now() - 1000).toISOString();
     const withdrawn = await body(
       await hostRequest(
@@ -808,13 +853,13 @@ describe("ask-inbox atomic CAS and concurrent answer conflict resolution", () =>
         "PATCH",
         `/v1/ask-inbox/${askA.askId}`,
         {
-          expectedVersion: 3,
+          expectedVersion: 4,
           status: "withdrawn",
         },
       ),
       "AskInboxItem",
     );
-    expect(withdrawn.version).toBe(4);
+    expect(withdrawn.version).toBe(5);
     expect(withdrawn.status).toBe("withdrawn");
     expect(withdrawn.closeReason).toBe("user_withdrawn");
 
@@ -950,9 +995,10 @@ describe("ServerExtension.inboxAccess enforcement", () => {
     denyAnswer = true;
     const answerAad = buildAskInboxAnswerAad({
       userId: ALICE,
+      orgId: allowedOrg,
       askId: allowedOrgAsk.askId,
       originHostId: mac.key,
-      version: 1,
+      version: 2,
       answeredByDeviceId: phone.key,
     });
     const sealedAnswer = await sealAskJson(allowedOrgAsk.dek, answerAad, {
@@ -1064,7 +1110,7 @@ describe("ask-inbox live sync receipt broadcast over /v1/live", () => {
       userId: ALICE,
       askId: created.askId,
       originHostId: originHost.key,
-      version: 1,
+      version: 2,
       answeredByDeviceId: phone.key,
     });
     const sealedAnswer = await sealAskJson(created.dek, answerAad, {
@@ -1170,7 +1216,7 @@ describe("ask-inbox 3-tier ghost-host sweeper", () => {
       userId: ALICE,
       askId: answeredAsk.askId,
       originHostId: doomedHost.key,
-      version: 1,
+      version: 2,
       answeredByDeviceId: phone.key,
     });
     const ansSealed = await sealAskJson(answeredAsk.dek, ansAad, { ok: true });
@@ -1367,7 +1413,11 @@ describe("ask-inbox 3-tier ghost-host sweeper", () => {
 
     // If presence says staleHost is actively connected, Tier 2 must NOT expire it.
     const onlinePass = await sweepAskInbox(database.db, log, {
-      presence: { online: (key) => key === staleHost.key },
+      presence: {
+        online: (key) => key === staleHost.key,
+        onlineKeys: () => [staleHost.key],
+        mayBeOnline: (key) => key === staleHost.key,
+      },
     });
     expect(onlinePass.staleHostExpired).toBe(0);
     expect(onlinePass.snoozedWoken).toBe(1);
@@ -1376,7 +1426,11 @@ describe("ask-inbox 3-tier ghost-host sweeper", () => {
 
     // Now with staleHost offline, Tier 2 expires staleAsk cleanly.
     const offlinePass = await sweepAskInbox(database.db, log, {
-      presence: { online: () => false },
+      presence: {
+        online: () => false,
+        onlineKeys: () => [],
+        mayBeOnline: () => false,
+      },
     });
     expect(offlinePass.staleHostExpired).toBe(1);
     expect(offlinePass.revokedHostExpired).toBe(0);
@@ -1433,5 +1487,1105 @@ describe("ask-inbox 3-tier ghost-host sweeper", () => {
       [oldTerminalAsk.askId],
     );
     expect(orphanedKeys).toEqual([]);
+  });
+});
+
+describe("ask-inbox Tier 2 security, crypto, and SQL audit regressions", () => {
+  it("P0-1: validates canonical aad and answerAad server-side across create, upsert, edit, and answer", async () => {
+    const originHost = await registered(app, ALICE, "host");
+    const phone = await registered(app, ALICE, "client");
+    const slots: AskInboxKeySlotInput[] = [
+      {
+        recipientDeviceId: originHost.key,
+        envelopeVersion: 1,
+        wrappedDek: makeWrappedDek(1, 0x61),
+      },
+      {
+        recipientDeviceId: phone.key,
+        envelopeVersion: 1,
+        wrappedDek: makeWrappedDek(1, 0x62),
+      },
+    ];
+
+    const dek = randomBytes(32);
+    const askId = "question-aad-check";
+    const orgId = "org_aad_1";
+    const validAadV1 = buildAskInboxAad({
+      userId: ALICE,
+      orgId,
+      askId,
+      originHostId: originHost.key,
+      version: 1,
+    });
+    const sealed = await sealAskJson(dek, validAadV1, { question: "ok" });
+
+    // Arbitrary / plaintext-smuggling aad on POST create is rejected (400).
+    const smuggledAad = await hostRequest(
+      app,
+      originHost,
+      "POST",
+      "/v1/ask-inbox",
+      {
+        askId,
+        originHostId: originHost.key,
+        originAgentId: "agent-1",
+        orgId,
+        expiresAt: futureIso(60 * 60 * 1000),
+        ciphertext: sealed.ciphertext,
+        nonce: sealed.nonce,
+        aad: "plaintext-smuggled-secret-prompt",
+        keySlots: slots,
+      },
+    );
+    expect(smuggledAad.status).toBe(400);
+
+    // Wrong orgId or wrong version in aad on POST create is rejected (400).
+    const wrongOrgAad = await hostRequest(
+      app,
+      originHost,
+      "POST",
+      "/v1/ask-inbox",
+      {
+        askId,
+        originHostId: originHost.key,
+        originAgentId: "agent-1",
+        orgId,
+        expiresAt: futureIso(60 * 60 * 1000),
+        ciphertext: sealed.ciphertext,
+        nonce: sealed.nonce,
+        aad: buildAskInboxAad({
+          userId: ALICE,
+          orgId: null,
+          askId,
+          originHostId: originHost.key,
+          version: 1,
+        }),
+        keySlots: slots,
+      },
+    );
+    expect(wrongOrgAad.status).toBe(400);
+
+    // Valid canonical aad succeeds (201).
+    const okCreate = await hostRequest(
+      app,
+      originHost,
+      "POST",
+      "/v1/ask-inbox",
+      {
+        askId,
+        originHostId: originHost.key,
+        originAgentId: "agent-1",
+        orgId,
+        expiresAt: futureIso(60 * 60 * 1000),
+        ciphertext: sealed.ciphertext,
+        nonce: sealed.nonce,
+        aad: validAadV1,
+        keySlots: slots,
+      },
+    );
+    expect(okCreate.status).toBe(201);
+
+    // Wrong version in aad on PATCH edit is rejected (400); exact version 2 succeeds.
+    const badEditAad = await hostRequest(
+      app,
+      originHost,
+      "PATCH",
+      `/v1/ask-inbox/${askId}`,
+      {
+        expectedVersion: 1,
+        ciphertext: sealed.ciphertext,
+        nonce: sealed.nonce,
+        aad: validAadV1,
+      },
+    );
+    expect(badEditAad.status).toBe(400);
+
+    const validAadV2 = buildAskInboxAad({
+      userId: ALICE,
+      orgId,
+      askId,
+      originHostId: originHost.key,
+      version: 2,
+    });
+    const sealedV2 = await sealAskJson(dek, validAadV2, { question: "v2" });
+    const okEdit = await hostRequest(
+      app,
+      originHost,
+      "PATCH",
+      `/v1/ask-inbox/${askId}`,
+      {
+        expectedVersion: 1,
+        ciphertext: sealedV2.ciphertext,
+        nonce: sealedV2.nonce,
+        aad: validAadV2,
+      },
+    );
+    expect(okEdit.status).toBe(200);
+
+    // Arbitrary or wrong-version or wrong-responder answerAad is rejected (400).
+    const badAnswerAad = await deviceRequest(
+      app,
+      phone,
+      "PATCH",
+      `/v1/ask-inbox/${askId}`,
+      {
+        expectedVersion: 2,
+        status: "answered",
+        answerCiphertext: sealedV2.ciphertext,
+        answerNonce: sealedV2.nonce,
+        answerAad: "smuggled-answer-plaintext",
+      },
+    );
+    expect(badAnswerAad.status).toBe(400);
+
+    const staleVersionAnswerAad = await deviceRequest(
+      app,
+      phone,
+      "PATCH",
+      `/v1/ask-inbox/${askId}`,
+      {
+        expectedVersion: 2,
+        status: "answered",
+        answerCiphertext: sealedV2.ciphertext,
+        answerNonce: sealedV2.nonce,
+        answerAad: buildAskInboxAnswerAad({
+          userId: ALICE,
+          orgId,
+          askId,
+          originHostId: originHost.key,
+          version: 2,
+          answeredByDeviceId: phone.key,
+        }),
+      },
+    );
+    expect(staleVersionAnswerAad.status).toBe(400);
+
+    const validAnswerAad = buildAskInboxAnswerAad({
+      userId: ALICE,
+      orgId,
+      askId,
+      originHostId: originHost.key,
+      version: 3,
+      answeredByDeviceId: phone.key,
+    });
+    const sealedAns = await sealAskJson(dek, validAnswerAad, { ok: true });
+    const okAns = await deviceRequest(
+      app,
+      phone,
+      "PATCH",
+      `/v1/ask-inbox/${askId}`,
+      {
+        expectedVersion: 2,
+        status: "answered",
+        answerCiphertext: sealedAns.ciphertext,
+        answerNonce: sealedAns.nonce,
+        answerAad: validAnswerAad,
+      },
+    );
+    expect(okAns.status).toBe(200);
+  });
+
+  it("P0-2: prevents orgId mutation and org laundering on POST upsert", async () => {
+    const orgA = "org_alpha";
+    const orgB = "org_beta";
+    let revokeOrgA = false;
+    const seenOrgs: (string | null | undefined)[] = [];
+
+    const extension: ServerExtension = {
+      inboxAccess: {
+        async authorize(_db, params) {
+          seenOrgs.push(params.orgId);
+          if (revokeOrgA && params.orgId === orgA) {
+            return {
+              allowed: false,
+              status: 403,
+              code: "org_access_denied",
+              message: "Org A revoked.",
+            };
+          }
+          return { allowed: true };
+        },
+      },
+    };
+
+    const eeApp = testApp(database, undefined, { extension });
+    const host = await registered(eeApp, ALICE, "host");
+    const slots: AskInboxKeySlotInput[] = [
+      {
+        recipientDeviceId: host.key,
+        envelopeVersion: 1,
+        wrappedDek: makeWrappedDek(1, 0x63),
+      },
+    ];
+
+    const created = await createSampleAsk(eeApp, {
+      userId: ALICE,
+      originHost: host,
+      orgId: orgA,
+      keySlots: slots,
+    });
+    expect(created.response.status).toBe(201);
+
+    // Attempt to launder orgA -> null or orgA -> orgB via POST upsert is rejected (403).
+    revokeOrgA = true;
+    const launderToNull = await hostRequest(
+      eeApp,
+      host,
+      "POST",
+      "/v1/ask-inbox",
+      {
+        askId: created.askId,
+        originHostId: host.key,
+        originAgentId: "agent-chief-01",
+        expectedVersion: 1,
+        expiresAt: futureIso(60 * 60 * 1000),
+        ciphertext: created.reqBody.ciphertext,
+        nonce: created.reqBody.nonce,
+        aad: buildAskInboxAad({
+          userId: ALICE,
+          orgId: null,
+          askId: created.askId,
+          originHostId: host.key,
+          version: 2,
+        }),
+        keySlots: slots,
+      },
+    );
+    expect(launderToNull.status).toBe(403);
+
+    const launderToOrgB = await hostRequest(
+      eeApp,
+      host,
+      "POST",
+      "/v1/ask-inbox",
+      {
+        askId: created.askId,
+        originHostId: host.key,
+        originAgentId: "agent-chief-01",
+        orgId: orgB,
+        expectedVersion: 1,
+        expiresAt: futureIso(60 * 60 * 1000),
+        ciphertext: created.reqBody.ciphertext,
+        nonce: created.reqBody.nonce,
+        aad: buildAskInboxAad({
+          userId: ALICE,
+          orgId: orgB,
+          askId: created.askId,
+          originHostId: host.key,
+          version: 2,
+        }),
+        keySlots: slots,
+      },
+    );
+    expect(launderToOrgB.status).toBe(403);
+
+    // Even keeping orgA fails because inboxAccess checks current.org_id (orgA).
+    const sameOrgRevoked = await hostRequest(
+      eeApp,
+      host,
+      "POST",
+      "/v1/ask-inbox",
+      {
+        askId: created.askId,
+        originHostId: host.key,
+        originAgentId: "agent-chief-01",
+        orgId: orgA,
+        expectedVersion: 1,
+        expiresAt: futureIso(60 * 60 * 1000),
+        ciphertext: created.reqBody.ciphertext,
+        nonce: created.reqBody.nonce,
+        aad: buildAskInboxAad({
+          userId: ALICE,
+          orgId: orgA,
+          askId: created.askId,
+          originHostId: host.key,
+          version: 2,
+        }),
+        keySlots: slots,
+      },
+    );
+    expect(sameOrgRevoked.status).toBe(403);
+    expect(seenOrgs).toContain(orgA);
+
+    // DB row still has org_id = orgA at version 1.
+    const { rows } = await database.pool.query<{
+      org_id: string | null;
+      version: number;
+    }>("select org_id, version from ask_inbox where ask_id = $1", [
+      created.askId,
+    ]);
+    expect(rows[0]).toEqual({ org_id: orgA, version: 1 });
+  });
+
+  it("P0-3: enforces origin-host ownership on PATCH and prevents non-origin key slot overwrite", async () => {
+    const originHost = await registered(app, ALICE, "host");
+    const secondHost = await registered(app, ALICE, "host");
+    const phoneA = await registered(app, ALICE, "client");
+    const phoneB = await registered(app, ALICE, "client");
+
+    const origPhoneADek = makeWrappedDek(1, 0x71);
+    const created = await createSampleAsk(app, {
+      userId: ALICE,
+      originHost,
+      keySlots: [
+        {
+          recipientDeviceId: originHost.key,
+          envelopeVersion: 1,
+          wrappedDek: makeWrappedDek(1, 0x70),
+        },
+        {
+          recipientDeviceId: secondHost.key,
+          envelopeVersion: 1,
+          wrappedDek: makeWrappedDek(1, 0x72),
+        },
+        {
+          recipientDeviceId: phoneA.key,
+          envelopeVersion: 1,
+          wrappedDek: origPhoneADek,
+        },
+      ],
+    });
+    expect(created.response.status).toBe(201);
+
+    // Non-origin device/host CANNOT withdraw, expire, edit expiry, or replace keySlots via PATCH.
+    for (const payload of [
+      { expectedVersion: 1, status: "withdrawn" },
+      { expectedVersion: 1, status: "expired" },
+      { expectedVersion: 1, expiresAt: futureIso(48 * 60 * 60 * 1000) },
+      {
+        expectedVersion: 1,
+        keySlots: [
+          {
+            recipientDeviceId: phoneB.key,
+            envelopeVersion: 1,
+            wrappedDek: makeWrappedDek(1, 0x73),
+          },
+        ],
+      },
+    ]) {
+      const rPhone = await deviceRequest(
+        app,
+        phoneA,
+        "PATCH",
+        `/v1/ask-inbox/${created.askId}`,
+        payload,
+      );
+      expect(rPhone.status).toBe(403);
+      const rSecond = await hostRequest(
+        app,
+        secondHost,
+        "PATCH",
+        `/v1/ask-inbox/${created.askId}`,
+        payload,
+      );
+      expect(rSecond.status).toBe(403);
+    }
+
+    // In POST /:id/keys, non-origin slot holder (secondHost) CAN insert missing slot for phoneB...
+    const newPhoneBDek = makeWrappedDek(1, 0x74);
+    const addMissing = await hostRequest(
+      app,
+      secondHost,
+      "POST",
+      `/v1/ask-inbox/${created.askId}/keys`,
+      {
+        keySlots: [
+          {
+            recipientDeviceId: phoneB.key,
+            envelopeVersion: 1,
+            wrappedDek: newPhoneBDek,
+          },
+        ],
+      },
+    );
+    expect(addMissing.status).toBe(200);
+
+    // ...but CANNOT overwrite phoneA's existing slot (403), and phoneA's slot remains unchanged!
+    const overwriteAttempt = await hostRequest(
+      app,
+      secondHost,
+      "POST",
+      `/v1/ask-inbox/${created.askId}/keys`,
+      {
+        keySlots: [
+          {
+            recipientDeviceId: phoneA.key,
+            envelopeVersion: 1,
+            wrappedDek: makeWrappedDek(1, 0x7f),
+          },
+        ],
+      },
+    );
+    expect(overwriteAttempt.status).toBe(403);
+
+    const phoneASlot = await body(
+      await deviceRequest(app, phoneA, "GET", `/v1/ask-inbox/${created.askId}`),
+      "AskInboxItem",
+    );
+    expect(phoneASlot.keySlots[0]?.wrappedDek).toBe(origPhoneADek);
+  });
+
+  it("P0-4: restricts session callers from create, key wrapping, edits, spoofing answeredByDeviceId, and allSlots dumps", async () => {
+    const originHost = await registered(app, ALICE, "host");
+    const phone = await registered(app, ALICE, "client");
+    const aliceSession = await sessionToken(ALICE);
+
+    const created = await createSampleAsk(app, {
+      userId: ALICE,
+      originHost,
+      keySlots: [
+        {
+          recipientDeviceId: originHost.key,
+          envelopeVersion: 1,
+          wrappedDek: makeWrappedDek(1, 0x81),
+        },
+        {
+          recipientDeviceId: phone.key,
+          envelopeVersion: 1,
+          wrappedDek: makeWrappedDek(1, 0x82),
+        },
+      ],
+    });
+    expect(created.response.status).toBe(201);
+
+    // Session CANNOT POST /v1/ask-inbox (forging originHostId).
+    const sessionCreate = await caller(app)("/v1/ask-inbox", aliceSession, {
+      method: "POST",
+      json: {
+        ...created.reqBody,
+        askId: "question-forged-session",
+        aad: buildAskInboxAad({
+          userId: ALICE,
+          askId: "question-forged-session",
+          originHostId: originHost.key,
+          version: 1,
+        }),
+      },
+    });
+    expect(sessionCreate.status).toBe(403);
+
+    // Session CANNOT POST /:id/keys.
+    const sessionKeys = await caller(app)(
+      `/v1/ask-inbox/${created.askId}/keys`,
+      aliceSession,
+      {
+        method: "POST",
+        json: {
+          keySlots: [
+            {
+              recipientDeviceId: phone.key,
+              envelopeVersion: 1,
+              wrappedDek: makeWrappedDek(1, 0x83),
+            },
+          ],
+        },
+      },
+    );
+    expect(sessionKeys.status).toBe(403);
+
+    // Session GET without deviceId returns keySlots: [] (never allSlots).
+    const sessionNoDevice = await body(
+      await caller(app)(`/v1/ask-inbox/${created.askId}`, aliceSession),
+      "AskInboxItem",
+    );
+    expect(sessionNoDevice.keySlots).toEqual([]);
+
+    // Session GET with ?deviceId=originHost.key returns ONLY originHost's single slot (never allSlots).
+    const sessionOriginDevice = await body(
+      await caller(app)(
+        `/v1/ask-inbox/${created.askId}?deviceId=${originHost.key}`,
+        aliceSession,
+      ),
+      "AskInboxItem",
+    );
+    expect(sessionOriginDevice.keySlots).toHaveLength(1);
+    expect(sessionOriginDevice.keySlots[0]?.recipientDeviceId).toBe(
+      originHost.key,
+    );
+
+    // Session CANNOT withdraw or edit ciphertext (403).
+    const sessionWithdraw = await caller(app)(
+      `/v1/ask-inbox/${created.askId}`,
+      aliceSession,
+      {
+        method: "PATCH",
+        json: { expectedVersion: 1, status: "withdrawn" },
+      },
+    );
+    expect(sessionWithdraw.status).toBe(403);
+
+    // Session CAN snooze and unsnooze.
+    const sessionSnooze = await caller(app)(
+      `/v1/ask-inbox/${created.askId}`,
+      aliceSession,
+      {
+        method: "PATCH",
+        json: {
+          expectedVersion: 1,
+          status: "snoozed",
+          snoozedUntil: futureIso(10 * 60 * 1000),
+        },
+      },
+    );
+    expect(sessionSnooze.status).toBe(200);
+
+    const sessionUnsnooze = await caller(app)(
+      `/v1/ask-inbox/${created.askId}`,
+      aliceSession,
+      {
+        method: "PATCH",
+        json: { expectedVersion: 2, status: "open" },
+      },
+    );
+    expect(sessionUnsnooze.status).toBe(200);
+
+    // Session CANNOT spoof answeredByDeviceId on answer (403).
+    const spoofAad = buildAskInboxAnswerAad({
+      userId: ALICE,
+      askId: created.askId,
+      originHostId: originHost.key,
+      version: 4,
+      answeredByDeviceId: phone.key,
+    });
+    const spoofSealed = await sealAskJson(created.dek, spoofAad, { ok: 1 });
+    const sessionSpoof = await caller(app)(
+      `/v1/ask-inbox/${created.askId}`,
+      aliceSession,
+      {
+        method: "PATCH",
+        json: {
+          expectedVersion: 3,
+          status: "answered",
+          answeredByDeviceId: phone.key,
+          answerCiphertext: spoofSealed.ciphertext,
+          answerNonce: spoofSealed.nonce,
+          answerAad: spoofAad,
+        },
+      },
+    );
+    expect(sessionSpoof.status).toBe(403);
+
+    // Session CAN answer with answeredByDeviceId omitted ("session" in answerAad).
+    const sessionAnsAad = buildAskInboxAnswerAad({
+      userId: ALICE,
+      askId: created.askId,
+      originHostId: originHost.key,
+      version: 4,
+      answeredByDeviceId: "session",
+    });
+    const sessionAnsSealed = await sealAskJson(created.dek, sessionAnsAad, {
+      choice: "Web OK",
+    });
+    const sessionAns = await caller(app)(
+      `/v1/ask-inbox/${created.askId}`,
+      aliceSession,
+      {
+        method: "PATCH",
+        json: {
+          expectedVersion: 3,
+          status: "answered",
+          answerCiphertext: sessionAnsSealed.ciphertext,
+          answerNonce: sessionAnsSealed.nonce,
+          answerAad: sessionAnsAad,
+        },
+      },
+    );
+    expect(sessionAns.status).toBe(200);
+    const ansItem = await body(sessionAns, "AskInboxItem");
+    expect(ansItem.answeredByDeviceId).toBeNull();
+    expect(ansItem.version).toBe(4);
+  });
+
+  it("P0-5: duplicate POST create returns 409 Conflict (same host) or 403 (other host) without Postgres 25P02", async () => {
+    const hostA = await registered(app, ALICE, "host");
+    const hostB = await registered(app, ALICE, "host");
+    const slots: AskInboxKeySlotInput[] = [
+      {
+        recipientDeviceId: hostA.key,
+        envelopeVersion: 1,
+        wrappedDek: makeWrappedDek(1, 0x91),
+      },
+    ];
+
+    const first = await createSampleAsk(app, {
+      userId: ALICE,
+      originHost: hostA,
+      askId: "question-dup-create",
+      keySlots: slots,
+    });
+    expect(first.response.status).toBe(201);
+
+    // Same host re-sending POST without expectedVersion gets clean 409 Conflict (not 500 25P02).
+    const dupSameHost = await hostRequest(
+      app,
+      hostA,
+      "POST",
+      "/v1/ask-inbox",
+      first.reqBody,
+    );
+    expect(dupSameHost.status).toBe(409);
+    const conflict = await body(dupSameHost, "AskInboxConflictError");
+    expect(conflict.conflict.askId).toBe("question-dup-create");
+    expect(conflict.conflict.expectedVersion).toBe(0);
+    expect(conflict.conflict.currentVersion).toBe(1);
+
+    // Different host trying to create the same askId gets 403 Forbidden.
+    const dupOtherHost = await createSampleAsk(app, {
+      userId: ALICE,
+      originHost: hostB,
+      askId: "question-dup-create",
+      keySlots: [
+        {
+          recipientDeviceId: hostB.key,
+          envelopeVersion: 1,
+          wrappedDek: makeWrappedDek(1, 0x92),
+        },
+      ],
+    });
+    expect(dupOtherHost.response.status).toBe(403);
+  });
+
+  it("P1-1: rejects non-exact wrappedDek envelope sizes and non-canonical base64url", async () => {
+    const host = await registered(app, ALICE, "host");
+
+    const v1TooLong = randomBytes(93).toString("base64url");
+    const resTooLong = await createSampleAsk(app, {
+      userId: ALICE,
+      originHost: host,
+      keySlots: [
+        {
+          recipientDeviceId: host.key,
+          envelopeVersion: 1,
+          wrappedDek: v1TooLong,
+        },
+      ],
+    });
+    expect(resTooLong.response.status).toBe(400);
+
+    const v1Valid = new Uint8Array(92);
+    const v1NonCanonical = `${Buffer.from(v1Valid).toString("base64url").slice(0, -1)}B`;
+    const resNonCanonical = await createSampleAsk(app, {
+      userId: ALICE,
+      originHost: host,
+      keySlots: [
+        {
+          recipientDeviceId: host.key,
+          envelopeVersion: 1,
+          wrappedDek: v1NonCanonical,
+        },
+      ],
+    });
+    expect(resNonCanonical.response.status).toBe(400);
+  });
+
+  it("P1-2 & P1-3: authorizes unsnooze/edit/add_keys distinctly and keys list cache by (orgId, originHostId) including null org", async () => {
+    const actionsSeen: {
+      action: AskInboxAction;
+      orgId: string | null | undefined;
+      originHostId: string | undefined;
+    }[] = [];
+    let blockedHostKey = "";
+
+    const extension: ServerExtension = {
+      inboxAccess: {
+        async authorize(_db, params) {
+          actionsSeen.push({
+            action: params.action,
+            orgId: params.orgId,
+            originHostId: params.originHostId,
+          });
+          if (
+            params.action === "read" &&
+            params.originHostId === blockedHostKey
+          ) {
+            return {
+              allowed: false,
+              status: 403,
+              code: "forbidden",
+              message: "Host access denied.",
+            };
+          }
+          return { allowed: true };
+        },
+      },
+    };
+
+    const eeApp = testApp(database, undefined, { extension });
+    const hostA = await registered(eeApp, ALICE, "host");
+    const hostB = await registered(eeApp, ALICE, "host");
+    const phone = await registered(eeApp, ALICE, "client");
+    blockedHostKey = hostB.key;
+
+    const askA = await createSampleAsk(eeApp, {
+      userId: ALICE,
+      originHost: hostA,
+      status: "snoozed",
+      snoozedUntil: futureIso(60 * 60 * 1000),
+      keySlots: [
+        {
+          recipientDeviceId: hostA.key,
+          envelopeVersion: 1,
+          wrappedDek: makeWrappedDek(1, 0xa1),
+        },
+        {
+          recipientDeviceId: phone.key,
+          envelopeVersion: 1,
+          wrappedDek: makeWrappedDek(1, 0xa2),
+        },
+      ],
+    });
+    const askB = await createSampleAsk(eeApp, {
+      userId: ALICE,
+      originHost: hostB,
+      keySlots: [
+        {
+          recipientDeviceId: hostB.key,
+          envelopeVersion: 1,
+          wrappedDek: makeWrappedDek(1, 0xa3),
+        },
+        {
+          recipientDeviceId: phone.key,
+          envelopeVersion: 1,
+          wrappedDek: makeWrappedDek(1, 0xa4),
+        },
+      ],
+    });
+    expect(askA.response.status).toBe(201);
+    expect(askB.response.status).toBe(201);
+
+    // P1-3: personal asks (orgId === null) from hostA vs hostB must be evaluated separately.
+    const listed = await body(
+      await deviceRequest(eeApp, phone, "GET", "/v1/ask-inbox"),
+      "AskInboxListResponse",
+    );
+    expect(listed.items.map((i) => i.askId)).toEqual([askA.askId]);
+
+    // P1-2: unsnooze must pass action === "unsnooze" to inboxAccess.
+    actionsSeen.length = 0;
+    const unsnoozeRes = await deviceRequest(
+      eeApp,
+      phone,
+      "PATCH",
+      `/v1/ask-inbox/${askA.askId}`,
+      { expectedVersion: 1, status: "open" },
+    );
+    expect(unsnoozeRes.status).toBe(200);
+    expect(actionsSeen.map((a) => a.action)).toEqual(["unsnooze"]);
+
+    // P1-2: combined expiresAt + keySlots edit authorizes BOTH "edit" and "add_keys".
+    actionsSeen.length = 0;
+    const combinedEdit = await hostRequest(
+      eeApp,
+      hostA,
+      "PATCH",
+      `/v1/ask-inbox/${askA.askId}`,
+      {
+        expectedVersion: 2,
+        expiresAt: futureIso(48 * 60 * 60 * 1000),
+        keySlots: [
+          {
+            recipientDeviceId: phone.key,
+            envelopeVersion: 1,
+            wrappedDek: makeWrappedDek(1, 0xa5),
+          },
+        ],
+      },
+    );
+    expect(combinedEdit.status).toBe(200);
+    expect(actionsSeen.map((a) => a.action)).toEqual(["edit", "add_keys"]);
+  });
+
+  it("P1-4 & P1-5: sweeper avoids online-host batch starvation, respects Presence.mayBeOnline, and wakes/expires atomically", async () => {
+    expect(LAST_SEEN_HEARTBEAT_MS).toBe(15 * 60_000);
+
+    const onlineHost = await registered(app, ALICE, "host");
+    const offlineHost = await registered(app, ALICE, "host");
+
+    const onlineAsk = await createSampleAsk(app, {
+      userId: ALICE,
+      originHost: onlineHost,
+      askId: "question-aaa-online",
+      keySlots: [
+        {
+          recipientDeviceId: onlineHost.key,
+          envelopeVersion: 1,
+          wrappedDek: makeWrappedDek(1, 0xb1),
+        },
+      ],
+    });
+    const offlineAsk = await createSampleAsk(app, {
+      userId: ALICE,
+      originHost: offlineHost,
+      askId: "question-zzz-offline",
+      keySlots: [
+        {
+          recipientDeviceId: offlineHost.key,
+          envelopeVersion: 1,
+          wrappedDek: makeWrappedDek(1, 0xb2),
+        },
+      ],
+    });
+    // Also create a snoozed ask whose expires_at ALSO elapsed (hard TTL must win over snooze wake).
+    const snoozedAndExpired = await createSampleAsk(app, {
+      userId: ALICE,
+      originHost: onlineHost,
+      askId: "question-snoozed-and-ttl",
+      status: "snoozed",
+      snoozedUntil: futureIso(5 * 60 * 1000),
+      expiresAt: futureIso(10 * 60 * 1000),
+      keySlots: [
+        {
+          recipientDeviceId: onlineHost.key,
+          envelopeVersion: 1,
+          wrappedDek: makeWrappedDek(1, 0xb3),
+        },
+      ],
+    });
+    expect(onlineAsk.response.status).toBe(201);
+    expect(offlineAsk.response.status).toBe(201);
+    expect(snoozedAndExpired.response.status).toBe(201);
+
+    // Make onlineHost look older than offlineHost so without SQL exclusion batchLimit=1 would starve offlineHost.
+    await database.pool.query(
+      "update devices set last_seen_at = now() - interval '48 hours' where key = $1",
+      [onlineHost.key],
+    );
+    await database.pool.query(
+      "update devices set last_seen_at = now() - interval '26 hours' where key = $1",
+      [offlineHost.key],
+    );
+    await database.pool.query(
+      "update ask_inbox set snoozed_until = now() - interval '2 minutes', expires_at = now() - interval '1 minute' where ask_id = $1",
+      [snoozedAndExpired.askId],
+    );
+
+    // Real Presence instance during startup reconnect window protects BOTH hosts.
+    const freshPresence = new Presence({ reconnectMs: 60_000, seenMs: 60_000 });
+    const now = new Date();
+    freshPresence.attach(
+      {
+        online: (k) => k === onlineHost.key,
+        onlineKeys: () => [onlineHost.key],
+      },
+      now.getTime(),
+    );
+    const startupSweep = await sweepAskInbox(database.db, log, {
+      now,
+      batchLimit: 1,
+      presence: freshPresence,
+    });
+    expect(startupSweep.staleHostExpired).toBe(0);
+    // Snoozed + expired ask was NOT woken; Tier 3a hard TTL expired it cleanly.
+    expect(startupSweep.snoozedWoken).toBe(0);
+    expect(startupSweep.ttlExpired).toBe(1);
+
+    // After reconnect window passes, batchLimit=1 excludes onlineHost in SQL and immediately expires offlineHost.
+    const steadyPresence = new Presence({ reconnectMs: 0, seenMs: 60_000 });
+    steadyPresence.attach(
+      {
+        online: (k) => k === onlineHost.key,
+        onlineKeys: () => [onlineHost.key],
+      },
+      now.getTime() - 10_000,
+    );
+    const steadySweep = await sweepAskInbox(database.db, log, {
+      now,
+      batchLimit: 1,
+      presence: steadyPresence,
+    });
+    expect(steadySweep.staleHostExpired).toBe(1);
+
+    const onlineAfter = await body(
+      await hostRequest(
+        app,
+        onlineHost,
+        "GET",
+        `/v1/ask-inbox/${onlineAsk.askId}`,
+      ),
+      "AskInboxItem",
+    );
+    const offlineAfter = await body(
+      await hostRequest(
+        app,
+        offlineHost,
+        "GET",
+        `/v1/ask-inbox/${offlineAsk.askId}`,
+      ),
+      "AskInboxItem",
+    );
+    expect(onlineAfter.status).toBe("open");
+    expect(offlineAfter.status).toBe("expired");
+    expect(offlineAfter.closeReason).toBe("host_stale");
+  });
+
+  it("P1-6 & P2-2: handles just-elapsed expiresAt cleanly (409 on active, 200 on withdraw) and enforces bounds/closeReason invariants", async () => {
+    const originHost = await registered(app, ALICE, "host");
+    const phone = await registered(app, ALICE, "client");
+    const slots: AskInboxKeySlotInput[] = [
+      {
+        recipientDeviceId: originHost.key,
+        envelopeVersion: 1,
+        wrappedDek: makeWrappedDek(1, 0xc1),
+      },
+      {
+        recipientDeviceId: phone.key,
+        envelopeVersion: 1,
+        wrappedDek: makeWrappedDek(1, 0xc2),
+      },
+    ];
+
+    const askActive = await createSampleAsk(app, {
+      userId: ALICE,
+      originHost,
+      askId: "question-just-elapsed-active",
+      keySlots: slots,
+    });
+    const askWithdraw = await createSampleAsk(app, {
+      userId: ALICE,
+      originHost,
+      askId: "question-just-elapsed-withdraw",
+      keySlots: slots,
+    });
+    expect(askActive.response.status).toBe(201);
+    expect(askWithdraw.response.status).toBe(201);
+
+    // P2-2: empty no-op PATCH is rejected (400).
+    const noopPatch = await hostRequest(
+      app,
+      originHost,
+      "PATCH",
+      `/v1/ask-inbox/${askActive.askId}`,
+      { expectedVersion: 1 },
+    );
+    expect(noopPatch.status).toBe(400);
+
+    // P2-2: closeReason on non-terminal or mismatched terminal status is rejected (400).
+    const badSnoozeReason = await deviceRequest(
+      app,
+      phone,
+      "PATCH",
+      `/v1/ask-inbox/${askActive.askId}`,
+      {
+        expectedVersion: 1,
+        status: "snoozed",
+        snoozedUntil: futureIso(5 * 60 * 1000),
+        closeReason: "user_withdrawn",
+      },
+    );
+    expect(badSnoozeReason.status).toBe(400);
+
+    const badWithdrawReason = await hostRequest(
+      app,
+      originHost,
+      "PATCH",
+      `/v1/ask-inbox/${askActive.askId}`,
+      {
+        expectedVersion: 1,
+        status: "withdrawn",
+        closeReason: "user_answered",
+      },
+    );
+    expect(badWithdrawReason.status).toBe(400);
+
+    // P2-2: query parameter maxLength bounds rejected with 400.
+    const longCursor = await hostRequest(
+      app,
+      originHost,
+      "GET",
+      `/v1/ask-inbox?cursor=${"a".repeat(513)}`,
+    );
+    expect(longCursor.status).toBe(400);
+    const longStatus = await hostRequest(
+      app,
+      originHost,
+      "GET",
+      `/v1/ask-inbox?status=${"a".repeat(65)}`,
+    );
+    expect(longStatus.status).toBe(400);
+    const longOrg = await hostRequest(
+      app,
+      originHost,
+      "GET",
+      `/v1/ask-inbox?orgId=${"a".repeat(129)}`,
+    );
+    expect(longOrg.status).toBe(400);
+
+    // P1-6: backdate both asks' expires_at by 5 seconds before sweeper runs.
+    await database.pool.query(
+      "update ask_inbox set expires_at = now() - interval '5 seconds' where ask_id in ($1, $2)",
+      [askActive.askId, askWithdraw.askId],
+    );
+
+    // Answering an elapsed ask returns 409 Conflict (with expired state), NOT 400.
+    const ansAad = buildAskInboxAnswerAad({
+      userId: ALICE,
+      askId: askActive.askId,
+      originHostId: originHost.key,
+      version: 2,
+      answeredByDeviceId: phone.key,
+    });
+    const ansSealed = await sealAskJson(askActive.dek, ansAad, { ok: true });
+    const elapsedAns = await deviceRequest(
+      app,
+      phone,
+      "PATCH",
+      `/v1/ask-inbox/${askActive.askId}`,
+      {
+        expectedVersion: 1,
+        status: "answered",
+        answerCiphertext: ansSealed.ciphertext,
+        answerNonce: ansSealed.nonce,
+        answerAad: ansAad,
+      },
+    );
+    expect(elapsedAns.status).toBe(409);
+    const elapsedConflict = await body(elapsedAns, "AskInboxConflictError");
+    expect(elapsedConflict.conflict.currentStatus).toBe("expired");
+    expect(elapsedConflict.conflict.closeReason).toBe("ttl_expired");
+    expect(elapsedConflict.conflict.currentVersion).toBe(2);
+
+    // Origin host withdrawing a just-elapsed ask succeeds cleanly (200).
+    const elapsedWithdraw = await hostRequest(
+      app,
+      originHost,
+      "PATCH",
+      `/v1/ask-inbox/${askWithdraw.askId}`,
+      { expectedVersion: 1, status: "withdrawn" },
+    );
+    expect(elapsedWithdraw.status).toBe(200);
+    const withdrawnItem = await body(elapsedWithdraw, "AskInboxItem");
+    expect(withdrawnItem.status).toBe("withdrawn");
+    expect(withdrawnItem.closeReason).toBe("user_withdrawn");
+
+    // P2-2: adding a 129th key slot to an ask is rejected (400).
+    const extraDevices: string[] = [];
+    for (let i = 0; i < 127; i += 1) {
+      extraDevices.push(randomBytes(32).toString("hex"));
+    }
+    for (let i = 0; i < 126; i += 1) {
+      const devKey = extraDevices[i] ?? "";
+      await database.pool.query(
+        "insert into ask_inbox_keys (user_id, ask_id, recipient_device_id, recipient_role, envelope_version, wrapped_dek) values ($1, $2, $3, 'client', 1, $4)",
+        [ALICE, askWithdraw.askId, devKey, makeWrappedDek(1, 0xc3)],
+      );
+    }
+    // Register the 129th device on Alice's account and try to add its slot.
+    const extraPhone = await registered(app, ALICE, "client");
+    const overflowSlots = await hostRequest(
+      app,
+      originHost,
+      "POST",
+      `/v1/ask-inbox/${askWithdraw.askId}/keys`,
+      {
+        keySlots: [
+          {
+            recipientDeviceId: extraPhone.key,
+            envelopeVersion: 1,
+            wrappedDek: makeWrappedDek(1, 0xc4),
+          },
+        ],
+      },
+    );
+    expect(overflowSlots.status).toBe(400);
   });
 });

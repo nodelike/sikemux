@@ -3,5 +3,5 @@
   "status": "answered",
   "answerCiphertext": "QW5zd2VyQ2lwaGVydGV4dFBheWxvYWRGb3JUZXN0",
   "answerNonce": "MTIzNDU2Nzg5MDEy",
-  "answerAad": "sikemux-ask-answer-v1|user_2abc123|question-0194b8c0-7a12-7000-8000-000000000001|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|1|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  "answerAad": "sikemux-ask-answer-v1|user_2abc123||question-0194b8c0-7a12-7000-8000-000000000001|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb|2|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 }

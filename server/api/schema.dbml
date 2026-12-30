@@ -1520,7 +1520,7 @@ Table ask_inbox {
   ask_id text [not null, note: 'ask_id ~ \'^[A-Za-z0-9_.:-]{1,128}$\'']
   origin_host_id text [not null, note: 'origin_host_id ~ \'^[0-9a-f]{64}$\'']
   origin_agent_id text [not null, note: '(char_length(origin_agent_id) >= 1) AND (char_length(origin_agent_id) <= 128)']
-  org_id text [note: '(org_id IS NULL) OR ((char_length(org_id) >= 1) AND (char_length(org_id) <= 128))']
+  org_id text [note: '(org_id IS NULL) OR (org_id ~ \'^[A-Za-z0-9_.:-]{1,128}$\')']
   version integer [not null, default: 1, note: 'version >= 1']
   status text [not null, default: 'open', note: 'status = ANY (ARRAY[\'open\', \'answered\', \'withdrawn\', \'snoozed\', \'expired\'])']
   close_reason text [note: '(close_reason IS NULL) OR (close_reason = ANY (ARRAY[\'user_answered\', \'user_withdrawn\', \'host_revoked\', \'host_stale\', \'ttl_expired\']))']
@@ -1543,8 +1543,8 @@ Table ask_inbox {
     (origin_host_id, status) [name: 'ask_inbox_origin_host_status_idx']
     snoozed_until [name: 'ask_inbox_snoozed_until_idx', note: 'where ((status = \'snoozed\') AND (snoozed_until IS NOT NULL))']
     updated_at [name: 'ask_inbox_terminal_retention_idx', note: 'where (status = ANY (ARRAY[\'answered\', \'withdrawn\', \'expired\']))']
-    (user_id, status, updated_at, ask_id) [name: 'ask_inbox_user_status_updated_idx', note: 'updated_at desc']
-    (user_id, updated_at, ask_id) [name: 'ask_inbox_user_updated_idx', note: 'updated_at desc']
+    (user_id, status, updated_at, ask_id) [name: 'ask_inbox_user_status_updated_idx', note: 'updated_at desc; ask_id desc']
+    (user_id, updated_at, ask_id) [name: 'ask_inbox_user_updated_idx', note: 'updated_at desc; ask_id desc']
   }
 
   Note: '((answer_ciphertext IS NULL) AND (answer_nonce IS NULL) AND (answer_aad IS NULL)) OR ((answer_ciphertext IS NOT NULL) AND (answer_nonce IS NOT NULL) AND (answer_aad IS NOT NULL))'
@@ -1556,7 +1556,7 @@ Table ask_inbox_keys {
   recipient_device_id text [not null, note: 'recipient_device_id ~ \'^[0-9a-f]{64}$\'']
   recipient_role text [not null, note: 'recipient_role = ANY (ARRAY[\'host\', \'client\'])']
   envelope_version smallint [not null, default: 1, note: 'envelope_version = ANY (ARRAY[1, 2, 3])']
-  wrapped_dek text [not null, note: '((char_length(wrapped_dek) >= 40) AND (char_length(wrapped_dek) <= 8192)) AND (wrapped_dek ~ \'^[A-Za-z0-9_-]+$\')']
+  wrapped_dek text [not null, note: '((char_length(wrapped_dek) >= 123) AND (char_length(wrapped_dek) <= 1618)) AND (wrapped_dek ~ \'^[A-Za-z0-9_-]+$\')']
   created_at timestamptz [not null, default: `now()`]
   updated_at timestamptz [not null, default: `now()`]
 

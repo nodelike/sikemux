@@ -233,7 +233,7 @@ export interface AskInboxCreateRequest {
   askId: AskInboxId;
   originHostId: DeviceKey;
   originAgentId: string;
-  orgId?: string;
+  orgId?: AskInboxOrgId;
   /** When updating an existing ask via upsert, the expected current version for CAS. */
   expectedVersion?: number;
   status?: AskInboxStatus;
@@ -300,7 +300,7 @@ export interface AskInboxKeySlotInput {
   recipientDeviceId: DeviceKey;
   /** sikemux-crypto wrap envelope version: 1 or 2 for X25519, 3 for hybrid X25519 + ML-KEM-768. */
   envelopeVersion: number;
-  /** Unpadded base64url wrapped DEK envelope sealed for recipientDeviceId. */
+  /** Unpadded base64url wrapped DEK envelope sealed for recipientDeviceId (exact decoded size: 92 B v1, 124 B v2, or 1213 B v3). */
   wrappedDek: string;
 }
 
