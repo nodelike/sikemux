@@ -682,6 +682,11 @@ fn slug_key(raw: &str) -> String {
         .collect()
 }
 
+fn is_synthetic_project_identity(identity: &str) -> bool {
+    sikemux_view::workspace::is_org_project_identity(identity)
+        || sikemux_view::workspace::is_workspace_identity(identity)
+}
+
 /// Collects already-known `path -> normalized identities` strictly from in-memory workspace
 /// projects and cached share identities. Performs ZERO disk walks and ZERO git subprocesses.
 pub(crate) fn collect_in_memory_identities(core: &Core) -> HashMap<PathBuf, Vec<String>> {
@@ -700,7 +705,7 @@ pub(crate) fn collect_in_memory_identities(core: &Core) -> HashMap<PathBuf, Vec<
     for project in core.workspaces().projects() {
         if !core.workspaces().is_managed_project(&project.path) {
             if let Some(id) = project.identity.as_deref() {
-                if !sikemux_view::workspace::is_org_project_identity(id) {
+                if !is_synthetic_project_identity(id) {
                     push(project.path.clone(), id.to_owned());
                 }
             }
@@ -843,7 +848,7 @@ fn build_identity_to_path(
     for project in projects {
         if !is_managed(&project.path) {
             if let Some(id) = project.identity.as_deref() {
-                if !sikemux_view::workspace::is_org_project_identity(id) {
+                if !is_synthetic_project_identity(id) {
                     lookup
                         .entry(id.to_ascii_lowercase())
                         .or_insert_with(|| project.path.clone());
@@ -1152,7 +1157,7 @@ fn project_identities_in_memory(
     let mut set = HashSet::new();
     if !is_managed(&project.path) {
         if let Some(id) = project.identity.as_deref() {
-            if !sikemux_view::workspace::is_org_project_identity(id) {
+            if !is_synthetic_project_identity(id) {
                 set.insert(id.to_ascii_lowercase());
             }
         }
@@ -1851,7 +1856,7 @@ pub(crate) fn reconcile_org_catalog_with_hints(
                     existing
                         .identity
                         .as_deref()
-                        .filter(|id| !sikemux_view::workspace::is_org_project_identity(id))
+                        .filter(|id| !is_synthetic_project_identity(id))
                         .map(str::to_owned)
                         .or_else(|| {
                             known_identities
@@ -2030,7 +2035,7 @@ pub(crate) fn reconcile_org_catalog_with_hints(
                         existing
                             .identity
                             .as_deref()
-                            .filter(|id| !sikemux_view::workspace::is_org_project_identity(id))
+                            .filter(|id| !is_synthetic_project_identity(id))
                             .map(str::to_owned)
                             .or_else(|| {
                                 known_identities
@@ -2762,7 +2767,7 @@ pub(crate) fn connect_local_project_with_context(
             target
                 .identity
                 .as_deref()
-                .filter(|id| !sikemux_view::workspace::is_org_project_identity(id))
+                .filter(|id| !is_synthetic_project_identity(id))
                 .map(str::to_owned)
                 .or_else(|| {
                     known_identities

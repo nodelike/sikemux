@@ -35,7 +35,10 @@ pub(crate) fn local_repos_for(core: &Core) -> Vec<(String, PathBuf)> {
     let mut out: Vec<(String, PathBuf)> = Vec::new();
     let mut push = |identity: &str, path: PathBuf| {
         let norm = normalize_identity(identity);
-        if norm.is_empty() {
+        if norm.is_empty()
+            || sikemux_view::workspace::is_workspace_identity(&norm)
+            || sikemux_view::workspace::is_org_project_identity(&norm)
+        {
             return;
         }
         if !out
@@ -54,9 +57,7 @@ pub(crate) fn local_repos_for(core: &Core) -> Vec<(String, PathBuf)> {
 
     for project in core.workspaces().projects() {
         if let Some(id) = project.identity.as_deref() {
-            if !sikemux_view::workspace::is_org_project_identity(id) {
-                push(id, project.path.clone());
-            }
+            push(id, project.path.clone());
         }
         for repo in &project.repos {
             let Some(path) = repo.path.as_ref() else {

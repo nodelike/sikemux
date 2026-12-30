@@ -1736,6 +1736,69 @@ async fn phase3_repo_path_rebasing_resolution_and_missing_repo_failover() {
 }
 
 #[tokio::test]
+async fn workspace_identity_is_never_encoded_as_repo_path_before_git_discovery() {
+    use repo_path::{
+        encode_for_core, local_repo_capabilities, resolve_for_core, RepoPathResolution,
+    };
+
+    use crate::git::remote::ProjectIdentities;
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use crate::server::ServerCore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let project_dir = dir.path().join("widget");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    // Create a minimal .git marker so `add_project` treats it as a classic 1-repo project
+    // whose identity starts as a placeholder `ws:<uuid>` until `git.follow_projects` runs.
+    std::fs::create_dir_all(project_dir.join(".git")).unwrap();
+
+    let project = add_project(&core, AddProjectParams::at(project_dir))
+        .await
+        .unwrap();
+    assert!(
+        project
+            .identity
+            .as_deref()
+            .is_some_and(sikemux_view::workspace::is_workspace_identity),
+        "new project starts with a placeholder ws: identity"
+    );
+    let folder = project.path.to_string_lossy().into_owned();
+
+    // Before git discovery completes, placeholder `ws:<uuid>` must never be encoded as `repo:ws:...`
+    // or advertised as a repo capability.
+    assert!(
+        local_repo_capabilities(&core).is_empty(),
+        "placeholder ws: identity must not be advertised as a repo capability"
+    );
+    let encoded_before = encode_for_core(&core, &folder);
+    assert_eq!(encoded_before, folder);
+
+    // Once `git.follow_projects` replaces `ws:<uuid>` with the discovered git identity, the
+    // trigger directory saved earlier must still resolve instead of turning into `MissingRepo`.
+    let root_sha = "0123456789abcdef0123456789abcdef01234567".to_owned();
+    crate::server::git::set_identities(
+        &core,
+        vec![(
+            project.path.clone(),
+            Some(ProjectIdentities::Single(root_sha.clone())),
+        )],
+    );
+    assert_eq!(
+        resolve_for_core(&core, &encoded_before),
+        RepoPathResolution::LocalPath(project.path.clone())
+    );
+
+    // After git discovery, encoding rebases to `repo:<git-identity>` and resolves cleanly.
+    let encoded_after = encode_for_core(&core, &folder);
+    assert_eq!(encoded_after, format!("repo:{root_sha}"));
+    assert_eq!(
+        resolve_for_core(&core, &encoded_after),
+        RepoPathResolution::Resolved(project.path)
+    );
+}
+
+#[tokio::test]
 async fn cloud_triggers_enforce_revocation_epochs_and_inactive_org_projects() {
     use cloud::{
         enforce_org_catalog_revocation_epochs, handle_trigger_delivery, register_scope_trigger_key,
