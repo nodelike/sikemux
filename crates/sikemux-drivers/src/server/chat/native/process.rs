@@ -146,7 +146,7 @@ impl Process {
             .args(&launch.args)
             .args(args)
             .current_dir(&launch.cwd)
-            .envs(sikemux_pty::user_shell::login_shell_locale())
+            .envs(sikemux_process::user_shell::login_shell_locale())
             .envs(&launch.env)
             .envs(extra_env)
             .envs(git_guard::shim::environment_for(

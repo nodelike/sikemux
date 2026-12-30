@@ -100,7 +100,7 @@ pub fn install_of(bin: &str) -> Option<serde_json::Value> {
 /// Every language a server can start for: the built-in ones and any that a
 /// `SIKEMUX_LSP_<LANG>` variable names.
 pub fn server_languages() -> Vec<String> {
-    let shell = sikemux_pty::user_shell::login_shell_environment()
+    let shell = sikemux_process::user_shell::login_shell_environment()
         .keys()
         .cloned();
     let mut languages: Vec<String> = BUILTIN_LSP

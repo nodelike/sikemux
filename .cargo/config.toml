@@ -8,3 +8,7 @@ rustflags = ["-C", "target-feature=+crt-static"]
 # PC-relative `bl` stubs, shrinking raw text but inflating the LZMA ULMO DMG by ~1.3 MB.
 [target.aarch64-apple-darwin]
 rustflags = ["-C", "llvm-args=-enable-machine-outliner=never"]
+
+# Drop unused SQLite C extensions from the bundled amalgamation while keeping FTS5 and JSON1.
+[env]
+LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_STAT4 -USQLITE_SOUNDEX"

@@ -1,7 +1,7 @@
 //! Local sockets only their owner can reach.
 
 use std::io;
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
@@ -16,7 +16,7 @@ pub fn bind(path: &Path) -> io::Result<UnixListener> {
     socket.bind(&SockAddr::unix(path)?)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     socket.listen(BACKLOG)?;
-    Ok(socket.into())
+    Ok(UnixListener::from(OwnedFd::from(socket)))
 }
 
 /// Whether the other end of `stream` runs as this user, or as root, which no check here stops.

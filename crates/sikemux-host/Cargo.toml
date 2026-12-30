@@ -32,7 +32,9 @@ base64.workspace = true
 futures-util = { version = "0.3", default-features = false }
 getrandom = "0.3"
 hex = "0.4"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+jpeg-encoder = "0.7"
+png = "0.18"
+zune-jpeg = "0.5"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "gzip", "stream", "form"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 semver = "1"
@@ -52,7 +54,6 @@ sikemux-loopback = { path = "../sikemux-loopback" }
 sikemux-keychain = { path = "../sikemux-keychain" }
 sikemux-process = { path = "../sikemux-process" }
 sikemux-release = { path = "../sikemux-release" }
-sikemux-pty = { path = "../sikemux-pty" }
 sikemux-plugin-api = { path = "../sikemux-plugin-api" }
 sikemux-plugin-aws = { path = "../../plugins/aws", optional = true }
 sikemux-plugin-bitbucket = { path = "../../plugins/bitbucket", optional = true }

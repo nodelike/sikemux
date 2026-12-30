@@ -4,9 +4,9 @@
 use std::collections::HashMap;
 
 use sikemux_process::user_environment::UserEnvironment;
-use sikemux_pty::user_shell::login_shell_environment;
+use sikemux_process::user_shell::login_shell_environment;
 #[cfg(unix)]
-use sikemux_pty::user_shell::login_shell_path;
+use sikemux_process::user_shell::login_shell_path;
 
 /// macOS GUI apps launched from Finder/Dock inherit launchd's minimal PATH
 /// (`/usr/bin:/bin:/usr/sbin:/sbin`), missing `~/.local/bin`,
@@ -22,7 +22,7 @@ pub fn user_environment() -> UserEnvironment {
     let shell = login_shell_environment();
     let mut variables = HashMap::new();
     // An app opened from the Dock has no locale, so tools fall back to ASCII.
-    for (key, value) in sikemux_pty::user_shell::login_shell_locale() {
+    for (key, value) in sikemux_process::user_shell::login_shell_locale() {
         variables.insert(key.clone(), value.clone());
     }
     // 1Password, Secretive and gpg-agent are set up by exporting the socket in

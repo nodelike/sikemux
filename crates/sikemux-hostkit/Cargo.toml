@@ -15,7 +15,6 @@ sikemux-accounts = { path = "../sikemux-accounts" }
 sikemux-base = { path = "../sikemux-base" }
 sikemux-corekit = { path = "../sikemux-corekit" }
 sikemux-process = { path = "../sikemux-process" }
-sikemux-pty = { path = "../sikemux-pty" }
 sikemux-client = { path = "../sikemux-client" }
 log = "0.4"
 minidump-common = "0.26"

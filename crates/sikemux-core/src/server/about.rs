@@ -99,7 +99,7 @@ fn git_works() -> bool {
 pub(crate) async fn tools() -> CoreResult<Tools> {
     let tools = blocking(|| {
         Ok(Tools {
-            shell: sikemux_pty::user_shell::configured_shell(),
+            shell: sikemux_process::user_shell::configured_shell(),
             git: git_works(),
             brew: find_executable("brew").is_some(),
             aws: find_executable("aws").is_some(),

@@ -1,5 +1,5 @@
 #[cfg(unix)]
-use sikemux_process::command::Command;
+use crate::command::Command;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -135,13 +135,11 @@ pub fn warm_login_shell_environment() {
 
 #[cfg(unix)]
 fn capture_login_shell() -> LoginShellCapture {
-    if sikemux_process::user_environment::search_path_only() {
+    if crate::user_environment::search_path_only() {
         return LoginShellCapture {
             path: std::env::var("PATH").ok(),
             environment: std::env::vars()
-                .filter(|(key, _)| {
-                    !sikemux_process::vars::LAUNCHING_SESSION.contains(&key.as_str())
-                })
+                .filter(|(key, _)| !crate::vars::LAUNCHING_SESSION.contains(&key.as_str()))
                 .collect(),
         };
     }
@@ -159,11 +157,11 @@ fn capture_login_shell() -> LoginShellCapture {
         command
             .args(["-l", "-i", "-c", &script])
             // An rc file that reads stdin sees EOF instead of blocking.
-            .stdin(sikemux_process::command::Stdio::null())
-            .stderr(sikemux_process::command::Stdio::null());
-        for key in crate::launch::OPTIONAL_PTY_ENV
+            .stdin(crate::command::Stdio::null())
+            .stderr(crate::command::Stdio::null());
+        for key in crate::vars::OPTIONAL_PTY_ENV
             .iter()
-            .chain(&sikemux_process::vars::LAUNCHING_SESSION)
+            .chain(&crate::vars::LAUNCHING_SESSION)
         {
             command.env_remove(key);
         }
@@ -363,7 +361,7 @@ pub fn configured_shell() -> String {
 /// Windows PowerShell, then cmd and Git Bash.
 #[cfg(windows)]
 pub fn offered_shells() -> Vec<String> {
-    use sikemux_process::user_environment::find_executable;
+    use crate::user_environment::find_executable;
     use std::path::PathBuf;
 
     let folder = |name: &str| std::env::var_os(name).map(PathBuf::from);

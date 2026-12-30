@@ -18,7 +18,7 @@ sikemux-client = { path = "../sikemux-client" }
 sikemux-wire = { path = "../sikemux-wire" }
 thiserror = "1"
 tokio = { version = "1", features = ["fs", "rt-multi-thread", "sync", "time"] }
-uniffi = "0.31"
+uniffi = { version = "0.31", default-features = false }
 
 [dev-dependencies]
 # Only the loopback tests run a real core; the phone never links it.
@@ -43,7 +43,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["r
 
 [features]
 # Only for building the Swift bindings on the Mac; the phone never links it.
-bindgen = ["uniffi/cli"]
+bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]
 
 [[bin]]
 name = "uniffi-bindgen"

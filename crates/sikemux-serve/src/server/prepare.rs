@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use portable_pty::CommandBuilder;
 use serde::{Deserialize, Serialize};
 use sikemux_process::paths::account_dir;
+use sikemux_process::user_shell::{configured_shell, login_shell_environment};
 use sikemux_process::vars;
 use sikemux_pty::launch::{
     configure_interactive_command, configure_pty_environment, validate_direct_command, LaunchKind,
@@ -15,7 +16,6 @@ use sikemux_pty::shell::{
     ShellLaunchIntegration,
 };
 use sikemux_pty::task::{validate_task_request, TaskSpawnRequest};
-use sikemux_pty::user_shell::{configured_shell, login_shell_environment};
 use sikemux_pty::validate_pty_dimensions;
 
 use crate::git_guard::{homes, identity, shim};

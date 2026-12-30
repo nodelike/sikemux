@@ -45,7 +45,6 @@ percent-encoding = { version = "2" }
 regex-automata = { version = "0.4" }
 regex-syntax = { version = "0.8" }
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "form", "gzip", "json", "query", "rustls-no-provider", "stream"] }
-rusqlite = { version = "0.41", features = ["bundled", "column_decltype"] }
 rustls = { version = "0.23", default-features = false, features = ["logging", "prefer-post-quantum", "std", "tls12"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 rustls-webpki = { version = "0.103", default-features = false, features = ["aws-lc-rs", "std"] }
@@ -61,41 +60,39 @@ time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "logging", "tls12"] }
 tokio-util = { version = "0.7", features = ["codec", "io-util", "rt"] }
 tokio-websockets = { version = "0.13", default-features = false, features = ["aws_lc_rs", "client", "getrandom", "rand", "rustls-bring-your-own-connector", "server", "sha1_smol"] }
-tracing = { version = "0.1" }
+toml_datetime = { version = "1", default-features = false, features = ["serde", "std"] }
+toml_parser = { version = "1", default-features = false, features = ["std"] }
 url = { version = "2", features = ["serde"] }
 uuid = { version = "1", features = ["serde", "v4", "v7"] }
 zeroize = { version = "1", features = ["derive"] }
 
 [build-dependencies]
-cc = { version = "1", default-features = false, features = ["parallel"] }
 data-encoding = { version = "2", default-features = false, features = ["alloc"] }
 digest = { version = "0.11", features = ["alloc", "oid"] }
 indexmap = { version = "2" }
-once_cell = { version = "1" }
 proc-macro2 = { version = "1" }
 quote = { version = "1" }
 syn-7b89eefb6aaa9bf3 = { package = "syn", version = "3", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
 syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-traits", "full", "visit", "visit-mut"] }
 time-macros = { version = "0.2", default-features = false, features = ["formatting", "parsing"] }
+toml_datetime = { version = "1" }
+toml_parser = { version = "1" }
+winnow = { version = "1" }
 
 [target.aarch64-apple-darwin.dependencies]
-async-lock = { version = "3" }
 bitflags = { version = "2", default-features = false, features = ["std"] }
 block2 = { version = "0.6" }
-dispatch2 = { version = "0.3" }
 errno = { version = "0.3" }
-event-listener = { version = "5" }
-event-listener-strategy = { version = "0.5", default-features = false, features = ["std"] }
 getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std", "sys_rng"] }
 objc2 = { version = "0.6" }
 objc2-core-foundation = { version = "0.3" }
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSAppleEventDescriptor", "NSArray", "NSAttributedString", "NSBundle", "NSCoder", "NSData", "NSDate", "NSDictionary", "NSEnumerator", "NSError", "NSException", "NSFileManager", "NSFileWrapper", "NSFormatter", "NSGeometry", "NSHTTPCookie", "NSItemProvider", "NSJSONSerialization", "NSKeyValueCoding", "NSKeyValueObserving", "NSLocale", "NSNotification", "NSNull", "NSObjCRuntime", "NSObject", "NSOrthography", "NSProcessInfo", "NSProgress", "NSRange", "NSRunLoop", "NSSet", "NSString", "NSTextCheckingResult", "NSThread", "NSURL", "NSURLAuthenticationChallenge", "NSURLCredential", "NSURLProtectionSpace", "NSURLRequest", "NSURLResponse", "NSURLSession", "NSUUID", "NSUndoManager", "NSUserActivity", "NSUserDefaults", "NSValue", "objc2-core-foundation", "std"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSBundle", "NSData", "NSDictionary", "NSError", "NSFileManager", "NSGeometry", "NSString", "NSURL", "std"] }
 objc2-system-configuration = { version = "0.3" }
 rustix = { version = "1", features = ["event", "fs", "net", "pipe", "process", "termios", "time"] }
 security-framework = { version = "3", features = ["OSX_10_15"] }
 security-framework-sys = { version = "2", features = ["OSX_10_15"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
-tracing = { version = "0.1", default-features = false, features = ["log"] }
+tracing = { version = "0.1", features = ["log"] }
 
 [target.aarch64-apple-darwin.build-dependencies]
 libc = { version = "0.2" }

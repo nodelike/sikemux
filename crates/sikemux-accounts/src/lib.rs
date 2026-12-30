@@ -230,31 +230,32 @@ pub fn parse_pem_certificates(pem: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     Ok(certs)
 }
 
-/// Builds a rustls client config trusting the standard WebPKI roots plus any extra enterprise PEM
-/// CA certificates. Never disables certificate verification.
+/// Builds a rustls client config trusting the OS platform verifier roots plus any extra enterprise
+/// PEM CA certificates. Never disables certificate verification.
 pub fn build_tls_config(extra_pem: Option<&[u8]>) -> Result<Arc<rustls::ClientConfig>, String> {
-    let mut roots = rustls::RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-    };
-    if let Some(pem) = extra_pem {
-        let certs = parse_pem_certificates(pem)?;
-        let mut added = 0usize;
-        for der in certs {
-            roots
-                .add(CertificateDer::from(der))
-                .map_err(|error| format!("Invalid X.509 certificate in CA bundle: {error}"))?;
-            added += 1;
-        }
-        if added == 0 {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let verifier = if let Some(pem) = extra_pem {
+        let certs: Vec<CertificateDer<'static>> = parse_pem_certificates(pem)?
+            .into_iter()
+            .map(CertificateDer::from)
+            .collect();
+        if certs.is_empty() {
             return Err("No valid X.509 certificates loaded from CA bundle.".to_owned());
         }
-    }
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        rustls_platform_verifier::Verifier::new_with_extra_roots(certs, provider.clone())
+            .map_err(|error| format!("Invalid X.509 certificate in CA bundle: {error}"))?
+    } else {
+        rustls_platform_verifier::Verifier::new(provider.clone())
+            .map_err(|error| format!("Could not initialize platform TLS verifier: {error}"))?
+    };
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|error| format!("Could not initialize TLS protocol versions: {error}"))?;
     Ok(Arc::new(
-        builder.with_root_certificates(roots).with_no_client_auth(),
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth(),
     ))
 }
 

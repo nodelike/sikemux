@@ -17,7 +17,7 @@ use serde_json::Value;
 use sikemux_process::command::Command;
 use sikemux_process::sync::Locked;
 use sikemux_process::user_environment;
-use sikemux_pty::user_shell::login_shell_environment;
+use sikemux_process::user_shell::login_shell_environment;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use super::agent_accounts::Installed;

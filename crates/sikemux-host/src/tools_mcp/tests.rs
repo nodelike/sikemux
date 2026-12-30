@@ -672,9 +672,12 @@ fn a_screenshot_comes_back_as_an_image() {
 fn a_file_saved_screenshot_previews_compactly_and_reports_dimensions() {
     let dir = tempfile::tempdir().expect("tempdir");
     let png_path = dir.path().join("card.png");
-    let img = image::RgbImage::from_pixel(1600, 900, image::Rgb([16, 16, 20]));
-    img.save_with_format(&png_path, image::ImageFormat::Png)
-        .expect("write png");
+    let mut rgb = Vec::with_capacity(1600 * 900 * 3);
+    for _ in 0..(1600 * 900) {
+        rgb.extend_from_slice(&[16, 16, 20]);
+    }
+    let png_bytes = sikemux_host::raster::encode_png_rgb(1600, 900, &rgb).expect("encode png");
+    std::fs::write(&png_path, png_bytes).expect("write png");
     let bytes = std::fs::metadata(&png_path).expect("stat png").len();
     let path_str = png_path.to_str().expect("utf-8 path");
 
@@ -743,22 +746,20 @@ fn a_page_preview_without_picture_returns_only_compact_diagnostics() {
 #[test]
 fn shrink_for_model_caps_resolution_and_compresses_page_previews() {
     use base64::Engine as _;
-    use image::codecs::jpeg::JpegEncoder;
-    use std::io::Cursor;
 
-    let img = image::RgbImage::from_fn(1120, 800, |x, y| {
-        let band = if (y / 24) % 2 == 0 { 24 } else { 36 };
-        let stripe = if (x % 17 == 0) || (y % 19 == 0) {
-            180
-        } else {
-            band
-        };
-        image::Rgb([stripe as u8, ((x + y) % 200) as u8, ((x * 3) % 220) as u8])
-    });
-    let mut raw_q82 = Vec::new();
-    JpegEncoder::new_with_quality(Cursor::new(&mut raw_q82), 82)
-        .encode_image(&img)
-        .unwrap();
+    let mut rgb = Vec::with_capacity(1120 * 800 * 3);
+    for y in 0..800u32 {
+        for x in 0..1120u32 {
+            let band = if (y / 24) % 2 == 0 { 24 } else { 36 };
+            let stripe = if (x % 17 == 0) || (y % 19 == 0) {
+                180
+            } else {
+                band
+            };
+            rgb.extend_from_slice(&[stripe as u8, ((x + y) % 200) as u8, ((x * 3) % 220) as u8]);
+        }
+    }
+    let raw_q82 = sikemux_host::raster::encode_jpeg_rgb(1120, 800, &rgb, 82).unwrap();
     let input_b64 = base64::engine::general_purpose::STANDARD.encode(&raw_q82);
     let shrunk = shrink::for_model(&input_b64, "image/jpeg").unwrap();
     assert_eq!(shrunk.mime_type, "image/jpeg");
@@ -772,24 +773,22 @@ fn shrink_for_model_caps_resolution_and_compresses_page_previews() {
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(&shrunk.data)
         .unwrap();
-    let parsed = image::load_from_memory(&decoded).unwrap();
-    assert!(parsed.width().max(parsed.height()) <= shrink::LONGEST_SIDE);
+    let parsed = sikemux_host::raster::decode(&decoded).unwrap();
+    assert!(parsed.width.max(parsed.height) <= shrink::LONGEST_SIDE);
 }
 
 #[test]
 fn large_inline_screenshot_keeps_valid_base64_and_rejects_corrupted_base64() {
     use base64::Engine as _;
-    use image::codecs::jpeg::JpegEncoder;
-    use std::io::Cursor;
 
-    let img = image::RgbImage::from_fn(900, 900, |x, y| {
-        let v = ((x.wrapping_mul(37) ^ y.wrapping_mul(73)) & 0xFF) as u8;
-        image::Rgb([v, v.wrapping_add(41), v.wrapping_mul(3)])
-    });
-    let mut jpeg = Vec::new();
-    JpegEncoder::new_with_quality(Cursor::new(&mut jpeg), 92)
-        .encode_image(&img)
-        .unwrap();
+    let mut rgb = Vec::with_capacity(900 * 900 * 3);
+    for y in 0..900u32 {
+        for x in 0..900u32 {
+            let v = ((x.wrapping_mul(37) ^ y.wrapping_mul(73)) & 0xFF) as u8;
+            rgb.extend_from_slice(&[v, v.wrapping_add(41), v.wrapping_mul(3)]);
+        }
+    }
+    let jpeg = sikemux_host::raster::encode_jpeg_rgb(900, 900, &rgb, 92).unwrap();
     let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg);
     assert!(b64.len() > 66_442);
 
@@ -811,7 +810,7 @@ fn large_inline_screenshot_keeps_valid_base64_and_rejects_corrupted_base64() {
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(out_b64)
         .expect("inline screenshot base64 must stay valid");
-    assert!(image::load_from_memory(&decoded).is_ok());
+    assert!(sikemux_host::raster::decode(&decoded).is_some());
 
     let mut corrupted = b64;
     corrupted.replace_range(66_442..66_445, "••••••••");

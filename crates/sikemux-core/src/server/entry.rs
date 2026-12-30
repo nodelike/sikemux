@@ -6,9 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 #[cfg(unix)]
-use sikemux_process::vars;
-#[cfg(unix)]
-use sikemux_pty::launch::OPTIONAL_PTY_ENV;
+use sikemux_process::vars::{self, OPTIONAL_PTY_ENV};
 
 use crate::frozen::{UpgradeInfo, UPGRADE_INFO_ARG};
 use sikemux_wire::protocol::BuildIdentity;
@@ -254,7 +252,7 @@ pub fn main(
             .collect();
         recovery.children = super::reaper::children_now();
         super::log_times::start();
-        std::thread::spawn(sikemux_pty::user_shell::warm_login_shell_environment);
+        std::thread::spawn(sikemux_process::user_shell::warm_login_shell_environment);
         sikemux_process::jobs::own();
         let exit = exit_code(super::on_runtime(handover::resume(recovery, build)));
         sikemux_process::jobs::leave();
@@ -266,7 +264,7 @@ pub fn main(
         eprintln!("sikemux core: HOME is not set, so pass --socket");
         return 2;
     };
-    std::thread::spawn(sikemux_pty::user_shell::warm_login_shell_environment);
+    std::thread::spawn(sikemux_process::user_shell::warm_login_shell_environment);
     sikemux_process::jobs::own();
     #[cfg(debug_assertions)]
     let throwaway = args.throwaway;

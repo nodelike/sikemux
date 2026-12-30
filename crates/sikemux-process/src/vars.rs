@@ -128,3 +128,31 @@ pub const APPIMAGE_RUNTIME: [&str; 16] = [
     "GTK_PATH",
     "GTK_THEME",
 ];
+
+/// Removed from every terminal before its own are set, so none inherits the
+/// identity of the terminal the app was started from.
+pub const OPTIONAL_PTY_ENV: &[&str] = &[
+    "GPUI_X11_SCALE_FACTOR",
+    SHELL,
+    SESSION_ID,
+    SESSION_NAME,
+    SESSION_KIND,
+    PROJECT,
+    WINDOW_ID,
+    PANE_ID,
+    AGENT_ID,
+    AGENT_TYPE,
+    BIN_PATH,
+    CORE_SOCKET,
+    CLI_ENDPOINT,
+    CLI_ENDPOINT_PUBLISH,
+    SHELL_INTEGRATION,
+    TASK_EXECUTION_ID,
+    TASK_TERMINAL_KEY,
+    TASK_ID,
+    TASK_SOURCE,
+    TOOLS_MCP_COMMAND,
+    TOOLS_MCP_ARGS,
+    TOOLS_AGENT_ID,
+    TOOLS_TOKEN,
+];

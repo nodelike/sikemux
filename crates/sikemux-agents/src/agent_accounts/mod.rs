@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use sikemux_process::command::{AsyncCommand, Command};
-use sikemux_pty::user_shell::login_shell_environment;
+use sikemux_process::user_shell::login_shell_environment;
 pub use sikemux_view::agent_accounts::{by_hand, Book, Profile, BUILT_IN};
 
 use crate::launch::{account_environment, AgentSpec};

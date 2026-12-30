@@ -29,6 +29,7 @@ pub mod procs;
 pub mod sync;
 mod tree;
 pub mod user_environment;
+pub mod user_shell;
 pub mod vars;
 
 pub use tree::{owned_tree_running, spawn_tree, terminate_owned_tree, terminate_tree};
