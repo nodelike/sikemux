@@ -63,13 +63,14 @@ mod tally;
 mod waits;
 
 pub(crate) use deliverables::{
-    deliverable_info, deliverable_shares, share_deliverable, stop_deliverable_share,
+    deliverable_info, deliverable_shares, share_deliverable_for_peer, stop_deliverable_share,
 };
 use inspect::*;
 use methods::tool_word;
 use pages::*;
 pub(crate) use pages::{
-    library, page_versions, pin_page, read_page, read_page_asset, share_page, stop_page_share,
+    library, page_versions, pin_page, read_page, read_page_asset, share_page_for_peer,
+    stop_page_share,
 };
 pub use processes::RunSelector;
 use processes::*;

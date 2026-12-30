@@ -2418,17 +2418,19 @@ pub(crate) async fn pin_page(core: &Core, params: PinPageParams) -> CoreResult<(
     Ok(())
 }
 
-fn server_for_agent(
-    core: &Core,
-    agent_id: Option<&str>,
-) -> CoreResult<Arc<crate::server::registry::ServerContext>> {
-    crate::server::shares::server_for_caller(core, agent_id, "")
-}
-
 /// Resolves the connected server owning a page from its recorded `project` folder or `agent_id`,
 /// falling back to the primary server when neither belongs to an organization boundary.
 pub(crate) fn server_for_page_context(
     core: &Core,
+    project: Option<&str>,
+    agent_id: Option<&str>,
+) -> CoreResult<Arc<crate::server::registry::ServerContext>> {
+    server_for_page_context_for_peer(core, &crate::server::access::Peer::App, project, agent_id)
+}
+
+pub(crate) fn server_for_page_context_for_peer(
+    core: &Core,
+    peer: &crate::server::access::Peer,
     project: Option<&str>,
     agent_id: Option<&str>,
 ) -> CoreResult<Arc<crate::server::registry::ServerContext>> {
@@ -2446,7 +2448,7 @@ pub(crate) fn server_for_page_context(
             return crate::server::shares::server_for_project(core, Path::new(candidate));
         }
     }
-    server_for_agent(core, agent_id)
+    crate::server::shares::server_for_caller_and_peer(core, peer, agent_id, "")
 }
 
 fn format_page_url(app_origin: &str, id: &str, key: &str) -> Option<String> {
@@ -2769,6 +2771,14 @@ fn resolve_page_share_access(
 /// Shares a page through a sealed link, defaulting to org-only inside org projects and
 /// self-hosted servers unless explicitly overridden.
 pub(crate) async fn share_page(core: &Core, params: SharePageParams) -> CoreResult<PageShare> {
+    share_page_for_peer(core, &crate::server::access::Peer::App, params).await
+}
+
+pub(crate) async fn share_page_for_peer(
+    core: &Core,
+    peer: &crate::server::access::Peer,
+    params: SharePageParams,
+) -> CoreResult<PageShare> {
     let (_, dir) = pages_dir(core)?;
     if crate::pages::is_page_id(&params.id) && crate::pages::page_file(&dir, &params.id).is_none() {
         if let Some(arc) = core.arc() {
@@ -2806,8 +2816,9 @@ pub(crate) async fn share_page(core: &Core, params: SharePageParams) -> CoreResu
                 .map(|(agent, _)| agent.as_str())
                 .filter(|agent| !agent.is_empty())
         });
-    let target_server = server_for_page_context(
+    let target_server = server_for_page_context_for_peer(
         core,
+        peer,
         (!page_project.is_empty()).then_some(page_project),
         page_agent,
     )?;

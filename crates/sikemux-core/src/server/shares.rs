@@ -489,6 +489,22 @@ pub(crate) fn default_personal_server(core: &Core) -> Arc<crate::server::registr
     primary
 }
 
+/// Returns the connected server for a personal (non-org-bounded) operation invoked by `peer`:
+/// for a remote `Peer::Device`, strictly resolves that peer's owning server (fail closed if
+/// unknown); for local callers, delegates to [`default_personal_server`].
+pub(crate) fn personal_server_for_peer(
+    core: &Core,
+    peer: &super::access::Peer,
+) -> crate::server::CoreResult<Arc<crate::server::registry::ServerContext>> {
+    match peer {
+        super::access::Peer::Device { server_id, .. } => core
+            .servers()
+            .get_str(server_id)
+            .ok_or_else(|| crate::server::CoreError::from(super::access::UNPAIRED)),
+        _ => Ok(default_personal_server(core)),
+    }
+}
+
 /// Strictly resolves the connected server owning `scope_id` (`org:<org>`, `project:<org>:<id>`,
 /// `space:<id>`, or `personal:<owner>`). Returns `None` rather than silently falling back to
 /// Cloud `primary()` when the owning server is absent or disconnected.
@@ -600,6 +616,17 @@ pub(crate) fn server_for_caller(
     agent_id: Option<&str>,
     project: &str,
 ) -> crate::server::CoreResult<Arc<crate::server::registry::ServerContext>> {
+    server_for_caller_and_peer(core, &super::access::Peer::App, agent_id, project)
+}
+
+/// Like [`server_for_caller`], but for personal (non-org) callers scopes remote `Peer::Device`
+/// requests strictly to the peer's owning server instead of falling back to Cloud primary.
+pub(crate) fn server_for_caller_and_peer(
+    core: &Core,
+    peer: &super::access::Peer,
+    agent_id: Option<&str>,
+    project: &str,
+) -> crate::server::CoreResult<Arc<crate::server::registry::ServerContext>> {
     match caller_boundary_org(core, agent_id, project) {
         Some(org) => core
             .servers()
@@ -608,7 +635,7 @@ pub(crate) fn server_for_caller(
             .ok_or_else(|| {
                 crate::server::CoreError::from("no connected server owns that organization")
             }),
-        None => Ok(default_personal_server(core)),
+        None => personal_server_for_peer(core, peer),
     }
 }
 

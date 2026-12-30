@@ -20,7 +20,7 @@ use sikemux_view::chat::{
 use super::page_index::{self, StoredDeliverableShare};
 use super::pages::{
     resolve_server_for_existing_share, server_for_page_context, server_for_recorded_share,
-    share_page, stop_page_share, stop_page_share_by_id, try_share_url_for_recorded_server,
+    share_page_for_peer, stop_page_share, stop_page_share_by_id, try_share_url_for_recorded_server,
 };
 use crate::server::changed::{ChangedCore, Topic, What};
 use crate::server::connection::blocking;
@@ -121,6 +121,24 @@ fn server_for_deliverable(
     page_contexts: &HashMap<String, (String, String)>,
     explicit_org_id: Option<&str>,
 ) -> CoreResult<Arc<ServerContext>> {
+    server_for_deliverable_for_peer(
+        core,
+        &crate::server::access::Peer::App,
+        path,
+        items,
+        page_contexts,
+        explicit_org_id,
+    )
+}
+
+fn server_for_deliverable_for_peer(
+    core: &Core,
+    peer: &crate::server::access::Peer,
+    path: Option<&str>,
+    items: &[ShareSource],
+    page_contexts: &HashMap<String, (String, String)>,
+    explicit_org_id: Option<&str>,
+) -> CoreResult<Arc<ServerContext>> {
     let mut chosen: Option<Arc<ServerContext>> = None;
     if let Some(org) = explicit_org_id
         .map(str::trim)
@@ -168,7 +186,10 @@ fn server_for_deliverable(
             }
         }
     }
-    Ok(chosen.unwrap_or_else(|| crate::server::shares::default_personal_server(core)))
+    match chosen {
+        Some(server) => Ok(server),
+        None => crate::server::shares::personal_server_for_peer(core, peer),
+    }
 }
 
 fn deliverable_share_access(
@@ -1043,14 +1064,23 @@ pub(crate) async fn share_deliverable(
     core: &Core,
     params: ShareDeliverableParams,
 ) -> CoreResult<DeliverableShareResult> {
+    share_deliverable_for_peer(core, &crate::server::access::Peer::App, params).await
+}
+
+pub(crate) async fn share_deliverable_for_peer(
+    core: &Core,
+    peer: &crate::server::access::Peer,
+    params: ShareDeliverableParams,
+) -> CoreResult<DeliverableShareResult> {
     if params.items.is_empty() {
         return Err("shareDeliverable requires at least one item".into());
     }
     // Keep single-artifact sharing unified with `page_shares` so background version sync keeps working.
     if params.items.len() == 1 {
         if let Some(ShareSource::Page { id, title }) = params.items.first() {
-            let page_share = share_page(
+            let page_share = share_page_for_peer(
                 core,
+                peer,
                 SharePageParams {
                     id: id.clone(),
                     lifetime_ms: 0,
@@ -1150,8 +1180,9 @@ pub(crate) async fn share_deliverable(
                         })
                         .await?;
                         if let Some(page_id) = matched_page {
-                            let page_share = share_page(
+                            let page_share = share_page_for_peer(
                                 core,
+                                peer,
                                 SharePageParams {
                                     id: page_id.clone(),
                                     lifetime_ms: 0,
@@ -1321,8 +1352,9 @@ pub(crate) async fn share_deliverable(
         }
     };
 
-    let target_server = server_for_deliverable(
+    let target_server = server_for_deliverable_for_peer(
         core,
+        peer,
         None,
         &params.items,
         &bundle.page_contexts,

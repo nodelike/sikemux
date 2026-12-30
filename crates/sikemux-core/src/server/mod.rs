@@ -2245,6 +2245,41 @@ mod tests {
             "vaultRecover",
             "vaultKeep",
             "vaultKeepNew",
+            "org_catalog.list",
+            "org_catalog.git_token",
+            "org_catalog.clone_repo",
+            "org_catalog.break_glass",
+            "org_catalog.rbac_settings",
+            "org_catalog.update_rbac_settings",
+            "org_catalog.sync",
+            "org_catalog.link_repo",
+            "org_catalog.connect_project",
+            "org_catalog.keep_local",
+            "org_catalog.publish",
+            "org_catalog.archive",
+            "org_catalog.restore",
+            "org_catalog.keep_personal",
+            "org_catalog.directory",
+            "org_catalog.request",
+            "org_catalog.requests",
+            "org_catalog.cancel_request",
+            "org_catalog.scan_and_link",
+            "org_catalog.list_org_requests",
+            "org_catalog.approve_request",
+            "org_catalog.reject_request",
+            "vaultList",
+            "vaultGet",
+            "vaultUpsert",
+            "vaultDelete",
+            "vaultAuditLog",
+            "vaultRequests",
+            "vaultRequestSubmit",
+            "vaultRequestCancel",
+            "vaultStageDocument",
+            "bugReportSubmit",
+            "openOnHost",
+            "moveChatToHost",
+            "sendSession",
         ] {
             let req = Request::Call(ask::Call {
                 method: method.into(),
@@ -2324,5 +2359,133 @@ mod tests {
         let unknown_join =
             account::join_org_for_peer(&core, &unknown_peer, "tok_123".into(), None).await;
         assert!(unknown_join.is_err());
+
+        // Stash and personal share routing must scope strictly to Peer::Device's owning server
+        // and never fall back to Cloud primary.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let cloud_hits = Arc::new(AtomicUsize::new(0));
+        let ee_hits = Arc::new(AtomicUsize::new(0));
+        let cloud_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind cloud mock");
+        let ee_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ee mock");
+        let cloud_addr = cloud_listener.local_addr().expect("cloud addr");
+        let ee_addr = ee_listener.local_addr().expect("ee addr");
+
+        let cloud_hits_bg = cloud_hits.clone();
+        let cloud_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = cloud_listener.accept().await {
+                cloud_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"items":[],"cursor":null,"seenAt":null}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        let ee_hits_bg = ee_hits.clone();
+        let ee_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = ee_listener.accept().await {
+                ee_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"items":[],"cursor":null,"seenAt":null}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        cloud
+            .remote
+            .set_accounts_api(&format!("http://{cloud_addr}"));
+        ee.remote.set_accounts_api(&format!("http://{ee_addr}"));
+        let ee_stash_server = super::stash::server_for_peer(&core, &ee_peer)
+            .expect("EE peer resolves EE stash server");
+        assert_eq!(ee_stash_server.server_id, ee.server_id);
+        let cloud_stash_server = super::stash::server_for_peer(&core, &cloud_peer)
+            .expect("Cloud peer resolves Cloud stash server");
+        assert_eq!(cloud_stash_server.server_id, cloud.server_id);
+        assert!(super::stash::server_for_peer(&core, &unknown_peer).is_err());
+
+        let ee_stash = super::stash::list(&core, &ee_peer, super::stash::ListParams::default())
+            .await
+            .expect("EE stash list routes to EE mock");
+        assert!(ee_stash.signed_in);
+        assert_eq!(
+            ee_hits.load(Ordering::SeqCst),
+            1,
+            "EE stash::list must hit EE server"
+        );
+        assert_eq!(
+            cloud_hits.load(Ordering::SeqCst),
+            0,
+            "EE stash::list must NEVER hit Cloud primary"
+        );
+        assert!(
+            super::stash::list(&core, &unknown_peer, super::stash::ListParams::default())
+                .await
+                .is_err()
+        );
+        assert_eq!(cloud_hits.load(Ordering::SeqCst), 0);
+        cloud_task.abort();
+        ee_task.abort();
+
+        // Personal (non-org) share routing for shareChat / sharePage / shareDeliverable must
+        // target the peer's own server and fail closed for unknown servers.
+        assert_eq!(
+            super::shares::personal_server_for_peer(&core, &ee_peer)
+                .expect("EE personal share server")
+                .server_id,
+            ee.server_id
+        );
+        assert_eq!(
+            super::shares::server_for_caller_and_peer(&core, &ee_peer, None, "")
+                .expect("EE caller share server")
+                .server_id,
+            ee.server_id
+        );
+        assert_eq!(
+            super::harness::pages::server_for_page_context_for_peer(&core, &ee_peer, None, None)
+                .expect("EE page share server")
+                .server_id,
+            ee.server_id
+        );
+        assert!(super::shares::personal_server_for_peer(&core, &unknown_peer).is_err());
+        assert!(super::shares::server_for_caller_and_peer(&core, &unknown_peer, None, "").is_err());
+        assert!(super::harness::pages::server_for_page_context_for_peer(
+            &core,
+            &unknown_peer,
+            None,
+            None
+        )
+        .is_err());
+
+        // Mobile wire parity: every method in mobile/wire.json must stay device-callable
+        // (never gated to Needs::NoDevice).
+        let wire: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../mobile/wire.json"))
+                .expect("mobile/wire.json parses");
+        let mobile_calls = wire["calls"].as_array().expect("calls array");
+        assert!(!mobile_calls.is_empty());
+        for entry in mobile_calls {
+            let method = entry.as_str().expect("call name");
+            let needs = super::calls::row(method).needs;
+            assert!(
+                !matches!(needs, access::Needs::NoDevice),
+                "mobile/wire.json call `{method}` must not be Needs::NoDevice"
+            );
+        }
     }
 }
