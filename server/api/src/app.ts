@@ -197,6 +197,7 @@ export function createApp(services: Services) {
       allowHeaders: [
         "authorization",
         "content-type",
+        "if-match",
         "if-none-match",
         "range",
         "sentry-trace",

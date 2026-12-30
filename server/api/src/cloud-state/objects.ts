@@ -87,7 +87,7 @@ export function parseIfMatchVersion(
       "Invalid If-Match version header.",
     );
   }
-  if (trimmed.startsWith("W/")) {
+  if (trimmed.startsWith('W/"')) {
     trimmed = trimmed.slice(2);
   }
   if (trimmed.startsWith('"') || trimmed.endsWith('"')) {
@@ -589,15 +589,25 @@ export async function commitObjectUpload(
 
   const { meta, previousR2Key } = await db.transaction().execute(async (tx) => {
     const now = new Date();
+    await authorizeScopeAccess(tx, upload.scope_id, userId, "write", extension);
 
     const finishCommit = async (
       row: CloudStateObjectRow,
       previousKey: string | null,
     ) => {
-      await tx
+      const consumed = await tx
         .deleteFrom("cloud_state_uploads")
         .where("upload_id", "=", upload.upload_id)
-        .execute();
+        .where("expires_at", ">", now)
+        .returning("upload_id")
+        .executeTakeFirst();
+      if (!consumed) {
+        throw new ApiFailure(
+          404,
+          "not_found",
+          "Upload ticket not found or expired.",
+        );
+      }
       return {
         meta: serializeObjectMeta(row),
         previousR2Key: previousKey !== upload.r2_key ? previousKey : null,
@@ -1174,6 +1184,8 @@ export async function compactObjectDeltas(
     );
   }
 
+  await authorizeScopeAccess(db, upload.scope_id, userId, "write", extension);
+
   const head = await store.head(upload.r2_key);
   if (!head) {
     throw new ApiFailure(
@@ -1203,6 +1215,7 @@ export async function compactObjectDeltas(
   const { meta, compactedDeltas, previousR2Key } = await db
     .transaction()
     .execute(async (tx) => {
+      const now = new Date();
       const obj = await tx
         .selectFrom("cloud_state_objects")
         .selectAll()
@@ -1211,7 +1224,7 @@ export async function compactObjectDeltas(
         .forUpdate()
         .executeTakeFirst();
 
-      if (!obj || (obj.ttl_expires_at && obj.ttl_expires_at <= new Date())) {
+      if (!obj || (obj.ttl_expires_at && obj.ttl_expires_at <= now)) {
         throw new ApiFailure(404, "not_found", "Cloud state object not found.");
       }
       if (obj.scope_id !== upload.scope_id) {
@@ -1251,7 +1264,7 @@ export async function compactObjectDeltas(
           r2_key: upload.r2_key,
           size_bytes: head.size,
           content_hmac: body.contentHmac,
-          updated_at: new Date(),
+          updated_at: now,
         })
         .where("object_id", "=", objectId)
         .where("scope_id", "=", upload.scope_id)
@@ -1283,10 +1296,19 @@ export async function compactObjectDeltas(
         .returning("id")
         .execute();
 
-      await tx
+      const consumed = await tx
         .deleteFrom("cloud_state_uploads")
         .where("upload_id", "=", upload.upload_id)
-        .execute();
+        .where("expires_at", ">", now)
+        .returning("upload_id")
+        .executeTakeFirst();
+      if (!consumed) {
+        throw new ApiFailure(
+          404,
+          "not_found",
+          "Compaction upload ticket not found or expired.",
+        );
+      }
 
       return {
         meta: serializeObjectMeta(updated),

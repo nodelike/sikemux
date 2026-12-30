@@ -35,7 +35,7 @@ import {
   signText,
   type TestDevice,
 } from "./accounts.ts";
-import { body, log, testApp } from "./support.ts";
+import { APP_ORIGIN, body, log, testApp } from "./support.ts";
 import { sessionToken } from "./tokens.ts";
 
 const ALICE = "user_cloud_alice";
@@ -1349,10 +1349,10 @@ describe("Cloud State Wave 1B API", () => {
       missingStart.startRes,
       "CloudStateObjectConflictError",
     );
-    expect(missingStartErr.conflict.currentVersion).toBe(0);
-    expect(missingStartErr.conflict.expectedVersion).toBe(1);
-    expect(missingStartErr.conflict.object).toBeNull();
-    expect(missingStartErr.conflict.downloadUrl).toBeNull();
+    expect(missingStartErr.conflict?.currentVersion).toBe(0);
+    expect(missingStartErr.conflict?.expectedVersion).toBe(1);
+    expect(missingStartErr.conflict?.object).toBeNull();
+    expect(missingStartErr.conflict?.downloadUrl).toBeNull();
 
     // Also test missing-object conflict directly on upload-commit (when upload-start omitted expectedVersion).
     const preCreate = await stageEncryptedObject({
@@ -1386,8 +1386,8 @@ describe("Cloud State Wave 1B API", () => {
       missingCommit,
       "CloudStateObjectConflictError",
     );
-    expect(missingCommitErr.conflict.currentVersion).toBe(0);
-    expect(missingCommitErr.conflict.object).toBeNull();
+    expect(missingCommitErr.conflict?.currentVersion).toBe(0);
+    expect(missingCommitErr.conflict?.object).toBeNull();
 
     // 2. Initial create with expectedVersion: 0 succeeds -> version 1 and ETag "1".
     const v1Commit = await bearerReq(
@@ -1445,10 +1445,10 @@ describe("Cloud State Wave 1B API", () => {
     expect(dupCreateCommit.status).toBe(409);
     expect(dupCreateCommit.headers.get("etag")).toBe('"1"');
     const dupErr = await body(dupCreateCommit, "CloudStateObjectConflictError");
-    expect(dupErr.conflict.expectedVersion).toBe(0);
-    expect(dupErr.conflict.currentVersion).toBe(1);
-    expect(dupErr.conflict.object?.contentHmac).toBe(v1Meta.contentHmac);
-    expect(dupErr.conflict.downloadUrl).not.toBeNull();
+    expect(dupErr.conflict?.expectedVersion).toBe(0);
+    expect(dupErr.conflict?.currentVersion).toBe(1);
+    expect(dupErr.conflict?.object?.contentHmac).toBe(v1Meta.contentHmac);
+    expect(dupErr.conflict?.downloadUrl).not.toBeNull();
 
     // 4. Normal monotonic increment: 1 -> 2 (body expectedVersion) and 2 -> 3 (If-Match header).
     const v2Stage = await stageEncryptedObject({
@@ -1495,7 +1495,7 @@ describe("Cloud State Wave 1B API", () => {
     );
     await putToR2(staleTicket.uploadUrl, staleStage.envelope);
 
-    // Malformed or conflicting If-Match header returns 400.
+    // Malformed (including unquoted weak W/1) or conflicting If-Match header returns 400.
     const badHeader = await bearerReq(
       `/v1/cloud-state/objects/${objectId}/upload-commit`,
       aliceToken,
@@ -1510,6 +1510,21 @@ describe("Cloud State Wave 1B API", () => {
       },
     );
     expect(badHeader.status).toBe(400);
+
+    const badWeakHeader = await bearerReq(
+      `/v1/cloud-state/objects/${objectId}/upload-commit`,
+      aliceToken,
+      {
+        method: "POST",
+        headers: { "if-match": "W/1" },
+        json: {
+          uploadId: staleTicket.uploadId,
+          wrappedDek: staleStage.wrappedDek,
+          contentHmac: staleStage.contentHmac,
+        },
+      },
+    );
+    expect(badWeakHeader.status).toBe(400);
 
     const mismatchedHeader = await bearerReq(
       `/v1/cloud-state/objects/${objectId}/upload-commit`,
@@ -1543,14 +1558,14 @@ describe("Cloud State Wave 1B API", () => {
     expect(staleCommit.status).toBe(409);
     expect(staleCommit.headers.get("etag")).toBe('"2"');
     const staleErr = await body(staleCommit, "CloudStateObjectConflictError");
-    expect(staleErr.conflict.expectedVersion).toBe(1);
-    expect(staleErr.conflict.currentVersion).toBe(2);
-    expect(staleErr.conflict.object?.version).toBe(2);
-    expect(staleErr.conflict.object?.contentHmac).toBe(v2Meta.contentHmac);
-    expect(staleErr.conflict.downloadUrl).not.toBeNull();
+    expect(staleErr.conflict?.expectedVersion).toBe(1);
+    expect(staleErr.conflict?.currentVersion).toBe(2);
+    expect(staleErr.conflict?.object?.version).toBe(2);
+    expect(staleErr.conflict?.object?.contentHmac).toBe(v2Meta.contentHmac);
+    expect(staleErr.conflict?.downloadUrl).not.toBeNull();
 
     // Losing host immediately downloads authoritative v2 blob from 409 payload, decrypts, merges, re-encrypts, and retries via If-Match.
-    if (!staleErr.conflict.object || !staleErr.conflict.downloadUrl) {
+    if (!staleErr.conflict?.object || !staleErr.conflict.downloadUrl) {
       throw new Error("expected authoritative object and downloadUrl in 409");
     }
     const serverV2Plain = await decryptFromUrl<{
@@ -1679,8 +1694,8 @@ describe("Cloud State Wave 1B API", () => {
       "CloudStateObjectConflictError",
     );
     expect(createWinnerMeta.version).toBe(1);
-    expect(createLoserErr.conflict.currentVersion).toBe(1);
-    expect(createLoserErr.conflict.object?.contentHmac).toBe(
+    expect(createLoserErr.conflict?.currentVersion).toBe(1);
+    expect(createLoserErr.conflict?.object?.contentHmac).toBe(
       createWinnerMeta.contentHmac,
     );
 
@@ -1749,11 +1764,11 @@ describe("Cloud State Wave 1B API", () => {
       "CloudStateObjectConflictError",
     );
     expect(updWinnerMeta.version).toBe(2);
-    expect(updLoserErr.conflict.currentVersion).toBe(2);
-    expect(updLoserErr.conflict.object?.contentHmac).toBe(
+    expect(updLoserErr.conflict?.currentVersion).toBe(2);
+    expect(updLoserErr.conflict?.object?.contentHmac).toBe(
       updWinnerMeta.contentHmac,
     );
-    if (!updLoserErr.conflict.object || !updLoserErr.conflict.downloadUrl) {
+    if (!updLoserErr.conflict?.object || !updLoserErr.conflict.downloadUrl) {
       throw new Error("expected winner blob downloadUrl in 409");
     }
     const winnerPayload = await decryptFromUrl<{ winner: string }>({
@@ -1826,8 +1841,8 @@ describe("Cloud State Wave 1B API", () => {
       staleCompact,
       "CloudStateObjectConflictError",
     );
-    expect(staleCompactErr.conflict.currentVersion).toBe(2);
-    expect(staleCompactErr.conflict.uncompactedDeltaCount).toBe(1);
+    expect(staleCompactErr.conflict?.currentVersion).toBe(2);
+    expect(staleCompactErr.conflict?.uncompactedDeltaCount).toBe(1);
 
     // Concurrent compact vs upload-commit at expectedVersion: 2 -> strictly one 200 (v3) and one 409.
     const [compactRaceRes, commitRaceRes] = await Promise.all([
@@ -1900,7 +1915,7 @@ describe("Cloud State Wave 1B API", () => {
     expect(staleDel.status).toBe(409);
     expect(
       (await body(staleDel, "CloudStateObjectConflictError")).conflict
-        .currentVersion,
+        ?.currentVersion,
     ).toBe(4);
 
     const matchingDel = await bearerReq(
@@ -1912,6 +1927,253 @@ describe("Cloud State Wave 1B API", () => {
       },
     );
     expect(matchingDel.status).toBe(200);
+
+    // 11b. Crypto-shredded object CAS returns 409 matching CloudStateObjectConflictError with conflict omitted (terminal).
+    const shreddedStart = await stageEncryptedObject({
+      token: aliceToken,
+      scopeId,
+      objectId: raceCreateId,
+      payload: { shredded: true },
+      expectedVersion: 0,
+    });
+    expect(shreddedStart.startRes.status).toBe(409);
+    const shreddedStartErr = await body(
+      shreddedStart.startRes,
+      "CloudStateObjectConflictError",
+    );
+    expect(shreddedStartErr.error.code).toBe("conflict");
+    expect(shreddedStartErr.conflict).toBeUndefined();
+
+    // Also test upload-commit against a crypto-shredded object when a concurrent ticket still exists.
+    const orphanUploadId = randomUUID();
+    const orphanR2Key = `cloud-state/shredded/${raceCreateId}/${orphanUploadId}`;
+    const orphanDek = randomBytes(32);
+    const { envelope: orphanEnvelope, contentHmac: orphanHmac } =
+      await sealChunkedEnvelope({
+        objectDek: orphanDek,
+        scopeId,
+        objectId: raceCreateId,
+        blobId: `blob_${randomUUID().slice(0, 8)}`,
+        plaintext: new TextEncoder().encode(
+          JSON.stringify({ shreddedCommit: true }),
+        ),
+      });
+    const orphanWrappedDek = await wrapObjectDek(orphanDek, scopeEpochKey, {
+      objectId: raceCreateId,
+      scopeId,
+      epoch: 1,
+    });
+    mockR2.bucket.set(orphanR2Key, orphanEnvelope);
+    await database.db
+      .insertInto("cloud_state_uploads")
+      .values({
+        upload_id: orphanUploadId,
+        object_id: raceCreateId,
+        scope_id: scopeId,
+        owner_user_id: ALICE,
+        tier: "brain",
+        epoch: 1,
+        r2_key: orphanR2Key,
+        declared_size_bytes: orphanEnvelope.byteLength,
+        expires_at: new Date(Date.now() + 60_000),
+      })
+      .execute();
+
+    for (const expectedVersion of [0, 4]) {
+      const shreddedCommit = await bearerReq(
+        `/v1/cloud-state/objects/${raceCreateId}/upload-commit`,
+        aliceToken,
+        {
+          method: "POST",
+          json: {
+            uploadId: orphanUploadId,
+            wrappedDek: orphanWrappedDek,
+            contentHmac: orphanHmac,
+            expectedVersion,
+          },
+        },
+      );
+      expect(shreddedCommit.status).toBe(409);
+      const shreddedCommitErr = await body(
+        shreddedCommit,
+        "CloudStateObjectConflictError",
+      );
+      expect(shreddedCommitErr.error.code).toBe("conflict");
+      expect(shreddedCommitErr.conflict).toBeUndefined();
+    }
+
+    // 11c. CORS preflight allows If-Match header for cross-origin web sessions.
+    const corsPreflight = await app.request(
+      `/v1/cloud-state/objects/${objectId}`,
+      {
+        method: "OPTIONS",
+        headers: {
+          origin: APP_ORIGIN,
+          "access-control-request-method": "DELETE",
+          "access-control-request-headers":
+            "authorization,content-type,if-match",
+        },
+      },
+    );
+    expect(corsPreflight.status).toBe(204);
+    const allowedHeaders = (
+      corsPreflight.headers.get("access-control-allow-headers") ?? ""
+    )
+      .toLowerCase()
+      .split(",")
+      .map((h) => h.trim());
+    expect(allowedHeaders).toContain("if-match");
+
+    // 11d. Atomic upload ticket consumption: duplicate concurrent commit/compact and expired tickets fail with 404 without mutating state.
+    const replayStage = await stageEncryptedObject({
+      token: aliceToken,
+      scopeId,
+      objectId,
+      payload: { step: "single-consume" },
+    });
+    const replayTicket = await body(
+      replayStage.startRes,
+      "CloudStateObjectUploadTicket",
+    );
+    await putToR2(replayTicket.uploadUrl, replayStage.envelope);
+
+    const [dupCommitA, dupCommitB] = await Promise.all([
+      bearerReq(
+        `/v1/cloud-state/objects/${objectId}/upload-commit`,
+        aliceToken,
+        {
+          method: "POST",
+          json: {
+            uploadId: replayTicket.uploadId,
+            wrappedDek: replayStage.wrappedDek,
+            contentHmac: replayStage.contentHmac,
+          },
+        },
+      ),
+      bearerReq(
+        `/v1/cloud-state/objects/${objectId}/upload-commit`,
+        aliceToken,
+        {
+          method: "POST",
+          json: {
+            uploadId: replayTicket.uploadId,
+            wrappedDek: replayStage.wrappedDek,
+            contentHmac: replayStage.contentHmac,
+          },
+        },
+      ),
+    ]);
+    expect([dupCommitA.status, dupCommitB.status].sort()).toEqual([200, 404]);
+    const afterSingleConsume = await database.db
+      .selectFrom("cloud_state_objects")
+      .select(["version", "r2_key"])
+      .where("object_id", "=", objectId)
+      .executeTakeFirstOrThrow();
+    expect(afterSingleConsume.version).toBe(4);
+    expect(afterSingleConsume.r2_key).toBe(replayTicket.r2Key);
+
+    // Concurrent duplicate compact sharing one uploadId: strictly one 200 and one 404, version increments once.
+    const compactDupStage = await stageEncryptedObject({
+      token: aliceToken,
+      scopeId,
+      objectId,
+      payload: { step: "single-compact" },
+    });
+    const compactDupTicket = await body(
+      compactDupStage.startRes,
+      "CloudStateObjectUploadTicket",
+    );
+    await putToR2(compactDupTicket.uploadUrl, compactDupStage.envelope);
+
+    const [dupCompactA, dupCompactB] = await Promise.all([
+      bearerReq(`/v1/cloud-state/objects/${objectId}/compact`, aliceToken, {
+        method: "POST",
+        json: {
+          uploadId: compactDupTicket.uploadId,
+          epoch: 1,
+          wrappedDek: compactDupStage.wrappedDek,
+          contentHmac: compactDupStage.contentHmac,
+          upToSeq: 0,
+        },
+      }),
+      bearerReq(`/v1/cloud-state/objects/${objectId}/compact`, aliceToken, {
+        method: "POST",
+        json: {
+          uploadId: compactDupTicket.uploadId,
+          epoch: 1,
+          wrappedDek: compactDupStage.wrappedDek,
+          contentHmac: compactDupStage.contentHmac,
+          upToSeq: 0,
+        },
+      }),
+    ]);
+    expect([dupCompactA.status, dupCompactB.status].sort()).toEqual([200, 404]);
+    const afterSingleCompact = await database.db
+      .selectFrom("cloud_state_objects")
+      .select(["version", "r2_key"])
+      .where("object_id", "=", objectId)
+      .executeTakeFirstOrThrow();
+    expect(afterSingleCompact.version).toBe(5);
+    expect(afterSingleCompact.r2_key).toBe(compactDupTicket.r2Key);
+
+    // Expired ticket swept before commit/compact returns 404 and leaves object version & r2_key untouched.
+    const expiredStage = await stageEncryptedObject({
+      token: aliceToken,
+      scopeId,
+      objectId,
+      payload: { step: "expired" },
+    });
+    const expiredTicket = await body(
+      expiredStage.startRes,
+      "CloudStateObjectUploadTicket",
+    );
+    await putToR2(expiredTicket.uploadUrl, expiredStage.envelope);
+    await database.db
+      .updateTable("cloud_state_uploads")
+      .set({ expires_at: new Date(Date.now() - 5_000) })
+      .where("upload_id", "=", expiredTicket.uploadId)
+      .execute();
+    await sweepCloudState(database.db, mockR2.r2, log);
+
+    const expiredCommit = await bearerReq(
+      `/v1/cloud-state/objects/${objectId}/upload-commit`,
+      aliceToken,
+      {
+        method: "POST",
+        json: {
+          uploadId: expiredTicket.uploadId,
+          wrappedDek: expiredStage.wrappedDek,
+          contentHmac: expiredStage.contentHmac,
+          expectedVersion: 5,
+        },
+      },
+    );
+    expect(expiredCommit.status).toBe(404);
+
+    const expiredCompact = await bearerReq(
+      `/v1/cloud-state/objects/${objectId}/compact`,
+      aliceToken,
+      {
+        method: "POST",
+        json: {
+          uploadId: expiredTicket.uploadId,
+          epoch: 1,
+          wrappedDek: expiredStage.wrappedDek,
+          contentHmac: expiredStage.contentHmac,
+          upToSeq: 0,
+          expectedVersion: 5,
+        },
+      },
+    );
+    expect(expiredCompact.status).toBe(404);
+
+    const unchangedAfterExpired = await database.db
+      .selectFrom("cloud_state_objects")
+      .select(["version", "r2_key"])
+      .where("object_id", "=", objectId)
+      .executeTakeFirstOrThrow();
+    expect(unchangedAfterExpired.version).toBe(5);
+    expect(unchangedAfterExpired.r2_key).toBe(compactDupTicket.r2Key);
 
     // 12. Concurrent Promise.all keybag & identity-key creates with expectedVersion: 0 -> strictly one 201 and one 409 (zero 500).
     const ark = randomBytes(32);

@@ -678,10 +678,10 @@ export interface CloudStateObjectConflictDetail {
   uncompactedDeltaCount: number;
 }
 
-/** HTTP 409 Conflict body for atomic CAS version conflicts on Cloud State objects. */
+/** HTTP 409 Conflict body for Cloud State objects. Present `conflict` carries authoritative CAS state for merge-and-retry; absent `conflict` indicates a terminal conflict such as a crypto-shredded object. */
 export interface CloudStateObjectConflictError {
   error: ErrorDetail;
-  conflict: CloudStateObjectConflictDetail;
+  conflict?: CloudStateObjectConflictDetail;
 }
 
 /** Confirmation that an object's wrapped DEK was immediately crypto-shredded and its R2 blob deleted or scheduled for sweep. */
