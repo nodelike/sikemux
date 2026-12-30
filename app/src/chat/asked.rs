@@ -14,6 +14,8 @@ use crate::theme::{SPACE_2, SPACE_2H, SPACE_3, SPACE_4, TEXT_XS};
 const LEAST: Pixels = px(54.);
 const MOST: Pixels = px(162.);
 const LINE: Pixels = px(18.);
+/// What the cards keep in the shortest pane, enough to read that one is waiting.
+const PEEK: Pixels = px(48.);
 
 const CONTEXT: &str = "PermissionAsked";
 
@@ -81,7 +83,7 @@ impl CardRoom {
                 .children(cards);
             div()
                 .relative()
-                .min_h_0()
+                .min_h(PEEK)
                 .flex()
                 .flex_col()
                 .child(
