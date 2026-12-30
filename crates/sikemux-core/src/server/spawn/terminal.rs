@@ -199,6 +199,7 @@ pub(super) async fn spawn_terminal(
     core: &Arc<Core>,
     request: &HarnessRequest,
     prompt: String,
+    mut batch_slot: Option<messages::group::PendingBatchSlot>,
 ) -> Result<Value, String> {
     let opening = {
         let (core, request) = (core.clone(), request.clone());
@@ -217,12 +218,13 @@ pub(super) async fn spawn_terminal(
     }
     if opening.reports {
         if let Some(spec) = &opening.group {
-            messages::group::register_member(
+            messages::group::register_member_with_slot(
                 core,
                 &opening.lead_id,
                 &opening.agent_id,
                 &opening.name,
                 spec,
+                batch_slot.take(),
             );
         }
     }

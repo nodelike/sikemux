@@ -392,6 +392,7 @@ pub(super) fn start(
     hired: Option<&Hired>,
     resolved_role: Option<&super::super::role_routing::ResolvedRole>,
     group_registered: bool,
+    mut batch_slot: Option<messages::group::PendingBatchSlot>,
 ) -> Result<Opened, String> {
     let lead_id = request
         .agent_id
@@ -662,7 +663,14 @@ pub(super) fn start(
     }
     if reports && !group_registered {
         if let Some(spec) = &group {
-            messages::group::register_member(core, &lead_id, &agent_id, &named.name, spec);
+            messages::group::register_member_with_slot(
+                core,
+                &lead_id,
+                &agent_id,
+                &named.name,
+                spec,
+                batch_slot.take(),
+            );
         }
     }
     if let Some(was) = was {

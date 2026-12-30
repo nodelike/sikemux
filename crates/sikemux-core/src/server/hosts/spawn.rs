@@ -283,12 +283,13 @@ pub(crate) async fn spawn(
     request: &HarnessRequest,
     host: &str,
     prompt: String,
+    batch_slot: Option<crate::server::messages::group::PendingBatchSlot>,
 ) -> Result<Value, String> {
     if let Some(wanted) = text(&request.params, "resume") {
         return super::reopen::reopen(core, request, Some(host), wanted, prompt).await;
     }
     let link = find(core, host)?;
-    spawn_on(core, request, link, prompt, None, None).await
+    spawn_on(core, request, link, prompt, None, None, batch_slot).await
 }
 
 pub(crate) async fn spawn_on(
@@ -298,6 +299,7 @@ pub(crate) async fn spawn_on(
     prompt: String,
     placed_because: Option<String>,
     chosen: Option<super::place::ChosenCli>,
+    mut batch_slot: Option<crate::server::messages::group::PendingBatchSlot>,
 ) -> Result<Value, String> {
     let lead_id = request
         .agent_id
@@ -502,12 +504,13 @@ pub(crate) async fn spawn_on(
     let lead_id = request.agent_id.clone().unwrap_or_default();
     if reports {
         if let Some(spec) = &group_spec {
-            crate::server::messages::group::register_member(
+            crate::server::messages::group::register_member_with_slot(
                 core,
                 &lead_id,
                 &agent_id,
                 &named.name,
                 spec,
+                batch_slot.take(),
             );
         }
     }

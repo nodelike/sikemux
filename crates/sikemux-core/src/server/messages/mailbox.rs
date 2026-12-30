@@ -260,6 +260,8 @@ pub(super) struct State {
     pub(super) consult_hops: HashMap<String, ConsultHop>,
     /// Active completion barriers keyed by `lead_id::group_id`, persisted in `agent-mailbox.json`.
     pub(super) group_barriers: HashMap<String, super::group::GroupBarrier>,
+    /// Monotonic generation counter for `group_barriers` so stale batch slots cannot touch retries.
+    pub(super) next_group_generation: u64,
 }
 
 impl State {
@@ -314,7 +316,7 @@ impl State {
         let group_barriers = self
             .group_barriers
             .iter()
-            .filter(|(_, barrier)| !barrier.disarmed)
+            .filter(|(_, barrier)| !barrier.disarmed && !barrier.members.is_empty())
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         MailboxRecord {
@@ -349,9 +351,9 @@ impl Mailbox {
         let kept = Kept::new(data_dir, FILE);
         let mut record: MailboxRecord = kept.load();
         record.waiting.retain(|agent_id, _| known(agent_id));
-        record
-            .group_barriers
-            .retain(|_, barrier| !barrier.disarmed && known(&barrier.lead_id));
+        record.group_barriers.retain(|_, barrier| {
+            !barrier.disarmed && !barrier.members.is_empty() && known(&barrier.lead_id)
+        });
         for barrier in record.group_barriers.values_mut() {
             for member in &mut barrier.members {
                 if matches!(member.status, super::group::GroupMemberStatus::Active)
@@ -361,10 +363,17 @@ impl Mailbox {
                 }
             }
         }
+        let next_group_generation = record
+            .group_barriers
+            .values()
+            .map(|barrier| barrier.generation)
+            .max()
+            .unwrap_or(0);
         Self {
             state: Mutex::new(State {
                 waiting: record.waiting,
                 group_barriers: record.group_barriers,
+                next_group_generation,
                 ..State::default()
             }),
             kept,

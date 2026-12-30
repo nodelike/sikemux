@@ -102,8 +102,10 @@ pub(crate) struct GroupBarrier {
     pub(crate) created_at: u64,
     pub(crate) deadline_ms: u64,
     pub(crate) members: Vec<GroupMember>,
-    #[serde(default)]
+    #[serde(skip)]
     pub(crate) pending_spawns: usize,
+    #[serde(default)]
+    pub(crate) generation: u64,
     #[serde(default)]
     pub(crate) disarmed: bool,
 }
@@ -204,25 +206,67 @@ pub(crate) fn parse_group_spec(params: &Value) -> Result<Option<GroupSpec>, Stri
     }))
 }
 
+fn alloc_generation(next: &mut u64) -> u64 {
+    *next = next.saturating_add(1);
+    *next
+}
+
+/// RAII guard for one unregistered child slot in a `spawn_batch` barrier.
+/// Consuming the slot inside `register_member_with_slot` transfers the child from
+/// `pending_spawns` into `members` atomically; `Drop` releases the slot only if launch aborts
+/// before registration.
+pub(crate) struct PendingBatchSlot {
+    core: Arc<Core>,
+    lead_id: String,
+    group_id: String,
+    generation: u64,
+    consumed: bool,
+}
+
+impl PendingBatchSlot {
+    #[cfg(test)]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+impl Drop for PendingBatchSlot {
+    fn drop(&mut self) {
+        if self.consumed {
+            return;
+        }
+        self.consumed = true;
+        release_pending_spawn_and_notify(
+            &self.core,
+            &self.lead_id,
+            &self.group_id,
+            self.generation,
+        );
+    }
+}
+
 /// Reserves `count` in-flight batch spawns on the barrier for `(lead_id, spec.id)` before
 /// sibling launches run concurrently so an early-settling worker cannot flush or disarm the
 /// barrier before its siblings finish registering.
-pub(crate) fn reserve_batch(core: &Core, lead_id: &str, spec: &GroupSpec, count: usize) {
+pub(crate) fn reserve_batch(
+    core: &Arc<Core>,
+    lead_id: &str,
+    spec: &GroupSpec,
+    count: usize,
+) -> Vec<PendingBatchSlot> {
     if count == 0 {
-        return;
+        return Vec::new();
     }
     let now = epoch_ms();
     let deadline_ms = now.saturating_add(spec.timeout_ms);
     let key = GroupBarrier::key(lead_id, &spec.id);
-    let effective_deadline = core.harness().mailbox.change(|state| {
+    let (effective_deadline, generation) = core.harness().mailbox.change(|state| {
+        let next_gen = &mut state.next_group_generation;
         let barrier = match state.group_barriers.entry(key) {
             std::collections::hash_map::Entry::Occupied(occupied) => {
                 let existing = occupied.into_mut();
                 if existing.disarmed {
-                    if existing.pending_spawns > 0 {
-                        existing.pending_spawns = existing.pending_spawns.saturating_add(count);
-                        return None;
-                    }
+                    let generation = alloc_generation(next_gen);
                     *existing = GroupBarrier {
                         group_id: spec.id.clone(),
                         lead_id: lead_id.to_owned(),
@@ -231,6 +275,7 @@ pub(crate) fn reserve_batch(core: &Core, lead_id: &str, spec: &GroupSpec, count:
                         deadline_ms,
                         members: Vec::new(),
                         pending_spawns: count,
+                        generation,
                         disarmed: false,
                     };
                 } else {
@@ -239,33 +284,47 @@ pub(crate) fn reserve_batch(core: &Core, lead_id: &str, spec: &GroupSpec, count:
                 }
                 existing
             }
-            std::collections::hash_map::Entry::Vacant(vacant) => vacant.insert(GroupBarrier {
-                group_id: spec.id.clone(),
-                lead_id: lead_id.to_owned(),
-                policy: spec.policy,
-                created_at: now,
-                deadline_ms,
-                members: Vec::new(),
-                pending_spawns: count,
-                disarmed: false,
-            }),
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                let generation = alloc_generation(next_gen);
+                vacant.insert(GroupBarrier {
+                    group_id: spec.id.clone(),
+                    lead_id: lead_id.to_owned(),
+                    policy: spec.policy,
+                    created_at: now,
+                    deadline_ms,
+                    members: Vec::new(),
+                    pending_spawns: count,
+                    generation,
+                    disarmed: false,
+                })
+            }
         };
-        Some(barrier.deadline_ms)
+        (barrier.deadline_ms, barrier.generation)
     });
-    if let Some(deadline) = effective_deadline {
-        core.harness().mailbox.wake.at(deadline);
-    }
+    core.harness().mailbox.wake.at(effective_deadline);
+    (0..count)
+        .map(|_| PendingBatchSlot {
+            core: core.clone(),
+            lead_id: lead_id.to_owned(),
+            group_id: spec.id.clone(),
+            generation,
+            consumed: false,
+        })
+        .collect()
 }
 
-/// Decrements `pending_spawns` after a reserved batch child finishes launching (whether it
-/// registered or failed to start). Cleans up an empty or already-disarmed barrier once all
-/// in-flight spawns drain, and flushes the consolidated digest if all registered members settled.
-pub(crate) fn release_pending_spawn_and_notify(core: &Core, lead_id: &str, group_id: &str) {
+/// Decrements `pending_spawns` when an unconsumed batch child aborts before registering.
+/// Ignores stale slots from older generations, removes empty or drained tombstones, and flushes
+/// the consolidated digest if all registered members have already settled.
+fn release_pending_spawn_and_notify(core: &Core, lead_id: &str, group_id: &str, generation: u64) {
     let key = GroupBarrier::key(lead_id, group_id);
     let mut ready = None;
     core.harness().mailbox.change(|state| {
         let mut remove = false;
         if let Some(barrier) = state.group_barriers.get_mut(&key) {
+            if barrier.generation != generation {
+                return;
+            }
             barrier.pending_spawns = barrier.pending_spawns.saturating_sub(1);
             if barrier.disarmed {
                 if barrier.pending_spawns == 0 {
@@ -294,12 +353,15 @@ pub(crate) fn release_pending_spawn_and_notify(core: &Core, lead_id: &str, group
         core.harness().mailbox.change(|state| {
             let key = GroupBarrier::key(&barrier.lead_id, &barrier.group_id);
             if let Some(existing) = state.group_barriers.get_mut(&key) {
-                existing.disarmed = false;
+                if existing.generation == barrier.generation {
+                    existing.disarmed = false;
+                }
             }
         });
     }
 }
 
+#[cfg(test)]
 pub(crate) fn register_member(
     core: &Core,
     lead_id: &str,
@@ -307,18 +369,52 @@ pub(crate) fn register_member(
     name: &str,
     spec: &GroupSpec,
 ) {
+    register_member_with_slot(core, lead_id, agent_id, name, spec, None);
+}
+
+pub(crate) fn register_member_with_slot(
+    core: &Core,
+    lead_id: &str,
+    agent_id: &str,
+    name: &str,
+    spec: &GroupSpec,
+    slot: Option<PendingBatchSlot>,
+) {
     let now = epoch_ms();
     let deadline_ms = now.saturating_add(spec.timeout_ms);
     let key = GroupBarrier::key(lead_id, &spec.id);
+    let matching_slot = slot.filter(|s| s.lead_id == lead_id && s.group_id == spec.id);
     let effective_deadline = core.harness().mailbox.change(|state| {
+        if let Some(mut slot) = matching_slot {
+            slot.consumed = true;
+            let mut remove = false;
+            let deadline = match state.group_barriers.get_mut(&key) {
+                Some(existing) if existing.generation == slot.generation => {
+                    existing.pending_spawns = existing.pending_spawns.saturating_sub(1);
+                    if existing.disarmed {
+                        if existing.pending_spawns == 0 {
+                            remove = true;
+                        }
+                        None
+                    } else {
+                        existing.deadline_ms = existing.deadline_ms.max(deadline_ms);
+                        upsert_member(existing, agent_id, name);
+                        Some(existing.deadline_ms)
+                    }
+                }
+                _ => None,
+            };
+            if remove {
+                state.group_barriers.remove(&key);
+            }
+            return deadline;
+        }
+        let next_gen = &mut state.next_group_generation;
         let barrier = match state.group_barriers.entry(key) {
             std::collections::hash_map::Entry::Occupied(occupied) => {
                 let existing = occupied.into_mut();
                 if existing.disarmed {
-                    // Late sibling from an already-disarmed batch must not re-arm the barrier.
-                    if existing.pending_spawns > 0 {
-                        return None;
-                    }
+                    let generation = alloc_generation(next_gen);
                     *existing = GroupBarrier {
                         group_id: spec.id.clone(),
                         lead_id: lead_id.to_owned(),
@@ -327,6 +423,7 @@ pub(crate) fn register_member(
                         deadline_ms,
                         members: Vec::new(),
                         pending_spawns: 0,
+                        generation,
                         disarmed: false,
                     };
                 } else {
@@ -334,31 +431,39 @@ pub(crate) fn register_member(
                 }
                 existing
             }
-            std::collections::hash_map::Entry::Vacant(vacant) => vacant.insert(GroupBarrier {
-                group_id: spec.id.clone(),
-                lead_id: lead_id.to_owned(),
-                policy: spec.policy,
-                created_at: now,
-                deadline_ms,
-                members: Vec::new(),
-                pending_spawns: 0,
-                disarmed: false,
-            }),
+            std::collections::hash_map::Entry::Vacant(vacant) => {
+                let generation = alloc_generation(next_gen);
+                vacant.insert(GroupBarrier {
+                    group_id: spec.id.clone(),
+                    lead_id: lead_id.to_owned(),
+                    policy: spec.policy,
+                    created_at: now,
+                    deadline_ms,
+                    members: Vec::new(),
+                    pending_spawns: 0,
+                    generation,
+                    disarmed: false,
+                })
+            }
         };
-        if let Some(member) = barrier.members.iter_mut().find(|m| m.agent_id == agent_id) {
-            member.name = name.to_owned();
-            member.status = GroupMemberStatus::Active;
-        } else {
-            barrier.members.push(GroupMember {
-                agent_id: agent_id.to_owned(),
-                name: name.to_owned(),
-                status: GroupMemberStatus::Active,
-            });
-        }
+        upsert_member(barrier, agent_id, name);
         Some(barrier.deadline_ms)
     });
     if let Some(deadline) = effective_deadline {
         core.harness().mailbox.wake.at(deadline);
+    }
+}
+
+fn upsert_member(barrier: &mut GroupBarrier, agent_id: &str, name: &str) {
+    if let Some(member) = barrier.members.iter_mut().find(|m| m.agent_id == agent_id) {
+        member.name = name.to_owned();
+        member.status = GroupMemberStatus::Active;
+    } else {
+        barrier.members.push(GroupMember {
+            agent_id: agent_id.to_owned(),
+            name: name.to_owned(),
+            status: GroupMemberStatus::Active,
+        });
     }
 }
 
@@ -644,7 +749,9 @@ pub(crate) fn note_person_ask_and_notify(core: &Core, worker_id: &str, summary: 
         core.harness().mailbox.change(|state| {
             let key = GroupBarrier::key(&barrier.lead_id, &barrier.group_id);
             if let Some(existing) = state.group_barriers.get_mut(&key) {
-                existing.disarmed = false;
+                if existing.generation == barrier.generation {
+                    existing.disarmed = false;
+                }
             }
         });
     }
@@ -689,7 +796,9 @@ pub(crate) fn close_member_and_notify(core: &Core, worker_id: &str) {
         core.harness().mailbox.change(|state| {
             let key = GroupBarrier::key(&barrier.lead_id, &barrier.group_id);
             if let Some(existing) = state.group_barriers.get_mut(&key) {
-                existing.disarmed = false;
+                if existing.generation == barrier.generation {
+                    existing.disarmed = false;
+                }
             }
         });
     }
@@ -701,19 +810,23 @@ pub(crate) fn close_member_and_notify(core: &Core, worker_id: &str) {
 pub(crate) fn unregister_member_and_notify(core: &Core, worker_id: &str) {
     let mut ready = None;
     core.harness().mailbox.change(|state| {
-        let Some(barrier) = state
+        let mut remove_key = None;
+        if let Some((key, barrier)) = state
             .group_barriers
-            .values_mut()
-            .find(|b| !b.disarmed && b.members.iter().any(|m| m.agent_id == worker_id))
-        else {
-            return;
-        };
-        barrier.members.retain(|m| m.agent_id != worker_id);
-        if barrier.members.is_empty() && barrier.pending_spawns == 0 {
-            barrier.disarmed = true;
-        } else if barrier.all_settled() {
-            barrier.disarmed = true;
-            ready = Some(barrier.clone());
+            .iter_mut()
+            .find(|(_, b)| !b.disarmed && b.members.iter().any(|m| m.agent_id == worker_id))
+        {
+            barrier.members.retain(|m| m.agent_id != worker_id);
+            if barrier.members.is_empty() && barrier.pending_spawns == 0 {
+                barrier.disarmed = true;
+                remove_key = Some(key.clone());
+            } else if barrier.all_settled() {
+                barrier.disarmed = true;
+                ready = Some(barrier.clone());
+            }
+        }
+        if let Some(key) = remove_key {
+            state.group_barriers.remove(&key);
         }
     });
     let Some(barrier) = ready else {
@@ -728,7 +841,9 @@ pub(crate) fn unregister_member_and_notify(core: &Core, worker_id: &str) {
         core.harness().mailbox.change(|state| {
             let key = GroupBarrier::key(&barrier.lead_id, &barrier.group_id);
             if let Some(existing) = state.group_barriers.get_mut(&key) {
-                existing.disarmed = false;
+                if existing.generation == barrier.generation {
+                    existing.disarmed = false;
+                }
             }
         });
     }

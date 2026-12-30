@@ -186,7 +186,7 @@ pub(crate) async fn spawn(core: &Arc<Core>, request: &HarnessRequest) -> Result<
         Some(ask) => Some(super::questions::check_open_ask_for_update(core, ask)?),
         None => None,
     };
-    let answer = spawn_inner(core, request).await?;
+    let answer = spawn_inner(core, request, None).await?;
     if let Some(ask_id) = updating_ask {
         if let Some(agent_id) = answer.get("agentId").and_then(Value::as_str) {
             let mut updater = super::questions::asker_for_agent(core, agent_id);
@@ -438,61 +438,38 @@ fn prepare_batch_requests(request: &HarnessRequest) -> Result<PreparedBatch, Str
     })
 }
 
-struct PendingBatchSlot {
-    core: Arc<Core>,
-    lead_id: String,
-    group_id: String,
-}
-
-impl Drop for PendingBatchSlot {
-    fn drop(&mut self) {
-        messages::group::release_pending_spawn_and_notify(
-            &self.core,
-            &self.lead_id,
-            &self.group_id,
-        );
-    }
-}
-
 async fn spawn_batch(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
     let prepared = prepare_batch_requests(request)?;
     super::swarm_safety::check_not_frozen(core)?;
 
-    let batch_barrier = match (&prepared.group, request.agent_id.as_deref()) {
+    let mut batch_slots = match (&prepared.group, request.agent_id.as_deref()) {
         (Some(spec), Some(lead_id)) if prepared.reporting_count > 0 => {
-            messages::group::reserve_batch(core, lead_id, spec, prepared.reporting_count);
-            Some((lead_id.to_owned(), spec.id.clone()))
+            messages::group::reserve_batch(core, lead_id, spec, prepared.reporting_count)
+                .into_iter()
         }
-        _ => None,
+        _ => Vec::new().into_iter(),
     };
 
-    let futs = prepared
+    let futs: Vec<_> = prepared
         .children
         .into_iter()
         .enumerate()
         .map(|(idx, (child, item_reports))| {
             let core = core.clone();
-            let slot = item_reports.then(|| {
-                batch_barrier
-                    .as_ref()
-                    .map(|(lead_id, group_id)| PendingBatchSlot {
-                        core: core.clone(),
-                        lead_id: lead_id.clone(),
-                        group_id: group_id.clone(),
-                    })
-            });
+            let slot = item_reports.then(|| batch_slots.next()).flatten();
             async move {
-                let _slot = slot.flatten();
                 let title = child
                     .params
                     .get("title")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
-                let result = spawn_inner(&core, &child).await;
+                let result = spawn_inner(&core, &child, slot).await;
                 (idx, title, result)
             }
-        });
+        })
+        .collect();
+    debug_assert!(batch_slots.next().is_none());
     let outcomes = futures_util::future::join_all(futs).await;
 
     let mut spawned = Vec::new();
@@ -575,7 +552,11 @@ async fn spawn_batch(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
     Ok(out)
 }
 
-async fn spawn_inner(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, String> {
+async fn spawn_inner(
+    core: &Arc<Core>,
+    request: &HarnessRequest,
+    mut batch_slot: Option<messages::group::PendingBatchSlot>,
+) -> Result<Value, String> {
     let prompt = match request.params.get("prompt") {
         Some(Value::String(prompt)) if !prompt.trim().is_empty() && prompt.len() <= MAX_PROMPT_BYTES => {
             prompt.clone()
@@ -646,7 +627,7 @@ async fn spawn_inner(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
         if explicit_host.is_some()
             && text_param(&request.params, "resume", MAX_SESSION_ID_CHARS)?.is_some()
         {
-            return elsewhere::spawn(core, request, host, prompt).await;
+            return elsewhere::spawn(core, request, host, prompt, batch_slot).await;
         }
         let lead_id = request
             .agent_id
@@ -815,7 +796,10 @@ async fn spawn_inner(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
             };
             match resolved {
                 Ok(super::hosts::place::Target::ExplicitRemote { link, _guard }) => {
-                    return elsewhere::spawn_on(core, request, link, prompt, None, None).await;
+                    return elsewhere::spawn_on(
+                        core, request, link, prompt, None, None, batch_slot,
+                    )
+                    .await;
                 }
                 Ok(super::hosts::place::Target::PlacedRemote {
                     link,
@@ -830,6 +814,7 @@ async fn spawn_inner(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
                         prompt,
                         Some(placed_because),
                         Some(*chosen),
+                        batch_slot,
                     )
                     .await;
                 }
@@ -900,7 +885,7 @@ async fn spawn_inner(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
                 },
             )
             .await?;
-            return spawn_terminal(core, request, prompt).await;
+            return spawn_terminal(core, request, prompt, batch_slot).await;
         }
         Some(Value::String(mode)) if mode == "terminal" => {
             return Err("resume reopens the session as a chat; leave mode out".into())
@@ -985,12 +970,13 @@ async fn spawn_inner(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
                     super::swarm_safety::bind_queued_agent(core, &ticket.id, &hired.agent_id);
                     if reports {
                         if let Some(spec) = &parsed_group {
-                            messages::group::register_member(
+                            messages::group::register_member_with_slot(
                                 core,
                                 &lead_id,
                                 &hired.agent_id,
                                 &hired.name,
                                 spec,
+                                batch_slot.take(),
                             );
                         }
                     }
@@ -1067,6 +1053,7 @@ async fn spawn_inner(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
                             read_only,
                             Some(hired_bg.clone()),
                             None,
+                            None,
                         )
                         .await;
                         drop(permit);
@@ -1113,6 +1100,7 @@ async fn spawn_inner(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value
         read_only,
         None,
         placed_reason,
+        batch_slot,
     )
     .await?
     {
@@ -1150,6 +1138,7 @@ async fn start_local_after_permit(
     read_only: bool,
     pre_hired: Option<Hired>,
     placed_reason: Option<String>,
+    batch_slot: Option<messages::group::PendingBatchSlot>,
 ) -> Result<LocalStartOutcome, String> {
     if saved.is_none() {
         let book = core.workspaces().accounts().unwrap_or_default();
@@ -1267,6 +1256,7 @@ async fn start_local_after_permit(
                 named.as_ref(),
                 resolved_role.as_ref(),
                 group_registered,
+                batch_slot,
             )
             .map_err(Into::into)
         })
