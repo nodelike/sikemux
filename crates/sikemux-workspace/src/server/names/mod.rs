@@ -359,6 +359,8 @@ impl Names {
     /// Names a project's chief, @Chief, as the person would have.
     pub fn name_chief(&self, agent_id: &str, project: &str) {
         let mut book = self.book.locked();
+        book.closed_lineage
+            .retain(|closed| closed.agent_id != agent_id);
         if let Some(entry) = book.entry_mut(agent_id) {
             entry.name = CHIEF.to_owned();
             entry.chosen = true;
@@ -437,45 +439,94 @@ impl Names {
             .is_some_and(|entry| entry.active_elsewhere)
     }
 
-    /// Records closed/disconnected or remote-lead-synced lineage entries so
-    /// commit attribution and lead chains stay intact without an open entry.
-    pub fn record_lineages(&self, entries: Vec<LineageEntry>) {
-        if entries.is_empty() {
+    /// Whether `agent_id` is already recorded locally outside `lead_id`'s remote lineage scope
+    /// (including `lead_id` itself, any active entry, closed session, closed lead, or closed
+    /// lineage entry not already descending from `lead_id`).
+    pub fn is_owned_outside_lead(&self, agent_id: &str, lead_id: &str) -> bool {
+        if agent_id == lead_id {
+            return true;
+        }
+        let book = self.book.locked();
+        if book.agents.iter().any(|entry| entry.agent_id == agent_id)
+            || book
+                .closed_sessions
+                .iter()
+                .any(|closed| closed.agent_id == agent_id)
+            || book.closed_leads.contains_key(agent_id)
+        {
+            return true;
+        }
+        book.closed_lineage
+            .iter()
+            .any(|closed| closed.agent_id == agent_id)
+            && !book.leads_any(lead_id, agent_id)
+    }
+
+    /// Records remote-lead-synced lineage entries scoped strictly to descendants of `scope_lead`.
+    /// Refuses to overwrite active `agents`, `closed_sessions`, `closed_leads`, or `closed_lineage`
+    /// entries owned outside `scope_lead`, and refuses to reparent existing `closed_lineage` entries.
+    pub fn record_lineages(&self, scope_lead: &str, entries: Vec<LineageEntry>) {
+        if scope_lead.is_empty() || entries.is_empty() {
             return;
         }
         let mut book = self.book.locked();
         let mut changed = false;
         for item in entries {
-            if item.agent_id.is_empty() || item.lead.as_deref() == Some(item.agent_id.as_str()) {
+            if item.agent_id.is_empty()
+                || item.agent_id == scope_lead
+                || item.lead.is_none()
+                || item.lead.as_deref() == Some(item.agent_id.as_str())
+            {
                 continue;
             }
             if book
                 .agents
                 .iter()
                 .any(|entry| entry.agent_id == item.agent_id)
-                && item.active_elsewhere
+                || book
+                    .closed_sessions
+                    .iter()
+                    .any(|closed| closed.agent_id == item.agent_id)
+                || book.closed_leads.contains_key(&item.agent_id)
             {
                 continue;
             }
-            let existing = book
+            if let Some(pos) = book
                 .closed_lineage
                 .iter()
                 .position(|entry| entry.agent_id == item.agent_id)
-                .and_then(|pos| book.closed_lineage.remove(pos));
-            let merged = ClosedLineage {
+            {
+                let same_owner = book.leads_any(scope_lead, &item.agent_id)
+                    && book
+                        .closed_lineage
+                        .get(pos)
+                        .is_some_and(|existing| existing.lead == item.lead);
+                if !same_owner {
+                    continue;
+                }
+                let existing = book.closed_lineage.remove(pos);
+                let merged = ClosedLineage {
+                    agent_id: item.agent_id,
+                    name: item
+                        .name
+                        .or_else(|| existing.as_ref().and_then(|e| e.name.clone())),
+                    lead: existing.as_ref().and_then(|e| e.lead.clone()).or(item.lead),
+                    project: item
+                        .project
+                        .or_else(|| existing.as_ref().and_then(|e| e.project.clone())),
+                    active_elsewhere: item.active_elsewhere,
+                };
+                book.closed_lineage.push_front(merged);
+                changed = true;
+                continue;
+            }
+            book.closed_lineage.push_front(ClosedLineage {
                 agent_id: item.agent_id,
-                name: item
-                    .name
-                    .or_else(|| existing.as_ref().and_then(|e| e.name.clone())),
-                lead: item
-                    .lead
-                    .or_else(|| existing.as_ref().and_then(|e| e.lead.clone())),
-                project: item
-                    .project
-                    .or_else(|| existing.as_ref().and_then(|e| e.project.clone())),
+                name: item.name,
+                lead: item.lead,
+                project: item.project,
                 active_elsewhere: item.active_elsewhere,
-            };
-            book.closed_lineage.push_front(merged);
+            });
             changed = true;
         }
         if changed {
@@ -1049,13 +1100,18 @@ impl Names {
         self.book.locked().leads(lead, agent_id)
     }
 
+    /// Direct authoritative lead of `agent_id`, open or closed.
+    pub fn direct_lead(&self, agent_id: &str) -> Option<String> {
+        self.book.locked().direct_lead(agent_id).map(str::to_owned)
+    }
+
     /// The agent that started `agent_id`, open or closed, the one that started that, and so on up.
     pub fn leads_of(&self, agent_id: &str) -> Vec<String> {
         let book = self.book.locked();
         let mut leads = Vec::new();
         let mut seen = HashSet::from([agent_id]);
         let mut current = agent_id;
-        while let Some(parent) = book.parent(current).or_else(|| book.closed_lead(current)) {
+        while let Some(parent) = book.direct_lead(current) {
             if !seen.insert(parent) {
                 break;
             }
@@ -1455,15 +1511,27 @@ impl Book {
         }
     }
 
-    fn closed_lead(&self, agent_id: &str) -> Option<&str> {
-        (self.closed_sessions.iter())
+    /// Authoritative direct lead of `agent_id`, open or closed.
+    /// Never falls through from an existing `agents` (`parent: None`) or
+    /// `closed_sessions` (`lead: None`) entry into `closed_lineage`.
+    fn direct_lead(&self, agent_id: &str) -> Option<&str> {
+        if let Some(entry) = self.agents.iter().find(|entry| entry.agent_id == agent_id) {
+            return entry.parent.as_deref();
+        }
+        if let Some(parent) = self.closed_leads.get(agent_id) {
+            return Some(parent.as_str());
+        }
+        if let Some(closed) = self
+            .closed_sessions
+            .iter()
+            .find(|closed| closed.agent_id == agent_id)
+        {
+            return closed.lead.as_deref();
+        }
+        self.closed_lineage
+            .iter()
             .find(|closed| closed.agent_id == agent_id)
             .and_then(|closed| closed.lead.as_deref())
-            .or_else(|| {
-                (self.closed_lineage.iter())
-                    .find(|closed| closed.agent_id == agent_id)
-                    .and_then(|closed| closed.lead.as_deref())
-            })
     }
 
     fn leads(&self, lead: &str, agent_id: &str) -> bool {
@@ -1481,7 +1549,7 @@ impl Book {
     fn leads_any(&self, lead: &str, agent_id: &str) -> bool {
         let mut seen = HashSet::from([agent_id]);
         let mut current = agent_id;
-        while let Some(parent) = self.parent(current).or_else(|| self.closed_lead(current)) {
+        while let Some(parent) = self.direct_lead(current) {
             if parent == lead {
                 return true;
             }
@@ -1552,9 +1620,9 @@ impl Book {
                     });
                     self.closed_lineage.truncate(MAX_CLOSED_SESSIONS);
                 }
-            }
-            if let Some(parent) = entry.parent {
-                self.closed_leads.insert(entry.agent_id, parent);
+                if let Some(parent) = entry.parent {
+                    self.closed_leads.insert(entry.agent_id, parent);
+                }
             }
         }
         self.prune_closed_leads();
@@ -2173,26 +2241,170 @@ mod tests {
         assert!(!names.knows_agent("agent-never-started"));
         assert!(names.leads_of("agent-never-started").is_empty());
 
-        names.record_lineages(vec![
-            LineageEntry {
-                agent_id: "agent-yugi".into(),
-                name: Some("Yugi".into()),
-                lead: Some("agent-chief".into()),
-                project: Some("/studio".into()),
-                active_elsewhere: false,
-            },
-            LineageEntry {
-                agent_id: "agent-kikoru".into(),
-                name: Some("Kikoru".into()),
-                lead: Some("agent-chief".into()),
-                project: Some("/studio".into()),
-                active_elsewhere: true,
-            },
-        ]);
+        names.record_lineages(
+            "agent-chief",
+            vec![
+                LineageEntry {
+                    agent_id: "agent-yugi".into(),
+                    name: Some("Yugi".into()),
+                    lead: Some("agent-chief".into()),
+                    project: Some("/studio".into()),
+                    active_elsewhere: false,
+                },
+                LineageEntry {
+                    agent_id: "agent-kikoru".into(),
+                    name: Some("Kikoru".into()),
+                    lead: Some("agent-chief".into()),
+                    project: Some("/studio".into()),
+                    active_elsewhere: true,
+                },
+            ],
+        );
         assert!(names.knows_agent("agent-yugi"));
         assert_eq!(names.name("agent-yugi").as_deref(), Some("Yugi"));
         assert_eq!(names.leads_of("agent-yugi"), vec!["agent-chief".to_owned()]);
         assert!(!names.is_active_elsewhere("agent-yugi"));
         assert!(names.is_active_elsewhere("agent-kikoru"));
+    }
+
+    #[test]
+    fn merge_and_unmerge_projects_preserve_closed_lineage_and_name_chief_clears_stale_entry() {
+        let names = Names::new(None);
+        let open = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
+        names.give(
+            Starting {
+                agent_id: "agent-old-chief",
+                project: "/src".into(),
+                provider: Some("claude"),
+                resume_id: None,
+            },
+            open(&["agent-old-chief"]),
+        );
+        names.give(
+            Starting {
+                agent_id: "agent-new-chief",
+                project: "/into".into(),
+                provider: Some("claude"),
+                resume_id: None,
+            },
+            open(&["agent-old-chief", "agent-new-chief"]),
+        );
+        names
+            .hire(
+                Worker {
+                    agent_id: "agent-closed-w",
+                    lead: "agent-old-chief",
+                    project: Some("/src".into()),
+                    provider: "claude",
+                    session: None,
+                    reports: true,
+                    task: None,
+                },
+                open(&["agent-old-chief", "agent-new-chief", "agent-closed-w"]),
+            )
+            .unwrap();
+        // Mark seen, then close without session -> lands in closed_lineage.
+        names.settle(open(&[
+            "agent-old-chief",
+            "agent-new-chief",
+            "agent-closed-w",
+        ]));
+        names.settle(open(&["agent-old-chief", "agent-new-chief"]));
+        assert!(names.get("agent-closed-w").is_none());
+        assert_eq!(
+            names.leads_of("agent-closed-w"),
+            vec!["agent-old-chief".to_owned()]
+        );
+
+        let sources = vec!["/src".to_owned()];
+        let stood_down = open(&["agent-old-chief"]);
+        let before = names.before_merge(&sources, &stood_down);
+        names.merge_projects(
+            &sources,
+            "/into",
+            &stood_down,
+            Some("agent-new-chief"),
+            open(&["agent-old-chief", "agent-new-chief"]),
+        );
+        assert_eq!(
+            names.leads_of("agent-closed-w"),
+            vec!["agent-new-chief".to_owned()]
+        );
+        assert_eq!(
+            names
+                .book
+                .locked()
+                .closed_lineage
+                .iter()
+                .find(|c| c.agent_id == "agent-closed-w")
+                .and_then(|c| c.project.as_deref()),
+            Some("/into")
+        );
+
+        names.unmerge_projects(&before, "/into");
+        assert_eq!(
+            names.leads_of("agent-closed-w"),
+            vec!["agent-old-chief".to_owned()]
+        );
+        assert_eq!(
+            names
+                .book
+                .locked()
+                .closed_lineage
+                .iter()
+                .find(|c| c.agent_id == "agent-closed-w")
+                .and_then(|c| c.project.as_deref()),
+            Some("/src")
+        );
+
+        // P2-3: name_chief purges stale closed_lineage for that agent_id, and forget does not
+        // record closed_leads even when another agent points at it.
+        names.name_chief("agent-closed-w", "/src");
+        assert!(names
+            .book
+            .locked()
+            .closed_lineage
+            .iter()
+            .all(|c| c.agent_id != "agent-closed-w"));
+        assert!(names.leads_of("agent-closed-w").is_empty());
+
+        names
+            .hire(
+                Worker {
+                    agent_id: "agent-mid-forgot",
+                    lead: "agent-new-chief",
+                    project: Some("/into".into()),
+                    provider: "claude",
+                    session: None,
+                    reports: true,
+                    task: None,
+                },
+                open(&["agent-new-chief", "agent-mid-forgot"]),
+            )
+            .unwrap();
+        names
+            .hire(
+                Worker {
+                    agent_id: "agent-leaf-under-forgot",
+                    lead: "agent-mid-forgot",
+                    project: Some("/into".into()),
+                    provider: "claude",
+                    session: None,
+                    reports: true,
+                    task: None,
+                },
+                open(&[
+                    "agent-new-chief",
+                    "agent-mid-forgot",
+                    "agent-leaf-under-forgot",
+                ]),
+            )
+            .unwrap();
+        names.forget("agent-mid-forgot");
+        assert!(!names
+            .book
+            .locked()
+            .closed_leads
+            .contains_key("agent-mid-forgot"));
     }
 }

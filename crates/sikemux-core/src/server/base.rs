@@ -664,9 +664,7 @@ pub(super) fn repo_above() -> RepoAbove {
             let mut current = agent.to_owned();
             while let Some(parent) = core
                 .names()
-                .leads_of(&current)
-                .into_iter()
-                .next()
+                .direct_lead(&current)
                 .or_else(|| core.hosts().team.lead_of(&current))
             {
                 if !seen.insert(parent.clone()) {
@@ -685,9 +683,6 @@ pub(super) fn repo_above() -> RepoAbove {
             }
             if let Some(foreign) = core.hosts().team.get(agent) {
                 return core.hosts().is_connected(&foreign.host);
-            }
-            if core.names().get(agent).is_some() {
-                return true;
             }
             core.names().is_active_elsewhere(agent)
         },

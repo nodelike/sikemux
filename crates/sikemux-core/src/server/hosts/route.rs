@@ -1302,6 +1302,7 @@ pub(crate) fn stop_worker(core: &Core, agent_id: &str) {
     else {
         return;
     };
+    record_closed_foreign(core, &worker);
     core.hosts().team.remove(agent_id);
     core.harness()
         .note_agent(&worker.project, Happened::Gone.kind(), agent_id);

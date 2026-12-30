@@ -312,14 +312,26 @@ fn push_from(
                 || of.is_some_and(|of| sessions.iter().any(|session| session == of))
         };
         let commit_authors = verified(core, dir, commit)?;
+        let same_lead_closed_sibling = |author_chat: &str| {
+            if (core.repo_above().agent_is_active)(core, author_chat) {
+                return false;
+            }
+            let author_leads = (core.repo_above().agent_leads)(core, author_chat);
+            for (idx, lead) in author_leads.iter().enumerate() {
+                if caller_leads.contains(lead) {
+                    return author_leads
+                        .iter()
+                        .take(idx)
+                        .all(|between| !(core.repo_above().agent_is_active)(core, between));
+                }
+            }
+            false
+        };
         let closed_same_lead_sibling = allow_closed_sibling
             && !commit_authors.is_empty()
             && commit_authors.iter().all(|author| {
                 is_me(&author.chat, author.session.as_deref())
-                    || (!(core.repo_above().agent_is_active)(core, &author.chat)
-                        && (core.repo_above().agent_leads)(core, &author.chat)
-                            .iter()
-                            .any(|lead| caller_leads.contains(lead)))
+                    || same_lead_closed_sibling(&author.chat)
             });
         let mine = whole_branch
             || (all_or_none && commit_authors.is_empty())

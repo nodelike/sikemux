@@ -88,43 +88,64 @@ pub(crate) fn apply_lead_lineage(
     if !is_tool_agent_id(lead_id) || entries.is_empty() {
         return;
     }
+    // Deduplicate by agent_id before building the parent map, reject `lead_id` itself,
+    // and require every propagated entry to have a valid non-self parent.
+    let mut seen_ids = std::collections::HashSet::new();
     let valid: Vec<_> = entries
         .into_iter()
         .take(MAX_PROPAGATED_LINEAGE)
         .filter(|entry| {
+            let Some(parent) = entry.lead.as_deref() else {
+                return false;
+            };
             is_tool_agent_id(&entry.agent_id)
-                && entry.lead.as_deref().is_none_or(is_tool_agent_id)
-                && entry.lead.as_deref() != Some(entry.agent_id.as_str())
+                && entry.agent_id != lead_id
+                && is_tool_agent_id(parent)
+                && parent != entry.agent_id
+                && seen_ids.insert(entry.agent_id.clone())
         })
         .collect();
-    let parents: std::collections::HashMap<&str, Option<&str>> = valid
+    let parents: std::collections::HashMap<&str, &str> = valid
         .iter()
-        .map(|entry| (entry.agent_id.as_str(), entry.lead.as_deref()))
+        .filter_map(|entry| {
+            entry
+                .lead
+                .as_deref()
+                .map(|parent| (entry.agent_id.as_str(), parent))
+        })
         .collect();
-    let under_lead = |start: &str| {
-        if start == lead_id {
-            return true;
+    let open = core.open_agents();
+    let owned_outside_lead = |id: &str| -> bool {
+        id != lead_id
+            && (open.contains(id)
+                || core.hosts().team.knows(id)
+                || core.names().is_owned_outside_lead(id, lead_id))
+    };
+    // Every accepted entry and every intermediate parent strictly below `lead_id` must
+    // chain cleanly to `lead_id` without touching any locally known agent outside `lead_id`.
+    let under_lead = |start: &str| -> bool {
+        if start == lead_id || owned_outside_lead(start) {
+            return false;
         }
         let mut seen = std::collections::HashSet::from([start]);
         let mut current = start;
-        while let Some(Some(parent)) = parents.get(current) {
-            if *parent == lead_id {
+        while let Some(&parent) = parents.get(current) {
+            if parent == lead_id {
                 return true;
             }
-            if !seen.insert(*parent) {
+            if owned_outside_lead(parent) || !seen.insert(parent) {
                 return false;
             }
             current = parent;
         }
         false
     };
-    let open = core.open_agents();
     let filtered: Vec<_> = valid
         .iter()
-        .filter(|entry| !open.contains(&entry.agent_id) && under_lead(&entry.agent_id))
+        .filter(|entry| under_lead(&entry.agent_id))
         .cloned()
         .collect();
-    core.names().record_lineages(filtered);
+    core.names().record_lineages(lead_id, filtered);
 }
 
 /// Lightweight Iroh delta catchup carried on `hosts/spawn` so remote workers (`temple` / Org

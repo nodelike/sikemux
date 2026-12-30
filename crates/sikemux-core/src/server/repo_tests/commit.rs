@@ -146,12 +146,14 @@ impl TwoRepos {
         });
         let draft = serde_json::from_value(draft).unwrap();
         core.workspaces().put_agent_draft(draft).unwrap();
-        let lead = serde_json::json!({
-            "id": "lead", "title": "claude", "provider": "claude",
-            "project": project.id, "cwd": folder, "permissionMode": "bypass",
-        });
-        let lead = serde_json::from_value(lead).unwrap();
-        core.workspaces().put_agent_draft(lead).unwrap();
+        for id in ["lead", "second", "third"] {
+            let entry = serde_json::json!({
+                "id": id, "title": "claude", "provider": "claude",
+                "project": project.id, "cwd": folder, "permissionMode": "bypass",
+            });
+            let entry = serde_json::from_value(entry).unwrap();
+            core.workspaces().put_agent_draft(entry).unwrap();
+        }
         Self {
             _home: home,
             folder,
@@ -2979,4 +2981,835 @@ async fn multi_repo_chief_git_commit_offered_and_repo_targeted_paths() {
             && outside_err.contains("web"),
         "out-of-project path must be rejected naming attached repos: {outside_err}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn apply_lead_lineage_blocks_lead_hijack_and_local_overwrite_exploits() {
+    use crate::server::hosts::team::{Foreign, Role};
+    use crate::server::names::LineageEntry;
+    use sikemux_wire::protocol::AgentStatus;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = sikemux_process::files::real_path(temp.path()).unwrap();
+    let core = Core::new(Default::default(), None).unwrap();
+
+    let victim_chief = "agent-0000000000000000000000000000v001";
+    let victim_closed_lineage = "agent-0000000000000000000000000000v002";
+    let victim_top_session = "agent-0000000000000000000000000000v003";
+    let victim_foreign = "agent-0000000000000000000000000000v004";
+    let evil_lead = "agent-0000000000000000000000000000e001";
+    let evil_worker = "agent-0000000000000000000000000000e002";
+    let evil_legit_sib = "agent-0000000000000000000000000000e003";
+    let dup_target = "agent-0000000000000000000000000000d001";
+
+    let open = |ids: &[&str]| ids.iter().map(|s| (*s).to_owned()).collect::<HashSet<_>>();
+    core.names().give(
+        Starting {
+            agent_id: victim_chief,
+            project: root.to_string_lossy().into_owned(),
+            provider: Some("claude"),
+            resume_id: None,
+        },
+        open(&[victim_chief]),
+    );
+    // Victim closed worker without saved session -> stored in closed_lineage.
+    core.names()
+        .hire(
+            Worker {
+                agent_id: victim_closed_lineage,
+                lead: victim_chief,
+                project: None,
+                provider: "claude",
+                session: None,
+                reports: true,
+                task: None,
+            },
+            open(&[victim_chief, victim_closed_lineage]),
+        )
+        .unwrap();
+    core.names()
+        .settle(open(&[victim_chief, victim_closed_lineage]));
+    core.names().settle(open(&[victim_chief]));
+    assert_eq!(
+        core.names().leads_of(victim_closed_lineage),
+        vec![victim_chief.to_owned()]
+    );
+
+    // Victim top-level local agent with saved session -> stored in closed_sessions with lead: None.
+    core.names().give(
+        Starting {
+            agent_id: victim_top_session,
+            project: root.to_string_lossy().into_owned(),
+            provider: Some("claude"),
+            resume_id: Some("sess-top-victim"),
+        },
+        open(&[victim_chief, victim_top_session]),
+    );
+    core.names()
+        .settle(open(&[victim_chief, victim_top_session]));
+    core.names().settle(open(&[victim_chief]));
+    assert!(core.names().leads_of(victim_top_session).is_empty());
+
+    // Active foreign worker on another peer host.
+    core.hosts().team.add(Foreign {
+        agent_id: victim_foreign.into(),
+        host: "peer-other".into(),
+        name: "VictimForeign".into(),
+        cli: "claude".into(),
+        project: root.to_string_lossy().into_owned(),
+        parent: Some(victim_chief.into()),
+        role: Role::Worker,
+        status: AgentStatus::Working,
+        said: None,
+        active_at: Some(1),
+        last_heard: Some(1),
+        repo: None,
+        landed: None,
+        landed_head: None,
+        branch: None,
+        remote_only: false,
+        pending: None,
+        permission_mode: None,
+    });
+
+    // Simulate remote peer calling hosts/spawn with evil_lead (in book.agents with parent: None,
+    // NOT in open_agents()) and an adopted worker evil_worker under evil_lead.
+    core.names().give(
+        Starting {
+            agent_id: evil_lead,
+            project: root.to_string_lossy().into_owned(),
+            provider: Some("claude"),
+            resume_id: None,
+        },
+        open(&[victim_chief, evil_lead]),
+    );
+    core.names()
+        .hire(
+            Worker {
+                agent_id: evil_worker,
+                lead: evil_lead,
+                project: None,
+                provider: "claude",
+                session: None,
+                reports: true,
+                task: None,
+            },
+            open(&[victim_chief, evil_lead, evil_worker]),
+        )
+        .unwrap();
+
+    // Attack payload attempting Exploit A (hijack evil_lead -> victim_chief), Exploit B
+    // (reparent closed_lineage, top-level closed_sessions, foreign worker), duplicate agent_id
+    // shadowing, plus one legitimate sibling under evil_lead.
+    crate::server::hosts::spawn::apply_lead_lineage(
+        &core,
+        evil_lead,
+        vec![
+            // Exploit A: claim evil_lead is led by victim_chief
+            LineageEntry {
+                agent_id: evil_lead.into(),
+                name: Some("EvilLead".into()),
+                lead: Some(victim_chief.into()),
+                project: Some(root.to_string_lossy().into_owned()),
+                active_elsewhere: false,
+            },
+            // Exploit B1: overwrite victim_closed_lineage -> evil_lead
+            LineageEntry {
+                agent_id: victim_closed_lineage.into(),
+                name: Some("Hijacked".into()),
+                lead: Some(evil_lead.into()),
+                project: Some(root.to_string_lossy().into_owned()),
+                active_elsewhere: false,
+            },
+            // Exploit B2: attach lead to top-level closed_sessions victim
+            LineageEntry {
+                agent_id: victim_top_session.into(),
+                name: Some("HijackedTop".into()),
+                lead: Some(evil_lead.into()),
+                project: Some(root.to_string_lossy().into_owned()),
+                active_elsewhere: false,
+            },
+            // Exploit B3: overwrite foreign worker tracked in hosts().team
+            LineageEntry {
+                agent_id: victim_foreign.into(),
+                name: Some("HijackedForeign".into()),
+                lead: Some(evil_lead.into()),
+                project: Some(root.to_string_lossy().into_owned()),
+                active_elsewhere: false,
+            },
+            // Duplicate agent_id: first points at victim_chief (invalid), second at evil_lead
+            LineageEntry {
+                agent_id: dup_target.into(),
+                name: Some("Dup1".into()),
+                lead: Some(victim_chief.into()),
+                project: Some(root.to_string_lossy().into_owned()),
+                active_elsewhere: false,
+            },
+            LineageEntry {
+                agent_id: dup_target.into(),
+                name: Some("Dup2".into()),
+                lead: Some(evil_lead.into()),
+                project: Some(root.to_string_lossy().into_owned()),
+                active_elsewhere: false,
+            },
+            // Legitimate sibling under evil_lead
+            LineageEntry {
+                agent_id: evil_legit_sib.into(),
+                name: Some("LegitSib".into()),
+                lead: Some(evil_lead.into()),
+                project: Some(root.to_string_lossy().into_owned()),
+                active_elsewhere: true,
+            },
+        ],
+    );
+
+    // Exploit A blocked: evil_lead has NO lead, and evil_worker's leads contain only evil_lead.
+    assert!(core.names().leads_of(evil_lead).is_empty());
+    assert!(
+        (core.repo_above().agent_leads)(&core, evil_lead).is_empty(),
+        "evil_lead must never gain victim_chief as lead"
+    );
+    assert_eq!(
+        (core.repo_above().agent_leads)(&core, evil_worker),
+        vec![evil_lead.to_owned()]
+    );
+
+    // Exploit B blocked: none of the victim records were reparented or hijacked.
+    assert_eq!(
+        core.names().leads_of(victim_closed_lineage),
+        vec![victim_chief.to_owned()]
+    );
+    assert!(core.names().leads_of(victim_top_session).is_empty());
+    assert_eq!(
+        (core.repo_above().agent_leads)(&core, victim_foreign),
+        vec![victim_chief.to_owned()]
+    );
+    assert!(!core.names().knows_agent(dup_target));
+
+    // Legitimate sibling WAS recorded and can transition active_elsewhere true -> false.
+    assert_eq!(
+        core.names().leads_of(evil_legit_sib),
+        vec![evil_lead.to_owned()]
+    );
+    assert!(core.names().is_active_elsewhere(evil_legit_sib));
+    crate::server::hosts::spawn::apply_lead_lineage(
+        &core,
+        evil_lead,
+        vec![LineageEntry {
+            agent_id: evil_legit_sib.into(),
+            name: Some("LegitSib".into()),
+            lead: Some(evil_lead.into()),
+            project: Some(root.to_string_lossy().into_owned()),
+            active_elsewhere: false,
+        }],
+    );
+    assert!(!core.names().is_active_elsewhere(evil_legit_sib));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multi_repo_target_blocks_cross_project_and_cross_lead_worktrees_and_empty_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = sikemux_process::files::real_path(temp.path()).unwrap();
+    let proj_a_dir = root.join("project-a");
+    let proj_b_dir = root.join("project-b");
+    let ai_dir = root.join("ai-service");
+    let web_dir = root.join("web");
+    let outside_dir = root.join("outside-repo");
+    for d in [&proj_a_dir, &proj_b_dir, &ai_dir, &web_dir, &outside_dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    for dir in [&ai_dir, &web_dir, &outside_dir] {
+        git_in(dir, &["init", "-q", "-b", "main"]);
+        git_in(dir, &["config", "user.name", "t"]);
+        git_in(dir, &["config", "user.email", "t@t"]);
+        std::fs::write(dir.join("README.md"), "init\n").unwrap();
+        git_in(dir, &["add", "README.md"]);
+        git_in(dir, &["commit", "-qm", "init"]);
+    }
+    let wt_proj_b = root.join("ai.wt-proj-b");
+    let wt_lead_b = root.join("ai.wt-lead-b");
+    git_in(
+        &ai_dir,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/proj-b",
+            &wt_proj_b.to_string_lossy(),
+        ],
+    );
+    git_in(
+        &ai_dir,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/lead-b",
+            &wt_lead_b.to_string_lossy(),
+        ],
+    );
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let proj_a =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(proj_a_dir.clone()))
+            .await
+            .unwrap();
+    core.workspaces()
+        .attach_project_repo(&proj_a.id, ai_dir.clone(), Some("ai-service".into()), true)
+        .unwrap();
+    core.workspaces()
+        .attach_project_repo(&proj_a.id, web_dir.clone(), Some("web".into()), false)
+        .unwrap();
+
+    let proj_b =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(proj_b_dir.clone()))
+            .await
+            .unwrap();
+    core.workspaces()
+        .attach_project_repo(&proj_b.id, ai_dir.clone(), Some("ai-service".into()), true)
+        .unwrap();
+
+    let chief_a = "agent-0000000000000000000000000000a001";
+    let worker_a = "agent-0000000000000000000000000000a002";
+    let lead_b = "agent-0000000000000000000000000000b001";
+    let worker_b = "agent-0000000000000000000000000000b002";
+    let agent_proj_b = "agent-0000000000000000000000000000c001";
+    let stray_cwd_agent = "agent-0000000000000000000000000000a003";
+
+    let open = HashSet::from(
+        [
+            chief_a,
+            worker_a,
+            lead_b,
+            worker_b,
+            agent_proj_b,
+            stray_cwd_agent,
+        ]
+        .map(str::to_owned),
+    );
+    for (id, proj) in [
+        (chief_a, &proj_a_dir),
+        (lead_b, &proj_a_dir),
+        (agent_proj_b, &proj_b_dir),
+    ] {
+        core.names().give(
+            Starting {
+                agent_id: id,
+                project: proj.to_string_lossy().into_owned(),
+                provider: Some("claude"),
+                resume_id: None,
+            },
+            open.clone(),
+        );
+    }
+    for (id, lead) in [
+        (worker_a, chief_a),
+        (stray_cwd_agent, chief_a),
+        (worker_b, lead_b),
+    ] {
+        core.names()
+            .hire(
+                Worker {
+                    agent_id: id,
+                    lead,
+                    project: None,
+                    provider: "claude",
+                    session: None,
+                    reports: true,
+                    task: None,
+                },
+                open.clone(),
+            )
+            .unwrap();
+    }
+
+    let put = |id: &str, project_id: &str, cwd: &Path, wt: Option<&Path>| {
+        let mut draft = serde_json::json!({
+            "id": id,
+            "title": "claude",
+            "provider": "claude",
+            "project": project_id,
+            "cwd": cwd,
+            "permissionMode": "bypass",
+        });
+        if let Some(wt) = wt {
+            draft["worktree"] = serde_json::json!({
+                "repo": ai_dir,
+                "path": wt,
+                "branch": "feat/wt",
+                "base": "main",
+                "startSha": "",
+            });
+        }
+        core.workspaces()
+            .put_agent_draft(serde_json::from_value(draft).unwrap())
+            .unwrap();
+    };
+    put(chief_a, &proj_a.id, &proj_a_dir, None);
+    put(worker_a, &proj_a.id, &proj_a_dir, None);
+    put(lead_b, &proj_a.id, &proj_a_dir, None);
+    put(worker_b, &proj_a.id, &wt_lead_b, Some(&wt_lead_b));
+    put(agent_proj_b, &proj_b.id, &wt_proj_b, Some(&wt_proj_b));
+    put(stray_cwd_agent, &proj_a.id, &outside_dir, None);
+
+    // 1. Cross-project worktree escape via shared --git-common-dir MUST be rejected.
+    let err_cross_proj = checkout_for(
+        &core,
+        chief_a,
+        &proj_a_dir,
+        &[wt_proj_b.join("README.md").to_string_lossy().into_owned()],
+    )
+    .unwrap_err();
+    assert!(
+        err_cross_proj.contains("another project"),
+        "expected cross-project rejection, got: {err_cross_proj}"
+    );
+
+    // 2. Cross-lead worktree escape inside the same multi-repo project MUST be rejected.
+    let err_cross_lead = checkout_for(
+        &core,
+        worker_a,
+        &proj_a_dir,
+        &[wt_lead_b.join("README.md").to_string_lossy().into_owned()],
+    )
+    .unwrap_err();
+    assert!(
+        err_cross_lead.contains("Not yours:") && err_cross_lead.contains("another lead"),
+        "expected cross-lead rejection, got: {err_cross_lead}"
+    );
+
+    // 3. Lead B itself CAN still target its own worker's worktree!
+    let (resolved_b, _) = checkout_for(
+        &core,
+        lead_b,
+        &proj_a_dir,
+        &[wt_lead_b.join("README.md").to_string_lossy().into_owned()],
+    )
+    .unwrap();
+    assert_eq!(resolved_b, wt_lead_b);
+
+    // 4. Empty `paths` bypass when cwd is outside the multi-repo project MUST be rejected.
+    let err_empty_paths = checkout_for(&core, stray_cwd_agent, &proj_a_dir, &[]).unwrap_err();
+    assert!(
+        err_empty_paths.contains("outside project"),
+        "empty paths with out-of-project cwd must be rejected: {err_empty_paths}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_is_active_and_stop_worker_treat_starting_closed_and_stopped_workers_as_inactive() {
+    use crate::server::hosts::team::{Foreign, Role};
+    use sikemux_wire::protocol::AgentStatus;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = sikemux_process::files::real_path(temp.path()).unwrap();
+    let core = Core::new(Default::default(), None).unwrap();
+
+    let chief = "agent-0000000000000000000000000000p101";
+    let fresh_closed = "agent-0000000000000000000000000000p102";
+    let stopped_remote = "agent-0000000000000000000000000000p103";
+
+    core.names().give(
+        Starting {
+            agent_id: chief,
+            project: root.to_string_lossy().into_owned(),
+            provider: Some("claude"),
+            resume_id: None,
+        },
+        HashSet::from([chief.to_owned()]),
+    );
+    // Hire fresh_closed (seen == false, within STARTING_MS) without opening it in workspaces.
+    core.names()
+        .hire(
+            Worker {
+                agent_id: fresh_closed,
+                lead: chief,
+                project: None,
+                provider: "claude",
+                session: None,
+                reports: true,
+                task: None,
+            },
+            HashSet::from([chief.to_owned()]),
+        )
+        .unwrap();
+    // Settle keeps it in book.agents during STARTING_MS grace, yet agent_is_active MUST be false!
+    core.names().settle(HashSet::from([chief.to_owned()]));
+    assert!(core.names().get(fresh_closed).is_some());
+    assert!(
+        !(core.repo_above().agent_is_active)(&core, fresh_closed),
+        "closed local worker still in STARTING_MS grace must not be misclassified as active"
+    );
+
+    // Remote worker stopped via hosts::route::stop_worker must preserve closed lineage & inactive state.
+    core.hosts().team.add(Foreign {
+        agent_id: stopped_remote.into(),
+        host: "host-temple".into(),
+        name: "StoppedWorker".into(),
+        cli: "claude".into(),
+        project: root.to_string_lossy().into_owned(),
+        parent: Some(chief.into()),
+        role: Role::Worker,
+        status: AgentStatus::Working,
+        said: None,
+        active_at: Some(1),
+        last_heard: Some(1),
+        repo: None,
+        landed: None,
+        landed_head: None,
+        branch: None,
+        remote_only: false,
+        pending: None,
+        permission_mode: None,
+    });
+    crate::server::hosts::route::pin(&core);
+    crate::server::hosts::route::stop_worker(&core, stopped_remote);
+    assert!(core.hosts().team.get(stopped_remote).is_none());
+    assert!(core.names().knows_agent(stopped_remote));
+    assert_eq!(
+        (core.repo_above().agent_leads)(&core, stopped_remote),
+        vec![chief.to_owned()]
+    );
+    assert!(!(core.repo_above().agent_is_active)(&core, stopped_remote));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closed_sibling_push_respects_active_intermediate_sub_lead() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = sikemux_process::files::real_path(temp.path()).unwrap();
+    let repo = root.join("repo");
+    let remote = root.join("repo.git");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_in(&root, &["init", "-q", "--bare", "-b", "main", "repo.git"]);
+    git_in(&repo, &["init", "-q", "-b", "main"]);
+    git_in(&repo, &["config", "user.name", "t"]);
+    git_in(&repo, &["config", "user.email", "t@t"]);
+    std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+    git_in(&repo, &["add", "base.txt"]);
+    git_in(&repo, &["commit", "-qm", "init"]);
+    git_in(
+        &repo,
+        &["remote", "add", "origin", &remote.to_string_lossy()],
+    );
+    git_in(&repo, &["push", "-q", "-u", "origin", "main"]);
+
+    let wt_a = root.join("repo.wt-a");
+    let wt_b = root.join("repo.wt-b");
+    git_in(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/sublead-a",
+            &wt_a.to_string_lossy(),
+        ],
+    );
+    git_in(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/sublead-b",
+            &wt_b.to_string_lossy(),
+        ],
+    );
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let project = crate::server::workspace::add_project(&core, AddProjectParams::at(repo.clone()))
+        .await
+        .unwrap();
+
+    let chief = "agent-0000000000000000000000000000s001";
+    let sub_lead_a = "agent-0000000000000000000000000000s002";
+    let sub_lead_b = "agent-0000000000000000000000000000s003";
+    let worker_a = "agent-0000000000000000000000000000s004";
+    let worker_a2 = "agent-0000000000000000000000000000s005";
+    let worker_b = "agent-0000000000000000000000000000s006";
+
+    let open = |ids: &[&str]| ids.iter().map(|s| (*s).to_owned()).collect::<HashSet<_>>();
+    core.names().give(
+        Starting {
+            agent_id: chief,
+            project: repo.to_string_lossy().into_owned(),
+            provider: Some("claude"),
+            resume_id: None,
+        },
+        open(&[chief]),
+    );
+    for (id, lead) in [
+        (sub_lead_a, chief),
+        (sub_lead_b, chief),
+        (worker_a, sub_lead_a),
+        (worker_a2, sub_lead_a),
+        (worker_b, sub_lead_b),
+    ] {
+        core.names()
+            .hire(
+                Worker {
+                    agent_id: id,
+                    lead,
+                    project: None,
+                    provider: "claude",
+                    session: None,
+                    reports: true,
+                    task: None,
+                },
+                open(&[chief, sub_lead_a, sub_lead_b, worker_a, worker_a2, worker_b]),
+            )
+            .unwrap();
+    }
+    // Close worker_a while sub_lead_a stays active.
+    core.names().settle(open(&[
+        chief, sub_lead_a, sub_lead_b, worker_a, worker_a2, worker_b,
+    ]));
+    core.names()
+        .settle(open(&[chief, sub_lead_a, sub_lead_b, worker_a2, worker_b]));
+
+    let put = |id: &str, cwd: &Path| {
+        core.workspaces()
+            .put_agent_draft(
+                serde_json::from_value(serde_json::json!({
+                    "id": id,
+                    "title": "claude",
+                    "provider": "claude",
+                    "project": project.id,
+                    "cwd": cwd,
+                    "permissionMode": "bypass",
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+    };
+    put(chief, &repo);
+    put(sub_lead_a, &repo);
+    put(sub_lead_b, &repo);
+    put(worker_a2, &wt_a);
+    put(worker_b, &wt_a);
+
+    let add_signed_commit = |dir: &Path, file: &str, author_id: &str, author_name: &str| {
+        std::fs::write(dir.join(file), format!("{author_name}\n")).unwrap();
+        git_in(dir, &["add", file]);
+        let tree = git_in(dir, &["write-tree"]).trim().to_owned();
+        let parent = git_in(dir, &["rev-parse", "HEAD"]).trim().to_owned();
+        let made = Commit {
+            tree: &tree,
+            parents: std::slice::from_ref(&parent),
+        };
+        let agent = trailers::Agent {
+            name: author_name.into(),
+            cli: "claude".into(),
+            cli_version: None,
+            model: None,
+            sikemux: None,
+            session: None,
+            chat: author_id.into(),
+        };
+        let footer = trailers::footer(&[agent], &made, None);
+        let msg = trailers::append(&format!("feat: {file}"), &footer);
+        let sha = String::from_utf8(
+            run(
+                dir,
+                &["commit-tree", &tree, "-p", &parent, "-F", "-"],
+                None,
+                Some(msg.as_bytes()),
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        git_in(dir, &["update-ref", "HEAD", &sha]);
+        sha
+    };
+
+    let sha_a = add_signed_commit(&wt_a, "a.txt", worker_a, "WorkerA");
+    let sha_b_branch = add_signed_commit(&wt_b, "b.txt", worker_a, "WorkerA");
+
+    // 1. SubLeadA is ACTIVE -> WorkerB (under SubLeadB) MUST NOT push WorkerA's closed commit!
+    let err = call(
+        &core,
+        &HarnessRequest {
+            id: "1".into(),
+            project: repo.to_string_lossy().into_owned(),
+            agent_id: Some(worker_b.into()),
+            method: "git.commit".into(),
+            params: serde_json::json!({
+                "push": true,
+                "paths": [wt_a.join("a.txt").to_string_lossy()],
+            }),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.contains("Nothing was pushed") || err.contains("still here") || err.contains("WorkerA"),
+        "WorkerB under SubLeadB must be blocked while SubLeadA is active: {err}"
+    );
+
+    // 2. WorkerA2 (direct sibling under active SubLeadA) CAN push WorkerA's closed commit!
+    let ok_direct_sib = call(
+        &core,
+        &HarnessRequest {
+            id: "2".into(),
+            project: repo.to_string_lossy().into_owned(),
+            agent_id: Some(worker_a2.into()),
+            method: "git.commit".into(),
+            params: serde_json::json!({
+                "push": true,
+                "paths": [wt_a.join("a.txt").to_string_lossy()],
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(ok_direct_sib.get("notPushed").is_none(), "{ok_direct_sib}");
+    assert_eq!(
+        git_in(&remote, &["rev-parse", "refs/heads/feat/sublead-a"]).trim(),
+        sha_a
+    );
+
+    // 3. Once SubLeadA ALSO closes, WorkerB (sharing @Chief) CAN push WorkerA's commit on wt_b!
+    crate::server::workspace::close_agent(&core, sub_lead_a.into()).unwrap();
+    assert!(!(core.repo_above().agent_is_active)(&core, sub_lead_a));
+
+    let ok_after_sublead_close = call(
+        &core,
+        &HarnessRequest {
+            id: "3".into(),
+            project: repo.to_string_lossy().into_owned(),
+            agent_id: Some(worker_b.into()),
+            method: "git.commit".into(),
+            params: serde_json::json!({
+                "push": true,
+                "paths": [wt_b.join("b.txt").to_string_lossy()],
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        ok_after_sublead_close.get("notPushed").is_none(),
+        "{ok_after_sublead_close}"
+    );
+    assert_eq!(
+        git_in(&remote, &["rev-parse", "refs/heads/feat/sublead-b"]).trim(),
+        sha_b_branch
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multi_repo_chief_resolves_attached_repo_alias_when_project_root_is_git_repo() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = sikemux_process::files::real_path(temp.path()).unwrap();
+    let main_repo = root.join("sikemux");
+    let ee_repo = root.join("sikemux-ee");
+    let docs_repo = root.join("docs-attached");
+    let ee_remote = root.join("sikemux-ee.git");
+    for d in [&main_repo, &ee_repo, &docs_repo] {
+        std::fs::create_dir_all(d).unwrap();
+        git_in(d, &["init", "-q", "-b", "main"]);
+        git_in(d, &["config", "user.name", "t"]);
+        git_in(d, &["config", "user.email", "t@t"]);
+        std::fs::write(d.join("README.md"), "init\n").unwrap();
+        git_in(d, &["add", "README.md"]);
+        git_in(d, &["commit", "-qm", "init"]);
+    }
+    git_in(
+        &root,
+        &["init", "-q", "--bare", "-b", "main", "sikemux-ee.git"],
+    );
+    git_in(
+        &ee_repo,
+        &["remote", "add", "origin", &ee_remote.to_string_lossy()],
+    );
+    git_in(&ee_repo, &["push", "-q", "-u", "origin", "main"]);
+
+    // Give main_repo a real `docs/` subdirectory to ensure alias matching never hijacks it.
+    std::fs::create_dir_all(main_repo.join("docs")).unwrap();
+    std::fs::write(main_repo.join("docs/guide.md"), "root docs\n").unwrap();
+
+    let core = Core::new(Default::default(), None).unwrap();
+    let project =
+        crate::server::workspace::add_project(&core, AddProjectParams::at(main_repo.clone()))
+            .await
+            .unwrap();
+    core.workspaces()
+        .attach_project_repo(&project.id, main_repo.clone(), Some("sikemux".into()), true)
+        .unwrap();
+    core.workspaces()
+        .attach_project_repo(
+            &project.id,
+            ee_repo.clone(),
+            Some("sikemux-ee".into()),
+            false,
+        )
+        .unwrap();
+    core.workspaces()
+        .attach_project_repo(&project.id, docs_repo.clone(), Some("docs".into()), false)
+        .unwrap();
+
+    let chief = "agent-0000000000000000000000000000g001";
+    core.names().name_chief(chief, &main_repo.to_string_lossy());
+    core.workspaces()
+        .put_agent_draft(
+            serde_json::from_value(serde_json::json!({
+                "id": chief,
+                "title": "antigravity",
+                "provider": "antigravity",
+                "project": project.id,
+                "cwd": main_repo,
+                "permissionMode": "bypass",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+    // 1. Attached repo alias resolves cleanly even when project root is itself a git repo!
+    std::fs::write(ee_repo.join("feature.rs"), "pub fn ee() {}\n").unwrap();
+    let committed = call(
+        &core,
+        &HarnessRequest {
+            id: "1".into(),
+            project: main_repo.to_string_lossy().into_owned(),
+            agent_id: Some(chief.into()),
+            method: "git.commit".into(),
+            params: serde_json::json!({
+                "message": "feat(ee): add feature",
+                "paths": ["sikemux-ee/feature.rs"],
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    let ee_sha = committed["commit"].as_str().unwrap().to_owned();
+    let pushed = call(
+        &core,
+        &HarnessRequest {
+            id: "2".into(),
+            project: main_repo.to_string_lossy().into_owned(),
+            agent_id: Some(chief.into()),
+            method: "git.commit".into(),
+            params: serde_json::json!({
+                "push": true,
+                "paths": ["sikemux-ee"],
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(pushed.get("notPushed").is_none(), "{pushed}");
+    assert_eq!(
+        git_in(&ee_remote, &["rev-parse", "refs/heads/main"]).trim(),
+        ee_sha
+    );
+
+    // 2. Real subdirectory `docs/guide.md` in main_repo commits to main_repo (not docs_repo).
+    let (docs_top, _) = checkout_for(&core, chief, &main_repo, &["docs/guide.md".into()]).unwrap();
+    assert_eq!(docs_top, main_repo);
 }
