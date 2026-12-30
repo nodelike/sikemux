@@ -200,6 +200,8 @@ async fn a_grok_sign_in_in_a_terminal_reaches_its_chat() {
 
 #[test]
 fn chat_server_for_workspace_passes_session_env_without_bleed() {
+    use sikemux_process::sync::Locked;
+
     struct EnvRestore(&'static str, Option<String>);
     impl Drop for EnvRestore {
         fn drop(&mut self) {
@@ -210,6 +212,7 @@ fn chat_server_for_workspace_passes_session_env_without_bleed() {
         }
     }
 
+    let _env_lock = crate::ENV_LOCK.locked();
     let _restore_config = EnvRestore(vars::CONFIG_DIR, std::env::var(vars::CONFIG_DIR).ok());
     let _restore_unrelated = EnvRestore(
         "SIKEMUX_TEST_UNRELATED_SECRET",
@@ -218,8 +221,13 @@ fn chat_server_for_workspace_passes_session_env_without_bleed() {
     std::env::remove_var(vars::CONFIG_DIR);
     std::env::set_var("SIKEMUX_TEST_UNRELATED_SECRET", "do-not-bleed");
 
+    #[cfg(unix)]
+    let executable = "/Apps/Sikemux.app/sikemux-host";
+    #[cfg(windows)]
+    let executable = r"C:\Apps\Sikemux\sikemux-host.exe";
+
     let tools = Tools {
-        executable: "/Apps/Sikemux.app/sikemux-host".into(),
+        executable: executable.into(),
         endpoint: "/tmp/sikemux/cli.json".into(),
         data_dir: None,
     };

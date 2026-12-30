@@ -3059,6 +3059,17 @@ async fn acp_session_new_load_and_resume_pass_sikemux_tools_session_env() {
     }
 
     // Verify optional empty/absent vars (like SIKEMUX_CONFIG_DIR) are omitted cleanly.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    struct EnvRestore(&'static str, Option<String>);
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.1 {
+                Some(prev) => std::env::set_var(self.0, prev),
+                None => std::env::remove_var(self.0),
+            }
+        }
+    }
+
     let mut launch = test_launch("hermes");
     launch.agent_id = "agent-hermes-min".into();
     launch.cwd = "/work/min".into();
@@ -3068,12 +3079,12 @@ async fn acp_session_new_load_and_resume_pass_sikemux_tools_session_env() {
         "/Apps/Sikemux.app/sikemux-host",
     );
     launch.mcp_servers = vec![serde_json::to_value(McpServer::Stdio(tools)).unwrap()];
-    let prev_cfg = std::env::var(vars::CONFIG_DIR).ok();
-    std::env::remove_var(vars::CONFIG_DIR);
-    let built = Acp::session_mcp_servers(&launch, None);
-    if let Some(prev) = prev_cfg {
-        std::env::set_var(vars::CONFIG_DIR, prev);
-    }
+    let built = {
+        let _env_lock = ENV_LOCK.locked();
+        let _restore_cfg = EnvRestore(vars::CONFIG_DIR, std::env::var(vars::CONFIG_DIR).ok());
+        std::env::remove_var(vars::CONFIG_DIR);
+        Acp::session_mcp_servers(&launch, None)
+    };
     let McpServer::Stdio(stdio) = &built[0] else {
         panic!("expected stdio server");
     };
@@ -3087,4 +3098,122 @@ async fn acp_session_new_load_and_resume_pass_sikemux_tools_session_env() {
         .env
         .iter()
         .any(|e| e.name == vars::PROJECT && e.value == "/work/min"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_drop_revokes_tools_token_and_release_preserves_it() {
+    use super::super::rpc::RpcState;
+    use super::backend::{AcpState, Kept};
+    use super::process::Process;
+    use crate::server::callers::{identify_tools_token, issue_tools_token, started};
+
+    struct ChildGuard(sikemux_process::command::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let agent_id = format!("agent-acp-drop-{}", uuid::Uuid::new_v4().simple());
+
+    // Keep an independent live root registered for `agent_id` so token checks
+    // reflect token revocation itself rather than process exit alone.
+    let anchor = ChildGuard(
+        sikemux_process::user_environment::command("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn anchor sleep"),
+    );
+    started(anchor.0.id(), &agent_id);
+
+    let mut launch = test_launch("hermes");
+    launch.agent_id = agent_id.clone();
+    launch.program = PathBuf::from("/bin/sleep");
+    launch.args = vec!["30".into()];
+    launch.cwd = dir.path().to_path_buf();
+
+    let state_with_token = |token: String| {
+        serde_json::to_value(AcpState {
+            rpc: RpcState {
+                next_id: 1,
+                versioned: true,
+                waiting: Vec::new(),
+            },
+            turns: Turns::default(),
+            gateway_calls: Vec::new(),
+            launched_permission_mode: Some(PermissionMode::Auto),
+            kept: Kept {
+                session_id: "ses-drop-test".into(),
+                setup: json!({}),
+                steering: false,
+                embedded_context: false,
+                images: false,
+                can_load: true,
+                model_outside_config: false,
+                brief: None,
+                tools_token: Some(token),
+            },
+        })
+        .expect("serialize AcpState")
+    };
+
+    // Case 1: dropping Acp directly (as Chats::halt / Chats::close abort does) revokes the token.
+    let token_drop = issue_tools_token(&agent_id).expect("issue drop token");
+    let spawned = Process::spawn(&launch, [], []).expect("spawn sleep for drop");
+    let acp = Acp::adopt(
+        &launch,
+        Sink::new(StubSink::new()),
+        state_with_token(token_drop.clone()),
+        spawned,
+    )
+    .expect("adopt acp for drop");
+    assert_eq!(
+        identify_tools_token(&token_drop, Some(&agent_id)).as_deref(),
+        Some(agent_id.as_str())
+    );
+    drop(acp);
+    assert_eq!(identify_tools_token(&token_drop, Some(&agent_id)), None);
+
+    // Case 2: release() disarms the guard so upgrade handover preserves the token,
+    // and dropping the re-adopted Acp later revokes it cleanly.
+    let token_release = issue_tools_token(&agent_id).expect("issue release token");
+    let spawned = Process::spawn(&launch, [], []).expect("spawn sleep for release");
+    let acp = Acp::adopt(
+        &launch,
+        Sink::new(StubSink::new()),
+        state_with_token(token_release.clone()),
+        spawned,
+    )
+    .expect("adopt acp for release");
+    let (handed_state, released) = acp.release().await.expect("release acp");
+    assert_eq!(
+        handed_state["toolsToken"].as_str(),
+        Some(token_release.as_str())
+    );
+    assert_eq!(
+        identify_tools_token(&token_release, Some(&agent_id)).as_deref(),
+        Some(agent_id.as_str())
+    );
+
+    let record = released.record();
+    let readopted_proc = Process::adopt(
+        &launch,
+        &record,
+        released.stdin,
+        released.stdout,
+        released.stderr,
+    )
+    .expect("re-adopt released process");
+    let readopted_acp = Acp::adopt(
+        &launch,
+        Sink::new(StubSink::new()),
+        handed_state,
+        readopted_proc,
+    )
+    .expect("re-adopt acp");
+    drop(readopted_acp);
+    assert_eq!(identify_tools_token(&token_release, Some(&agent_id)), None);
 }

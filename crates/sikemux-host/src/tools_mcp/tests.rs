@@ -3543,3 +3543,38 @@ fn agent_spawn_validates_batch_tasks_without_top_level_title_or_prompt() {
         );
     }
 }
+
+#[test]
+fn project_cwd_requires_absolute_path_and_canonicalizes_symlinks() {
+    let fallback = Some(PathBuf::from("/fallback/cwd"));
+
+    assert_eq!(project_cwd(None, fallback.clone()), fallback);
+    assert_eq!(project_cwd(Some("   "), fallback.clone()), fallback);
+    assert_eq!(
+        project_cwd(Some("relative/repo"), fallback.clone()),
+        fallback
+    );
+
+    #[cfg(unix)]
+    let missing_abs = "/nonexistent-sikemux-781-project";
+    #[cfg(windows)]
+    let missing_abs = r"C:\nonexistent-sikemux-781-project";
+    assert_eq!(
+        project_cwd(Some(&format!("  {missing_abs}  ")), fallback.clone()),
+        Some(PathBuf::from(missing_abs))
+    );
+
+    #[cfg(unix)]
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("real");
+        let link = dir.path().join("link");
+        std::fs::create_dir(&real).expect("create real dir");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        let expected = sikemux_process::files::real_path(&real).expect("real_path real");
+        assert_eq!(
+            project_cwd(Some(&link.to_string_lossy()), fallback),
+            Some(expected)
+        );
+    }
+}

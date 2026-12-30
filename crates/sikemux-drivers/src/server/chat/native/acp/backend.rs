@@ -80,13 +80,17 @@ impl TokenGuard {
     fn disarm(mut self) -> Option<String> {
         self.token.take()
     }
+
+    fn revoke(&mut self) {
+        if let Some(token) = self.token.take() {
+            crate::server::callers::revoke_tools_token(&self.agent_id, &token);
+        }
+    }
 }
 
 impl Drop for TokenGuard {
     fn drop(&mut self) {
-        if let Some(token) = self.token.take() {
-            crate::server::callers::revoke_tools_token(&self.agent_id, &token);
-        }
+        self.revoke();
     }
 }
 
@@ -190,6 +194,9 @@ pub struct Acp {
     /// Permission mode whose startup flags the live child process was launched with.
     launched_permission_mode: PermissionMode,
     kept: Kept,
+    /// Revokes the per-session tools capability token whenever `Acp` stops or is
+    /// dropped on abort/halt; disarmed only after upgrade handover succeeds.
+    tools_token: TokenGuard,
     mcp_ready_after: Option<tokio::time::Instant>,
 }
 
@@ -426,6 +433,7 @@ impl Acp {
                 brief: brief.map(str::to_owned),
                 tools_token: None,
             },
+            tools_token,
             mcp_ready_after: (is_antigravity(launch) && offers_tools)
                 .then(|| opened_at + antigravity::MCP_SETTLE),
         };
@@ -445,7 +453,6 @@ impl Acp {
             acp.driver.turns.locked().model_catalog_empty =
                 !pickers::offers_any(&acp.kept.setup, "model");
         }
-        acp.kept.tools_token = tools_token.disarm();
 
         let opened = Opened {
             session_id: acp.kept.session_id.clone(),
@@ -471,9 +478,7 @@ impl Acp {
             .and_then(|id| pickers::current_choice(&self.kept.setup, id))
             .or(launch.effort);
         self.process.stop().await;
-        if let Some(token) = self.kept.tools_token.take() {
-            crate::server::callers::revoke_tools_token(&self.launch.agent_id, &token);
-        }
+        self.tools_token.revoke();
         self.driver.sink.hush();
         let (prev_baseline, prev_turns) = {
             let turns = self.driver.turns.locked();
@@ -1057,14 +1062,13 @@ impl Backend for Acp {
             process,
             driver,
             reading,
-            launch,
+            launch: _,
             launched_permission_mode: _,
-            kept,
+            kept: _,
+            tools_token,
             mcp_ready_after: _,
         } = self;
-        if let Some(token) = kept.tools_token {
-            crate::server::callers::revoke_tools_token(&launch.agent_id, &token);
-        }
+        drop(tools_token);
         drop(reading);
         drop(driver);
         process.stop().await;
@@ -1077,17 +1081,21 @@ impl Backend for Acp {
             reading,
             launch: _,
             launched_permission_mode,
-            kept,
+            mut kept,
+            tools_token,
             mcp_ready_after: _,
         } = self;
-        process::hand_over(process, reading, "The agent", |_| AcpState {
+        kept.tools_token = tools_token.as_deref().map(str::to_owned);
+        let handed = process::hand_over(process, reading, "The agent", |_| AcpState {
             rpc: driver.rpc.state(),
             turns: std::mem::take(&mut *driver.turns.locked()),
             gateway_calls: driver.gateway_calls.snapshot(),
             launched_permission_mode: Some(launched_permission_mode),
             kept,
         })
-        .await
+        .await?;
+        let _ = tools_token.disarm();
+        Ok(handed)
     }
 
     fn adopt(
@@ -1098,9 +1106,11 @@ impl Backend for Acp {
     ) -> Result<Self, String> {
         let mut state: AcpState =
             serde_json::from_value(state).map_err(|error| error.to_string())?;
-        if let Some(token) = state.kept.tools_token.as_deref() {
+        let token = state.kept.tools_token.take();
+        if let Some(token) = token.as_deref() {
             crate::server::callers::register_tools_token(&launch.agent_id, token);
         }
+        let tools_token = TokenGuard::armed(&launch.agent_id, token);
         if state.turns.session_id.is_empty() {
             state.turns.session_id = state.kept.session_id.clone();
         }
@@ -1145,6 +1155,7 @@ impl Backend for Acp {
                 .launched_permission_mode
                 .unwrap_or(launch.permission_mode),
             kept: state.kept,
+            tools_token,
             mcp_ready_after: None,
         })
     }

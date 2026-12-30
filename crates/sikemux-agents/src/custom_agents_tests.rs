@@ -34,9 +34,6 @@ fn skips_what_cannot_be_used_and_keeps_the_rest() {
     assert_eq!(parsed.entries[1].brand, "#abcdef");
 }
 
-/// Holds the environment variable that names the file while a test uses it.
-static ENV: Mutex<()> = Mutex::new(());
-
 struct EnvGuard {
     previous: Option<std::ffi::OsString>,
 }
@@ -72,7 +69,7 @@ fn config(kind: &str, command: &str) -> CustomAgentConfig {
 
 #[test]
 fn added_agents_are_listed_found_and_removed_at_once() {
-    let _env = ENV.locked();
+    let _env = crate::ENV_LOCK.locked();
     let folder = tempfile::tempdir().unwrap();
     let file = folder.path().join("sub").join(FILE_NAME);
     let _guard = EnvGuard::set(&file);
@@ -136,7 +133,7 @@ fn added_agents_are_listed_found_and_removed_at_once() {
 
 #[test]
 fn a_file_that_is_not_a_list_is_never_written_over() {
-    let _env = ENV.locked();
+    let _env = crate::ENV_LOCK.locked();
     let folder = tempfile::tempdir().unwrap();
     let file = folder.path().join(FILE_NAME);
     let _guard = EnvGuard::set(&file);

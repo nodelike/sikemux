@@ -51,6 +51,7 @@ const FAST_LIST_TIMEOUT: Duration = Duration::from_millis(800);
 const WATCH_RETRY: Duration = Duration::from_secs(15);
 
 pub fn run(gateway: bool, omit_instructions: bool) -> i32 {
+    harness::capture_tools_token();
     let agent_id = match agent_id() {
         Ok(agent_id) => agent_id,
         Err(message) => {
@@ -64,11 +65,12 @@ pub fn run(gateway: bool, omit_instructions: bool) -> i32 {
     let advisor = (!omit_instructions).then(|| advisor_offered(&agent_id));
     let space_chief = (!omit_instructions).then(|| space_chief_offered(&agent_id));
     let org_offer = (!omit_instructions).then(|| org_offer_offered(&agent_id));
-    let cwd = std::env::var(sikemux_process::vars::PROJECT)
-        .ok()
-        .filter(|path| !path.trim().is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::current_dir().ok());
+    let cwd = project_cwd(
+        std::env::var(sikemux_process::vars::PROJECT)
+            .ok()
+            .as_deref(),
+        std::env::current_dir().ok(),
+    );
     let resources = cwd
         .as_deref()
         .is_some_and(sikemux_core::tasks::config::names_resources_near);
@@ -94,6 +96,19 @@ pub fn run(gateway: bool, omit_instructions: bool) -> i32 {
     );
     bound::close_session(&session_for_close);
     0
+}
+
+fn project_cwd(
+    env_value: Option<&str>,
+    fallback: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    env_value
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .map(|path| sikemux_process::files::real_path(&path).unwrap_or(path))
+        .or(fallback)
 }
 
 fn project_git_from_env(env_value: Option<&str>, cwd: Option<&std::path::Path>) -> bool {

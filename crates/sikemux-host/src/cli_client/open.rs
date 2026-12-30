@@ -232,6 +232,7 @@ pub(super) fn infer_project_root(path: &Path, kind: CliTargetKind, cwd: &Path) -
 pub fn current_project() -> Result<String, String> {
     if let Some(project) = env::var(vars::PROJECT)
         .ok()
+        .map(|project| project.trim().to_owned())
         .filter(|project| !project.is_empty())
     {
         return Ok(project);

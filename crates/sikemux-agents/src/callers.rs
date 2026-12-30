@@ -62,7 +62,7 @@ struct Known {
     /// Per-agent capability tokens handed exclusively to ACP `sikemux-tools` MCP
     /// servers so daemon-backed ACP agents (whose MCP child sits outside the
     /// agent's process tree) can prove which live agent they belong to.
-    tools_tokens: HashMap<String, String>,
+    tools_tokens: HashMap<String, Vec<String>>,
 }
 
 static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Mutex::default);
@@ -82,7 +82,7 @@ pub fn started(pid: u32, agent_id: &str) {
     let mut known = known();
     known
         .roots
-        .retain(|pid, root| procs::started(*pid) == Some(root.started));
+        .retain(|pid, root| procs::started(*pid) == Some(root.started) && !procs::is_zombie(*pid));
     known.roots.insert(
         pid,
         Root {
@@ -153,7 +153,7 @@ fn live_roots() -> HashMap<u32, (u64, String)> {
     let mut known = known();
     known
         .roots
-        .retain(|pid, root| procs::started(*pid) == Some(root.started));
+        .retain(|pid, root| procs::started(*pid) == Some(root.started) && !procs::is_zombie(*pid));
     known
         .roots
         .iter()
@@ -185,7 +185,9 @@ pub fn issue_tools_token(agent_id: &str) -> Option<String> {
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     known()
         .tools_tokens
-        .insert(agent_id.to_owned(), token.clone());
+        .entry(agent_id.to_owned())
+        .or_default()
+        .push(token.clone());
     Some(token)
 }
 
@@ -194,22 +196,26 @@ pub fn register_tools_token(agent_id: &str, token: &str) {
     if agent_id.is_empty() || token.is_empty() {
         return;
     }
-    known()
-        .tools_tokens
-        .insert(agent_id.to_owned(), token.to_owned());
+    let mut known = known();
+    let tokens = known.tools_tokens.entry(agent_id.to_owned()).or_default();
+    if !tokens.iter().any(|existing| same_secret(existing, token)) {
+        tokens.push(token.to_owned());
+    }
 }
 
-/// Revokes `agent_id`'s tools token when it still matches `token`.
+/// Revokes `token` for `agent_id`, leaving any other active tokens for `agent_id` intact.
 pub fn revoke_tools_token(agent_id: &str, token: &str) {
     if agent_id.is_empty() || token.is_empty() {
         return;
     }
     let mut known = known();
-    if known
-        .tools_tokens
-        .get(agent_id)
-        .is_some_and(|current| same_secret(current, token))
-    {
+    let empty = if let Some(tokens) = known.tools_tokens.get_mut(agent_id) {
+        tokens.retain(|existing| !same_secret(existing, token));
+        tokens.is_empty()
+    } else {
+        false
+    };
+    if empty {
         known.tools_tokens.remove(agent_id);
     }
 }
@@ -223,9 +229,11 @@ pub fn identify_tools_token(token: &str, claimed_agent_id: Option<&str>) -> Opti
     let matched = {
         let known = known();
         let mut found: Option<String> = None;
-        for (agent_id, expected) in &known.tools_tokens {
-            if same_secret(expected, token) {
-                found = Some(agent_id.clone());
+        for (agent_id, tokens) in &known.tools_tokens {
+            for expected in tokens {
+                if same_secret(expected, token) {
+                    found = Some(agent_id.clone());
+                }
             }
         }
         found
@@ -590,33 +598,55 @@ mod tests {
         assert_eq!(identify_tools_token("wrong-token", Some(&agent_id)), None);
         assert_eq!(identify_tools_token("", Some(&agent_id)), None);
 
+        // Issuing a second token during rotation must not invalidate the live session's token,
+        // and revoking the failed candidate token must leave the live session's token intact.
         let token2 = issue_tools_token(&agent_id).expect("issue rotated token");
         assert_ne!(token1, token2);
+        assert_eq!(
+            identify_tools_token(&token1, Some(&agent_id)).as_deref(),
+            Some(agent_id.as_str())
+        );
+        assert_eq!(
+            identify_tools_token(&token2, Some(&agent_id)).as_deref(),
+            Some(agent_id.as_str())
+        );
+
+        revoke_tools_token(&agent_id, &token2);
+        assert_eq!(identify_tools_token(&token2, Some(&agent_id)), None);
+        assert_eq!(
+            identify_tools_token(&token1, Some(&agent_id)).as_deref(),
+            Some(agent_id.as_str())
+        );
+
+        // Once rotation succeeds and the old session revokes token1, only the new token remains.
+        let token3 = issue_tools_token(&agent_id).expect("issue replacement token");
+        revoke_tools_token(&agent_id, &token1);
         assert_eq!(identify_tools_token(&token1, Some(&agent_id)), None);
         assert_eq!(
-            identify_tools_token(&token2, Some(&agent_id)).as_deref(),
+            identify_tools_token(&token3, Some(&agent_id)).as_deref(),
             Some(agent_id.as_str())
         );
 
-        // Revoking the old token must not disturb the active rotated token.
-        revoke_tools_token(&agent_id, &token1);
+        revoke_tools_token(&agent_id, &token3);
+        assert_eq!(identify_tools_token(&token3, Some(&agent_id)), None);
+
+        // Re-registering works while the root PID is live, stops once the root becomes a zombie,
+        // and stays rejected after reaping.
+        register_tools_token(&agent_id, &token3);
         assert_eq!(
-            identify_tools_token(&token2, Some(&agent_id)).as_deref(),
+            identify_tools_token(&token3, Some(&agent_id)).as_deref(),
             Some(agent_id.as_str())
         );
-
-        revoke_tools_token(&agent_id, &token2);
-        assert_eq!(identify_tools_token(&token2, Some(&agent_id)), None);
-
-        // Re-registering works while the root PID is live, and stops once the root exits.
-        register_tools_token(&agent_id, &token2);
-        assert_eq!(
-            identify_tools_token(&token2, Some(&agent_id)).as_deref(),
-            Some(agent_id.as_str())
-        );
+        let pid = child.0.id();
         let _ = child.0.kill();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !procs::is_zombie(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(procs::is_zombie(pid), "killed child {pid} should be zombie");
+        assert_eq!(identify_tools_token(&token3, Some(&agent_id)), None);
         let _ = child.0.wait();
-        assert_eq!(identify_tools_token(&token2, Some(&agent_id)), None);
-        revoke_tools_token(&agent_id, &token2);
+        assert_eq!(identify_tools_token(&token3, Some(&agent_id)), None);
+        revoke_tools_token(&agent_id, &token3);
     }
 }
