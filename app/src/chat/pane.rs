@@ -1,12 +1,14 @@
+use std::rc::Rc;
+
 use gpui_kit::base::Scrollbar;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, App, Context, InteractiveElement, IntoElement, ParentElement,
+    canvas, div, px, AnyElement, App, Context, InteractiveElement, IntoElement, ParentElement,
     SharedString, StyleRefinement, Styled, WeakEntity, Window,
 };
 use sikemux_view::questions::QuestionState;
 
-use super::cards::permission;
+use super::cards::{asked_most, permission};
 use super::composing::Waiting;
 use super::questions::{question_keys, questions, waiting_answers, Question};
 use super::{
@@ -15,7 +17,7 @@ use super::{
 use crate::agents::rows::AgentRow;
 use crate::icons::Icon;
 use crate::theme::Tokens;
-use crate::ui::IconButton;
+use crate::ui::{self, IconButton};
 use crate::workbench::actions::{TextSizeDecrease, TextSizeIncrease, TextSizeReset};
 use crate::workbench::Workbench;
 use crate::{motion, theme};
@@ -173,10 +175,27 @@ pub fn pane(
         }
         false => card,
     };
+    let cards = permissions.len();
+    let most = asked_most(chat.tall.get(), cards);
+    let measured = (cards > 0).then(|| {
+        let tall = Rc::clone(&chat.tall);
+        canvas(
+            move |bounds, window, cx| {
+                tall.set(Some(bounds.size.height));
+                if asked_most(tall.get(), cards) != most {
+                    ui::redraw_after_paint(window, cx);
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full()
+    });
     let mut permissions: Vec<AnyElement> = permissions
         .iter()
         .map(|ask| {
-            let card = permission(&agent.id, ask, chat.replying.is_some(), cx).into_any_element();
+            let busy = chat.replying.is_some();
+            let card = permission(&agent.id, ask, busy, most, cx).into_any_element();
             comes_in(&format!("permission:{}", ask.request_id), card)
         })
         .collect();
@@ -185,7 +204,9 @@ pub fn pane(
         waiting_answers(&agent.id, &answered, cx).map(|card| comes_in("answered", card));
     for gone in left {
         let card = match &gone.item {
-            Waiting::Permission(ask) => permission(&agent.id, ask, true, cx).into_any_element(),
+            Waiting::Permission(ask) => {
+                permission(&agent.id, ask, true, most, cx).into_any_element()
+            }
             Waiting::Questions(asked) => {
                 let asked: Vec<&Question> = asked.iter().collect();
                 match questions(&agent.id, chat, &asked, cx) {
@@ -245,6 +266,7 @@ pub fn pane(
                 &cx.weak_entity(),
             )
         })
+        .children(measured)
         .child(rows)
         .children(file_menu)
         .children(status::plan(agent, chat, cx))

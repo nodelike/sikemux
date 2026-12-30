@@ -2,13 +2,15 @@
 //! over, edit, and file on Sikemux's public tracker or discard. Nothing leaves the host before
 //! they press submit.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    div, px, AnyElement, App, ClipboardItem, Context, Div, Entity, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, WeakEntity,
-    Window,
+    div, px, AnyElement, App, ClipboardItem, Context, Entity, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, Styled,
+    WeakEntity, Window,
 };
 use sikemux_calls::bug_reports::{
     BugDiagnosticsSnapshot, BugReportCancelParams, BugReportDiagnoseParams,
@@ -19,11 +21,35 @@ use sikemux_calls::call;
 use crate::bug_ui::{self, At, Filed, Form};
 use crate::icons::Icon;
 use crate::theme::{
-    self, Tokens, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_3H, TEXT_2XS_H, TEXT_SM, TEXT_XS,
+    self, Tokens, SPACE_1, SPACE_1H, SPACE_2, SPACE_2H, SPACE_3, SPACE_3H, TEXT_2XS_H, TEXT_SM,
+    TEXT_XS,
 };
 use crate::toast;
 use crate::ui::{self, Clicks};
 use crate::workbench::Workbench;
+
+/// How a filed report fits its width.
+#[derive(Clone, Copy, PartialEq)]
+enum ReceiptFit {
+    /// Everything on one line.
+    Line,
+    /// The title under the issue, and Copy link as an icon under ×.
+    Two,
+    /// No title, and the issue on a line of its own.
+    Tight,
+}
+
+impl ReceiptFit {
+    fn of(width: f32) -> Self {
+        match width {
+            // Not measured yet.
+            0. => Self::Line,
+            ..220. => Self::Tight,
+            ..500. => Self::Two,
+            _ => Self::Line,
+        }
+    }
+}
 
 pub struct BugCards {
     drafts: HashMap<String, Draft>,
@@ -184,7 +210,13 @@ pub(crate) fn cards_for(
     let drafts = (drafts.into_iter()).map(|draft| card(draft, agent, &handle, cx));
     let receipts = (bench.bug_cards.receipts.iter())
         .filter(|receipt| shows_in(agent, &receipt.agent, &receipt.shown_in))
-        .map(|receipt| receipt_line(receipt, &handle, cx));
+        .map(|receipt| {
+            let line = ReceiptLine {
+                filed: receipt.filed.clone(),
+                handle: handle.clone(),
+            };
+            frame(line, cx)
+        });
     drafts.chain(receipts).collect()
 }
 
@@ -420,82 +452,160 @@ fn card(draft: &Draft, viewer: &str, handle: &WeakEntity<Workbench>, cx: &App) -
 }
 
 /// A report filed: its issue to open or copy, until the line is dismissed.
-fn receipt_line(receipt: &Receipt, handle: &WeakEntity<Workbench>, cx: &App) -> AnyElement {
-    let t = Tokens::get(cx).clone();
-    let filed = receipt.filed.clone();
-    let key = filed.number;
-    let (open, copy, copied) = (filed.url.clone(), filed.url.clone(), handle.clone());
-    let dismissed = handle.clone();
-    let thin = crate::see_through::chat_boxes_thin(&t);
-    let quiet = if thin {
-        t.text_primary
-    } else {
-        t.text_secondary
-    };
-    let line: Div = div()
-        .w_full()
-        .min_h(px(44.))
-        .py(SPACE_1H)
-        .pl(SPACE_3H)
-        .pr(SPACE_2)
-        .rounded(theme::radius_3())
-        .border(theme::border())
-        .border_color(crate::see_through::chat_box_border(t.border, &t))
-        .bg(crate::see_through::chat_box(t.surface_raised, &t))
-        .flex()
-        .items_center()
-        .gap(SPACE_2)
-        .child(ui::icon(Icon::CheckCircle, 15.).text_color(t.live))
-        .child(ui::text(t!("Filed"), TEXT_SM, FontWeight::SEMIBOLD).text_color(t.text_primary))
-        .child(ui::picture(Icon::Github, 14., quiet))
-        .child(
-            div()
-                .id(SharedString::from(format!("bug-filed-{key}")))
-                .flex_none()
-                .text_size(theme::ui_text(TEXT_XS))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.text_primary)
-                .underline()
-                .tooltip(ui::tooltip(t!("Open the issue on GitHub")))
-                .clicks(move |_, _, cx| cx.open_url(&open))
-                .child(filed.name()),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(theme::ui_text(TEXT_XS))
-                .text_color(quiet)
-                .child(filed.title.clone()),
-        )
-        .child(
-            ui::Button::new(
-                SharedString::from(format!("bug-copy-{key}")),
-                t!("Copy link"),
-                ui::Variant::Ghost,
+#[derive(IntoElement)]
+struct ReceiptLine {
+    filed: Filed,
+    handle: WeakEntity<Workbench>,
+}
+
+impl RenderOnce for ReceiptLine {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = Tokens::get(cx).clone();
+        let Self { filed, handle } = self;
+        let key = filed.number;
+        let width = window
+            .use_keyed_state(
+                SharedString::from(format!("bug-receipt-width-{key}")),
+                cx,
+                |_, _| Rc::new(Cell::new(0.)),
             )
-            .icon(Icon::Copy)
-            .when(thin, |button| button.ink(quiet))
-            .on_click(move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(copy.to_string()));
-                toast::show(&copied, toast::success(t!("Link copied.")), cx);
-            }),
+            .read(cx)
+            .clone();
+        let fit = ReceiptFit::of(width.get());
+        let thin = crate::see_through::chat_boxes_thin(&t);
+        let quiet = if thin {
+            t.text_primary
+        } else {
+            t.text_secondary
+        };
+
+        let row = || div().w_full().h(px(28.)).flex().items_center().gap(SPACE_2);
+        let check = ui::icon(Icon::CheckCircle, 15.)
+            .flex_none()
+            .text_color(t.live);
+        let said = ui::text(t!("Filed"), TEXT_SM, FontWeight::SEMIBOLD)
+            .flex_none()
+            .text_color(t.text_primary);
+        let github = ui::picture(Icon::Github, 14., quiet);
+        let open = filed.url.clone();
+        let link = div()
+            .id(SharedString::from(format!("bug-filed-{key}")))
+            .min_w_0()
+            .truncate()
+            .text_size(theme::ui_text(TEXT_XS))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(t.text_primary)
+            .underline()
+            .tooltip(ui::tooltip(t!("Open the issue on GitHub")))
+            .clicks(move |_, _, cx| cx.open_url(&open))
+            .child(match fit {
+                ReceiptFit::Line => filed.name(),
+                ReceiptFit::Two | ReceiptFit::Tight => format!("#{key}").into(),
+            });
+        let copy_id = SharedString::from(format!("bug-copy-{key}"));
+        let (url, copied) = (filed.url.clone(), handle.clone());
+        let copy = move |cx: &mut App| {
+            cx.write_to_clipboard(ClipboardItem::new_string(url.to_string()));
+            toast::show(&copied, toast::success(t!("Link copied.")), cx);
+        };
+        let dismiss = ui::IconButton::new(
+            SharedString::from(format!("bug-dismiss-{key}")),
+            Icon::Close,
+            t!("Dismiss"),
         )
-        .child(
-            ui::IconButton::new(
-                SharedString::from(format!("bug-dismiss-{key}")),
-                Icon::Close,
-                t!("Dismiss"),
-            )
-            .compact()
-            .when(thin, |button| button.tint(quiet))
-            .on_click(move |_, _, cx| {
-                let _ = dismissed.update(cx, |bench, cx| {
-                    (bench.bug_cards.receipts).retain(|receipt| receipt.filed.number != key);
-                    bench.bug_cards.notify(cx);
-                });
-            }),
-        );
-    frame(line, cx)
+        .compact()
+        .when(thin, |button| button.tint(quiet))
+        .on_click(move |_, _, cx| {
+            let _ = handle.update(cx, |bench, cx| {
+                (bench.bug_cards.receipts).retain(|receipt| receipt.filed.number != key);
+                bench.bug_cards.notify(cx);
+            });
+        });
+
+        let title = div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_size(theme::ui_text(TEXT_XS))
+            .text_color(quiet)
+            .child(filed.title.clone());
+        let copy = match fit {
+            ReceiptFit::Line => ui::Button::new(copy_id, t!("Copy link"), ui::Variant::Ghost)
+                .icon(Icon::Copy)
+                .when(thin, |button| button.ink(quiet))
+                .on_click(move |_, _, cx| copy(cx))
+                .into_any_element(),
+            ReceiptFit::Two | ReceiptFit::Tight => {
+                ui::IconButton::new(copy_id, Icon::Copy, t!("Copy link"))
+                    .compact()
+                    .when(thin, |button| button.tint(quiet))
+                    .on_click(move |_, _, cx| copy(cx))
+                    .into_any_element()
+            }
+        };
+
+        // As wide as the check above it, so both lines share one left edge.
+        let mark = || div().w(px(15.)).flex_none();
+        let line = div()
+            .w_full()
+            .min_h(px(44.))
+            .py(px(7.))
+            .pl(SPACE_3H)
+            .pr(SPACE_2)
+            .rounded(theme::radius_3())
+            .border(theme::border())
+            .border_color(crate::see_through::chat_box_border(t.border, &t))
+            .bg(crate::see_through::chat_box(t.surface_raised, &t))
+            .flex()
+            .flex_col();
+        let line = match fit {
+            ReceiptFit::Line => line.child(
+                row()
+                    .child(check)
+                    .child(said)
+                    .child(github)
+                    .child(link)
+                    .child(title)
+                    .child(copy)
+                    .child(dismiss),
+            ),
+            ReceiptFit::Two => line
+                .child(
+                    row()
+                        .child(check)
+                        .child(said)
+                        .child(github)
+                        .child(div().flex_1().min_w_0().flex().child(link))
+                        .child(dismiss),
+                )
+                .child(row().child(mark()).child(title).child(copy)),
+            ReceiptFit::Tight => {
+                let row = || row().gap(SPACE_1);
+                line.pl(SPACE_2)
+                    .pr(SPACE_1)
+                    .child(
+                        row()
+                            .child(check)
+                            .child(said)
+                            .child(div().flex_1())
+                            .child(dismiss),
+                    )
+                    .child(
+                        row()
+                            .child(mark().child(github))
+                            .child(div().flex_1().min_w_0().flex().child(link))
+                            .child(copy),
+                    )
+            }
+        };
+        div()
+            .w_full()
+            .on_children_prepainted(move |bounds, window, cx| {
+                let now = bounds.first().map_or(0., |line| line.size.width.into());
+                if ReceiptFit::of(now) != ReceiptFit::of(width.replace(now)) {
+                    ui::redraw_after_paint(window, cx);
+                }
+            })
+            .child(line)
+    }
 }

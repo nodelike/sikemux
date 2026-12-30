@@ -161,6 +161,12 @@ made for other apps.
   line, and `reading ×` while an agent may read it.
 - A command an agent suggests for a terminal is a card with one button: Run here, Paste over
   SSH, where only the person presses Return.
+- A permission card says who asks first, then what: a command wraps in a sunken mono well, a path
+  in the title's own face. Past 168 tall it scrolls, or sooner in a short pane or beside other
+  waiting cards, a command's foot fading so a cut never reads as its end. The answers sit below
+  the scroll: one row at the right, or lines as wide as the card when they don't fit on one.
+- A filed report is one line over the composer. Under 500 wide it is two: the issue as only its
+  number, then the title, with × over a Copy link icon at the right. Under 220 the title goes.
 - A selection on any artifact floats a small "Add to chat" pill above it (below near the top,
   never under the composer) that quotes the words inline at the caret of the artifact's own
   composer, as the same reply chip a chat reply writes. The pill wears the window's popover
