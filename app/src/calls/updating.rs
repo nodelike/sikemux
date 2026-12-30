@@ -11,7 +11,7 @@ const GAP: f32 = 6.;
 /// The least an artifact's pill reads at; with less room it leaves the line.
 const PILL_LEAST: f32 = 72.;
 /// What a list row's words keep, when they are that long, before a [`Notice`] piece gives way.
-const WORDS_LEAST: f32 = 96.;
+const WORDS_LEAST: f32 = 80.;
 const JUST_NOW_MS: u64 = 60_000;
 /// How far a preview or an option dims while a new version of it is on its way.
 pub(super) const STALE: f32 = 0.45;
