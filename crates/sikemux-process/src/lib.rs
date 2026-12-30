@@ -22,6 +22,7 @@ pub mod line;
 pub mod machine;
 pub mod memory_pressure;
 pub mod names;
+pub mod pasted;
 pub mod paths;
 #[cfg(unix)]
 pub mod private_socket;

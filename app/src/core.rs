@@ -5,7 +5,7 @@ mod streams;
 mod target;
 mod types;
 
-pub(crate) use home::logs_dir;
+pub(crate) use home::{data_dir, logs_dir};
 pub use home::{force_next_core_update, utc_offset_minutes, Home};
 pub use hosts::NAME;
 pub use sikemux_hostkit::login_item::IDENTIFIER;

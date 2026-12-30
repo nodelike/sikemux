@@ -45,6 +45,10 @@ pub(crate) fn logs_dir() -> Option<PathBuf> {
     Folders::of_this_system().map(|folders| folders.logs)
 }
 
+pub(crate) fn data_dir() -> Option<PathBuf> {
+    Folders::of_this_system().map(|folders| folders.data)
+}
+
 struct Folders {
     data: PathBuf,
     config: PathBuf,

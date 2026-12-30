@@ -972,6 +972,17 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.pasted_with_dir(agent, item, local_pasted_dir(), window, cx)
+    }
+
+    fn pasted_with_dir(
+        &mut self,
+        agent: &str,
+        item: &ClipboardItem,
+        local_dir: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.paste_clip(&Field::Composer(agent.to_owned()), item, window, cx) {
             return true;
         }
@@ -982,19 +993,54 @@ impl Workbench {
                     let stamp = chrono::Local::now().format("pasted-%Y%m%d-%H%M%S%3f");
                     let (stamp, agent, image) =
                         (stamp.to_string(), agent.to_owned(), image.clone());
-                    let readable =
-                        cx.background_spawn(async move { crate::pasted::readable(image) });
-                    cx.spawn_in(window, async move |this, cx| {
-                        let image = readable.await;
-                        let name = format!("{stamp}.{}", image.format.extension());
-                        this.update_in(cx, |bench, window, cx| {
+                    if *self.chat_target(&agent).place() == Place::This {
+                        let dir = local_dir.clone();
+                        let saved = cx.background_spawn(async move {
+                            let image = crate::pasted::readable(image);
+                            let name = format!("{stamp}.{}", image.format.extension());
                             let mime = image.format.mime_type();
-                            let kept = attach_kept(&agent);
-                            bench.keep(&agent, name, mime, image.bytes, kept, window, cx)
+                            let dir = dir
+                                .ok_or_else(|| "this host has nowhere to keep files".to_owned())?;
+                            sikemux_process::pasted::save_bytes(
+                                &dir,
+                                &name,
+                                mime,
+                                &image.bytes,
+                                MAX_ATTACHMENT_BYTES,
+                            )
+                        });
+                        cx.spawn_in(window, async move |this, cx| match saved.await {
+                            Ok(path) => {
+                                this.update_in(cx, |bench, window, cx| {
+                                    bench.attach_there(&agent, vec![path], Vec::new(), window, cx)
+                                })
+                                .ok();
+                            }
+                            Err(error) => {
+                                let note = t!(
+                                    "The picture or file could not be attached: {error}",
+                                    error = error
+                                );
+                                cx.update(|window, cx| window.push_notification(note, cx))
+                                    .ok();
+                            }
                         })
-                        .ok();
-                    })
-                    .detach();
+                        .detach();
+                    } else {
+                        let readable =
+                            cx.background_spawn(async move { crate::pasted::readable(image) });
+                        cx.spawn_in(window, async move |this, cx| {
+                            let image = readable.await;
+                            let name = format!("{stamp}.{}", image.format.extension());
+                            this.update_in(cx, |bench, window, cx| {
+                                let mime = image.format.mime_type();
+                                let kept = attach_kept(&agent);
+                                bench.keep(&agent, name, mime, image.bytes, kept, window, cx)
+                            })
+                            .ok();
+                        })
+                        .detach();
+                    }
                     taken = true;
                 }
                 ClipboardEntry::ExternalPaths(paths) => {
@@ -1032,6 +1078,15 @@ impl Workbench {
         })
         .detach();
     }
+}
+
+/// Where local clipboard pastes go, matching the core's `attachment_dir` so cache sweeps
+/// and paired-device thumbnail fetches share the same folder.
+fn local_pasted_dir() -> Option<PathBuf> {
+    crate::core::data_dir()
+        .as_deref()
+        .and_then(sikemux_process::pasted::pasted_dir)
+        .or_else(|| sikemux_process::paths::cache_dir().map(|dir| dir.join("pasted")))
 }
 
 /// Attaches a file the core kept to `agent`'s next message.

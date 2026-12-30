@@ -30,7 +30,16 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CLIENT_BACKLOG: usize = 64 * 1024 * 1024;
 const WRITE_BATCH_BYTES: usize = 64 * 1024;
 const WRITE_BATCH_FRAMES: usize = 64;
+const MAX_PENDING_REQUESTS: usize = 1024;
 pub const SHUTDOWN_FLUSH: Duration = Duration::from_secs(1);
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 pub struct ClientConn {
     pub id: ClientId,
@@ -409,11 +418,19 @@ async fn serve_client_with_auth(
             move || send(&core, &client),
         );
     }
-    let (work, work_queue) = mpsc::unbounded_channel();
-    tokio::select! {
-        _ = read_requests(&core, &client, &mut reader, work, compression) => {}
-        result = write_frames(&mut writer, queue, &client, version, compression) => {
-            if let Err(error) = result {
+    let (work, work_queue) = mpsc::channel(MAX_PENDING_REQUESTS);
+    let mut reader_task = AbortOnDrop(sikemux_base::runtime::spawn_task({
+        let (core, client) = (core.clone(), client.clone());
+        async move {
+            read_requests(&core, &client, &mut reader, work, compression).await;
+        }
+    }));
+    let mut writer_task = AbortOnDrop(sikemux_base::runtime::spawn_task({
+        let client = client.clone();
+        async move {
+            if let Err(error) =
+                write_frames(&mut writer, queue, &client, version, compression).await
+            {
                 if !client.is_closed() {
                     eprintln!(
                         "sikemux core: closing client {} ({:?}, pid={:?}) after write error: {error}",
@@ -422,8 +439,37 @@ async fn serve_client_with_auth(
                 }
             }
         }
-        _ = (core.above().run_requests)(&core, &client, work_queue) => {}
-        _ = client.kick.notified() => {}
+    }));
+    let mut requests_task = AbortOnDrop(sikemux_base::runtime::spawn_task({
+        let (core, client) = (core.clone(), client.clone());
+        async move {
+            (core.above().run_requests)(&core, &client, work_queue).await;
+        }
+    }));
+    enum Stopped {
+        Reader,
+        Writer,
+        Requests,
+        Kicked,
+    }
+    let stopped = tokio::select! {
+        _ = &mut reader_task.0 => Stopped::Reader,
+        _ = &mut writer_task.0 => Stopped::Writer,
+        _ = &mut requests_task.0 => Stopped::Requests,
+        _ = client.kick.notified() => Stopped::Kicked,
+    };
+    client.close();
+    if !matches!(stopped, Stopped::Reader) {
+        reader_task.0.abort();
+        let _ = (&mut reader_task.0).await;
+    }
+    if !matches!(stopped, Stopped::Writer) {
+        writer_task.0.abort();
+        let _ = (&mut writer_task.0).await;
+    }
+    if !matches!(stopped, Stopped::Requests) {
+        requests_task.0.abort();
+        let _ = (&mut requests_task.0).await;
     }
     core.unregister_client(&client);
 }
@@ -487,7 +533,7 @@ async fn read_requests(
     core: &Arc<Core>,
     client: &Arc<ClientConn>,
     reader: &mut FrameReader,
-    work: mpsc::UnboundedSender<(RequestId, Request)>,
+    work: mpsc::Sender<(RequestId, Request)>,
     compression: FrameCompression,
 ) {
     loop {
@@ -518,7 +564,7 @@ async fn read_requests(
                     request_id,
                     request,
                 }) => {
-                    if work.send((request_id, request)).is_err() {
+                    if work.send((request_id, request)).await.is_err() {
                         return;
                     }
                 }

@@ -430,3 +430,138 @@ fn attach_local_macos_falls_back_to_original_path_on_keep_rpc_error(cx: &mut Tes
         shot.display()
     );
 }
+
+#[gpui::test]
+fn local_clipboard_image_paste_writes_directly_without_keep_rpc(cx: &mut TestAppContext) {
+    use crate::chat::sync::tests::{chatting, settle};
+    use crate::core::{Ask, ChatAsk};
+
+    let (bench, _updates, mut asked, window) = chatting(cx);
+    while asked.try_recv().is_ok() {}
+
+    let pasted_dir = tempfile::tempdir().expect("tempdir");
+    let png_bytes = crate::picture::encode_png(&image::DynamicImage::ImageRgba8(
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255])),
+    ))
+    .expect("encode png");
+    let item = ClipboardItem::new_image(&gpui_kit::Image::from_bytes(
+        gpui_kit::ImageFormat::Png,
+        png_bytes.clone(),
+    ));
+
+    let took = window.update(|window, cx| {
+        bench.update(cx, |bench, cx| {
+            bench.pasted_with_dir(
+                "worker-1",
+                &item,
+                Some(pasted_dir.path().to_path_buf()),
+                window,
+                cx,
+            )
+        })
+    });
+    assert!(took, "clipboard image entry must be consumed");
+    settle(window);
+
+    let mut saw_keep = false;
+    while let Ok(ask) = asked.try_recv() {
+        match ask {
+            Ask::Chat(ChatAsk::Keep { .. }) => saw_keep = true,
+            Ask::On(_, inner) if matches!(*inner, Ask::Chat(ChatAsk::Keep { .. })) => {
+                saw_keep = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        !saw_keep,
+        "Place::This clipboard image paste must not send ChatAsk::Keep / Request::AttachFile"
+    );
+
+    let attached: Vec<PathBuf> = window.update(|_, cx| {
+        bench
+            .read(cx)
+            .composing("worker-1")
+            .expect("composer")
+            .attachments
+            .iter()
+            .cloned()
+            .collect()
+    });
+    assert_eq!(attached.len(), 1, "expected 1 local attachment");
+    let path = &attached[0];
+    assert!(
+        path.starts_with(pasted_dir.path()),
+        "attachment {} should be in {}",
+        path.display(),
+        pasted_dir.path().display()
+    );
+    assert_eq!(
+        std::fs::read(path).expect("saved image readable"),
+        png_bytes
+    );
+}
+
+#[gpui::test]
+fn remote_clipboard_image_paste_still_uses_keep_rpc(cx: &mut TestAppContext) {
+    use crate::chat::sync::tests::{chatting, settle};
+    use crate::core::{Ask, ChatAsk, Update};
+
+    let (bench, updates, mut asked, window) = chatting(cx);
+    let remote = Place::Account("remote-host".into());
+    let mut remote_view = window.update(|_, cx| bench.read(cx).this_view().expect("view").clone());
+    remote_view.workspace.agents[0].id = "remote-worker".into();
+    remote_view.inbox.agents[0].agent_id = "remote-worker".into();
+    updates
+        .send(Update::View(remote, Box::new(remote_view)))
+        .expect("send remote view");
+    settle(window);
+    while asked.try_recv().is_ok() {}
+
+    let pasted_dir = tempfile::tempdir().expect("tempdir");
+    let png_bytes = crate::picture::encode_png(&image::DynamicImage::ImageRgba8(
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([40, 50, 60, 255])),
+    ))
+    .expect("encode png");
+    let item = ClipboardItem::new_image(&gpui_kit::Image::from_bytes(
+        gpui_kit::ImageFormat::Png,
+        png_bytes,
+    ));
+
+    let took = window.update(|window, cx| {
+        bench.update(cx, |bench, cx| {
+            bench.pasted_with_dir(
+                "remote-worker",
+                &item,
+                Some(pasted_dir.path().to_path_buf()),
+                window,
+                cx,
+            )
+        })
+    });
+    assert!(took);
+    settle(window);
+
+    let mut saw_keep = false;
+    while let Ok(ask) = asked.try_recv() {
+        if let Ask::On(host, inner) = ask {
+            if let Ask::Chat(ChatAsk::Keep { agent, kept, .. }) = *inner {
+                assert_eq!(host, "remote-host");
+                assert_eq!(agent, "remote-worker");
+                let _ = kept.send(Ok(PathBuf::from("/remote/pasted/shot.png")));
+                saw_keep = true;
+            }
+        }
+    }
+    assert!(
+        saw_keep,
+        "Place::Account clipboard image paste must send ChatAsk::Keep"
+    );
+    assert!(
+        std::fs::read_dir(pasted_dir.path())
+            .expect("read_dir")
+            .next()
+            .is_none(),
+        "remote paste must not write into local pasted dir"
+    );
+}

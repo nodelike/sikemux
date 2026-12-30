@@ -322,3 +322,31 @@ async fn device_view_frames_coalesce_without_growing_backlog_or_closing_client()
     assert_eq!(*written.lock().unwrap(), latest.as_ref());
     assert!(!client.is_closed());
 }
+
+#[tokio::test]
+async fn abort_on_drop_cancels_spawned_task_cleanly() {
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    struct MarkOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for MarkOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+    let started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let started_task = started.clone();
+    let flag = cancelled.clone();
+    let guard = super::AbortOnDrop(sikemux_base::runtime::spawn_task(async move {
+        let _mark = MarkOnDrop(flag);
+        started_task.notify_one();
+        std::future::pending::<()>().await;
+    }));
+    started.notified().await;
+    drop(guard);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("aborted task dropped cleanly");
+}

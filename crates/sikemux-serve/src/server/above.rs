@@ -16,7 +16,7 @@ use super::{Core, CoreResult};
 
 type Running<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 /// What a client asks, in the order it asked.
-type Asked = mpsc::UnboundedReceiver<(RequestId, Request)>;
+type Asked = mpsc::Receiver<(RequestId, Request)>;
 
 pub struct Above {
     /// The terminal theme's colours, which a screen answers a program's colour queries with.

@@ -1,10 +1,11 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sikemux_wire::pty::shell_protocol::ShellMetadataSnapshot;
 use sikemux_wire::terminal::{FindResult, GridPoint};
@@ -24,6 +25,7 @@ use sikemux_wire::protocol::{
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const SLOW_RPC_THRESHOLD: Duration = Duration::from_millis(250);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -145,7 +147,93 @@ impl Waiter {
     }
 }
 
-type Pending = Arc<Mutex<Option<HashMap<RequestId, Waiter>>>>;
+enum RpcLabel {
+    Kind(&'static str),
+    Call(String),
+}
+
+impl fmt::Display for RpcLabel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Kind(kind) => f.write_str(kind),
+            Self::Call(method) => write!(f, "Call({method})"),
+        }
+    }
+}
+
+fn request_label(request: &Request) -> RpcLabel {
+    match request {
+        Request::Spawn(_) => RpcLabel::Kind("Spawn"),
+        Request::Resize(_) => RpcLabel::Kind("Resize"),
+        Request::Kill(_) => RpcLabel::Kind("Kill"),
+        Request::List => RpcLabel::Kind("List"),
+        Request::Attach(_) => RpcLabel::Kind("Attach"),
+        Request::Detach(_) => RpcLabel::Kind("Detach"),
+        Request::TerminalInput(_) => RpcLabel::Kind("TerminalInput"),
+        Request::TerminalLines(_) => RpcLabel::Kind("TerminalLines"),
+        Request::TerminalText(_) => RpcLabel::Kind("TerminalText"),
+        Request::TerminalFind(_) => RpcLabel::Kind("TerminalFind"),
+        Request::TerminalClear(_) => RpcLabel::Kind("TerminalClear"),
+        Request::ResetModes(_) => RpcLabel::Kind("ResetModes"),
+        Request::RegisterWindow => RpcLabel::Kind("RegisterWindow"),
+        Request::Shutdown(_) => RpcLabel::Kind("Shutdown"),
+        Request::AcpStart(_) => RpcLabel::Kind("AcpStart"),
+        Request::AcpAttach(_) => RpcLabel::Kind("AcpAttach"),
+        Request::AcpHistory(_) => RpcLabel::Kind("AcpHistory"),
+        Request::AcpDetach(_) => RpcLabel::Kind("AcpDetach"),
+        Request::AcpList => RpcLabel::Kind("AcpList"),
+        Request::AcpWake(_) => RpcLabel::Kind("AcpWake"),
+        Request::AcpPrompt(_) => RpcLabel::Kind("AcpPrompt"),
+        Request::AcpEdit(_) => RpcLabel::Kind("AcpEdit"),
+        Request::AcpSteer(_) => RpcLabel::Kind("AcpSteer"),
+        Request::AttachFile(_) => RpcLabel::Kind("AttachFile"),
+        Request::Call(call) => RpcLabel::Call(call.method.clone()),
+        Request::AcpCancel(_) => RpcLabel::Kind("AcpCancel"),
+        Request::AcpStopTask(_) => RpcLabel::Kind("AcpStopTask"),
+        Request::AcpPermissionReply(_) => RpcLabel::Kind("AcpPermissionReply"),
+        Request::AcpStop(_) => RpcLabel::Kind("AcpStop"),
+        Request::AcpSetPermissionMode(_) => RpcLabel::Kind("AcpSetPermissionMode"),
+        Request::AcpSetConfig(_) => RpcLabel::Kind("AcpSetConfig"),
+        Request::AcpSwitchAccount(_) => RpcLabel::Kind("AcpSwitchAccount"),
+        Request::RemoteStatus => RpcLabel::Kind("RemoteStatus"),
+        Request::SetRemoteAccess(_) => RpcLabel::Kind("SetRemoteAccess"),
+        Request::SetDeviceAccess(_) => RpcLabel::Kind("SetDeviceAccess"),
+        Request::RevokeDevice(_) => RpcLabel::Kind("RevokeDevice"),
+        Request::Unpair => RpcLabel::Kind("Unpair"),
+        Request::SetNotifications(_) => RpcLabel::Kind("SetNotifications"),
+        Request::ClearNotifications => RpcLabel::Kind("ClearNotifications"),
+        Request::SetForeground(_) => RpcLabel::Kind("SetForeground"),
+        Request::SignRegistration(_) => RpcLabel::Kind("SignRegistration"),
+        Request::SetOwner(_) => RpcLabel::Kind("SetOwner"),
+        Request::AnswerPairing(_) => RpcLabel::Kind("AnswerPairing"),
+        Request::AllowDevices(_) => RpcLabel::Kind("AllowDevices"),
+        Request::BackdropImage => RpcLabel::Kind("BackdropImage"),
+        Request::PublishOnScreen(_) => RpcLabel::Kind("PublishOnScreen"),
+        Request::WatchView => RpcLabel::Kind("WatchView"),
+        Request::FocusAgent(_) => RpcLabel::Kind("FocusAgent"),
+        Request::Host => RpcLabel::Kind("Host"),
+        Request::StartChat(_) => RpcLabel::Kind("StartChat"),
+        Request::ResumeChat(_) => RpcLabel::Kind("ResumeChat"),
+    }
+}
+
+fn log_slow_rpc(request_id: RequestId, label: &RpcLabel, sent_at: Instant) {
+    let elapsed = sent_at.elapsed();
+    if elapsed > SLOW_RPC_THRESHOLD {
+        eprintln!(
+            "sikemux client: slow rpc {label} took {}ms (request {request_id})",
+            elapsed.as_millis()
+        );
+    }
+}
+
+struct PendingEntry {
+    sent_at: Instant,
+    label: RpcLabel,
+    waiter: Waiter,
+}
+
+type Pending = Arc<Mutex<Option<HashMap<RequestId, PendingEntry>>>>;
 
 /// Room for the request and session ids in front of the bytes of a write.
 const MAX_INPUT_CHUNK: usize = MAX_FRAME_BYTES - 16;
@@ -250,8 +338,8 @@ fn fail_pending(pending: &Pending) {
         .ok()
         .and_then(|mut pending| pending.take())
         .unwrap_or_default();
-    for (_, waiter) in waiters {
-        waiter.fail(ClientError::Disconnected);
+    for (_, entry) in waiters {
+        entry.waiter.fail(ClientError::Disconnected);
     }
 }
 
@@ -392,6 +480,7 @@ impl CoreClient {
         &self,
         request_id: RequestId,
         frame: Vec<u8>,
+        label: RpcLabel,
         waiter: Waiter,
     ) -> Result<(), ClientError> {
         if !fits(&frame) {
@@ -401,10 +490,14 @@ impl CoreClient {
         }
         {
             let mut pending = self.pending.lock().map_err(|_| ClientError::Disconnected)?;
-            pending
-                .as_mut()
-                .ok_or(ClientError::Disconnected)?
-                .insert(request_id, waiter);
+            pending.as_mut().ok_or(ClientError::Disconnected)?.insert(
+                request_id,
+                PendingEntry {
+                    sent_at: Instant::now(),
+                    label,
+                    waiter,
+                },
+            );
         }
         if self.outgoing.send(frame).is_err() {
             if let Ok(mut pending) = self.pending.lock() {
@@ -421,6 +514,7 @@ impl CoreClient {
         &self,
         request_id: RequestId,
         frame: Vec<u8>,
+        label: RpcLabel,
         on_reply: F,
     ) -> Result<impl Future<Output = Result<T, ClientError>> + Send + 'static, ClientError>
     where
@@ -452,6 +546,7 @@ impl CoreClient {
         self.queue(
             request_id,
             frame,
+            label,
             Waiter::Parsed(Box::new(move |reply| {
                 let _ = sender.send(on_reply(reply));
             })),
@@ -498,6 +593,7 @@ impl CoreClient {
             }
         }
         let request_id = self.next_request.fetch_add(1, Ordering::Relaxed);
+        let label = request_label(&request);
         let frame = encode_control(&ClientMessage::Request {
             request_id,
             request,
@@ -506,6 +602,7 @@ impl CoreClient {
         self.queue(
             request_id,
             frame,
+            label,
             Waiter::Raw(Box::new(move |reply| {
                 let _ = sender.send(reply);
             })),
@@ -535,11 +632,12 @@ impl CoreClient {
         F: FnOnce(Result<Reply, ClientError>) -> T + Send + 'static,
     {
         let request_id = self.next_request.fetch_add(1, Ordering::Relaxed);
+        let label = request_label(&request);
         let frame = encode_control(&ClientMessage::Request {
             request_id,
             request,
         })?;
-        self.queue_with(request_id, frame, on_reply)
+        self.queue_with(request_id, frame, label, on_reply)
     }
 
     pub async fn request(&self, request: Request) -> Result<Response, ClientError> {
@@ -568,7 +666,12 @@ impl CoreClient {
         for chunk in bytes.chunks(MAX_INPUT_CHUNK) {
             let request_id = self.next_request.fetch_add(1, Ordering::Relaxed);
             let frame = encode_input(request_id, id, chunk);
-            replies.push(self.queue_with(request_id, frame, |reply| reply)?);
+            replies.push(self.queue_with(
+                request_id,
+                frame,
+                RpcLabel::Kind("TerminalInput"),
+                |reply| reply,
+            )?);
         }
         for reply in replies {
             match reply.await?? {
@@ -806,9 +909,15 @@ fn response_request_id(payload: &[u8]) -> Option<RequestId> {
 fn take_raw_waiter(pending: &Pending, request_id: RequestId) -> Option<RawWaiter> {
     let mut guard = pending.lock().ok()?;
     let map = guard.as_mut()?;
-    if matches!(map.get(&request_id), Some(Waiter::Raw(_))) {
-        if let Some(Waiter::Raw(cb)) = map.remove(&request_id) {
-            return Some(cb);
+    if matches!(
+        map.get(&request_id).map(|entry| &entry.waiter),
+        Some(Waiter::Raw(_))
+    ) {
+        if let Some(entry) = map.remove(&request_id) {
+            log_slow_rpc(request_id, &entry.label, entry.sent_at);
+            if let Waiter::Raw(cb) = entry.waiter {
+                return Some(cb);
+            }
         }
     }
     None
@@ -816,12 +925,13 @@ fn take_raw_waiter(pending: &Pending, request_id: RequestId) -> Option<RawWaiter
 
 fn dispatch(frame: sikemux_wire::protocol::Frame, pending: &Pending, sink: &dyn EventSink) {
     let resolve = |request_id: RequestId, reply: Result<Reply, ClientError>| {
-        let waiter = pending
+        let entry = pending
             .lock()
             .ok()
             .and_then(|mut pending| pending.as_mut()?.remove(&request_id));
-        if let Some(waiter) = waiter {
-            match waiter {
+        if let Some(entry) = entry {
+            log_slow_rpc(request_id, &entry.label, entry.sent_at);
+            match entry.waiter {
                 Waiter::Parsed(cb) => cb(reply),
                 Waiter::Raw(cb) => match reply {
                     Err(error) => cb(Err(error)),
@@ -965,7 +1075,12 @@ mod tests {
         let (client, mut rx) = connected_dummy_client();
         let huge_frame = vec![0u8; MAX_FRAME_BYTES + 6];
         let error = client
-            .queue(1, huge_frame, Waiter::Parsed(Box::new(|_| {})))
+            .queue(
+                1,
+                huge_frame,
+                RpcLabel::Kind("List"),
+                Waiter::Parsed(Box::new(|_| {})),
+            )
             .expect_err("oversized frame must fail locally");
         assert!(
             matches!(error, ClientError::Core(_)),
@@ -973,5 +1088,18 @@ mod tests {
         );
         assert!(rx.try_recv().is_err(), "no frame should be sent");
         assert!(client.is_connected());
+    }
+
+    #[test]
+    fn request_label_names_request_variants_and_call_methods() {
+        assert_eq!(request_label(&Request::List).to_string(), "List");
+        assert_eq!(
+            request_label(&Request::Call(ask::Call {
+                method: "setDraft".into(),
+                params: serde_json::Value::Null,
+            }))
+            .to_string(),
+            "Call(setDraft)"
+        );
     }
 }
