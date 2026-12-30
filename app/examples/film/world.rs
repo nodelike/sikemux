@@ -1380,6 +1380,28 @@ pub(super) fn core_command(program: &Path, bin: &Path) -> sikemux_process::comma
     command
 }
 
+/// Binds a local loopback listener, preferring sandbox-admitted ports when running inside
+/// Sikemux's Seatbelt containment so the throwaway core can reach film stand-in servers.
+pub(super) fn bind_loopback() -> std::io::Result<std::net::TcpListener> {
+    if let Ok(raw) = std::env::var("SIKEMUX_SANDBOX_LOOPBACK_PORTS") {
+        let mut last_err = None;
+        for port in raw
+            .split(',')
+            .filter_map(|token| token.trim().parse::<u16>().ok())
+            .filter(|port| *port > 0)
+        {
+            match std::net::TcpListener::bind(("127.0.0.1", port)) {
+                Ok(listener) => return Ok(listener),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+    }
+    std::net::TcpListener::bind("127.0.0.1:0")
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

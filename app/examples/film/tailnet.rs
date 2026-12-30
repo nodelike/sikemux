@@ -4,7 +4,7 @@
 
 use super::*;
 use std::io::{BufRead, BufReader, Read as _};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 /// What the scene's last `tailnet` step says of it.
@@ -27,7 +27,7 @@ fn tailnet() -> MutexGuard<'static, Tailnet> {
 
 /// Serves the tailnet to the core under `home` for as long as the film runs.
 pub(super) fn serve(home: &Path, machines: &Value, step: &Step) -> anyhow::Result<()> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let listener = bind_loopback()?;
     let port = listener.local_addr()?.port();
     let dir = home.join(".config/sikemux/dev/tailscale");
     std::fs::create_dir_all(&dir)?;

@@ -1183,3 +1183,129 @@ print('UNIX_IPC_OK')
     let _ = std::fs::remove_file(&ok_sock);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn sbpl_allows_kernel_scoped_pty_without_unscoped_ttys_wildcard() {
+    for mode in [SandboxMode::ReadOnly, SandboxMode::WorkspaceWrite] {
+        let policy = sample_policy(mode, NetworkPolicy::DenyAll);
+        let sbpl = generate_sbpl_profile(&policy).expect("SBPL generation failed");
+        assert!(
+            sbpl.contains("(allow pseudo-tty)"),
+            "missing pseudo-tty allow for {mode:?}:\n{sbpl}"
+        );
+        assert!(
+            sbpl.contains("(allow file-write* (literal \"/dev/ptmx\"))"),
+            "missing /dev/ptmx write allow for {mode:?}:\n{sbpl}"
+        );
+        assert!(
+            sbpl.contains("(allow file-write* (require-all (regex #\"^/dev/ttys[0-9]+$\") (extension \"com.apple.sandbox.pty\")))"),
+            "missing kernel-scoped com.apple.sandbox.pty rule for {mode:?}:\n{sbpl}"
+        );
+        assert!(
+            !sbpl.contains("(allow file-write* (regex #\"^/dev/ttys"),
+            "must never grant unscoped /dev/ttys write access:\n{sbpl}"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn macos_seatbelt_allows_own_pty_allocation_while_blocking_external_ttys() {
+    use std::process::Command;
+
+    let base = std::env::current_exe()
+        .expect("current test executable")
+        .parent()
+        .expect("exe parent")
+        .join(format!("sikemux-seatbelt-pty-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let workspace = base.join("workspace");
+    std::fs::create_dir_all(&workspace).expect("create workspace");
+
+    // Allocate an external PTY outside the sandbox and hold it open while the sandboxed child
+    // proves it can allocate/use its own PTY yet gets EPERM on our external slave device.
+    let mut external_holder = Command::new("/usr/bin/python3")
+        .args([
+            "-c",
+            "import os, pty, sys; m, s = pty.openpty(); print(os.ttyname(s), flush=True); sys.stdin.read()",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn external PTY holder");
+    let mut ext_stdout = std::io::BufReader::new(
+        external_holder
+            .stdout
+            .take()
+            .expect("external PTY holder stdout"),
+    );
+    let mut external_tty = String::new();
+    std::io::BufRead::read_line(&mut ext_stdout, &mut external_tty)
+        .expect("read external tty path");
+    let external_tty = external_tty.trim().to_owned();
+    assert!(
+        external_tty.starts_with("/dev/ttys"),
+        "expected /dev/ttys* path, got {external_tty:?}"
+    );
+
+    let py = format!(
+        "\
+import errno, os, pty, subprocess, sys
+master, slave = pty.openpty()
+slave_name = os.ttyname(slave)
+proc = subprocess.Popen(
+    [sys.executable, '-c', 'import os; fd = os.open(' + repr(slave_name) + ', os.O_RDWR); os.write(fd, b\"pty-ok\\\\n\"); os.close(fd)'],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.PIPE,
+)
+out = os.read(master, 64)
+_, err = proc.communicate(timeout=5)
+os.close(master)
+os.close(slave)
+assert proc.returncode == 0, f'child open own PTY failed: {{err}}'
+assert b'pty-ok' in out, f'expected pty-ok, got {{out!r}}'
+
+blocked = False
+detail = None
+try:
+    fd = os.open({external_tty:?}, os.O_RDWR | os.O_NOCTTY)
+    os.close(fd)
+except OSError as e:
+    detail = repr(e)
+    blocked = (e.errno == errno.EPERM)
+assert blocked, f'opening external PTY ({external_tty:?}) must fail with EPERM, got {{detail}}'
+print('SCOPED_PTY_OK')
+"
+    );
+
+    for mode in [SandboxMode::WorkspaceWrite, SandboxMode::ReadOnly] {
+        let policy = SandboxPolicy::with_defaults(mode, workspace.clone(), None, None)
+            .with_network(NetworkPolicy::DenyAll)
+            .with_require_enforced(true);
+        let wrapped = wrap_command(
+            &policy,
+            CommandSpec::new("/usr/bin/python3").args(["-c", &py]),
+        )
+        .expect("wrap PTY probe");
+        let out = Command::new(&wrapped.program)
+            .args(&wrapped.args)
+            .output()
+            .expect("run PTY probe");
+        assert!(
+            out.status.success(),
+            "scoped PTY probe failed for {mode:?}:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("SCOPED_PTY_OK"),
+            "missing SCOPED_PTY_OK for {mode:?}"
+        );
+    }
+
+    drop(external_holder.stdin.take());
+    let _ = external_holder.wait();
+    let _ = std::fs::remove_dir_all(&base);
+}

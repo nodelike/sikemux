@@ -3594,4 +3594,242 @@ sys.exit(1)
             );
         }
     }
+
+    /// Regression test for Task #4494: verifies a sandboxed `process_start` can allocate its own
+    /// kernel-scoped PTY (unblocking `scripts/shots.mjs` / `examples/film`) and bind+self-connect
+    /// on `SIKEMUX_SANDBOX_LOOPBACK_PORTS` (unblocking `loopback_relay` tests even on non-worktree
+    /// `main` checkouts), while keeping external `/dev/ttys*`, ephemeral `127.0.0.1:0`, host
+    /// loopback services, external egress, and `ExternalChatTaint` strictly `EPERM`-blocked.
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sandboxed_process_start_allows_scoped_pty_and_self_loopback_ports_while_preserving_isolation(
+    ) {
+        use sikemux_process::command::Stdio;
+        use std::io::{BufRead, BufReader};
+
+        let core = Arc::new(Core::new(Default::default(), None).unwrap());
+        let project_dir = tempfile::tempdir().unwrap();
+        let project = sikemux_process::files::real_path(project_dir.path())
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        // Hold an external PTY and an external loopback server outside the sandbox.
+        let mut ext_pty_holder = sikemux_process::user_environment::command("/usr/bin/python3")
+            .args([
+                "-c",
+                "import os, pty, sys; m, s = pty.openpty(); print(os.ttyname(s), flush=True); sys.stdin.read()",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn external PTY holder");
+        let mut ext_pty_line = String::new();
+        BufReader::new(ext_pty_holder.stdout.take().unwrap())
+            .read_line(&mut ext_pty_line)
+            .expect("read external tty");
+        let external_tty = ext_pty_line.trim().to_owned();
+        assert!(external_tty.starts_with("/dev/ttys"));
+
+        let (host_child, host_port) = spawn_external_loopback_echo_server("host-secret");
+        let _host_guard = KillChildOnDrop(host_child);
+
+        let tainted_agent = "agent-sandbox-pty-self-loopback";
+        core.space()
+            .taint()
+            .mark_private(tainted_agent, "vault:test");
+
+        let probe_path = project_dir.path().join("pty_and_self_loopback.py");
+        std::fs::write(
+            &probe_path,
+            format!(
+                "\
+import errno, os, pty, socket, subprocess, sys, threading
+
+# 1. Own PTY allocation + slave child I/O must succeed; external host PTY must fail with EPERM.
+master, slave = pty.openpty()
+slave_name = os.ttyname(slave)
+child = subprocess.Popen(
+    [sys.executable, '-c', 'import os; fd = os.open(' + repr(slave_name) + ', os.O_RDWR); os.write(fd, b\"own-pty-ok\\\\n\"); os.close(fd)'],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.PIPE,
+)
+pty_bytes = os.read(master, 64)
+_, child_err = child.communicate(timeout=5)
+os.close(master)
+os.close(slave)
+assert child.returncode == 0, f'own PTY child failed: {{child_err}}'
+assert b'own-pty-ok' in pty_bytes, f'unexpected PTY bytes: {{pty_bytes!r}}'
+
+ext_pty_blocked = False
+try:
+    fd = os.open({external_tty:?}, os.O_RDWR | os.O_NOCTTY)
+    os.close(fd)
+except OSError as e:
+    ext_pty_blocked = (e.errno == errno.EPERM)
+assert ext_pty_blocked, 'external /dev/ttys must remain EPERM-blocked'
+
+# 2. Self-bind + self-connect using SIKEMUX_SANDBOX_LOOPBACK_PORTS must succeed.
+raw_ports = os.environ.get('SIKEMUX_SANDBOX_LOOPBACK_PORTS', '')
+ports = [int(p) for p in raw_ports.split(',') if p.strip().isdigit()]
+assert len(ports) >= 1, f'expected SIKEMUX_SANDBOX_LOOPBACK_PORTS, got {{raw_ports!r}}'
+assert all(31000 <= p <= 39999 for p in ports), f'expected 31k pool ports on main, got {{ports}}'
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.bind(('127.0.0.1', ports[0]))
+srv.listen(1)
+def accept_one():
+    conn, _ = srv.accept()
+    assert conn.recv(16) == b'ping'
+    conn.sendall(b'pong')
+    conn.close()
+t = threading.Thread(target=accept_one, daemon=True)
+t.start()
+cli = socket.create_connection(('127.0.0.1', ports[0]), timeout=3)
+cli.sendall(b'ping')
+assert cli.recv(16) == b'pong'
+cli.close()
+t.join(timeout=3)
+srv.close()
+
+# 3. Ephemeral 127.0.0.1:0 self-connect, external host server, and external egress stay EPERM.
+eph = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+eph.bind(('127.0.0.1', 0))
+eph.listen(1)
+eph_port = eph.getsockname()[1]
+for label, host, port in [
+    ('ephemeral', '127.0.0.1', eph_port),
+    ('host_server', '127.0.0.1', {host_port}),
+    ('external_egress', '1.1.1.1', 80),
+]:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(2)
+    blocked = False
+    try:
+        s.connect((host, port))
+    except OSError as e:
+        blocked = (e.errno == errno.EPERM)
+    finally:
+        s.close()
+    assert blocked, f'{{label}} ({{host}}:{{port}}) must remain EPERM-blocked'
+eph.close()
+
+print('PTY_AND_SELF_LOOPBACK_PASS', flush=True)
+"
+            ),
+        )
+        .unwrap();
+
+        let start = process_start(
+            &core,
+            &HarnessRequest {
+                id: "pty-self-loopback".into(),
+                project: project.clone(),
+                agent_id: Some(tainted_agent.into()),
+                method: "process.start".into(),
+                params: json!({
+                    "label": "pty-self-loopback",
+                    "command": "/usr/bin/python3 pty_and_self_loopback.py && sleep 5",
+                    "readyWhen": "PTY_AND_SELF_LOOPBACK_PASS",
+                }),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        let exec_id = start["executionId"].as_str().unwrap().to_owned();
+        if start["ready"] != json!(true) {
+            let out = super::process_read(
+                &core,
+                &HarnessRequest {
+                    id: "pty-self-loopback-read".into(),
+                    project: project.clone(),
+                    agent_id: Some(tainted_agent.into()),
+                    method: "process.read".into(),
+                    params: json!({ "executionId": exec_id }),
+                },
+            )
+            .await
+            .unwrap();
+            panic!("pty_and_self_loopback probe failed: start={start} read={out}");
+        }
+        let _ = stop_run(&core, &exec_id).await;
+
+        // 4. ExternalChatTaint must never receive SIKEMUX_SANDBOX_LOOPBACK_PORTS.
+        let ext_agent = "agent-sandbox-ext-no-self-ports";
+        core.space().taint().mark_external_chat(
+            ext_agent,
+            crate::server::space::taint::ExternalChatTaint {
+                scope: crate::server::space::taint::ExternalTaintScope::SameOrg,
+                org_id: "org-test".into(),
+                project_scope: project.clone(),
+                bound_folder: project.clone(),
+                thread_id: "thread-pty".into(),
+                peer_member: "peer@example".into(),
+                marked_at: 1,
+                permanent: true,
+                trust_level: None,
+            },
+        );
+        let ext_probe = project_dir.path().join("ext_no_self_ports.py");
+        std::fs::write(
+            &ext_probe,
+            "\
+import os
+assert 'SIKEMUX_SANDBOX_LOOPBACK_PORTS' not in os.environ, f\"ExternalChatTaint leaked env: {os.environ.get('SIKEMUX_SANDBOX_LOOPBACK_PORTS')!r}\"
+print('EXT_NO_SELF_PORTS_OK', flush=True)
+",
+        )
+        .unwrap();
+        let ext_start = process_start(
+            &core,
+            &HarnessRequest {
+                id: "ext-no-self-ports".into(),
+                project: project.clone(),
+                agent_id: Some(ext_agent.into()),
+                method: "process.start".into(),
+                params: json!({
+                    "label": "ext-no-self-ports",
+                    "command": "/usr/bin/python3 ext_no_self_ports.py && sleep 5",
+                    "readyWhen": "EXT_NO_SELF_PORTS_OK",
+                }),
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        let ext_exec_id = ext_start["executionId"].as_str().unwrap().to_owned();
+        if ext_start["status"] == json!("awaiting-trust") {
+            let ask = crate::server::tasks::asks(&core)
+                .into_iter()
+                .find(|ask| ask.execution_id.as_deref() == Some(ext_exec_id.as_str()))
+                .expect("expected pending trust ask for ExternalChatTaint run");
+            crate::server::tasks::answer_trust(&core, &ask.id, true, None).unwrap();
+            let until = Instant::now() + START_BUDGET;
+            loop {
+                let mut changed = core.harness().changes.subscribe();
+                let run = core
+                    .harness()
+                    .read(|state| state.run(&project, &ext_exec_id))
+                    .unwrap();
+                if run.status != RunStatus::AwaitingTrust || Instant::now() >= until {
+                    break;
+                }
+                let _ = tokio::time::timeout(Duration::from_millis(200), changed.changed()).await;
+            }
+            let ready =
+                output_appears(&core, &project, &ext_exec_id, "EXT_NO_SELF_PORTS_OK", until)
+                    .await
+                    .unwrap();
+            assert!(ready, "expected EXT_NO_SELF_PORTS_OK");
+        } else {
+            assert_eq!(ext_start["ready"], json!(true), "ext_start: {ext_start}");
+        }
+        let _ = stop_run(&core, &ext_exec_id).await;
+
+        drop(ext_pty_holder.stdin.take());
+        let _ = ext_pty_holder.wait();
+    }
 }

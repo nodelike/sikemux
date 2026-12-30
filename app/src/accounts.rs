@@ -2159,24 +2159,59 @@ mod tests {
         }
     }
 
+    fn sandbox_loopback_candidate_ports() -> Vec<u16> {
+        if let Ok(raw) = std::env::var("SIKEMUX_SANDBOX_LOOPBACK_PORTS") {
+            let ports: Vec<u16> = raw
+                .split(',')
+                .filter_map(|token| token.trim().parse::<u16>().ok())
+                .filter(|port| *port > 0)
+                .collect();
+            if !ports.is_empty() {
+                return ports;
+            }
+        }
+        if let Ok(first) = std::env::var("SIKEMUX_PORT")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u16>().ok())
+            .filter(|port| *port > 0)
+            .ok_or(())
+        {
+            return (first..first.saturating_add(10)).collect();
+        }
+        vec![0]
+    }
+
     #[test]
     fn loopback_relay_runs_from_non_tokio_thread_and_relays_callback() {
-        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
-        let (asks_tx, mut asks_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut bound_run = None;
+        let mut last_error = String::new();
+        for candidate_port in sandbox_loopback_candidate_ports() {
+            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+            let (asks_tx, asks_rx) = tokio::sync::mpsc::unbounded_channel();
 
-        let relay = spawn_loopback_relay(LoopbackRelay {
-            port: 0,
-            ttl: Duration::from_secs(5),
-            stop_rx,
-            asks: asks_tx.into(),
-            place: Place::Account("temple".to_owned()),
-            sign_in_id: "sign-in-123".to_owned(),
-            expected_path: "/oauth/callback".to_owned(),
+            let relay = spawn_loopback_relay(LoopbackRelay {
+                port: candidate_port,
+                ttl: Duration::from_secs(5),
+                stop_rx,
+                asks: asks_tx.into(),
+                place: Place::Account("temple".to_owned()),
+                sign_in_id: "sign-in-123".to_owned(),
+                expected_path: "/oauth/callback".to_owned(),
+            });
+
+            match poll_outside_tokio(relay.bound).expect("relay task must report bind status") {
+                Ok(port) => {
+                    bound_run = Some((port, stop_tx, asks_rx, relay.done));
+                    break;
+                }
+                Err(err) => {
+                    last_error = err;
+                }
+            }
+        }
+        let (port, stop_tx, mut asks_rx, done) = bound_run.unwrap_or_else(|| {
+            panic!("loopback listener must bind on Tokio runtime: {last_error}")
         });
-
-        let port = poll_outside_tokio(relay.bound)
-            .expect("relay task must report bind status")
-            .expect("loopback listener must bind on Tokio runtime");
         assert!(port > 0);
 
         let browser = thread::spawn(move || {
@@ -2222,7 +2257,7 @@ mod tests {
         .expect("serialize RelayedCallback");
         reply.send(Ok(response_payload)).expect("send relay reply");
 
-        let outcome = poll_outside_tokio(relay.done).expect("relay task must finish");
+        let outcome = poll_outside_tokio(done).expect("relay task must finish");
         assert_eq!(outcome, Ok(()));
 
         let http_response = browser.join().expect("browser thread must finish");

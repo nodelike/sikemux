@@ -14,7 +14,6 @@ use sikemux_accounts::peer::{
 use sikemux_accounts::protocol::PeerTicket;
 use sikemux_client::join;
 use std::io::{BufRead, BufReader, Read as _};
-use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 
 /// Minimal loopback accounts API backed by a recorded team's `orgs.json`, `shares.json`, and
@@ -49,7 +48,7 @@ impl RecordedApi {
         let live = Arc::new(Mutex::new(Vec::new()));
         let held = live.clone();
 
-        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let listener = bind_loopback()?;
         let port = listener.local_addr()?.port();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_flag = stop.clone();

@@ -147,6 +147,22 @@ fn push_unique_path_variants(out: &mut Vec<String>, path: &Path) -> Result<(), S
     Ok(())
 }
 
+fn push_dev_and_scoped_pty_allows(lines: &mut Vec<String>) {
+    lines.push(
+        "(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))"
+            .to_owned(),
+    );
+    // Allow allocating in-kernel PTYs inside the sandbox while keeping external host/sibling
+    // `/dev/ttys*` devices blocked via macOS Seatbelt's per-allocation `com.apple.sandbox.pty`
+    // kernel extension.
+    lines.push("(allow pseudo-tty)".to_owned());
+    lines.push("(allow file-write* (literal \"/dev/ptmx\"))".to_owned());
+    lines.push(
+        "(allow file-write* (require-all (regex #\"^/dev/ttys[0-9]+$\") (extension \"com.apple.sandbox.pty\")))"
+            .to_owned(),
+    );
+}
+
 /// Deterministically generates a macOS Seatbelt SBPL profile for `policy`.
 ///
 /// Seatbelt evaluates rules last-match-wins, so deny-by-default rules appear first, allowed roots
@@ -161,11 +177,11 @@ pub fn generate_sbpl_profile(policy: &SandboxPolicy) -> Result<String, SandboxEr
         SandboxMode::Off => {}
         SandboxMode::ReadOnly => {
             lines.push("(deny file-write*)".to_owned());
-            lines.push("(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))".to_owned());
+            push_dev_and_scoped_pty_allows(&mut lines);
         }
         SandboxMode::WorkspaceWrite => {
             lines.push("(deny file-write*)".to_owned());
-            lines.push("(allow file-write* (literal \"/dev/null\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))".to_owned());
+            push_dev_and_scoped_pty_allows(&mut lines);
 
             let mut writable = Vec::new();
             push_unique_path_variants(&mut writable, &policy.workspace_root)?;
