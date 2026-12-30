@@ -309,7 +309,9 @@ describe("sikemux.caddy updates.sikemux.com EE channel manifests", () => {
     const matcherBody = matcherMatch?.[1] ?? "";
 
     const methodsMatch = /^\t+method\s+(.+)$/m.exec(matcherBody);
-    const regexMatch = /^\t+path_regexp\s+(\S+)$/m.exec(matcherBody);
+    const regexMatch = /^\t+path_regexp\s+ee_channel\s+(\S+)$/m.exec(
+      matcherBody,
+    );
     expect(methodsMatch?.[1]?.trim().split(/\s+/)).toEqual(["GET", "HEAD"]);
     expect(regexMatch?.[1]).toBeTruthy();
 
@@ -340,21 +342,22 @@ describe("sikemux.caddy updates.sikemux.com EE channel manifests", () => {
     }
   });
 
-  it("proxies @ee_channel to the dedicated R2 origin with stripped auth/cookies and 60s caching", () => {
+  it("canonicalizes @ee_channel paths, strips auth/cookies, and preserves upstream error caching semantics", () => {
     const handleMatch =
       /\thandle @ee_channel\s*\{([\s\S]*?)\n\t\}\n\trespond 404/.exec(block);
     expect(handleMatch?.[1]).toBeTruthy();
     const handleBody = handleMatch?.[1] ?? "";
 
     expect(handleBody).toContain(
+      "rewrite * /ee/channels/{re.ee_channel.1}.json{re.ee_channel.2}?",
+    );
+    expect(handleBody).toContain(
       "reverse_proxy https://ee-updates-origin.sikemux.com {",
     );
     expect(handleBody).toContain("header_up Host {upstream_hostport}");
     expect(handleBody).toContain("header_up -Authorization");
     expect(handleBody).toContain("header_up -Cookie");
-    expect(handleBody).toContain(
-      'header_down Cache-Control "public, max-age=60"',
-    );
+    expect(handleBody).not.toContain("header_down Cache-Control");
 
     // Keep existing routes and fail-closed 404 intact.
     expect(block).toContain("handle /manifest {");
