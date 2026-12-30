@@ -768,6 +768,9 @@ pub(crate) async fn run_agent_tool(
     name: &str,
     arguments: Value,
 ) -> Result<Value, String> {
+    if let Some(agent_id) = sikemux_plugin_api::vault::caller().and_then(|caller| caller.agent) {
+        check_org_viewer_git_pr_write_for_context(core, Some(&agent_id), "", name, &arguments)?;
+    }
     let Some(Provided(plugins)) = core.config().plugins else {
         return Err("plugins are not loaded".into());
     };
@@ -805,6 +808,7 @@ pub(crate) fn manifest_tool_origin(core: &Core, tool: &str) -> Option<(String, S
 #[derive(Clone, Debug)]
 struct RemoteToolMeta {
     plugin: String,
+    server_slug: Option<String>,
     raw_tool: String,
     action: String,
     read_only: bool,
@@ -964,6 +968,7 @@ fn record_remote_tools(core: &Core, tools: &[Value]) {
             name.to_owned(),
             RemoteToolMeta {
                 plugin: plugin.to_owned(),
+                server_slug: family_name.map(str::to_owned),
                 raw_tool: raw_tool.to_owned(),
                 action,
                 read_only,
@@ -1154,6 +1159,7 @@ fn lookup_remote_tool_on_disk(core: &Core, exposed_name: &str) -> Option<RemoteT
                     && tool.annotations.destructive_hint != Some(true);
                 return Some(RemoteToolMeta {
                     plugin: server.id.clone(),
+                    server_slug: (!server.slug.is_empty()).then(|| server.slug.clone()),
                     raw_tool: tool.name.clone(),
                     action,
                     read_only,
@@ -1448,10 +1454,42 @@ pub(crate) fn is_read_only_tool_call(core: &Core, tool: &str, arguments: &Value)
 }
 
 fn is_git_pr_connector_slug(slug: &str) -> bool {
-    matches!(
-        slug.trim().to_ascii_lowercase().as_str(),
-        "bitbucket" | "github" | "gitlab" | "forgejo" | "gitea" | "codeberg" | "azure_devops"
-    )
+    let lower = slug.trim().to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    tokens.iter().any(|t| {
+        matches!(
+            *t,
+            "bitbucket" | "github" | "gitlab" | "forgejo" | "gitea" | "codeberg" | "azuredevops"
+        )
+    }) || tokens.windows(2).any(|pair| pair == ["azure", "devops"])
+}
+
+fn is_git_pr_server_url(raw_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    const CODE_HOST_DOMAINS: &[&str] = &[
+        "github.com",
+        "githubcopilot.com",
+        "bitbucket.org",
+        "gitlab.com",
+        "codeberg.org",
+        "gitea.com",
+        "dev.azure.com",
+    ];
+    CODE_HOST_DOMAINS.iter().any(|domain| {
+        host == *domain
+            || host
+                .strip_suffix(domain)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
 }
 
 fn split_git_pr_tool_name(tool: &str) -> Option<(&str, &str)> {
@@ -1480,18 +1518,8 @@ fn split_git_pr_tool_name(tool: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn is_read_only_git_pr_action(action: &str, arguments: &Value) -> bool {
+fn is_read_only_git_pr_action_name(action: &str) -> bool {
     let action_lower = action.trim().to_ascii_lowercase();
-    if let Some(arg_action) = arguments
-        .get("action")
-        .and_then(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-    {
-        if !is_read_only_git_pr_action(&arg_action, &Value::Null) {
-            return false;
-        }
-    }
     const READ_ONLY_EXACT: &[&str] = &[
         "pulls",
         "pull",
@@ -1566,8 +1594,12 @@ fn is_read_only_git_pr_action(action: &str, arguments: &Value) -> bool {
         "_or_merge",
         "_and_create",
         "_and_update",
+        "_and_edit",
+        "_and_delete",
         "_and_merge",
         "_and_close",
+        "_and_push",
+        "_and_write",
     ];
     READ_PREFIXES
         .iter()
@@ -1578,8 +1610,9 @@ fn is_read_only_git_pr_action(action: &str, arguments: &Value) -> bool {
 }
 
 /// Returns `true` when `tool` is a write-mode Git/PR connector action (built-in code host
-/// plugins such as Bitbucket/GitHub/GitLab/Forgejo, Remote MCP Git/PR servers, or prefix-matched
-/// Git/PR tools when manifests are unavailable). Read-only inspection actions return `false`.
+/// plugins such as Bitbucket/GitHub/GitLab/Forgejo, Remote MCP Git/PR servers matched by
+/// slug tokens or code-host URL, or prefix-matched Git/PR tools when manifests are unavailable).
+/// Read-only inspection actions return `false`.
 pub(crate) fn is_git_pr_connector_write(core: &Core, tool: &str, arguments: &Value) -> bool {
     let trimmed = tool.trim();
     if trimmed.is_empty() {
@@ -1608,22 +1641,117 @@ pub(crate) fn is_git_pr_connector_write(core: &Core, tool: &str, arguments: &Val
     }
     if let Some(meta) = remote_tool_info(core, trimmed) {
         let slug = sikemux_repo::server::attention::plugin_slug(&meta.plugin);
-        if !is_git_pr_connector_slug(slug) {
+        let is_git_pr = is_git_pr_connector_slug(slug)
+            || meta
+                .server_slug
+                .as_deref()
+                .is_some_and(is_git_pr_connector_slug)
+            || meta.server_url.as_deref().is_some_and(is_git_pr_server_url);
+        if !is_git_pr {
             return false;
         }
-        return !meta.read_only || !is_read_only_git_pr_action(&meta.action, arguments);
+        return !meta.read_only || !is_read_only_git_pr_action_name(&meta.action);
     }
     let lower = trimmed.to_ascii_lowercase();
     if let Some((_, action)) = split_git_pr_tool_name(&lower) {
-        return !is_read_only_git_pr_action(action, arguments);
+        return !is_read_only_git_pr_action_name(action);
     }
     if is_git_pr_connector_slug(&lower) {
         return !arguments
             .get("action")
             .and_then(Value::as_str)
-            .is_some_and(|action| is_read_only_git_pr_action(action, &Value::Null));
+            .is_some_and(is_read_only_git_pr_action_name);
     }
     false
+}
+
+/// Refuses write-mode Git/PR connector calls when any project binding for `(agent_id, project)`
+/// is read-only (`viewer` / `!can_write` / inactive). Read-only connector actions remain allowed,
+/// and non-org or active contributor/lead org projects are unaffected.
+pub(crate) fn check_org_viewer_git_pr_write_for_context(
+    core: &Core,
+    agent_id: Option<&str>,
+    project: &str,
+    tool: &str,
+    arguments: &Value,
+) -> Result<(), String> {
+    if !is_git_pr_connector_write(core, tool, arguments) {
+        return Ok(());
+    }
+    let req = HarnessRequest {
+        id: String::new(),
+        project: project.to_owned(),
+        agent_id: agent_id.map(str::to_owned),
+        method: "plugins.call".into(),
+        params: Value::Null,
+    };
+    if let Some((project_name, link)) = super::caller::read_only_org_project(core, &req) {
+        return Err(super::caller::read_only_org_project_error(
+            &project_name,
+            &link,
+            &format!("Write-mode Git/PR connector action `{tool}`"),
+            Some("(read-only connector actions remain available)"),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses write-mode direct `(plugin, method)` Git/PR calls when the caller's org project is
+/// read-only (e.g., if a user was downgraded to `viewer` while an approval card was pending).
+pub(crate) fn check_org_viewer_git_pr_direct_call(
+    core: &Core,
+    agent_id: Option<&str>,
+    project: &str,
+    plugin: &str,
+    method: &str,
+) -> Result<(), String> {
+    let is_write = if let Some(raw_tool) = method.strip_prefix("run:") {
+        let slug = sikemux_repo::server::attention::plugin_slug(plugin);
+        let disk_server = read_remote_mcp_servers_fresh(core)
+            .and_then(|servers| servers.into_values().find(|srv| srv.id == plugin));
+        let is_git_pr = is_git_pr_connector_slug(slug)
+            || disk_server.as_ref().is_some_and(|srv| {
+                is_git_pr_connector_slug(&srv.slug) || is_git_pr_server_url(&srv.url)
+            });
+        if !is_git_pr {
+            false
+        } else {
+            let read_only_hint = disk_server.as_ref().is_some_and(|srv| {
+                srv.tools.iter().any(|t| {
+                    t.name == raw_tool
+                        && t.annotations.read_only_hint == Some(true)
+                        && t.annotations.destructive_hint != Some(true)
+                })
+            });
+            !read_only_hint || !is_read_only_git_pr_action_name(raw_tool)
+        }
+    } else if let Some(manifest) = manifests(core).into_iter().find(|m| m.id == plugin) {
+        manifest.code_host.is_some() && sikemux_plugin_api::codehost::writes(method)
+    } else {
+        let slug = sikemux_repo::server::attention::plugin_slug(plugin);
+        is_git_pr_connector_slug(slug)
+            && (sikemux_plugin_api::codehost::writes(method)
+                || !is_read_only_git_pr_action_name(method))
+    };
+    if !is_write {
+        return Ok(());
+    }
+    let req = HarnessRequest {
+        id: String::new(),
+        project: project.to_owned(),
+        agent_id: agent_id.map(str::to_owned),
+        method: "plugins.call".into(),
+        params: Value::Null,
+    };
+    if let Some((project_name, link)) = super::caller::read_only_org_project(core, &req) {
+        return Err(super::caller::read_only_org_project_error(
+            &project_name,
+            &link,
+            &format!("Write-mode Git/PR connector action `{plugin}:{method}`"),
+            Some("(read-only connector actions remain available)"),
+        ));
+    }
+    Ok(())
 }
 
 /// Refuses write-mode Git/PR connector calls when the active org project is read-only
@@ -1635,18 +1763,13 @@ pub(crate) fn check_org_viewer_git_pr_write(
     tool: &str,
     arguments: &Value,
 ) -> Result<(), String> {
-    if !is_git_pr_connector_write(core, tool, arguments) {
-        return Ok(());
-    }
-    if let Some((project_name, link)) = super::caller::read_only_org_project(core, request) {
-        return Err(super::caller::read_only_org_project_error(
-            &project_name,
-            &link,
-            &format!("Write-mode Git/PR connector action `{tool}`"),
-            Some("(read-only connector actions remain available)"),
-        ));
-    }
-    Ok(())
+    check_org_viewer_git_pr_write_for_context(
+        core,
+        request.agent_id.as_deref(),
+        &request.project,
+        tool,
+        arguments,
+    )
 }
 
 /// Explicit allowlist of audited first-party read-only inspection plugin tools permitted during

@@ -241,6 +241,17 @@ pub async fn call(core: &Arc<Core>, request: &HarnessRequest) -> Result<Value, S
                     && !in_or_holds_git(&project)
                     && !workspace_root.as_deref().is_some_and(in_or_holds_git) =>
             {
+                if let Some((project_name, link)) =
+                    crate::server::caller::read_only_org_project_at(&core, &agent_dir)
+                {
+                    return Err(crate::server::caller::read_only_org_project_error(
+                        &project_name,
+                        &link,
+                        "`git_commit` (commit, sync, push, land, force)",
+                        None,
+                    )
+                    .into());
+                }
                 if land {
                     if let Some(sent) =
                         (core.repo_above().hosts_land_at_lead)(&core, &agent_id, push)

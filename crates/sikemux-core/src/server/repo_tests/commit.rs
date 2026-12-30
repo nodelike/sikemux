@@ -3997,7 +3997,38 @@ async fn viewer_org_project_refuses_all_git_commit_mutations_while_contributor_a
         assert!(err.contains("work_request"), "{err}");
     }
 
-    // 3. Active Contributor org project and personal (non-org) project commit normally.
+    // 3. Mismatched `agent.project` (contributor) vs `agent.cwd` (viewer) is still refused.
+    core.workspaces()
+        .put_agent_draft(
+            serde_json::from_value(serde_json::json!({
+                "id": "agent-mismatched",
+                "title": "antigravity",
+                "provider": "antigravity",
+                "project": contrib_proj.id,
+                "cwd": viewer_dir,
+                "permissionMode": "workspace-write",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let err = call(
+        &core,
+        &HarnessRequest {
+            id: "mismatch".into(),
+            project: contrib_dir.to_string_lossy().into_owned(),
+            agent_id: Some("agent-mismatched".into()),
+            method: "git.commit".into(),
+            params: serde_json::json!({
+                "message": "feat: mismatched cwd attempt",
+                "paths": ["note.txt"],
+            }),
+        },
+    )
+    .await
+    .expect_err("mismatched contributor project + viewer cwd must be refused");
+    assert!(err.contains("read-only") && err.contains("viewer"), "{err}");
+
+    // 4. Active Contributor org project and personal (non-org) project commit normally.
     for (agent_id, dir) in [
         ("agent-contrib", &contrib_dir),
         ("agent-personal", &personal_dir),

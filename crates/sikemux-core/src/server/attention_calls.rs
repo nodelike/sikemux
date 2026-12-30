@@ -147,6 +147,16 @@ pub(crate) async fn release_bundle(
             "that bundled outbound send is already being released",
         ));
     };
+    plugins::check_org_viewer_git_pr_write_for_context(
+        core,
+        bundle.caller_agent.as_deref().or_else(|| {
+            (!bundle.shown.agent_id.is_empty()).then_some(bundle.shown.agent_id.as_str())
+        }),
+        &bundle.shown.project,
+        &bundle.shown.tool,
+        &bundle.arguments,
+    )
+    .map_err(CoreError::from)?;
     let caller = Caller {
         agent: bundle.caller_agent.clone(),
         ..Default::default()
@@ -240,6 +250,23 @@ pub(crate) async fn flush_due_bundles(core: &Arc<Core>) -> usize {
         let Some(_guard) = InFlightBundleGuard::try_acquire(&bundle.shown.id) else {
             continue;
         };
+        if plugins::check_org_viewer_git_pr_write_for_context(
+            core,
+            bundle.caller_agent.as_deref().or_else(|| {
+                (!bundle.shown.agent_id.is_empty()).then_some(bundle.shown.agent_id.as_str())
+            }),
+            &bundle.shown.project,
+            &bundle.shown.tool,
+            &bundle.arguments,
+        )
+        .is_err()
+        {
+            core.attention().defer_bundle(
+                &bundle.shown.id,
+                epoch_ms().saturating_add(FAILED_BUNDLE_RETRY_MS),
+            );
+            continue;
+        }
         let caller = Caller {
             agent: bundle.caller_agent.clone(),
             ..Default::default()

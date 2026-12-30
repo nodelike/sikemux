@@ -59,30 +59,45 @@ pub fn project_info_for_request(core: &Core, request: &HarnessRequest) -> Option
     lookup_project_by_key_or_path(core, &request.project)
 }
 
-/// Returns the project name and link when `request` targets an org project whose local role
-/// is read-only (`viewer` / `!can_write`) or inactive (`revoked` / `archived`).
+fn read_only_org_project_for_key(
+    core: &Core,
+    key_or_path: &str,
+) -> Option<(String, OrgProjectLink)> {
+    let info = lookup_project_by_key_or_path(core, key_or_path)?;
+    let link = info.org_project?;
+    (!link.is_active() || link.is_viewer()).then_some((info.name, link))
+}
+
+/// Returns the project name and link when any candidate project binding for `request`
+/// (`agent.project`, `agent.cwd`, `named.project`, or `request.project`) resolves to an org
+/// project whose local role is read-only (`viewer` / `!can_write`) or inactive (`revoked` /
+/// `archived`).
 pub fn read_only_org_project(
     core: &Core,
     request: &HarnessRequest,
 ) -> Option<(String, OrgProjectLink)> {
-    if let Some(info) = project_info_for_request(core, request) {
-        if let Some(link) = info.org_project {
-            if !link.is_active() || link.is_viewer() {
-                return Some((info.name, link));
+    if let Some(agent_id) = request.agent_id.as_deref() {
+        if let Some(agent) = core.workspaces().agent(agent_id) {
+            if let Some(found) = read_only_org_project_for_key(core, &agent.project) {
+                return Some(found);
+            }
+            if let Some(found) = read_only_org_project_for_key(core, &agent.cwd.to_string_lossy()) {
+                return Some(found);
+            }
+        }
+        if let Some(named) = core.names().get(agent_id) {
+            if let Some(found) = read_only_org_project_for_key(core, &named.project) {
+                return Some(found);
             }
         }
     }
-    let info = lookup_project_by_key_or_path(core, &request.project)?;
-    let link = info.org_project?;
-    (!link.is_active() || link.is_viewer()).then_some((info.name, link))
+    read_only_org_project_for_key(core, &request.project)
 }
 
 /// Returns the project name and link when `dir` belongs to an org project whose local role
 /// is read-only (`viewer` / `!can_write`) or inactive (`revoked` / `archived`).
 pub fn read_only_org_project_at(core: &Core, dir: &Path) -> Option<(String, OrgProjectLink)> {
-    let info = lookup_project_by_key_or_path(core, &dir.to_string_lossy())?;
-    let link = info.org_project?;
-    (!link.is_active() || link.is_viewer()).then_some((info.name, link))
+    read_only_org_project_for_key(core, &dir.to_string_lossy())
 }
 
 pub fn read_only_org_project_error(

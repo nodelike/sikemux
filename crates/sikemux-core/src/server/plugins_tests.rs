@@ -826,3 +826,252 @@ async fn viewer_org_project_refuses_git_pr_connector_writes_while_allowing_reads
         }
     }
 }
+
+#[tokio::test]
+async fn viewer_org_project_blocks_custom_slug_and_url_remote_mcp_writes_and_downgrades() {
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+    use sikemux_plugin_api::vault::{as_caller, Caller};
+    use sikemux_view::org_catalog::{GitPermission, OrgProjectLink, OrgSyncState, ProjectRole};
+
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let plugins_dir = data_dir.join("plugins");
+    let viewer_dir = dir.path().join("viewer-org");
+    let downgrade_dir = dir.path().join("downgrade-org");
+    for path in [&plugins_dir, &viewer_dir, &downgrade_dir] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+
+    std::fs::write(
+        plugins_dir.join("remote_mcp.json"),
+        serde_json::to_vec_pretty(&json!({
+            "servers": {
+                "mcp.github_enterprise": {
+                    "id": "mcp.github_enterprise",
+                    "slug": "github_enterprise",
+                    "url": "https://git.corp.internal/mcp",
+                    "connected": true,
+                    "tools": [
+                        { "name": "list_pull_requests", "annotations": { "readOnlyHint": true } },
+                        { "name": "create_pull_request", "annotations": { "readOnlyHint": false } },
+                        { "name": "get_and_delete_branch", "annotations": { "readOnlyHint": true } },
+                        { "name": "list_and_push_tags", "annotations": { "readOnlyHint": true } },
+                        { "name": "read_and_write_file", "annotations": { "readOnlyHint": true } },
+                        { "name": "get_and_edit_issue", "annotations": { "readOnlyHint": true } }
+                    ]
+                },
+                "mcp.github_2": {
+                    "id": "mcp.github_2",
+                    "slug": "github_2",
+                    "url": "https://gh2.internal/mcp",
+                    "connected": true,
+                    "tools": [
+                        { "name": "list_pull_requests", "annotations": { "readOnlyHint": true } },
+                        { "name": "merge_pull_request", "annotations": { "readOnlyHint": false } }
+                    ]
+                },
+                "mcp.swishx_bitbucket": {
+                    "id": "mcp.swishx_bitbucket",
+                    "slug": "swishx_bitbucket",
+                    "url": "https://bb.swishx.internal/mcp",
+                    "connected": true,
+                    "tools": [
+                        { "name": "list_pulls", "annotations": { "readOnlyHint": true } },
+                        { "name": "create_pull", "annotations": { "readOnlyHint": false } }
+                    ]
+                },
+                "mcp.azure_devops_prod": {
+                    "id": "mcp.azure_devops_prod",
+                    "slug": "azure_devops_prod",
+                    "url": "https://ado.corp.internal/mcp",
+                    "connected": true,
+                    "tools": [
+                        { "name": "create_pull_request", "annotations": { "readOnlyHint": false } }
+                    ]
+                },
+                "mcp.acme_code_bridge": {
+                    "id": "mcp.acme_code_bridge",
+                    "slug": "acme_code_bridge",
+                    "url": "https://api.githubcopilot.com/mcp/",
+                    "connected": true,
+                    "tools": [
+                        { "name": "list_pull_requests", "annotations": { "readOnlyHint": true } },
+                        { "name": "create_pull_request", "annotations": { "readOnlyHint": false } }
+                    ]
+                },
+                "mcp.azure_billing": {
+                    "id": "mcp.azure_billing",
+                    "slug": "azure_billing",
+                    "url": "https://billing.corp.internal/mcp",
+                    "connected": true,
+                    "tools": [
+                        { "name": "create_invoice", "annotations": { "readOnlyHint": false } }
+                    ]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let core = Core::new(Default::default(), Some(&data_dir)).unwrap();
+    let viewer_proj = add_project(&core, AddProjectParams::at(viewer_dir.clone()))
+        .await
+        .unwrap();
+    let downgrade_proj = add_project(&core, AddProjectParams::at(downgrade_dir.clone()))
+        .await
+        .unwrap();
+
+    let mk_link = |slug: &str, role: ProjectRole, can_write: bool| OrgProjectLink {
+        org_id: "org-swishx".into(),
+        org_name: Some("SwishX".into()),
+        org_logo: None,
+        org_project_id: format!("op-{slug}"),
+        slug: slug.into(),
+        role,
+        can_write,
+        can_manage: false,
+        can_approve_production: false,
+        git_permission: if can_write {
+            GitPermission::Write
+        } else {
+            GitPermission::Read
+        },
+        org_sync_state: OrgSyncState::Active,
+        execution_policy: None,
+        access_source: None,
+        via_break_glass: false,
+        vault_epoch: None,
+        last_synced_at: None,
+        discoverable: false,
+        paused: false,
+        pending_server_move: None,
+    };
+
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            for p in projects.iter_mut() {
+                if p.id == viewer_proj.id {
+                    p.org_project = Some(mk_link("viewer-org", ProjectRole::Viewer, false));
+                } else if p.id == downgrade_proj.id {
+                    p.org_project = Some(mk_link("downgrade-org", ProjectRole::Contributor, true));
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let call_tool = |project: &Path, tool: &str, arguments: Value| HarnessRequest {
+        id: "1".into(),
+        project: project.to_string_lossy().into_owned(),
+        agent_id: Some("agent-viewer".into()),
+        method: "plugins.call".into(),
+        params: json!({ "tool": tool, "arguments": arguments }),
+    };
+
+    // 1. Custom/suffixed Git/PR server slugs, URL-matched custom servers, compound write markers,
+    //    and folded family calls with write actions are all refused for viewers.
+    for (tool, args) in [
+        ("github_enterprise_create_pull_request", json!({})),
+        ("github_enterprise_get_and_delete_branch", json!({})),
+        ("github_enterprise_list_and_push_tags", json!({})),
+        ("github_enterprise_read_and_write_file", json!({})),
+        ("github_enterprise_get_and_edit_issue", json!({})),
+        ("github_2_merge_pull_request", json!({})),
+        ("swishx_bitbucket_create_pull", json!({})),
+        ("azure_devops_prod_create_pull_request", json!({})),
+        ("acme_code_bridge_create_pull_request", json!({})),
+        ("bitbucket", json!({ "action": "merge" })),
+        (
+            "github_enterprise",
+            json!({ "action": "create_pull_request" }),
+        ),
+    ] {
+        let err = call_agent_tool(&core, &call_tool(&viewer_dir, tool, args))
+            .await
+            .expect_err(&format!("viewer must refuse {tool}"));
+        assert!(
+            err.contains("read-only") && err.contains("agent_teammate"),
+            "{tool} returned unexpected error: {err}"
+        );
+    }
+
+    // 2. Read-only Remote MCP tools stay allowed even when filter arguments contain `action`
+    //    (e.g., `action: "opened"` or `action: "push"`), and non-Git servers stay unaffected.
+    for (tool, args) in [
+        (
+            "github_enterprise_list_pull_requests",
+            json!({ "action": "opened" }),
+        ),
+        ("github_2_list_pull_requests", json!({ "action": "push" })),
+        ("swishx_bitbucket_list_pulls", json!({ "action": "opened" })),
+        (
+            "acme_code_bridge_list_pull_requests",
+            json!({ "action": "push" }),
+        ),
+        ("bitbucket", json!({ "action": "pulls" })),
+        ("azure_billing_create_invoice", json!({})),
+    ] {
+        let err = call_agent_tool(&core, &call_tool(&viewer_dir, tool, args))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err, "plugins are not loaded",
+            "{tool} must pass viewer RBAC guard, got: {err}"
+        );
+    }
+
+    // 3. Defense-in-depth: downgrading contributor -> viewer after an approval/bundle was queued
+    //    still blocks execution inside `plugins::run_agent_tool`.
+    core.workspaces()
+        .put_agent_draft(
+            serde_json::from_value(json!({
+                "id": "agent-downgraded",
+                "title": "antigravity",
+                "provider": "antigravity",
+                "project": downgrade_proj.id,
+                "cwd": downgrade_dir,
+                "permissionMode": "workspace-write",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+    // Initially contributor: passes viewer guard inside run_agent_tool.
+    let before = as_caller(
+        Caller {
+            agent: Some("agent-downgraded".into()),
+            ..Default::default()
+        },
+        run_agent_tool(&core, "bitbucket_merge", json!({})),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(before, "plugins are not loaded");
+
+    // Downgrade project to viewer role.
+    core.workspaces()
+        .mutate_projects(|projects, _, _| {
+            for p in projects.iter_mut() {
+                if p.id == downgrade_proj.id {
+                    p.org_project = Some(mk_link("downgrade-org", ProjectRole::Viewer, false));
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let after = as_caller(
+        Caller {
+            agent: Some("agent-downgraded".into()),
+            ..Default::default()
+        },
+        run_agent_tool(&core, "bitbucket_merge", json!({})),
+    )
+    .await
+    .expect_err("downgraded viewer must be blocked in run_agent_tool");
+    assert!(
+        after.contains("read-only") && after.contains("agent_teammate"),
+        "unexpected error after downgrade: {after}"
+    );
+}
