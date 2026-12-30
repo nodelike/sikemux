@@ -25,8 +25,12 @@ const MAX_PATHS: usize = 512;
 enum PendingPaths {
     /// A broad notice with no specific paths (subsumes narrow paths for non-Pages topics).
     Broad,
-    /// Specific changed paths or ids collected so far.
-    Paths(BTreeSet<String>),
+    /// Specific changed paths or ids collected so far, plus whether a broad `Topic::Pages`
+    /// notice also arrived in the same gather window.
+    Paths {
+        paths: BTreeSet<String>,
+        broad: bool,
+    },
     /// More than `MAX_PATHS` items arrived in one window; falls back to broad notice.
     Overflow,
 }
@@ -177,25 +181,58 @@ impl Changes {
         let key = (topic, project.map(str::to_owned));
         let next = if topic == Topic::Pages {
             // Clients always reload full page lists on `Topic::Pages`, while `paths` lists
-            // overwritten page ids so open views reload; a concurrent broad `Topic::Pages`
-            // notice (for example from share-link sync) must not wipe targeted page ids.
+            // overwritten page ids so open views reload immediately. When a broad `Topic::Pages`
+            // notice arrives in the same gather window, keep both the targeted ids and a broad
+            // flag so neither targeted overwrites nor unrelated broad updates are dropped.
             match (pending.remove(&key), paths) {
                 (Some(PendingPaths::Overflow), _) => PendingPaths::Overflow,
-                (Some(PendingPaths::Paths(mut known)), Some(paths)) => {
+                (
+                    Some(PendingPaths::Paths {
+                        paths: mut known,
+                        broad,
+                    }),
+                    Some(paths),
+                ) => {
                     known.extend(paths);
                     if known.len() > MAX_PATHS {
                         PendingPaths::Overflow
                     } else {
-                        PendingPaths::Paths(known)
+                        PendingPaths::Paths {
+                            paths: known,
+                            broad,
+                        }
                     }
                 }
-                (Some(PendingPaths::Paths(known)), None) => PendingPaths::Paths(known),
-                (None | Some(PendingPaths::Broad), Some(paths)) => {
+                (
+                    Some(PendingPaths::Paths {
+                        paths: known,
+                        broad: _,
+                    }),
+                    None,
+                ) => PendingPaths::Paths {
+                    paths: known,
+                    broad: true,
+                },
+                (Some(PendingPaths::Broad), Some(paths)) => {
                     let set: BTreeSet<String> = paths.into_iter().collect();
                     if set.len() > MAX_PATHS {
                         PendingPaths::Overflow
                     } else {
-                        PendingPaths::Paths(set)
+                        PendingPaths::Paths {
+                            paths: set,
+                            broad: true,
+                        }
+                    }
+                }
+                (None, Some(paths)) => {
+                    let set: BTreeSet<String> = paths.into_iter().collect();
+                    if set.len() > MAX_PATHS {
+                        PendingPaths::Overflow
+                    } else {
+                        PendingPaths::Paths {
+                            paths: set,
+                            broad: false,
+                        }
                     }
                 }
                 (None | Some(PendingPaths::Broad), None) => PendingPaths::Broad,
@@ -205,12 +242,20 @@ impl Changes {
                 (Some(PendingPaths::Broad | PendingPaths::Overflow), _) | (_, None) => {
                     PendingPaths::Broad
                 }
-                (Some(PendingPaths::Paths(mut known)), Some(paths)) => {
+                (
+                    Some(PendingPaths::Paths {
+                        paths: mut known, ..
+                    }),
+                    Some(paths),
+                ) => {
                     known.extend(paths);
                     if known.len() > MAX_PATHS {
                         PendingPaths::Overflow
                     } else {
-                        PendingPaths::Paths(known)
+                        PendingPaths::Paths {
+                            paths: known,
+                            broad: false,
+                        }
                     }
                 }
                 (None, Some(paths)) => {
@@ -218,7 +263,10 @@ impl Changes {
                     if set.len() > MAX_PATHS {
                         PendingPaths::Overflow
                     } else {
-                        PendingPaths::Paths(set)
+                        PendingPaths::Paths {
+                            paths: set,
+                            broad: false,
+                        }
                     }
                 }
             }
@@ -230,17 +278,34 @@ impl Changes {
 
     fn take_events(&self) -> Vec<Event> {
         let pending = std::mem::take(&mut *self.pending.locked());
-        pending
-            .into_iter()
-            .map(|((topic, project), paths)| Event::Changed {
-                topic: topic.to_json(),
-                project,
-                paths: match paths {
-                    PendingPaths::Paths(paths) => Some(paths.into_iter().collect()),
-                    PendingPaths::Broad | PendingPaths::Overflow => None,
-                },
-            })
-            .collect()
+        let mut events = Vec::with_capacity(pending.len());
+        for ((topic, project), paths) in pending {
+            let topic_json = topic.to_json();
+            match paths {
+                PendingPaths::Paths { paths, broad } => {
+                    events.push(Event::Changed {
+                        topic: topic_json.clone(),
+                        project: project.clone(),
+                        paths: Some(paths.into_iter().collect()),
+                    });
+                    if broad {
+                        events.push(Event::Changed {
+                            topic: topic_json,
+                            project,
+                            paths: None,
+                        });
+                    }
+                }
+                PendingPaths::Broad | PendingPaths::Overflow => {
+                    events.push(Event::Changed {
+                        topic: topic_json,
+                        project,
+                        paths: None,
+                    });
+                }
+            }
+        }
+        events
     }
 
     async fn next_batch(&self) -> Vec<Event> {
@@ -279,19 +344,23 @@ mod tests {
         changes.changed(Topic::Pages, None, None);
 
         let events = batch.await.unwrap();
-        assert_eq!(events.len(), 1);
-        match &events[0] {
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            &events[0],
             Event::Changed {
                 topic,
-                project,
-                paths,
-            } => {
-                assert_eq!(topic, &Topic::Pages.to_json());
-                assert_eq!(project, &None);
-                assert_eq!(paths, &Some(vec!["id1".to_owned()]));
-            }
-            other => panic!("unexpected event: {other:?}"),
-        }
+                project: None,
+                paths: Some(paths),
+            } if topic == &Topic::Pages.to_json() && paths == &vec!["id1".to_owned()]
+        ));
+        assert!(matches!(
+            &events[1],
+            Event::Changed {
+                topic,
+                project: None,
+                paths: None,
+            } if topic == &Topic::Pages.to_json()
+        ));
     }
 
     #[test]
@@ -304,23 +373,33 @@ mod tests {
         changes.changed(Topic::Files, Some("/proj"), None);
 
         let events = changes.take_events();
-        let pages = events
+        let pages: Vec<&Event> = events
             .iter()
-            .find(|event| matches!(event, Event::Changed { topic, .. } if topic == &Topic::Pages.to_json()))
-            .expect("pages event");
+            .filter(|event| matches!(event, Event::Changed { topic, .. } if topic == &Topic::Pages.to_json()))
+            .collect();
+        assert_eq!(pages.len(), 2);
         assert!(matches!(
-            pages,
+            pages[0],
             Event::Changed {
                 paths: Some(paths),
                 ..
             } if paths == &vec!["id1".to_owned(), "id2".to_owned()]
         ));
+        assert!(matches!(pages[1], Event::Changed { paths: None, .. }));
 
         let files = events
             .iter()
             .find(|event| matches!(event, Event::Changed { topic, .. } if topic == &Topic::Files.to_json()))
             .expect("files event");
         assert!(matches!(files, Event::Changed { paths: None, .. }));
+
+        // Targeted-only Pages notices emit a single targeted event (no spurious broad notice).
+        changes.changed(Topic::Pages, None, Some(vec!["solo".to_owned()]));
+        let solo_events = changes.take_events();
+        assert!(matches!(
+            solo_events.as_slice(),
+            [Event::Changed { paths: Some(paths), .. }] if paths == &vec!["solo".to_owned()]
+        ));
 
         let overflow: Vec<String> = (0..=MAX_PATHS).map(|n| format!("page-{n}")).collect();
         changes.changed(Topic::Pages, None, Some(overflow));

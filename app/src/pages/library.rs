@@ -112,6 +112,9 @@ pub(crate) struct Library {
     kind: Option<Kind>,
     search: Entity<InputState>,
     reading: Option<String>,
+    reading_gen: u64,
+    reading_stamp: Option<super::PageStamp>,
+    pending_reload: bool,
     view: Option<crate::page_view::View>,
     failed: Option<String>,
     foot: Option<Entity<ReaderFoot>>,
@@ -136,6 +139,9 @@ impl Library {
             kind: None,
             search,
             reading: None,
+            reading_gen: 0,
+            reading_stamp: None,
+            pending_reload: false,
             view: None,
             failed: None,
             foot: None,
@@ -156,7 +162,10 @@ impl Library {
 
     /// Lets go of the artifact being read, and its view.
     pub(crate) fn put_down(&mut self) {
+        self.reading_gen = self.reading_gen.wrapping_add(1);
         self.reading = None;
+        self.reading_stamp = None;
+        self.pending_reload = false;
         self.view = None;
         self.failed = None;
         self.cards.borrow_mut().drawing();
@@ -203,7 +212,11 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.library.reading_gen = self.library.reading_gen.wrapping_add(1);
+        let gen = self.library.reading_gen;
         self.library.reading = Some(id.to_owned());
+        self.library.reading_stamp = None;
+        self.library.pending_reload = false;
         self.library.failed = None;
         if self.library.foot.is_none() {
             let (bench, height) = (cx.weak_entity(), self.library.foot_height.clone());
@@ -220,13 +233,17 @@ impl Workbench {
         cx.spawn_in(window, async move |bench, cx| {
             let read = asked.await;
             let _ = bench.update_in(cx, |bench, window, cx| {
-                if bench.library.reading.as_deref() != Some(id.as_str()) {
+                if bench.library.reading_gen != gen
+                    || bench.library.reading.as_deref() != Some(id.as_str())
+                    || bench.place() != place
+                {
                     return;
                 }
                 match read {
                     Ok(page) => {
                         if let Some(listed) = &page.page {
                             bench.pages.record_stamp(&place, listed);
+                            bench.library.reading_stamp = Some(super::PageStamp::of(listed));
                         }
                         match &bench.library.view {
                             Some(view) => view.show(&page.html),
@@ -237,6 +254,13 @@ impl Workbench {
                         }
                     }
                     Err(error) => bench.library.failed = Some(error.to_string()),
+                }
+                if std::mem::take(&mut bench.library.pending_reload) {
+                    if bench.library.view.is_some() {
+                        bench.reload_library_reader(&place, std::slice::from_ref(&id), cx);
+                    } else {
+                        bench.read_in_library(&id, window, cx);
+                    }
                 }
                 bench.parts.redraw_stage(cx);
             });
@@ -256,12 +280,16 @@ impl Workbench {
         let Some(reading_id) = self.library.reading.clone() else {
             return;
         };
-        if self.library.view.is_none() || *place != self.place() {
+        if *place != self.place() || !updated_ids.iter().any(|id| id == &reading_id) {
             return;
         }
-        if !updated_ids.iter().any(|id| id == &reading_id) {
+        if self.library.view.is_none() {
+            self.library.pending_reload = true;
             return;
         }
+        self.library.reading_gen = self.library.reading_gen.wrapping_add(1);
+        let gen = self.library.reading_gen;
+        self.library.pending_reload = false;
         let target = crate::core::Target::new(&self.asks, place.clone());
         let params = PageParams::new(&reading_id).without_picture().standalone();
         let asked = target.request_typed::<call::ReadPage>(params);
@@ -271,12 +299,20 @@ impl Workbench {
                 return;
             };
             let _ = bench.update(cx, |bench, cx| {
-                if bench.library.reading.as_deref() != Some(reading_id.as_str()) {
+                if bench.library.reading_gen != gen
+                    || bench.library.reading.as_deref() != Some(reading_id.as_str())
+                    || bench.place() != place
+                {
                     return;
                 }
+                let stamp = page.page.as_ref().map(super::PageStamp::of);
                 if let Some(listed) = &page.page {
                     bench.pages.record_stamp(&place, listed);
                 }
+                if stamp.is_some() && stamp == bench.library.reading_stamp {
+                    return;
+                }
+                bench.library.reading_stamp = stamp;
                 if let Some(view) = &bench.library.view {
                     bench.library.failed = None;
                     view.show(&page.html);

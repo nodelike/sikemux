@@ -1171,7 +1171,13 @@ pub(crate) async fn show_page(
             .ok()
             .and_then(|shown| shown["picture"].as_str())
         {
-            keep_picture(&kept, &page.id, picture).await;
+            if keep_picture(&kept, &page.id, picture).await {
+                core.changed(What::ReadIn(
+                    Topic::Pages,
+                    None,
+                    Some(vec![page.id.clone()]),
+                ));
+            }
         }
     }
     if let Some(agent_id) = asker.as_deref() {
@@ -3624,13 +3630,16 @@ fn picture_path(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!("{id}.jpg"))
 }
 
-async fn keep_picture(dir: &Path, id: &str, picture: &str) {
+async fn keep_picture(dir: &Path, id: &str, picture: &str) -> bool {
     use base64::Engine as _;
     let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(picture) else {
-        return;
+        return false;
     };
     let path = picture_path(dir, id);
-    let _ = blocking(move || Ok(std::fs::write(path, bytes))).await;
+    matches!(
+        blocking(move || Ok(std::fs::write(path, bytes))).await,
+        Ok(Ok(()))
+    )
 }
 
 /// A page an agent showed with `page_show`, with the picture its card in the reply shows.

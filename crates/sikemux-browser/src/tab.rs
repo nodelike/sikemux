@@ -392,11 +392,39 @@ impl Tab {
 }
 
 /// True when `current` and `expected` refer to the same document (ignoring hash fragments).
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
 pub(crate) fn same_document_url(current: Option<&str>, expected: &str) -> bool {
-    let Some(current) = current else {
-        return false;
-    };
-    current.split('#').next().unwrap_or(current) == expected.split('#').next().unwrap_or(expected)
+    let current = current.and_then(|url| url.split('#').next()).unwrap_or("");
+    let expected = expected.split('#').next().unwrap_or("");
+    !current.is_empty() && !expected.is_empty() && current == expected
+}
+
+#[cfg(test)]
+mod same_document_url_tests {
+    use super::same_document_url;
+
+    #[test]
+    fn rejects_empty_and_mismatched_urls_and_ignores_fragments() {
+        assert!(!same_document_url(None, "http://127.0.0.1:8080/tok/a.html"));
+        assert!(!same_document_url(Some(""), ""));
+        assert!(!same_document_url(Some("#a"), "#b"));
+        assert!(!same_document_url(
+            Some(""),
+            "http://127.0.0.1:8080/tok/a.html"
+        ));
+        assert!(!same_document_url(
+            Some("http://127.0.0.1:8080/tok/a.html"),
+            ""
+        ));
+        assert!(!same_document_url(
+            Some("http://127.0.0.1:8080/tok/b.html"),
+            "http://127.0.0.1:8080/tok/a.html",
+        ));
+        assert!(same_document_url(
+            Some("http://127.0.0.1:8080/tok/a.html#section-1"),
+            "http://127.0.0.1:8080/tok/a.html#section-2",
+        ));
+    }
 }
 
 #[cfg(target_os = "linux")]

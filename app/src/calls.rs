@@ -149,6 +149,7 @@ pub struct Cards {
     page_pictures_order: VecDeque<String>,
     page_pictures_loading: HashSet<String>,
     page_pictures_failed: HashMap<String, Instant>,
+    page_pictures_rev: u64,
     popover_rendered: Option<Rc<prose::RenderedCall>>,
     popover_select: DocSelect,
     popover_focus: Option<FocusHandle>,
@@ -426,19 +427,57 @@ impl Cards {
         self.page_pictures.insert(id, picture);
     }
 
+    /// Evicts cached Ask-card page thumbnails for overwritten artifact ids so cards re-fetch
+    /// fresh previews once `keep_picture` finishes writing them.
+    pub(crate) fn invalidate_page_pictures(&mut self, ids: &[String], cx: &mut Context<Self>) {
+        if ids.is_empty() {
+            return;
+        }
+        let matches = |key: &str| {
+            ids.iter().any(|id| {
+                key == id
+                    || key
+                        .strip_prefix(id.as_str())
+                        .is_some_and(|rest| rest.starts_with('@'))
+            })
+        };
+        let before = (
+            self.page_pictures.len(),
+            self.page_pictures_loading.len(),
+            self.page_pictures_failed.len(),
+        );
+        self.page_pictures.retain(|key, _| !matches(key));
+        self.page_pictures_order.retain(|key| !matches(key));
+        self.page_pictures_loading.retain(|key| !matches(key));
+        self.page_pictures_failed.retain(|key, _| !matches(key));
+        self.page_pictures_rev = self.page_pictures_rev.wrapping_add(1);
+        let after = (
+            self.page_pictures.len(),
+            self.page_pictures_loading.len(),
+            self.page_pictures_failed.len(),
+        );
+        if before != after {
+            cx.notify();
+        }
+    }
+
     fn load_page_picture(&mut self, page: &CallPage, target: &Target, cx: &mut Context<Self>) {
         if !self.needs_page_picture(page) {
             return;
         }
         let id = picture_key(page);
+        let rev = self.page_pictures_rev;
         self.page_pictures_loading.insert(id.clone());
-        let answer = target
-            .request_typed::<call::ReadPage>(sikemux_calls::harness::PageParams::new(&page.id));
+        let answer = target.request_typed::<call::ReadPage>(
+            sikemux_calls::harness::PageParams::new(&page.id).without_html(),
+        );
         cx.spawn(async move |cards, cx| {
             let Ok(answer) = answer.await else {
                 let _ = cards.update(cx, |cards, _| {
-                    cards.page_pictures_loading.remove(&id);
-                    cards.page_pictures_failed.insert(id, Instant::now());
+                    if cards.page_pictures_rev == rev {
+                        cards.page_pictures_loading.remove(&id);
+                        cards.page_pictures_failed.insert(id, Instant::now());
+                    }
                 });
                 return;
             };
@@ -451,10 +490,21 @@ impl Cards {
                 None => None,
             };
             let _ = cards.update(cx, |cards, cx| {
-                let redraw = picture.is_some();
-                cards.keep_page_picture(id, picture);
-                if redraw {
-                    cx.notify();
+                if cards.page_pictures_rev != rev {
+                    return;
+                }
+                match picture {
+                    Some(picture) => {
+                        cards.keep_page_picture(id, Some(picture));
+                        cx.notify();
+                    }
+                    None => {
+                        // Picture capture may still be running after overwrite; retry on the
+                        // follow-up `Topic::Pages` invalidation or after backoff instead of
+                        // caching `None` permanently.
+                        cards.page_pictures_loading.remove(&id);
+                        cards.page_pictures_failed.insert(id, Instant::now());
+                    }
                 }
             });
         })
@@ -802,5 +852,55 @@ mod tests {
         cards.optimistic_insert("ask-2".into(), settled);
         assert!(cards.optimistic_rollback("ask-2"));
         assert!(!cards.is_answered_optimistically("ask-2"));
+    }
+
+    #[gpui::test]
+    fn invalidate_page_pictures_evicts_matching_keys_and_allows_immediate_refetch(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let page_v1 = CallPage {
+            id: "page-a".into(),
+            title: "Plan".into(),
+            version: Some(1),
+            updated_at: None,
+        };
+        let page_v2 = CallPage {
+            id: "page-a".into(),
+            title: "Plan".into(),
+            version: Some(2),
+            updated_at: None,
+        };
+        let other = CallPage {
+            id: "page-b".into(),
+            title: "Other".into(),
+            version: Some(1),
+            updated_at: None,
+        };
+        let cards = cx.new(|_| {
+            let mut cards = Cards::default();
+            cards.keep_page_picture(picture_key(&page_v1), None);
+            cards
+                .page_pictures_failed
+                .insert(picture_key(&page_v2), Instant::now());
+            cards.page_pictures_loading.insert(picture_key(&page_v2));
+            cards.keep_page_picture(picture_key(&other), None);
+            cards
+        });
+        cx.update(|cx| {
+            let before_rev = cards.read(cx).page_pictures_rev;
+            assert!(!cards.read(cx).needs_page_picture(&page_v1));
+            assert!(!cards.read(cx).needs_page_picture(&page_v2));
+            assert!(!cards.read(cx).needs_page_picture(&other));
+
+            cards.update(cx, |cards, cx| {
+                cards.invalidate_page_pictures(&["page-a".to_owned()], cx);
+            });
+
+            let state = cards.read(cx);
+            assert_ne!(state.page_pictures_rev, before_rev);
+            assert!(state.needs_page_picture(&page_v1));
+            assert!(state.needs_page_picture(&page_v2));
+            assert!(!state.needs_page_picture(&other));
+        });
     }
 }
