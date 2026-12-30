@@ -13,13 +13,22 @@ use sikemux_view::workspace::{org_project_identity, ProjectInfo, SpaceInfo};
 #[test]
 fn org_space_key_strips_canonical_server_prefix() {
     let raw_uuid = "550e8400-e29b-41d4-a716-446655440000";
+    let upper_uuid = "550E8400-E29B-41D4-A716-446655440000";
     let expected = key(&format!("org-space:{raw_uuid}"));
     assert_eq!(org_space_key(raw_uuid), expected);
+    assert_eq!(org_space_key(upper_uuid), expected);
     assert_eq!(
         org_space_key(&format!("srv_2a722a2712da58dc/{raw_uuid}")),
         expected
     );
+    assert_eq!(
+        org_space_key(&format!("srv_2a722a2712da58dc/{upper_uuid}")),
+        expected
+    );
     assert_eq!(org_space_key(&format!("cloud/{raw_uuid}")), expected);
+    // Cloud Clerk org IDs preserve case for compatibility with existing Cloud peers.
+    assert_ne!(org_space_key("org_2AbCdEf"), org_space_key("org_2abcdef"));
+    assert_eq!(org_space_key("org_2AbCdEf"), key("org-space:org_2AbCdEf"));
 }
 
 fn make_org_link(org_id: &str, op_id: &str, state: OrgSyncState) -> OrgProjectLink {

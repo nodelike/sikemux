@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sikemux_accounts::auth_config::AuthConfig;
@@ -116,6 +117,11 @@ impl ServerEntry {
         Ok(entry)
     }
 
+    pub fn is_cloud(&self) -> bool {
+        ServerId::parse_id(&self.server_id).is_some_and(|id| id.is_cloud())
+            || ServerId::from_origin(&self.api_origin).is_ok_and(|id| id.is_cloud())
+    }
+
     pub fn apply_auth_config(&mut self, config: &AuthConfig) {
         self.app_origin = config.app_origin().to_owned();
         self.auth_mode = config.provider_name().to_owned();
@@ -131,7 +137,10 @@ impl ServerEntry {
             self.policy_public_key = Some(key.to_owned());
             self.policy_key_id = config.policy_key_id().map(str::to_owned);
         }
-        if config.join_public_key().is_some() || config.join_key_id().is_some() {
+        if self.is_cloud() {
+            self.join_public_key = None;
+            self.join_key_id = None;
+        } else if config.join_public_key().is_some() || config.join_key_id().is_some() {
             self.join_public_key = config.join_public_key().map(str::to_owned);
             self.join_key_id = config.join_key_id().map(str::to_owned);
         }
@@ -163,6 +172,7 @@ pub struct ServerContext {
     pub server_id: ServerId,
     entry: Mutex<ServerEntry>,
     reach: Mutex<(ServerReach, Option<String>)>,
+    last_auth_config_refresh: Mutex<Option<Instant>>,
     /// `<data_dir>/servers/<server_id>` (when a data directory is configured).
     pub root_dir: Option<PathBuf>,
     /// `<data_dir>/servers/<server_id>/account`
@@ -190,7 +200,11 @@ impl ServerContext {
         Self::from_parts(ServerId::cloud(), entry, data_dir)
     }
 
-    fn from_parts(server_id: ServerId, entry: ServerEntry, data_dir: Option<&Path>) -> Self {
+    fn from_parts(server_id: ServerId, mut entry: ServerEntry, data_dir: Option<&Path>) -> Self {
+        if server_id.is_cloud() || entry.is_cloud() {
+            entry.join_public_key = None;
+            entry.join_key_id = None;
+        }
         let root_dir = data_dir.map(|dir| dir.join("servers").join(server_id.as_str()));
         let account_dir = root_dir.as_ref().map(|root| root.join("account"));
         let remote_path = root_dir.as_ref().map(|root| root.join("remote.json"));
@@ -200,6 +214,7 @@ impl ServerContext {
             server_id,
             entry: Mutex::new(entry),
             reach: Mutex::new((ServerReach::SignedOut, None)),
+            last_auth_config_refresh: Mutex::new(None),
             root_dir,
             account_dir,
             remote_path,
@@ -329,9 +344,30 @@ impl ServerContext {
         self.sync_join_keys();
     }
 
-    pub fn update_from_auth_config(&self, config: &AuthConfig) {
-        self.entry.locked().apply_auth_config(config);
+    pub fn update_from_auth_config(&self, config: &AuthConfig) -> bool {
+        let changed = {
+            let mut entry = self.entry.locked();
+            let before = entry.clone();
+            entry.apply_auth_config(config);
+            *entry != before
+        };
         self.sync_join_keys();
+        changed
+    }
+
+    /// Rate-limits on-demand `/v1/auth/config` refreshes (e.g. after `Refusal::UnknownKey`).
+    /// Always returns `false` for Cloud servers.
+    pub fn try_claim_auth_config_refresh(&self, cooldown: Duration) -> bool {
+        if self.is_cloud() {
+            return false;
+        }
+        let now = Instant::now();
+        let mut last = self.last_auth_config_refresh.locked();
+        if last.is_some_and(|prev| now.saturating_duration_since(prev) < cooldown) {
+            return false;
+        }
+        *last = Some(now);
+        true
     }
 
     /// Builds a rustls `ClientConfig` using the OS trust store plus this server's optional custom

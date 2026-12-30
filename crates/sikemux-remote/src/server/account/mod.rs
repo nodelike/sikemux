@@ -822,13 +822,16 @@ pub async fn sign_in_on(
     Ok(SignInPage { url })
 }
 
-/// Refreshes `GET /v1/auth/config` for an already-signed-in non-Cloud server when its persisted
-/// `ServerEntry` is missing a valid `joinPublicKey`/`joinKeyId`, so existing self-hosted installs
-/// acquire the server's peer/join signing key automatically on startup or reconnect.
-pub async fn refresh_missing_join_keys_on(core: &Core, server: &ServerContext) {
-    if server.is_cloud() || server.join_signing_key().is_some() {
-        return;
+const UNKNOWN_KEY_REFRESH_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Refreshes `GET /v1/auth/config` for a non-Cloud server so existing self-hosted installs
+/// acquire initial or rotated `joinPublicKey`/`joinKeyId` metadata on startup, reconnect, or
+/// `Refusal::UnknownKey`. Returns `true` when the server's validated join signing key changed.
+pub async fn refresh_auth_config_on(core: &Core, server: &ServerContext) -> bool {
+    if server.is_cloud() {
+        return false;
     }
+    let before_key = server.join_signing_key();
     let api_base = server.api_origin();
     let ca_path = server.extra_ca_certs();
     match crate::accounts::auth_config::fetch_auth_config_for(
@@ -838,19 +841,39 @@ pub async fn refresh_missing_join_keys_on(core: &Core, server: &ServerContext) {
     .await
     {
         Ok(config) => {
-            server.update_from_auth_config(&config);
-            let _ = core.servers().persist();
+            let entry_changed = server.update_from_auth_config(&config);
+            if entry_changed {
+                let _ = core.servers().persist();
+            }
             if server.is_primary() {
                 server_config::record_discovery(core, &config).await;
             }
+            server.join_signing_key() != before_key
         }
         Err(error) => {
             eprintln!(
                 "sikemux core: could not refresh auth config for {}: {error}",
                 server.server_id
             );
+            false
         }
     }
+}
+
+/// Rate-limited (once per 60s per server) background `/v1/auth/config` refresh triggered when a
+/// non-Cloud server refuses a peer ticket with `Refusal::UnknownKey`. Re-triggers `dead_drop_ready`
+/// if the validated join signing key changed so queued envelopes are re-verified immediately.
+pub fn trigger_auth_config_refresh_on_unknown_key(core: &Arc<Core>, server: &Arc<ServerContext>) {
+    if server.is_cloud() || !server.try_claim_auth_config_refresh(UNKNOWN_KEY_REFRESH_COOLDOWN) {
+        return;
+    }
+    let core = core.clone();
+    let server = server.clone();
+    sikemux_base::runtime::spawn_task(async move {
+        if refresh_auth_config_on(&core, &server).await {
+            (core.remote_above().dead_drop_ready)(&core, server.server_id.clone());
+        }
+    });
 }
 
 /// Runs `signing` as the sign-in under way on `server`, in place of any other, until it ends, is

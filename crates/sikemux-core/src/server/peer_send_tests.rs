@@ -2569,12 +2569,21 @@ async fn send_a2a_message_surfaces_refusal_instead_of_masking_and_fans_out_dead_
         "must not fall back to dead-drop when a reachable host refused the ticket"
     );
 
-    // Case 2: All 3 standing hosts genuinely offline -> fan out sealed dead-drop to ALL 3 hosts.
+    // Case 2: All 3 standing hosts genuinely offline (with duplicates & whitespace in target.hosts)
+    // -> dedup/trim and fan out sealed dead-drop once per unique standing host.
     let target_offline = A2ATarget {
         org: canonical_org.clone(),
         local_project_id: None,
         member: "mem_ankit".into(),
-        hosts: vec![host_a.clone(), host_b.clone(), host_c.clone()],
+        hosts: vec![
+            format!("  {host_a}  "),
+            String::new(),
+            "   ".into(),
+            host_a.clone(),
+            host_b.clone(),
+            host_b.clone(),
+            host_c.clone(),
+        ],
         server_id: Some(ee.server_id.clone()),
     };
     let offline_res = send_a2a_message(

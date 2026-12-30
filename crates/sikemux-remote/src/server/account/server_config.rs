@@ -109,7 +109,12 @@ pub async fn record_discovery(core: &Core, config: &AuthConfig) {
         stored.policy_public_key = Some(key.to_owned());
         stored.policy_key_id = config.policy_key_id().map(str::to_owned);
     }
-    if config.join_public_key().is_some() || config.join_key_id().is_some() {
+    let is_cloud =
+        sikemux_accounts::ServerId::from_origin(config.api_origin()).is_ok_and(|id| id.is_cloud());
+    if is_cloud {
+        stored.join_public_key = None;
+        stored.join_key_id = None;
+    } else if config.join_public_key().is_some() || config.join_key_id().is_some() {
         stored.join_public_key = config.join_public_key().map(str::to_owned);
         stored.join_key_id = config.join_key_id().map(str::to_owned);
     }

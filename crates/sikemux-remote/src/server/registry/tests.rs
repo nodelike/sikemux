@@ -276,6 +276,16 @@ fn non_cloud_server_trusts_join_public_key_while_cloud_stays_pinned() {
         "Cloud must never expose a dynamic join_signing_key"
     );
     assert!(
+        cloud.entry().join_public_key.is_none() && cloud.entry().join_key_id.is_none(),
+        "Cloud ServerEntry must never persist dynamic join_public_key/join_key_id"
+    );
+    registry.persist().unwrap();
+    let reg_json = std::fs::read_to_string(dir.path().join("servers/registry.json")).unwrap();
+    assert!(
+        !reg_json.contains("evil-cloud-key") && !reg_json.contains(&spoofed_hex),
+        "Cloud join key fields must never be written to registry.json"
+    );
+    assert!(
         cloud.remote.join_keys().get("evil-cloud-key").is_none(),
         "Cloud must never trust a dynamically injected join key"
     );
@@ -363,66 +373,110 @@ fn non_cloud_server_trusts_join_public_key_while_cloud_stays_pinned() {
 }
 
 #[tokio::test]
-async fn refresh_missing_join_keys_fetches_auth_config_for_existing_self_hosted_server() {
+async fn refresh_auth_config_acquires_and_rotates_join_keys_for_self_hosted_server() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    let key_bytes = [0x7au8; 32];
-    let key_hex = hex::encode(key_bytes);
+    let key_v1 = [0x7au8; 32];
+    let key_v2 = [0x8bu8; 32];
+    let key_v1_hex = hex::encode(key_v1);
+    let key_v2_hex = hex::encode(key_v2);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let origin = format!("http://127.0.0.1:{}", addr.port());
     let origin_resp = origin.clone();
-    let key_hex_resp = key_hex.clone();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = hits.clone();
 
     let server_task = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut buf = [0u8; 2048];
-        let _ = stream.read(&mut buf).await;
-        let body = serde_json::json!({
-            "provider": "oidc",
-            "apiOrigin": origin_resp,
-            "appOrigin": origin_resp,
-            "joinPublicKey": key_hex_resp,
-            "joinKeyId": "selfhost-1",
-            "oidc": {
-                "providerKind": "microsoft",
-                "label": "Entra ID",
-                "authorizeUrl": format!("{origin_resp}/v1/auth/oidc/start")
-            }
-        })
-        .to_string();
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        let _ = stream.write_all(response.as_bytes()).await;
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            let n = hits_clone.fetch_add(1, Ordering::SeqCst);
+            let (kid, pub_hex) = if n < 2 {
+                ("selfhost-1", key_v1_hex.as_str())
+            } else {
+                ("selfhost-2", key_v2_hex.as_str())
+            };
+            let body = serde_json::json!({
+                "provider": "oidc",
+                "apiOrigin": origin_resp,
+                "appOrigin": origin_resp,
+                "joinPublicKey": pub_hex,
+                "joinKeyId": kid,
+                "oidc": {
+                    "providerKind": "microsoft",
+                    "label": "Entra ID",
+                    "authorizeUrl": format!("{origin_resp}/v1/auth/oidc/start")
+                }
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
     });
 
     let dir = tempfile::tempdir().expect("tempdir");
     let registry = ServerRegistry::new(Some(dir.path()), None);
+    let cloud = registry.primary();
+    assert!(
+        !cloud.try_claim_auth_config_refresh(Duration::from_secs(60)),
+        "Cloud must never claim on-demand auth config refresh"
+    );
+
     let entry = ServerEntry::from_origin(&origin, None, None, false).unwrap();
     let ee = registry.add_or_update(entry, false).unwrap();
     assert!(ee.join_signing_key().is_none());
 
-    let fetched = sikemux_accounts::auth_config::fetch_auth_config_for(&ee.api_origin(), None)
+    // 1. Initial fetch acquires selfhost-1 and marks entry changed.
+    let fetched_v1 = sikemux_accounts::auth_config::fetch_auth_config_for(&ee.api_origin(), None)
         .await
-        .expect("fetch auth config");
-    ee.update_from_auth_config(&fetched);
+        .expect("fetch v1 auth config");
+    assert!(ee.update_from_auth_config(&fetched_v1));
     registry.persist().unwrap();
+    assert_eq!(
+        ee.join_signing_key(),
+        Some(("selfhost-1".to_owned(), key_v1))
+    );
+    assert_eq!(ee.remote.join_keys().get("selfhost-1"), Some(&key_v1));
 
+    // 2. Identical config reports entry unchanged.
+    let fetched_v1_again =
+        sikemux_accounts::auth_config::fetch_auth_config_for(&ee.api_origin(), None)
+            .await
+            .expect("fetch unchanged v1 auth config");
+    assert!(!ee.update_from_auth_config(&fetched_v1_again));
+
+    // 3. Rotated key selfhost-2 updates entry and replaces trusted key in Remote.
+    let fetched_v2 = sikemux_accounts::auth_config::fetch_auth_config_for(&ee.api_origin(), None)
+        .await
+        .expect("fetch rotated v2 auth config");
+    assert!(ee.update_from_auth_config(&fetched_v2));
+    registry.persist().unwrap();
     server_task.await.unwrap();
     assert_eq!(
         ee.join_signing_key(),
-        Some(("selfhost-1".to_owned(), key_bytes))
+        Some(("selfhost-2".to_owned(), key_v2))
     );
-    assert_eq!(ee.remote.join_keys().get("selfhost-1"), Some(&key_bytes));
+    assert_eq!(ee.remote.join_keys().get("selfhost-2"), Some(&key_v2));
+    assert!(ee.remote.join_keys().get("selfhost-1").is_none());
 
+    // 4. Persisted rotated key survives restart.
     let reloaded = ServerRegistry::new(Some(dir.path()), None);
     let reloaded_ee = reloaded.get(&ee.server_id).unwrap();
     assert_eq!(
-        reloaded_ee.remote.join_keys().get("selfhost-1"),
-        Some(&key_bytes)
+        reloaded_ee.remote.join_keys().get("selfhost-2"),
+        Some(&key_v2)
     );
+
+    // 5. Rate-limiter enforces cooldown per non-Cloud server.
+    assert!(ee.try_claim_auth_config_refresh(Duration::from_secs(60)));
+    assert!(!ee.try_claim_auth_config_refresh(Duration::from_secs(60)));
 }

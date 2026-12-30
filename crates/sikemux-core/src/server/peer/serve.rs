@@ -57,6 +57,11 @@ pub(crate) async fn serve(
                     ticket.key_id,
                     refusal.reason()
                 );
+                if refusal == sikemux_corekit::join::Refusal::UnknownKey {
+                    sikemux_remote::server::account::trigger_auth_config_refresh_on_unknown_key(
+                        &core, &server,
+                    );
+                }
                 Some(refused(refusal.reason()))
             }
         },
@@ -89,6 +94,11 @@ pub(crate) async fn serve(
                         ticket.key_id,
                         refusal.reason()
                     );
+                    if refusal == sikemux_corekit::join::Refusal::UnknownKey {
+                        sikemux_remote::server::account::trigger_auth_config_refresh_on_unknown_key(
+                            &core, &server,
+                        );
+                    }
                     Some(refused(refusal.reason()))
                 }
             }
@@ -149,7 +159,14 @@ async fn answer(
                     match server.remote.check_peer(&next, from) {
                         Ok(()) if same => until = sikemux_accounts::peer::good_until(&next),
                         Ok(()) => return Some(refused("a session keeps one org and one person")),
-                        Err(refusal) => return Some(refused(refusal.reason())),
+                        Err(refusal) => {
+                            if refusal == sikemux_corekit::join::Refusal::UnknownKey {
+                                sikemux_remote::server::account::trigger_auth_config_refresh_on_unknown_key(
+                                    core, server,
+                                );
+                            }
+                            return Some(refused(refusal.reason()));
+                        }
                     }
                 }
                 PeerSay::Read { project } => {
@@ -300,6 +317,11 @@ async fn answer_v2(
                                 next.key_id,
                                 refusal.reason()
                             );
+                            if refusal == sikemux_corekit::join::Refusal::UnknownKey {
+                                sikemux_remote::server::account::trigger_auth_config_refresh_on_unknown_key(
+                                    core, server,
+                                );
+                            }
                             return Some(refused(refusal.reason()));
                         }
                     }

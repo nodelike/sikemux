@@ -671,10 +671,12 @@ where
         }
     }
 
-    let mut hosts = target.hosts.clone();
-    for host in peer::hosts_for_member(core, &target.org, &target.member) {
-        if !hosts.contains(&host) {
-            hosts.push(host);
+    let mut hosts: Vec<String> = Vec::new();
+    let registry_hosts = peer::hosts_for_member(core, &target.org, &target.member);
+    for host in target.hosts.iter().chain(registry_hosts.iter()) {
+        let trimmed = host.trim();
+        if !trimmed.is_empty() && !hosts.iter().any(|existing| existing == trimmed) {
+            hosts.push(trimmed.to_owned());
         }
     }
 

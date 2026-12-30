@@ -180,10 +180,16 @@ pub(crate) fn project_renamed(core: &Core, old_root: &Path, new_root: &Path) {
 }
 
 pub(crate) fn org_space_key(org: &str) -> String {
-    let raw_org = sikemux_accounts::OrgRef::parse(org)
-        .map(|parsed| parsed.org_id)
-        .unwrap_or_else(|| org.trim().to_owned());
-    key(&format!("org-space:{raw_org}"))
+    let (is_non_cloud, raw_org) = match sikemux_accounts::OrgRef::parse(org) {
+        Some(parsed) => (!parsed.server_id.is_cloud(), parsed.org_id),
+        None => (false, org.trim().to_owned()),
+    };
+    let normalized = if is_non_cloud || uuid::Uuid::parse_str(&raw_org).is_ok() {
+        raw_org.to_ascii_lowercase()
+    } else {
+        raw_org
+    };
+    key(&format!("org-space:{normalized}"))
 }
 
 fn known_project_for_path(core: &Core, path: &Path) -> Option<ProjectInfo> {

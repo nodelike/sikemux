@@ -242,11 +242,15 @@ impl ServerRegistry {
     /// `server_id`) and persists `registry.json`.
     pub fn add_or_update(
         &self,
-        entry: ServerEntry,
+        mut entry: ServerEntry,
         make_primary: bool,
     ) -> CoreResult<Arc<ServerContext>> {
         let server_id = ServerId::parse_id(&entry.server_id)
             .ok_or_else(|| CoreError::from(format!("invalid server_id: {}", entry.server_id)))?;
+        if server_id.is_cloud() || entry.is_cloud() {
+            entry.join_public_key = None;
+            entry.join_key_id = None;
+        }
         let ctx = {
             let mut map = self.servers.locked();
             let ctx = if let Some(existing) = map.get(&server_id) {
@@ -271,7 +275,10 @@ impl ServerRegistry {
                         current.policy_public_key = entry.policy_public_key;
                         current.policy_key_id = entry.policy_key_id;
                     }
-                    if entry.join_public_key.is_some() || entry.join_key_id.is_some() {
+                    if server_id.is_cloud() || current.is_cloud() {
+                        current.join_public_key = None;
+                        current.join_key_id = None;
+                    } else if entry.join_public_key.is_some() || entry.join_key_id.is_some() {
                         current.join_public_key = entry.join_public_key;
                         current.join_key_id = entry.join_key_id;
                     }

@@ -2926,6 +2926,14 @@ pub(crate) async fn ingest_dead_drop_envelope(
                 payload.ticket.key_id,
                 refusal.reason()
             );
+            if refusal == sikemux_corekit::join::Refusal::UnknownKey {
+                if let Some(arc_server) = core.servers().get(&server.server_id) {
+                    sikemux_remote::server::account::trigger_auth_config_refresh_on_unknown_key(
+                        core,
+                        &arc_server,
+                    );
+                }
+            }
             format!("dead-drop ticket refused: {}", refusal.reason())
         })?;
     payload.ticket.to_org = server.canonical_org_id(&payload.ticket.to_org);
@@ -3001,6 +3009,10 @@ fn should_ack_dead_drop_result(result: &Result<PeerHear, String>) -> bool {
             // Only ack permanently terminal/corrupt envelopes; never delete on transient,
             // missing-key, unknown_key, bad_signature, clock-skew, or upgrade errors.
             reason == "dead-drop envelope expired"
+                || reason == "dead-drop envelope is addressed to a different host"
+                || reason == "dead-drop envelope has invalid sender host key"
+                || reason == "failed to decrypt or authenticate dead-drop ciphertext"
+                || reason == "dead-drop ciphertext sender key does not match envelope fromHost"
                 || reason.starts_with("corrupt dead-drop plaintext payload:")
                 || reason == "dead-drop plaintext headers do not match envelope routing metadata"
                 || reason == "dead-drop envelope scopeId does not match signed ticket"
@@ -5782,6 +5794,18 @@ mod tests {
             "dead-drop envelope expired".into()
         )));
         assert!(should_ack_dead_drop_result(&Err(
+            "dead-drop envelope is addressed to a different host".into()
+        )));
+        assert!(should_ack_dead_drop_result(&Err(
+            "dead-drop envelope has invalid sender host key".into()
+        )));
+        assert!(should_ack_dead_drop_result(&Err(
+            "failed to decrypt or authenticate dead-drop ciphertext".into()
+        )));
+        assert!(should_ack_dead_drop_result(&Err(
+            "dead-drop ciphertext sender key does not match envelope fromHost".into()
+        )));
+        assert!(should_ack_dead_drop_result(&Err(
             "corrupt dead-drop plaintext payload: trailing characters".into()
         )));
         assert!(should_ack_dead_drop_result(&Ok(
@@ -5916,8 +5940,19 @@ mod tests {
         .unwrap();
         env_expired.expires_at_ms = now_ms.saturating_sub(1_000);
 
+        let mut env_corrupt_ciphertext = seal_dead_drop(
+            &sender_secret,
+            &to_host,
+            &expired_ticket,
+            &make_msg("msg-corrupt-ciphertext"),
+            now_ms,
+            3600,
+        )
+        .unwrap();
+        env_corrupt_ciphertext.ciphertext = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into();
+
         let envelopes_json = serde_json::json!({
-            "envelopes": [env_unknown, env_bad_sig, env_expired],
+            "envelopes": [env_unknown, env_bad_sig, env_expired, env_corrupt_ciphertext],
             "hasMore": false,
         })
         .to_string();
@@ -5988,9 +6023,95 @@ mod tests {
         let acked = acked_ids.lock().unwrap().clone();
         assert_eq!(
             acked,
-            vec!["msg-expired".to_owned()],
-            "only expired envelope should be acked; unknown_key and bad_signature must NOT be deleted"
+            vec![
+                "msg-expired".to_owned(),
+                "msg-corrupt-ciphertext".to_owned(),
+            ],
+            "expired and permanently corrupt envelopes should be acked; unknown_key and bad_signature must NOT be deleted"
         );
         mock_server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refresh_auth_config_on_rotates_existing_non_cloud_key_and_preserves_on_error() {
+        use sikemux_remote::server::registry::ServerEntry;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let key_v1 = [0x31u8; 32];
+        let key_v2 = [0x32u8; 32];
+        let key_v1_hex = to_hex(&key_v1);
+        let key_v2_hex = to_hex(&key_v2);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://127.0.0.1:{}", addr.port());
+        let origin_resp = origin.clone();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+
+        let mock_server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let n = hits_clone.fetch_add(1, Ordering::SeqCst);
+                let (kid, pub_hex) = if n == 0 {
+                    ("swishx-v1", key_v1_hex.as_str())
+                } else {
+                    ("swishx-v2", key_v2_hex.as_str())
+                };
+                let body = serde_json::json!({
+                    "provider": "oidc",
+                    "apiOrigin": origin_resp,
+                    "appOrigin": origin_resp,
+                    "joinPublicKey": pub_hex,
+                    "joinKeyId": kid,
+                    "oidc": {
+                        "providerKind": "microsoft",
+                        "label": "Entra ID",
+                        "authorizeUrl": format!("{origin_resp}/v1/auth/oidc/start")
+                    }
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
+        let mut entry = ServerEntry::from_origin(&origin, None, None, false).unwrap();
+        entry.join_key_id = Some("swishx-v1".into());
+        entry.join_public_key = Some(to_hex(&key_v1));
+        let ee = core.servers().add_or_update(entry, false).unwrap();
+
+        // Unchanged key returns false.
+        assert!(!sikemux_remote::server::account::refresh_auth_config_on(&core, &ee).await);
+        assert_eq!(
+            ee.join_signing_key(),
+            Some(("swishx-v1".to_owned(), key_v1))
+        );
+
+        // Rotated key is fetched even though swishx-v1 was already persisted (no stale-key lock-in).
+        assert!(sikemux_remote::server::account::refresh_auth_config_on(&core, &ee).await);
+        mock_server.await.unwrap();
+        assert_eq!(
+            ee.join_signing_key(),
+            Some(("swishx-v2".to_owned(), key_v2))
+        );
+        assert_eq!(ee.remote.join_keys().get("swishx-v2"), Some(&key_v2));
+
+        // Fetch failure leaves swishx-v2 intact.
+        assert!(!sikemux_remote::server::account::refresh_auth_config_on(&core, &ee).await);
+        assert_eq!(
+            ee.join_signing_key(),
+            Some(("swishx-v2".to_owned(), key_v2))
+        );
     }
 }
