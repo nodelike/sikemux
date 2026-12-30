@@ -33,8 +33,9 @@ pub struct RemoteAbove {
     pub hooks_connect: fn(&Arc<Core>),
     /// Remote access went off: every link connection closes with it.
     pub hosts_halt: fn(&Core),
-    /// Remote access went off on one server: close connections for a host linked only there.
-    pub hosts_halt_host: fn(&Core, &str),
+    /// Remote access went off on one server: evict connections bound to that server's endpoint
+    /// (and tear down tunnels if no other listening server still links `host`).
+    pub hosts_halt_host: fn(&Core, &str, &str),
     /// The person here removed the link with `host`: the other host hears of it
     /// if it can, and the agents working across the link are let go.
     pub hosts_unlink: fn(&Core, &str),

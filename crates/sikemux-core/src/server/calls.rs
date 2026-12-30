@@ -456,27 +456,36 @@ calls! { core, client, method, params;
     "openDeskTerminal" = OpenDeskTerminal: Full, counted => super::layout::open_desk_terminal(&core, params).await?,
     "closeDeskTerminal" = CloseDeskTerminal: Full => super::layout::close_desk_terminal(&core, params)?,
     "resizeSplit" = ResizeSplit: Full => super::layout::resize_split(&core, params)?,
-    "account": Watch => answer(core.servers().primary().account.shown()),
+    "account": Watch => {
+        let server = match &client.peer {
+            Peer::Device { server_id, .. } => core
+                .servers()
+                .get_str(server_id)
+                .ok_or_else(|| CoreError::from(super::access::UNPAIRED))?,
+            _ => core.servers().primary(),
+        };
+        answer(server.account.shown())
+    },
     "remoteImage" = RemoteImage: Watch => super::remote_image::fetch(core.remote_images(), params).await?,
     "accountPicture" = AccountPicture: Watch => super::account::picture(&core, &params.hash).await,
     "orgLogo" = OrgLogo: Watch => super::account::org_logo(&core, &params.logo).await,
     "accountSignInByCode" = AccountSignInByCode: NoDevice, until(signed), signs("Sign this computer in to your Sikemux account.") => super::account::sign_in_by_code(&core, client.peer.clone()).await?,
-    "accountSignInFinish" = AccountSignInFinish: Owner, until(signed) => {
+    "accountSignInFinish" = AccountSignInFinish: NoDevice, until(signed) => {
         let info = super::account::sign_in_finished(&core).await?;
         let primary_id = core.servers().primary().server_id.clone();
         core.org_catalog_sync().clear_etags_for_server(&primary_id);
         super::triggers::push_reminders::sync_all_active_for_server_async(&core, Some(&primary_id));
         info
     },
-    "accountSignOut" = AccountSignOut: Owner => {
+    "accountSignOut" = AccountSignOut: NoDevice => {
         let primary_id = core.servers().primary().server_id.clone();
         let _lifecycle = core.servers().lifecycle_lock(&primary_id).lock_owned().await;
         super::account::sign_out(&core, &client.peer).await?;
         core.org_catalog_sync().clear_server(&primary_id);
         super::memory::mirror::wipe_server(&core, primary_id.as_str());
     },
-    "accountBringSeat" = AccountBringSeat: Owner => super::account::start_seat_fold(&core).await?,
-    "accountJoinOrg" = AccountJoinOrg: Owner => super::account::join_org(&core, params.token, params.server).await?,
+    "accountBringSeat" = AccountBringSeat: NoDevice => super::account::start_seat_fold(&core).await?,
+    "accountJoinOrg" = AccountJoinOrg: Owner => super::account::join_org_for_peer(&core, &client.peer, params.token, params.server).await?,
     "sshHosts" = SshHosts: Watch, any_program => {
         let reading = core.clone();
         blocking(move || Ok(super::ssh::hosts(&reading))).await?
@@ -530,11 +539,11 @@ calls! { core, client, method, params;
     "shares" = Shares: Full, any_program => share::list(&core),
     "pairing" = RemotePairing: Owner, any_program => remote::pairing_for_peer(&core, &client.peer)?,
     "admissions" = Admissions: Owner => remote::admissions_for_peer(&core, &client.peer)?,
-    "deviceChallenge": Owner => answer(super::account::devices::device_challenge(&core).await?),
+    "deviceChallenge": NoDevice => answer(super::account::devices::device_challenge(&core).await?),
     "approveHostSignIn": NoDevice, signs("Let another computer sign in to your Sikemux account.") => {
         answer(super::account::devices::approve_host_sign_in(&core, parse(params)?).await?)
     },
-    "deviceJoinTicket": Owner, signs("Let a new device join your Sikemux account.") => {
+    "deviceJoinTicket": NoDevice, signs("Let a new device join your Sikemux account.") => {
         answer(super::account::devices::device_join_ticket(&core, parse(params)?).await?)
     },
     "answerPairing" = AnswerPairing: Owner, counted => {
@@ -716,21 +725,19 @@ calls! { core, client, method, params;
     "installHost" = InstallHost: Owner => super::hosts::install::install_host(&core, params).await?,
     "hostSetup" = HostSetup: Owner => super::hosts::install::host_setup(&core, params).await?,
     "dismissHostSetup" = DismissHostSetup: Owner => super::hosts::install::dismiss_host_setup(&core, params)?,
-    "linkHost": Owner, signs("Link another computer to this one."), counted => answer(super::hosts::link_host(&core, parse(params)?).await?),
+    "linkHost": NoDevice, signs("Link another computer to this one."), counted => answer(super::hosts::link_host(&core, parse(params)?).await?),
     "openOnHost" = OpenOnHost: Owner, counted => super::hosts::open::open_on(&core, params).await?,
     "moveChatToHost" = MoveChatToHost: Owner, counted => super::hosts::chat_move::move_chat(&core, params).await?,
     "sendSession" = SendSession: Owner, counted => super::hosts::transfer::send_session(&core, params).await?,
-    "requireApproval" = RequireApproval: Owner => remote::ApprovalSetting {
-        require_approval: core.remote().requires_approval(),
-    },
+    "requireApproval" = RequireApproval: Owner => remote::require_approval_for_peer(&core, &client.peer)?,
     "setRequireApproval" = SetRequireApproval: Owner => {
         signs_if(&core, client, !params.require_approval, "Let devices pair with this computer without asking you.").await?;
-        remote::set_require_approval(&core, params)?
+        remote::set_require_approval_for_peer(&core, &client.peer, params)?
     },
-    "tailnetOnly": Owner => answer(remote::TailnetOnlySetting {
+    "tailnetOnly": NoDevice => answer(remote::TailnetOnlySetting {
         tailnet_only: core.remote().tailnet_only(),
     }),
-    "setTailnetOnly": Owner => {
+    "setTailnetOnly": NoDevice => {
         let params: remote::TailnetOnlySetting = parse(params)?;
         signs_if(&core, client, !params.tailnet_only, "Let devices reach this host outside your tailnet.").await?;
         answer(remote::set_tailnet_only(&core, params).await?)
@@ -1052,25 +1059,25 @@ calls! { core, client, method, params;
     "whatsNew" = WhatsNew: Watch => super::about::whats_new(&core),
     "cliInstall" = CliInstall: Watch => super::cli_install::status().await?,
     "installCli" = InstallCli: Owner, counted => super::cli_install::install().await?,
-    "renameAccountDevice" = RenameAccountDevice: Owner => super::account::devices::rename_device(&core, params).await?,
-    "removeAccountDevice" = RemoveAccountDevice: Owner => super::account::devices::remove_device(&core, params).await?,
-    "accountPhones" = AccountPhones: Owner => super::account::devices::phones(&core).await?,
+    "renameAccountDevice" = RenameAccountDevice: NoDevice => super::account::devices::rename_device(&core, params).await?,
+    "removeAccountDevice" = RemoveAccountDevice: NoDevice => super::account::devices::remove_device(&core, params).await?,
+    "accountPhones" = AccountPhones: NoDevice => super::account::devices::phones(&core).await?,
     "servers.list" = ServersList: Watch => super::servers_calls::list(&core),
-    "servers.discover" = ServersDiscover: Owner => super::servers_calls::discover(&core, params).await?,
-    "servers.add" = ServersAdd: Owner => super::servers_calls::add(&core, params).await?,
-    "servers.sign_in" = ServersSignIn: Owner, signs("Sign this computer in to a Sikemux server.") => {
+    "servers.discover" = ServersDiscover: NoDevice => super::servers_calls::discover(&core, params).await?,
+    "servers.add" = ServersAdd: NoDevice => super::servers_calls::add(&core, params).await?,
+    "servers.sign_in" = ServersSignIn: NoDevice, signs("Sign this computer in to a Sikemux server.") => {
         super::servers_calls::sign_in(&core, params, client.peer.clone()).await?
     },
-    "servers.sign_in_finish" = ServersSignInFinish: Owner, until(signed) => {
+    "servers.sign_in_finish" = ServersSignInFinish: NoDevice, until(signed) => {
         super::servers_calls::sign_in_finish(&core, params).await?
     },
-    "servers.sign_in_cancel" = ServersSignInCancel: Owner => {
+    "servers.sign_in_cancel" = ServersSignInCancel: NoDevice => {
         super::servers_calls::sign_in_cancel(&core, params)?
     },
-    "servers.sign_out" = ServersSignOut: Owner => {
+    "servers.sign_out" = ServersSignOut: NoDevice => {
         super::servers_calls::sign_out(&core, params, &client.peer).await?
     },
-    "servers.remove" = ServersRemove: Owner => {
+    "servers.remove" = ServersRemove: NoDevice => {
         super::servers_calls::remove(&core, params, &client.peer).await?
     },
     "showFiles" = ShowFiles: Watch => super::open_files::show(&core, client.id, params)?,

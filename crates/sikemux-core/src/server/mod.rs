@@ -2130,4 +2130,184 @@ mod tests {
         assert_eq!(cloud.remote.outbox().take(10).len(), 0);
         assert_eq!(ee.remote.outbox().take(10).len(), 1);
     }
+
+    #[tokio::test]
+    async fn ee_device_cannot_invoke_cloud_or_other_server_owner_rpcs() {
+        use super::{access, account, base, remote, Core, ServerCore};
+        use crate::server::remote_state::RemoteParts;
+        use sikemux_process::sync::Locked;
+        use sikemux_wire::protocol::{ask, BuildIdentity, DeviceAccess, DeviceInfo, Request};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let core = Core::new(BuildIdentity::default(), Some(dir.path())).expect("core");
+        let cloud = core.servers().primary();
+        let ee_cfg = test_ee_auth_config("https://ee.acme.internal", "https://app.acme.internal");
+        let ee_entry = sikemux_remote::server::registry::ServerEntry::from_origin(
+            "https://ee.acme.internal",
+            None,
+            Some(&ee_cfg),
+            false,
+        )
+        .expect("ee entry");
+        let ee = core
+            .servers()
+            .add_or_update(ee_entry, false)
+            .expect("add ee server");
+
+        cloud.remote.stand_in(
+            iroh::SecretKey::from_bytes(&[61u8; 32]),
+            Some("cloud-owner-acct"),
+            Vec::new(),
+        );
+        cloud.remote.inner.locked().stored.enabled = true;
+        cloud.remote.set_accounts_api("https://api.sikemux.com");
+
+        ee.remote.stand_in(
+            iroh::SecretKey::from_bytes(&[62u8; 32]),
+            Some("ee-owner-acct"),
+            Vec::new(),
+        );
+        ee.remote.inner.locked().stored.enabled = true;
+        ee.remote.set_accounts_api("https://ee.acme.internal");
+
+        let ee_phone_id = "phone-ee-owner-p0";
+        ee.remote
+            .add_device(
+                DeviceInfo {
+                    id: ee_phone_id.into(),
+                    name: "EE Owner Phone".into(),
+                    platform: "ios".into(),
+                    access: DeviceAccess::Full,
+                    paired_at: 1,
+                    last_seen: Some(1),
+                    via: None,
+                },
+                Some("ee-owner-acct".into()),
+                remote::AdmittedBy::Ticket,
+            )
+            .expect("pair ee owner phone");
+
+        let cloud_phone_id = "phone-cloud-owner-p0";
+        cloud
+            .remote
+            .add_device(
+                DeviceInfo {
+                    id: cloud_phone_id.into(),
+                    name: "Cloud Owner Phone".into(),
+                    platform: "ios".into(),
+                    access: DeviceAccess::Full,
+                    paired_at: 1,
+                    last_seen: Some(1),
+                    via: None,
+                },
+                Some("cloud-owner-acct".into()),
+                remote::AdmittedBy::Ticket,
+            )
+            .expect("pair cloud owner phone");
+
+        let ee_peer = access::Peer::device(ee.server_id.as_str(), ee_phone_id);
+        let cloud_peer = access::Peer::device(cloud.server_id.as_str(), cloud_phone_id);
+        let unknown_peer = access::Peer::device("srv_unknown", ee_phone_id);
+
+        // Host-wide account, server registry, device registration, tailnet, and host-link RPCs
+        // must all be rejected for any remote Peer::Device (Needs::NoDevice).
+        for method in [
+            "servers.remove",
+            "servers.sign_out",
+            "servers.add",
+            "servers.sign_in",
+            "servers.sign_in_finish",
+            "servers.sign_in_cancel",
+            "servers.discover",
+            "accountSignOut",
+            "accountBringSeat",
+            "accountSignInFinish",
+            "deviceChallenge",
+            "deviceJoinTicket",
+            "setTailnetOnly",
+            "tailnetOnly",
+            "renameAccountDevice",
+            "removeAccountDevice",
+            "accountPhones",
+            "linkHost",
+        ] {
+            let req = Request::Call(ask::Call {
+                method: method.into(),
+                params: serde_json::Value::Null,
+            });
+            let rule = access::rule(&req, base::access_of);
+            let err = core
+                .permit(&ee_peer, rule.needs)
+                .expect_err(&format!("EE Peer::Device must be denied `{method}`"));
+            assert_eq!(
+                err.to_string(),
+                access::LOCAL_ONLY,
+                "unexpected denial message for `{method}`"
+            );
+        }
+
+        // `requireApproval` and `setRequireApproval` remain callable by EE phones, but MUST
+        // scope strictly to the EE server and never mutate Cloud.
+        assert!(!cloud.remote.requires_approval());
+        assert!(!ee.remote.requires_approval());
+        remote::set_require_approval_for_peer(
+            &core,
+            &ee_peer,
+            sikemux_calls::remote::ApprovalSetting {
+                require_approval: true,
+            },
+        )
+        .expect("EE owner phone may toggle approval on EE server");
+        assert!(ee.remote.requires_approval());
+        assert!(
+            !cloud.remote.requires_approval(),
+            "EE phone setRequireApproval must NEVER mutate Cloud"
+        );
+        assert!(
+            remote::require_approval_for_peer(&core, &ee_peer)
+                .expect("ee read")
+                .require_approval
+        );
+        assert!(
+            !remote::require_approval_for_peer(&core, &cloud_peer)
+                .expect("cloud read")
+                .require_approval
+        );
+        assert!(remote::require_approval_for_peer(&core, &unknown_peer).is_err());
+        assert!(remote::set_require_approval_for_peer(
+            &core,
+            &unknown_peer,
+            sikemux_calls::remote::ApprovalSetting {
+                require_approval: true,
+            },
+        )
+        .is_err());
+
+        // `accountJoinOrg` must reject cross-server targets and fail closed on unknown servers.
+        let ee_to_cloud = account::join_org_for_peer(
+            &core,
+            &ee_peer,
+            "tok_123".into(),
+            Some("https://api.sikemux.com".into()),
+        )
+        .await;
+        assert!(
+            ee_to_cloud.is_err(),
+            "EE phone must not be able to invoke accountJoinOrg targeting Cloud"
+        );
+        let cloud_to_ee = account::join_org_for_peer(
+            &core,
+            &cloud_peer,
+            "tok_123".into(),
+            Some("https://ee.acme.internal".into()),
+        )
+        .await;
+        assert!(
+            cloud_to_ee.is_err(),
+            "Cloud phone must not be able to invoke accountJoinOrg targeting EE"
+        );
+        let unknown_join =
+            account::join_org_for_peer(&core, &unknown_peer, "tok_123".into(), None).await;
+        assert!(unknown_join.is_err());
+    }
 }

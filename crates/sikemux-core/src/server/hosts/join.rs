@@ -24,7 +24,7 @@ use super::super::remote::{
     self, answer_to_on, ask_person_on, Answer, Asking, Joining, RemotePairing, StoredLink,
 };
 use super::super::{Core, CoreError, CoreResult};
-use super::{addresses_of, adopt, dial, introduction, link};
+use super::{addresses_of, adopt_on, dial, introduction, link};
 
 const STEP: Duration = Duration::from_secs(15);
 /// Time for the other host to read the answer before the connection closes.
@@ -97,7 +97,7 @@ pub(super) async fn link_with(core: &Arc<Core>, params: LinkParams) -> CoreResul
     }
     let name = clean(&params.name, NAME_LIMIT);
     let addresses = addresses_of(&json!(params.addresses));
-    let connection = dial(core, &ticket.host, &addresses)
+    let (connection, server_id) = dial(core, &ticket.host, &addresses)
         .await
         .map_err(|error| CoreError::from(format!("{name} is out of reach: {error}")))?;
     let mut hello = introduction(core);
@@ -172,7 +172,7 @@ pub(super) async fn link_with(core: &Arc<Core>, params: LinkParams) -> CoreResul
     core.remote().add_link(link, remote::AdmittedBy::ThisHost)?;
     core.tailscale()
         .note_host_tailnet_id(core, &ticket.host, tailnet_id, false);
-    adopt(core, &ticket.host, connection);
+    adopt_on(core, &ticket.host, connection, Some(&server_id));
     remote::announce(core);
     Ok(Linking::Linked)
 }
@@ -302,7 +302,7 @@ pub(super) async fn answer(
         fields.insert("result".into(), "allowed".into());
     }
     incoming.reply(Ok(reply)).await;
-    adopt(&core, &host, connection);
+    adopt_on(&core, &host, connection, Some(server.server_id.as_str()));
     // The account's name for the new host replaces the one it gave itself.
     core.hosts().relink.now();
 }

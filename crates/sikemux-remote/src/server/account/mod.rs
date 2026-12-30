@@ -1057,10 +1057,42 @@ pub async fn join_org(
     server_origin: Option<String>,
 ) -> CoreResult<JoinedOrg> {
     let server = resolve_join_server(core.servers(), server_origin.as_deref())?;
+    join_org_on(core, &server, token).await
+}
+
+/// Joins an organization for `peer`, scoping `Peer::Device` strictly to its owning server so a
+/// remote phone on one server can never mutate or join orgs on Cloud or another server.
+pub async fn join_org_for_peer(
+    core: &Core,
+    peer: &Peer,
+    token: String,
+    server_origin: Option<String>,
+) -> CoreResult<JoinedOrg> {
+    match peer {
+        Peer::Device { server_id, .. } => {
+            let own = core
+                .servers()
+                .get_str(server_id)
+                .ok_or_else(|| CoreError::from(super::access::UNPAIRED))?;
+            if let Some(raw) = server_origin.as_deref() {
+                let target = resolve_join_server(core.servers(), Some(raw))?;
+                if target.server_id != own.server_id {
+                    return Err(CoreError::from(
+                        "cannot join an organization on another server from this device",
+                    ));
+                }
+            }
+            join_org_on(core, &own, token).await
+        }
+        _ => join_org(core, token, server_origin).await,
+    }
+}
+
+async fn join_org_on(core: &Core, server: &ServerContext, token: String) -> CoreResult<JoinedOrg> {
     let body = serde_json::to_value(OrgJoin { token })?;
-    let org: Org = as_host_on(core, &server, Method::POST, "/v1/orgs/join", Some(body)).await?;
-    orgs::refresh_on(core, &server).await;
-    allowance::refresh_on(core, &server).await;
+    let org: Org = as_host_on(core, server, Method::POST, "/v1/orgs/join", Some(body)).await?;
+    orgs::refresh_on(core, server).await;
+    allowance::refresh_on(core, server).await;
     Ok(JoinedOrg {
         id: server.canonical_org_id(&org.id),
         name: org.name,

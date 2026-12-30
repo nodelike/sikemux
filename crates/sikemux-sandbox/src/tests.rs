@@ -1898,10 +1898,10 @@ fn worktree_git_containment_denies_pointer_gitdir_commondir_and_hooks_env() {
     let canon = |p: PathBuf| std::fs::canonicalize(&p).unwrap_or(p);
     let expected_wt_git = canon(wt_root.join(".git"));
     let expected_wt_hooks = canon(wt_gitdir.join("hooks"));
-    let expected_wt_config = canon(wt_gitdir.join("config"));
+    let expected_wt_config = canon(wt_gitdir.clone()).join("config");
     let expected_wt_commondir = canon(wt_gitdir.join("commondir"));
     let expected_common_hooks = canon(main_git.join("hooks"));
-    let expected_common_config = canon(main_git.join("config"));
+    let expected_common_config = canon(main_git.clone()).join("config");
 
     let canon_deny: Vec<PathBuf> = deny_paths.into_iter().map(canon).collect();
     for expected in [

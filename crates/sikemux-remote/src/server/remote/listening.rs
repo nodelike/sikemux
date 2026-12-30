@@ -570,15 +570,9 @@ pub fn halt_on(core: &Core, server: &ServerContext) -> Option<Endpoint> {
     if !any_listening {
         (core.remote_above().hosts_halt)(core);
     } else {
+        let server_id = server.server_id.as_str();
         for link in server.remote.links() {
-            let active_elsewhere = core.servers().list().into_iter().any(|other| {
-                other.server_id != server.server_id
-                    && other.remote.endpoint().is_some()
-                    && other.remote.link(&link.id).is_some()
-            });
-            if !active_elsewhere {
-                (core.remote_above().hosts_halt_host)(core, &link.id);
-            }
+            (core.remote_above().hosts_halt_host)(core, &link.id, server_id);
         }
     }
     running.map(|running| {

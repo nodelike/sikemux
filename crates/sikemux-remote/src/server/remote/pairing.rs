@@ -256,17 +256,56 @@ fn look_again(core: &Core) {
     core.vault().orgs().wake();
 }
 
-/// Turns the lock of ADR 0018 on or off: whether each new device and host
+/// Reads the approval lock for `peer`'s owning server (fail-closed if unknown).
+pub fn require_approval_for_peer(core: &Core, peer: &Peer) -> CoreResult<ApprovalSetting> {
+    let server = match peer {
+        Peer::Device { server_id, .. } => core
+            .servers()
+            .get_str(server_id)
+            .ok_or_else(|| CoreError::from(access::UNPAIRED))?,
+        _ => core.servers().primary(),
+    };
+    Ok(ApprovalSetting {
+        require_approval: server.remote.requires_approval(),
+    })
+}
+
+/// Turns the lock of ADR 0018 on or off on `server`: whether each new device and host
 /// waits for the person rather than being let in on its account's word.
-pub fn set_require_approval(core: &Core, setting: ApprovalSetting) -> CoreResult<RemoteStatus> {
-    core.remote().change(|stored| {
+pub fn set_require_approval_on(
+    core: &Core,
+    server: &super::super::registry::ServerContext,
+    setting: ApprovalSetting,
+) -> CoreResult<RemoteStatus> {
+    server.remote.change(|stored| {
         stored.require_approval = setting.require_approval;
         Ok(())
     })?;
-    core.remote().inner.locked().asked_about.clear();
-    core.remote().settle_listed();
+    server.remote.inner.locked().asked_about.clear();
+    server.remote.settle_listed();
     look_again(core);
-    Ok(announce(core))
+    Ok(announce_on(core, server))
+}
+
+/// Turns the lock of ADR 0018 on or off on the primary server.
+pub fn set_require_approval(core: &Core, setting: ApprovalSetting) -> CoreResult<RemoteStatus> {
+    set_require_approval_on(core, &core.servers().primary(), setting)
+}
+
+/// Turns the lock of ADR 0018 on or off strictly on `peer`'s owning server (fail-closed if unknown).
+pub fn set_require_approval_for_peer(
+    core: &Core,
+    peer: &Peer,
+    setting: ApprovalSetting,
+) -> CoreResult<RemoteStatus> {
+    let server = match peer {
+        Peer::Device { server_id, .. } => core
+            .servers()
+            .get_str(server_id)
+            .ok_or_else(|| CoreError::from(access::UNPAIRED))?,
+        _ => core.servers().primary(),
+    };
+    set_require_approval_on(core, &server, setting)
 }
 
 pub fn change_device(core: &Core, change: DeviceChange) -> CoreResult<RemotePairing> {
