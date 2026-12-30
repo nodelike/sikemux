@@ -340,7 +340,10 @@ pub(super) fn chat_above() -> ChatAbove {
         inbox_failed: |core, agent_id, said, fault, kind| {
             core.inbox().failed(agent_id, said, fault, kind)
         },
-        letter_returned: |core, agent_id, text| core.harness().mailbox.returned(agent_id, text),
+        letter_returned: |core, agent_id, text| {
+            let seq = core.chats().get(agent_id).map(|chat| chat.turn_seq());
+            core.harness().mailbox.returned(agent_id, text, seq);
+        },
         stopped_by_agent: |core, agent_id| core.inbox().stopped_by(agent_id).is_some(),
         tool_updated,
         new_token: tools::new_token,

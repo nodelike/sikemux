@@ -3931,3 +3931,448 @@ async fn editing_guard_and_refused_chat_delivery_back_off_without_busy_spin() {
     wake_task.abort();
     driver.abort();
 }
+
+/// Reproduces Kishore's repeat report (Task #4482): while a steering-capable chat is mid-turn,
+/// a transient `Delivery::Busy` or `Delivery::TurnEnded` race must never poison `unsteered` for
+/// the turn. Once the chat accepts steers, the waiting worker report (`[@Bachira] Finished its
+/// turn...`) steers mid-turn and clears `↑ N queued`, and subsequent triggers, same-person
+/// `agent_send` messages, and ask answers steer immediately into the active turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn running_turn_steers_worker_report_agent_message_and_trigger_after_transient_busy() {
+    use sikemux_chat::server::chat::{ChatCommand, Origin as ChatOrigin};
+    use sikemux_chat::server::chat_state::ChatParts;
+    use sikemux_wire::protocol::{ChatLaunch, ChatStart, PermissionMode};
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    use crate::server::names::{Starting, Worker};
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+
+    const MODE_BUSY: u8 = 0;
+    const MODE_TURN_ENDED: u8 = 1;
+    const MODE_STEER: u8 = 2;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let project = add_project(&core, AddProjectParams::at(repo.clone()))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+    let open =
+        |ids: &[&str]| -> HashSet<String> { ids.iter().map(|id| (*id).to_owned()).collect() };
+
+    for (id, lead) in [("chief", None), ("bachira", Some("chief"))] {
+        let mut draft = json!({
+            "id": id,
+            "provider": "antigravity",
+            "project": project.id,
+            "cwd": project.path,
+            "title": id,
+            "permissionMode": "auto",
+            "asleep": false,
+        });
+        if let Some(lead) = lead {
+            draft
+                .as_object_mut()
+                .unwrap()
+                .insert("lead".into(), lead.into());
+        }
+        core.workspaces()
+            .put_agent_draft(draft.as_object().cloned().unwrap())
+            .unwrap();
+    }
+    core.names().give(
+        Starting {
+            agent_id: "chief",
+            project: folder.clone(),
+            provider: Some("antigravity"),
+            resume_id: None,
+        },
+        open(&["chief"]),
+    );
+    core.names()
+        .hire(
+            Worker {
+                agent_id: "bachira",
+                lead: "chief",
+                project: None,
+                provider: "antigravity",
+                session: Some("ses-bachira"),
+                reports: true,
+                task: None,
+            },
+            open(&["chief", "bachira"]),
+        )
+        .unwrap();
+    core.names().settle(open(&["chief", "bachira"]));
+
+    let launch = ChatLaunch {
+        agent_id: "chief".into(),
+        provider: "antigravity".into(),
+        cwd: repo,
+        program: "/bin/false".into(),
+        args: Vec::new(),
+        env: Default::default(),
+        mcp_servers: Vec::new(),
+        resume_id: None,
+        permission_mode: PermissionMode::Auto,
+        model: None,
+        model_provider: None,
+        effort: None,
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    let mut running = core
+        .chats()
+        .insert(&core, launch, ChatOrigin::default(), None)
+        .unwrap();
+    running.chat.mark_ready(ChatStart {
+        session_id: "ses-chief-steer".into(),
+        capabilities: json!({ "steering": true }),
+        setup: json!({}),
+    });
+    let chat = running.chat.clone();
+    assert!(!chat.start_prompted());
+    assert!(chat.turn_running());
+
+    let mode = Arc::new(AtomicU8::new(MODE_BUSY));
+    let steered = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let mode_driver = mode.clone();
+    let steered_driver = steered.clone();
+    let driver = tokio::spawn(async move {
+        while let Some(cmd) = running.queue.recv().await {
+            if let ChatCommand::Letter { text, reply, .. } = cmd {
+                match mode_driver.load(Ordering::Acquire) {
+                    MODE_BUSY => {
+                        let _ = reply.send(Delivery::Busy);
+                    }
+                    MODE_TURN_ENDED => {
+                        let _ = reply.send(Delivery::TurnEnded);
+                    }
+                    _ => {
+                        steered_driver.lock().unwrap().push(text);
+                        let _ = reply.send(Delivery::Steered);
+                    }
+                }
+            }
+        }
+    });
+
+    let wake_task =
+        crate::server::part::on_wake(&core, |core| &core.harness().mailbox.wake, delivery::settle);
+    let mailbox = &core.harness().mailbox;
+
+    // 1. Worker completion report arrives during transient `Delivery::Busy`: must queue briefly
+    //    with retry backoff and NEVER poison `unsteered` for the running turn.
+    report(
+        &core,
+        "bachira".to_owned(),
+        "chief".to_owned(),
+        "Finished its turn. Its final answer:\n\nPR #3771 checks verified.".to_owned(),
+    )
+    .await;
+    assert_eq!(waiting_texts(&core, "chief").len(), 1);
+    assert!(
+        !mailbox.state.locked().unsteered.contains_key("chief"),
+        "Delivery::Busy must never poison unsteered for the running turn"
+    );
+
+    // 2. A `Delivery::TurnEnded` startup race while `turn_running()` also backs off without
+    //    poisoning `unsteered`.
+    mode.store(MODE_TURN_ENDED, Ordering::Release);
+    chat.begin_turn();
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(waiting_texts(&core, "chief").len(), 1);
+    assert!(
+        !mailbox.state.locked().unsteered.contains_key("chief"),
+        "Delivery::TurnEnded while turn_running() must not poison unsteered"
+    );
+
+    // 3. Once the turn accepts steers, `Activity::Started` (`begin_turn`) clears retry backoff
+    //    and `Pending::Turn` steers @Bachira's report mid-turn, emptying `↑ N queued`.
+    mode.store(MODE_STEER, Ordering::Release);
+    chat.begin_turn();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if !steered.lock().unwrap().is_empty() && waiting_texts(&core, "chief").is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("waiting worker report must steer mid-turn once chat accepts steers");
+    assert!(
+        steered.lock().unwrap()[0].contains("Finished its turn. Its final answer:"),
+        "expected @Bachira completion report to steer mid-turn"
+    );
+    assert!(waiting_texts(&core, "chief").is_empty());
+
+    // 4. Subsequent CI trigger, same-person agent_send message, and ask answer arriving during
+    //    the same running turn all steer immediately instead of queuing in `↑ N queued`.
+    let ci = from_trigger_delivery(
+        &core,
+        "chief".to_owned(),
+        "marketingiq-web PR #3771 CI (CIQ-165)".to_owned(),
+        "Sent by trigger 4482. It will not fire again.".to_owned(),
+        None,
+        true,
+    )
+    .await
+    .expect("trigger steered into running turn");
+    assert_eq!(ci["delivery"], json!("steered"));
+
+    let peer_msg = send(
+        &core,
+        &HarnessRequest {
+            id: "req-mid-turn".into(),
+            project: folder,
+            agent_id: Some("bachira".into()),
+            method: "agent.send".into(),
+            params: json!({
+                "to": "chief",
+                "text": "Follow-up status from Bachira"
+            }),
+        },
+    )
+    .await
+    .expect("same-person agent message steered into running turn");
+    assert_eq!(peer_msg["delivery"], json!("steered"));
+
+    let ask_reply = answer(
+        &core,
+        "chief".to_owned(),
+        vec![(
+            super::format::Answered {
+                question: "Deploy to staging?".into(),
+                asker: "Chief".into(),
+                asker_id: "chief".into(),
+                cli: "antigravity".into(),
+            },
+            "Ship it".into(),
+            "The person answered your question.".into(),
+            Vec::new(),
+        )],
+    )
+    .await
+    .expect("ask answer steered into running turn");
+    assert_eq!(ask_reply["delivery"], json!("steered"));
+
+    assert!(
+        waiting_texts(&core, "chief").is_empty(),
+        "zero items should remain in ↑ N queued after mid-turn steering"
+    );
+    assert_eq!(steered.lock().unwrap().len(), 4);
+
+    wake_task.abort();
+    driver.abort();
+}
+
+/// Verifies preserved safety invariants alongside the mid-turn steering fix:
+/// 1. Genuine `Delivery::Refused` while `turn_running()` marks `unsteered` for that `turn_seq`
+///    (zero busy-spin during Turn 1), and clears automatically when Turn 2 starts back-to-back.
+/// 2. Decision #1083: a background trigger deferred by `person_wrote()` (`after_turn = true`)
+///    never steers into the person's turn, and clears `after_turn` when that turn ends so it
+///    does not stay stuck queued across a later turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn unsteered_refusal_is_turn_scoped_and_after_turn_clears_when_turn_ends() {
+    use sikemux_chat::server::chat::{ChatCommand, Origin as ChatOrigin};
+    use sikemux_chat::server::chat_state::ChatParts;
+    use sikemux_wire::protocol::{ChatLaunch, ChatStart, PermissionMode};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use crate::server::names::Starting;
+    use crate::server::workspace::{add_project, AddProjectParams, AddProjectParamsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let core = Core::new(Default::default(), Some(dir.path())).unwrap();
+    let project = add_project(&core, AddProjectParams::at(repo.clone()))
+        .await
+        .unwrap();
+    let folder = project.path.to_string_lossy().into_owned();
+    let open =
+        |ids: &[&str]| -> HashSet<String> { ids.iter().map(|id| (*id).to_owned()).collect() };
+    core.names().give(
+        Starting {
+            agent_id: "chief",
+            project: folder,
+            provider: Some("antigravity"),
+            resume_id: None,
+        },
+        open(&["chief"]),
+    );
+    core.names().settle(open(&["chief"]));
+
+    let launch = ChatLaunch {
+        agent_id: "chief".into(),
+        provider: "antigravity".into(),
+        cwd: repo,
+        program: "/bin/false".into(),
+        args: Vec::new(),
+        env: Default::default(),
+        mcp_servers: Vec::new(),
+        resume_id: None,
+        permission_mode: PermissionMode::Auto,
+        model: None,
+        model_provider: None,
+        effort: None,
+        account: None,
+        fallbacks: Vec::new(),
+    };
+    let mut running = core
+        .chats()
+        .insert(&core, launch, ChatOrigin::default(), None)
+        .unwrap();
+    running.chat.mark_ready(ChatStart {
+        session_id: "ses-chief-turn-scoped".into(),
+        capabilities: json!({ "steering": true }),
+        setup: json!({}),
+    });
+    let chat = running.chat.clone();
+
+    let allow_steer = Arc::new(AtomicBool::new(false));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let steered = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let allow_driver = allow_steer.clone();
+    let attempts_driver = attempts.clone();
+    let steered_driver = steered.clone();
+    let driver = tokio::spawn(async move {
+        while let Some(cmd) = running.queue.recv().await {
+            if let ChatCommand::Letter { text, reply, .. } = cmd {
+                attempts_driver.fetch_add(1, Ordering::AcqRel);
+                if allow_driver.load(Ordering::Acquire) {
+                    steered_driver.lock().unwrap().push(text);
+                    let _ = reply.send(Delivery::Steered);
+                } else {
+                    let _ = reply.send(Delivery::Refused);
+                }
+            }
+        }
+    });
+
+    let mailbox = &core.harness().mailbox;
+
+    // 1. Genuine `Delivery::Refused` during Turn 1 marks `unsteered` for Turn 1's `turn_seq`,
+    //    preventing busy-spinning while Turn 1 runs.
+    assert!(!chat.start_prompted());
+    let seq1 = chat.turn_seq();
+    let first = from_trigger_delivery(
+        &core,
+        "chief".to_owned(),
+        "Trigger during non-steering turn".to_owned(),
+        "Sent by trigger 1. It will not fire again.".to_owned(),
+        None,
+        true,
+    )
+    .await
+    .expect("trigger queued after Delivery::Refused");
+    assert_eq!(first["delivery"], json!("waiting"));
+    assert_eq!(
+        mailbox.state.locked().unsteered.get("chief").copied(),
+        Some(seq1)
+    );
+    assert_eq!(attempts.load(Ordering::Acquire), 1);
+
+    delivery::settle(&core);
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(
+        attempts.load(Ordering::Acquire),
+        1,
+        "Turn 1 refusal must not re-offer or busy-spin during the same turn"
+    );
+
+    // 2. Starting Turn 2 back-to-back (even if an older `unsteered` entry for `seq1` is still
+    //    present) must NOT block Turn 2 (`seq2 != seq1`).
+    allow_steer.store(true, Ordering::Release);
+    chat.finish_turn(json!({}));
+    assert!(!chat.start_prompted());
+    let seq2 = chat.turn_seq();
+    assert_ne!(seq1, seq2);
+    mailbox
+        .state
+        .locked()
+        .unsteered
+        .insert("chief".into(), seq1);
+
+    delivery::settle(&core);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if !steered.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Turn 2 must steer even if Turn 1 was marked unsteered");
+    assert!(waiting_texts(&core, "chief").is_empty());
+
+    // 3. Decision #1083: a background trigger deferred by `person_wrote()` must NOT steer into
+    //    the person's running turn, and must clear `after_turn` when that turn ends so it steers
+    //    normally in the next turn instead of staying stuck in `↑ 1 queued`.
+    chat.finish_turn(json!({}));
+    steered.lock().unwrap().clear();
+    let count_before = attempts.load(Ordering::Acquire);
+
+    mailbox.wait(
+        "chief",
+        Queued {
+            text: "Deferred background trigger".into(),
+            origin: Some(Origin {
+                from: Sender::Trigger.id().to_owned(),
+                kind: MessageKind::Message,
+                awaited: false,
+                prompt_wake: false,
+                calm: None,
+                group: None,
+            }),
+            mark: None,
+            paths: Vec::new(),
+            coalesce: None,
+            delayed_since: None,
+            coalesced: 0,
+            after_turn: false,
+        },
+    );
+    delivery::person_wrote(&core, "chief");
+    assert!(!chat.start_prompted());
+    delivery::settle(&core);
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(
+        attempts.load(Ordering::Acquire),
+        count_before,
+        "after_turn trigger must not steer into the person's running turn"
+    );
+    assert_eq!(waiting_texts(&core, "chief").len(), 1);
+
+    // Person's turn ends (`finish_turn` -> `Activity::Finished` -> `came_to_rest` -> `turn_ended`):
+    // `after_turn` clears so a subsequent trigger turn does not leave it stuck in `↑ 1 queued`.
+    chat.finish_turn(json!({}));
+    assert!(
+        mailbox.has_urgent_waiting("chief"),
+        "turn_ended must clear sticky after_turn on waiting items"
+    );
+
+    assert!(!chat.start_prompted());
+    delivery::settle(&core);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if !steered.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("previously deferred trigger must steer into the subsequent turn");
+    assert_eq!(
+        steered.lock().unwrap().as_slice(),
+        &["Deferred background trigger"]
+    );
+    assert!(waiting_texts(&core, "chief").is_empty());
+
+    driver.abort();
+}

@@ -3494,7 +3494,7 @@ async fn steers_during_compaction_wait_render_immediately_and_preserve_order() {
         .await
         .expect("second letter replied while compacting")
         .expect("letter2 oneshot ok");
-    assert_eq!(delivered2, Delivery::Refused);
+    assert_eq!(delivered2, Delivery::Steered);
     let queued = chat.feed.take_queued(None);
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].text, "queued behind compaction");
@@ -3505,8 +3505,8 @@ async fn steers_during_compaction_wait_render_immediately_and_preserve_order() {
         "backend.prompt() must still wait for compaction to finish"
     );
 
-    // 5. Compaction finishes: backend receives trigger + steer1 + steer2 in exact send order,
-    //    and the transcript keeps the 3 rows with zero duplicates.
+    // 5. Compaction finishes: backend receives trigger + steer1 + steer2 + letter2 in exact send
+    //    order, and the transcript keeps all 4 rows with zero duplicates.
     compact_release.notify_one();
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         loop {
@@ -3521,7 +3521,10 @@ async fn steers_during_compaction_wait_render_immediately_and_preserve_order() {
 
     let sent = dispatched.lock().unwrap().clone();
     assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].text, format!("{trigger_text}\n\n{msg1}\n\n{msg2}"));
+    assert_eq!(
+        sent[0].text,
+        format!("{trigger_text}\n\n{msg1}\n\n{msg2}\n\nanother trigger")
+    );
     assert_eq!(
         sent[0].paths,
         vec![
@@ -3531,8 +3534,8 @@ async fn steers_during_compaction_wait_render_immediately_and_preserve_order() {
     );
     assert_eq!(
         all_prompts(&chat),
-        vec![trigger_text, msg1, msg2],
-        "steered messages must appear once in exact send order with zero duplicates"
+        vec![trigger_text, msg1, msg2, "another trigger"],
+        "steered messages and letters must appear once in exact send order with zero duplicates"
     );
 
     handle.abort();
@@ -3599,6 +3602,21 @@ async fn edit_waiting_on_compaction_holds_message_waiting_and_releases_cleanly()
     .await
     .expect("Running::edit must hold message_waiting while waiting on compaction");
     assert!(!chat.prompted());
+
+    // A letter arriving while Running::edit waits on compaction receives Delivery::Busy (never
+    // permanent Delivery::Refused).
+    let (busy_tx, busy_rx) = tokio::sync::oneshot::channel();
+    let _ = chat.send(ChatCommand::Letter {
+        text: "letter during edit wait".to_owned(),
+        paths: Vec::new(),
+        person: false,
+        reply: busy_tx,
+    });
+    let busy_res = tokio::time::timeout(std::time::Duration::from_secs(2), busy_rx)
+        .await
+        .expect("letter replied while edit waited on compaction")
+        .expect("busy letter oneshot ok");
+    assert_eq!(busy_res, Delivery::Busy);
 
     // Cancelling compaction aborts the edit and drops the RAII guard cleanly.
     let _ = chat.send(ChatCommand::Cancel);
@@ -3774,6 +3792,23 @@ async fn steered_slash_command_and_multiple_steers_behind_command_preserve_fifo_
             Steered::Injected
         );
     }
+
+    // A letter arriving after a steered slash command armed `after_turn` must receive
+    // Delivery::Busy rather than merging ahead of `/clear` or permanently poisoning steering.
+    let (behind_cmd_tx, behind_cmd_rx) = tokio::sync::oneshot::channel();
+    let _ = chat.send(ChatCommand::Letter {
+        text: "letter behind slash command".to_owned(),
+        paths: Vec::new(),
+        person: false,
+        reply: behind_cmd_tx,
+    });
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), behind_cmd_rx)
+            .await
+            .expect("letter behind slash command replied")
+            .unwrap(),
+        Delivery::Busy
+    );
 
     compact_release.notify_one();
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -4067,8 +4102,8 @@ async fn mid_turn_clamp_cancels_blocks_steer_and_rebinds_fail_closed_on_backend_
         let letter_res = letter_rx.await.expect("letter reply");
         assert_eq!(
             letter_res,
-            Delivery::Refused,
-            "letter must be refused while pending_permission_mode is active"
+            Delivery::Busy,
+            "letter must defer as Busy while pending_permission_mode is active"
         );
         // Now let turn 1 finish cancelling so session applies the pending clamp fail-closed.
         CLAMP_FINISH_CANCEL.notify_one();

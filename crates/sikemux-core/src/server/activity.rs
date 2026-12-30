@@ -69,6 +69,7 @@ impl ActivityCore for Core {
                 self.boards().wake.now();
                 let open = self.person_calls().open_questions();
                 self.harness().questions.turn_started(agent_id, &open);
+                self.harness().mailbox.turn_started(agent_id);
                 self.notify().send(Signal::TurnStarted {
                     agent_id: agent_id.to_owned(),
                 });
@@ -173,6 +174,7 @@ impl ActivityCore for Core {
     fn came_to_rest(&self, agent_id: &str) {
         self.seen().turn_ended(agent_id);
         self.line().turn_ended(self, agent_id);
+        self.harness().mailbox.turn_ended(agent_id);
         super::swarm_safety::recheck(self);
         if let Some(place) = super::activity_log::place(self, agent_id) {
             self.activity_log().turn_ended(agent_id, place);

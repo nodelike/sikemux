@@ -312,6 +312,9 @@ pub enum Delivery {
     Steered,
     /// The turn ended as it was steered; sending it again starts a new one.
     TurnEnded,
+    /// The chat is temporarily busy (compaction, edit, network retry wait, or permission
+    /// clamp) and should be retried rather than marked unsteerable for the turn.
+    Busy,
     /// The agent cannot take it mid-turn.
     Refused,
 }
@@ -380,6 +383,9 @@ pub struct EditingGuard(Arc<Chat>);
 impl Drop for EditingGuard {
     fn drop(&mut self) {
         self.0.editing.store(false, Ordering::Release);
+        if let Some(core) = self.0.core.upgrade() {
+            core.changed(What::Agents);
+        }
     }
 }
 
@@ -397,6 +403,9 @@ pub struct Chat {
     permissions: Mutex<HashMap<String, PendingPermission>>,
     readiness: watch::Sender<Readiness>,
     turn: Mutex<TurnProgress>,
+    /// Monotonic counter incremented each time a new turn starts so mid-turn steer
+    /// refusals only apply to the turn that refused them.
+    turn_seq: AtomicU64,
     /// Wakes whatever waits for the running turn to end.
     turn_over: tokio::sync::Notify,
     /// The chat's loop waits for its next command, so it can let go of its
@@ -498,6 +507,7 @@ impl Chat {
             permissions: Mutex::new(HashMap::new()),
             readiness: watch::channel(Readiness::Starting).0,
             turn: Mutex::new(TurnProgress::saved(saved)),
+            turn_seq: AtomicU64::new(0),
             turn_over: tokio::sync::Notify::new(),
             at_rest: AtomicBool::new(false),
             releasing: AtomicBool::new(false),
@@ -1228,6 +1238,7 @@ impl Chat {
             let starts = matches!(state.turn, Turn::Idle | Turn::Held);
             if starts {
                 state.turn = Turn::Unprompted;
+                self.turn_seq.fetch_add(1, Ordering::AcqRel);
             }
             starts
         };
@@ -1379,7 +1390,14 @@ impl Chat {
         let mut state = self.turn.locked();
         let was = state.turn == Turn::Prompted;
         state.turn = Turn::Prompted;
+        if !was {
+            self.turn_seq.fetch_add(1, Ordering::AcqRel);
+        }
         was
+    }
+
+    pub fn turn_seq(&self) -> u64 {
+        self.turn_seq.load(Ordering::Acquire)
     }
 
     pub fn unprompted(&self) -> bool {

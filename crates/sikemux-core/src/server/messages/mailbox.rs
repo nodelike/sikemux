@@ -242,9 +242,9 @@ pub(super) struct State {
     pub(super) reported: HashMap<String, (String, u64)>,
     /// The agents whose chats show messages waiting for them.
     pub(super) shown: HashSet<String>,
-    /// The agents whose turn at work would not take what waits for them, so it is not
-    /// offered to that turn again.
-    pub(super) unsteered: HashSet<String>,
+    /// The agents whose running turn (`turn_seq`) genuinely refused mid-turn steering or
+    /// returned a letter unread, so it is not offered to that turn again.
+    pub(super) unsteered: HashMap<String, u64>,
     /// What each agent's turn at work was handed and is not yet known to have read, a batch
     /// for each message it went as.
     pub(super) offered: HashMap<String, Vec<Vec<Queued>>>,
@@ -949,9 +949,11 @@ impl Mailbox {
     /// A message the agent was handed but dropped unread waits for its next
     /// turn, ahead of the rest, as what it was when it is known. The turn that dropped it is
     /// not offered it again.
-    pub(crate) fn returned(&self, agent_id: &str, text: String) {
+    pub(crate) fn returned(&self, agent_id: &str, text: String, turn_seq: Option<u64>) {
         self.change(|state| {
-            state.unsteered.insert(agent_id.to_owned());
+            if let Some(seq) = turn_seq {
+                state.unsteered.insert(agent_id.to_owned(), seq);
+            }
             let unread = state.take_offered(agent_id, &text).unwrap_or_else(|| {
                 vec![Queued {
                     text,
@@ -966,6 +968,37 @@ impl Mailbox {
             });
             put_back(state, agent_id, unread);
         });
+    }
+
+    /// A turn actually began in the backend: drop any pre-turn transient retry backoff and wake
+    /// the mailbox so urgent waiting messages steer right away.
+    pub(crate) fn turn_started(&self, agent_id: &str) {
+        let wake = {
+            let mut state = self.state.locked();
+            let cleared = state.refused_until.remove(agent_id).is_some();
+            let has_urgent = state
+                .waiting
+                .get(agent_id)
+                .is_some_and(|waiting| waiting.iter().any(Queued::is_urgent));
+            cleared || has_urgent
+        };
+        if wake {
+            self.wake.now();
+        }
+    }
+
+    /// The agent's turn finished: clear turn-scoped deferral and backoff state so items held
+    /// behind a person prompt do not stay stuck across later turns.
+    pub(crate) fn turn_ended(&self, agent_id: &str) {
+        let mut state = self.state.locked();
+        state.unsteered.remove(agent_id);
+        state.prompt_until.remove(agent_id);
+        state.refused_until.remove(agent_id);
+        if let Some(waiting) = state.waiting.get_mut(agent_id) {
+            for queued in waiting.iter_mut() {
+                queued.after_turn = false;
+            }
+        }
     }
 
     /// The task an agent in a terminal starts on waits for its CLI to take a prompt.

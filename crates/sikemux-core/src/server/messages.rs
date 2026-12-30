@@ -90,6 +90,8 @@ pub(super) const MESSAGING_TOOLS: [&str; 4] =
 /// How long an agent rests after a turn before a message starts another, so a
 /// message the person queued in the app goes first.
 pub(super) const SETTLE_MS: u64 = 1500;
+/// Short backoff before retrying a mid-turn steer after a transient busy or turn-boundary race.
+pub(super) const MID_TURN_RETRY_MS: u64 = 500;
 /// How long an agent rests after a turn before messages nobody waits on, such as a trigger's or a
 /// teammate's report, start another, so those that come close together are read in one turn.
 pub(super) const AUTO_SETTLE_MS: u64 = 30_000;
@@ -159,7 +161,7 @@ pub(crate) async fn hand_task(
             log(core, agent_id, [&queued], outcome);
             Ok(())
         }
-        Ok(Delivery::TurnEnded | Delivery::Refused) => {
+        Ok(Delivery::TurnEnded | Delivery::Busy | Delivery::Refused) => {
             log(core, agent_id, [&queued], MessageOutcome::Waiting);
             mailbox.put_back(agent_id, vec![queued]);
             Ok(())

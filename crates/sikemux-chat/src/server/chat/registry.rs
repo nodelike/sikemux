@@ -834,6 +834,7 @@ impl Chats {
                 permissions: Mutex::new(HashMap::new()),
                 readiness: watch::channel(Readiness::Starting).0,
                 turn: Mutex::new(flags),
+                turn_seq: AtomicU64::new(0),
                 turn_over: tokio::sync::Notify::new(),
                 at_rest: AtomicBool::new(false),
                 releasing: AtomicBool::new(false),

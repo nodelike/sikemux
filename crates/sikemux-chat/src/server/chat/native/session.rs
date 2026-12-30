@@ -1558,8 +1558,35 @@ impl<B: Backend> Running<'_, B> {
                             ));
                         }
                     }
-                    Some(ChatCommand::Letter { reply, .. }) => {
-                        let _ = reply.send(Delivery::Refused);
+                    Some(ChatCommand::Letter {
+                        text,
+                        paths,
+                        person,
+                        reply,
+                    }) => {
+                        let can_merge = self.chat.prompted()
+                            && self.pending_permission_mode.is_none()
+                            && self.chat.can_steer()
+                            && !self.chat.has_after_turn()
+                            && !crate::server::chat::prompt::is_command(&text);
+                        if let Some(pending) = replay.as_deref_mut().filter(|pending| {
+                            can_merge && !crate::server::chat::prompt::is_command(&pending.text)
+                        }) {
+                            let whose = Whose::of(person);
+                            let non_empty = !text.trim().is_empty() || !paths.is_empty();
+                            if non_empty {
+                                self.chat.record_prompt(None, &text, &paths, &[], whose);
+                                merge_steer_into_replay(pending, text, paths, Vec::new(), whose);
+                            }
+                            let _ = reply.send(Delivery::Steered);
+                        } else if self.chat.prompted()
+                            && self.pending_permission_mode.is_none()
+                            && !self.chat.can_steer()
+                        {
+                            let _ = reply.send(Delivery::Refused);
+                        } else {
+                            let _ = reply.send(Delivery::Busy);
+                        }
                     }
                     Some(
                         ChatCommand::Compact
@@ -2510,7 +2537,7 @@ impl<B: Backend> Running<'_, B> {
         reply: tokio::sync::oneshot::Sender<Delivery>,
     ) {
         if self.state.network_retry_wait.is_some() || self.pending_permission_mode.is_some() {
-            let _ = reply.send(Delivery::Refused);
+            let _ = reply.send(Delivery::Busy);
             return;
         }
         let prompt = Prompt {
