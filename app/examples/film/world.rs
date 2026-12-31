@@ -1373,6 +1373,23 @@ pub(super) fn core_command(program: &Path, bin: &Path) -> sikemux_process::comma
     // Set by a Sikemux agent's own shell, they point past the world's .zshrc.
     command.env_remove("ZDOTDIR");
     command.env_remove(sikemux_process::vars::USER_ZDOTDIR);
+    // Strip host XDG roots so throwaway cores never read personal config or local-models.d.
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("XDG_") {
+            command.env_remove(&name);
+        }
+    }
+    for name in [
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CONFIG_DIRS",
+        "XDG_DATA_DIRS",
+    ] {
+        command.env_remove(name);
+    }
+    command.env(sikemux_process::vars::DISABLE_LOCAL_MODEL_DISCOVERY, "1");
     // The GitHub connector signs in with them, and the pictures would show the person's account.
     for token in ["GH_TOKEN", "GITHUB_TOKEN"] {
         command.env_remove(token);
@@ -1424,5 +1441,37 @@ mod tests {
             String::from_utf8_lossy(&found.stdout).trim(),
             bin.join("open").display().to_string()
         );
+    }
+
+    #[test]
+    fn a_world_core_strips_xdg_roots_and_disables_local_model_discovery() {
+        let bin = std::env::temp_dir().join(format!("film-env-{}", std::process::id()));
+        std::fs::create_dir_all(&bin).expect("bin");
+        let command = core_command(Path::new("/bin/sh"), &bin);
+        let envs: Vec<(String, Option<String>)> = command
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        std::fs::remove_dir_all(&bin).ok();
+
+        assert!(envs.iter().any(|(k, v)| {
+            k == sikemux_process::vars::DISABLE_LOCAL_MODEL_DISCOVERY && v.as_deref() == Some("1")
+        }));
+        for key in [
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_STATE_HOME",
+        ] {
+            assert!(
+                envs.iter().any(|(k, v)| k == key && v.is_none()),
+                "expected {key} to be removed from throwaway core env"
+            );
+        }
     }
 }

@@ -407,6 +407,16 @@ impl Workspaces {
     /// The workspace kept in `data_dir`, taking over what the earlier app last saved, `app`,
     /// the first time.
     pub fn new(data_dir: Option<&Path>, app: Option<Value>) -> Self {
+        Self::with_local_model_discovery(data_dir, app, true)
+    }
+
+    /// Same as [`Self::new`], with explicit control over whether local inference runner
+    /// discovery (`local-models.d` manifests and loopback port probing) is enabled.
+    pub fn with_local_model_discovery(
+        data_dir: Option<&Path>,
+        app: Option<Value>,
+        discover_local_models: bool,
+    ) -> Self {
         let file = kept::Kept::new(data_dir, "workspace.json");
         let read: Value = file.load();
         let mut saved = if read.is_null() {
@@ -457,7 +467,9 @@ impl Workspaces {
             file,
             providers: data_dir.map(Providers::new),
             model_checks: Checks::new(data_dir),
-            local_models: super::local_models::LocalModelWatcher::new(),
+            local_models: super::local_models::LocalModelWatcher::with_enabled(
+                discover_local_models,
+            ),
             reaches: Reaches::with_data_dir(data_dir),
             moves: tokio::sync::RwLock::default(),
             data_dir: data_dir.map(Path::to_path_buf),
@@ -652,11 +664,16 @@ pub fn settle(core: &Arc<Core>) {
 
 impl super::part::Part for Workspaces {
     fn start(&self, core: &Arc<Core>) -> Vec<tokio::task::JoinHandle<()>> {
-        vec![
+        let mut tasks = vec![
             super::part::on_wake(core, |core| &core.workspaces().wake, settle),
             tokio::spawn(recents(core.clone())),
-            tokio::spawn(super::local_models::LocalModelWatcher::run(core.clone())),
-        ]
+        ];
+        if self.local_models.is_enabled() {
+            tasks.push(tokio::spawn(super::local_models::LocalModelWatcher::run(
+                core.clone(),
+            )));
+        }
+        tasks
     }
 
     fn flush(&self) {

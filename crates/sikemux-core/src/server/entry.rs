@@ -289,14 +289,7 @@ pub fn main(
         ..production
     };
     #[cfg(debug_assertions)]
-    let production = ServerConfig {
-        remote_direct_only: production.remote_direct_only || throwaway,
-        secret_store: production.secret_store && !throwaway,
-        notch: production.notch && !throwaway,
-        #[cfg(unix)]
-        ends_with: throwaway.then(std::os::unix::process::parent_id),
-        ..production
-    };
+    let production = apply_throwaway(production, throwaway);
     let exit = exit_code(super::run(ServerConfig {
         handover_settle: args.handover_settle.unwrap_or(production.handover_settle),
         update_patience: args.update_patience.unwrap_or(production.update_patience),
@@ -370,6 +363,19 @@ fn with_system_path(path: &str) -> Option<String> {
     (parts.len() != before).then(|| parts.join(":"))
 }
 
+#[cfg(debug_assertions)]
+fn apply_throwaway(production: ServerConfig, throwaway: bool) -> ServerConfig {
+    ServerConfig {
+        remote_direct_only: production.remote_direct_only || throwaway,
+        secret_store: production.secret_store && !throwaway,
+        notch: production.notch && !throwaway,
+        discover_local_models: production.discover_local_models && !throwaway,
+        #[cfg(unix)]
+        ends_with: throwaway.then(std::os::unix::process::parent_id),
+        ..production
+    }
+}
+
 #[cfg(all(test, unix))]
 mod path_tests {
     use super::with_system_path;
@@ -399,5 +405,53 @@ fn exit_code(result: Result<(), ServerError>) -> i32 {
             eprintln!("sikemux core: {error}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod discovery_gate_tests {
+    use std::path::PathBuf;
+
+    use super::{parse_args, ServerConfig};
+    use crate::server::is_truthy_env;
+
+    #[test]
+    fn server_config_discovers_local_models_by_default() {
+        let config = ServerConfig::new(PathBuf::new());
+        assert!(config.discover_local_models);
+    }
+
+    #[test]
+    fn disable_local_model_discovery_env_parses_truthy_values() {
+        for truthy in ["1", "true", "TRUE", "True", "yes", "YES", "on", " 1 "] {
+            assert!(
+                is_truthy_env(Some(truthy)),
+                "expected `{truthy}` to disable local model discovery"
+            );
+        }
+        for falsy in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("false"),
+            Some("no"),
+            Some("off"),
+        ] {
+            assert!(
+                !is_truthy_env(falsy),
+                "expected `{falsy:?}` to keep local model discovery enabled"
+            );
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn throwaway_flag_disables_local_model_discovery() {
+        let args = parse_args(["--throwaway".to_owned()].into_iter()).expect("parse --throwaway");
+        assert!(args.throwaway);
+        let base = ServerConfig::new(PathBuf::new());
+        assert!(base.discover_local_models);
+        let gated = super::apply_throwaway(base, args.throwaway);
+        assert!(!gated.discover_local_models);
     }
 }

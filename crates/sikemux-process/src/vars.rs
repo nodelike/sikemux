@@ -60,6 +60,9 @@ pub const SHELL_INTEGRATION: &str = "SIKEMUX_SHELL_INTEGRATION";
 /// `path` in a sandbox's own environment: agent CLIs are looked up only on the PATH it was
 /// started with, never in the person's login shell or the folders installers use.
 pub const AGENT_SEARCH: &str = "SIKEMUX_AGENT_SEARCH";
+/// Set to a truthy value (`1`, `true`, `yes`, `on`) to disable local inference runner
+/// discovery (`local-models.d` manifests and loopback port probing).
+pub const DISABLE_LOCAL_MODEL_DISCOVERY: &str = "SIKEMUX_DISABLE_LOCAL_MODEL_DISCOVERY";
 
 /// The Claude home of the agent session that started this process. No agent, terminal or task
 /// Sikemux starts inherits it; an account's profile sets its own again.

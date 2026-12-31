@@ -51,6 +51,7 @@ struct WatcherState {
 }
 
 pub struct LocalModelWatcher {
+    enabled: bool,
     state: Arc<Mutex<WatcherState>>,
     wake: Arc<Notify>,
 }
@@ -63,15 +64,27 @@ impl Default for LocalModelWatcher {
 
 impl LocalModelWatcher {
     pub fn new() -> Self {
+        Self::with_enabled(true)
+    }
+
+    pub fn with_enabled(enabled: bool) -> Self {
         Self {
+            enabled,
             state: Arc::default(),
             wake: Arc::new(Notify::new()),
         }
     }
 
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
     /// Requests an asynchronous re-probe (e.g. after a local `ModelProxy` 502/503/connect error),
     /// rate-limited so bursts coalesce into a single loopback sweep.
     pub fn trigger_reprobe(&self, _reason: &str) {
+        if !self.enabled {
+            return;
+        }
         let mut state = self.state.locked();
         if state
             .last_reprobe_trigger
@@ -87,6 +100,9 @@ impl LocalModelWatcher {
     /// Wakes the background watcher when the cached snapshot is missing or older than `ACTIVE_TTL`,
     /// without blocking the caller.
     pub fn trigger_if_stale(&self) {
+        if !self.enabled {
+            return;
+        }
         let stale = self
             .state
             .locked()
@@ -117,6 +133,9 @@ impl LocalModelWatcher {
     /// loopback ports, and user-added custom local providers. Updates `Providers` and invalidates
     /// cached tool-call checks if any model fingerprint changed.
     pub async fn probe_now(&self, core: &Core) -> LocalDiscoverySnapshot {
+        if !self.enabled {
+            return LocalDiscoverySnapshot::default();
+        }
         let data_dir = core.data_dir().clone();
         let manifests =
             sikemux_base::runtime::spawn_blocking(move || load_manifests(data_dir.as_deref()))
@@ -257,6 +276,9 @@ impl LocalModelWatcher {
     /// `trigger_reprobe`, and adaptive background TTL (30s active / 120s idle).
     pub async fn run(core: Arc<Core>) {
         let watcher = &core.workspaces().local_models;
+        if !watcher.is_enabled() {
+            return;
+        }
         let dirs = manifest_dirs(core.data_dir().as_deref());
         let _ = watcher.probe_now(&core).await;
 
@@ -336,4 +358,22 @@ fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
         .skip(1)
         .find(|dir| dir.is_dir())
         .map(Path::to_path_buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disabled_watcher_skips_reprobe_triggers_and_stays_empty() {
+        let watcher = LocalModelWatcher::with_enabled(false);
+        assert!(!watcher.is_enabled());
+        watcher.trigger_if_stale();
+        watcher.trigger_reprobe("test");
+        assert!(watcher.state.locked().last_reprobe_trigger.is_none());
+        let snapshot = watcher.snapshot();
+        assert!(snapshot.runner_meta.is_empty());
+        assert!(snapshot.models.is_empty());
+        assert!(snapshot.probed_at.is_none());
+    }
 }

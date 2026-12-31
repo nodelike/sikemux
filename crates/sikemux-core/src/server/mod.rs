@@ -329,6 +329,9 @@ pub struct ServerConfig {
     pub update_patience: Duration,
     /// Shows the island over the notch once a window opens. Only the person's own core does.
     pub notch: bool,
+    /// Probes `local-models.d` manifests and well-known loopback ports for local runners.
+    /// Disabled for throwaway cores and when `SIKEMUX_DISABLE_LOCAL_MODEL_DISCOVERY` is truthy.
+    pub discover_local_models: bool,
     /// The process this core stops everything with once it is gone, so a run that starts a
     /// throwaway core and dies leaves nothing behind.
     pub ends_with: Option<u32>,
@@ -338,6 +341,21 @@ pub struct ServerConfig {
     pub shed_org_id: Option<String>,
     /// Optional HTTP health/readiness bind address (`/healthz`, `/readyz`) for Org Shed mode.
     pub shed_health_bind: Option<String>,
+}
+
+pub(crate) fn is_truthy_env(value: Option<&str>) -> bool {
+    matches!(
+        value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+pub(crate) fn local_model_discovery_disabled_in_env() -> bool {
+    is_truthy_env(
+        std::env::var(sikemux_process::vars::DISABLE_LOCAL_MODEL_DISCOVERY)
+            .ok()
+            .as_deref(),
+    )
 }
 
 impl ServerConfig {
@@ -357,6 +375,7 @@ impl ServerConfig {
             handover_settle: upgrade::HANDOVER_SETTLE,
             update_patience: upgrade::UPDATE_PATIENCE,
             notch: false,
+            discover_local_models: true,
             ends_with: None,
             host_mode: host_mode::HostMode::Personal,
             shed_org_id: None,
@@ -389,6 +408,7 @@ impl ServerConfig {
             handover_settle: upgrade::HANDOVER_SETTLE,
             update_patience: upgrade::UPDATE_PATIENCE,
             notch: true,
+            discover_local_models: !local_model_discovery_disabled_in_env(),
             ends_with: None,
             host_mode: host_mode::HostMode::Personal,
             shed_org_id: None,
@@ -573,7 +593,11 @@ impl ServerCore for Core {
                     build: config.build.clone(),
                 }) as sikemux_kernel::Parts,
                 Box::new(workspace_state::WorkspaceFields {
-                    workspaces: workspace::Workspaces::new(data_dir, from_app::app_state(data_dir)),
+                    workspaces: workspace::Workspaces::with_local_model_discovery(
+                        data_dir,
+                        from_app::app_state(data_dir),
+                        config.discover_local_models,
+                    ),
                     names,
                     clones: new_project::Clones::default(),
                     preferences: preferences::Prefs::new(data_dir, themes::on_omarchy()),
@@ -2487,5 +2511,113 @@ mod tests {
                 "mobile/wire.json call `{method}` must not be Needs::NoDevice"
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn discover_local_models_false_skips_loopback_and_manifest_probing() {
+        use super::{socket, Core, ServerConfig, ServerCore};
+        use sikemux_workspace::server::workspace_state::WorkspaceParts;
+        use std::net::Ipv4Addr;
+        use std::path::PathBuf;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = hits.clone();
+        let server = tokio::spawn(async move {
+            let body = r#"{"data":[{"id":"host-private-model","owned_by":"omlx"}]}"#;
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                server_hits.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nServer: omlx\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manifest_dir = dir.path().join("local-models.d");
+        std::fs::create_dir_all(&manifest_dir).expect("manifest dir");
+        std::fs::write(
+            manifest_dir.join("omlx-test.json"),
+            format!(
+                r#"{{"schemaVersion":1,"id":"omlx-test","label":"oMLX Test","endpoints":{{"openai":"http://127.0.0.1:{port}/v1"}}}}"#
+            ),
+        )
+        .expect("write manifest");
+
+        let disabled_core = Core::built(
+            ServerConfig {
+                data_dir: Some(dir.path().to_path_buf()),
+                discover_local_models: false,
+                ..ServerConfig::new(PathBuf::new())
+            },
+            socket::not_listening(),
+            0,
+        )
+        .expect("disabled core");
+        assert!(!disabled_core.workspaces().local_models.is_enabled());
+
+        let snapshot = disabled_core
+            .workspaces()
+            .local_models
+            .probe_now(&disabled_core)
+            .await;
+        assert!(snapshot.runner_meta.is_empty());
+        assert!(snapshot.models.is_empty());
+        assert!(snapshot.probed_at.is_none());
+
+        // Background watcher loop exits immediately when disabled.
+        sikemux_workspace::server::local_models::LocalModelWatcher::run(disabled_core.clone())
+            .await;
+
+        let listed = sikemux_workspace::server::model_providers::list(&disabled_core)
+            .await
+            .expect("list");
+        assert!(listed.iter().all(|p| p.id != "omlx-test"));
+        assert!(
+            sikemux_workspace::server::model_providers::on_hand(&disabled_core, dir.path())
+                .is_empty()
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "disabled local model discovery must never touch loopback ports"
+        );
+
+        // Positive control: with discover_local_models = true, the same manifest is probed.
+        let enabled_core = Core::built(
+            ServerConfig {
+                data_dir: Some(dir.path().to_path_buf()),
+                discover_local_models: true,
+                ..ServerConfig::new(PathBuf::new())
+            },
+            socket::not_listening(),
+            0,
+        )
+        .expect("enabled core");
+        let enabled_snapshot = enabled_core
+            .workspaces()
+            .local_models
+            .probe_now(&enabled_core)
+            .await;
+        assert!(enabled_snapshot.runner_meta.contains_key("omlx-test"));
+        assert!(hits.load(Ordering::SeqCst) > 0);
+        server.abort();
     }
 }
