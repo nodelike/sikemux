@@ -7,11 +7,12 @@ struct MultiServerCheck {
         try checkOrgJoinLinks()
         try checkAuthConfigDecoding()
         try checkOidcPkceAndSessionDecoder()
+        try checkTokenErrorClassification()
         print("ok")
     }
 
-    private static func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
-        if !condition() {
+    private static func expect(_ condition: @autoclosure () throws -> Bool, _ message: String) rethrows {
+        if !(try condition()) {
             fputs("FAIL: \(message)\n", stderr)
             exit(1)
         }
@@ -306,5 +307,117 @@ struct MultiServerCheck {
                 && session.user.imageUrl == "https://sikemux.fernhill.example/avatar.png",
             "decodes user including avatarUrl"
         )
+    }
+
+    private struct FakeClerkProblem: TokenStatusError {
+        let status: Int?
+        let message: String
+        var tokenErrorStatus: Int? { status }
+        var tokenErrorMessage: String { message }
+        var isTerminalTokenFailure: Bool { status == 401 || status == 404 }
+    }
+
+    private static func checkTokenErrorClassification() throws {
+        let offlineMsg = "Can't reach Sikemux. Check the phone is online."
+
+        let flatInvalidGrant = OidcSessionDecoder.parseError(
+            status: 400,
+            data: Data(#"{"error":"invalid_grant","error_description":"Refresh token revoked"}"#.utf8)
+        )
+        expect(flatInvalidGrant.code == "invalid_grant", "parses flat RFC 6749 error code")
+        expect(flatInvalidGrant.message == "Refresh token revoked", "parses flat RFC 6749 error_description")
+
+        let nestedInvalidGrant = OidcSessionDecoder.parseError(
+            status: 400,
+            data: Data(#"{"error":{"code":"invalid_grant","message":"Token expired"}}"#.utf8)
+        )
+        expect(nestedInvalidGrant.code == "invalid_grant", "parses nested ApiError code")
+        expect(nestedInvalidGrant.message == "Token expired", "parses nested ApiError message")
+
+        let offlineOidc = OidcAuthError.exchangeFailed(status: nil, code: nil, message: offlineMsg)
+        expect(!offlineOidc.isTerminalAuthFailure, "offline refresh error is not terminal")
+        try expect(
+            try TokenErrorMapper.classify(offlineOidc, offlineMessage: offlineMsg)
+                == .preserve(status: nil, message: offlineMsg),
+            "offline OIDC error preserves nil status instead of becoming 401"
+        )
+
+        let server503 = OidcAuthError.exchangeFailed(status: 503, code: nil, message: "Temporarily unavailable")
+        expect(!server503.isTerminalAuthFailure, "503 refresh error is not terminal")
+        try expect(
+            try TokenErrorMapper.classify(server503, offlineMessage: offlineMsg)
+                == .preserve(status: 503, message: "Temporarily unavailable"),
+            "503 OIDC error preserves 503 status"
+        )
+
+        let forbidden403 = OidcAuthError.exchangeFailed(status: 403, code: nil, message: "License expired")
+        expect(!forbidden403.isTerminalAuthFailure, "403 refresh error is not terminal")
+        try expect(
+            try TokenErrorMapper.classify(forbidden403, offlineMessage: offlineMsg)
+                == .preserve(status: 403, message: "License expired"),
+            "403 OIDC error preserves 403 status"
+        )
+
+        let revoked400 = OidcAuthError.exchangeFailed(
+            status: 400, code: "invalid_grant", message: "Refresh token revoked")
+        expect(revoked400.isTerminalAuthFailure, "400 invalid_grant is terminal")
+        try expect(
+            try TokenErrorMapper.classify(revoked400, offlineMessage: offlineMsg)
+                == .unauthorized(message: "Sign in again."),
+            "400 invalid_grant maps to unauthorized"
+        )
+
+        let revoked401 = OidcAuthError.exchangeFailed(status: 401, code: nil, message: "Unauthorized")
+        expect(revoked401.isTerminalAuthFailure, "401 refresh error is terminal")
+        try expect(
+            try TokenErrorMapper.classify(revoked401, offlineMessage: offlineMsg)
+                == .unauthorized(message: "Sign in again."),
+            "401 OIDC error maps to unauthorized"
+        )
+
+        try expect(
+            try TokenErrorMapper.classify(OidcAuthError.signedOut, offlineMessage: offlineMsg)
+                == .unauthorized(message: "Sign in again."),
+            "signedOut maps to unauthorized"
+        )
+
+        try expect(
+            try TokenErrorMapper.classify(OidcAuthError.invalidEndpoint, offlineMessage: offlineMsg)
+                == .preserve(status: nil, message: "This server returned an invalid OIDC address."),
+            "invalidEndpoint preserves nil status"
+        )
+
+        try expect(
+            try TokenErrorMapper.classify(URLError(.notConnectedToInternet), offlineMessage: offlineMsg)
+                == .preserve(status: nil, message: offlineMsg),
+            "URLError maps to offline preserve instead of 401"
+        )
+
+        try expect(
+            try TokenErrorMapper.classify(
+                FakeClerkProblem(status: nil, message: offlineMsg), offlineMessage: offlineMsg)
+                == .preserve(status: nil, message: offlineMsg),
+            "offline Clerk error preserves nil status"
+        )
+        try expect(
+            try TokenErrorMapper.classify(
+                FakeClerkProblem(status: 401, message: "expired"), offlineMessage: offlineMsg)
+                == .unauthorized(message: "Sign in again."),
+            "401 Clerk error maps to unauthorized"
+        )
+        try expect(
+            try TokenErrorMapper.classify(
+                FakeClerkProblem(status: 404, message: "missing"), offlineMessage: offlineMsg)
+                == .unauthorized(message: "Sign in again."),
+            "404 Clerk error maps to unauthorized"
+        )
+
+        var sawCancellation = false
+        do {
+            _ = try TokenErrorMapper.classify(CancellationError(), offlineMessage: offlineMsg)
+        } catch is CancellationError {
+            sawCancellation = true
+        }
+        expect(sawCancellation, "CancellationError is rethrown unchanged")
     }
 }

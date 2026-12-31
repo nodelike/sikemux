@@ -92,6 +92,27 @@ private fun classifyRegisterProblem(
     return if (retrying) RegisterOutcome.RetryLater else RegisterOutcome.Stop
 }
 
+internal fun expiredStateOf(
+    current: AccountState,
+    profile: AccountProfile,
+): AccountState =
+    if (current is AccountState.SignedOut || current is AccountState.Farewell) {
+        current
+    } else {
+        AccountState.Expired(profile, signedInHostsOf(current))
+    }
+
+internal fun signedOutStateOf(
+    current: AccountState,
+    farewell: FarewellReason?,
+    waiting: FoldWaiting?,
+): AccountState {
+    val kept = (current as? AccountState.Farewell)?.reason
+    val keepsHere = kept == FarewellReason.DeletedHere && farewell == FarewellReason.Deleted
+    val reason = if (keepsHere) kept else farewell
+    return reason?.let(AccountState::Farewell) ?: AccountState.SignedOut(waiting)
+}
+
 internal fun signedInHostsOf(state: AccountState): AccountHosts =
     when (state) {
         is AccountState.SignedIn -> state.hosts

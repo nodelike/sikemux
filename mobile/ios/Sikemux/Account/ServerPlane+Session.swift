@@ -202,6 +202,7 @@ extension ServerPlane {
             } catch {
                 registering = false
                 guard self.currentUserId == userId else { return }
+                if error is CancellationError { return }
                 if let deleting = error as? AccountDeleting {
                     selfHostedStatus = .deleting(deletesAt: deleting.deletesAt)
                     onChange?()

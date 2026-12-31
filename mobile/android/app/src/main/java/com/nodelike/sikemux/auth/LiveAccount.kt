@@ -19,7 +19,7 @@ class LiveAccount(
     private val http: OkHttpClient,
     private val signer: DeviceSigner,
     private val secrets: SecretStore,
-    private val token: suspend () -> String?,
+    private val token: suspend (fresh: Boolean) -> String?,
     private val scope: CoroutineScope,
     private val listener: Listener,
     private val now: () -> Long = System::currentTimeMillis,
@@ -37,9 +37,13 @@ class LiveAccount(
         fun lost()
 
         fun gone(reason: RevokeReason)
+
+        fun expired() = Unit
     }
 
     private enum class Outcome { Reconnect, Stop }
+
+    private enum class Step { Continue, Reconnect, Stop }
 
     private var job: Job? = null
     private val wake = Channel<Unit>(Channel.CONFLATED)
@@ -48,17 +52,25 @@ class LiveAccount(
     private var heartbeatMs = DEFAULT_LIVE_HEARTBEAT_MS
     private var byeAfterMs: Long? = null
     private var lastClose = 0
+    private var retriedAuth = false
+    private var nextTokenFresh = false
+    private var pendingToken: String? = null
 
     @Volatile private var ended = false
 
     fun start() {
         if (job?.isActive == true || ended) return
+        attempt = 0
+        retriedAuth = false
+        nextTokenFresh = false
+        pendingToken = null
         job = scope.launch { loop() }
     }
 
     fun stop() {
         job?.cancel()
         job = null
+        pendingToken = null
     }
 
     fun nudge() {
@@ -80,6 +92,13 @@ class LiveAccount(
                     connect()
                 } catch (cancelled: CancellationException) {
                     throw cancelled
+                } catch (problem: AccountProblem) {
+                    if (problem.status == AccountProblem.UNAUTHORIZED) {
+                        listener.expired()
+                        Outcome.Stop
+                    } else {
+                        Outcome.Reconnect
+                    }
                 } catch (ignored: Exception) {
                     Outcome.Reconnect
                 }
@@ -89,7 +108,7 @@ class LiveAccount(
             val wait =
                 byeAfterMs?.let { it + Random.nextLong(0, BYE_JITTER_MS) }
                     ?: retryDelayMillis(attempt, Random.nextDouble()).let {
-                        if (lastClose == CLOSE_OVER_LIMIT) maxOf(it, OVER_LIMIT_MS) else it
+                        if (lastClose == LiveCloseCode.OVER_LIMIT) maxOf(it, OVER_LIMIT_MS) else it
                     }
             attempt += 1
             withTimeoutOrNull(wait) { wake.receive() }
@@ -118,37 +137,73 @@ class LiveAccount(
             val signal = withTimeoutOrNull(heartbeatMs * 2) { signals.receive() } ?: return Outcome.Reconnect
             when (signal) {
                 is Signal.Closed -> return closed(signal.code)
-                is Signal.Message -> if (handle(socket, parseLiveServerMessage(signal.text))) return Outcome.Stop
+                is Signal.Message ->
+                    when (handle(socket, parseLiveServerMessage(signal.text))) {
+                        Step.Continue -> Unit
+                        Step.Reconnect -> return Outcome.Reconnect
+                        Step.Stop -> return Outcome.Stop
+                    }
             }
         }
     }
 
-    private fun closed(code: Int): Outcome {
+    private suspend fun closed(code: Int): Outcome {
         lastClose = code
         return when (code) {
-            CLOSE_REVOKED -> {
+            LiveCloseCode.REVOKED -> {
                 end(RevokeReason.REMOVED)
                 Outcome.Stop
             }
-            CLOSE_REPLACED -> Outcome.Stop
+            LiveCloseCode.REPLACED -> Outcome.Stop
+            LiveCloseCode.UNAUTHENTICATED -> handleUnauthenticatedClose()
             else -> Outcome.Reconnect
         }
+    }
+
+    private suspend fun handleUnauthenticatedClose(): Outcome {
+        if (retriedAuth) {
+            listener.expired()
+            return Outcome.Stop
+        }
+        retriedAuth = true
+        val refreshed =
+            try {
+                token(true)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (problem: AccountProblem) {
+                return if (problem.status == AccountProblem.UNAUTHORIZED) {
+                    listener.expired()
+                    Outcome.Stop
+                } else {
+                    retriedAuth = false
+                    nextTokenFresh = true
+                    Outcome.Reconnect
+                }
+            }
+        if (refreshed == null) {
+            listener.expired()
+            return Outcome.Stop
+        }
+        pendingToken = refreshed
+        return Outcome.Reconnect
     }
 
     private suspend fun handle(
         socket: WebSocket,
         message: LiveServerMessage,
-    ): Boolean {
+    ): Step {
         when (message) {
-            is LiveServerMessage.Challenge ->
-                socket.send(liveHello(signer.key, signer.signLive(message.value.nonce), token(), config.appVersion))
+            is LiveServerMessage.Challenge -> return answerChallenge(socket, message.value.nonce)
             is LiveServerMessage.Ready -> {
                 attempt = 0
+                retriedAuth = false
+                nextTokenFresh = false
                 heartbeatMs = message.value.heartbeatMs
                 joined = true
                 listener.ready()
             }
-            is LiveServerMessage.Events -> return read(socket, message.value.events)
+            is LiveServerMessage.Events -> if (read(socket, message.value.events)) return Step.Stop
             is LiveServerMessage.Reset -> {
                 listener.hostsChanged()
                 listener.stashChanged()
@@ -157,11 +212,51 @@ class LiveAccount(
             is LiveServerMessage.Bye -> byeAfterMs = message.value.reconnectAfterMs
             is LiveServerMessage.Revoked -> {
                 end(message.value.reason)
-                return true
+                return Step.Stop
             }
             is LiveServerMessage.Pushed, is LiveServerMessage.Presence, LiveServerMessage.Unknown -> Unit
         }
-        return false
+        return Step.Continue
+    }
+
+    private suspend fun answerChallenge(
+        socket: WebSocket,
+        nonce: String,
+    ): Step {
+        val authToken = pendingToken.also { pendingToken = null } ?: return fetchAndSendHello(socket, nonce)
+        socket.send(liveHello(signer.key, signer.signLive(nonce), authToken, config.appVersion))
+        return Step.Continue
+    }
+
+    private suspend fun fetchAndSendHello(
+        socket: WebSocket,
+        nonce: String,
+    ): Step {
+        val fresh = nextTokenFresh
+        nextTokenFresh = false
+        if (fresh) retriedAuth = true
+        val authToken =
+            try {
+                token(fresh)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (problem: AccountProblem) {
+                if (problem.status == AccountProblem.UNAUTHORIZED) {
+                    listener.expired()
+                    return Step.Stop
+                }
+                if (fresh) {
+                    retriedAuth = false
+                    nextTokenFresh = true
+                }
+                return Step.Reconnect
+            }
+        if (authToken == null) {
+            listener.expired()
+            return Step.Stop
+        }
+        socket.send(liveHello(signer.key, signer.signLive(nonce), authToken, config.appVersion))
+        return Step.Continue
     }
 
     private fun read(
@@ -188,9 +283,6 @@ class LiveAccount(
 
     private companion object {
         const val CURSOR = "sikemux.account-event"
-        const val CLOSE_REVOKED = 4403
-        const val CLOSE_REPLACED = 4409
-        const val CLOSE_OVER_LIMIT = 4429
         const val BYE_JITTER_MS = 1_000L
         const val OVER_LIMIT_MS = 30_000L
     }

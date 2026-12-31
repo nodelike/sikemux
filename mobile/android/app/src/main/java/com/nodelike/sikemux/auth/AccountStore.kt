@@ -34,15 +34,14 @@ class AccountStore(
     val clerk = ClerkClient(config, secrets, http, now)
     val oidcClient: OidcSessionClient? =
         if (config.authMode == AuthMode.Oidc) {
-            oidcClientFactory?.invoke(config, secrets, http, now)
-                ?: OidcSessionClient(config, secrets, http, now)
+            oidcClientFactory?.invoke(config, secrets, http, now) ?: OidcSessionClient(config, secrets, http, now)
         } else {
             null
         }
-    val api = AccountApi(config, http) { fresh -> token(fresh) }
+    val api = AccountApi(config, http, onUnauthorized = { if (oidcClient != null) expire() }) { fresh -> token(fresh) }
     private val fold = FoldGate(api, secrets, now, config::secretKey)
     private val live =
-        LiveAccount(config, http, signer, secrets, { token(false) }, scope, LiveEvents(), now)
+        LiveAccount(config, http, signer, secrets, { fresh -> token(fresh) }, scope, LiveEvents(), now)
 
     private val mutableState = MutableStateFlow<AccountState>(AccountState.Loading)
     val state: StateFlow<AccountState> = mutableState.asStateFlow()
@@ -76,7 +75,15 @@ class AccountStore(
         val oidc = oidcClient
         if (oidc != null) {
             val saved = oidc.savedSession()
-            if (saved == null) mutableState.value = AccountState.SignedOut(null) else activateOidc(saved)
+            when {
+                saved == null -> mutableState.value = AccountState.SignedOut(null)
+                saved.expired -> {
+                    signedInWith = saved.user.providerName ?: config.oidc?.label
+                    mutableState.value =
+                        AccountState.Expired(saved.user.toAccountProfile(config.oidc?.label), AccountHosts())
+                }
+                else -> activateOidc(saved)
+            }
             return
         }
         val saved = secrets.read(savedKey)?.takeIf { clerk.hasClientToken }?.let(::decodeSaved)
@@ -143,11 +150,13 @@ class AccountStore(
     }
 
     private fun expire() {
-        val profile = currentProfile ?: return
+        val label = config.oidc?.label
+        val profile = currentProfile ?: oidcClient?.savedSession()?.user?.toAccountProfile(label) ?: return
         retry?.cancel()
         live.stop()
+        oidcClient?.markExpired()
         oidcUser = null
-        mutableState.update { AccountState.Expired(profile, signedInHostsOf(it)) }
+        mutableState.update { expiredStateOf(it, profile) }
     }
 
     suspend fun signOut() {
@@ -186,10 +195,7 @@ class AccountStore(
             oidcUser = null
             signedInWith = null
             mutableState.update { current ->
-                val kept = (current as? AccountState.Farewell)?.reason
-                val keepsHere = kept == FarewellReason.DeletedHere && farewell == FarewellReason.Deleted
-                val reason = if (keepsHere) kept else farewell
-                reason?.let(AccountState::Farewell) ?: AccountState.SignedOut(if (oidc == null) fold.waiting else null)
+                signedOutStateOf(current, farewell, if (oidc == null) fold.waiting else null)
             }
         } finally {
             leaving.unlock()
@@ -215,15 +221,9 @@ class AccountStore(
         fold.drop()
     }
 
-    suspend fun keepNewAccount() {
-        api.keepNewAccount()
-        open()
-    }
+    suspend fun keepNewAccount() = api.keepNewAccount().also { open() }
 
-    suspend fun restoreAccount() {
-        api.restore()
-        askAgain()
-    }
+    suspend fun restoreAccount() = api.restore().also { askAgain() }
 
     suspend fun deleteAccount(appleAuthorizationCode: String?) {
         token(fresh = true)
@@ -268,13 +268,9 @@ class AccountStore(
         scope.launch { register() }
     }
 
-    private val currentUserId: String?
-        get() = user?.id ?: oidcUser?.id
-
+    private val currentUserId: String? get() = user?.id ?: oidcUser?.id
     private val currentProfile: AccountProfile?
-        get() =
-            user?.let { AccountProfile.of(it, signedInWith) }
-                ?: oidcUser?.toAccountProfile(config.oidc?.label)
+        get() = user?.let { AccountProfile.of(it, signedInWith) } ?: oidcUser?.toAccountProfile(config.oidc?.label)
 
     private fun apply(
         session: String,
@@ -388,6 +384,10 @@ class AccountStore(
 
         override fun gone(reason: RevokeReason) {
             scope.launch { signOutHere(FarewellReason.of(reason), confirmed = true) }
+        }
+
+        override fun expired() {
+            if (oidcClient != null) expire()
         }
     }
 

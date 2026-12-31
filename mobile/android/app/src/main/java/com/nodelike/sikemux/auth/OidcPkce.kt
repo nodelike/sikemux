@@ -2,6 +2,7 @@ package com.nodelike.sikemux.auth
 
 import com.nodelike.sikemux.core.OidcAuthConfig
 import com.nodelike.sikemux.core.ServerId
+import kotlinx.serialization.Serializable
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.net.URI
 import java.net.URLDecoder
@@ -145,3 +146,30 @@ object OidcPkce {
     private fun decode(raw: String): String =
         runCatching { URLDecoder.decode(raw, StandardCharsets.UTF_8.name()) }.getOrDefault(raw)
 }
+
+@Serializable
+data class OidcUser(
+    val id: String,
+    val name: String? = null,
+    val email: String? = null,
+    val imageUrl: String? = null,
+    val providerName: String? = null,
+) {
+    fun toAccountProfile(defaultProviderName: String? = null): AccountProfile =
+        AccountProfile(
+            userId = id,
+            name = name?.takeIf { it.isNotBlank() } ?: email?.substringBefore('@'),
+            imageUrl = imageUrl,
+            providerName = providerName ?: defaultProviderName ?: "SSO",
+            signsInWithApple = false,
+        )
+}
+
+@Serializable
+data class OidcSession(
+    val accessToken: String,
+    val refreshToken: String? = null,
+    val expiresAtMs: Long? = null,
+    val user: OidcUser,
+    val expired: Boolean = false,
+)
