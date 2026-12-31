@@ -83,6 +83,7 @@ impl Default for CardRoom {
 
 impl CardRoom {
     /// The requests one under another, giving way before the message box does.
+    /// The side space scrolls with them, so the scrollbar stands in it, clear of the answers.
     pub fn holds(&self, requests: impl IntoIterator<Item = impl IntoElement>) -> Div {
         let hides = self.hides.get();
         let bar =
@@ -90,6 +91,7 @@ impl CardRoom {
         let requests = div()
             .id("permission-requests")
             .min_h_0()
+            .px(SPACE_1H)
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .children(requests);
@@ -106,15 +108,7 @@ impl CardRoom {
                     .when(hides, |requests| requests.fade_edges(SPACE_2H, SPACE_2H))
                     .child(requests),
             )
-            .child(
-                // In the sheet's own side space, clear of the answers.
-                div()
-                    .absolute()
-                    .top_0()
-                    .right(-SPACE_1H)
-                    .bottom_0()
-                    .child(bar),
-            )
+            .child(div().absolute().top_0().right_0().bottom_0().child(bar))
     }
 
     pub fn tight(&self) -> bool {
