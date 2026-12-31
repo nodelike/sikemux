@@ -13,15 +13,18 @@ use std::collections::HashSet;
 use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use killswitch::KillSwitchGuard;
 use protocol::{
-    ActRequest, HelperError, HelperResult, IsolatedRequest, ScreenshotRequest, StateRequest,
-    WaitRequest,
+    ActRequest, ClipboardWriteRequest, HelperError, HelperResult, IsolatedRequest, LaunchRequest,
+    ScreenshotRequest, StateRequest, WaitRequest,
 };
 use state::AbortSignal;
+
+const KILLSWITCH_IDLE_TTL: Duration = Duration::from_secs(60);
 
 #[cfg(target_os = "linux")]
 use linux::Backend;
@@ -40,9 +43,15 @@ impl Backend {
     }
 }
 
+struct LeasePoolState {
+    active: HashSet<u64>,
+    guard: Option<KillSwitchGuard>,
+    idle_since: Option<Instant>,
+}
+
 struct LeasePool {
     next_id: AtomicU64,
-    active: Mutex<(HashSet<u64>, Option<KillSwitchGuard>)>,
+    state: Mutex<LeasePoolState>,
     abort: AbortSignal,
 }
 
@@ -50,40 +59,69 @@ impl LeasePool {
     fn new(abort: AbortSignal) -> Self {
         Self {
             next_id: AtomicU64::new(1),
-            active: Mutex::new((HashSet::new(), None)),
+            state: Mutex::new(LeasePoolState {
+                active: HashSet::new(),
+                guard: None,
+                idle_since: None,
+            }),
             abort,
         }
     }
 
-    fn acquire(&self) -> (u64, u64) {
+    fn acquire(&self) -> (u64, u64, bool) {
         let lease_id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        if let Ok(mut guard) = self.active.lock() {
-            let was_empty = guard.0.is_empty();
-            guard.0.insert(lease_id);
-            if was_empty && guard.1.is_none() {
-                guard.1 = Some(KillSwitchGuard::arm(self.abort.clone()));
+        let mut was_empty = false;
+        if let Ok(mut guard) = self.state.lock() {
+            was_empty = guard.active.is_empty();
+            guard.active.insert(lease_id);
+            guard.idle_since = None;
+            if guard.guard.is_none() {
+                guard.guard = Some(KillSwitchGuard::arm(self.abort.clone()));
             }
         }
-        (lease_id, self.abort.escape_gen())
+        (lease_id, self.abort.escape_gen(), was_empty)
     }
 
-    fn release(&self, lease_id: u64) {
-        if let Ok(mut guard) = self.active.lock() {
-            guard.0.remove(&lease_id);
-            if guard.0.is_empty() {
-                guard.1 = None;
+    fn release(&self, lease_id: u64) -> bool {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.active.remove(&lease_id);
+            if guard.active.is_empty() {
+                guard.idle_since = Some(Instant::now());
+                return true;
+            }
+        }
+        false
+    }
+
+    fn reap_idle(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            if guard.active.is_empty()
+                && guard
+                    .idle_since
+                    .is_some_and(|since| since.elapsed() >= KILLSWITCH_IDLE_TTL)
+            {
+                guard.guard = None;
+                guard.idle_since = None;
             }
         }
     }
 
-    fn has_active_lease(&self) -> bool {
-        self.active.lock().is_ok_and(|g| !g.0.is_empty())
+    fn ensure_warm(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            if guard.guard.is_none() {
+                guard.guard = Some(KillSwitchGuard::arm(self.abort.clone()));
+            }
+            if guard.active.is_empty() {
+                guard.idle_since = Some(Instant::now());
+            }
+        }
     }
 
     fn clear(&self) {
-        if let Ok(mut guard) = self.active.lock() {
-            guard.0.clear();
-            guard.1 = None;
+        if let Ok(mut guard) = self.state.lock() {
+            guard.active.clear();
+            guard.guard = None;
+            guard.idle_since = None;
         }
     }
 }
@@ -143,7 +181,11 @@ fn main() {
         }
 
         if kind == "lease_start" {
-            let (lease_id, escape_gen) = leases.acquire();
+            let (lease_id, escape_gen, first_lease) = leases.acquire();
+            if first_lease {
+                #[cfg(target_os = "macos")]
+                backend.on_lease_start();
+            }
             let reply = json!({
                 "id": id,
                 "type": "result",
@@ -155,8 +197,16 @@ fn main() {
         }
 
         if kind == "lease_end" {
+            let mut drained = false;
             if let Some(lease_id) = obj.get("leaseId").and_then(Value::as_u64) {
-                leases.release(lease_id);
+                drained = leases.release(lease_id);
+            }
+            if drained {
+                #[cfg(target_os = "macos")]
+                {
+                    let b = Arc::clone(&backend);
+                    std::thread::spawn(move || b.on_lease_end());
+                }
             }
             let reply = json!({ "id": id, "type": "result", "released": true });
             emit(&stdout, &reply);
@@ -216,18 +266,80 @@ fn dispatch(
             Ok(json!({ "apps": apps }))
         }
         "windows" => {
+            let window_id = params.get("windowId").and_then(Value::as_u64);
             let pid = params
                 .get("pid")
                 .and_then(Value::as_u64)
                 .and_then(|v| u32::try_from(v).ok());
             let app = params.get("app").and_then(Value::as_str);
+            #[cfg(target_os = "macos")]
+            if let Some(wid) = window_id {
+                let windows = backend
+                    .lookup_window_by_id(wid)
+                    .into_iter()
+                    .filter(|w| pid.is_none_or(|p| w.pid == p))
+                    .collect::<Vec<_>>();
+                return Ok(json!({ "windows": windows }));
+            }
             #[cfg(target_os = "linux")]
             let session_id = params.get("sessionId").and_then(Value::as_str);
             #[cfg(target_os = "linux")]
-            let windows = backend.list_windows_in(pid, app, session_id)?;
+            let windows = {
+                let mut list = backend.list_windows_in(pid, app, session_id)?;
+                if let Some(wid) = window_id {
+                    list.retain(|w| w.window_id == wid);
+                }
+                list
+            };
             #[cfg(not(target_os = "linux"))]
-            let windows = backend.list_windows(pid, app)?;
+            let windows = {
+                let mut list = backend.list_windows(pid, app)?;
+                if let Some(wid) = window_id {
+                    list.retain(|w| w.window_id == wid);
+                }
+                list
+            };
             Ok(json!({ "windows": windows }))
+        }
+        "clipboard_read" => {
+            #[cfg(target_os = "macos")]
+            {
+                backend.clipboard_read()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Err(HelperError::unsupported(
+                    "native clipboard_read is currently supported on macOS",
+                ))
+            }
+        }
+        "clipboard_write" => {
+            let req: ClipboardWriteRequest = parse_params(params)?;
+            #[cfg(target_os = "macos")]
+            {
+                backend.clipboard_write(&req)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = req;
+                Err(HelperError::unsupported(
+                    "native clipboard_write is currently supported on macOS",
+                ))
+            }
+        }
+        "launch" => {
+            let req: LaunchRequest = parse_params(params)?;
+            #[cfg(target_os = "macos")]
+            {
+                backend.launch_app(&req)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = req;
+                Err(HelperError::unsupported(
+                    "native app launch is currently supported on macOS",
+                ))
+            }
         }
         "state" => {
             let req: StateRequest = parse_params(params)?;
@@ -243,12 +355,14 @@ fn dispatch(
         }
         "act" => {
             let req: ActRequest = parse_params(params)?;
-            let _serial = act_lock
-                .lock()
-                .map_err(|_| HelperError::new("lock_failed", "desktop action mutex poisoned"))?;
-            let _fallback_guard =
-                (!leases.has_active_lease()).then(|| KillSwitchGuard::arm(abort.clone()));
-            let mut result = backend.act(&req)?;
+            leases.ensure_warm();
+            let mut result = {
+                let _serial = act_lock.lock().map_err(|_| {
+                    HelperError::new("lock_failed", "desktop action mutex poisoned")
+                })?;
+                backend.act(&req)?
+            };
+            // Release global act_lock before post-action settle sleeps and AX tree walks.
             if let Some(after) = req.after_snapshot.as_ref().filter(|a| a.enabled) {
                 let agent_id = req.agent_id.as_deref();
                 let started_tok = abort.snapshot(agent_id, req.escape_gen);
@@ -330,6 +444,7 @@ fn watch_parent(backend: Arc<Backend>, leases: Arc<LeasePool>) {
     let launcher = unsafe { libc::getppid() };
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_secs(2));
+        leases.reap_idle();
         // SAFETY: getppid has no safety preconditions.
         if unsafe { libc::getppid() } != launcher {
             leases.clear();

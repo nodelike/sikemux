@@ -68,6 +68,30 @@ const BLOCKED_APP_NAMES: &[&str] = &[
     "sikemux dev",
 ];
 
+const TERMINAL_APP_NAMES: &[&str] = &[
+    "terminal",
+    "iterm",
+    "iterm2",
+    "warp",
+    "ghostty",
+    "kitty",
+    "alacritty",
+    "wezterm",
+    "hyper",
+];
+
+const TERMINAL_BUNDLE_FRAGMENTS: &[&str] = &[
+    "com.apple.terminal",
+    "com.googlecode.iterm2",
+    "dev.warp.warp",
+    "com.mitchellh.ghostty",
+    "net.kovidgoyal.kitty",
+    "org.alacritty",
+    "io.alacritty",
+    "com.github.wez.wezterm",
+    "co.zeit.hyper",
+];
+
 const DANGEROUS_TEXT_PATTERNS: &[&str] = &[
     "rm -rf /",
     "rm -rf ~",
@@ -79,6 +103,45 @@ const DANGEROUS_TEXT_PATTERNS: &[&str] = &[
     "wget | sh",
     "wget | bash",
 ];
+
+pub fn is_terminal_emulator(window: &WindowInfo) -> bool {
+    let app_lower = window.app.trim().to_lowercase();
+    if TERMINAL_APP_NAMES.iter().any(|name| app_lower == *name) {
+        return true;
+    }
+    let bundle_lower = window
+        .bundle_id
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    !bundle_lower.is_empty()
+        && TERMINAL_BUNDLE_FRAGMENTS
+            .iter()
+            .any(|frag| bundle_lower.contains(frag))
+}
+
+pub fn check_launch_target_allowed(app_or_bundle: &str) -> Result<(), String> {
+    let lower = app_or_bundle.trim().to_lowercase();
+    if lower.is_empty() {
+        return Err("app name or bundleId is required".into());
+    }
+    for blocked in BLOCKED_BUNDLE_FRAGMENTS {
+        if lower.contains(blocked) {
+            return Err(format!(
+                "[blocked_surface] Refusing to open protected app '{app_or_bundle}'; password managers, OS auth prompts, and Sikemux itself are hard-blocked."
+            ));
+        }
+    }
+    for blocked in BLOCKED_APP_NAMES {
+        if lower == *blocked {
+            return Err(format!(
+                "[blocked_surface] Refusing to open protected app '{app_or_bundle}'; password managers, OS auth prompts, and Sikemux itself are hard-blocked."
+            ));
+        }
+    }
+    Ok(())
+}
 
 pub fn check_target_allowed(window: &WindowInfo) -> Result<(), String> {
     if window.pid == std::process::id() {
@@ -150,12 +213,16 @@ pub fn check_key_chord_allowed(key: &str, modifiers: &[String]) -> Result<(), St
     Ok(())
 }
 
-pub fn check_typed_text_allowed(text: &str) -> Result<(), String> {
+pub fn check_typed_text_allowed(window: &WindowInfo, text: &str) -> Result<(), String> {
+    if !is_terminal_emulator(window) {
+        return Ok(());
+    }
     let lower = text.to_lowercase();
     for pattern in DANGEROUS_TEXT_PATTERNS {
         if lower.contains(pattern) {
             return Err(format!(
-                "[blocked_input] Refusing to type potentially destructive command pattern '{pattern}'."
+                "[blocked_input] Refusing to type potentially destructive shell pattern '{pattern}' into terminal '{}'.",
+                window.app
             ));
         }
     }

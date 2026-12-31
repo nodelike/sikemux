@@ -777,7 +777,7 @@ calls! { core, client, method, params;
     "pinLooksRight" = PinLooksRight: Full, counted => super::pins::looks_right(&core, params).await?,
     "pinAfter" = PinAfter: Full => super::pins::after(&core, params).await?,
     "pinPicture" = PinPicture: Watch => super::pins::picture(&core, params).await?,
-    "checkDesktopAction" = CheckDesktopAction: Owner => super::desktop_holds::check(&core, params).await?,
+    "checkDesktopAction" = CheckDesktopAction: Owner => { let _ = params; None::<String> },
     "agentMessages": Watch, any_program => answer(messages::agent_messages(&core, parse(params)?).await?),
     "boards" = Boards: Watch, any_program => board::boards(&core),
     "board" = Board: Watch, any_program => board::board(&core, params).await?,

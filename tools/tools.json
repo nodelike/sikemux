@@ -1976,7 +1976,7 @@
       "row": {"verb": "drive", "kind": "edit", "icon": "steps", "target": ["{script}"]},
       "method": "desktop.drive",
       "answer": "image",
-      "description": "Drive native desktop apps (QuickJS AX tree, som screenshots, Vault fill).",
+      "description": "Drive native desktop apps (QuickJS AX snapshots, 1-shot verbs, clipboard/image paste, Vault fill).",
       "properties": {
         "script": {"type": "string", "minLength": 1, "maxLength": 40000},
         "timeoutMs": {"type": "integer", "minimum": 100, "maximum": 60000},

@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::protocol::{Rect, WindowInfo};
+use crate::protocol::{Delivery, Rect, WindowInfo};
 
 pub const DEFAULT_BOUNDS_TOLERANCE_PX: f64 = 8.0;
 
@@ -144,6 +144,7 @@ impl PreflightReport {
         }
     }
 
+    #[allow(dead_code)]
     pub fn summary_json(&self) -> Value {
         let checks: Vec<Value> = self
             .checks
@@ -224,6 +225,7 @@ pub trait PreflightProbe {
 #[derive(Clone, Debug)]
 pub struct PointerPreflightInput<'a> {
     pub window: &'a WindowInfo,
+    pub delivery: Delivery,
     pub points: Vec<(f64, f64)>,
     pub expected_window_bounds: Option<Rect>,
     pub expected_element_bounds: Option<Rect>,
@@ -234,6 +236,7 @@ pub struct PointerPreflightInput<'a> {
 #[derive(Clone, Debug)]
 pub struct FocusPreflightInput<'a> {
     pub window: &'a WindowInfo,
+    pub delivery: Delivery,
     pub action_kind: &'a str,
 }
 
@@ -418,63 +421,70 @@ pub fn evaluate_pointer_preflight(
     }
     checks.push(PreflightCheckResult::pass(PreflightCheck::InsideRoot));
 
-    // 6. HIT_TEST
-    let mut hit_skipped = false;
-    for &(x, y) in &input.points {
-        match probe.hit_test(input.window.window_id, input.window.pid, x, y) {
-            HitTestResult::Matched { .. } => {}
-            HitTestResult::Unavailable => {
-                hit_skipped = true;
-            }
-            HitTestResult::WrongOwner { pid, app, role } => {
-                let owner_desc = app
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("another process");
-                checks.push(PreflightCheckResult::fail(
-                    PreflightCheck::HitTest,
-                    format!(
-                        "Accessibility hit-test at ({x:.0},{y:.0}) resolved to '{owner_desc}' (pid {pid}) instead of '{}' (pid {}).",
-                        input.window.app, input.window.pid
-                    ),
-                    "Bring the target window to the front or re-read desktop state before clicking.",
-                    Some(json!({
-                        "point": { "x": x, "y": y },
-                        "expectedPid": input.window.pid,
-                        "hitPid": pid,
-                        "hitApp": app,
-                        "hitRole": role,
-                    })),
-                ));
-                return PreflightReport::from_checks(PreflightMode::Pointer, checks);
-            }
-            HitTestResult::NoElement => {
-                checks.push(PreflightCheckResult::fail(
-                    PreflightCheck::HitTest,
-                    format!(
-                        "Accessibility hit-test at ({x:.0},{y:.0}) found no live element in '{}' (pid {}).",
-                        input.window.app, input.window.pid
-                    ),
-                    "Re-read desktop state to verify the target coordinate still maps to a UI element.",
-                    Some(json!({
-                        "point": { "x": x, "y": y },
-                        "windowId": input.window.window_id,
-                    })),
-                ));
-                return PreflightReport::from_checks(PreflightMode::Pointer, checks);
-            }
-        }
-    }
-    if hit_skipped {
+    // 6. HIT_TEST (skipped on background delivery where events target the window directly)
+    if input.delivery == Delivery::Background {
         checks.push(PreflightCheckResult::skipped(
             PreflightCheck::HitTest,
-            "native AX hit-test unavailable on this platform",
+            "skipped for background delivery",
         ));
     } else {
-        checks.push(PreflightCheckResult::pass(PreflightCheck::HitTest));
+        let mut hit_skipped = false;
+        for &(x, y) in &input.points {
+            match probe.hit_test(input.window.window_id, input.window.pid, x, y) {
+                HitTestResult::Matched { .. } => {}
+                HitTestResult::Unavailable => {
+                    hit_skipped = true;
+                }
+                HitTestResult::WrongOwner { pid, app, role } => {
+                    let owner_desc = app
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("another process");
+                    checks.push(PreflightCheckResult::fail(
+                        PreflightCheck::HitTest,
+                        format!(
+                            "Accessibility hit-test at ({x:.0},{y:.0}) resolved to '{owner_desc}' (pid {pid}) instead of '{}' (pid {}).",
+                            input.window.app, input.window.pid
+                        ),
+                        "Bring the target window to the front or re-read desktop state before clicking.",
+                        Some(json!({
+                            "point": { "x": x, "y": y },
+                            "expectedPid": input.window.pid,
+                            "hitPid": pid,
+                            "hitApp": app,
+                            "hitRole": role,
+                        })),
+                    ));
+                    return PreflightReport::from_checks(PreflightMode::Pointer, checks);
+                }
+                HitTestResult::NoElement => {
+                    checks.push(PreflightCheckResult::fail(
+                        PreflightCheck::HitTest,
+                        format!(
+                            "Accessibility hit-test at ({x:.0},{y:.0}) found no live element in '{}' (pid {}).",
+                            input.window.app, input.window.pid
+                        ),
+                        "Re-read desktop state to verify the target coordinate still maps to a UI element.",
+                        Some(json!({
+                            "point": { "x": x, "y": y },
+                            "windowId": input.window.window_id,
+                        })),
+                    ));
+                    return PreflightReport::from_checks(PreflightMode::Pointer, checks);
+                }
+            }
+        }
+        if hit_skipped {
+            checks.push(PreflightCheckResult::skipped(
+                PreflightCheck::HitTest,
+                "native AX hit-test unavailable on this platform",
+            ));
+        } else {
+            checks.push(PreflightCheckResult::pass(PreflightCheck::HitTest));
+        }
     }
 
-    // 7. NOT_OCCLUDED
+    // 7. NOT_OCCLUDED (security surfaces are always blocked even in background delivery)
     let mut occ_skipped = false;
     for &(x, y) in &input.points {
         match probe.occlusion_at(input.window.window_id, x, y) {
@@ -488,6 +498,9 @@ pub fn evaluate_pointer_preflight(
                 layer,
                 security_surface,
             } => {
+                if input.delivery == Delivery::Background && !security_surface {
+                    continue;
+                }
                 let label = if owner.is_empty() {
                     "another app"
                 } else {
@@ -496,7 +509,7 @@ pub fn evaluate_pointer_preflight(
                 let hint = if security_surface {
                     "A protected OS/security surface covers the target point; wait for the person to dismiss it."
                 } else {
-                    "Bring the target window to the front with delivery: \"foreground\" or dismiss the covering window."
+                    "Bring the target window to the front or dismiss the covering window."
                 };
                 checks.push(PreflightCheckResult::fail(
                     PreflightCheck::NotOccluded,
@@ -515,6 +528,9 @@ pub fn evaluate_pointer_preflight(
                 return PreflightReport::from_checks(PreflightMode::Pointer, checks);
             }
             OcclusionResult::TargetNotVisibleAtPoint => {
+                if input.delivery == Delivery::Background {
+                    continue;
+                }
                 checks.push(PreflightCheckResult::fail(
                     PreflightCheck::NotOccluded,
                     format!(
@@ -610,50 +626,57 @@ pub fn evaluate_focus_preflight(
     }
     checks.push(PreflightCheckResult::pass(PreflightCheck::NotMinimized));
 
-    match probe.focus_owner() {
-        FocusOwnerResult::Owner {
-            pid,
-            app,
-            window_id,
-        } => {
-            let pid_matches = pid == input.window.pid;
-            let win_matches = window_id.is_none_or(|wid| wid == input.window.window_id);
-            if pid_matches && win_matches {
-                checks.push(PreflightCheckResult::pass(PreflightCheck::FocusOwner));
-            } else {
-                let actual_label = app
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("another app");
-                checks.push(PreflightCheckResult::fail(
+    if input.delivery == Delivery::Background || input.action_kind == "invoke_menu" {
+        checks.push(PreflightCheckResult::skipped(
+            PreflightCheck::FocusOwner,
+            "not required for background or menu AX action",
+        ));
+    } else {
+        match probe.focus_owner() {
+            FocusOwnerResult::Owner {
+                pid,
+                app,
+                window_id,
+            } => {
+                let pid_matches = pid == input.window.pid;
+                let win_matches = window_id.is_none_or(|wid| wid == input.window.window_id);
+                if pid_matches && win_matches {
+                    checks.push(PreflightCheckResult::pass(PreflightCheck::FocusOwner));
+                } else {
+                    let actual_label = app
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("another app");
+                    checks.push(PreflightCheckResult::fail(
+                        PreflightCheck::FocusOwner,
+                        format!(
+                            "Target window {} ('{}', pid {}) does not own keyboard focus for '{}' (current focus owner: '{}' pid {}).",
+                            input.window.window_id,
+                            input.window.app,
+                            input.window.pid,
+                            input.action_kind,
+                            actual_label,
+                            pid,
+                        ),
+                        "Activate the target window or retry with delivery: \"foreground\".",
+                        Some(json!({
+                            "action": input.action_kind,
+                            "expectedPid": input.window.pid,
+                            "expectedApp": input.window.app,
+                            "expectedWindowId": input.window.window_id,
+                            "actualPid": pid,
+                            "actualApp": app,
+                            "actualWindowId": window_id,
+                        })),
+                    ));
+                }
+            }
+            FocusOwnerResult::Unavailable => {
+                checks.push(PreflightCheckResult::skipped(
                     PreflightCheck::FocusOwner,
-                    format!(
-                        "Target window {} ('{}', pid {}) does not own keyboard focus for '{}' (current focus owner: '{}' pid {}).",
-                        input.window.window_id,
-                        input.window.app,
-                        input.window.pid,
-                        input.action_kind,
-                        actual_label,
-                        pid,
-                    ),
-                    "Activate the target window or retry with delivery: \"foreground\".",
-                    Some(json!({
-                        "action": input.action_kind,
-                        "expectedPid": input.window.pid,
-                        "expectedApp": input.window.app,
-                        "expectedWindowId": input.window.window_id,
-                        "actualPid": pid,
-                        "actualApp": app,
-                        "actualWindowId": window_id,
-                    })),
+                    "native focus-owner query unavailable on this platform",
                 ));
             }
-        }
-        FocusOwnerResult::Unavailable => {
-            checks.push(PreflightCheckResult::skipped(
-                PreflightCheck::FocusOwner,
-                "native focus-owner query unavailable on this platform",
-            ));
         }
     }
 
@@ -734,6 +757,7 @@ mod tests {
             &probe,
             &PointerPreflightInput {
                 window: &win,
+                delivery: Delivery::Foreground,
                 points: vec![(150.0, 150.0)],
                 expected_window_bounds: Some(win.bounds),
                 expected_element_bounds: None,
@@ -743,6 +767,74 @@ mod tests {
         );
         assert!(!report.ok);
         assert_eq!(report.failed_check, Some(PreflightCheck::NotMinimized));
+    }
+
+    #[test]
+    fn background_delivery_skips_hit_test_and_normal_occlusion_but_blocks_security_surface() {
+        let win = base_window();
+        let occluded_normal = MockProbe {
+            live: Some(LiveWindowState {
+                exists: true,
+                visible: true,
+                minimized: false,
+                on_current_space: true,
+                app_hidden: false,
+                bounds: win.bounds,
+            }),
+            hit: HitTestResult::WrongOwner {
+                pid: 999,
+                app: Some("Finder".into()),
+                role: Some("window".into()),
+            },
+            occ: OcclusionResult::Occluded {
+                window_id: 123,
+                owner: "Finder".into(),
+                layer: 0,
+                security_surface: false,
+            },
+            focus: FocusOwnerResult::Owner {
+                pid: 999,
+                app: Some("Finder".into()),
+                window_id: Some(123),
+            },
+        };
+        let ok = evaluate_pointer_preflight(
+            &occluded_normal,
+            &PointerPreflightInput {
+                window: &win,
+                delivery: Delivery::Background,
+                points: vec![(150.0, 150.0)],
+                expected_window_bounds: Some(win.bounds),
+                expected_element_bounds: None,
+                live_element_bounds: None,
+                bounds_tolerance_px: DEFAULT_BOUNDS_TOLERANCE_PX,
+            },
+        );
+        assert!(ok.ok);
+
+        let occluded_security = MockProbe {
+            occ: OcclusionResult::Occluded {
+                window_id: 456,
+                owner: "SecurityAgent".into(),
+                layer: 1000,
+                security_surface: true,
+            },
+            ..occluded_normal
+        };
+        let blocked = evaluate_pointer_preflight(
+            &occluded_security,
+            &PointerPreflightInput {
+                window: &win,
+                delivery: Delivery::Background,
+                points: vec![(150.0, 150.0)],
+                expected_window_bounds: Some(win.bounds),
+                expected_element_bounds: None,
+                live_element_bounds: None,
+                bounds_tolerance_px: DEFAULT_BOUNDS_TOLERANCE_PX,
+            },
+        );
+        assert!(!blocked.ok);
+        assert_eq!(blocked.failed_check, Some(PreflightCheck::NotOccluded));
     }
 
     #[test]
@@ -769,6 +861,7 @@ mod tests {
             &ok_probe,
             &FocusPreflightInput {
                 window: &win,
+                delivery: Delivery::Foreground,
                 action_kind: "key",
             },
         );
@@ -786,10 +879,31 @@ mod tests {
             &wrong_probe,
             &FocusPreflightInput {
                 window: &win,
+                delivery: Delivery::Foreground,
                 action_kind: "key",
             },
         );
         assert!(!fail_report.ok);
         assert_eq!(fail_report.failed_check, Some(PreflightCheck::FocusOwner));
+
+        let menu_report = evaluate_focus_preflight(
+            &wrong_probe,
+            &FocusPreflightInput {
+                window: &win,
+                delivery: Delivery::Foreground,
+                action_kind: "invoke_menu",
+            },
+        );
+        assert!(menu_report.ok);
+
+        let bg_key_report = evaluate_focus_preflight(
+            &wrong_probe,
+            &FocusPreflightInput {
+                window: &win,
+                delivery: Delivery::Background,
+                action_kind: "key",
+            },
+        );
+        assert!(bg_key_report.ok);
     }
 }

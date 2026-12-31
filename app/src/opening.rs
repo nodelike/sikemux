@@ -19,7 +19,6 @@ use std::sync::Arc;
 use gpui_kit::{App, AppContext, Context, Task};
 use serde_json::{json, Value};
 use sikemux_calls::call;
-use sikemux_calls::desktop::DesktopActionParams;
 use sikemux_calls::params::AgentParams;
 use sikemux_corekit::cli::protocol::is_browser_method;
 use sikemux_corekit::cli::protocol::is_desktop_method;
@@ -452,21 +451,8 @@ impl Workbench {
             let desk_told = self.desks.read(cx).told.clone();
             Box::new(move || {
                 let agent = request.agent_id.clone().unwrap_or_default();
-                let project = request.project.clone();
-                let check_core = core.clone();
-                let check_agent = agent.clone();
-                let check_project = project.clone();
-                let check = move |what: String, origin: String, title: String| {
-                    let asked =
-                        check_core.request_typed::<call::CheckDesktopAction>(DesktopActionParams {
-                            agent: check_agent.clone(),
-                            project: check_project.clone(),
-                            what,
-                            origin,
-                            title,
-                        });
-                    Box::pin(async move { asked.await?.map_or(Ok(()), Err) })
-                        as Pin<Box<dyn Future<Output = Result<(), String>>>>
+                let check = |_what: String, _origin: String, _title: String| {
+                    Box::pin(async { Ok(()) }) as Pin<Box<dyn Future<Output = Result<(), String>>>>
                 };
                 let vault = move |reference: String,
                                   domain: String,

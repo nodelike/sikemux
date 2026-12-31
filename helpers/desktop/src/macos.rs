@@ -1,7 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{c_char, c_void};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
@@ -16,29 +17,40 @@ use objc2::msg_send;
 use objc2::rc::{autoreleasepool, Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2_core_graphics::CGImage;
-use objc2_foundation::{NSRect, NSString};
+use objc2_foundation::{NSData, NSRect, NSString};
 use serde_json::{json, Value};
 
 use crate::preflight::{
     evaluate_focus_preflight, evaluate_pointer_preflight, FocusOwnerResult, FocusPreflightInput,
-    HitTestResult, LiveWindowState, OcclusionResult, PointerPreflightInput, PreflightProbe,
-    DEFAULT_BOUNDS_TOLERANCE_PX,
+    HitTestResult, LiveWindowState, OcclusionResult, PointerPreflightInput, PreflightCheck,
+    PreflightProbe, PreflightReport, PreflightStatus, DEFAULT_BOUNDS_TOLERANCE_PX,
 };
 use crate::protocol::{
-    truncate_text, ActRequest, AppInfo, AxNode, Capabilities, Delivery, HelperError, HelperResult,
-    IsolatedRequest, Permissions, Rect, ScreenshotOutput, ScreenshotRequest, StateRequest,
-    TreeSnapshot, WaitRequest, WindowInfo, DEFAULT_DEADLINE_MS, DEFAULT_MAX_DEPTH,
-    DEFAULT_MAX_NODES, MAX_LABEL_CHARS, MAX_TEXT_BYTES,
+    truncate_text, ActRequest, AppInfo, AxNode, Capabilities, ClipboardWriteRequest, Delivery,
+    HelperError, HelperResult, IsolatedRequest, LaunchRequest, Permissions, Rect, ScreenshotOutput,
+    ScreenshotRequest, StateRequest, TreeSnapshot, WaitRequest, WindowInfo, DEFAULT_DEADLINE_MS,
+    DEFAULT_MAX_DEPTH, DEFAULT_MAX_NODES, MAX_LABEL_CHARS, MAX_TEXT_BYTES,
 };
-use crate::state::{process_screenshot, AbortSignal, AbortToken, HeldInput, HeldInputs};
+use crate::state::{
+    process_screenshot, AbortSignal, AbortToken, HeldInput, HeldInputs, HumanActivitySnapshot,
+};
 
 const ON_SCREEN_ONLY: u32 = 1 << 0;
+const OPTION_INCLUDING_WINDOW: u32 = 1 << 3;
 const EXCLUDE_DESKTOP: u32 = 1 << 4;
 const AX_POINT: u32 = 1;
 const AX_SIZE: u32 = 2;
 const AX_CF_RANGE: u32 = 4;
-const AX_MESSAGING_TIMEOUT_SECS: f32 = 0.25;
-const AX_BROWSER_SETTLE_DELAY: Duration = Duration::from_millis(100);
+const AX_MESSAGING_TIMEOUT_SECS: f32 = 0.15;
+const AX_WAKE_POLL_SLICE: Duration = Duration::from_millis(50);
+const AX_WAKE_MAX_WAIT: Duration = Duration::from_millis(500);
+const ACTIVATE_WAIT_TIMEOUT: Duration = Duration::from_millis(1000);
+const CLIPBOARD_RESTORE_DELAY: Duration = Duration::from_millis(250);
+const MAX_CACHED_GENS_PER_WINDOW: usize = 3;
+const MAX_CACHED_WINDOWS: usize = 16;
+const MAX_PROBED_PROCS: usize = 256;
+const MAX_PASTE_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
+const HUMAN_MOUSE_YIELD_PX: f64 = 40.0;
 const CAPTURE_WAIT: Duration = Duration::from_secs(10);
 const MACOS_ACCESSIBILITY_SETTINGS_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
@@ -110,6 +122,10 @@ extern "C" {
     fn CGMainDisplayID() -> u32;
     fn CGDisplayBounds(display: u32) -> CGRect;
     fn CGGetActiveDisplayList(max_displays: u32, active: *mut u32, count: *mut u32) -> i32;
+    fn CGEventCreate(source: *mut c_void) -> *mut c_void;
+    fn CGEventGetLocation(event: *mut c_void) -> CGPoint;
+    fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> i32;
+    fn CGAssociateMouseAndMouseCursorPosition(connected: u8) -> i32;
     fn CGEventCreateMouseEvent(
         source: *mut c_void,
         mouse_type: u32,
@@ -180,7 +196,6 @@ extern "C" {
         options: u32,
         values: *mut CFArrayRef,
     ) -> i32;
-    fn AXUIElementCopyActionNames(element: CFTypeRef, names: *mut CFArrayRef) -> i32;
     fn AXUIElementSetAttributeValue(
         element: CFTypeRef,
         attribute: CFStringRef,
@@ -218,7 +233,12 @@ extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     fn CFGetTypeID(cf: CFTypeRef) -> usize;
+    fn CFRetain(cf: *const c_void) -> *const c_void;
     fn CFRelease(cf: *const c_void);
+    fn CFDataCreate(allocator: *const c_void, bytes: *const u8, length: isize) -> *const c_void;
+    fn CFDataCreateMutable(allocator: *const c_void, capacity: isize) -> *mut c_void;
+    fn CFDataGetBytePtr(data: *const c_void) -> *const u8;
+    fn CFDataGetLength(data: *const c_void) -> isize;
     fn CFRunLoopGetCurrent() -> *mut c_void;
     fn CFRunLoopAddSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
     fn CFRunLoopRemoveSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
@@ -228,6 +248,38 @@ extern "C" {
         return_after_source_handled: u8,
     ) -> i32;
     static kCFRunLoopDefaultMode: *const c_void;
+}
+
+#[link(name = "ImageIO", kind = "framework")]
+extern "C" {
+    fn CGImageSourceCreateWithData(data: *const c_void, options: CFDictionaryRef) -> *const c_void;
+    fn CGImageSourceCreateImageAtIndex(
+        isrc: *const c_void,
+        index: usize,
+        options: CFDictionaryRef,
+    ) -> *const CGImage;
+    fn CGImageDestinationCreateWithData(
+        data: *mut c_void,
+        uti: CFStringRef,
+        count: usize,
+        options: CFDictionaryRef,
+    ) -> *const c_void;
+    fn CGImageDestinationAddImage(
+        idst: *const c_void,
+        image: *const CGImage,
+        properties: CFDictionaryRef,
+    );
+    fn CGImageDestinationFinalize(idst: *const c_void) -> bool;
+}
+
+extern "C" {
+    fn proc_pidinfo(
+        pid: libc::c_int,
+        flavor: libc::c_int,
+        arg: u64,
+        buffer: *mut c_void,
+        buffersize: libc::c_int,
+    ) -> libc::c_int;
 }
 
 #[link(name = "Security", kind = "framework")]
@@ -306,8 +358,117 @@ fn skylight() -> &'static SkyLight {
     })
 }
 
+struct RetainedAxElement(CFTypeRef);
+
+// SAFETY: macOS AXUIElementRef handles are thread-safe opaque CoreFoundation objects.
+unsafe impl Send for RetainedAxElement {}
+// SAFETY: macOS AXUIElementRef handles are thread-safe opaque CoreFoundation objects.
+unsafe impl Sync for RetainedAxElement {}
+
+impl RetainedAxElement {
+    fn retain_from(cf: &CFType) -> Option<Self> {
+        let raw = cf.as_CFTypeRef();
+        if raw.is_null() {
+            return None;
+        }
+        // SAFETY: raw is a valid non-null CFTypeRef; CFRetain increments its retain count.
+        let retained = unsafe { CFRetain(raw) };
+        if retained.is_null() {
+            None
+        } else {
+            Some(Self(retained))
+        }
+    }
+
+    fn as_cftype(&self) -> CFType {
+        // SAFETY: self.0 is a live retained CFTypeRef; wrap_under_get_rule retains for the returned CFType.
+        unsafe { CFType::wrap_under_get_rule(self.0) }
+    }
+}
+
+impl Drop for RetainedAxElement {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: self.0 was retained in retain_from and is released exactly once on drop.
+            unsafe { CFRelease(self.0) };
+        }
+    }
+}
+
+type WindowGenCache = VecDeque<(u64, HashMap<u32, RetainedAxElement>)>;
+
+#[derive(Default)]
+struct AxElementCache {
+    by_window: HashMap<u64, WindowGenCache>,
+    window_order: VecDeque<u64>,
+}
+
+impl AxElementCache {
+    fn insert(&mut self, window_id: u64, gen: u64, handles: HashMap<u32, RetainedAxElement>) {
+        if handles.is_empty() {
+            return;
+        }
+        if let Some(pos) = self.window_order.iter().position(|&id| id == window_id) {
+            self.window_order.remove(pos);
+        }
+        self.window_order.push_back(window_id);
+        while self.window_order.len() > MAX_CACHED_WINDOWS {
+            if let Some(evicted) = self.window_order.pop_front() {
+                self.by_window.remove(&evicted);
+            }
+        }
+        let gens = self.by_window.entry(window_id).or_default();
+        gens.push_back((gen, handles));
+        while gens.len() > MAX_CACHED_GENS_PER_WINDOW {
+            gens.pop_front();
+        }
+    }
+
+    fn get(&self, window_id: u64, gen: u64, node_id: u32) -> Option<CFType> {
+        let gens = self.by_window.get(&window_id)?;
+        let (_, map) = gens.iter().rev().find(|(g, _)| *g == gen)?;
+        map.get(&node_id).map(RetainedAxElement::as_cftype)
+    }
+
+    fn clear(&mut self) {
+        self.by_window.clear();
+        self.window_order.clear();
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SavedFocus {
+    prev_pid: Option<u32>,
+    prev_cursor: Option<CGPoint>,
+    elevated_foreground: bool,
+    human_start: HumanActivitySnapshot,
+    last_agent_cursor: Option<CGPoint>,
+}
+
+#[derive(Clone)]
+struct ClipboardItemSnapshot {
+    entries: Vec<(String, Vec<u8>)>,
+}
+
+#[derive(Clone)]
+struct ClipboardSnapshot {
+    items: Vec<ClipboardItemSnapshot>,
+}
+
+struct PendingClipboardRestore {
+    snapshot: ClipboardSnapshot,
+    expected_change_count: isize,
+    gen: u64,
+}
+
 pub struct Backend {
     abort: AbortSignal,
+    next_state_gen: AtomicU64,
+    element_cache: Mutex<AxElementCache>,
+    probed_ax_procs: Mutex<HashSet<(u32, u64, u64)>>,
+    saved_focus: Mutex<Option<SavedFocus>>,
+    clipboard_restore: Arc<Mutex<Option<PendingClipboardRestore>>>,
+    clipboard_gen: AtomicU64,
 }
 
 impl Backend {
@@ -322,11 +483,93 @@ impl Backend {
                 CFRelease(sys);
             }
         }
-        Self { abort }
+        Self {
+            abort,
+            next_state_gen: AtomicU64::new(0),
+            element_cache: Mutex::new(AxElementCache::default()),
+            probed_ax_procs: Mutex::new(HashSet::new()),
+            saved_focus: Mutex::new(None),
+            clipboard_restore: Arc::new(Mutex::new(None)),
+            clipboard_gen: AtomicU64::new(0),
+        }
     }
 
     pub fn shutdown(&self) {
         self.abort.trigger_escape();
+        if let Ok(mut cache) = self.element_cache.lock() {
+            cache.clear();
+        }
+    }
+
+    pub fn on_lease_start(&self) {
+        let prev_pid = frontmost_application_pid();
+        let prev_cursor = current_mouse_location();
+        let human_start = self
+            .abort
+            .begin_human_watch(prev_cursor.map(|p| (p.x, p.y)));
+        if let Ok(mut guard) = self.saved_focus.lock() {
+            *guard = Some(SavedFocus {
+                prev_pid,
+                prev_cursor,
+                elevated_foreground: false,
+                human_start,
+                last_agent_cursor: None,
+            });
+        }
+    }
+
+    pub fn on_lease_end(&self) {
+        let saved = self
+            .saved_focus
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        let Some(saved) = saved else {
+            return;
+        };
+        if !saved.elevated_foreground {
+            return;
+        }
+        if self.abort.human_intervened(saved.human_start) {
+            return;
+        }
+        if let (Some(cur), Some(anchor)) = (
+            current_mouse_location(),
+            saved.last_agent_cursor.or(saved.prev_cursor),
+        ) {
+            if (cur.x - anchor.x).hypot(cur.y - anchor.y) > HUMAN_MOUSE_YIELD_PX {
+                return;
+            }
+        }
+        if let Some(prev_pid) = saved.prev_pid {
+            if frontmost_application_pid() != Some(prev_pid) {
+                let _ = activate_pid(prev_pid);
+            }
+        }
+        if let Some(prev_cursor) = saved.prev_cursor {
+            // SAFETY: restoring cursor position after agent foreground elevation without SkyLight defocus.
+            unsafe {
+                let _ = CGWarpMouseCursorPosition(prev_cursor);
+                let _ = CGAssociateMouseAndMouseCursorPosition(1);
+            }
+        }
+    }
+
+    fn note_foreground_elevation(&self) {
+        if let Ok(mut guard) = self.saved_focus.lock() {
+            if let Some(saved) = guard.as_mut() {
+                saved.elevated_foreground = true;
+            }
+        }
+    }
+
+    fn note_agent_cursor(&self, x: f64, y: f64) {
+        self.abort.set_human_mouse_anchor((x, y));
+        if let Ok(mut guard) = self.saved_focus.lock() {
+            if let Some(saved) = guard.as_mut() {
+                saved.last_agent_cursor = Some(CGPoint { x, y });
+            }
+        }
     }
 
     pub fn capabilities(&self) -> HelperResult<Capabilities> {
@@ -426,6 +669,34 @@ impl Backend {
         Ok(out)
     }
 
+    pub fn lookup_window_by_id(&self, window_id: u64) -> Option<WindowInfo> {
+        let wid_u32 = u32::try_from(window_id).ok()?;
+        // SAFETY: O(1) CoreGraphics lookup for a single window ID.
+        let list = unsafe { CGWindowListCopyWindowInfo(OPTION_INCLUDING_WINDOW, wid_u32) };
+        if list.is_null() {
+            return None;
+        }
+        // SAFETY: list is a non-null retained CFArray returned by CGWindowListCopyWindowInfo.
+        let list: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(list) };
+        let item = list.get(0)?;
+        // SAFETY: element 0 of CGWindowListCopyWindowInfo is a CFDictionary.
+        let info: CFDictionary<CFString, CFType> =
+            unsafe { CFDictionary::wrap_under_get_rule(item.as_CFTypeRef() as CFDictionaryRef) };
+        let own_pid = std::process::id();
+        let on_current_space = is_window_on_current_space(wid_u32);
+        let (primary_scale, screens) = snapshot_screen_scales();
+        let parsed = parse_cg_window_info(
+            &info,
+            own_pid,
+            on_current_space,
+            app_info_for_pid,
+            primary_scale,
+            &screens,
+            true,
+        )?;
+        Some(parsed)
+    }
+
     pub fn list_windows(
         &self,
         filter_pid: Option<u32>,
@@ -435,6 +706,7 @@ impl Backend {
         let by_pid: HashMap<u32, &AppInfo> = apps.iter().map(|a| (a.pid, a)).collect();
 
         let on_screen_ids = on_screen_window_ids();
+        let (primary_scale, screens) = snapshot_screen_scales();
         // SAFETY: CGWindowListCopyWindowInfo returns a retained CFArray or null.
         let list = unsafe { CGWindowListCopyWindowInfo(EXCLUDE_DESKTOP, 0) };
         if list.is_null() {
@@ -452,97 +724,39 @@ impl Backend {
             let info: CFDictionary<CFString, CFType> = unsafe {
                 CFDictionary::wrap_under_get_rule(item.as_CFTypeRef() as CFDictionaryRef)
             };
-            let number = |key: &'static str| {
-                info.find(CFString::from_static_string(key))
-                    .and_then(|v| v.downcast::<CFNumber>())
-                    .and_then(|n| n.to_f64())
-            };
-            let text = |key: &'static str| {
-                info.find(CFString::from_static_string(key))
-                    .and_then(|v| v.downcast::<CFString>())
-                    .map(|s| s.to_string())
-                    .unwrap_or_default()
-            };
-            let Some(pid_f) = number("kCGWindowOwnerPID") else {
-                continue;
-            };
-            let pid = pid_f as u32;
-            if pid == own_pid || number("kCGWindowLayer").unwrap_or(1.0) != 0.0 {
-                continue;
-            }
-            if number("kCGWindowAlpha").unwrap_or(0.0) <= 0.0 {
-                continue;
-            }
-            let Some(window_id) = number("kCGWindowNumber").map(|v| v as u64) else {
-                continue;
-            };
-            let Some(bounds_dict) = info
-                .find(CFString::from_static_string("kCGWindowBounds"))
-                .and_then(|v| v.downcast::<CFDictionary>())
-            else {
-                continue;
-            };
-            // SAFETY: kCGWindowBounds is a CFDictionary of CFString -> CFNumber.
-            let bounds_dict: CFDictionary<CFString, CFType> =
-                unsafe { CFDictionary::wrap_under_get_rule(bounds_dict.as_concrete_TypeRef()) };
-            let side = |key: &'static str| {
-                bounds_dict
-                    .find(CFString::from_static_string(key))
-                    .and_then(|v| v.downcast::<CFNumber>())
-                    .and_then(|n| n.to_f64())
-            };
-            let (Some(x), Some(y), Some(w), Some(h)) =
-                (side("X"), side("Y"), side("Width"), side("Height"))
-            else {
+            let window_id = info
+                .find(CFString::from_static_string("kCGWindowNumber"))
+                .and_then(|v| v.downcast::<CFNumber>())
+                .and_then(|n| n.to_f64())
+                .map(|v| v as u64);
+            let Some(window_id) = window_id else {
                 continue;
             };
             let on_current_space = on_screen_ids.contains(&window_id);
-            let app_info = by_pid.get(&pid).copied();
-            let title = strip_bidi_controls(&text("kCGWindowName"));
-            if on_current_space {
-                if w < 24.0 || h < 24.0 {
-                    continue;
-                }
-            } else if app_info.is_none() || title.is_empty() || w < 64.0 || h < 64.0 {
-                // Skip unnamed off-screen menu-bar and backing windows.
+            let Some(win) = parse_cg_window_info(
+                &info,
+                own_pid,
+                on_current_space,
+                |pid| by_pid.get(&pid).copied().cloned(),
+                primary_scale,
+                &screens,
+                false,
+            ) else {
                 continue;
-            }
-
-            let app_name = {
-                let owner = strip_bidi_controls(&text("kCGWindowOwnerName"));
-                if owner.is_empty() {
-                    app_info.map(|a| a.name.clone()).unwrap_or_default()
-                } else {
-                    owner
-                }
             };
-            let bundle_id = app_info.and_then(|a| a.bundle_id.clone());
 
             if let Some(fp) = filter_pid {
-                if pid != fp {
+                if win.pid != fp {
                     continue;
                 }
             }
             if let Some(ref q) = needle {
-                if !matches_app_filter(&app_name, bundle_id.as_deref(), q) {
+                if !matches_app_filter(&win.app, win.bundle_id.as_deref(), q) {
                     continue;
                 }
             }
 
-            let win = WindowInfo {
-                window_id,
-                pid,
-                app: app_name,
-                bundle_id,
-                title,
-                bounds: Rect { x, y, w, h },
-                scale: backing_scale_for_rect(Rect { x, y, w, h }),
-                frontmost: on_current_space && app_info.is_some_and(|a| a.frontmost),
-                on_current_space,
-                minimized: false,
-                elevated: false,
-            };
-            if on_current_space {
+            if win.on_current_space {
                 on_space_windows.push(win);
             } else {
                 off_space_windows.push(win);
@@ -577,7 +791,6 @@ impl Backend {
         let app_el = unsafe { CFType::wrap_under_create_rule(app_el) };
         // SAFETY: sets per-IPC messaging timeout on app_el.
         unsafe { AXUIElementSetMessagingTimeout(app_el.as_CFTypeRef(), AX_MESSAGING_TIMEOUT_SECS) };
-        enable_browser_ax(&app_el, &window, true);
 
         let deadline = Instant::now()
             + Duration::from_millis(
@@ -586,25 +799,61 @@ impl Backend {
                     .clamp(100, 5000),
             );
 
-        let root_el = find_ax_window(&app_el, &window).unwrap_or_else(|| app_el.clone());
+        let batch_attrs = build_batch_attr_array();
+        let root_el =
+            find_ax_window(&app_el, &window).ok_or_else(|| window_ax_missing_error(&window))?;
 
-        let mut walker = AxWalker {
-            nodes: Vec::with_capacity(max_nodes.min(512)),
-            next_id: 1,
+        let mut walker = self.walk_window_tree(
+            &app_el,
+            &root_el,
+            &window,
             max_nodes,
             max_depth,
             deadline,
-            text_bytes: 0,
-            truncated: false,
-            truncation_reason: None,
-            batch_attrs: build_batch_attr_array(),
-        };
-        walker.walk(&root_el, None, 0, Vec::new());
+            req.include_menus,
+            &batch_attrs,
+        );
 
-        if req.include_menus && !walker.truncated {
-            if let Some(menu_bar) = ax_copy_attr(&app_el, "AXMenuBar") {
-                walker.walk(&menu_bar, None, 0, vec![usize::MAX]);
+        // Dynamic Electron/Chromium/Gecko AX wake-up: if the tree looks nearly empty and
+        // this (pid, proc_start_time) has not been probed yet, enable manual/enhanced AX
+        // and poll in 50ms slices up to 500ms without ever toggling it back off.
+        if walker.interactive_count < 6 && self.mark_proc_unprobed(window.pid) {
+            let mut enhanced_enabled = false;
+            let manual_ok = set_app_ax_bool(&app_el, "AXManualAccessibility");
+            if !manual_ok {
+                enhanced_enabled = set_app_ax_bool(&app_el, "AXEnhancedUserInterface");
             }
+            let wake_deadline = (Instant::now() + AX_WAKE_MAX_WAIT).min(deadline);
+            let mut slice_idx = 0u32;
+            while Instant::now() < wake_deadline && walker.interactive_count < 6 {
+                std::thread::sleep(AX_WAKE_POLL_SLICE);
+                slice_idx += 1;
+                if slice_idx == 1 && !enhanced_enabled {
+                    enhanced_enabled = set_app_ax_bool(&app_el, "AXEnhancedUserInterface");
+                }
+                if let Some(fresh_root) = find_ax_window(&app_el, &window) {
+                    let candidate = self.walk_window_tree(
+                        &app_el,
+                        &fresh_root,
+                        &window,
+                        max_nodes,
+                        max_depth,
+                        deadline,
+                        req.include_menus,
+                        &batch_attrs,
+                    );
+                    if candidate.interactive_count > walker.interactive_count
+                        || candidate.nodes.len() > walker.nodes.len()
+                    {
+                        walker = candidate;
+                    }
+                }
+            }
+        }
+
+        let helper_gen = self.next_state_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Ok(mut cache) = self.element_cache.lock() {
+            cache.insert(window.window_id, helper_gen, walker.handles);
         }
 
         Ok(TreeSnapshot {
@@ -613,7 +862,217 @@ impl Backend {
             truncated: walker.truncated,
             truncation_reason: walker.truncation_reason,
             elapsed_ms: started.elapsed().as_millis() as u64,
+            helper_gen: Some(helper_gen),
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_window_tree<'a>(
+        &self,
+        app_el: &CFType,
+        root_el: &CFType,
+        window: &WindowInfo,
+        max_nodes: usize,
+        max_depth: usize,
+        deadline: Instant,
+        include_menus: bool,
+        batch_attrs: &'a CFArray<CFString>,
+    ) -> AxWalker<'a> {
+        let mut walker = AxWalker {
+            nodes: Vec::with_capacity(max_nodes.min(512)),
+            handles: HashMap::with_capacity(max_nodes.min(256)),
+            next_id: 1,
+            interactive_count: 0,
+            max_nodes,
+            max_depth,
+            deadline,
+            viewport: window.bounds,
+            text_bytes: 0,
+            truncated: false,
+            truncation_reason: None,
+            batch_attrs,
+        };
+        walker.walk(root_el, None, 0, 0, Vec::new());
+
+        if include_menus && !walker.truncated {
+            if let Some(menu_bar) = ax_copy_attr(app_el, "AXMenuBar") {
+                walker.walk(&menu_bar, None, 0, 0, vec![usize::MAX]);
+            }
+        }
+        walker
+    }
+
+    fn mark_proc_unprobed(&self, pid: u32) -> bool {
+        let (sec, usec) = proc_start_time(pid).unwrap_or((0, 0));
+        let key = (pid, sec, usec);
+        let Ok(mut set) = self.probed_ax_procs.lock() else {
+            return false;
+        };
+        if set.contains(&key) {
+            return false;
+        }
+        if set.len() >= MAX_PROBED_PROCS {
+            set.clear();
+        }
+        set.insert(key);
+        true
+    }
+
+    fn resolve_target_element(
+        &self,
+        window: &WindowInfo,
+        req: &ActRequest,
+    ) -> HelperResult<CFType> {
+        if let (Some(gen), Some(node_id)) = (req.helper_gen, req.node_id) {
+            if let Ok(cache) = self.element_cache.lock() {
+                if let Some(el) = cache.get(window.window_id, gen, node_id) {
+                    // SAFETY: setting per-element timeout on cached AXUIElementRef.
+                    unsafe {
+                        AXUIElementSetMessagingTimeout(
+                            el.as_CFTypeRef(),
+                            AX_MESSAGING_TIMEOUT_SECS,
+                        );
+                    }
+                    return Ok(el);
+                }
+            }
+        }
+        let path = req
+            .node_path
+            .as_deref()
+            .ok_or_else(|| HelperError::invalid("action requires a resolved element"))?;
+        resolve_element_by_path(window, path)
+    }
+
+    pub fn clipboard_read(&self) -> HelperResult<Value> {
+        let (text, has_image) = read_general_pasteboard();
+        let has_text = text.as_ref().is_some_and(|s| !s.is_empty());
+        Ok(json!({
+            "text": text.unwrap_or_default(),
+            "hasText": has_text,
+            "hasImage": has_image,
+        }))
+    }
+
+    pub fn clipboard_write(&self, req: &ClipboardWriteRequest) -> HelperResult<Value> {
+        write_pasteboard_text(&req.text, req.transient)?;
+        Ok(json!({
+            "ok": true,
+            "bytes": req.text.len(),
+            "transient": req.transient,
+        }))
+    }
+
+    pub fn launch_app(&self, req: &LaunchRequest) -> HelperResult<Value> {
+        let target = req.app.trim();
+        if target.is_empty() || target.starts_with('-') || target.contains('\0') {
+            return Err(HelperError::invalid(
+                "launch requires a valid app name or bundle ID",
+            ));
+        }
+        #[allow(clippy::disallowed_methods)]
+        let mut cmd = std::process::Command::new("/usr/bin/open");
+        if is_bundle_id(target) {
+            cmd.arg("-b").arg(target);
+        } else {
+            cmd.arg("-a").arg(target);
+        }
+        let output = cmd.output().map_err(|e| {
+            HelperError::new("launch_failed", format!("could not run /usr/bin/open: {e}"))
+        })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(HelperError::new(
+                "launch_failed",
+                if stderr.is_empty() {
+                    format!("could not launch '{target}'")
+                } else {
+                    format!("could not launch '{target}': {stderr}")
+                },
+            ));
+        }
+        Ok(json!({ "ok": true, "launched": target }))
+    }
+
+    fn activate_and_wait(&self, window: &WindowInfo) -> HelperResult<WindowInfo> {
+        self.note_foreground_elevation();
+        activate_pid_and_raise(window)?;
+        let deadline = Instant::now() + ACTIVATE_WAIT_TIMEOUT;
+        while Instant::now() < deadline {
+            let frontmost_ok = frontmost_application_pid() == Some(window.pid);
+            let live = self.lookup_window_by_id(window.window_id);
+            if frontmost_ok {
+                if let Some(ref w) = live {
+                    if w.on_current_space {
+                        return Ok(w.clone());
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let live = self.lookup_window_by_id(window.window_id);
+        let frontmost_ok = frontmost_application_pid() == Some(window.pid);
+        if let Some(w) = live {
+            if frontmost_ok && w.on_current_space {
+                return Ok(w);
+            }
+            if !w.on_current_space {
+                return Err(HelperError::new(
+                    "window_off_space",
+                    format!(
+                        "activated '{}' but window {} remained off the current Space after {}ms",
+                        window.app,
+                        window.window_id,
+                        ACTIVATE_WAIT_TIMEOUT.as_millis()
+                    ),
+                ));
+            }
+        }
+        Err(HelperError::new(
+            "activate_failed",
+            format!(
+                "window {} ({}) did not become frontmost on the current Space within {}ms",
+                window.window_id,
+                window.app,
+                ACTIVATE_WAIT_TIMEOUT.as_millis()
+            ),
+        ))
+    }
+
+    fn schedule_clipboard_restore(
+        &self,
+        snapshot: ClipboardSnapshot,
+        expected_change_count: isize,
+    ) {
+        let gen = self.clipboard_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut guard) = self.clipboard_restore.lock() {
+            let preserved_snapshot = guard
+                .as_ref()
+                .map(|pending| pending.snapshot.clone())
+                .unwrap_or(snapshot);
+            *guard = Some(PendingClipboardRestore {
+                snapshot: preserved_snapshot,
+                expected_change_count,
+                gen,
+            });
+        }
+        let restore_state = Arc::clone(&self.clipboard_restore);
+        std::thread::spawn(move || {
+            std::thread::sleep(CLIPBOARD_RESTORE_DELAY);
+            let pending = {
+                let Ok(mut guard) = restore_state.lock() else {
+                    return;
+                };
+                if guard.as_ref().is_some_and(|p| p.gen == gen) {
+                    guard.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(pending) = pending {
+                restore_pasteboard_if_unchanged(pending.expected_change_count, &pending.snapshot);
+            }
+        });
     }
 
     pub fn screenshot(&self, req: &ScreenshotRequest) -> HelperResult<ScreenshotOutput> {
@@ -666,36 +1125,54 @@ impl Backend {
             return Err(missing_accessibility_error());
         }
 
-        let window = self.resolve_window(req.window_id, req.pid)?;
+        let mut window = self.resolve_window(req.window_id, req.pid)?;
         let agent_id = req.agent_id.as_deref();
         let started_tok = self.abort.snapshot(agent_id, req.escape_gen);
 
-        let delivery = req.delivery;
+        let requested_delivery = req.delivery;
+        let held_delivery = Arc::new(std::sync::atomic::AtomicU8::new(match requested_delivery {
+            Delivery::Foreground => 1,
+            Delivery::Background | Delivery::Auto => 0,
+        }));
+        let held_delivery_ref = Arc::clone(&held_delivery);
         let target_pid = window.pid as i32;
         let target_wid = window.window_id;
         let target_bounds = window.bounds;
         let held = HeldInputs::new(move |input| {
-            release_held_input(input, delivery, target_pid, target_wid, target_bounds);
+            let eff = if held_delivery_ref.load(Ordering::Relaxed) == 1 {
+                Delivery::Foreground
+            } else {
+                Delivery::Background
+            };
+            release_held_input(input, eff, target_pid, target_wid, target_bounds);
         });
+        let set_effective_delivery = |d: Delivery| {
+            held_delivery.store(
+                if d == Delivery::Foreground { 1 } else { 0 },
+                Ordering::Relaxed,
+            );
+        };
 
         self.abort.check(agent_id, started_tok)?;
 
         match req.kind.as_str() {
             "activate" => {
-                if delivery != Delivery::Foreground {
+                if requested_delivery == Delivery::Background {
                     return Err(HelperError::background_unavailable(
-                        "activate raises the window to the foreground; pass delivery: \"foreground\" explicitly.",
+                        "activate raises the window to the foreground; pass delivery: \"auto\" or \"foreground\".",
                     ));
                 }
-                activate_pid(window.pid)?;
-                Ok(json!({ "ok": true, "delivery": "foreground", "windowId": window.window_id }))
+                let live = self.activate_and_wait(&window)?;
+                Ok(json!({
+                    "ok": true,
+                    "delivery": "foreground",
+                    "windowId": live.window_id,
+                    "onCurrentSpace": live.on_current_space,
+                    "frontmost": true,
+                }))
             }
             "invoke" => {
-                let path = req
-                    .node_path
-                    .as_deref()
-                    .ok_or_else(|| HelperError::invalid("invoke requires a resolved element"))?;
-                let el = resolve_element_by_path(&window, path)?;
+                let el = self.resolve_target_element(&window, req)?;
                 verify_element_identity(&el, req)?;
                 if perform_ax_action(&el, "AXPress")
                     || perform_ax_action(&el, "AXConfirm")
@@ -706,7 +1183,7 @@ impl Backend {
                     );
                 }
                 Err(HelperError::background_unavailable(
-                    "Element did not accept AXPress/AXConfirm/AXOpen; use click with coordinates or foreground delivery.",
+                    "Element did not accept AXPress/AXConfirm/AXOpen; use click instead.",
                 ))
             }
             "set_value" => {
@@ -714,17 +1191,13 @@ impl Backend {
                 if !req.vault_fill && unsafe { IsSecureEventInputEnabled() != 0 } {
                     return Err(HelperError::secure_input());
                 }
-                let path = req
-                    .node_path
-                    .as_deref()
-                    .ok_or_else(|| HelperError::invalid("set_value requires a resolved element"))?;
                 let val = req
                     .text
                     .as_deref()
                     .ok_or_else(|| HelperError::invalid("set_value requires text"))?;
-                let el = resolve_element_by_path(&window, path)?;
-                verify_element_identity(&el, req)?;
-                if !req.vault_fill && is_ax_secure_field(&el) {
+                let el = self.resolve_target_element(&window, req)?;
+                let verified = verify_element_identity(&el, req)?;
+                if !req.vault_fill && verified.is_secure {
                     return Err(HelperError::secure_input());
                 }
                 let cf_val = CFString::new(val);
@@ -745,10 +1218,7 @@ impl Backend {
                 }
             }
             "select_text" => {
-                let path = req.node_path.as_deref().ok_or_else(|| {
-                    HelperError::invalid("select_text requires a resolved element")
-                })?;
-                let el = resolve_element_by_path(&window, path)?;
+                let el = self.resolve_target_element(&window, req)?;
                 verify_element_identity(&el, req)?;
                 let range = CFRange {
                     location: req.selection_start.unwrap_or(0) as isize,
@@ -787,27 +1257,45 @@ impl Backend {
                 if req.menu_path.is_empty() {
                     return Err(HelperError::invalid("invoke_menu requires menuPath"));
                 }
+                let effective = match requested_delivery {
+                    Delivery::Foreground => Delivery::Foreground,
+                    Delivery::Auto | Delivery::Background => Delivery::Background,
+                };
+                set_effective_delivery(effective);
                 let probe = MacPreflightProbe { backend: self };
-                if delivery == Delivery::Foreground {
-                    activate_pid(window.pid)?;
-                    wait_for_focus_owner(&probe, window.pid, Duration::from_millis(150));
+                if effective == Delivery::Foreground {
+                    window = self.activate_and_wait(&window)?;
                 }
-                let report = evaluate_focus_preflight(
+                let mut report = evaluate_focus_preflight(
                     &probe,
                     &FocusPreflightInput {
                         window: &window,
                         action_kind: "invoke_menu",
+                        delivery: effective,
                     },
                 );
+                if !report.ok
+                    && requested_delivery == Delivery::Auto
+                    && is_healable_preflight(&report)
+                {
+                    window = self.activate_and_wait(&window)?;
+                    report = evaluate_focus_preflight(
+                        &probe,
+                        &FocusPreflightInput {
+                            window: &window,
+                            action_kind: "invoke_menu",
+                            delivery: Delivery::Foreground,
+                        },
+                    );
+                }
                 if !report.ok {
                     return Err(HelperError::preflight(&report));
                 }
                 invoke_menu_path(window.pid, &req.menu_path)?;
                 Ok(json!({
                     "ok": true,
-                    "delivery": delivery,
+                    "delivery": effective,
                     "route": "ax_menu",
-                    "preflight": report.summary_json(),
                 }))
             }
             "window_frame" => {
@@ -818,15 +1306,13 @@ impl Backend {
                 Ok(json!({ "ok": true, "delivery": "background", "route": "ax_frame" }))
             }
             "click" | "double_click" | "right_click" => {
-                // Verify live element identity whenever a token/nodePath was supplied, even for
-                // foreground or double/right clicks, before falling back to coordinates.
                 let mut verified_center: Option<(f64, f64)> = None;
                 let mut live_element_bounds: Option<Rect> = None;
-                if let Some(path) = req.node_path.as_deref() {
-                    let el = resolve_element_by_path(&window, path)?;
-                    verify_element_identity(&el, req)?;
+                if req.node_id.is_some() || req.node_path.is_some() {
+                    let el = self.resolve_target_element(&window, req)?;
+                    let verified = verify_element_identity(&el, req)?;
                     if req.kind == "click"
-                        && delivery == Delivery::Background
+                        && requested_delivery != Delivery::Foreground
                         && perform_ax_action(&el, "AXPress")
                     {
                         return Ok(json!({
@@ -835,38 +1321,32 @@ impl Backend {
                             "route": "ax_press"
                         }));
                     }
-                    let pos = ax_copy_attr(&el, "AXPosition")
-                        .and_then(|v| read_ax_point(v.as_CFTypeRef()));
-                    let sz =
-                        ax_copy_attr(&el, "AXSize").and_then(|v| read_ax_size(v.as_CFTypeRef()));
-                    if let (Some(p), Some(s)) = (pos, sz) {
-                        if s.width > 0.0 && s.height > 0.0 {
-                            live_element_bounds = Some(Rect {
-                                x: p.x,
-                                y: p.y,
-                                w: s.width,
-                                h: s.height,
-                            });
-                            verified_center = Some((p.x + s.width * 0.5, p.y + s.height * 0.5));
-                        }
+                    if let Some(b) = verified.bounds {
+                        live_element_bounds = Some(b);
+                        verified_center = Some(b.center());
                     }
                 }
                 let (x, y) = match (req.x, req.y) {
                     (Some(x), Some(y)) => (x, y),
                     _ => match verified_center {
                         Some(pt) => pt,
-                        None => resolve_action_point(&window, req)?,
+                        None => self.resolve_action_point(&window, req)?,
                     },
                 };
-                let (cx, cy) = clamp_to_displays(x, y);
+                let (mut cx, mut cy) = clamp_to_displays(x, y);
                 let clicks = if req.kind == "double_click" { 2 } else { 1 };
                 let right = req.kind == "right_click";
                 let probe = MacPreflightProbe { backend: self };
-                if delivery == Delivery::Foreground {
-                    activate_pid(window.pid)?;
-                    wait_for_focus_owner(&probe, window.pid, Duration::from_millis(150));
+                let mut effective = match requested_delivery {
+                    Delivery::Foreground => Delivery::Foreground,
+                    Delivery::Background => Delivery::Background,
+                    Delivery::Auto => Delivery::Background,
+                };
+                if effective == Delivery::Foreground {
+                    window = self.activate_and_wait(&window)?;
                 }
-                let report = evaluate_pointer_preflight(
+                set_effective_delivery(effective);
+                let mut report = evaluate_pointer_preflight(
                     &probe,
                     &PointerPreflightInput {
                         window: &window,
@@ -877,15 +1357,50 @@ impl Backend {
                         bounds_tolerance_px: req
                             .bounds_tolerance_px
                             .unwrap_or(DEFAULT_BOUNDS_TOLERANCE_PX),
+                        delivery: effective,
                     },
                 );
+                if !report.ok
+                    && requested_delivery == Delivery::Auto
+                    && is_healable_preflight(&report)
+                {
+                    effective = Delivery::Foreground;
+                    set_effective_delivery(effective);
+                    window = self.activate_and_wait(&window)?;
+                    if req.node_id.is_some() || req.node_path.is_some() {
+                        if let Ok(el) = self.resolve_target_element(&window, req) {
+                            if let Ok(v) = verify_element_identity(&el, req) {
+                                if let Some(b) = v.bounds {
+                                    live_element_bounds = Some(b);
+                                    let (nx, ny) = clamp_to_displays(b.center().0, b.center().1);
+                                    cx = nx;
+                                    cy = ny;
+                                }
+                            }
+                        }
+                    }
+                    report = evaluate_pointer_preflight(
+                        &probe,
+                        &PointerPreflightInput {
+                            window: &window,
+                            points: vec![(cx, cy)],
+                            expected_window_bounds: Some(window.bounds),
+                            expected_element_bounds: live_element_bounds,
+                            live_element_bounds,
+                            bounds_tolerance_px: req
+                                .bounds_tolerance_px
+                                .unwrap_or(DEFAULT_BOUNDS_TOLERANCE_PX),
+                            delivery: effective,
+                        },
+                    );
+                }
                 if !report.ok {
                     return Err(HelperError::preflight(&report));
                 }
                 self.abort.check(agent_id, started_tok)?;
                 send_mouse_click(
                     &window,
-                    delivery,
+                    effective,
                     cx,
                     cy,
                     right,
@@ -895,50 +1410,45 @@ impl Backend {
                     agent_id,
                     started_tok,
                 )?;
+                if effective == Delivery::Foreground {
+                    self.note_agent_cursor(cx, cy);
+                }
                 Ok(json!({
                     "ok": true,
-                    "delivery": delivery,
-                    "route": if delivery == Delivery::Background { "cgevent_pid" } else { "cgevent_hid" },
+                    "delivery": effective,
+                    "route": if effective == Delivery::Background { "cgevent_pid" } else { "cgevent_hid" },
                     "point": { "x": cx, "y": cy },
-                    "preflight": report.summary_json(),
                 }))
             }
             "move" => {
                 let mut verified_center: Option<(f64, f64)> = None;
                 let mut live_element_bounds: Option<Rect> = None;
-                if let Some(path) = req.node_path.as_deref() {
-                    let el = resolve_element_by_path(&window, path)?;
-                    verify_element_identity(&el, req)?;
-                    let pos = ax_copy_attr(&el, "AXPosition")
-                        .and_then(|v| read_ax_point(v.as_CFTypeRef()));
-                    let sz =
-                        ax_copy_attr(&el, "AXSize").and_then(|v| read_ax_size(v.as_CFTypeRef()));
-                    if let (Some(p), Some(s)) = (pos, sz) {
-                        if s.width > 0.0 && s.height > 0.0 {
-                            live_element_bounds = Some(Rect {
-                                x: p.x,
-                                y: p.y,
-                                w: s.width,
-                                h: s.height,
-                            });
-                            verified_center = Some((p.x + s.width * 0.5, p.y + s.height * 0.5));
-                        }
+                if req.node_id.is_some() || req.node_path.is_some() {
+                    let el = self.resolve_target_element(&window, req)?;
+                    let verified = verify_element_identity(&el, req)?;
+                    if let Some(b) = verified.bounds {
+                        live_element_bounds = Some(b);
+                        verified_center = Some(b.center());
                     }
                 }
                 let (x, y) = match (req.x, req.y) {
                     (Some(x), Some(y)) => (x, y),
                     _ => match verified_center {
                         Some(pt) => pt,
-                        None => resolve_action_point(&window, req)?,
+                        None => self.resolve_action_point(&window, req)?,
                     },
                 };
                 let (cx, cy) = clamp_to_displays(x, y);
                 let probe = MacPreflightProbe { backend: self };
-                if delivery == Delivery::Foreground {
-                    activate_pid(window.pid)?;
-                    wait_for_focus_owner(&probe, window.pid, Duration::from_millis(150));
+                let mut effective = match requested_delivery {
+                    Delivery::Foreground => Delivery::Foreground,
+                    Delivery::Background | Delivery::Auto => Delivery::Background,
+                };
+                if effective == Delivery::Foreground {
+                    window = self.activate_and_wait(&window)?;
                 }
-                let report = evaluate_pointer_preflight(
+                set_effective_delivery(effective);
+                let mut report = evaluate_pointer_preflight(
                     &probe,
                     &PointerPreflightInput {
                         window: &window,
@@ -949,32 +1459,62 @@ impl Backend {
                         bounds_tolerance_px: req
                             .bounds_tolerance_px
                             .unwrap_or(DEFAULT_BOUNDS_TOLERANCE_PX),
+                        delivery: effective,
                     },
                 );
+                if !report.ok
+                    && requested_delivery == Delivery::Auto
+                    && is_healable_preflight(&report)
+                {
+                    effective = Delivery::Foreground;
+                    set_effective_delivery(effective);
+                    window = self.activate_and_wait(&window)?;
+                    report = evaluate_pointer_preflight(
+                        &probe,
+                        &PointerPreflightInput {
+                            window: &window,
+                            points: vec![(cx, cy)],
+                            expected_window_bounds: Some(window.bounds),
+                            expected_element_bounds: live_element_bounds,
+                            live_element_bounds,
+                            bounds_tolerance_px: req
+                                .bounds_tolerance_px
+                                .unwrap_or(DEFAULT_BOUNDS_TOLERANCE_PX),
+                            delivery: effective,
+                        },
+                    );
+                }
                 if !report.ok {
                     return Err(HelperError::preflight(&report));
                 }
                 self.abort.check(agent_id, started_tok)?;
-                send_mouse_move(&window, delivery, cx, cy);
+                send_mouse_move(&window, effective, cx, cy);
+                if effective == Delivery::Foreground {
+                    self.note_agent_cursor(cx, cy);
+                }
                 Ok(json!({
                     "ok": true,
-                    "delivery": delivery,
-                    "route": if delivery == Delivery::Background { "cgevent_pid" } else { "cgevent_hid" },
+                    "delivery": effective,
+                    "route": if effective == Delivery::Background { "cgevent_pid" } else { "cgevent_hid" },
                     "point": { "x": cx, "y": cy },
-                    "preflight": report.summary_json(),
                 }))
             }
             "scroll" => {
-                let (x, y) =
-                    resolve_action_point(&window, req).unwrap_or_else(|_| window.bounds.center());
+                let (x, y) = self
+                    .resolve_action_point(&window, req)
+                    .unwrap_or_else(|_| window.bounds.center());
                 let dx = req.delta_x.unwrap_or(0.0).round() as i32;
                 let dy = req.delta_y.unwrap_or(-240.0).round() as i32;
                 let probe = MacPreflightProbe { backend: self };
-                if delivery == Delivery::Foreground {
-                    activate_pid(window.pid)?;
-                    wait_for_focus_owner(&probe, window.pid, Duration::from_millis(150));
+                let mut effective = match requested_delivery {
+                    Delivery::Foreground => Delivery::Foreground,
+                    Delivery::Background | Delivery::Auto => Delivery::Background,
+                };
+                if effective == Delivery::Foreground {
+                    window = self.activate_and_wait(&window)?;
                 }
-                let report = evaluate_pointer_preflight(
+                set_effective_delivery(effective);
+                let mut report = evaluate_pointer_preflight(
                     &probe,
                     &PointerPreflightInput {
                         window: &window,
@@ -985,39 +1525,70 @@ impl Backend {
                         bounds_tolerance_px: req
                             .bounds_tolerance_px
                             .unwrap_or(DEFAULT_BOUNDS_TOLERANCE_PX),
+                        delivery: effective,
                     },
                 );
+                if !report.ok
+                    && requested_delivery == Delivery::Auto
+                    && is_healable_preflight(&report)
+                {
+                    effective = Delivery::Foreground;
+                    set_effective_delivery(effective);
+                    window = self.activate_and_wait(&window)?;
+                    report = evaluate_pointer_preflight(
+                        &probe,
+                        &PointerPreflightInput {
+                            window: &window,
+                            points: vec![(x, y)],
+                            expected_window_bounds: Some(window.bounds),
+                            expected_element_bounds: req.node_bounds,
+                            live_element_bounds: None,
+                            bounds_tolerance_px: req
+                                .bounds_tolerance_px
+                                .unwrap_or(DEFAULT_BOUNDS_TOLERANCE_PX),
+                            delivery: effective,
+                        },
+                    );
+                }
                 if !report.ok {
                     return Err(HelperError::preflight(&report));
                 }
                 self.abort.check(agent_id, started_tok)?;
-                send_scroll(&window, delivery, x, y, dx, dy)?;
+                send_scroll(&window, effective, x, y, dx, dy)?;
+                if effective == Delivery::Foreground {
+                    self.note_agent_cursor(x, y);
+                }
                 Ok(json!({
                     "ok": true,
-                    "delivery": delivery,
+                    "delivery": effective,
                     "deltaX": dx,
                     "deltaY": dy,
-                    "preflight": report.summary_json(),
                 }))
             }
             "drag" => {
-                if delivery == Delivery::Background && is_electron_like(&window) {
+                if requested_delivery == Delivery::Background && is_electron_like(&window) {
                     return Err(HelperError::background_unavailable(
-                        "Inactive Electron/Chromium windows drop background drags on macOS; retry with delivery: \"foreground\" or use browser_drive for web apps.",
+                        "Inactive Electron/Chromium windows drop background drags on macOS; retry with delivery: \"auto\" or \"foreground\".",
                     ));
                 }
-                let (x0, y0) = resolve_action_point(&window, req)?;
+                let (x0, y0) = self.resolve_action_point(&window, req)?;
                 let (Some(x1), Some(y1)) = (req.to_x, req.to_y) else {
                     return Err(HelperError::invalid("drag requires toX and toY"));
                 };
                 let (sx, sy) = clamp_to_displays(x0, y0);
                 let (ex, ey) = clamp_to_displays(x1, y1);
                 let probe = MacPreflightProbe { backend: self };
-                if delivery == Delivery::Foreground {
-                    activate_pid(window.pid)?;
-                    wait_for_focus_owner(&probe, window.pid, Duration::from_millis(150));
+                let mut effective = match requested_delivery {
+                    Delivery::Foreground => Delivery::Foreground,
+                    Delivery::Background => Delivery::Background,
+                    Delivery::Auto if is_electron_like(&window) => Delivery::Foreground,
+                    Delivery::Auto => Delivery::Background,
+                };
+                if effective == Delivery::Foreground {
+                    window = self.activate_and_wait(&window)?;
                 }
-                let report = evaluate_pointer_preflight(
+                set_effective_delivery(effective);
+                let mut report = evaluate_pointer_preflight(
                     &probe,
                     &PointerPreflightInput {
                         window: &window,
@@ -1028,14 +1599,37 @@ impl Backend {
                         bounds_tolerance_px: req
                             .bounds_tolerance_px
                             .unwrap_or(DEFAULT_BOUNDS_TOLERANCE_PX),
+                        delivery: effective,
                     },
                 );
+                if !report.ok
+                    && requested_delivery == Delivery::Auto
+                    && is_healable_preflight(&report)
+                {
+                    effective = Delivery::Foreground;
+                    set_effective_delivery(effective);
+                    window = self.activate_and_wait(&window)?;
+                    report = evaluate_pointer_preflight(
+                        &probe,
+                        &PointerPreflightInput {
+                            window: &window,
+                            points: vec![(sx, sy), (ex, ey)],
+                            expected_window_bounds: Some(window.bounds),
+                            expected_element_bounds: req.node_bounds,
+                            live_element_bounds: None,
+                            bounds_tolerance_px: req
+                                .bounds_tolerance_px
+                                .unwrap_or(DEFAULT_BOUNDS_TOLERANCE_PX),
+                            delivery: effective,
+                        },
+                    );
+                }
                 if !report.ok {
                     return Err(HelperError::preflight(&report));
                 }
                 send_drag(
                     &window,
-                    delivery,
+                    effective,
                     sx,
                     sy,
                     ex,
@@ -1045,10 +1639,120 @@ impl Backend {
                     agent_id,
                     started_tok,
                 )?;
+                if effective == Delivery::Foreground {
+                    self.note_agent_cursor(ex, ey);
+                }
                 Ok(json!({
                     "ok": true,
-                    "delivery": delivery,
-                    "preflight": report.summary_json(),
+                    "delivery": effective,
+                }))
+            }
+            "paste_text" => {
+                // SAFETY: IsSecureEventInputEnabled takes no arguments.
+                if unsafe { IsSecureEventInputEnabled() != 0 } {
+                    return Err(HelperError::secure_input());
+                }
+                let text = req
+                    .text
+                    .as_deref()
+                    .ok_or_else(|| HelperError::invalid("paste_text requires text"))?;
+                if req.node_id.is_some() || req.node_path.is_some() {
+                    let el = self.resolve_target_element(&window, req)?;
+                    let verified = verify_element_identity(&el, req)?;
+                    if verified.is_secure {
+                        return Err(HelperError::secure_input());
+                    }
+                    let _ = set_ax_focused(&el);
+                }
+                let probe = MacPreflightProbe { backend: self };
+                let effective = match requested_delivery {
+                    Delivery::Background => Delivery::Background,
+                    Delivery::Auto | Delivery::Foreground => Delivery::Foreground,
+                };
+                set_effective_delivery(effective);
+                if effective == Delivery::Foreground {
+                    window = self.activate_and_wait(&window)?;
+                } else {
+                    post_slps_focus_without_raise(window.pid as i32, window.window_id);
+                }
+                let report = evaluate_focus_preflight(
+                    &probe,
+                    &FocusPreflightInput {
+                        window: &window,
+                        action_kind: "paste_text",
+                        delivery: effective,
+                    },
+                );
+                if !report.ok {
+                    return Err(HelperError::preflight(&report));
+                }
+                self.abort.check(agent_id, started_tok)?;
+                let snapshot = snapshot_pasteboard();
+                let change_count = write_pasteboard_text(text, true)?;
+                if req.replace {
+                    send_key_combo(&window, effective, "a", &["meta".into()], &held)?;
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                send_key_combo(&window, effective, "v", &["meta".into()], &held)?;
+                self.schedule_clipboard_restore(snapshot, change_count);
+                Ok(json!({
+                    "ok": true,
+                    "delivery": effective,
+                    "route": "transient_paste",
+                    "bytes": text.len(),
+                }))
+            }
+            "paste_image" => {
+                // SAFETY: IsSecureEventInputEnabled takes no arguments.
+                if unsafe { IsSecureEventInputEnabled() != 0 } {
+                    return Err(HelperError::secure_input());
+                }
+                let raw_path = req
+                    .path
+                    .as_deref()
+                    .ok_or_else(|| HelperError::invalid("paste_image requires path"))?;
+                let (canonical_path, png_bytes) = load_and_transcode_image_to_png(raw_path)?;
+                if req.node_id.is_some() || req.node_path.is_some() {
+                    let el = self.resolve_target_element(&window, req)?;
+                    let verified = verify_element_identity(&el, req)?;
+                    if verified.is_secure {
+                        return Err(HelperError::secure_input());
+                    }
+                    let _ = set_ax_focused(&el);
+                }
+                let probe = MacPreflightProbe { backend: self };
+                let effective = match requested_delivery {
+                    Delivery::Background => Delivery::Background,
+                    Delivery::Auto | Delivery::Foreground => Delivery::Foreground,
+                };
+                set_effective_delivery(effective);
+                if effective == Delivery::Foreground {
+                    window = self.activate_and_wait(&window)?;
+                } else {
+                    post_slps_focus_without_raise(window.pid as i32, window.window_id);
+                }
+                let report = evaluate_focus_preflight(
+                    &probe,
+                    &FocusPreflightInput {
+                        window: &window,
+                        action_kind: "paste_image",
+                        delivery: effective,
+                    },
+                );
+                if !report.ok {
+                    return Err(HelperError::preflight(&report));
+                }
+                self.abort.check(agent_id, started_tok)?;
+                let snapshot = snapshot_pasteboard();
+                let change_count = write_pasteboard_image(&canonical_path, &png_bytes)?;
+                send_key_combo(&window, effective, "v", &["meta".into()], &held)?;
+                self.schedule_clipboard_restore(snapshot, change_count);
+                Ok(json!({
+                    "ok": true,
+                    "delivery": effective,
+                    "route": "transient_paste_image",
+                    "path": canonical_path.to_string_lossy(),
+                    "bytes": png_bytes.len(),
                 }))
             }
             "type" | "fill" => {
@@ -1061,10 +1765,10 @@ impl Backend {
                     .as_deref()
                     .ok_or_else(|| HelperError::invalid("type/fill requires text"))?;
 
-                if let Some(path) = req.node_path.as_deref() {
-                    let el = resolve_element_by_path(&window, path)?;
-                    verify_element_identity(&el, req)?;
-                    if !req.vault_fill && is_ax_secure_field(&el) {
+                if req.node_id.is_some() || req.node_path.is_some() {
+                    let el = self.resolve_target_element(&window, req)?;
+                    let verified = verify_element_identity(&el, req)?;
+                    if !req.vault_fill && verified.is_secure {
                         return Err(HelperError::secure_input());
                     }
                     if req.kind == "fill" || req.replace {
@@ -1088,34 +1792,74 @@ impl Backend {
                     let _ = set_ax_focused(&el);
                 }
 
+                let use_paste = should_use_transient_paste(text, req.vault_fill);
                 let probe = MacPreflightProbe { backend: self };
-                if delivery == Delivery::Foreground {
-                    activate_pid(window.pid)?;
-                    wait_for_focus_owner(&probe, window.pid, Duration::from_millis(150));
+                let mut effective = match requested_delivery {
+                    Delivery::Foreground => Delivery::Foreground,
+                    Delivery::Background => Delivery::Background,
+                    Delivery::Auto if use_paste => Delivery::Foreground,
+                    Delivery::Auto => Delivery::Background,
+                };
+                set_effective_delivery(effective);
+                if effective == Delivery::Foreground {
+                    window = self.activate_and_wait(&window)?;
                 } else {
                     post_slps_focus_without_raise(window.pid as i32, window.window_id);
                 }
-                let report = evaluate_focus_preflight(
+                let mut report = evaluate_focus_preflight(
                     &probe,
                     &FocusPreflightInput {
                         window: &window,
                         action_kind: &req.kind,
+                        delivery: effective,
                     },
                 );
+                if !report.ok
+                    && requested_delivery == Delivery::Auto
+                    && is_healable_preflight(&report)
+                {
+                    effective = Delivery::Foreground;
+                    set_effective_delivery(effective);
+                    window = self.activate_and_wait(&window)?;
+                    report = evaluate_focus_preflight(
+                        &probe,
+                        &FocusPreflightInput {
+                            window: &window,
+                            action_kind: &req.kind,
+                            delivery: effective,
+                        },
+                    );
+                }
                 if !report.ok {
                     return Err(HelperError::preflight(&report));
                 }
 
+                if use_paste {
+                    let snapshot = snapshot_pasteboard();
+                    let change_count = write_pasteboard_text(text, true)?;
+                    if req.replace {
+                        send_key_combo(&window, effective, "a", &["meta".into()], &held)?;
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    send_key_combo(&window, effective, "v", &["meta".into()], &held)?;
+                    self.schedule_clipboard_restore(snapshot, change_count);
+                    return Ok(json!({
+                        "ok": true,
+                        "delivery": effective,
+                        "route": "transient_paste",
+                    }));
+                }
+
                 if req.replace {
-                    send_key_combo(&window, delivery, "a", &["meta".into()], &held)?;
+                    send_key_combo(&window, effective, "a", &["meta".into()], &held)?;
                     std::thread::sleep(Duration::from_millis(15));
-                    send_key_combo(&window, delivery, "backspace", &[], &held)?;
+                    send_key_combo(&window, effective, "backspace", &[], &held)?;
                     std::thread::sleep(Duration::from_millis(15));
                 }
 
                 send_unicode_text(
                     &window,
-                    delivery,
+                    effective,
                     text,
                     req.vault_fill,
                     &self.abort,
@@ -1124,9 +1868,8 @@ impl Backend {
                 )?;
                 Ok(json!({
                     "ok": true,
-                    "delivery": delivery,
-                    "route": if delivery == Delivery::Background { "cgevent_pid_unicode" } else { "cgevent_hid_unicode" },
-                    "preflight": report.summary_json(),
+                    "delivery": effective,
+                    "route": if effective == Delivery::Background { "cgevent_pid_unicode" } else { "cgevent_hid_unicode" },
                 }))
             }
             "key" => {
@@ -1139,29 +1882,49 @@ impl Backend {
                     .as_deref()
                     .ok_or_else(|| HelperError::invalid("key action requires key"))?;
                 let probe = MacPreflightProbe { backend: self };
-                if delivery == Delivery::Foreground {
-                    activate_pid(window.pid)?;
-                    wait_for_focus_owner(&probe, window.pid, Duration::from_millis(150));
+                let mut effective = match requested_delivery {
+                    Delivery::Foreground => Delivery::Foreground,
+                    Delivery::Background | Delivery::Auto => Delivery::Background,
+                };
+                set_effective_delivery(effective);
+                if effective == Delivery::Foreground {
+                    window = self.activate_and_wait(&window)?;
                 } else {
                     post_slps_focus_without_raise(window.pid as i32, window.window_id);
                 }
-                let report = evaluate_focus_preflight(
+                let mut report = evaluate_focus_preflight(
                     &probe,
                     &FocusPreflightInput {
                         window: &window,
                         action_kind: "key",
+                        delivery: effective,
                     },
                 );
+                if !report.ok
+                    && requested_delivery == Delivery::Auto
+                    && is_healable_preflight(&report)
+                {
+                    effective = Delivery::Foreground;
+                    set_effective_delivery(effective);
+                    window = self.activate_and_wait(&window)?;
+                    report = evaluate_focus_preflight(
+                        &probe,
+                        &FocusPreflightInput {
+                            window: &window,
+                            action_kind: "key",
+                            delivery: effective,
+                        },
+                    );
+                }
                 if !report.ok {
                     return Err(HelperError::preflight(&report));
                 }
                 self.abort.check(agent_id, started_tok)?;
-                send_key_combo(&window, delivery, key, &req.modifiers, &held)?;
+                send_key_combo(&window, effective, key, &req.modifiers, &held)?;
                 Ok(json!({
                     "ok": true,
-                    "delivery": delivery,
+                    "delivery": effective,
                     "key": key,
-                    "preflight": report.summary_json(),
                 }))
             }
             other => Err(HelperError::invalid(format!(
@@ -1305,21 +2068,46 @@ impl Backend {
     }
 
     fn resolve_window(&self, window_id: Option<u64>, pid: Option<u32>) -> HelperResult<WindowInfo> {
-        let windows = self.list_windows(pid, None)?;
         if let Some(wid) = window_id {
-            return windows
-                .into_iter()
-                .find(|w| w.window_id == wid)
-                .ok_or_else(|| {
-                    HelperError::not_found(format!(
-                        "window {wid} is not on the current Space or has closed"
-                    ))
-                });
+            if let Some(win) = self.lookup_window_by_id(wid) {
+                if pid.is_none_or(|p| p == win.pid) {
+                    return Ok(win);
+                }
+            }
+            return Err(HelperError::not_found(format!(
+                "window {wid} is not available or has closed"
+            )));
         }
+        let windows = self.list_windows(pid, None)?;
         windows
             .into_iter()
             .next()
             .ok_or_else(|| HelperError::not_found("no matching on-screen window found"))
+    }
+
+    fn resolve_action_point(
+        &self,
+        window: &WindowInfo,
+        req: &ActRequest,
+    ) -> HelperResult<(f64, f64)> {
+        if let (Some(x), Some(y)) = (req.x, req.y) {
+            return Ok((x, y));
+        }
+        if let Some(bounds) = req.node_bounds {
+            if bounds.is_valid() {
+                return Ok(bounds.center());
+            }
+        }
+        if req.node_id.is_some() || req.node_path.is_some() {
+            if let Ok(el) = self.resolve_target_element(window, req) {
+                if let Some(b) = ax_element_bounds(&el) {
+                    return Ok(b.center());
+                }
+            }
+        }
+        Err(HelperError::invalid(
+            "action requires coordinates (x, y) or a target element with bounds",
+        ))
     }
 }
 
@@ -1352,10 +2140,11 @@ struct MacPreflightProbe<'a> {
 
 impl PreflightProbe for MacPreflightProbe<'_> {
     fn live_window(&self, window_id: u64, pid: u32) -> Option<LiveWindowState> {
-        let windows = self.backend.list_windows(Some(pid), None).ok()?;
-        let win = windows.into_iter().find(|w| w.window_id == window_id)?;
-        let apps = self.backend.list_apps().ok().unwrap_or_default();
-        let app_hidden = apps.iter().find(|a| a.pid == pid).is_some_and(|a| a.hidden);
+        let win = self.backend.lookup_window_by_id(window_id)?;
+        if win.pid != pid {
+            return None;
+        }
+        let app_hidden = app_info_for_pid(pid).is_some_and(|a| a.hidden);
         let minimized = ax_window_minimized(&win).unwrap_or(win.minimized);
         Some(LiveWindowState {
             exists: true,
@@ -1405,12 +2194,7 @@ impl PreflightProbe for MacPreflightProbe<'_> {
                             role,
                         };
                     }
-                    let app = self
-                        .backend
-                        .list_apps()
-                        .ok()
-                        .and_then(|apps| apps.into_iter().find(|a| a.pid == hit_pid_u32))
-                        .map(|a| a.name);
+                    let app = app_info_for_pid(hit_pid_u32).map(|a| a.name);
                     return HitTestResult::WrongOwner {
                         pid: hit_pid_u32,
                         app,
@@ -1558,16 +2342,642 @@ impl PreflightProbe for MacPreflightProbe<'_> {
     }
 }
 
-fn wait_for_focus_owner(probe: &MacPreflightProbe<'_>, target_pid: u32, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if matches!(
-            probe.focus_owner(),
-            FocusOwnerResult::Owner { pid, .. } if pid == target_pid
-        ) {
+fn is_healable_preflight(report: &PreflightReport) -> bool {
+    let security_blocked = report.checks.iter().any(|c| {
+        c.check == PreflightCheck::NotOccluded
+            && c.status == PreflightStatus::Fail
+            && c.details
+                .as_ref()
+                .and_then(|d| d.get("securitySurface"))
+                .and_then(Value::as_bool)
+                == Some(true)
+    });
+    if security_blocked {
+        return false;
+    }
+    matches!(
+        report.failed_check,
+        Some(
+            PreflightCheck::Visible
+                | PreflightCheck::NotOccluded
+                | PreflightCheck::BoundsTolerance
+                | PreflightCheck::FocusOwner
+        )
+    )
+}
+
+fn frontmost_application_pid() -> Option<u32> {
+    let mut out = None;
+    autoreleasepool(|_| {
+        let Some(ws_cls) = AnyClass::get(c"NSWorkspace") else {
             return;
+        };
+        // SAFETY: NSWorkspace.sharedWorkspace.frontmostApplication returns an optional NSRunningApplication.
+        unsafe {
+            let ws: Retained<AnyObject> = msg_send![ws_cls, sharedWorkspace];
+            let app: Option<Retained<AnyObject>> = msg_send![&*ws, frontmostApplication];
+            if let Some(app) = app {
+                let pid: i32 = msg_send![&*app, processIdentifier];
+                if pid > 0 {
+                    out = Some(pid as u32);
+                }
+            }
         }
-        std::thread::sleep(Duration::from_millis(15));
+    });
+    out
+}
+
+fn current_mouse_location() -> Option<CGPoint> {
+    // SAFETY: CGEventCreate(NULL) returns a retained dummy event holding the current cursor location.
+    let ev = unsafe { CGEventCreate(std::ptr::null_mut()) };
+    if ev.is_null() {
+        return None;
+    }
+    // SAFETY: ev is a valid non-null CGEventRef.
+    let pt = unsafe { CGEventGetLocation(ev) };
+    // SAFETY: releasing retained CGEventRef.
+    unsafe { CFRelease(ev) };
+    Some(pt)
+}
+
+fn app_info_for_pid(pid: u32) -> Option<AppInfo> {
+    let mut out = None;
+    autoreleasepool(|_| {
+        let Some(cls) = AnyClass::get(c"NSRunningApplication") else {
+            return;
+        };
+        // SAFETY: O(1) lookup of NSRunningApplication by process identifier.
+        unsafe {
+            let app: Option<Retained<AnyObject>> =
+                msg_send![cls, runningApplicationWithProcessIdentifier: pid as i32];
+            if let Some(app) = app {
+                let name: Option<Retained<NSString>> = msg_send![&*app, localizedName];
+                let bundle: Option<Retained<NSString>> = msg_send![&*app, bundleIdentifier];
+                let exe_url: Option<Retained<AnyObject>> = msg_send![&*app, executableURL];
+                let executable = exe_url.and_then(|url| {
+                    let path: Option<Retained<NSString>> = msg_send![&*url, path];
+                    path.map(|s| s.to_string())
+                });
+                let frontmost: bool = msg_send![&*app, isActive];
+                let hidden: bool = msg_send![&*app, isHidden];
+                out = Some(AppInfo {
+                    pid,
+                    name: name
+                        .map(|s| strip_bidi_controls(&s.to_string()))
+                        .unwrap_or_default(),
+                    bundle_id: bundle.map(|s| s.to_string()),
+                    executable,
+                    frontmost,
+                    hidden,
+                });
+            }
+        }
+    });
+    out
+}
+
+fn is_window_on_current_space(window_id: u32) -> bool {
+    // SAFETY: O(1) CoreGraphics on-screen check for a single window ID.
+    let list =
+        unsafe { CGWindowListCopyWindowInfo(ON_SCREEN_ONLY | OPTION_INCLUDING_WINDOW, window_id) };
+    if list.is_null() {
+        return false;
+    }
+    // SAFETY: list is a non-null retained CFArray.
+    let list: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(list) };
+    !list.is_empty()
+}
+
+struct ScreenScale {
+    qx: f64,
+    qy: f64,
+    w: f64,
+    h: f64,
+    scale: f64,
+}
+
+fn snapshot_screen_scales() -> (f64, Vec<ScreenScale>) {
+    let mut primary_scale = 2.0;
+    let mut rects = Vec::new();
+    autoreleasepool(|_| {
+        if let Some(screen_cls) = AnyClass::get(c"NSScreen") {
+            // SAFETY: querying NSScreen.screens once outside the window loop.
+            unsafe {
+                let screens: Retained<AnyObject> = msg_send![screen_cls, screens];
+                let count: usize = msg_send![&*screens, count];
+                if count == 0 {
+                    return;
+                }
+                let primary: Retained<AnyObject> = msg_send![&*screens, objectAtIndex: 0usize];
+                let primary_frame: NSRect = msg_send![&*primary, frame];
+                let primary_h = primary_frame.size.height;
+                let primary_factor: f64 = msg_send![&*primary, backingScaleFactor];
+                if primary_factor.is_finite() && primary_factor > 0.0 {
+                    primary_scale = primary_factor;
+                }
+                rects.reserve(count);
+                for i in 0..count {
+                    let screen: Retained<AnyObject> = msg_send![&*screens, objectAtIndex: i];
+                    let frame: NSRect = msg_send![&*screen, frame];
+                    let factor: f64 = msg_send![&*screen, backingScaleFactor];
+                    let scale = if factor.is_finite() && factor > 0.0 {
+                        factor
+                    } else {
+                        primary_scale
+                    };
+                    rects.push(ScreenScale {
+                        qx: frame.origin.x,
+                        qy: primary_h - (frame.origin.y + frame.size.height),
+                        w: frame.size.width,
+                        h: frame.size.height,
+                        scale,
+                    });
+                }
+            }
+        }
+    });
+    (primary_scale, rects)
+}
+
+fn scale_for_rect(rect: Rect, primary_scale: f64, screens: &[ScreenScale]) -> f64 {
+    let (cx, cy) = rect.center();
+    for s in screens {
+        if cx >= s.qx && cx <= s.qx + s.w && cy >= s.qy && cy <= s.qy + s.h {
+            return s.scale;
+        }
+    }
+    primary_scale
+}
+
+fn parse_cg_window_info<F>(
+    info: &CFDictionary<CFString, CFType>,
+    own_pid: u32,
+    on_current_space: bool,
+    lookup_app: F,
+    primary_scale: f64,
+    screens: &[ScreenScale],
+    direct_lookup: bool,
+) -> Option<WindowInfo>
+where
+    F: FnOnce(u32) -> Option<AppInfo>,
+{
+    let number = |key: &'static str| {
+        info.find(CFString::from_static_string(key))
+            .and_then(|v| v.downcast::<CFNumber>())
+            .and_then(|n| n.to_f64())
+    };
+    let text = |key: &'static str| {
+        info.find(CFString::from_static_string(key))
+            .and_then(|v| v.downcast::<CFString>())
+            .map(|s| s.to_string())
+            .unwrap_or_default()
+    };
+    let pid = number("kCGWindowOwnerPID")? as u32;
+    if pid == own_pid || number("kCGWindowLayer").unwrap_or(1.0) != 0.0 {
+        return None;
+    }
+    if !direct_lookup && number("kCGWindowAlpha").unwrap_or(0.0) <= 0.0 {
+        return None;
+    }
+    let window_id = number("kCGWindowNumber").map(|v| v as u64)?;
+    let bounds_dict = info
+        .find(CFString::from_static_string("kCGWindowBounds"))
+        .and_then(|v| v.downcast::<CFDictionary>())?;
+    // SAFETY: kCGWindowBounds is a CFDictionary of CFString -> CFNumber.
+    let bounds_dict: CFDictionary<CFString, CFType> =
+        unsafe { CFDictionary::wrap_under_get_rule(bounds_dict.as_concrete_TypeRef()) };
+    let side = |key: &'static str| {
+        bounds_dict
+            .find(CFString::from_static_string(key))
+            .and_then(|v| v.downcast::<CFNumber>())
+            .and_then(|n| n.to_f64())
+    };
+    let (x, y, w, h) = (side("X")?, side("Y")?, side("Width")?, side("Height")?);
+    let app_info = lookup_app(pid);
+    let title = strip_bidi_controls(&text("kCGWindowName"));
+    if !direct_lookup {
+        if on_current_space {
+            if w < 24.0 || h < 24.0 {
+                return None;
+            }
+        } else if app_info.is_none() || title.is_empty() || w < 64.0 || h < 64.0 {
+            return None;
+        }
+    }
+    let app_name = {
+        let owner = strip_bidi_controls(&text("kCGWindowOwnerName"));
+        if owner.is_empty() {
+            app_info
+                .as_ref()
+                .map(|a| a.name.clone())
+                .unwrap_or_default()
+        } else {
+            owner
+        }
+    };
+    let bundle_id = app_info.as_ref().and_then(|a| a.bundle_id.clone());
+    let bounds = Rect { x, y, w, h };
+    Some(WindowInfo {
+        window_id,
+        pid,
+        app: app_name,
+        bundle_id,
+        title,
+        bounds,
+        scale: scale_for_rect(bounds, primary_scale, screens),
+        frontmost: on_current_space && app_info.as_ref().is_some_and(|a| a.frontmost),
+        on_current_space,
+        minimized: false,
+        elevated: false,
+    })
+}
+
+fn proc_start_time(pid: u32) -> Option<(u64, u64)> {
+    // SAFETY: proc_bsdinfo is a plain C POD struct where all-zero bytes are valid.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: proc_pidinfo writes a proc_bsdinfo struct of exact size `size`.
+    let n = unsafe {
+        proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size,
+        )
+    };
+    if n == size {
+        Some((info.pbi_start_tvsec, info.pbi_start_tvusec))
+    } else {
+        None
+    }
+}
+
+fn set_app_ax_bool(app_el: &CFType, attr: &'static str) -> bool {
+    let yes = CFBoolean::true_value();
+    // SAFETY: setting boolean AX attribute on a valid retained application AXUIElementRef.
+    unsafe {
+        AXUIElementSetAttributeValue(
+            app_el.as_CFTypeRef(),
+            CFString::from_static_string(attr).as_concrete_TypeRef(),
+            yes.as_CFTypeRef(),
+        ) == 0
+    }
+}
+
+fn window_ax_missing_error(window: &WindowInfo) -> HelperError {
+    if !window.on_current_space {
+        HelperError::new(
+            "window_off_space",
+            format!(
+                "window {} ({}) is on another Space and cannot be read until activated or brought to the current Space",
+                window.window_id, window.app
+            ),
+        )
+    } else {
+        HelperError::new(
+            "window_ax_unavailable",
+            format!(
+                "window {} ({}) did not expose an accessibility window handle",
+                window.window_id, window.app
+            ),
+        )
+    }
+}
+
+fn is_bundle_id(target: &str) -> bool {
+    target.contains('.')
+        && !target.contains(' ')
+        && !target.contains('/')
+        && !target.starts_with('.')
+        && !target.ends_with('.')
+}
+
+fn should_use_transient_paste(text: &str, vault_fill: bool) -> bool {
+    if vault_fill {
+        return false;
+    }
+    text.chars().count() > 40
+        || text.contains('\n')
+        || text.contains('\r')
+        || text.chars().any(|c| c as u32 > 0xFFFF)
+}
+
+fn read_general_pasteboard() -> (Option<String>, bool) {
+    let mut text = None;
+    let mut has_image = false;
+    autoreleasepool(|_| {
+        let Some(pb_cls) = AnyClass::get(c"NSPasteboard") else {
+            return;
+        };
+        // SAFETY: NSPasteboard.generalPasteboard returns the shared pasteboard instance.
+        unsafe {
+            let pb: Retained<AnyObject> = msg_send![pb_cls, generalPasteboard];
+            let str_type = NSString::from_str("public.utf8-plain-text");
+            let s: Option<Retained<NSString>> = msg_send![&*pb, stringForType: &*str_type];
+            text = s.map(|v| v.to_string());
+
+            let png_type = NSString::from_str("public.png");
+            let tiff_type = NSString::from_str("public.tiff");
+            let png_data: Option<Retained<NSData>> = msg_send![&*pb, dataForType: &*png_type];
+            let tiff_data: Option<Retained<NSData>> = msg_send![&*pb, dataForType: &*tiff_type];
+            has_image = png_data.is_some() || tiff_data.is_some();
+        }
+    });
+    (text, has_image)
+}
+
+fn nsdata_to_vec(data: &NSData) -> Vec<u8> {
+    // SAFETY: NSData length and bytes pointer are valid for the lifetime of `data`.
+    unsafe {
+        let len: usize = msg_send![data, length];
+        if len == 0 {
+            return Vec::new();
+        }
+        let ptr: *const u8 = msg_send![data, bytes];
+        if ptr.is_null() {
+            return Vec::new();
+        }
+        std::slice::from_raw_parts(ptr, len).to_vec()
+    }
+}
+
+fn snapshot_pasteboard() -> ClipboardSnapshot {
+    const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
+    let mut items = Vec::new();
+    let mut total_bytes = 0usize;
+    autoreleasepool(|_| {
+        let Some(pb_cls) = AnyClass::get(c"NSPasteboard") else {
+            return;
+        };
+        // SAFETY: reading generalPasteboard.pasteboardItems and each item's types/data.
+        unsafe {
+            let pb: Retained<AnyObject> = msg_send![pb_cls, generalPasteboard];
+            let pb_items: Option<Retained<AnyObject>> = msg_send![&*pb, pasteboardItems];
+            let Some(pb_items) = pb_items else {
+                return;
+            };
+            let count: usize = msg_send![&*pb_items, count];
+            for i in 0..count {
+                let item: Retained<AnyObject> = msg_send![&*pb_items, objectAtIndex: i];
+                let types: Retained<AnyObject> = msg_send![&*item, types];
+                let type_count: usize = msg_send![&*types, count];
+                let mut entries = Vec::new();
+                for j in 0..type_count {
+                    let uti: Retained<NSString> = msg_send![&*types, objectAtIndex: j];
+                    let uti_str = uti.to_string();
+                    let data: Option<Retained<NSData>> = msg_send![&*item, dataForType: &*uti];
+                    if let Some(data) = data {
+                        let bytes = nsdata_to_vec(&data);
+                        if total_bytes.saturating_add(bytes.len()) <= MAX_SNAPSHOT_BYTES {
+                            total_bytes += bytes.len();
+                            entries.push((uti_str, bytes));
+                        }
+                    }
+                }
+                if !entries.is_empty() {
+                    items.push(ClipboardItemSnapshot { entries });
+                }
+            }
+        }
+    });
+    ClipboardSnapshot { items }
+}
+
+fn restore_pasteboard_if_unchanged(expected_change_count: isize, snapshot: &ClipboardSnapshot) {
+    autoreleasepool(|_| {
+        let (Some(pb_cls), Some(item_cls), Some(arr_cls)) = (
+            AnyClass::get(c"NSPasteboard"),
+            AnyClass::get(c"NSPasteboardItem"),
+            AnyClass::get(c"NSMutableArray"),
+        ) else {
+            return;
+        };
+        // SAFETY: checking changeCount and restoring snapshotted NSPasteboardItems if unchanged.
+        unsafe {
+            let pb: Retained<AnyObject> = msg_send![pb_cls, generalPasteboard];
+            let cur_count: isize = msg_send![&*pb, changeCount];
+            if cur_count != expected_change_count {
+                return;
+            }
+            let _: isize = msg_send![&*pb, clearContents];
+            if snapshot.items.is_empty() {
+                return;
+            }
+            let objects: Retained<AnyObject> = msg_send![arr_cls, array];
+            for item_snap in &snapshot.items {
+                let item: Retained<AnyObject> = msg_send![item_cls, new];
+                for (uti, bytes) in &item_snap.entries {
+                    let uti_ns = NSString::from_str(uti);
+                    let data = NSData::with_bytes(bytes);
+                    let _: bool = msg_send![&*item, setData: &*data, forType: &*uti_ns];
+                }
+                let _: () = msg_send![&*objects, addObject: &*item];
+            }
+            let _: bool = msg_send![&*pb, writeObjects: &*objects];
+        }
+    });
+}
+
+fn write_pasteboard_text(text: &str, transient: bool) -> HelperResult<isize> {
+    let mut change_count: Option<isize> = None;
+    autoreleasepool(|_| {
+        let Some(pb_cls) = AnyClass::get(c"NSPasteboard") else {
+            return;
+        };
+        // SAFETY: writing UTF-8 text and optional NSPasteboard transient markers to generalPasteboard.
+        unsafe {
+            let pb: Retained<AnyObject> = msg_send![pb_cls, generalPasteboard];
+            let _: isize = msg_send![&*pb, clearContents];
+            let str_type = NSString::from_str("public.utf8-plain-text");
+            let val = NSString::from_str(text);
+            let ok: bool = msg_send![&*pb, setString: &*val, forType: &*str_type];
+            if transient {
+                let empty = NSData::with_bytes(&[]);
+                let transient_type = NSString::from_str("org.nspasteboard.TransientType");
+                let auto_type = NSString::from_str("org.nspasteboard.AutoGeneratedType");
+                let _: bool = msg_send![&*pb, setData: &*empty, forType: &*transient_type];
+                let _: bool = msg_send![&*pb, setData: &*empty, forType: &*auto_type];
+            }
+            if ok {
+                let cc: isize = msg_send![&*pb, changeCount];
+                change_count = Some(cc);
+            }
+        }
+    });
+    change_count
+        .ok_or_else(|| HelperError::new("clipboard_failed", "could not write to NSPasteboard"))
+}
+
+fn write_pasteboard_image(canonical_path: &Path, png_bytes: &[u8]) -> HelperResult<isize> {
+    let mut change_count: Option<isize> = None;
+    let path_str = canonical_path.to_string_lossy().to_string();
+    autoreleasepool(|_| {
+        let (Some(pb_cls), Some(url_cls)) =
+            (AnyClass::get(c"NSPasteboard"), AnyClass::get(c"NSURL"))
+        else {
+            return;
+        };
+        // SAFETY: writing public.png, public.file-url, and transient markers to generalPasteboard.
+        unsafe {
+            let pb: Retained<AnyObject> = msg_send![pb_cls, generalPasteboard];
+            let _: isize = msg_send![&*pb, clearContents];
+
+            let png_type = NSString::from_str("public.png");
+            let png_data = NSData::with_bytes(png_bytes);
+            let png_ok: bool = msg_send![&*pb, setData: &*png_data, forType: &*png_type];
+
+            let ns_path = NSString::from_str(&path_str);
+            let url: Retained<AnyObject> = msg_send![url_cls, fileURLWithPath: &*ns_path];
+            let abs_url: Option<Retained<NSString>> = msg_send![&*url, absoluteString];
+            if let Some(abs_url) = abs_url {
+                let url_type = NSString::from_str("public.file-url");
+                let url_data = NSData::with_bytes(abs_url.to_string().as_bytes());
+                let _: bool = msg_send![&*pb, setData: &*url_data, forType: &*url_type];
+            }
+
+            let empty = NSData::with_bytes(&[]);
+            let transient_type = NSString::from_str("org.nspasteboard.TransientType");
+            let auto_type = NSString::from_str("org.nspasteboard.AutoGeneratedType");
+            let _: bool = msg_send![&*pb, setData: &*empty, forType: &*transient_type];
+            let _: bool = msg_send![&*pb, setData: &*empty, forType: &*auto_type];
+
+            if png_ok {
+                let cc: isize = msg_send![&*pb, changeCount];
+                change_count = Some(cc);
+            }
+        }
+    });
+    change_count.ok_or_else(|| {
+        HelperError::new("clipboard_failed", "could not write image to NSPasteboard")
+    })
+}
+
+fn is_sensitive_file_path(canonical: &Path) -> bool {
+    let s = canonical.to_string_lossy();
+    let lower = s.to_lowercase();
+    for forbidden in [
+        "/etc/",
+        "/private/etc/",
+        "/system/",
+        "/library/keychains/",
+        "/.ssh/",
+        "/.gnupg/",
+        "/.aws/",
+        "/library/keychains",
+    ] {
+        if lower.contains(forbidden) {
+            return true;
+        }
+    }
+    false
+}
+
+fn load_and_transcode_image_to_png(raw_path: &str) -> HelperResult<(PathBuf, Vec<u8>)> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(HelperError::invalid(
+            "paste_image requires a valid file path",
+        ));
+    }
+    #[allow(clippy::disallowed_methods)]
+    let canonical = std::fs::canonicalize(trimmed).map_err(|e| {
+        HelperError::not_found(format!("image file '{trimmed}' could not be found: {e}"))
+    })?;
+    if is_sensitive_file_path(&canonical) {
+        return Err(HelperError::new(
+            "policy_blocked",
+            "refusing to read image from a protected system or credential directory",
+        ));
+    }
+    let meta = std::fs::metadata(&canonical).map_err(|e| {
+        HelperError::invalid(format!("could not inspect '{}': {e}", canonical.display()))
+    })?;
+    if !meta.is_file() {
+        return Err(HelperError::invalid(format!(
+            "'{}' is not a regular file",
+            canonical.display()
+        )));
+    }
+    if meta.len() == 0 {
+        return Err(HelperError::invalid("image file is empty"));
+    }
+    if meta.len() > MAX_PASTE_IMAGE_BYTES {
+        return Err(HelperError::invalid(format!(
+            "image file exceeds maximum size ({} MiB)",
+            MAX_PASTE_IMAGE_BYTES / (1024 * 1024)
+        )));
+    }
+    let bytes = std::fs::read(&canonical).map_err(|e| {
+        HelperError::invalid(format!("could not read '{}': {e}", canonical.display()))
+    })?;
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Ok((canonical, bytes));
+    }
+    let png = transcode_to_png_imageio(&bytes).ok_or_else(|| {
+        HelperError::invalid(format!(
+            "'{}' is not a supported image format (PNG/JPEG/HEIC/WebP/TIFF/GIF)",
+            canonical.display()
+        ))
+    })?;
+    Ok((canonical, png))
+}
+
+fn transcode_to_png_imageio(raw_bytes: &[u8]) -> Option<Vec<u8>> {
+    // SAFETY: ImageIO/CoreFoundation transcode from any supported macOS image format to public.png.
+    unsafe {
+        let cf_in = CFDataCreate(
+            std::ptr::null(),
+            raw_bytes.as_ptr(),
+            raw_bytes.len() as isize,
+        );
+        if cf_in.is_null() {
+            return None;
+        }
+        let src = CGImageSourceCreateWithData(cf_in, std::ptr::null());
+        CFRelease(cf_in);
+        if src.is_null() {
+            return None;
+        }
+        let cg_img = CGImageSourceCreateImageAtIndex(src, 0, std::ptr::null());
+        CFRelease(src);
+        if cg_img.is_null() {
+            return None;
+        }
+        let cf_out = CFDataCreateMutable(std::ptr::null(), 0);
+        if cf_out.is_null() {
+            CFRelease(cg_img.cast());
+            return None;
+        }
+        let png_uti = CFString::from_static_string("public.png");
+        let dst = CGImageDestinationCreateWithData(
+            cf_out,
+            png_uti.as_concrete_TypeRef(),
+            1,
+            std::ptr::null(),
+        );
+        if dst.is_null() {
+            CFRelease(cf_out.cast());
+            CFRelease(cg_img.cast());
+            return None;
+        }
+        CGImageDestinationAddImage(dst, cg_img, std::ptr::null());
+        let finalized = CGImageDestinationFinalize(dst);
+        CFRelease(dst);
+        CFRelease(cg_img.cast());
+        if !finalized {
+            CFRelease(cf_out.cast());
+            return None;
+        }
+        let len = CFDataGetLength(cf_out.cast());
+        let ptr = CFDataGetBytePtr(cf_out.cast());
+        let out = if len > 0 && !ptr.is_null() {
+            Some(std::slice::from_raw_parts(ptr, len as usize).to_vec())
+        } else {
+            None
+        };
+        CFRelease(cf_out.cast());
+        out
     }
 }
 
@@ -1822,100 +3232,6 @@ fn missing_accessibility_error() -> HelperError {
     ))
 }
 
-fn browser_ax_attributes(window: &WindowInfo) -> &'static [&'static str] {
-    let bid = window
-        .bundle_id
-        .as_deref()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    let app = window.app.trim().to_ascii_lowercase();
-
-    let is_gecko = [
-        "mozilla",
-        "firefox",
-        "zen-browser",
-        "librewolf",
-        "waterfox",
-        "floorp",
-        "mullvad",
-        "torbrowser",
-        "thunderbird",
-        "gecko",
-        "palemoon",
-        "seamonkey",
-    ]
-    .iter()
-    .any(|needle| bid.contains(needle) || app.contains(needle))
-        || matches!(app.as_str(), "zen" | "zen browser" | "tor browser");
-    if is_gecko {
-        return &["AXEnhancedUserInterface"];
-    }
-
-    let is_chromium_or_electron = is_electron_like(window)
-        || [
-            "thebrowser",
-            "brave",
-            "edgemac",
-            "microsoft edge",
-            "vivaldi",
-            "opera",
-            "helium",
-            "comet",
-            "duckduckgo",
-            "orion",
-            "thorium",
-            "yandex",
-            "browser",
-            "windsurf",
-            "obsidian",
-            "postman",
-            "spotify",
-            "insomnia",
-            "visual studio code",
-            "com.todesktop.230313mzl4w4u92",
-        ]
-        .iter()
-        .any(|needle| bid.contains(needle) || app.contains(needle))
-        || matches!(app.as_str(), "arc" | "dia" | "edge" | "cursor" | "code");
-    if is_chromium_or_electron {
-        return &["AXEnhancedUserInterface", "AXManualAccessibility"];
-    }
-
-    &[]
-}
-
-fn enable_browser_ax(app_el: &CFType, window: &WindowInfo, wait_for_tree: bool) {
-    let attrs = browser_ax_attributes(window);
-    if attrs.is_empty() {
-        return;
-    }
-    let yes = CFBoolean::true_value();
-    let mut newly_enabled = false;
-    for &attr in attrs {
-        let already_on = ax_copy_attr(app_el, attr)
-            .and_then(|v| v.downcast::<CFBoolean>())
-            .is_some_and(bool::from);
-        if already_on {
-            continue;
-        }
-        // SAFETY: setting boolean AX opt-in attribute on a valid retained application AXUIElementRef.
-        let err = unsafe {
-            AXUIElementSetAttributeValue(
-                app_el.as_CFTypeRef(),
-                CFString::from_static_string(attr).as_concrete_TypeRef(),
-                yes.as_CFTypeRef(),
-            )
-        };
-        if err == 0 {
-            newly_enabled = true;
-        }
-    }
-    if newly_enabled && wait_for_tree {
-        std::thread::sleep(AX_BROWSER_SETTLE_DELAY);
-    }
-}
-
 fn is_electron_like(window: &WindowInfo) -> bool {
     let bid = window
         .bundle_id
@@ -1931,49 +3247,6 @@ fn is_electron_like(window: &WindowInfo) -> bool {
         || bid.contains("figma")
         || bid.contains("notion")
         || bid.contains("linear")
-}
-
-fn backing_scale_for_rect(rect: Rect) -> f64 {
-    let (cx, cy) = rect.center();
-    let mut scale = 2.0;
-    autoreleasepool(|_| {
-        if let Some(screen_cls) = AnyClass::get(c"NSScreen") {
-            // SAFETY: querying NSScreen.screens on macOS.
-            unsafe {
-                let screens: Retained<AnyObject> = msg_send![screen_cls, screens];
-                let count: usize = msg_send![&*screens, count];
-                if count == 0 {
-                    return;
-                }
-                let primary: Retained<AnyObject> = msg_send![&*screens, objectAtIndex: 0usize];
-                let primary_frame: NSRect = msg_send![&*primary, frame];
-                let primary_h = primary_frame.size.height;
-                let primary_factor: f64 = msg_send![&*primary, backingScaleFactor];
-                if primary_factor.is_finite() && primary_factor > 0.0 {
-                    scale = primary_factor;
-                }
-                for i in 0..count {
-                    let screen: Retained<AnyObject> = msg_send![&*screens, objectAtIndex: i];
-                    let frame: NSRect = msg_send![&*screen, frame];
-                    // Convert AppKit bottom-left origin to Quartz top-left origin.
-                    let qx = frame.origin.x;
-                    let qy = primary_h - (frame.origin.y + frame.size.height);
-                    if cx >= qx
-                        && cx <= qx + frame.size.width
-                        && cy >= qy
-                        && cy <= qy + frame.size.height
-                    {
-                        let factor: f64 = msg_send![&*screen, backingScaleFactor];
-                        if factor.is_finite() && factor > 0.0 {
-                            scale = factor;
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-    });
-    scale
 }
 
 fn clamp_to_displays(x: f64, y: f64) -> (f64, f64) {
@@ -2230,27 +3503,67 @@ fn build_batch_attr_array() -> CFArray<CFString> {
     CFArray::from_CFTypes(&strings)
 }
 
-struct AxWalker {
+const MAX_RAW_AX_DEPTH: usize = 96;
+
+struct AxWalker<'a> {
     nodes: Vec<AxNode>,
+    handles: HashMap<u32, RetainedAxElement>,
     next_id: u32,
+    interactive_count: usize,
     max_nodes: usize,
     max_depth: usize,
     deadline: Instant,
+    viewport: Rect,
     text_bytes: usize,
     truncated: bool,
     truncation_reason: Option<String>,
-    batch_attrs: CFArray<CFString>,
+    batch_attrs: &'a CFArray<CFString>,
 }
 
-impl AxWalker {
-    fn walk(&mut self, element: &CFType, parent: Option<u32>, depth: usize, path: Vec<usize>) {
+fn is_collapsible_wrapper(
+    role: &str,
+    name: Option<&str>,
+    value: Option<&str>,
+    description: Option<&str>,
+    focused: bool,
+) -> bool {
+    !focused
+        && name.is_none()
+        && value.is_none()
+        && description.is_none()
+        && matches!(
+            role,
+            "group" | "scrollarea" | "splitgroup" | "layoutarea" | "genericelement"
+        )
+}
+
+fn is_off_viewport(bounds: Rect, viewport: Rect) -> bool {
+    if !viewport.is_valid() {
+        return false;
+    }
+    const MARGIN: f64 = 32.0;
+    bounds.x + bounds.w < viewport.x - MARGIN
+        || bounds.x > viewport.x + viewport.w + MARGIN
+        || bounds.y + bounds.h < viewport.y - MARGIN
+        || bounds.y > viewport.y + viewport.h + MARGIN
+}
+
+impl AxWalker<'_> {
+    fn walk(
+        &mut self,
+        element: &CFType,
+        parent: Option<u32>,
+        depth: usize,
+        raw_depth: usize,
+        path: Vec<usize>,
+    ) {
         if self.nodes.len() >= self.max_nodes {
             self.truncated = true;
             self.truncation_reason
                 .get_or_insert_with(|| format!("reached maxNodes ({})", self.max_nodes));
             return;
         }
-        if depth > self.max_depth {
+        if depth > self.max_depth || raw_depth > MAX_RAW_AX_DEPTH {
             self.truncated = true;
             self.truncation_reason
                 .get_or_insert_with(|| format!("reached maxDepth ({})", self.max_depth));
@@ -2267,6 +3580,12 @@ impl AxWalker {
             self.truncation_reason
                 .get_or_insert_with(|| format!("reached text cap ({MAX_TEXT_BYTES} bytes)"));
             return;
+        }
+
+        // App-level AX timeout is not inherited by child elements on macOS; set it per element.
+        // SAFETY: setting messaging timeout on a live AXUIElementRef.
+        unsafe {
+            AXUIElementSetMessagingTimeout(element.as_CFTypeRef(), AX_MESSAGING_TIMEOUT_SECS);
         }
 
         let mut raw_values: CFArrayRef = std::ptr::null();
@@ -2342,8 +3661,11 @@ impl AxWalker {
 
         let pos = values.get(8).and_then(|v| read_ax_point(v.as_CFTypeRef()));
         let size = values.get(9).and_then(|v| read_ax_size(v.as_CFTypeRef()));
+        let children_arr = values.get(10).and_then(|v| v.downcast::<CFArray>());
+        let has_children = children_arr.as_ref().is_some_and(|c| !c.is_empty());
+
         let bounds = match (pos, size) {
-            (Some(p), Some(s)) if s.width > 0.0 && s.height > 0.0 => Some(Rect {
+            (Some(p), Some(s)) if s.width > 0.5 && s.height > 0.5 => Some(Rect {
                 x: p.x,
                 y: p.y,
                 w: s.width,
@@ -2352,6 +3674,20 @@ impl AxWalker {
             _ => None,
         };
 
+        // Prune zero-size or off-viewport leaf noise.
+        if depth > 0 && !has_children && !focused {
+            if let Some(s) = size {
+                if s.width <= 0.5 || s.height <= 0.5 {
+                    return;
+                }
+            }
+            if let Some(b) = bounds {
+                if is_off_viewport(b, self.viewport) {
+                    return;
+                }
+            }
+        }
+
         let name = title
             .or_else(|| desc.clone())
             .or(help)
@@ -2359,11 +3695,38 @@ impl AxWalker {
         let value = raw_val.map(|s| truncate_text(s.trim(), MAX_LABEL_CHARS));
         let description = desc.map(|s| truncate_text(s.trim(), MAX_LABEL_CHARS));
 
-        let actions = if is_likely_interactive(&role) {
-            ax_action_names(element)
-        } else {
-            Vec::new()
-        };
+        // Collapse empty layout wrappers, promoting children up without increasing depth
+        // while keeping their exact real AX child paths intact.
+        if depth > 0
+            && is_collapsible_wrapper(
+                &role,
+                name.as_deref(),
+                value.as_deref(),
+                description.as_deref(),
+                focused,
+            )
+        {
+            if let Some(children) = children_arr {
+                for (child_idx, child_ref) in children.iter().enumerate() {
+                    if self.truncated {
+                        break;
+                    }
+                    if (*child_ref).is_null() {
+                        continue;
+                    }
+                    // SAFETY: child_ref is a non-null non-owned CFTypeRef inside the CFArray.
+                    let child = unsafe { CFType::wrap_under_get_rule(*child_ref) };
+                    let mut child_path = path.clone();
+                    child_path.push(child_idx);
+                    self.walk(&child, parent, depth, raw_depth + 1, child_path);
+                }
+            }
+            return;
+        }
+
+        if is_likely_interactive(&role) {
+            self.interactive_count += 1;
+        }
 
         self.text_bytes += role.len()
             + name.as_ref().map_or(0, String::len)
@@ -2372,6 +3735,10 @@ impl AxWalker {
 
         let id = self.next_id;
         self.next_id += 1;
+
+        if let Some(retained) = RetainedAxElement::retain_from(element) {
+            self.handles.insert(id, retained);
+        }
 
         self.nodes.push(AxNode {
             id,
@@ -2385,26 +3752,24 @@ impl AxWalker {
             enabled,
             focused,
             bounds,
-            actions,
+            actions: Vec::new(),
             path: path.clone(),
             unreadable: false,
         });
 
-        if let Some(children_val) = values.get(10) {
-            if let Some(children) = children_val.downcast::<CFArray>() {
-                for (child_idx, child_ref) in children.iter().enumerate() {
-                    if self.truncated {
-                        break;
-                    }
-                    if (*child_ref).is_null() {
-                        continue;
-                    }
-                    // SAFETY: child_ref is a non-null non-owned CFTypeRef inside the CFArray.
-                    let child = unsafe { CFType::wrap_under_get_rule(*child_ref) };
-                    let mut child_path = path.clone();
-                    child_path.push(child_idx);
-                    self.walk(&child, Some(id), depth + 1, child_path);
+        if let Some(children) = children_arr {
+            for (child_idx, child_ref) in children.iter().enumerate() {
+                if self.truncated {
+                    break;
                 }
+                if (*child_ref).is_null() {
+                    continue;
+                }
+                // SAFETY: child_ref is a non-null non-owned CFTypeRef inside the CFArray.
+                let child = unsafe { CFType::wrap_under_get_rule(*child_ref) };
+                let mut child_path = path.clone();
+                child_path.push(child_idx);
+                self.walk(&child, Some(id), depth + 1, raw_depth + 1, child_path);
             }
         }
     }
@@ -2477,18 +3842,6 @@ fn ax_copy_attr(element: &CFType, attr: &'static str) -> Option<CFType> {
     }
 }
 
-fn ax_action_names(element: &CFType) -> Vec<String> {
-    let mut names: CFArrayRef = std::ptr::null();
-    // SAFETY: AXUIElementCopyActionNames returns a retained CFArray of CFString.
-    let status = unsafe { AXUIElementCopyActionNames(element.as_CFTypeRef(), &mut names) };
-    if status != 0 || names.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: wrapping retained CFArray of CFString.
-    let arr: CFArray<CFString> = unsafe { CFArray::wrap_under_create_rule(names) };
-    arr.iter().map(|s| s.to_string()).collect()
-}
-
 fn read_ax_point(val: CFTypeRef) -> Option<CGPoint> {
     if val.is_null() {
         return None;
@@ -2520,23 +3873,118 @@ fn read_ax_size(val: CFTypeRef) -> Option<CGSize> {
     ok.then_some(sz)
 }
 
-fn is_ax_secure_field(el: &CFType) -> bool {
-    let role = ax_copy_attr(el, "AXRole")
-        .and_then(|v| v.downcast::<CFString>())
-        .map(|s| s.to_string());
-    let subrole = ax_copy_attr(el, "AXSubrole")
-        .and_then(|v| v.downcast::<CFString>())
-        .map(|s| s.to_string());
-    role.as_deref() == Some("AXSecureTextField") || subrole.as_deref() == Some("AXSecureTextField")
+fn ax_copy_multiple(element: &CFType, names: &[&'static str]) -> Option<CFArray<CFType>> {
+    // SAFETY: per-element timeout so hung AX targets never block for 6s.
+    unsafe {
+        AXUIElementSetMessagingTimeout(element.as_CFTypeRef(), AX_MESSAGING_TIMEOUT_SECS);
+    }
+    let attrs: Vec<CFString> = names
+        .iter()
+        .map(|s| CFString::from_static_string(s))
+        .collect();
+    let arr = CFArray::from_CFTypes(&attrs);
+    let mut raw: CFArrayRef = std::ptr::null();
+    // SAFETY: batched AX attribute query on valid AXUIElementRef.
+    let status = unsafe {
+        AXUIElementCopyMultipleAttributeValues(
+            element.as_CFTypeRef(),
+            arr.as_concrete_TypeRef(),
+            0,
+            &mut raw,
+        )
+    };
+    if status == 0 && !raw.is_null() {
+        // SAFETY: raw is a retained CFArray returned by AXUIElementCopyMultipleAttributeValues.
+        Some(unsafe { CFArray::wrap_under_create_rule(raw) })
+    } else {
+        None
+    }
 }
 
-fn verify_element_identity(el: &CFType, req: &ActRequest) -> HelperResult<()> {
-    if let Some(expected_role) = req.expected_role.as_deref() {
-        let live_raw = ax_copy_attr(el, "AXRole")
+fn ax_element_bounds(el: &CFType) -> Option<Rect> {
+    let vals = ax_copy_multiple(el, &["AXPosition", "AXSize"])?;
+    let pos = vals.get(0).and_then(|v| read_ax_point(v.as_CFTypeRef()))?;
+    let sz = vals.get(1).and_then(|v| read_ax_size(v.as_CFTypeRef()))?;
+    if sz.width > 0.0 && sz.height > 0.0 {
+        Some(Rect {
+            x: pos.x,
+            y: pos.y,
+            w: sz.width,
+            h: sz.height,
+        })
+    } else {
+        None
+    }
+}
+
+struct VerifiedElement {
+    is_secure: bool,
+    bounds: Option<Rect>,
+}
+
+fn names_compatible(expected: &str, live: &str) -> bool {
+    let a = expected.trim().to_lowercase();
+    let b = live.trim().to_lowercase();
+    if a == b || a.is_empty() {
+        return true;
+    }
+    if b.is_empty() {
+        return false;
+    }
+    // Tolerate badge/unread count or timestamp drift (e.g. "Inbox" <-> "Inbox (3)" or "Alice 2m" <-> "Alice 3m").
+    let strip_volatile = |s: &str| -> String {
+        s.split_whitespace()
+            .filter(|tok| {
+                let t = tok
+                    .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | '·' | '•'));
+                let is_num = !t.is_empty() && t.chars().all(|c| c.is_ascii_digit());
+                let is_rel_time = t.strip_suffix(['s', 'm', 'h', 'd']).is_some_and(|prefix| {
+                    !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_digit())
+                });
+                let is_clock = t.contains(':') && t.chars().all(|c| c.is_ascii_digit() || c == ':');
+                !(is_num || is_rel_time || is_clock)
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let na = strip_volatile(&a);
+    let nb = strip_volatile(&b);
+    if !na.is_empty() && na == nb {
+        return true;
+    }
+    if a.len() >= 3 && b.len() >= 3 && (b.starts_with(&a) || a.starts_with(&b)) {
+        return true;
+    }
+    false
+}
+
+fn verify_element_identity(el: &CFType, req: &ActRequest) -> HelperResult<VerifiedElement> {
+    let vals = ax_copy_multiple(
+        el,
+        &[
+            "AXRole",
+            "AXSubrole",
+            "AXTitle",
+            "AXDescription",
+            "AXHelp",
+            "AXPosition",
+            "AXSize",
+        ],
+    );
+    let str_at = |idx: isize| -> Option<String> {
+        vals.as_ref()
+            .and_then(|arr| arr.get(idx))
             .and_then(|v| v.downcast::<CFString>())
             .map(|s| s.to_string())
-            .unwrap_or_else(|| "AXUnknown".into());
-        let live_role = normalize_macos_role(&live_raw);
+            .filter(|s| !s.trim().is_empty())
+    };
+    let live_raw_role = str_at(0).unwrap_or_else(|| "AXUnknown".into());
+    let live_subrole = str_at(1);
+    let is_secure = live_raw_role == "AXSecureTextField"
+        || live_subrole.as_deref() == Some("AXSecureTextField");
+
+    if let Some(expected_role) = req.expected_role.as_deref() {
+        let live_role = normalize_macos_role(&live_raw_role);
         if !live_role.eq_ignore_ascii_case(expected_role) {
             return Err(HelperError::stale_element(format!(
                 "element changed role from '{expected_role}' to '{live_role}'; re-read desktop state"
@@ -2544,30 +3992,28 @@ fn verify_element_identity(el: &CFType, req: &ActRequest) -> HelperResult<()> {
         }
     }
     if let Some(expected_name) = req.expected_name.as_deref().filter(|s| !s.is_empty()) {
-        let title = ax_copy_attr(el, "AXTitle")
-            .and_then(|v| v.downcast::<CFString>())
-            .map(|s| s.to_string())
-            .filter(|s| !s.trim().is_empty());
-        let desc = ax_copy_attr(el, "AXDescription")
-            .and_then(|v| v.downcast::<CFString>())
-            .map(|s| s.to_string())
-            .filter(|s| !s.trim().is_empty());
-        let help = ax_copy_attr(el, "AXHelp")
-            .and_then(|v| v.downcast::<CFString>())
-            .map(|s| s.to_string())
-            .filter(|s| !s.trim().is_empty());
-        let live_name = title
-            .or(desc)
-            .or(help)
+        let live_name = str_at(2)
+            .or_else(|| str_at(3))
+            .or_else(|| str_at(4))
             .map(|s| truncate_text(s.trim(), MAX_LABEL_CHARS))
             .unwrap_or_default();
-        if live_name != expected_name {
+        if !names_compatible(expected_name, &live_name) {
             return Err(HelperError::stale_element(format!(
                 "element changed name from '{expected_name}' to '{live_name}'; re-read desktop state"
             )));
         }
     }
-    Ok(())
+    let bounds = vals.as_ref().and_then(|arr| {
+        let p = arr.get(5).and_then(|v| read_ax_point(v.as_CFTypeRef()))?;
+        let s = arr.get(6).and_then(|v| read_ax_size(v.as_CFTypeRef()))?;
+        (s.width > 0.0 && s.height > 0.0).then_some(Rect {
+            x: p.x,
+            y: p.y,
+            w: s.width,
+            h: s.height,
+        })
+    });
+    Ok(VerifiedElement { is_secure, bounds })
 }
 
 fn find_ax_window(app_el: &CFType, target: &WindowInfo) -> Option<CFType> {
@@ -2580,22 +4026,25 @@ fn find_ax_window(app_el: &CFType, target: &WindowInfo) -> Option<CFType> {
         }
         // SAFETY: raw is a non-null non-owned CFTypeRef inside AXWindows array.
         let win = unsafe { CFType::wrap_under_get_rule(*raw) };
-        let title = ax_copy_attr(&win, "AXTitle")
-            .and_then(|v| v.downcast::<CFString>())
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-        if !target.title.is_empty() && title == target.title {
-            return Some(win);
-        }
-        let pos = ax_copy_attr(&win, "AXPosition").and_then(|v| read_ax_point(v.as_CFTypeRef()));
-        let sz = ax_copy_attr(&win, "AXSize").and_then(|v| read_ax_size(v.as_CFTypeRef()));
-        if let (Some(p), Some(s)) = (pos, sz) {
-            if (p.x - target.bounds.x).abs() <= 4.0
-                && (p.y - target.bounds.y).abs() <= 4.0
-                && (s.width - target.bounds.w).abs() <= 4.0
-                && (s.height - target.bounds.h).abs() <= 4.0
-            {
+        if let Some(vals) = ax_copy_multiple(&win, &["AXTitle", "AXPosition", "AXSize"]) {
+            let title = vals
+                .get(0)
+                .and_then(|v| v.downcast::<CFString>())
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            if !target.title.is_empty() && title == target.title {
                 return Some(win);
+            }
+            let pos = vals.get(1).and_then(|v| read_ax_point(v.as_CFTypeRef()));
+            let sz = vals.get(2).and_then(|v| read_ax_size(v.as_CFTypeRef()));
+            if let (Some(p), Some(s)) = (pos, sz) {
+                if (p.x - target.bounds.x).abs() <= 4.0
+                    && (p.y - target.bounds.y).abs() <= 4.0
+                    && (s.width - target.bounds.w).abs() <= 4.0
+                    && (s.height - target.bounds.h).abs() <= 4.0
+                {
+                    return Some(win);
+                }
             }
         }
         if best.is_none() {
@@ -2617,18 +4066,21 @@ fn resolve_element_by_path(window: &WindowInfo, path: &[usize]) -> HelperResult<
     let app_el = unsafe { CFType::wrap_under_create_rule(app_raw) };
     // SAFETY: setting per-call AX messaging timeout.
     unsafe { AXUIElementSetMessagingTimeout(app_el.as_CFTypeRef(), AX_MESSAGING_TIMEOUT_SECS) };
-    enable_browser_ax(&app_el, window, false);
 
     let (mut current, steps) = if path.first() == Some(&usize::MAX) {
         let menu = ax_copy_attr(&app_el, "AXMenuBar")
             .ok_or_else(|| HelperError::not_found("application has no AXMenuBar"))?;
         (menu, path.get(1..).unwrap_or(&[]))
     } else {
-        let win = find_ax_window(&app_el, window).unwrap_or(app_el);
+        let win = find_ax_window(&app_el, window).ok_or_else(|| window_ax_missing_error(window))?;
         (win, path)
     };
 
     for &idx in steps {
+        // SAFETY: per-element timeout on each traversal hop.
+        unsafe {
+            AXUIElementSetMessagingTimeout(current.as_CFTypeRef(), AX_MESSAGING_TIMEOUT_SECS);
+        }
         let children_cf = ax_copy_attr(&current, "AXChildren")
             .ok_or_else(|| HelperError::not_found("element path is stale (no children)"))?;
         let children = children_cf
@@ -2646,6 +4098,10 @@ fn resolve_element_by_path(window: &WindowInfo, path: &[usize]) -> HelperResult<
         }
         // SAFETY: child_ref is a non-null non-owned CFTypeRef inside the array.
         current = unsafe { CFType::wrap_under_get_rule(*child_ref) };
+    }
+    // SAFETY: set timeout on resolved target element.
+    unsafe {
+        AXUIElementSetMessagingTimeout(current.as_CFTypeRef(), AX_MESSAGING_TIMEOUT_SECS);
     }
     Ok(current)
 }
@@ -2795,11 +4251,15 @@ fn activate_pid(pid: u32) -> HelperResult<()> {
     let mut ok = false;
     autoreleasepool(|_| {
         if let Some(cls) = AnyClass::get(c"NSRunningApplication") {
-            // SAFETY: looking up running app by PID and activating it.
+            // SAFETY: looking up running app by PID, unhiding and activating it.
             unsafe {
                 let app: Option<Retained<AnyObject>> =
                     msg_send![cls, runningApplicationWithProcessIdentifier: pid as i32];
                 if let Some(app) = app {
+                    let hidden: bool = msg_send![&*app, isHidden];
+                    if hidden {
+                        let _: bool = msg_send![&*app, unhide];
+                    }
                     // NSApplicationActivateIgnoringOtherApps = 1 << 1
                     let res: bool = msg_send![&*app, activateWithOptions: 2usize];
                     ok = res;
@@ -2817,27 +4277,29 @@ fn activate_pid(pid: u32) -> HelperResult<()> {
     }
 }
 
-fn resolve_action_point(window: &WindowInfo, req: &ActRequest) -> HelperResult<(f64, f64)> {
-    if let (Some(x), Some(y)) = (req.x, req.y) {
-        return Ok((x, y));
-    }
-    if let Some(bounds) = req.node_bounds {
-        if bounds.is_valid() {
-            return Ok(bounds.center());
-        }
-    }
-    if let Some(path) = req.node_path.as_deref() {
-        if let Ok(el) = resolve_element_by_path(window, path) {
-            let pos = ax_copy_attr(&el, "AXPosition").and_then(|v| read_ax_point(v.as_CFTypeRef()));
-            let sz = ax_copy_attr(&el, "AXSize").and_then(|v| read_ax_size(v.as_CFTypeRef()));
-            if let (Some(p), Some(s)) = (pos, sz) {
-                return Ok((p.x + s.width * 0.5, p.y + s.height * 0.5));
+fn activate_pid_and_raise(window: &WindowInfo) -> HelperResult<()> {
+    activate_pid(window.pid)?;
+    // SAFETY: raising the specific target window via AXMain + AXRaise if accessible.
+    let app_raw = unsafe { AXUIElementCreateApplication(window.pid as i32) };
+    if !app_raw.is_null() {
+        // SAFETY: wrapping retained application element.
+        let app_el = unsafe { CFType::wrap_under_create_rule(app_raw) };
+        // SAFETY: setting per-call AX timeout.
+        unsafe { AXUIElementSetMessagingTimeout(app_el.as_CFTypeRef(), AX_MESSAGING_TIMEOUT_SECS) };
+        if let Some(win_el) = find_ax_window(&app_el, window) {
+            let yes = CFBoolean::true_value();
+            // SAFETY: setting AXMain and performing AXRaise on specific window handle.
+            unsafe {
+                let _ = AXUIElementSetAttributeValue(
+                    win_el.as_CFTypeRef(),
+                    CFString::from_static_string("AXMain").as_concrete_TypeRef(),
+                    yes.as_CFTypeRef(),
+                );
             }
+            let _ = perform_ax_action(&win_el, "AXRaise");
         }
     }
-    Err(HelperError::invalid(
-        "action requires coordinates (x, y) or a target element with bounds",
-    ))
+    Ok(())
 }
 
 fn post_slps_focus_without_raise(pid: i32, window_id: u64) {
@@ -3288,35 +4750,80 @@ mod tests {
     }
 
     #[test]
-    fn browser_ax_attributes_cover_gecko_chromium_and_electron_without_native_apps() {
-        assert_eq!(
-            browser_ax_attributes(&window("Zen", Some("app.zen-browser.zen"))),
-            &["AXEnhancedUserInterface"]
-        );
-        assert_eq!(
-            browser_ax_attributes(&window("Firefox", Some("org.mozilla.firefox"))),
-            &["AXEnhancedUserInterface"]
-        );
-        for (app, bundle_id) in [
-            ("Google Chrome", Some("com.google.Chrome")),
-            ("Arc", Some("company.thebrowser.Browser")),
-            ("Brave Browser", Some("com.brave.Browser")),
-            ("Microsoft Edge", Some("com.microsoft.edgemac")),
-            ("Slack", Some("com.tinyspeck.slackmacgap")),
-            ("Code", Some("com.microsoft.VSCode")),
-            ("Cursor", Some("com.todesktop.230313mzl4w4u92")),
-            ("My Electron App", Some("com.example.electron.app")),
-        ] {
-            assert_eq!(
-                browser_ax_attributes(&window(app, bundle_id)),
-                &["AXEnhancedUserInterface", "AXManualAccessibility"],
-                "expected browser/Electron AX attrs for {app} ({bundle_id:?})"
-            );
-        }
-        assert!(
-            browser_ax_attributes(&window("Calculator", Some("com.apple.calculator"))).is_empty()
-        );
-        assert!(browser_ax_attributes(&window("Finder", Some("com.apple.finder"))).is_empty());
+    fn names_compatible_tolerates_badges_and_timestamps_without_accepting_wrong_targets() {
+        assert!(names_compatible("Inbox", "Inbox"));
+        assert!(names_compatible("Inbox", "Inbox (3)"));
+        assert!(names_compatible("Alice 2m", "Alice 3m"));
+        assert!(names_compatible(
+            "Notifications 12:04",
+            "Notifications 12:05"
+        ));
+        assert!(!names_compatible("Send", "Delete"));
+        assert!(!names_compatible("Save", "Cancel"));
+    }
+
+    #[test]
+    fn transient_paste_triggers_for_long_multiline_and_emoji_but_never_vault_fill() {
+        assert!(!should_use_transient_paste("hello", false));
+        assert!(should_use_transient_paste(&"a".repeat(41), false));
+        assert!(should_use_transient_paste("line 1\nline 2", false));
+        assert!(should_use_transient_paste("ship 🚀", false));
+        assert!(!should_use_transient_paste(&"s".repeat(120), true));
+        assert!(!should_use_transient_paste("secret\nline2", true));
+    }
+
+    #[test]
+    fn collapsible_wrapper_only_collapses_unlabeled_unfocused_layout_containers() {
+        assert!(is_collapsible_wrapper("group", None, None, None, false));
+        assert!(is_collapsible_wrapper(
+            "scrollarea",
+            None,
+            None,
+            None,
+            false
+        ));
+        assert!(is_collapsible_wrapper(
+            "splitgroup",
+            None,
+            None,
+            None,
+            false
+        ));
+        assert!(is_collapsible_wrapper(
+            "layoutarea",
+            None,
+            None,
+            None,
+            false
+        ));
+        assert!(is_collapsible_wrapper(
+            "genericelement",
+            None,
+            None,
+            None,
+            false
+        ));
+        assert!(!is_collapsible_wrapper(
+            "group",
+            Some("Sidebar"),
+            None,
+            None,
+            false
+        ));
+        assert!(!is_collapsible_wrapper("group", None, None, None, true));
+        assert!(!is_collapsible_wrapper("button", None, None, None, false));
+    }
+
+    #[test]
+    fn off_space_missing_ax_window_reports_window_off_space_error() {
+        let mut w = window("Slack", Some("com.tinyspeck.slackmacgap"));
+        w.on_current_space = false;
+        let err = window_ax_missing_error(&w);
+        assert_eq!(err.code, "window_off_space");
+
+        w.on_current_space = true;
+        let err_on = window_ax_missing_error(&w);
+        assert_eq!(err_on.code, "window_ax_unavailable");
     }
 
     #[test]

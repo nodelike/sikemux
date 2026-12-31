@@ -219,6 +219,7 @@ impl Backend {
             truncated: walker.truncated,
             truncation_reason: walker.truncation_reason,
             elapsed_ms: started.elapsed().as_millis() as u64,
+            helper_gen: None,
         })
     }
 
@@ -279,7 +280,7 @@ impl Backend {
 
         // Tier 1: Background-safe AT-SPI2 semantic actions (work on both X11 and Wayland).
         match req.kind.as_str() {
-            "activate" if req.delivery != Delivery::Foreground => {
+            "activate" if req.delivery == Delivery::Background => {
                 return Err(HelperError::background_unavailable(
                     "activate raises the window to the foreground; pass delivery: \"foreground\" explicitly.",
                 ));
@@ -315,7 +316,10 @@ impl Backend {
                     Err(_) => {}
                 }
             }
-            "click" if req.delivery == Delivery::Background && req.node_path.is_some() => {
+            "click"
+                if matches!(req.delivery, Delivery::Background | Delivery::Auto)
+                    && req.node_path.is_some() =>
+            {
                 let path = req.node_path.as_deref().unwrap_or(&[]);
                 match atspi_do_action(&window, path, req) {
                     Ok(()) => {
@@ -1431,7 +1435,7 @@ fn x11_dispatch_input(
         }
     });
 
-    if req.delivery == Delivery::Foreground && window.window_id != 0 {
+    if matches!(req.delivery, Delivery::Foreground | Delivery::Auto) && window.window_id != 0 {
         let _ = conn.set_input_focus(
             x11rb::protocol::xproto::InputFocus::POINTER_ROOT,
             window.window_id as u32,
@@ -1466,6 +1470,7 @@ fn x11_dispatch_input(
                 &probe,
                 &PointerPreflightInput {
                     window,
+                    delivery: req.delivery,
                     points: vec![(x, y)],
                     expected_window_bounds: req.expected_window_bounds,
                     expected_element_bounds: req.node_bounds,
@@ -1523,6 +1528,7 @@ fn x11_dispatch_input(
                 &probe,
                 &PointerPreflightInput {
                     window,
+                    delivery: req.delivery,
                     points: vec![(x, y)],
                     expected_window_bounds: req.expected_window_bounds,
                     expected_element_bounds: req.node_bounds,
@@ -1562,6 +1568,7 @@ fn x11_dispatch_input(
                 &probe,
                 &PointerPreflightInput {
                     window,
+                    delivery: req.delivery,
                     points: vec![(x, y)],
                     expected_window_bounds: req.expected_window_bounds,
                     expected_element_bounds: req.node_bounds,
@@ -1604,6 +1611,7 @@ fn x11_dispatch_input(
                 &probe,
                 &FocusPreflightInput {
                     window,
+                    delivery: req.delivery,
                     action_kind: &req.kind,
                 },
             );

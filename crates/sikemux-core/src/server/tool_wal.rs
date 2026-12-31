@@ -737,12 +737,11 @@ pub(crate) fn is_side_effecting_tool(core: Option<&Core>, method: &str, params: 
         }
 
         // Scripted drivers: read-only only when script clearly performs no mutating actions.
-        "desktop.drive" => script_has_mutation(
+        "desktop.drive" => desktop_script_has_mutation(
             params
                 .get("script")
                 .and_then(Value::as_str)
                 .unwrap_or_default(),
-            DESKTOP_MUTATION_TOKENS,
         ),
         "browser.drive" => script_has_mutation(
             params
@@ -757,34 +756,214 @@ pub(crate) fn is_side_effecting_tool(core: Option<&Core>, method: &str, params: 
     }
 }
 
-const DESKTOP_MUTATION_TOKENS: &[&str] = &[
+const DESKTOP_MUTATION_METHODS: &[&str] = &[
     "click",
+    "clicktext",
     "doubleclick",
     "rightclick",
-    "type",
-    "press",
-    "key",
-    "drag",
-    "scroll",
-    "fill",
-    "set",
-    "launch",
-    "activate",
-    "quit",
-    "close",
-    "focus",
-    "menu",
+    "invoke",
     "move",
-    "resize",
+    "setvalue",
+    "fill",
+    "type",
+    "pastetext",
+    "pasteimage",
+    "attachfile",
+    "saveas",
+    "search",
+    "key",
+    "scroll",
+    "drag",
+    "selecttext",
+    "menu",
+    "invokemenu",
+    "setframe",
+    "activate",
     "open",
-    "paste",
     "write",
-    "send",
-    "submit",
-    "delete",
-    "remove",
-    "vault",
+    "isolated",
 ];
+
+fn desktop_script_has_mutation(script: &str) -> bool {
+    let trimmed = script.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let raw_lower = trimmed.to_ascii_lowercase();
+    if raw_lower.contains("vault:") {
+        return true;
+    }
+    let (stripped, bracket_strings) = strip_js_comments_and_strings(trimmed);
+    let lower = stripped.to_ascii_lowercase();
+    if contains_identifier(&lower, "eval") || contains_identifier(&stripped, "Function") {
+        return true;
+    }
+    for method in DESKTOP_MUTATION_METHODS {
+        if contains_member_call(&lower, method) {
+            return true;
+        }
+    }
+    for lit in &bracket_strings {
+        let lit_lower = lit.to_ascii_lowercase();
+        if DESKTOP_MUTATION_METHODS.iter().any(|m| *m == lit_lower) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Strips JS comments and string literals into spaces while preserving `${...}` template
+/// expressions and recording string literals that immediately follow `[` (e.g. `win["click"](...)`).
+fn strip_js_comments_and_strings(src: &str) -> (String, Vec<String>) {
+    let mut out = String::with_capacity(src.len());
+    let mut bracket_strings = Vec::new();
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    let mut last_non_ws = b' ';
+    let mut template_expr_depths: Vec<usize> = Vec::new();
+
+    while let Some(&b) = bytes.get(i) {
+        // Line comment //
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while bytes.get(i).is_some_and(|&ch| ch != b'\n') {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        // Block comment /* ... */
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while bytes.get(i).is_some()
+                && !(bytes.get(i) == Some(&b'*') && bytes.get(i + 1) == Some(&b'/'))
+            {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push(' ');
+            continue;
+        }
+        // Quoted string literal
+        if b == b'\'' || b == b'"' {
+            let quote = b;
+            let after_bracket = last_non_ws == b'[';
+            i += 1;
+            let start = i;
+            while let Some(&ch) = bytes.get(i) {
+                if ch == b'\\' {
+                    i += 1;
+                    if i < bytes.len() {
+                        i += 1;
+                        while bytes.get(i).is_some_and(|&cont| (cont & 0xC0) == 0x80) {
+                            i += 1;
+                        }
+                    }
+                    continue;
+                }
+                if ch == quote {
+                    break;
+                }
+                i += 1;
+            }
+            if after_bracket {
+                if let Some(lit) = src.get(start..i) {
+                    bracket_strings.push(lit.to_owned());
+                }
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        // Template literal chunk (resumes after `}` closes an active `${...}` expression).
+        let resume_template =
+            b == b'}' && template_expr_depths.last().is_some_and(|&depth| depth == 0);
+        if b == b'`' || resume_template {
+            let after_bracket = b == b'`' && last_non_ws == b'[';
+            if resume_template {
+                template_expr_depths.pop();
+            }
+            i += 1;
+            let start = i;
+            let mut hit_expr = false;
+            while let Some(&ch) = bytes.get(i) {
+                if ch == b'\\' {
+                    i += 1;
+                    if i < bytes.len() {
+                        i += 1;
+                        while bytes.get(i).is_some_and(|&cont| (cont & 0xC0) == 0x80) {
+                            i += 1;
+                        }
+                    }
+                    continue;
+                }
+                if ch == b'$' && bytes.get(i + 1) == Some(&b'{') {
+                    template_expr_depths.push(0);
+                    i += 2;
+                    hit_expr = true;
+                    break;
+                }
+                if ch == b'`' {
+                    break;
+                }
+                i += 1;
+            }
+            if after_bracket && !hit_expr {
+                if let Some(lit) = src.get(start..i) {
+                    bracket_strings.push(lit.to_owned());
+                }
+            }
+            if !hit_expr && i < bytes.len() {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        if let Some(depth) = template_expr_depths.last_mut() {
+            if b == b'{' {
+                *depth += 1;
+            } else if b == b'}' && *depth > 0 {
+                *depth -= 1;
+            }
+        }
+        if b.is_ascii() {
+            out.push(b as char);
+        } else {
+            out.push(' ');
+        }
+        if !b.is_ascii_whitespace() {
+            last_non_ws = b;
+        }
+        i += 1;
+    }
+    (out, bracket_strings)
+}
+
+fn contains_member_call(haystack: &str, method: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mlen = method.len();
+    for (pos, _) in haystack.match_indices(method) {
+        // Must be preceded by `.` (ignoring whitespace).
+        let mut before = pos;
+        while before > 0 && bytes.get(before - 1).is_some_and(u8::is_ascii_whitespace) {
+            before -= 1;
+        }
+        if before == 0 || bytes.get(before - 1) != Some(&b'.') {
+            continue;
+        }
+        // Must be followed by `(` (ignoring whitespace).
+        let mut after = pos + mlen;
+        while bytes.get(after).is_some_and(u8::is_ascii_whitespace) {
+            after += 1;
+        }
+        if bytes.get(after) == Some(&b'(') {
+            return true;
+        }
+    }
+    false
+}
 
 const BROWSER_MUTATION_TOKENS: &[&str] = &[
     "click", "type", "press", "drag", "upload", "dialog", "navigate", "fill", "submit", "close",
@@ -885,6 +1064,31 @@ mod tests {
             None,
             "desktop.drive",
             &json!({"script": "return desktop.tree()"})
+        ));
+        assert!(!is_side_effecting_tool(
+            None,
+            "desktop.drive",
+            &json!({"script": "const seen = new Set(); const key = 'Send'; // click later\nconst win = await desktop.focusedWindow(); return await win.snapshot();"})
+        ));
+        assert!(is_side_effecting_tool(
+            None,
+            "desktop.drive",
+            &json!({"script": "const win = await desktop.open('Slack'); await win.pasteImage('/tmp/a.png');"})
+        ));
+        assert!(is_side_effecting_tool(
+            None,
+            "desktop.drive",
+            &json!({"script": "await desktop.clipboard.write('hi');"})
+        ));
+        assert!(is_side_effecting_tool(
+            None,
+            "desktop.drive",
+            &json!({"script": "await win['click']('Send');"})
+        ));
+        assert!(is_side_effecting_tool(
+            None,
+            "desktop.drive",
+            &json!({"script": "return `sent: ${await win.click('Send')}`;"})
         ));
         assert!(!is_side_effecting_tool(
             None,

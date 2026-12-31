@@ -82,12 +82,22 @@ mod macos {
     const K_CG_SESSION_EVENT_TAP: u32 = 1;
     const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
     const K_CG_EVENT_TAP_OPTION_LISTEN_ONLY: u32 = 1;
+    const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
+    const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
+    const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
     const K_CG_EVENT_KEY_DOWN: u32 = 10;
     const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
     const K_CG_EVENT_SOURCE_UNIX_PROCESS_ID: u32 = 41;
     const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
     const ESCAPE_KEYCODE: i64 = 53;
     const SYNTHETIC_TAG: i64 = 0x5349_4B45; // "SIKE"
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
 
     type CGEventTapCallback = unsafe extern "C" fn(
         proxy: *mut c_void,
@@ -109,6 +119,7 @@ mod macos {
         ) -> *mut c_void;
         fn CGEventTapEnable(tap: *mut c_void, enable: bool);
         fn CGEventGetIntegerValueField(event: *mut c_void, field: u32) -> i64;
+        fn CGEventGetLocation(event: *mut c_void) -> CGPoint;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -145,22 +156,36 @@ mod macos {
         event: *mut c_void,
         user_info: *mut c_void,
     ) -> *mut c_void {
-        if event_type == K_CG_EVENT_KEY_DOWN && !event.is_null() && !user_info.is_null() {
+        if !event.is_null() && !user_info.is_null() {
             // SAFETY: user_info points to a Box<TapContext> kept alive until tap is invalidated.
             let ctx = unsafe { &*(user_info as *const TapContext) };
-            // SAFETY: event is a valid CGEventRef passed by CoreGraphics.
-            let keycode =
-                unsafe { CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) };
-            if keycode == ESCAPE_KEYCODE {
-                // SAFETY: reading standard CGEvent integer fields from a valid event.
-                let src_pid = unsafe {
-                    CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_UNIX_PROCESS_ID)
-                };
-                // SAFETY: reading user data tag to ignore our own synthetic keystrokes.
-                let user_data =
-                    unsafe { CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA) };
-                if src_pid != ctx.own_pid && user_data != SYNTHETIC_TAG {
-                    ctx.abort.trigger_escape();
+            // SAFETY: reading standard CGEvent integer fields from a valid event.
+            let src_pid =
+                unsafe { CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_UNIX_PROCESS_ID) };
+            // SAFETY: reading user data tag to ignore our own synthetic events.
+            let user_data =
+                unsafe { CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA) };
+            if src_pid != ctx.own_pid && user_data != SYNTHETIC_TAG {
+                match event_type {
+                    K_CG_EVENT_KEY_DOWN => {
+                        ctx.abort.note_human_key();
+                        // SAFETY: event is a valid CGEventRef passed by CoreGraphics.
+                        let keycode = unsafe {
+                            CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE)
+                        };
+                        if keycode == ESCAPE_KEYCODE {
+                            ctx.abort.trigger_escape();
+                        }
+                    }
+                    K_CG_EVENT_LEFT_MOUSE_DOWN | K_CG_EVENT_RIGHT_MOUSE_DOWN => {
+                        ctx.abort.note_human_click();
+                    }
+                    K_CG_EVENT_MOUSE_MOVED => {
+                        // SAFETY: event is a valid mouse CGEventRef.
+                        let pt = unsafe { CGEventGetLocation(event) };
+                        ctx.abort.note_human_mouse_move(pt.x, pt.y);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -184,7 +209,10 @@ mod macos {
                 own_pid: i64::from(std::process::id()),
             });
             let ctx_ptr = Box::into_raw(ctx);
-            let mask = 1u64 << K_CG_EVENT_KEY_DOWN;
+            let mask = (1u64 << K_CG_EVENT_KEY_DOWN)
+                | (1u64 << K_CG_EVENT_MOUSE_MOVED)
+                | (1u64 << K_CG_EVENT_LEFT_MOUSE_DOWN)
+                | (1u64 << K_CG_EVENT_RIGHT_MOUSE_DOWN);
             // SAFETY: valid CGEventTapCreate parameters; callback only reads ctx_ptr while tap is valid.
             let tap = unsafe {
                 CGEventTapCreate(

@@ -6,7 +6,6 @@
 pub mod drive;
 pub mod helper;
 pub mod idempotency;
-pub mod preflight;
 pub mod safety;
 pub mod screenshot;
 pub mod tools;
@@ -24,10 +23,11 @@ use tokio::sync::Notify;
 use crate::helper::{executable, response_indicates_missing_accessibility, HelperClient};
 use crate::idempotency::{IdempotencyCache, IdempotencyLookup};
 use crate::screenshot::ScreenshotCache;
-use crate::tree::{AxNode, Rect, StoredSnapshot, TreeSnapshot};
+use crate::tree::{AxNode, Rect, StoredSnapshot, TreeSnapshot, WindowInfo};
 
 const MAX_SNAPSHOTS_PER_AGENT: usize = 16;
 const MAX_AGENTS_CACHED: usize = 32;
+const MAX_KNOWN_WINDOWS: usize = 128;
 
 pub type DesktopResult<T> = Result<T, String>;
 type CancelHandle = (Arc<AtomicBool>, Arc<Notify>);
@@ -51,6 +51,8 @@ pub struct DesktopManager {
     agent_last_used: Mutex<HashMap<String, u64>>,
     /// Per-(agent_id, window_id) last stored AX snapshot for token resolution and incremental diffs.
     snapshots: Mutex<HashMap<(String, u64), StoredSnapshot>>,
+    /// Recently observed window metadata keyed by window_id to avoid redundant list_windows IPCs.
+    known_windows: Mutex<HashMap<u64, WindowInfo>>,
     pub(crate) screenshots: Mutex<HashMap<String, ScreenshotCache>>,
     idempotency: Mutex<HashMap<String, IdempotencyCache>>,
     blind_secrets: Mutex<HashMap<String, Vec<String>>>,
@@ -68,6 +70,7 @@ impl DesktopManager {
             next_touch: AtomicU64::new(0),
             agent_last_used: Mutex::default(),
             snapshots: Mutex::default(),
+            known_windows: Mutex::default(),
             screenshots: Mutex::default(),
             idempotency: Mutex::default(),
             blind_secrets: Mutex::default(),
@@ -94,6 +97,7 @@ impl DesktopManager {
         self.helper.drain();
         self.agent_last_used.locked().clear();
         self.snapshots.locked().clear();
+        self.known_windows.locked().clear();
         self.screenshots.locked().clear();
         self.idempotency.locked().clear();
         self.blind_secrets.locked().clear();
@@ -222,6 +226,33 @@ impl DesktopManager {
         if lease_id != 0 {
             self.helper.release_lease_if_running(lease_id);
         }
+    }
+
+    pub(crate) fn remember_windows(&self, windows: &[WindowInfo]) {
+        let mut map = self.known_windows.locked();
+        if map.len() + windows.len() > MAX_KNOWN_WINDOWS {
+            map.clear();
+        }
+        for w in windows {
+            map.insert(w.window_id, w.clone());
+        }
+    }
+
+    pub(crate) fn remember_window(&self, window: &WindowInfo) {
+        let mut map = self.known_windows.locked();
+        if map.len() >= MAX_KNOWN_WINDOWS && !map.contains_key(&window.window_id) {
+            map.clear();
+        }
+        map.insert(window.window_id, window.clone());
+    }
+
+    pub(crate) fn cached_window(&self, window_id: u64, pid: Option<u32>) -> Option<WindowInfo> {
+        let guard = self.known_windows.locked();
+        let win = guard.get(&window_id)?;
+        if pid.is_some_and(|p| win.pid != p) {
+            return None;
+        }
+        Some(win.clone())
     }
 
     pub(crate) fn record_snapshot(

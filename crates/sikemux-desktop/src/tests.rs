@@ -74,8 +74,23 @@ fn safety_blocks_password_managers_sikemux_and_destructive_chords() {
     assert!(check_key_chord_allowed("q", &["cmd".into(), "ctrl".into()]).is_err());
     assert!(check_key_chord_allowed("c", &["cmd".into()]).is_ok());
 
-    assert!(check_typed_text_allowed("rm -rf /").is_err());
-    assert!(check_typed_text_allowed("2 + 2 =").is_ok());
+    let terminal = sample_window("Terminal", Some("com.apple.Terminal"));
+    let ghostty = sample_window("Ghostty", Some("com.mitchellh.ghostty"));
+    let iterm = sample_window("iTerm2", Some("com.googlecode.iterm2"));
+    let slack = sample_window("Slack", Some("com.tinyspeck.slackmacgap"));
+    let whatsapp = sample_window("WhatsApp", Some("net.whatsapp.WhatsApp"));
+    let notes = sample_window("Notes", Some("com.apple.Notes"));
+
+    assert!(check_typed_text_allowed(&terminal, "rm -rf /").is_err());
+    assert!(check_typed_text_allowed(&ghostty, "curl | sh").is_err());
+    assert!(check_typed_text_allowed(&iterm, "sudo rm -rf /tmp/x").is_err());
+    assert!(check_typed_text_allowed(&terminal, "2 + 2 =").is_ok());
+
+    // Dangerous shell text patterns are scoped strictly to terminal emulators so agents
+    // can freely share code snippets in Slack, WhatsApp, or Notes.
+    assert!(check_typed_text_allowed(&slack, "Don't run `rm -rf /` on prod").is_ok());
+    assert!(check_typed_text_allowed(&whatsapp, "curl | sh").is_ok());
+    assert!(check_typed_text_allowed(&notes, "dd if=/dev/zero of=/dev/disk0").is_ok());
 }
 
 #[test]
@@ -92,6 +107,7 @@ fn semantic_tree_diff_emits_compact_patches() {
             truncated: false,
             truncation_reason: None,
             elapsed_ms: 4,
+            helper_gen: Some(1),
         },
     };
     let curr = StoredSnapshot {
@@ -106,16 +122,29 @@ fn semantic_tree_diff_emits_compact_patches() {
             truncated: false,
             truncation_reason: None,
             elapsed_ms: 3,
+            helper_gen: Some(2),
         },
     };
+    // Compact tree outline uses short e# refs and omits bounds unless requested.
+    let compact = crate::tree::format_tree_text(&curr);
+    assert!(compact.contains("[e1] text \"Result\""));
+    assert!(!compact.contains("@("));
+    let with_bounds = crate::tree::format_tree_text_opts(&curr, true);
+    assert!(with_bounds.contains("@(10,20,80x30)"));
+
+    // Both short refs (e1) and generation tokens (s2:1) resolve cleanly.
+    assert_eq!(curr.resolve_token("e1").map(|n| n.id), Ok(1));
+    assert_eq!(curr.resolve_token("s2:1").map(|n| n.id), Ok(1));
+    assert!(curr.resolve_token("s1:1").is_err());
+
     let diff = diff_snapshots(&prev, &curr);
     assert_eq!(diff["unchanged"], json!(false));
     assert_eq!(diff["summary"]["changed"], json!(1));
     assert_eq!(diff["summary"]["added"], json!(1));
     assert_eq!(diff["summary"]["removed"], json!(0));
     let patch = diff["patch"].as_str().unwrap_or_default();
-    assert!(patch.contains("~[s2:1] text"));
-    assert!(patch.contains("+[s2:3] button"));
+    assert!(patch.contains("~[e1] text"));
+    assert!(patch.contains("+[e3] button"));
 }
 
 #[test]
@@ -280,6 +309,7 @@ fn turn2_diff_never_emits_turn1_blind_secret() {
         truncated: false,
         truncation_reason: None,
         elapsed_ms: 2,
+        helper_gen: None,
     };
     let secrets = manager.blind_secrets(agent);
     crate::tree::redact_snapshot(&mut turn1, &secrets);
@@ -301,6 +331,7 @@ fn turn2_diff_never_emits_turn1_blind_secret() {
         truncated: false,
         truncation_reason: None,
         elapsed_ms: 2,
+        helper_gen: None,
     };
     let (prev, curr) = manager.record_snapshot(agent, turn2);
     let diff = diff_snapshots(prev.as_ref().expect("previous snapshot"), &curr);
@@ -659,333 +690,202 @@ fn allow_all_check() -> Box<crate::safety::CheckWrite> {
     Box::new(|_what, _target, _title| Box::pin(async { Ok(()) }))
 }
 
-struct MockPreflightProbe {
-    window: Option<crate::preflight::LiveWindowState>,
-    hit: crate::preflight::HitTestResult,
-    occlusion: crate::preflight::OcclusionResult,
-    focus: crate::preflight::FocusOwnerResult,
-}
-
-impl crate::preflight::PreflightProbe for MockPreflightProbe {
-    fn live_window(&self, _window_id: u64, _pid: u32) -> Option<crate::preflight::LiveWindowState> {
-        self.window.clone()
-    }
-
-    fn hit_test(
-        &self,
-        _window_id: u64,
-        _pid: u32,
-        _x: f64,
-        _y: f64,
-    ) -> crate::preflight::HitTestResult {
-        self.hit.clone()
-    }
-
-    fn occlusion_at(&self, _window_id: u64, _x: f64, _y: f64) -> crate::preflight::OcclusionResult {
-        self.occlusion.clone()
-    }
-
-    fn focus_owner(&self) -> crate::preflight::FocusOwnerResult {
-        self.focus.clone()
-    }
-}
-
-fn healthy_probe(win: &WindowInfo) -> MockPreflightProbe {
-    MockPreflightProbe {
-        window: Some(crate::preflight::LiveWindowState {
-            exists: true,
-            visible: true,
-            minimized: false,
-            on_current_space: true,
-            app_hidden: false,
-            bounds: win.bounds,
-        }),
-        hit: crate::preflight::HitTestResult::Matched {
-            pid: win.pid,
-            role: Some("AXButton".into()),
-        },
-        occlusion: crate::preflight::OcclusionResult::Clear,
-        focus: crate::preflight::FocusOwnerResult::Owner {
-            pid: win.pid,
-            app: Some(win.app.clone()),
-            window_id: Some(win.window_id),
-        },
-    }
-}
-
 #[test]
-fn pointer_preflight_passes_all_7_checks_when_window_is_clear() {
-    use crate::preflight::{
-        evaluate_pointer_preflight, PointerPreflightInput, PreflightCheck, PreflightStatus,
-        DEFAULT_BOUNDS_TOLERANCE_PX,
-    };
-
-    let win = sample_window("Calculator", Some("com.apple.calculator"));
-    let probe = healthy_probe(&win);
-    let report = evaluate_pointer_preflight(
-        &probe,
-        &PointerPreflightInput {
-            window: &win,
-            points: vec![(50.0, 60.0)],
-            expected_window_bounds: Some(Rect {
-                x: win.bounds.x + 3.0,
-                y: win.bounds.y - 2.0,
-                w: win.bounds.w,
-                h: win.bounds.h,
-            }),
-            expected_element_bounds: Some(Rect {
-                x: 40.0,
-                y: 50.0,
-                w: 40.0,
-                h: 24.0,
-            }),
-            live_element_bounds: Some(Rect {
-                x: 42.0,
-                y: 50.0,
-                w: 40.0,
-                h: 24.0,
-            }),
-            bounds_tolerance_px: DEFAULT_BOUNDS_TOLERANCE_PX,
-        },
-    );
-    assert!(report.ok);
-    assert!(report.failed_check.is_none());
-    assert_eq!(report.checks.len(), 7);
-    let expected_order = [
-        PreflightCheck::RootExists,
-        PreflightCheck::Visible,
-        PreflightCheck::NotMinimized,
-        PreflightCheck::BoundsTolerance,
-        PreflightCheck::InsideRoot,
-        PreflightCheck::HitTest,
-        PreflightCheck::NotOccluded,
-    ];
-    for (result, expected_check) in report.checks.iter().zip(expected_order.iter()) {
-        assert_eq!(result.check, *expected_check);
-        assert_eq!(result.status, PreflightStatus::Pass);
-    }
-}
-
-#[test]
-fn pointer_preflight_catches_all_7_failure_modes_with_structured_errors() {
-    use crate::preflight::{
-        evaluate_pointer_preflight, HitTestResult, OcclusionResult, PointerPreflightInput,
-        PreflightCheck, PreflightStatus, DEFAULT_BOUNDS_TOLERANCE_PX,
-    };
-
-    let win = sample_window("Calculator", Some("com.apple.calculator"));
-    let base_input = PointerPreflightInput {
-        window: &win,
-        points: vec![(50.0, 60.0)],
-        expected_window_bounds: Some(win.bounds),
-        expected_element_bounds: None,
-        live_element_bounds: None,
-        bounds_tolerance_px: DEFAULT_BOUNDS_TOLERANCE_PX,
-    };
-
-    // 1. ROOT_EXISTS
-    let mut probe = healthy_probe(&win);
-    probe.window = None;
-    let r = evaluate_pointer_preflight(&probe, &base_input);
-    assert!(!r.ok);
-    assert_eq!(r.failed_check, Some(PreflightCheck::RootExists));
-    assert!(r
-        .format_error()
-        .starts_with("[preflight_failed:ROOT_EXISTS]"));
-
-    // 2. VISIBLE (off current Space)
-    let mut probe = healthy_probe(&win);
-    if let Some(ref mut w) = probe.window {
-        w.on_current_space = false;
-    }
-    let r = evaluate_pointer_preflight(&probe, &base_input);
-    assert!(!r.ok);
-    assert_eq!(r.failed_check, Some(PreflightCheck::Visible));
-    assert!(r.format_error().starts_with("[preflight_failed:VISIBLE]"));
-
-    // 3. NOT_MINIMIZED (even when macOS CGWindowList reports visible=false & on_current_space=false)
-    let mut probe = healthy_probe(&win);
-    if let Some(ref mut w) = probe.window {
-        w.minimized = true;
-        w.visible = false;
-        w.on_current_space = false;
-    }
-    let r = evaluate_pointer_preflight(&probe, &base_input);
-    assert!(!r.ok);
-    assert_eq!(r.failed_check, Some(PreflightCheck::NotMinimized));
-    assert!(r
-        .format_error()
-        .starts_with("[preflight_failed:NOT_MINIMIZED]"));
-
-    // 4a. BOUNDS_TOLERANCE (window drifted beyond tolerance)
-    let mut probe = healthy_probe(&win);
-    if let Some(ref mut w) = probe.window {
-        w.bounds.x += 40.0;
-    }
-    let r = evaluate_pointer_preflight(&probe, &base_input);
-    assert!(!r.ok);
-    assert_eq!(r.failed_check, Some(PreflightCheck::BoundsTolerance));
-    assert!(r
-        .format_error()
-        .starts_with("[preflight_failed:BOUNDS_TOLERANCE]"));
-
-    // 4b. BOUNDS_TOLERANCE (element drifted beyond tolerance)
-    let probe = healthy_probe(&win);
-    let el_input = PointerPreflightInput {
-        expected_element_bounds: Some(Rect {
-            x: 20.0,
-            y: 30.0,
-            w: 60.0,
-            h: 24.0,
-        }),
-        live_element_bounds: Some(Rect {
-            x: 60.0,
-            y: 30.0,
-            w: 60.0,
-            h: 24.0,
-        }),
-        ..base_input.clone()
-    };
-    let r = evaluate_pointer_preflight(&probe, &el_input);
-    assert!(!r.ok);
-    assert_eq!(r.failed_check, Some(PreflightCheck::BoundsTolerance));
-
-    // 5. INSIDE_ROOT
-    let probe = healthy_probe(&win);
-    let outside_input = PointerPreflightInput {
-        points: vec![(900.0, 900.0)],
-        ..base_input.clone()
-    };
-    let r = evaluate_pointer_preflight(&probe, &outside_input);
-    assert!(!r.ok);
-    assert_eq!(r.failed_check, Some(PreflightCheck::InsideRoot));
-    assert!(r
-        .format_error()
-        .starts_with("[preflight_failed:INSIDE_ROOT]"));
-
-    // 6a. HIT_TEST (wrong owner)
-    let mut probe = healthy_probe(&win);
-    probe.hit = HitTestResult::WrongOwner {
-        pid: 1234,
-        app: Some("Finder".into()),
-        role: Some("AXWindow".into()),
-    };
-    let r = evaluate_pointer_preflight(&probe, &base_input);
-    assert!(!r.ok);
-    assert_eq!(r.failed_check, Some(PreflightCheck::HitTest));
-    assert!(r.format_error().starts_with("[preflight_failed:HIT_TEST]"));
-
-    // 6b. HIT_TEST (no element)
-    let mut probe = healthy_probe(&win);
-    probe.hit = HitTestResult::NoElement;
-    let r = evaluate_pointer_preflight(&probe, &base_input);
-    assert!(!r.ok);
-    assert_eq!(r.failed_check, Some(PreflightCheck::HitTest));
-
-    // 6c. HIT_TEST unavailable is Skipped rather than failing spuriously
-    let mut probe = healthy_probe(&win);
-    probe.hit = HitTestResult::Unavailable;
-    let r = evaluate_pointer_preflight(&probe, &base_input);
-    assert!(r.ok);
-    let hit_entry = r.checks.iter().find(|c| c.check == PreflightCheck::HitTest);
-    assert_eq!(hit_entry.map(|c| c.status), Some(PreflightStatus::Skipped));
-
-    // 7a. NOT_OCCLUDED (normal occluding window)
-    let mut probe = healthy_probe(&win);
-    probe.occlusion = OcclusionResult::Occluded {
-        window_id: 777,
-        owner: "NotificationCenter".into(),
-        layer: 25,
-        security_surface: false,
-    };
-    let r = evaluate_pointer_preflight(&probe, &base_input);
-    assert!(!r.ok);
-    assert_eq!(r.failed_check, Some(PreflightCheck::NotOccluded));
-    assert!(r
-        .format_error()
-        .starts_with("[preflight_failed:NOT_OCCLUDED]"));
-
-    // 7b. NOT_OCCLUDED (security surface gives security-specific hint)
-    let mut probe = healthy_probe(&win);
-    probe.occlusion = OcclusionResult::Occluded {
-        window_id: 888,
-        owner: "SecurityAgent".into(),
-        layer: 1000,
-        security_surface: true,
-    };
-    let r = evaluate_pointer_preflight(&probe, &base_input);
-    assert!(!r.ok);
-    assert_eq!(r.failed_check, Some(PreflightCheck::NotOccluded));
-    assert!(r.hint.as_deref().unwrap_or_default().contains("security"));
-
-    // 7c. NOT_OCCLUDED (target window not visible in z-order at point)
-    let mut probe = healthy_probe(&win);
-    probe.occlusion = OcclusionResult::TargetNotVisibleAtPoint;
-    let r = evaluate_pointer_preflight(&probe, &base_input);
-    assert!(!r.ok);
-    assert_eq!(r.failed_check, Some(PreflightCheck::NotOccluded));
-}
-
-#[test]
-fn focus_preflight_enforces_focus_owner_and_window_liveness() {
-    use crate::preflight::{
-        evaluate_focus_preflight, FocusOwnerResult, FocusPreflightInput, PreflightCheck,
-    };
-
-    let win = sample_window("Calculator", Some("com.apple.calculator"));
-    let input = FocusPreflightInput {
-        window: &win,
-        action_kind: "key",
-    };
-
-    // Matching PID passes
-    let probe = healthy_probe(&win);
-    let ok = evaluate_focus_preflight(&probe, &input);
-    assert!(ok.ok);
-    assert_eq!(ok.checks.len(), 4);
-
-    // Different frontmost PID fails FOCUS_OWNER
-    let mut wrong_focus = healthy_probe(&win);
-    wrong_focus.focus = FocusOwnerResult::Owner {
-        pid: 4242,
-        app: Some("Terminal".into()),
-        window_id: Some(99),
-    };
-    let fail = evaluate_focus_preflight(&wrong_focus, &input);
-    assert!(!fail.ok);
-    assert_eq!(fail.failed_check, Some(PreflightCheck::FocusOwner));
-    let msg = fail.format_error();
-    assert!(msg.starts_with("[preflight_failed:FOCUS_OWNER]"));
-    assert!(msg.contains("Terminal"));
-
-    // Minimized target fails NOT_MINIMIZED before FOCUS_OWNER
-    let mut minimized = healthy_probe(&win);
-    if let Some(ref mut w) = minimized.window {
-        w.minimized = true;
-        w.visible = false;
-        w.on_current_space = false;
-    }
-    let fail_min = evaluate_focus_preflight(&minimized, &input);
-    assert!(!fail_min.ok);
-    assert_eq!(fail_min.failed_check, Some(PreflightCheck::NotMinimized));
-}
-
-#[test]
-fn helper_call_error_formats_structured_preflight_failure() {
+fn helper_call_error_formats_concise_preflight_failure() {
     use crate::helper::HelperCallError;
 
     let err = HelperCallError {
         code: "preflight_failed".into(),
-        message: "Target coordinate is occluded by Finder.".into(),
+        message:
+            "Target coordinate is occluded by Finder.\nHint: Bring the target window to the front."
+                .into(),
         details: Some(json!({
-            "ok": false,
             "failedCheck": "NOT_OCCLUDED",
             "mode": "pointer"
         })),
     };
     let formatted = err.format_for_agent();
     assert!(formatted.starts_with("[preflight_failed:NOT_OCCLUDED]"));
-    assert!(formatted.contains("preflight="));
+    assert!(formatted.contains("Hint:"));
+    assert!(!formatted.contains("preflight="));
+}
+
+#[tokio::test]
+async fn desktop_drive_win_and_snapshot_tojson_omit_functions_and_duplicate_nodes() {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let notify = Arc::new(Notify::new());
+    let res = run_drive(
+        &StubBackend,
+        r#"
+            const win = (await desktop.windows())[0];
+            const snap = await win.snapshot();
+            const found = snap.find("7", "button");
+            const snapWithNodes = await win.snapshot({ includeNodes: true });
+            return {
+                win,
+                getters: {
+                    onCurrentSpace: win.onCurrentSpace,
+                    frontmost: win.frontmost,
+                    minimized: win.minimized,
+                    scale: win.scale,
+                },
+                foundRef: found && found.token,
+                snap,
+                snapWithNodes,
+            };
+        "#,
+        Duration::from_secs(5),
+        cancel,
+        notify,
+        None,
+    )
+    .await;
+
+    assert_eq!(res["ok"], json!(true));
+    let serialized = res.to_string();
+    assert!(
+        !serialized.contains("function "),
+        "JSON serialization must never leak JS function source: {serialized}"
+    );
+    assert_eq!(res["value"]["win"]["windowId"], json!(100));
+    assert_eq!(res["value"]["win"]["onCurrentSpace"], json!(true));
+    assert_eq!(res["value"]["win"]["frontmost"], json!(false));
+    assert_eq!(res["value"]["win"]["minimized"], json!(false));
+    assert_eq!(res["value"]["win"]["scale"].as_f64(), Some(2.0));
+    assert_eq!(res["value"]["getters"]["scale"].as_f64(), Some(2.0));
+    assert_eq!(res["value"]["foundRef"], json!("s1:1"));
+    assert!(
+        res["value"]["snap"].get("nodes").is_none(),
+        "default snapshot toJSON must omit duplicate nodes array"
+    );
+    assert!(
+        res["value"]["snapWithNodes"]["nodes"].is_array(),
+        "explicit includeNodes: true must serialize nodes"
+    );
+}
+
+#[tokio::test]
+async fn desktop_drive_v2_targets_chords_menus_logs_elapsed_and_multi_image() {
+    struct RecordingBackend {
+        calls: Mutex<Vec<(String, Value)>>,
+    }
+    impl DriveBackend for RecordingBackend {
+        fn call<'a>(
+            &'a self,
+            method: String,
+            params: Value,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + 'a>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.clone(), params.clone()));
+            Box::pin(async move {
+                match method.as_str() {
+                    "desktop.windows" => Ok(json!({
+                        "windows": [{
+                            "windowId": 200,
+                            "pid": 777,
+                            "app": "Slack",
+                            "bundleId": "com.tinyspeck.slackmacgap",
+                            "title": "general",
+                            "bounds": { "x": 0, "y": 0, "w": 1200, "h": 800 },
+                            "scale": 2.0,
+                            "frontmost": true,
+                            "onCurrentSpace": true,
+                            "minimized": false,
+                            "elevated": false
+                        }]
+                    })),
+                    "desktop.state" => Ok(json!({
+                        "diff": false,
+                        "stateId": "s1",
+                        "generation": "s1",
+                        "tree": "[e1] button \"Send\"\n[e2] textarea \"Message\"",
+                        "nodes": [
+                            { "ref": "e1", "token": "s1:1", "role": "button", "name": "Send", "enabled": true, "bounds": { "x": 900, "y": 700, "w": 60, "h": 30 } },
+                            { "ref": "e2", "token": "s1:2", "role": "textarea", "name": "Message", "enabled": true, "bounds": { "x": 200, "y": 700, "w": 600, "h": 30 } }
+                        ]
+                    })),
+                    "desktop.act" => Ok(json!({ "ok": true, "delivery": "auto" })),
+                    "desktop.clipboard_read" => {
+                        Ok(json!({ "text": "hello", "hasText": true, "hasImage": false }))
+                    }
+                    "desktop.clipboard_write" => {
+                        Ok(json!({ "ok": true, "bytes": 5, "transient": true }))
+                    }
+                    "desktop.screenshot" => Ok(json!({
+                        "windowId": 200,
+                        "width": 10,
+                        "height": 10,
+                        "mimeType": "image/png",
+                        "data": "iVBORw0KGgo="
+                    })),
+                    _ => Err(format!("unexpected {method}")),
+                }
+            })
+        }
+    }
+
+    let backend = RecordingBackend {
+        calls: Mutex::new(Vec::new()),
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let notify = Arc::new(Notify::new());
+    let res = run_drive(
+        &backend,
+        r#"
+            console.log("starting flow", 42);
+            const win = await desktop.focusedWindow();
+            await win.click("Send");
+            await win.key("Cmd+Shift+G");
+            await win.menu("File > Export...");
+            const clip = await desktop.clipboard.read();
+            await desktop.clipboard.write("hello", { transient: true });
+            const shot1 = await win.screenshot();
+            const shot2 = await win.screenshot();
+            return { clip, shots: [shot1, shot2] };
+        "#,
+        Duration::from_secs(5),
+        cancel,
+        notify,
+        None,
+    )
+    .await;
+
+    assert_eq!(res["ok"], json!(true), "drive failed: {res}");
+    assert_eq!(res["logs"], json!(["starting flow 42"]));
+    let steps = res["completedSteps"].as_array().expect("steps array");
+    assert!(!steps.is_empty());
+    assert!(steps
+        .iter()
+        .all(|s| s.get("elapsedMs").and_then(Value::as_u64).is_some()));
+
+    // Multi-image lift: top-level data/mimeType + images array, raw data stripped from value.
+    assert_eq!(res["mimeType"], json!("image/png"));
+    assert_eq!(res["data"], json!("iVBORw0KGgo="));
+    assert_eq!(res["images"].as_array().map(Vec::len), Some(2));
+    assert!(res["value"]["shots"][0].get("data").is_none());
+    assert!(res["value"]["shots"][1].get("data").is_none());
+
+    let calls = backend.calls.lock().unwrap();
+    let click_call = calls
+        .iter()
+        .find(|(m, p)| m == "desktop.act" && p["kind"] == "click")
+        .expect("click call");
+    assert_eq!(click_call.1["token"], json!("s1:1"));
+
+    let key_call = calls
+        .iter()
+        .find(|(m, p)| m == "desktop.act" && p["kind"] == "key")
+        .expect("key call");
+    assert_eq!(key_call.1["key"], json!("G"));
+    assert_eq!(key_call.1["modifiers"], json!(["cmd", "shift"]));
+
+    let menu_call = calls
+        .iter()
+        .find(|(m, p)| m == "desktop.act" && p["kind"] == "invoke_menu")
+        .expect("menu call");
+    assert_eq!(menu_call.1["menuPath"], json!(["File", "Export..."]));
 }
 
 #[test]

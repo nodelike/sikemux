@@ -66,6 +66,7 @@ crate::calls! {
     "syncSignInHarness" SyncSignInHarness (crate::plugins::SyncSignInHarnessParams) -> ();
     "dismissGuestMessage" DismissGuestMessage (crate::share::GuestMessageParams) -> ();
     "stopShare" StopShare (crate::share::StopShareParams) -> ();
+    // phone-compat: 0.6.2
     "checkDesktopAction" CheckDesktopAction (crate::desktop::DesktopActionParams) -> Option<String>;
     "streamCancel" StreamCancel (crate::streams::StreamParams) -> ();
     "theme" Theme (Option<crate::themes::ThemeParams>) -> sikemux_view::theme::Palette;

@@ -122,6 +122,8 @@ pub struct TreeSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub truncation_reason: Option<String>,
     pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper_gen: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -156,6 +158,7 @@ pub struct SomMark {
 #[serde(rename_all = "lowercase")]
 pub enum Delivery {
     #[default]
+    Auto,
     Background,
     Foreground,
 }
@@ -239,6 +242,12 @@ pub struct ActRequest {
     #[serde(default)]
     pub delivery: Delivery,
     #[serde(default)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub node_id: Option<u32>,
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub helper_gen: Option<u64>,
+    #[serde(default)]
     pub node_path: Option<Vec<usize>>,
     #[serde(default)]
     pub node_bounds: Option<Rect>,
@@ -269,6 +278,9 @@ pub struct ActRequest {
     pub delta_y: Option<f64>,
     #[serde(default)]
     pub text: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub path: Option<String>,
     #[serde(default)]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub replace: bool,
@@ -336,6 +348,21 @@ pub struct IsolatedRequest {
     pub height: Option<u32>,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipboardWriteRequest {
+    pub text: String,
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub transient: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchRequest {
+    pub app: String,
+}
+
 #[derive(Debug)]
 pub struct HelperError {
     pub code: &'static str,
@@ -372,10 +399,13 @@ impl HelperError {
             .hint
             .as_deref()
             .unwrap_or("re-read desktop state and verify window visibility/focus");
-        let details = serde_json::to_value(report).unwrap_or_else(|_| json!({ "ok": false }));
+        let details = json!({
+            "failedCheck": check,
+            "mode": report.mode,
+        });
         Self::with_details(
             "preflight_failed",
-            format!("[{check}] {reason} Hint: {hint}"),
+            format!("{reason}\nHint: {hint}"),
             details,
         )
     }

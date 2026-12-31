@@ -271,6 +271,7 @@ impl Backend {
             truncated: collector.truncated,
             truncation_reason: collector.truncation_reason,
             elapsed_ms: started.elapsed().as_millis() as u64,
+            helper_gen: None,
         })
     }
 
@@ -351,7 +352,10 @@ impl Backend {
                 uia_set_value(hwnd, path, text, req)?;
                 return Ok(json!({ "ok": true, "delivery": "background", "route": "uia_value" }));
             }
-            "click" if req.delivery == Delivery::Background && req.node_path.is_some() => {
+            "click"
+                if matches!(req.delivery, Delivery::Background | Delivery::Auto)
+                    && req.node_path.is_some() =>
+            {
                 let path = req.node_path.as_deref().unwrap_or(&[]);
                 match uia_invoke(hwnd, path, req) {
                     Ok(()) => {
@@ -399,7 +403,7 @@ impl Backend {
                 return Ok(json!({ "ok": true, "delivery": "background", "route": "win32_pos" }));
             }
             "activate" => {
-                if req.delivery != Delivery::Foreground {
+                if req.delivery == Delivery::Background {
                     return Err(HelperError::background_unavailable(
                         "activate brings the window to the foreground; pass delivery: \"foreground\" explicitly.",
                     ));
@@ -513,6 +517,7 @@ impl Backend {
                     &probe,
                     &PointerPreflightInput {
                         window: &window,
+                        delivery: req.delivery,
                         points: vec![(x, y)],
                         expected_window_bounds: req.expected_window_bounds,
                         expected_element_bounds: req.node_bounds,
@@ -550,6 +555,7 @@ impl Backend {
                     &probe,
                     &PointerPreflightInput {
                         window: &window,
+                        delivery: req.delivery,
                         points: vec![(x, y)],
                         expected_window_bounds: req.expected_window_bounds,
                         expected_element_bounds: req.node_bounds,
@@ -591,6 +597,7 @@ impl Backend {
                     &probe,
                     &FocusPreflightInput {
                         window: &window,
+                        delivery: req.delivery,
                         action_kind: &req.kind,
                     },
                 );
@@ -617,6 +624,7 @@ impl Backend {
                     &probe,
                     &FocusPreflightInput {
                         window: &window,
+                        delivery: req.delivery,
                         action_kind: "key",
                     },
                 );
@@ -641,6 +649,7 @@ impl Backend {
                     &probe,
                     &PointerPreflightInput {
                         window: &window,
+                        delivery: req.delivery,
                         points: vec![(x, y)],
                         expected_window_bounds: req.expected_window_bounds,
                         expected_element_bounds: req.node_bounds,

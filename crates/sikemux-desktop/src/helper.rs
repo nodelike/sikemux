@@ -47,7 +47,7 @@ impl HelperCallError {
     }
 
     pub fn format_for_agent(&self) -> String {
-        let base = if self.code.is_empty() {
+        if self.code.is_empty() {
             self.message.clone()
         } else if self.code == "preflight_failed" {
             if let Some(check) = self
@@ -62,13 +62,7 @@ impl HelperCallError {
             }
         } else {
             format!("[{}] {}", self.code, self.message)
-        };
-        if self.code == "preflight_failed" {
-            if let Some(details) = &self.details {
-                return format!("{base} | preflight={details}");
-            }
         }
-        base
     }
 }
 

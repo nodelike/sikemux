@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io::Cursor;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
@@ -16,17 +16,96 @@ pub struct AbortToken {
     pub agent_gen: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HumanActivitySnapshot {
+    pub keys: u64,
+    pub clicks: u64,
+}
+
+#[derive(Default)]
+struct HumanActivity {
+    keys: AtomicU64,
+    clicks: AtomicU64,
+    mouse_moved: AtomicBool,
+    has_anchor: AtomicBool,
+    mouse_anchor_x: AtomicU64,
+    mouse_anchor_y: AtomicU64,
+}
+
 /// Monotonic abort counters. Physical Escape bumps `escape_gen` globally; per-agent
 /// `cancel` RPC bumps only that agent's counter so concurrent agents never cancel each other.
+/// Also tracks physical human keyboard/mouse input for focus-restore yield detection.
 #[derive(Clone, Default)]
 pub struct AbortSignal {
     escape_gen: Arc<AtomicU64>,
     by_agent: Arc<Mutex<HashMap<String, u64>>>,
+    human: Arc<HumanActivity>,
 }
 
 impl AbortSignal {
     pub fn escape_gen(&self) -> u64 {
         self.escape_gen.load(Ordering::SeqCst)
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn begin_human_watch(&self, anchor: Option<(f64, f64)>) -> HumanActivitySnapshot {
+        self.human.mouse_moved.store(false, Ordering::SeqCst);
+        if let Some((ax, ay)) = anchor {
+            self.human
+                .mouse_anchor_x
+                .store(ax.to_bits(), Ordering::Relaxed);
+            self.human
+                .mouse_anchor_y
+                .store(ay.to_bits(), Ordering::Relaxed);
+            self.human.has_anchor.store(true, Ordering::Release);
+        } else {
+            self.human.has_anchor.store(false, Ordering::Release);
+        }
+        HumanActivitySnapshot {
+            keys: self.human.keys.load(Ordering::SeqCst),
+            clicks: self.human.clicks.load(Ordering::SeqCst),
+        }
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn set_human_mouse_anchor(&self, anchor: (f64, f64)) {
+        self.human
+            .mouse_anchor_x
+            .store(anchor.0.to_bits(), Ordering::Relaxed);
+        self.human
+            .mouse_anchor_y
+            .store(anchor.1.to_bits(), Ordering::Relaxed);
+        self.human.has_anchor.store(true, Ordering::Release);
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn note_human_key(&self) {
+        self.human.keys.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn note_human_click(&self) {
+        self.human.clicks.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn note_human_mouse_move(&self, x: f64, y: f64) {
+        if self.human.has_anchor.load(Ordering::Acquire) {
+            let ax = f64::from_bits(self.human.mouse_anchor_x.load(Ordering::Relaxed));
+            let ay = f64::from_bits(self.human.mouse_anchor_y.load(Ordering::Relaxed));
+            let dx = x - ax;
+            let dy = y - ay;
+            if dx * dx + dy * dy > 40.0 * 40.0 {
+                self.human.mouse_moved.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn human_intervened(&self, since: HumanActivitySnapshot) -> bool {
+        self.human.mouse_moved.load(Ordering::SeqCst)
+            || self.human.keys.load(Ordering::SeqCst) != since.keys
+            || self.human.clicks.load(Ordering::SeqCst) != since.clicks
     }
 
     pub fn snapshot(&self, agent_id: Option<&str>, lease_escape_gen: Option<u64>) -> AbortToken {
