@@ -9,7 +9,8 @@ use crate::drive;
 use crate::idempotency::{canonical_fingerprint, IdempotencyLookup};
 use crate::safety::{
     app_identity, check_key_chord_allowed, check_launch_target_allowed, check_target_allowed,
-    check_typed_text_allowed, is_vault_ref, CheckWrite, ResolveVault, VaultResolved,
+    check_typed_text_allowed, is_vault_ref, validate_desktop_file_path, CheckWrite, ResolveVault,
+    VaultResolved,
 };
 use crate::tree::{
     diff_snapshots, format_tree_text_opts, nodes_to_json, redact_snapshot, redact_text,
@@ -196,6 +197,21 @@ pub(crate) async fn run_primitive(
             req.insert("type".into(), json!("launch"));
             req.insert("app".into(), json!(app));
             manager.call_helper(req).await
+        }
+        "validate_path" => {
+            let path = params
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("validate_path requires 'path'")?;
+            let allow_missing_leaf = params
+                .get("allowMissingLeaf")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let canonical = validate_desktop_file_path(path, allow_missing_leaf)?;
+            Ok(json!({
+                "ok": true,
+                "path": canonical.to_string_lossy(),
+            }))
         }
         "state" => handle_state(manager, agent_id, escape_gen, params).await,
         "act" => handle_act(manager, agent_id, escape_gen, check, vault, params).await,
@@ -653,6 +669,15 @@ async fn handle_act(
         if let Some(val) = params.get(copy_key) {
             req.insert(copy_key.into(), val.clone());
         }
+    }
+
+    if kind == "paste_image" {
+        let raw_path = params
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or("paste_image requires 'path'")?;
+        let canonical = validate_desktop_file_path(raw_path, false)?;
+        req.insert("path".into(), json!(canonical.to_string_lossy()));
     }
 
     if kind == "key" {

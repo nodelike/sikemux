@@ -1398,8 +1398,190 @@ done
     let Err(msg) = conflict else {
         return Err("expected idempotency_conflict on mismatched script".into());
     };
-    assert!(msg.contains("[idempotency_conflict]"));
-
+    assert!(msg.contains("[idempotency_conflict]"), "got: {msg}");
     manager.drain();
     Ok(())
+}
+
+#[test]
+fn launch_target_terminal_scoping_and_file_path_security_validators() -> Result<(), String> {
+    use crate::safety::{check_launch_target_allowed, validate_desktop_file_path};
+
+    // Launch target allow/block + path/flag/.app bypass prevention.
+    assert!(check_launch_target_allowed("Slack").is_ok());
+    assert!(check_launch_target_allowed("com.tinyspeck.slackmacgap").is_ok());
+    for blocked in [
+        "System Settings",
+        "System Preferences",
+        "System Settings.app",
+        "Passwords",
+        "Passwords.app",
+        "AuthorizationHost",
+        "LocalAuthentication",
+        "CoreServicesUIAgent",
+        "1Password.app",
+        "/Applications/1Password.app",
+        "../1Password",
+        "-a",
+        "file:///Applications/1Password.app",
+        "com.apple.systempreferences",
+        "com.nodelike.sikemux",
+    ] {
+        assert!(
+            check_launch_target_allowed(blocked).is_err(),
+            "expected launch target '{blocked}' to be blocked"
+        );
+    }
+
+    // Expanded Linux, Windows, and macOS terminal emulator scoping.
+    for (app, bid) in [
+        ("gnome-terminal-server", None),
+        ("konsole", Some("org.kde.konsole")),
+        ("foot", None),
+        ("Windows Terminal", Some("com.microsoft.windowsterminal")),
+        ("powershell", None),
+        ("cmd.exe", None),
+        ("Tabby", Some("org.tabby")),
+        ("Wave", Some("dev.commandline.waveterm")),
+        ("Rio", Some("com.raphaelamorim.rio")),
+    ] {
+        assert!(
+            check_typed_text_allowed(&sample_window(app, bid), "rm -rf /").is_err(),
+            "expected destructive command blocked on terminal '{app}'"
+        );
+    }
+
+    // File path validation: safe temp file works, sensitive/symlink/rc paths are blocked.
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let safe_file = dir.path().join("photo.png");
+    std::fs::write(&safe_file, b"png").map_err(|e| e.to_string())?;
+    assert!(validate_desktop_file_path(&safe_file.to_string_lossy(), false).is_ok());
+
+    let new_save = dir.path().join("export.pdf");
+    assert!(validate_desktop_file_path(&new_save.to_string_lossy(), true).is_ok());
+
+    // Control characters and NUL rejected.
+    assert!(validate_desktop_file_path("/tmp/a\0b.png", false).is_err());
+    assert!(validate_desktop_file_path("/tmp/a\nb.png", true).is_err());
+
+    // System & credential directories blocked.
+    assert!(validate_desktop_file_path("/etc/hosts", false).is_err());
+    let fake_ssh = dir.path().join(".ssh");
+    std::fs::create_dir_all(&fake_ssh).map_err(|e| e.to_string())?;
+    let fake_key = fake_ssh.join("id_rsa");
+    std::fs::write(&fake_key, b"key").map_err(|e| e.to_string())?;
+    assert!(validate_desktop_file_path(&fake_key.to_string_lossy(), false).is_err());
+
+    let fake_sikemux = dir.path().join("com.nodelike.sikemux");
+    std::fs::create_dir_all(&fake_sikemux).map_err(|e| e.to_string())?;
+    let fake_db = fake_sikemux.join("state.db");
+    std::fs::write(&fake_db, b"db").map_err(|e| e.to_string())?;
+    assert!(validate_desktop_file_path(&fake_db.to_string_lossy(), false).is_err());
+
+    // Shell rc files blocked for saveAs.
+    let rc_target = dir.path().join(".zshrc");
+    assert!(validate_desktop_file_path(&rc_target.to_string_lossy(), true).is_err());
+
+    // Symlink escape to /etc/hosts blocked for both attach/paste and saveAs.
+    #[cfg(unix)]
+    {
+        let link_path = dir.path().join("innocent.png");
+        std::os::unix::fs::symlink("/etc/hosts", &link_path).map_err(|e| e.to_string())?;
+        assert!(validate_desktop_file_path(&link_path.to_string_lossy(), false).is_err());
+        assert!(validate_desktop_file_path(&link_path.to_string_lossy(), true).is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn attach_file_and_save_as_validate_path_before_sending_keystrokes() {
+    struct BlockingPathBackend {
+        calls: Mutex<Vec<String>>,
+    }
+    impl DriveBackend for BlockingPathBackend {
+        fn call<'a>(
+            &'a self,
+            method: String,
+            _params: Value,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + 'a>> {
+            self.calls.lock().unwrap().push(method.clone());
+            Box::pin(async move {
+                match method.as_str() {
+                    "desktop.windows" => Ok(json!({
+                        "windows": [{
+                            "windowId": 300,
+                            "pid": 30,
+                            "app": "Slack",
+                            "bundleId": "com.tinyspeck.slackmacgap",
+                            "title": "Slack",
+                            "bounds": { "x": 0.0, "y": 0.0, "w": 800.0, "h": 600.0 },
+                            "scale": 2.0,
+                            "frontmost": true,
+                            "onCurrentSpace": true,
+                            "minimized": false,
+                            "elevated": false
+                        }]
+                    })),
+                    "desktop.validate_path" => Err(
+                        "[policy_blocked] Refusing desktop file operation on protected path".into(),
+                    ),
+                    other => Err(format!("unexpected call after path rejection: {other}")),
+                }
+            })
+        }
+    }
+
+    let backend = BlockingPathBackend {
+        calls: Mutex::new(Vec::new()),
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let notify = Arc::new(Notify::new());
+    let res = run_drive(
+        &backend,
+        r#"
+            const win = (await desktop.windows())[0];
+            await win.attachFile("/etc/hosts");
+        "#,
+        Duration::from_secs(5),
+        cancel,
+        notify,
+        None,
+    )
+    .await;
+    assert_eq!(res["ok"], json!(false));
+    assert!(
+        res["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("[policy_blocked]"),
+        "expected policy_blocked error, got: {res}"
+    );
+    let calls = backend.calls.lock().unwrap().clone();
+    assert_eq!(calls, vec!["desktop.windows", "desktop.validate_path"]);
+
+    let save_backend = BlockingPathBackend {
+        calls: Mutex::new(Vec::new()),
+    };
+    let save_res = run_drive(
+        &save_backend,
+        r#"
+            const win = (await desktop.windows())[0];
+            await win.saveAs("~/.zshrc");
+        "#,
+        Duration::from_secs(5),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(Notify::new()),
+        None,
+    )
+    .await;
+    assert_eq!(save_res["ok"], json!(false));
+    assert!(
+        save_res["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("[policy_blocked]"),
+        "expected policy_blocked error, got: {save_res}"
+    );
+    let save_calls = save_backend.calls.lock().unwrap().clone();
+    assert_eq!(save_calls, vec!["desktop.windows", "desktop.validate_path"]);
 }

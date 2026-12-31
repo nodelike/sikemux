@@ -437,7 +437,7 @@ impl AxElementCache {
 }
 
 #[derive(Clone, Debug)]
-struct SavedFocus {
+pub struct SavedFocus {
     prev_pid: Option<u32>,
     prev_cursor: Option<CGPoint>,
     elevated_foreground: bool,
@@ -467,6 +467,7 @@ pub struct Backend {
     element_cache: Mutex<AxElementCache>,
     probed_ax_procs: Mutex<HashSet<(u32, u64, u64)>>,
     saved_focus: Mutex<Option<SavedFocus>>,
+    lease_epoch: AtomicU64,
     clipboard_restore: Arc<Mutex<Option<PendingClipboardRestore>>>,
     clipboard_gen: AtomicU64,
 }
@@ -489,6 +490,7 @@ impl Backend {
             element_cache: Mutex::new(AxElementCache::default()),
             probed_ax_procs: Mutex::new(HashSet::new()),
             saved_focus: Mutex::new(None),
+            lease_epoch: AtomicU64::new(0),
             clipboard_restore: Arc::new(Mutex::new(None)),
             clipboard_gen: AtomicU64::new(0),
         }
@@ -502,6 +504,7 @@ impl Backend {
     }
 
     pub fn on_lease_start(&self) {
+        self.lease_epoch.fetch_add(1, Ordering::SeqCst);
         let prev_pid = frontmost_application_pid();
         let prev_cursor = current_mouse_location();
         let human_start = self
@@ -518,16 +521,24 @@ impl Backend {
         }
     }
 
-    pub fn on_lease_end(&self) {
+    /// Takes the pending focus-restore state synchronously on the main loop during `lease_end`
+    /// before replying `released: true`, tagged with `lease_epoch` so a subsequent `lease_start`
+    /// cancels any in-flight background restore.
+    pub fn take_lease_restore(&self) -> Option<(u64, SavedFocus)> {
+        let epoch = self.lease_epoch.load(Ordering::SeqCst);
         let saved = self
             .saved_focus
             .lock()
             .ok()
-            .and_then(|mut guard| guard.take());
-        let Some(saved) = saved else {
-            return;
-        };
+            .and_then(|mut guard| guard.take())?;
         if !saved.elevated_foreground {
+            return None;
+        }
+        Some((epoch, saved))
+    }
+
+    pub fn finish_lease_restore(&self, epoch: u64, saved: SavedFocus) {
+        if self.lease_epoch.load(Ordering::SeqCst) != epoch {
             return;
         }
         if self.abort.human_intervened(saved.human_start) {
@@ -541,10 +552,16 @@ impl Backend {
                 return;
             }
         }
+        if self.lease_epoch.load(Ordering::SeqCst) != epoch {
+            return;
+        }
         if let Some(prev_pid) = saved.prev_pid {
             if frontmost_application_pid() != Some(prev_pid) {
                 let _ = activate_pid(prev_pid);
             }
+        }
+        if self.lease_epoch.load(Ordering::SeqCst) != epoch {
+            return;
         }
         if let Some(prev_cursor) = saved.prev_cursor {
             // SAFETY: restoring cursor position after agent foreground elevation without SkyLight defocus.
@@ -965,14 +982,52 @@ impl Backend {
 
     pub fn launch_app(&self, req: &LaunchRequest) -> HelperResult<Value> {
         let target = req.app.trim();
-        if target.is_empty() || target.starts_with('-') || target.contains('\0') {
+        if target.is_empty()
+            || target.starts_with('-')
+            || target.chars().any(char::is_control)
+            || target.contains('/')
+            || target.contains('\\')
+            || target.contains("..")
+            || target.contains(':')
+        {
             return Err(HelperError::invalid(
-                "launch requires a valid app name or bundle ID",
+                "launch requires a valid app name or bundle ID (no paths, flags, or colons)",
             ));
+        }
+        if is_blocked_launch_identity(target, None) {
+            return Err(HelperError::new(
+                "blocked_surface",
+                format!(
+                    "Refusing to launch protected app '{target}'; password managers, OS auth prompts, and Sikemux are hard-blocked."
+                ),
+            ));
+        }
+        let bundle_mode = is_bundle_id(target);
+        if let Some((resolved_bid, resolved_name, resolved_stem)) =
+            resolve_macos_app_identity(target, bundle_mode)
+        {
+            if resolved_bid
+                .as_deref()
+                .is_some_and(|b| is_blocked_launch_identity("", Some(b)))
+                || resolved_name
+                    .as_deref()
+                    .is_some_and(|n| is_blocked_launch_identity(n, resolved_bid.as_deref()))
+                || resolved_stem
+                    .as_deref()
+                    .is_some_and(|s| is_blocked_launch_identity(s, resolved_bid.as_deref()))
+            {
+                return Err(HelperError::new(
+                    "blocked_surface",
+                    format!(
+                        "Refusing to launch protected app '{target}' (resolved bundle '{}'); password managers, OS auth prompts, and Sikemux are hard-blocked.",
+                        resolved_bid.as_deref().unwrap_or(target)
+                    ),
+                ));
+            }
         }
         #[allow(clippy::disallowed_methods)]
         let mut cmd = std::process::Command::new("/usr/bin/open");
-        if is_bundle_id(target) {
+        if bundle_mode {
             cmd.arg("-b").arg(target);
         } else {
             cmd.arg("-a").arg(target);
@@ -995,6 +1050,15 @@ impl Backend {
     }
 
     fn activate_and_wait(&self, window: &WindowInfo) -> HelperResult<WindowInfo> {
+        if let Some(blocker) = active_os_auth_surface() {
+            return Err(HelperError::new(
+                "blocked_surface",
+                format!(
+                    "Refusing to activate '{}' while OS authentication/security surface '{}' is active.",
+                    window.app, blocker
+                ),
+            ));
+        }
         self.note_foreground_elevation();
         activate_pid_and_raise(window)?;
         let deadline = Instant::now() + ACTIVATE_WAIT_TIMEOUT;
@@ -1337,10 +1401,14 @@ impl Backend {
                 let clicks = if req.kind == "double_click" { 2 } else { 1 };
                 let right = req.kind == "right_click";
                 let probe = MacPreflightProbe { backend: self };
+                let auto_needs_fg = requested_delivery == Delivery::Auto
+                    && is_electron_like(&window)
+                    && frontmost_application_pid() != Some(window.pid);
                 let mut effective = match requested_delivery {
                     Delivery::Foreground => Delivery::Foreground,
                     Delivery::Background => Delivery::Background,
-                    Delivery::Auto => Delivery::Background,
+                    Delivery::Auto if auto_needs_fg => Delivery::Foreground,
+                    Delivery::Auto => Delivery::Auto,
                 };
                 if effective == Delivery::Foreground {
                     window = self.activate_and_wait(&window)?;
@@ -1397,10 +1465,24 @@ impl Backend {
                 if !report.ok {
                     return Err(HelperError::preflight(&report));
                 }
+                let dispatch_delivery = match effective {
+                    Delivery::Auto => {
+                        if frontmost_application_pid() == Some(window.pid) {
+                            Delivery::Foreground
+                        } else {
+                            Delivery::Background
+                        }
+                    }
+                    other => other,
+                };
+                set_effective_delivery(dispatch_delivery);
                 self.abort.check(agent_id, started_tok)?;
+                if dispatch_delivery == Delivery::Foreground {
+                    self.note_agent_cursor(cx, cy);
+                }
                 send_mouse_click(
                     &window,
-                    effective,
+                    dispatch_delivery,
                     cx,
                     cy,
                     right,
@@ -1410,13 +1492,10 @@ impl Backend {
                     agent_id,
                     started_tok,
                 )?;
-                if effective == Delivery::Foreground {
-                    self.note_agent_cursor(cx, cy);
-                }
                 Ok(json!({
                     "ok": true,
-                    "delivery": effective,
-                    "route": if effective == Delivery::Background { "cgevent_pid" } else { "cgevent_hid" },
+                    "delivery": dispatch_delivery,
+                    "route": if dispatch_delivery == Delivery::Background { "cgevent_pid" } else { "cgevent_hid" },
                     "point": { "x": cx, "y": cy },
                 }))
             }
@@ -1440,9 +1519,14 @@ impl Backend {
                 };
                 let (cx, cy) = clamp_to_displays(x, y);
                 let probe = MacPreflightProbe { backend: self };
+                let auto_needs_fg = requested_delivery == Delivery::Auto
+                    && is_electron_like(&window)
+                    && frontmost_application_pid() != Some(window.pid);
                 let mut effective = match requested_delivery {
                     Delivery::Foreground => Delivery::Foreground,
-                    Delivery::Background | Delivery::Auto => Delivery::Background,
+                    Delivery::Background => Delivery::Background,
+                    Delivery::Auto if auto_needs_fg => Delivery::Foreground,
+                    Delivery::Auto => Delivery::Auto,
                 };
                 if effective == Delivery::Foreground {
                     window = self.activate_and_wait(&window)?;
@@ -1487,15 +1571,26 @@ impl Backend {
                 if !report.ok {
                     return Err(HelperError::preflight(&report));
                 }
+                let dispatch_delivery = match effective {
+                    Delivery::Auto => {
+                        if frontmost_application_pid() == Some(window.pid) {
+                            Delivery::Foreground
+                        } else {
+                            Delivery::Background
+                        }
+                    }
+                    other => other,
+                };
+                set_effective_delivery(dispatch_delivery);
                 self.abort.check(agent_id, started_tok)?;
-                send_mouse_move(&window, effective, cx, cy);
-                if effective == Delivery::Foreground {
+                if dispatch_delivery == Delivery::Foreground {
                     self.note_agent_cursor(cx, cy);
                 }
+                send_mouse_move(&window, dispatch_delivery, cx, cy);
                 Ok(json!({
                     "ok": true,
-                    "delivery": effective,
-                    "route": if effective == Delivery::Background { "cgevent_pid" } else { "cgevent_hid" },
+                    "delivery": dispatch_delivery,
+                    "route": if dispatch_delivery == Delivery::Background { "cgevent_pid" } else { "cgevent_hid" },
                     "point": { "x": cx, "y": cy },
                 }))
             }
@@ -1506,9 +1601,14 @@ impl Backend {
                 let dx = req.delta_x.unwrap_or(0.0).round() as i32;
                 let dy = req.delta_y.unwrap_or(-240.0).round() as i32;
                 let probe = MacPreflightProbe { backend: self };
+                let auto_needs_fg = requested_delivery == Delivery::Auto
+                    && is_electron_like(&window)
+                    && frontmost_application_pid() != Some(window.pid);
                 let mut effective = match requested_delivery {
                     Delivery::Foreground => Delivery::Foreground,
-                    Delivery::Background | Delivery::Auto => Delivery::Background,
+                    Delivery::Background => Delivery::Background,
+                    Delivery::Auto if auto_needs_fg => Delivery::Foreground,
+                    Delivery::Auto => Delivery::Auto,
                 };
                 if effective == Delivery::Foreground {
                     window = self.activate_and_wait(&window)?;
@@ -1553,14 +1653,25 @@ impl Backend {
                 if !report.ok {
                     return Err(HelperError::preflight(&report));
                 }
+                let dispatch_delivery = match effective {
+                    Delivery::Auto => {
+                        if frontmost_application_pid() == Some(window.pid) {
+                            Delivery::Foreground
+                        } else {
+                            Delivery::Background
+                        }
+                    }
+                    other => other,
+                };
+                set_effective_delivery(dispatch_delivery);
                 self.abort.check(agent_id, started_tok)?;
-                send_scroll(&window, effective, x, y, dx, dy)?;
-                if effective == Delivery::Foreground {
+                if dispatch_delivery == Delivery::Foreground {
                     self.note_agent_cursor(x, y);
                 }
+                send_scroll(&window, dispatch_delivery, x, y, dx, dy)?;
                 Ok(json!({
                     "ok": true,
-                    "delivery": effective,
+                    "delivery": dispatch_delivery,
                     "deltaX": dx,
                     "deltaY": dy,
                 }))
@@ -1578,11 +1689,14 @@ impl Backend {
                 let (sx, sy) = clamp_to_displays(x0, y0);
                 let (ex, ey) = clamp_to_displays(x1, y1);
                 let probe = MacPreflightProbe { backend: self };
+                let auto_needs_fg = requested_delivery == Delivery::Auto
+                    && is_electron_like(&window)
+                    && frontmost_application_pid() != Some(window.pid);
                 let mut effective = match requested_delivery {
                     Delivery::Foreground => Delivery::Foreground,
                     Delivery::Background => Delivery::Background,
-                    Delivery::Auto if is_electron_like(&window) => Delivery::Foreground,
-                    Delivery::Auto => Delivery::Background,
+                    Delivery::Auto if auto_needs_fg => Delivery::Foreground,
+                    Delivery::Auto => Delivery::Auto,
                 };
                 if effective == Delivery::Foreground {
                     window = self.activate_and_wait(&window)?;
@@ -1627,9 +1741,23 @@ impl Backend {
                 if !report.ok {
                     return Err(HelperError::preflight(&report));
                 }
+                let dispatch_delivery = match effective {
+                    Delivery::Auto => {
+                        if frontmost_application_pid() == Some(window.pid) {
+                            Delivery::Foreground
+                        } else {
+                            Delivery::Background
+                        }
+                    }
+                    other => other,
+                };
+                set_effective_delivery(dispatch_delivery);
+                if dispatch_delivery == Delivery::Foreground {
+                    self.note_agent_cursor(ex, ey);
+                }
                 send_drag(
                     &window,
-                    effective,
+                    dispatch_delivery,
                     sx,
                     sy,
                     ex,
@@ -1639,12 +1767,9 @@ impl Backend {
                     agent_id,
                     started_tok,
                 )?;
-                if effective == Delivery::Foreground {
-                    self.note_agent_cursor(ex, ey);
-                }
                 Ok(json!({
                     "ok": true,
-                    "delivery": effective,
+                    "delivery": dispatch_delivery,
                 }))
             }
             "paste_text" => {
@@ -1794,16 +1919,18 @@ impl Backend {
 
                 let use_paste = should_use_transient_paste(text, req.vault_fill);
                 let probe = MacPreflightProbe { backend: self };
+                let auto_needs_fg = requested_delivery == Delivery::Auto
+                    && (use_paste || frontmost_application_pid() != Some(window.pid));
                 let mut effective = match requested_delivery {
                     Delivery::Foreground => Delivery::Foreground,
                     Delivery::Background => Delivery::Background,
-                    Delivery::Auto if use_paste => Delivery::Foreground,
-                    Delivery::Auto => Delivery::Background,
+                    Delivery::Auto if auto_needs_fg => Delivery::Foreground,
+                    Delivery::Auto => Delivery::Auto,
                 };
                 set_effective_delivery(effective);
                 if effective == Delivery::Foreground {
                     window = self.activate_and_wait(&window)?;
-                } else {
+                } else if effective == Delivery::Background {
                     post_slps_focus_without_raise(window.pid as i32, window.window_id);
                 }
                 let mut report = evaluate_focus_preflight(
@@ -1833,33 +1960,38 @@ impl Backend {
                 if !report.ok {
                     return Err(HelperError::preflight(&report));
                 }
+                let dispatch_delivery = match effective {
+                    Delivery::Auto => Delivery::Foreground,
+                    other => other,
+                };
+                set_effective_delivery(dispatch_delivery);
 
                 if use_paste {
                     let snapshot = snapshot_pasteboard();
                     let change_count = write_pasteboard_text(text, true)?;
                     if req.replace {
-                        send_key_combo(&window, effective, "a", &["meta".into()], &held)?;
+                        send_key_combo(&window, dispatch_delivery, "a", &["meta".into()], &held)?;
                         std::thread::sleep(Duration::from_millis(15));
                     }
-                    send_key_combo(&window, effective, "v", &["meta".into()], &held)?;
+                    send_key_combo(&window, dispatch_delivery, "v", &["meta".into()], &held)?;
                     self.schedule_clipboard_restore(snapshot, change_count);
                     return Ok(json!({
                         "ok": true,
-                        "delivery": effective,
+                        "delivery": dispatch_delivery,
                         "route": "transient_paste",
                     }));
                 }
 
                 if req.replace {
-                    send_key_combo(&window, effective, "a", &["meta".into()], &held)?;
+                    send_key_combo(&window, dispatch_delivery, "a", &["meta".into()], &held)?;
                     std::thread::sleep(Duration::from_millis(15));
-                    send_key_combo(&window, effective, "backspace", &[], &held)?;
+                    send_key_combo(&window, dispatch_delivery, "backspace", &[], &held)?;
                     std::thread::sleep(Duration::from_millis(15));
                 }
 
                 send_unicode_text(
                     &window,
-                    effective,
+                    dispatch_delivery,
                     text,
                     req.vault_fill,
                     &self.abort,
@@ -1868,8 +2000,8 @@ impl Backend {
                 )?;
                 Ok(json!({
                     "ok": true,
-                    "delivery": effective,
-                    "route": if effective == Delivery::Background { "cgevent_pid_unicode" } else { "cgevent_hid_unicode" },
+                    "delivery": dispatch_delivery,
+                    "route": if dispatch_delivery == Delivery::Background { "cgevent_pid_unicode" } else { "cgevent_hid_unicode" },
                 }))
             }
             "key" => {
@@ -1882,14 +2014,18 @@ impl Backend {
                     .as_deref()
                     .ok_or_else(|| HelperError::invalid("key action requires key"))?;
                 let probe = MacPreflightProbe { backend: self };
+                let auto_needs_fg = requested_delivery == Delivery::Auto
+                    && frontmost_application_pid() != Some(window.pid);
                 let mut effective = match requested_delivery {
                     Delivery::Foreground => Delivery::Foreground,
-                    Delivery::Background | Delivery::Auto => Delivery::Background,
+                    Delivery::Background => Delivery::Background,
+                    Delivery::Auto if auto_needs_fg => Delivery::Foreground,
+                    Delivery::Auto => Delivery::Auto,
                 };
                 set_effective_delivery(effective);
                 if effective == Delivery::Foreground {
                     window = self.activate_and_wait(&window)?;
-                } else {
+                } else if effective == Delivery::Background {
                     post_slps_focus_without_raise(window.pid as i32, window.window_id);
                 }
                 let mut report = evaluate_focus_preflight(
@@ -1919,11 +2055,16 @@ impl Backend {
                 if !report.ok {
                     return Err(HelperError::preflight(&report));
                 }
+                let dispatch_delivery = match effective {
+                    Delivery::Auto => Delivery::Foreground,
+                    other => other,
+                };
+                set_effective_delivery(dispatch_delivery);
                 self.abort.check(agent_id, started_tok)?;
-                send_key_combo(&window, effective, key, &req.modifiers, &held)?;
+                send_key_combo(&window, dispatch_delivery, key, &req.modifiers, &held)?;
                 Ok(json!({
                     "ok": true,
-                    "delivery": effective,
+                    "delivery": dispatch_delivery,
                     "key": key,
                 }))
             }
@@ -2246,6 +2387,7 @@ impl PreflightProbe for MacPreflightProbe<'_> {
         }
         // SAFETY: list is a retained CFArray returned by CGWindowListCopyWindowInfo.
         let list: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(list) };
+        let mut first_non_security_occluder: Option<(u64, String, i64)> = None;
         for item in list.iter() {
             let raw = item.as_CFTypeRef();
             if raw.is_null() {
@@ -2302,15 +2444,36 @@ impl PreflightProbe for MacPreflightProbe<'_> {
             if x >= wx && x <= wx + ww && y >= wy && y <= wy + wh {
                 let top_wid = number("kCGWindowNumber").map(|v| v as u64).unwrap_or(0);
                 if top_wid == window_id {
+                    if let Some((occ_wid, occ_owner, occ_layer)) = first_non_security_occluder {
+                        return OcclusionResult::Occluded {
+                            window_id: occ_wid,
+                            owner: occ_owner,
+                            layer: occ_layer,
+                            security_surface: false,
+                        };
+                    }
                     return OcclusionResult::Clear;
                 }
-                return OcclusionResult::Occluded {
-                    window_id: top_wid,
-                    owner,
-                    layer,
-                    security_surface: security_owner,
-                };
+                if security_owner {
+                    return OcclusionResult::Occluded {
+                        window_id: top_wid,
+                        owner,
+                        layer,
+                        security_surface: true,
+                    };
+                }
+                if first_non_security_occluder.is_none() {
+                    first_non_security_occluder = Some((top_wid, owner, layer));
+                }
             }
+        }
+        if let Some((occ_wid, occ_owner, occ_layer)) = first_non_security_occluder {
+            return OcclusionResult::Occluded {
+                window_id: occ_wid,
+                owner: occ_owner,
+                layer: occ_layer,
+                security_surface: false,
+            };
         }
         OcclusionResult::TargetNotVisibleAtPoint
     }
@@ -2647,10 +2810,218 @@ fn window_ax_missing_error(window: &WindowInfo) -> HelperError {
 
 fn is_bundle_id(target: &str) -> bool {
     target.contains('.')
-        && !target.contains(' ')
-        && !target.contains('/')
         && !target.starts_with('.')
         && !target.ends_with('.')
+        && !target.contains("..")
+        && target
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn is_blocked_launch_identity(name: &str, bundle_id: Option<&str>) -> bool {
+    const BLOCKED_BUNDLE_FRAGS: &[&str] = &[
+        "1password",
+        "agilebits",
+        "bitwarden",
+        "keychainaccess",
+        "keepassxc",
+        "keepass",
+        "protonpass",
+        "proton.pass",
+        "dashlane",
+        "lastpass",
+        "enpass",
+        "roboform",
+        "nordpass",
+        "com.apple.securityagent",
+        "com.apple.authorizationhost",
+        "com.apple.localauthentication",
+        "com.apple.loginwindow",
+        "com.apple.screensaver",
+        "com.apple.passwords",
+        "com.apple.systempreferences",
+        "com.apple.coreservicesuiagent",
+        "com.nodelike.sikemux",
+    ];
+    const BLOCKED_NAMES: &[&str] = &[
+        "1password",
+        "bitwarden",
+        "keychain access",
+        "keepassxc",
+        "proton pass",
+        "dashlane",
+        "lastpass",
+        "roboform",
+        "nordpass",
+        "enpass",
+        "passwords",
+        "system settings",
+        "system preferences",
+        "securityagent",
+        "authorizationhost",
+        "localauthentication",
+        "coreservicesuiagent",
+        "sikemux",
+        "sikemux dev",
+    ];
+    let lower = name.trim().to_lowercase();
+    let mut norm = lower.as_str();
+    while let Some(stripped) = norm.strip_suffix(".app") {
+        norm = stripped.trim();
+    }
+    if BLOCKED_BUNDLE_FRAGS
+        .iter()
+        .any(|frag| lower.contains(frag) || norm.contains(frag))
+        || BLOCKED_NAMES
+            .iter()
+            .any(|blocked| lower == *blocked || norm == *blocked)
+    {
+        return true;
+    }
+    if let Some(bid) = bundle_id {
+        let bid_lower = bid.trim().to_lowercase();
+        if !bid_lower.is_empty()
+            && BLOCKED_BUNDLE_FRAGS
+                .iter()
+                .any(|frag| bid_lower.contains(frag))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_macos_app_identity(
+    target: &str,
+    bundle_mode: bool,
+) -> Option<(Option<String>, Option<String>, Option<String>)> {
+    let mut result = None;
+    autoreleasepool(|_| {
+        let (Some(ws_cls), Some(bundle_cls)) =
+            (AnyClass::get(c"NSWorkspace"), AnyClass::get(c"NSBundle"))
+        else {
+            return;
+        };
+        // SAFETY: read-only LaunchServices/NSBundle lookup on sharedWorkspace.
+        unsafe {
+            let ws: Retained<AnyObject> = msg_send![ws_cls, sharedWorkspace];
+            let ns_target = NSString::from_str(target);
+            let bundle_obj: Option<Retained<AnyObject>> = if bundle_mode {
+                let url: Option<Retained<AnyObject>> =
+                    msg_send![&*ws, URLForApplicationWithBundleIdentifier: &*ns_target];
+                url.and_then(|u| msg_send![bundle_cls, bundleWithURL: &*u])
+            } else {
+                let full_path: Option<Retained<NSString>> =
+                    msg_send![&*ws, fullPathForApplication: &*ns_target];
+                full_path.and_then(|p| msg_send![bundle_cls, bundleWithPath: &*p])
+            };
+            let Some(bundle) = bundle_obj else {
+                return;
+            };
+            let bid: Option<Retained<NSString>> = msg_send![&*bundle, bundleIdentifier];
+            let k_display = NSString::from_str("CFBundleDisplayName");
+            let k_name = NSString::from_str("CFBundleName");
+            let display: Option<Retained<NSString>> =
+                msg_send![&*bundle, objectForInfoDictionaryKey: &*k_display];
+            let name: Option<Retained<NSString>> =
+                msg_send![&*bundle, objectForInfoDictionaryKey: &*k_name];
+            let path: Option<Retained<NSString>> = msg_send![&*bundle, bundlePath];
+            let stem = path.as_ref().and_then(|p| {
+                Path::new(&p.to_string())
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_owned)
+            });
+            result = Some((
+                bid.map(|s| s.to_string()),
+                display.or(name).map(|s| s.to_string()),
+                stem,
+            ));
+        }
+    });
+    result
+}
+
+fn is_os_auth_dialog_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    [
+        "securityagent",
+        "coreservicesuiagent",
+        "localauthentication",
+        "authorizationhost",
+        "loginwindow",
+        "screensaver",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn active_os_auth_surface() -> Option<String> {
+    let mut front_blocker: Option<String> = None;
+    autoreleasepool(|_| {
+        let Some(ws_cls) = AnyClass::get(c"NSWorkspace") else {
+            return;
+        };
+        // SAFETY: read-only inspection of NSWorkspace.sharedWorkspace.frontmostApplication.
+        unsafe {
+            let ws: Retained<AnyObject> = msg_send![ws_cls, sharedWorkspace];
+            let app: Option<Retained<AnyObject>> = msg_send![&*ws, frontmostApplication];
+            if let Some(app) = app {
+                let name: Option<Retained<NSString>> = msg_send![&*app, localizedName];
+                let bid: Option<Retained<NSString>> = msg_send![&*app, bundleIdentifier];
+                let name_str = name.map(|s| s.to_string()).unwrap_or_default();
+                let bid_str = bid.map(|s| s.to_string()).unwrap_or_default();
+                if is_os_auth_dialog_name(&name_str) || is_os_auth_dialog_name(&bid_str) {
+                    front_blocker = Some(if !name_str.is_empty() {
+                        name_str
+                    } else {
+                        bid_str
+                    });
+                }
+            }
+        }
+    });
+    if front_blocker.is_some() {
+        return front_blocker;
+    }
+    // Also detect high-layer OS auth/Touch ID dialogs that float above normal apps without taking frontmostApplication.
+    // SAFETY: CGWindowListCopyWindowInfo returns visible on-screen windows.
+    let list = unsafe { CGWindowListCopyWindowInfo(ON_SCREEN_ONLY | EXCLUDE_DESKTOP, 0) };
+    if list.is_null() {
+        return None;
+    }
+    // SAFETY: wrapping retained CFArray from CGWindowListCopyWindowInfo.
+    let list: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(list) };
+    for item in list.iter() {
+        let raw = item.as_CFTypeRef();
+        if raw.is_null() {
+            continue;
+        }
+        // SAFETY: each entry is a CFDictionary.
+        let info: CFDictionary<CFString, CFType> =
+            unsafe { CFDictionary::wrap_under_get_rule(raw as CFDictionaryRef) };
+        let number = |key: &'static str| {
+            info.find(CFString::from_static_string(key))
+                .and_then(|v| v.downcast::<CFNumber>())
+                .and_then(|n| n.to_f64())
+        };
+        if number("kCGWindowAlpha").unwrap_or(0.0) <= 0.0 {
+            continue;
+        }
+        let layer = number("kCGWindowLayer").unwrap_or(0.0).round() as i64;
+        if layer <= 0 {
+            continue;
+        }
+        let owner = info
+            .find(CFString::from_static_string("kCGWindowOwnerName"))
+            .and_then(|v| v.downcast::<CFString>())
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        if is_os_auth_dialog_name(&owner) {
+            return Some(owner);
+        }
+    }
+    None
 }
 
 fn should_use_transient_paste(text: &str, vault_fill: bool) -> bool {
@@ -2854,20 +3225,59 @@ fn write_pasteboard_image(canonical_path: &Path, png_bytes: &[u8]) -> HelperResu
 }
 
 fn is_sensitive_file_path(canonical: &Path) -> bool {
-    let s = canonical.to_string_lossy();
-    let lower = s.to_lowercase();
-    for forbidden in [
-        "/etc/",
-        "/private/etc/",
-        "/system/",
-        "/library/keychains/",
-        "/.ssh/",
-        "/.gnupg/",
-        "/.aws/",
-        "/library/keychains",
+    let lower = canonical
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_lowercase();
+    for prefix in [
+        "/etc",
+        "/private/etc",
+        "/system",
+        "/var/db",
+        "/private/var/db",
     ] {
-        if lower.contains(forbidden) {
+        if lower == prefix
+            || lower
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
             return true;
+        }
+    }
+    for sub in [
+        ".config/gcloud",
+        ".config/sikemux",
+        "library/keychains",
+        "library/cookies",
+        "library/mail",
+        "library/messages",
+    ] {
+        if lower.ends_with(&format!("/{sub}"))
+            || lower.contains(&format!("/{sub}/"))
+            || lower == sub
+        {
+            return true;
+        }
+    }
+    for component in canonical.components() {
+        if let std::path::Component::Normal(os_seg) = component {
+            let seg = os_seg.to_string_lossy().to_lowercase();
+            if matches!(
+                seg.as_str(),
+                "keychains"
+                    | ".ssh"
+                    | ".gnupg"
+                    | ".aws"
+                    | ".kube"
+                    | ".docker"
+                    | ".netrc"
+                    | ".npmrc"
+                    | ".pypirc"
+                    | "com.nodelike.sikemux"
+                    | ".sikemux"
+            ) {
+                return true;
+            }
         }
     }
     false
@@ -2875,13 +3285,33 @@ fn is_sensitive_file_path(canonical: &Path) -> bool {
 
 fn load_and_transcode_image_to_png(raw_path: &str) -> HelperResult<(PathBuf, Vec<u8>)> {
     let trimmed = raw_path.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') {
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return Err(HelperError::invalid(
             "paste_image requires a valid file path",
         ));
     }
+    let expanded = if let Some(rest) = trimmed.strip_prefix('~') {
+        if rest.is_empty() || rest.starts_with('/') {
+            let home = std::env::var_os("HOME").ok_or_else(|| {
+                HelperError::invalid("cannot expand '~': HOME environment variable is not set")
+            })?;
+            let mut p = PathBuf::from(home);
+            let tail = rest.trim_start_matches('/');
+            if !tail.is_empty() {
+                p.push(tail);
+            }
+            p
+        } else {
+            return Err(HelperError::new(
+                "policy_blocked",
+                "unsupported user home expansion in paste_image path",
+            ));
+        }
+    } else {
+        PathBuf::from(trimmed)
+    };
     #[allow(clippy::disallowed_methods)]
-    let canonical = std::fs::canonicalize(trimmed).map_err(|e| {
+    let canonical = std::fs::canonicalize(&expanded).map_err(|e| {
         HelperError::not_found(format!("image file '{trimmed}' could not be found: {e}"))
     })?;
     if is_sensitive_file_path(&canonical) {
@@ -3001,19 +3431,25 @@ fn is_security_or_password_owner(owner: &str) -> bool {
     let lower = owner.to_lowercase();
     [
         "securityagent",
+        "authorizationhost",
         "coreservicesuiagent",
         "usernotificationcenter",
         "localauthentication",
+        "system settings",
+        "system preferences",
         "keychain",
         "1password",
         "bitwarden",
         "keepass",
         "dashlane",
         "lastpass",
+        "roboform",
+        "nordpass",
         "proton pass",
         "protonpass",
         "enpass",
         "passwords",
+        "sikemux",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -3238,15 +3674,14 @@ fn is_electron_like(window: &WindowInfo) -> bool {
         .as_deref()
         .unwrap_or_default()
         .to_lowercase();
-    bid.contains("electron")
-        || bid.contains("chromium")
-        || bid.contains("chrome")
-        || bid.contains("vscode")
-        || bid.contains("slack")
-        || bid.contains("discord")
-        || bid.contains("figma")
-        || bid.contains("notion")
-        || bid.contains("linear")
+    let app = window.app.to_lowercase();
+    [
+        "electron", "chromium", "chrome", "arc", "brave", "edge", "vscode", "cursor", "slack",
+        "discord", "figma", "notion", "linear", "obsidian", "spotify", "teams", "postman",
+        "whatsapp", "catalyst",
+    ]
+    .iter()
+    .any(|needle| bid.contains(needle) || app.contains(needle))
 }
 
 fn clamp_to_displays(x: f64, y: f64) -> (f64, f64) {
@@ -3959,7 +4394,7 @@ fn names_compatible(expected: &str, live: &str) -> bool {
 }
 
 fn verify_element_identity(el: &CFType, req: &ActRequest) -> HelperResult<VerifiedElement> {
-    let vals = ax_copy_multiple(
+    let Some(vals) = ax_copy_multiple(
         el,
         &[
             "AXRole",
@@ -3970,10 +4405,13 @@ fn verify_element_identity(el: &CFType, req: &ActRequest) -> HelperResult<Verifi
             "AXPosition",
             "AXSize",
         ],
-    );
+    ) else {
+        return Err(HelperError::stale_element(
+            "element no longer responds to accessibility queries; re-read desktop state",
+        ));
+    };
     let str_at = |idx: isize| -> Option<String> {
-        vals.as_ref()
-            .and_then(|arr| arr.get(idx))
+        vals.get(idx)
             .and_then(|v| v.downcast::<CFString>())
             .map(|s| s.to_string())
             .filter(|s| !s.trim().is_empty())
@@ -4003,16 +4441,18 @@ fn verify_element_identity(el: &CFType, req: &ActRequest) -> HelperResult<Verifi
             )));
         }
     }
-    let bounds = vals.as_ref().and_then(|arr| {
-        let p = arr.get(5).and_then(|v| read_ax_point(v.as_CFTypeRef()))?;
-        let s = arr.get(6).and_then(|v| read_ax_size(v.as_CFTypeRef()))?;
-        (s.width > 0.0 && s.height > 0.0).then_some(Rect {
-            x: p.x,
-            y: p.y,
-            w: s.width,
-            h: s.height,
-        })
-    });
+    let bounds = vals
+        .get(5)
+        .and_then(|v| read_ax_point(v.as_CFTypeRef()))
+        .and_then(|p| {
+            let s = vals.get(6).and_then(|v| read_ax_size(v.as_CFTypeRef()))?;
+            (s.width > 0.0 && s.height > 0.0).then_some(Rect {
+                x: p.x,
+                y: p.y,
+                w: s.width,
+                h: s.height,
+            })
+        });
     Ok(VerifiedElement { is_secure, bounds })
 }
 
@@ -4910,5 +5350,49 @@ mod tests {
         ));
         assert!(matches_app_filter("\u{200e}WhatsApp", None, "whatsapp"));
         assert!(!matches_app_filter("Calculator", None, "whatsapp"));
+    }
+
+    #[test]
+    fn launch_security_owners_and_sensitive_paths_fail_closed() {
+        assert!(is_bundle_id("com.tinyspeck.slackmacgap"));
+        assert!(!is_bundle_id("com.apple..foo"));
+        assert!(!is_bundle_id("System Settings.app"));
+        assert!(!is_bundle_id("/Applications/1Password.app"));
+
+        assert!(is_blocked_launch_identity("System Settings.app", None));
+        assert!(is_blocked_launch_identity("Passwords", None));
+        assert!(is_blocked_launch_identity(
+            "Settings",
+            Some("com.apple.systempreferences")
+        ));
+        assert!(is_blocked_launch_identity(
+            "CustomAlias",
+            Some("com.nodelike.sikemux")
+        ));
+        assert!(!is_blocked_launch_identity(
+            "Slack",
+            Some("com.tinyspeck.slackmacgap")
+        ));
+
+        assert!(is_security_or_password_owner("AuthorizationHost"));
+        assert!(is_security_or_password_owner("System Settings"));
+        assert!(is_security_or_password_owner("RoboForm"));
+        assert!(is_security_or_password_owner("NordPass"));
+        assert!(is_security_or_password_owner("Sikemux"));
+        assert!(!is_security_or_password_owner("Slack"));
+
+        assert!(is_sensitive_file_path(Path::new("/private/var/db/dslocal")));
+        assert!(is_sensitive_file_path(Path::new(
+            "/Users/alice/.config/gcloud/credentials.db"
+        )));
+        assert!(is_sensitive_file_path(Path::new(
+            "/Users/alice/Library/Application Support/com.nodelike.sikemux/vault.db"
+        )));
+        assert!(is_sensitive_file_path(Path::new(
+            "/Users/alice/Library/Messages/chat.db"
+        )));
+        assert!(!is_sensitive_file_path(Path::new(
+            "/Users/alice/Desktop/screenshot.png"
+        )));
     }
 }

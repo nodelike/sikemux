@@ -73,7 +73,7 @@ impl Drop for KillSwitchGuard {
 #[cfg(target_os = "macos")]
 mod macos {
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
     use std::sync::{mpsc, Arc};
 
     use super::KillSwitchGuard;
@@ -82,6 +82,8 @@ mod macos {
     const K_CG_SESSION_EVENT_TAP: u32 = 1;
     const K_CG_HEAD_INSERT_EVENT_TAP: u32 = 0;
     const K_CG_EVENT_TAP_OPTION_LISTEN_ONLY: u32 = 1;
+    const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
+    const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
     const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
     const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
     const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
@@ -148,6 +150,8 @@ mod macos {
     struct TapContext {
         abort: AbortSignal,
         own_pid: i64,
+        tap: AtomicPtr<c_void>,
+        stop: Arc<AtomicBool>,
     }
 
     unsafe extern "C" fn callback(
@@ -156,6 +160,22 @@ mod macos {
         event: *mut c_void,
         user_info: *mut c_void,
     ) -> *mut c_void {
+        if event_type == K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT
+            || event_type == K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT
+        {
+            if !user_info.is_null() {
+                // SAFETY: user_info points to a Box<TapContext> kept alive until tap is invalidated.
+                let ctx = unsafe { &*(user_info as *const TapContext) };
+                if !ctx.stop.load(Ordering::Acquire) {
+                    let tap = ctx.tap.load(Ordering::Acquire);
+                    if !tap.is_null() {
+                        // SAFETY: tap is a valid CFMachPortRef until shutdown invalidates it.
+                        unsafe { CGEventTapEnable(tap, true) };
+                    }
+                }
+            }
+            return event;
+        }
         if !event.is_null() && !user_info.is_null() {
             // SAFETY: user_info points to a Box<TapContext> kept alive until tap is invalidated.
             let ctx = unsafe { &*(user_info as *const TapContext) };
@@ -207,6 +227,8 @@ mod macos {
             let ctx = Box::new(TapContext {
                 abort,
                 own_pid: i64::from(std::process::id()),
+                tap: AtomicPtr::new(std::ptr::null_mut()),
+                stop: Arc::clone(&stop_thread),
             });
             let ctx_ptr = Box::into_raw(ctx);
             let mask = (1u64 << K_CG_EVENT_KEY_DOWN)
@@ -230,12 +252,17 @@ mod macos {
                 let _ = unsafe { Box::from_raw(ctx_ptr) };
                 return;
             }
+            // SAFETY: ctx_ptr is exclusively owned here before enabling the tap.
+            unsafe { (*ctx_ptr).tap.store(tap, Ordering::Release) };
             // SAFETY: tap is non-null CFMachPortRef.
             let source = unsafe { CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0) };
             if source.is_null() {
                 let _ = tx.send(None);
                 // SAFETY: invalidating and releasing tap before reclaiming Box.
                 unsafe {
+                    (*ctx_ptr)
+                        .tap
+                        .store(std::ptr::null_mut(), Ordering::Release);
                     CFMachPortInvalidate(tap);
                     CFRelease(tap);
                     let _ = Box::from_raw(ctx_ptr);
@@ -260,6 +287,9 @@ mod macos {
             }
             // SAFETY: disable, detach, and invalidate tap before freeing TapContext.
             unsafe {
+                (*ctx_ptr)
+                    .tap
+                    .store(std::ptr::null_mut(), Ordering::Release);
                 CGEventTapEnable(tap, false);
                 CFRunLoopRemoveSource(rl, source, kCFRunLoopCommonModes);
                 CFMachPortInvalidate(tap);

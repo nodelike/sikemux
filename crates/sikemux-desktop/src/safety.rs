@@ -4,6 +4,7 @@
 //! - Playbook production write gate & Vault blind-fill callback contracts
 
 use std::future::Future;
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 
 use crate::tree::WindowInfo;
@@ -58,7 +59,16 @@ const BLOCKED_APP_NAMES: &[&str] = &[
     "proton pass",
     "dashlane",
     "lastpass",
+    "roboform",
+    "nordpass",
+    "enpass",
+    "passwords",
+    "system settings",
+    "system preferences",
     "securityagent",
+    "authorizationhost",
+    "localauthentication",
+    "coreservicesuiagent",
     "polkit-gnome-authentication-agent",
     "polkit-kde-authentication-agent",
     "consent",
@@ -69,6 +79,7 @@ const BLOCKED_APP_NAMES: &[&str] = &[
 ];
 
 const TERMINAL_APP_NAMES: &[&str] = &[
+    // macOS
     "terminal",
     "iterm",
     "iterm2",
@@ -78,6 +89,34 @@ const TERMINAL_APP_NAMES: &[&str] = &[
     "alacritty",
     "wezterm",
     "hyper",
+    "tabby",
+    "wave",
+    "waveterm",
+    "rio",
+    "termius",
+    "prompt",
+    // Linux
+    "gnome-terminal",
+    "gnome-terminal-server",
+    "konsole",
+    "xfce4-terminal",
+    "xterm",
+    "foot",
+    "tilix",
+    "wezterm-gui",
+    "mate-terminal",
+    "lxterminal",
+    "terminator",
+    // Windows
+    "windowsterminal",
+    "windows terminal",
+    "cmd",
+    "cmd.exe",
+    "command prompt",
+    "powershell",
+    "pwsh",
+    "conhost",
+    "mintty",
 ];
 
 const TERMINAL_BUNDLE_FRAGMENTS: &[&str] = &[
@@ -90,6 +129,16 @@ const TERMINAL_BUNDLE_FRAGMENTS: &[&str] = &[
     "io.alacritty",
     "com.github.wez.wezterm",
     "co.zeit.hyper",
+    "org.tabby",
+    "dev.commandline.waveterm",
+    "com.raphaelamorim.rio",
+    "com.termius",
+    "com.panic.prompt",
+    "org.gnome.terminal",
+    "org.kde.konsole",
+    "org.xfce.terminal",
+    "com.microsoft.windowsterminal",
+    "windowsterminal",
 ];
 
 const DANGEROUS_TEXT_PATTERNS: &[&str] = &[
@@ -122,25 +171,227 @@ pub fn is_terminal_emulator(window: &WindowInfo) -> bool {
 }
 
 pub fn check_launch_target_allowed(app_or_bundle: &str) -> Result<(), String> {
-    let lower = app_or_bundle.trim().to_lowercase();
-    if lower.is_empty() {
+    let trimmed = app_or_bundle.trim();
+    if trimmed.is_empty() {
         return Err("app name or bundleId is required".into());
     }
+    if trimmed.starts_with('-')
+        || trimmed.chars().any(char::is_control)
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains(':')
+    {
+        return Err(format!(
+            "[invalid_target] Refusing invalid app name or bundleId '{app_or_bundle}'; paths, flags, and colons are not allowed."
+        ));
+    }
+    let lower = trimmed.to_lowercase();
+    let mut normalized = lower.as_str();
+    while let Some(stripped) = normalized.strip_suffix(".app") {
+        normalized = stripped.trim();
+    }
     for blocked in BLOCKED_BUNDLE_FRAGMENTS {
-        if lower.contains(blocked) {
+        if lower.contains(blocked) || normalized.contains(blocked) {
             return Err(format!(
                 "[blocked_surface] Refusing to open protected app '{app_or_bundle}'; password managers, OS auth prompts, and Sikemux itself are hard-blocked."
             ));
         }
     }
     for blocked in BLOCKED_APP_NAMES {
-        if lower == *blocked {
+        if lower == *blocked || normalized == *blocked {
             return Err(format!(
                 "[blocked_surface] Refusing to open protected app '{app_or_bundle}'; password managers, OS auth prompts, and Sikemux itself are hard-blocked."
             ));
         }
     }
     Ok(())
+}
+
+const SENSITIVE_PATH_PREFIXES: &[&str] = &[
+    "/etc",
+    "/private/etc",
+    "/system",
+    "/var/db",
+    "/private/var/db",
+];
+
+const SENSITIVE_PATH_SEGMENTS: &[&str] = &[
+    "keychains",
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".docker",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    "com.nodelike.sikemux",
+    ".sikemux",
+];
+
+const SENSITIVE_PATH_SUBPATHS: &[&str] = &[
+    ".config/gcloud",
+    ".config/sikemux",
+    "library/keychains",
+    "library/cookies",
+    "library/mail",
+    "library/messages",
+];
+
+const PROTECTED_SAVE_FILENAMES: &[&str] = &[
+    ".zshrc",
+    ".bashrc",
+    ".profile",
+    ".zprofile",
+    ".bash_profile",
+    ".zshenv",
+    ".zlogin",
+];
+
+fn expand_tilde_path(raw: &str) -> Result<PathBuf, String> {
+    if let Some(rest) = raw.strip_prefix('~') {
+        if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') {
+            let home = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .ok_or_else(|| "cannot expand '~': home directory is not set".to_owned())?;
+            let mut base = PathBuf::from(home);
+            let tail = rest.trim_start_matches(['/', '\\']);
+            if !tail.is_empty() {
+                base.push(tail);
+            }
+            return Ok(base);
+        }
+        return Err(format!(
+            "[policy_blocked] Unsupported user home expansion in path '{raw}'."
+        ));
+    }
+    Ok(PathBuf::from(raw))
+}
+
+fn is_sensitive_canonical_path(canonical: &Path, allow_missing_leaf: bool) -> bool {
+    let normalized = canonical
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_lowercase();
+    for prefix in SENSITIVE_PATH_PREFIXES {
+        if normalized == *prefix
+            || normalized
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
+            return true;
+        }
+    }
+    for sub in SENSITIVE_PATH_SUBPATHS {
+        if normalized.ends_with(&format!("/{sub}"))
+            || normalized.contains(&format!("/{sub}/"))
+            || normalized == *sub
+        {
+            return true;
+        }
+    }
+    for component in canonical.components() {
+        if let Component::Normal(os_seg) = component {
+            let seg = os_seg.to_string_lossy().to_lowercase();
+            if SENSITIVE_PATH_SEGMENTS
+                .iter()
+                .any(|blocked| seg == *blocked)
+            {
+                return true;
+            }
+        }
+    }
+    if allow_missing_leaf {
+        if let Some(name) = canonical
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_lowercase)
+        {
+            if PROTECTED_SAVE_FILENAMES.iter().any(|rc| name == *rc) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Validates and canonicalizes a file path used by `pasteImage`, `attachFile`, or `saveAs`,
+/// resolving symlinks and blocking system, credential, Sikemux state, and shell startup paths.
+pub fn validate_desktop_file_path(
+    raw_path: &str,
+    allow_missing_leaf: bool,
+) -> Result<PathBuf, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err("file path must be non-empty and contain no control characters".into());
+    }
+    let expanded = expand_tilde_path(trimmed)?;
+
+    let canonical = if !allow_missing_leaf {
+        let resolved = sikemux_process::files::real_path(&expanded)
+            .map_err(|e| format!("file '{trimmed}' could not be found: {e}"))?;
+        let meta = std::fs::metadata(&resolved)
+            .map_err(|e| format!("could not inspect '{}': {e}", resolved.display()))?;
+        if !meta.is_file() {
+            return Err(format!("'{}' is not a regular file", resolved.display()));
+        }
+        resolved
+    } else if let Ok(sym_meta) = std::fs::symlink_metadata(&expanded) {
+        if sym_meta.file_type().is_symlink() {
+            // Fail closed on symlinks (including dangling ones) by resolving through the link.
+            let resolved = sikemux_process::files::real_path(&expanded).map_err(|e| {
+                format!(
+                    "[policy_blocked] Refusing to save through unresolved symlink '{trimmed}': {e}"
+                )
+            })?;
+            if resolved.is_dir() {
+                return Err(format!(
+                    "'{}' is a directory, not a file path",
+                    resolved.display()
+                ));
+            }
+            resolved
+        } else if sym_meta.is_dir() {
+            return Err(format!(
+                "'{}' is a directory, not a file path",
+                expanded.display()
+            ));
+        } else {
+            sikemux_process::files::real_path(&expanded)
+                .map_err(|e| format!("could not resolve '{}': {e}", expanded.display()))?
+        }
+    } else {
+        let file_name = expanded
+            .file_name()
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| format!("save path '{trimmed}' must include a filename"))?;
+        let parent = expanded
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| format!("save path '{trimmed}' must include a parent directory"))?;
+        let canonical_parent = sikemux_process::files::real_path(parent).map_err(|e| {
+            format!(
+                "parent directory '{}' could not be resolved: {e}",
+                parent.display()
+            )
+        })?;
+        if !canonical_parent.is_dir() {
+            return Err(format!(
+                "parent '{}' is not a directory",
+                canonical_parent.display()
+            ));
+        }
+        canonical_parent.join(file_name)
+    };
+
+    if is_sensitive_canonical_path(&canonical, allow_missing_leaf) {
+        return Err(format!(
+            "[policy_blocked] Refusing desktop file operation on protected path '{}'.",
+            canonical.display()
+        ));
+    }
+    Ok(canonical)
 }
 
 pub fn check_target_allowed(window: &WindowInfo) -> Result<(), String> {

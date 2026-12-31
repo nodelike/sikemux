@@ -126,6 +126,8 @@ impl LeasePool {
     }
 }
 
+type WindowLocks = Mutex<std::collections::HashMap<u64, Arc<Mutex<()>>>>;
+
 fn main() {
     let mut args = std::env::args().skip(1);
     if let Some(arg) = args.next() {
@@ -150,6 +152,7 @@ fn main() {
     let backend = Arc::new(Backend::new(abort.clone()));
     let leases = Arc::new(LeasePool::new(abort.clone()));
     let act_lock = Arc::new(Mutex::new(()));
+    let window_locks: Arc<WindowLocks> = Arc::new(Mutex::new(std::collections::HashMap::new()));
     let stdout = Arc::new(Mutex::new(std::io::stdout()));
 
     watch_parent(Arc::clone(&backend), Arc::clone(&leases));
@@ -203,9 +206,9 @@ fn main() {
             }
             if drained {
                 #[cfg(target_os = "macos")]
-                {
+                if let Some((epoch, saved)) = backend.take_lease_restore() {
                     let b = Arc::clone(&backend);
-                    std::thread::spawn(move || b.on_lease_end());
+                    std::thread::spawn(move || b.finish_lease_restore(epoch, saved));
                 }
             }
             let reply = json!({ "id": id, "type": "result", "released": true });
@@ -216,6 +219,7 @@ fn main() {
         let backend = Arc::clone(&backend);
         let leases = Arc::clone(&leases);
         let act_lock = Arc::clone(&act_lock);
+        let window_locks = Arc::clone(&window_locks);
         let abort = abort.clone();
         let stdout = Arc::clone(&stdout);
         std::thread::spawn(move || {
@@ -223,6 +227,7 @@ fn main() {
                 &backend,
                 &leases,
                 &act_lock,
+                &window_locks,
                 &abort,
                 &kind,
                 Value::Object(obj),
@@ -250,6 +255,7 @@ fn dispatch(
     backend: &Backend,
     leases: &LeasePool,
     act_lock: &Mutex<()>,
+    window_locks: &WindowLocks,
     abort: &AbortSignal,
     kind: &str,
     params: Value,
@@ -362,8 +368,21 @@ fn dispatch(
                 })?;
                 backend.act(&req)?
             };
-            // Release global act_lock before post-action settle sleeps and AX tree walks.
+            // Release global act_lock before post-action settle sleeps and AX tree walks;
+            // afterSnapshot is best-effort outside act_lock and serialized per-window so
+            // overlapping post-action reads on the same window do not race each other.
             if let Some(after) = req.after_snapshot.as_ref().filter(|a| a.enabled) {
+                let win_key = req.window_id.unwrap_or(0);
+                let win_lock = window_locks.lock().ok().map(|mut map| {
+                    if map.len() >= 128 && !map.contains_key(&win_key) {
+                        map.clear();
+                    }
+                    Arc::clone(
+                        map.entry(win_key)
+                            .or_insert_with(|| Arc::new(Mutex::new(()))),
+                    )
+                });
+                let _win_guard = win_lock.as_ref().and_then(|m| m.lock().ok());
                 let agent_id = req.agent_id.as_deref();
                 let started_tok = abort.snapshot(agent_id, req.escape_gen);
                 let settle_ms = after.settle_ms.unwrap_or(0).min(2000);

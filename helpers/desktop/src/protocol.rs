@@ -348,15 +348,16 @@ pub struct IsolatedRequest {
     pub height: Option<u32>,
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClipboardWriteRequest {
     pub text: String,
     #[serde(default)]
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub transient: bool,
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LaunchRequest {

@@ -358,9 +358,14 @@ const DESKTOP_SDK_JS: &str = r##"
             return attachTreeHelpers(res, includeNodesInJson);
         };
 
+        const clampTimeout = (raw, fallback) =>
+            (typeof raw === "number" && Number.isFinite(raw))
+                ? Math.min(30000, Math.max(0, raw))
+                : fallback;
+
         const resolveTarget = async (target, opts, requireActionable) => {
             const cleanOpts = { ...(opts || {}) };
-            const timeoutMs = typeof cleanOpts.timeoutMs === "number" ? cleanOpts.timeoutMs : 3000;
+            const timeoutMs = clampTimeout(cleanOpts.timeoutMs, 3000);
             delete cleanOpts.timeoutMs;
 
             if (typeof target === "string") {
@@ -548,7 +553,12 @@ const DESKTOP_SDK_JS: &str = r##"
                 return act({ kind: "paste_image", path: filePath, ...extra });
             },
             async attachFile(path, opts) {
-                const filePath = requireText(path, "win.attachFile").trim();
+                const rawPath = requireText(path, "win.attachFile").trim();
+                const checked = await invoke("desktop.validate_path", {
+                    path: rawPath,
+                    allowMissingLeaf: false,
+                });
+                const filePath = (checked && checked.path) || rawPath;
                 const o = opts || {};
                 if (o.trigger !== undefined) {
                     await methods.click(o.trigger, { delivery: "foreground" });
@@ -567,7 +577,12 @@ const DESKTOP_SDK_JS: &str = r##"
                 return { ok: true, path: filePath };
             },
             async saveAs(path, opts) {
-                const filePath = requireText(path, "win.saveAs").trim();
+                const rawPath = requireText(path, "win.saveAs").trim();
+                const checked = await invoke("desktop.validate_path", {
+                    path: rawPath,
+                    allowMissingLeaf: true,
+                });
+                const filePath = (checked && checked.path) || rawPath;
                 const o = opts || {};
                 if (!o.dialogOpen) {
                     await methods.key(o.shortcut || "Cmd+Shift+S", { delivery: "foreground" });
@@ -643,25 +658,35 @@ const DESKTOP_SDK_JS: &str = r##"
                 return invoke("desktop.screenshot", base(opts));
             },
             waitForSettle(opts) {
-                return invoke("desktop.wait", base(opts));
+                const o = { ...(opts || {}) };
+                if (o.timeoutMs !== undefined) {
+                    o.timeoutMs = clampTimeout(o.timeoutMs, 5000);
+                }
+                return invoke("desktop.wait", base(o));
             },
             async waitFor(targetOrOpts, opts) {
                 if (typeof targetOrOpts === "string") {
-                    const p = { labelContains: targetOrOpts, timeoutMs: 3000, ...(opts || {}) };
+                    const extra = opts || {};
+                    const p = {
+                        ...extra,
+                        labelContains: targetOrOpts,
+                        timeoutMs: clampTimeout(extra.timeoutMs, 3000),
+                    };
                     const res = await invoke("desktop.wait", base(p));
                     if (res && typeof res.stateId === "string") currentStateId = res.stateId;
                     return res;
                 }
                 const o = targetOrOpts || {};
+                const timeoutMs = clampTimeout(o.timeoutMs, 3000);
                 if (o.near !== undefined || o.exact === true) {
-                    const resolved = await resolveTarget(o, { timeoutMs: o.timeoutMs ?? 3000 }, false);
+                    const resolved = await resolveTarget(o, { timeoutMs }, false);
                     return { met: true, stateId: resolved.stateId, match: { token: resolved.token } };
                 }
                 const p = {
                     ...(o.text !== undefined ? { labelContains: String(o.text) } : {}),
                     ...(o.name !== undefined && o.text === undefined ? { labelContains: String(o.name) } : {}),
-                    timeoutMs: 3000,
                     ...o,
+                    timeoutMs,
                 };
                 delete p.text;
                 delete p.name;
@@ -738,7 +763,9 @@ const DESKTOP_SDK_JS: &str = r##"
             if (!query) throw new Error("desktop.open requires an app name or bundleId");
             const o = opts || {};
             const sid = o.sessionId;
-            const timeoutMs = typeof o.timeoutMs === "number" ? o.timeoutMs : 8000;
+            const timeoutMs = (typeof o.timeoutMs === "number" && Number.isFinite(o.timeoutMs))
+                ? Math.min(30000, Math.max(0, o.timeoutMs))
+                : 8000;
             const findExisting = async () => {
                 const res = await invoke("desktop.windows", { app: query, ...(sid ? { sessionId: sid } : {}) });
                 return (res && res.windows) || [];
@@ -817,6 +844,7 @@ const ALLOWED_METHODS: &[&str] = &[
     "desktop.clipboard_read",
     "desktop.clipboard_write",
     "desktop.launch",
+    "desktop.validate_path",
 ];
 
 pub(crate) trait DriveBackend {

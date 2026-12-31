@@ -16,20 +16,36 @@ pub struct AbortToken {
     pub agent_gen: u64,
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HumanActivitySnapshot {
     pub keys: u64,
     pub clicks: u64,
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Default)]
 struct HumanActivity {
     keys: AtomicU64,
     clicks: AtomicU64,
     mouse_moved: AtomicBool,
     has_anchor: AtomicBool,
-    mouse_anchor_x: AtomicU64,
-    mouse_anchor_y: AtomicU64,
+    /// Rounded `(x as i32, y as i32)` packed into one AtomicU64 to prevent torn reads.
+    mouse_anchor_packed: AtomicU64,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn pack_anchor_point(x: f64, y: f64) -> u64 {
+    let xi = x.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32 as u32;
+    let yi = y.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32 as u32;
+    (u64::from(xi) << 32) | u64::from(yi)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn unpack_anchor_point(packed: u64) -> (f64, f64) {
+    let xi = (packed >> 32) as u32 as i32;
+    let yi = packed as u32 as i32;
+    (f64::from(xi), f64::from(yi))
 }
 
 /// Monotonic abort counters. Physical Escape bumps `escape_gen` globally; per-agent
@@ -39,6 +55,7 @@ struct HumanActivity {
 pub struct AbortSignal {
     escape_gen: Arc<AtomicU64>,
     by_agent: Arc<Mutex<HashMap<String, u64>>>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     human: Arc<HumanActivity>,
 }
 
@@ -52,11 +69,8 @@ impl AbortSignal {
         self.human.mouse_moved.store(false, Ordering::SeqCst);
         if let Some((ax, ay)) = anchor {
             self.human
-                .mouse_anchor_x
-                .store(ax.to_bits(), Ordering::Relaxed);
-            self.human
-                .mouse_anchor_y
-                .store(ay.to_bits(), Ordering::Relaxed);
+                .mouse_anchor_packed
+                .store(pack_anchor_point(ax, ay), Ordering::Release);
             self.human.has_anchor.store(true, Ordering::Release);
         } else {
             self.human.has_anchor.store(false, Ordering::Release);
@@ -70,11 +84,8 @@ impl AbortSignal {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn set_human_mouse_anchor(&self, anchor: (f64, f64)) {
         self.human
-            .mouse_anchor_x
-            .store(anchor.0.to_bits(), Ordering::Relaxed);
-        self.human
-            .mouse_anchor_y
-            .store(anchor.1.to_bits(), Ordering::Relaxed);
+            .mouse_anchor_packed
+            .store(pack_anchor_point(anchor.0, anchor.1), Ordering::Release);
         self.human.has_anchor.store(true, Ordering::Release);
     }
 
@@ -91,8 +102,8 @@ impl AbortSignal {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn note_human_mouse_move(&self, x: f64, y: f64) {
         if self.human.has_anchor.load(Ordering::Acquire) {
-            let ax = f64::from_bits(self.human.mouse_anchor_x.load(Ordering::Relaxed));
-            let ay = f64::from_bits(self.human.mouse_anchor_y.load(Ordering::Relaxed));
+            let (ax, ay) =
+                unpack_anchor_point(self.human.mouse_anchor_packed.load(Ordering::Acquire));
             let dx = x - ax;
             let dy = y - ay;
             if dx * dx + dy * dy > 40.0 * 40.0 {
