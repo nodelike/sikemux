@@ -1,7 +1,6 @@
 mod general;
 mod repos;
 mod setup;
-mod trust;
 mod work;
 
 use gpui_kit::{div, px, AnyElement, App, Context, Entity, IntoElement, ParentElement, Styled};
@@ -10,7 +9,7 @@ use sikemux_view::workspace::ProjectInfo;
 
 use self::general::{general_group, remove_footer};
 use self::setup::checkouts_setup_group;
-use self::trust::trust_group;
+
 use self::work::work_landing_group;
 use super::layout::{self, gutter_group, nothing_matches};
 use super::{commands, PlaybookTab};
@@ -20,7 +19,6 @@ use crate::workbench::Workbench;
 pub(super) fn filter_count(
     bench: &Workbench,
     settings: &PlaybookTab,
-    playbook: Option<&Playbook>,
     folder: &str,
     query: &str,
     cx: &App,
@@ -36,8 +34,7 @@ pub(super) fn filter_count(
         "space".to_owned(),
         "browser profile".to_owned(),
         work::who_row(without_code(bench, folder)).to_owned(),
-        "same for every project notifications limits quiet hours outbound host-wide".to_owned(),
-        "trust graduate decide without asking".to_owned(),
+        HOST_WIDE.to_owned(),
         "remove from sikemux".to_owned(),
     ];
     let check_row = format!("check command {check_text}");
@@ -62,18 +59,6 @@ pub(super) fn filter_count(
     for hay in &static_rows {
         if hay.contains(query) {
             hits += 1;
-        }
-    }
-    if let Some(playbook) = playbook {
-        for candidate in &playbook.graduation_candidates {
-            let hay = format!(
-                "{} {} {}",
-                candidate.proposed_rule, candidate.sample_question, candidate.picked_label
-            )
-            .to_lowercase();
-            if hay.contains(query) {
-                hits += 1;
-            }
         }
     }
     hits + commands::filter_count(bench, folder, query)
@@ -145,19 +130,6 @@ pub(super) fn page(
             t!("What you start from the desk's + menu: a server, a build, a script."),
             group.action,
             group.rows,
-            wide,
-            groups.is_empty(),
-            cx,
-        ));
-    }
-
-    if let Some(trust_rows) = trust_group(bench, playbook, folder, query, narrow_rows, this, cx) {
-        groups.push(gutter_group(
-            t!("Trust"),
-            None,
-            t!("What agents decide without asking."),
-            None,
-            trust_rows,
             wide,
             groups.is_empty(),
             cx,
@@ -243,6 +215,8 @@ pub(super) fn page(
     groups
 }
 
+const HOST_WIDE: &str = "same for every project notifications limits quiet hours daily host-wide";
+
 /// Host-wide rows that live in Settings, linked from here rather than repeated.
 fn host_wide_group(
     query: &str,
@@ -250,10 +224,7 @@ fn host_wide_group(
     this: &Entity<Workbench>,
     cx: &mut Context<Workbench>,
 ) -> Option<Vec<AnyElement>> {
-    if !layout::match_row(
-        query,
-        "same for every project notifications limits quiet hours outbound host-wide",
-    ) {
+    if !layout::match_row(query, HOST_WIDE) {
         return None;
     }
     let this = this.clone();
@@ -267,7 +238,7 @@ fn host_wide_group(
         .into_any_element();
     Some(vec![layout::setting_row(
         t!("Notifications & limits"),
-        Some(t!("Quiet hours, daily limits, what agents may send").into()),
+        Some(t!("Quiet hours, question batches, workers and spending").into()),
         false,
         narrow,
         open,

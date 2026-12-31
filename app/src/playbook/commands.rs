@@ -10,6 +10,7 @@ use sikemux_view::runs::RunStatus;
 
 use super::PlaybookTab;
 use crate::icons::Icon;
+use crate::tasks::run_of;
 use crate::theme::{
     self, Tokens, SPACE_1, SPACE_1H, SPACE_2H, TEXT_2XS, TEXT_2XS_H, TEXT_SM, TEXT_XS, TEXT_XS_H,
 };
@@ -125,14 +126,6 @@ fn add_row(this: &Entity<Workbench>, cx: &App) -> AnyElement {
         .child(ui::icon(Icon::Plus, 12.))
         .child(t!("Add a command"))
         .into_any_element()
-}
-
-fn run_of<'a>(runs: &'a [RunView], folder: &str, task: &TaskView) -> Option<&'a RunView> {
-    runs.iter().find(|listed| {
-        listed.run.project == folder
-            && listed.run.task_id == task.id
-            && matches!(listed.run.status, RunStatus::Running | RunStatus::Starting)
-    })
 }
 
 fn row(

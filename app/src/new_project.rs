@@ -176,9 +176,7 @@ impl Making {
 }
 
 fn shown(path: &std::path::Path) -> String {
-    let home = ui::path::this_home();
-    let path = ui::path::tilde(&path.to_string_lossy(), home.as_deref());
-    ui::path::middle(&path, SHOWN_PATH)
+    ui::path::shown(&path.to_string_lossy(), SHOWN_PATH)
 }
 
 impl Workbench {

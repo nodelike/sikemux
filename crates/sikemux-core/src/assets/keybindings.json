@@ -597,8 +597,8 @@
     },
     {
         "id": "window.pages",
-        "label": "Artifacts",
-        "detail": "Open the artifacts agents showed in the project, to find one, read it again or keep it",
+        "label": "Library",
+        "detail": "Open the project's Library: the artifacts agents showed, to find one, read it again or keep it",
         "category": "Navigation",
         "mac": "Meta+Alt+Digit8",
         "other": "Ctrl+Alt+Digit8"

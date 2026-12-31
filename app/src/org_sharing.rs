@@ -275,6 +275,7 @@ pub(crate) fn setting(
     };
     let trigger = Button::new("project-org", t!("Manage"), Variant::Outline)
         .sized(24., 9., TEXT_XS)
+        .over_art()
         .trail(ui::icon(Icon::ChevronDown, 11.));
     let control = ui::menu_button(
         "project-org-menu",

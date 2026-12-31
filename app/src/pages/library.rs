@@ -660,9 +660,7 @@ fn empty(bench: &Workbench, nothing_yet: bool, cx: &mut Context<Workbench>) -> A
     let lib = &bench.library;
     let query = lib.search.read(cx).value().to_string();
     let reason = match () {
-        _ if nothing_yet => {
-            t!("Artifacts your agents make for this project show up here.").to_owned()
-        }
+        _ if nothing_yet => t!("What your agents make for this project shows up here.").to_owned(),
         _ if !query.trim().is_empty() => t!("No item matches \"{query}\".", query = query.trim()),
         _ if lib.scope == Scope::Starred => t!("Star an item to keep it here.").to_owned(),
         _ if lib.scope == Scope::Shared => t!("Items you share by link show up here.").to_owned(),

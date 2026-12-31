@@ -235,6 +235,7 @@ impl AgentMenu {
                         sikemux_calls::baton::BatonReason::Manual,
                         bench.clone(),
                         popup,
+                        cx,
                     ),
                     None => popup,
                 }),

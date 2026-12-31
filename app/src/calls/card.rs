@@ -477,6 +477,11 @@ pub(super) fn card(
         None,
         tail.map(|pill| div().ml_auto().child(pill).into_any_element()),
         cx,
+    )
+    // A pill the same colour as the card hides its padding, so its face takes the text edge.
+    .when(
+        !call.asker.agent_id.is_empty() && t.surface_card == t.surface_raised,
+        |who| who.ml(px(-5.)),
     );
     let question = prose
         .question("call", &call.id, SPACE_2, window, cx)
@@ -607,7 +612,7 @@ pub(super) fn card(
     let note = match &field {
         Some(field) => {
             let focused = field.read(cx).focus_handle(cx).is_focused(window);
-            note_row(field, hint, focused || typed, !options.is_empty(), &t).into_any_element()
+            note_row(field, (hint, typed), focused, !options.is_empty(), &t).into_any_element()
         }
         None => div()
             .h(px(crate::theme::dense(ROW_HEIGHT)))
@@ -644,7 +649,10 @@ pub(super) fn card(
         bench,
         Workbench::go_with,
     )
-    .trail(ui::kbd("⌘↩", cx).text_color(t.on_accent.opacity(0.7)));
+    .trail(ui::kbd("⌘↩", cx).text_color(match ready && !sending {
+        true => t.on_accent.opacity(0.7),
+        false => t.text_disabled,
+    }));
     let open_ask = (!call.asker.agent_id.is_empty()).then(|| {
         let (bench_ask, id) = (bench.clone(), call.id.clone());
         let dismiss = dismiss.clone();
@@ -896,8 +904,7 @@ pub(super) fn who(
         .gap(px(7.))
         .text_size(theme::ui_text(12.))
         .text_color(t.text_tertiary)
-        // The pill's own padding would stand its face off the card's text edge.
-        .children(asker_pill.map(|pill| div().ml(px(-5.)).child(pill)))
+        .children(asker_pill)
         .children(fallback_name)
         .when_some(call.from_person.as_ref(), |who, person| {
             who.when(has_agent, |who| {
@@ -1055,7 +1062,7 @@ pub(super) fn pick_mark(t: &Tokens) -> gpui_kit::Div {
 
 pub(super) fn note_hint(_call: &PersonCall, chosen: &[String]) -> &'static str {
     match chosen.is_empty() {
-        false => t!("Add a note…"),
+        false => t!("Anything to add to your answer? (optional)"),
         true => t!("Or answer in your own words…"),
     }
 }
@@ -1136,14 +1143,15 @@ pub(super) fn what_runs(
 }
 
 /// The last row of the options: a note that goes with the option chosen, or with none chosen,
-/// the person's own answer.
-pub(super) fn note_row(
+/// the person's own answer. The hint stays until something is `typed`.
+fn note_row(
     field: &Entity<InputState>,
-    hint: &'static str,
-    lit: bool,
+    (hint, typed): (&'static str, bool),
+    focused: bool,
     under_options: bool,
     t: &Tokens,
 ) -> impl IntoElement {
+    let lit = focused || typed;
     let ring = Hsla {
         a: 0.55,
         ..t.accent
@@ -1170,14 +1178,14 @@ pub(super) fn note_row(
                 false => t.text_disabled,
             }),
         ))
-        .child(hinted_field(field, hint, lit, t))
+        .child(hinted_field(field, hint, typed, t))
 }
 
-/// A call's field, with `hint` over it until it is `lit`.
-pub(super) fn hinted_field(
+/// A call's field, with `hint` over it until something is `typed`.
+fn hinted_field(
     field: &Entity<InputState>,
     hint: &'static str,
-    lit: bool,
+    typed: bool,
     t: &Tokens,
 ) -> gpui_kit::Div {
     div()
@@ -1193,7 +1201,7 @@ pub(super) fn hinted_field(
                 .flex()
                 .items_center()
                 .text_color(t.text_disabled)
-                .when(lit, |hint| hint.invisible())
+                .when(typed, |hint| hint.invisible())
                 .child(hint),
         )
         .child(
@@ -1433,7 +1441,7 @@ pub(super) fn notice(
                 .px(px(11.))
                 .py(px(8.))
                 .rounded(theme::radius_3())
-                .bg(t.surface_raised)
+                .bg(t.surface_card)
                 .border(crate::theme::border())
                 .border_color(if lost {
                     t.danger.opacity(0.32)

@@ -305,14 +305,6 @@ pub(super) fn stamp(words: impl Into<gpui_kit::SharedString>, cx: &App) -> Div {
         .child(words.into())
 }
 
-/// How long ago `at` was, `just now` inside a minute.
-pub(super) fn ago(at: u64) -> String {
-    match ui::time::now_ms().saturating_sub(at) < 60_000 {
-        true => t!("just now").to_owned(),
-        false => ui::time::ago(at),
-    }
-}
-
 /// The quiet tag an outside party wears beside its name.
 pub(super) fn external_tag() -> ui::Tag {
     ui::Tag::new(t!("External"))

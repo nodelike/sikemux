@@ -258,7 +258,9 @@ pub(super) fn page(
                 .child(section_head(
                     t!("Rules"),
                     Some(SharedString::from(rules.len().to_string())),
-                    Some(t!("Always followed by every agent").into()),
+                    settings
+                        .wide_rows()
+                        .then(|| t!("Always followed by every agent").into()),
                     agents_md_link,
                     cx,
                 ))
@@ -285,7 +287,9 @@ pub(super) fn page(
                 .child(section_head(
                     t!("Knowledge"),
                     Some(SharedString::from(knowledge.len().to_string())),
-                    Some(t!("Facts agents look up when needed").into()),
+                    settings
+                        .wide_rows()
+                        .then(|| t!("Facts agents look up when needed").into()),
                     None,
                     cx,
                 ))

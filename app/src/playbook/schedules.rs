@@ -156,7 +156,10 @@ fn trigger_row(line: &RunsAlone, narrow: bool, this: &Entity<Workbench>, cx: &Ap
     };
     let t = Tokens::get(cx).clone();
     let is_paused = paused.is_some();
-    let when_label = schedule(when);
+    let (label, when_label) = match title.trim().is_empty() {
+        true => (schedule(when), None),
+        false => (title.clone(), Some(SharedString::from(schedule(when)))),
+    };
     let address = match when {
         TriggerWhen::Webhook { url } if !url.is_empty() => Some(address_chip(*id, url, this)),
         _ => None,
@@ -217,26 +220,26 @@ fn trigger_row(line: &RunsAlone, narrow: bool, this: &Entity<Workbench>, cx: &Ap
         .items_center()
         .gap(SPACE_2)
         .children(address)
-        .when(!narrow, |row| {
-            row.child(
-                div()
-                    .max_w(px(220.))
-                    .truncate()
-                    .text_size(theme::ui_text(TEXT_XS))
-                    .text_color(t.text_tertiary)
-                    .child(when_label.clone()),
-            )
-        })
+        .children(when_label.clone().filter(|_| !narrow).map(|when| {
+            div()
+                .max_w(px(220.))
+                .truncate()
+                .text_size(theme::ui_text(TEXT_XS))
+                .text_color(t.text_tertiary)
+                .child(when)
+        }))
         .child(sw)
         .child(rm)
         .into_any_element();
 
-    let label = if title.trim().is_empty() {
-        when_label
-    } else {
-        title.clone()
-    };
-    setting_row(label, None, false, narrow, controls, cx)
+    setting_row(
+        label,
+        when_label.filter(|_| narrow),
+        true,
+        narrow,
+        controls,
+        cx,
+    )
 }
 
 fn address_chip(id: u64, url: &str, this: &Entity<Workbench>) -> AnyElement {

@@ -4,7 +4,7 @@
 //! agrees. `sikemux://slice/<card>?repo=<owner/name>`, which a pull request's description
 //! holds, opens that slice in the project whose code host repository it names.
 //! `sikemux://hosts/<host>` opens the Hosts page on that host, as the notch's alerts do.
-//! `sikemux://artifact/<page>` opens an artifact, as its row in Artifacts does, and with
+//! `sikemux://artifact/<page>` opens an artifact, as its row in the Library does, and with
 //! `?ask=<ask>` the one that ask links, as its card does.
 //! `sikemux://take-over/<ask>` takes over the live browser tab that ask hands over, as its
 //! card's Take over does, for the notch.
@@ -14,6 +14,7 @@
 //! `sikemux://project/<id>` brings forward the project an organization shares under that id, as
 //! the web console's Open in Sikemux does.
 //! `sikemux://theme?data=<base64url>` asks the person to save and wear a theme from the web editor.
+//! `sikemux://install-mod`, which sikemux.com/mods still links, says mods need no install link.
 //! `sikemux://server?url=<origin>` asks the person to add a company's own Sikemux server.
 //! `sikemux://join[?server=<origin>]#<token>` accepts an org invite on the matching server.
 
@@ -200,6 +201,14 @@ pub fn follow(bench: &mut Workbench, link: &str, cx: &mut Context<Workbench>) {
                 cx,
             ),
         };
+    }
+    if Url::parse(link).is_ok_and(|url| url.host_str() == Some("install-mod")) {
+        return bench.notify(
+            toast::info(t!(
+                "Agents on your desk build mods now, so you don't need an install link."
+            )),
+            cx,
+        );
     }
     let resume = parse(link).filter(|resume| {
         bench

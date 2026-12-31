@@ -58,8 +58,10 @@ use crate::workbench::Workbench;
 const COLUMN_WIDTH: f32 = 768.;
 const WIDE_COLUMN: f32 = 860.;
 const PAD_X: f32 = 32.;
+const PAD_X_NARROW: f32 = 20.;
 const GUTTER_BREAKPOINT: f32 = 780.;
-const ROWS_BREAKPOINT: f32 = 500.;
+/// Wide enough for every tab's full name on one line.
+const ROWS_BREAKPOINT: f32 = 520.;
 /// Wide enough for the name, the branch, every tab and the filter on one line.
 const STRIP_BREAKPOINT: f32 = 920.;
 
@@ -73,12 +75,13 @@ pub(super) enum Tab {
     Settings,
 }
 
-const TABS: [(Tab, &str); 5] = [
-    (Tab::Memory, n!("Rules & Memory")),
-    (Tab::Decisions, n!("Decisions")),
-    (Tab::Team, n!("Team & Safety")),
-    (Tab::Schedules, n!("Schedules")),
-    (Tab::Settings, n!("Settings")),
+/// Each tab's name, and the shorter one a narrow pane has room for.
+const TABS: [(Tab, &str, &str); 5] = [
+    (Tab::Memory, n!("Rules & Memory"), n!("Rules")),
+    (Tab::Decisions, n!("Decisions"), n!("Decisions")),
+    (Tab::Team, n!("Team & Safety"), n!("Team")),
+    (Tab::Schedules, n!("Schedules"), n!("Schedules")),
+    (Tab::Settings, n!("Settings"), n!("Settings")),
 ];
 
 pub struct PlaybookTab {
@@ -128,6 +131,13 @@ impl PlaybookTab {
             false => COLUMN_WIDTH,
         };
         width + PAD_X * 2.
+    }
+
+    fn pad_x(&self) -> f32 {
+        match self.wide_rows() {
+            true => PAD_X,
+            false => PAD_X_NARROW,
+        }
     }
 
     fn wide_rows(&self) -> bool {
@@ -820,18 +830,16 @@ pub fn pane(
     let also_bar = (!query.is_empty())
         .then(|| {
             let mut other_hits: Vec<(Tab, &'static str, usize)> = Vec::new();
-            for (tab, label) in TABS {
+            for (tab, label, _) in TABS {
                 if tab == settings.tab {
                     continue;
                 }
                 let n = match tab {
                     Tab::Memory => memory::filter_count(settings, playbook, &query),
                     Tab::Decisions => decisions::filter_count(playbook, &query),
-                    Tab::Team => team::filter_count(bench, folder, &query, cx),
+                    Tab::Team => team::filter_count(bench, playbook, folder, &query, cx),
                     Tab::Schedules => schedules::filter_count(playbook, &query),
-                    Tab::Settings => {
-                        settings::filter_count(bench, settings, playbook, folder, &query, cx)
-                    }
+                    Tab::Settings => settings::filter_count(bench, settings, folder, &query, cx),
                 };
                 if n > 0 {
                     other_hits.push((tab, label, n));
@@ -885,7 +893,7 @@ pub fn pane(
     let content = match settings.tab {
         Tab::Memory => memory::page(settings, playbook, folder, &query, &this, cx),
         Tab::Decisions => decisions::page(bench, settings, playbook, folder, &query, &this, cx),
-        Tab::Team => team::page(bench, settings, folder, &query, &this, cx),
+        Tab::Team => team::page(bench, settings, playbook, folder, &query, &this, cx),
         Tab::Schedules => schedules::page(bench, settings, playbook, folder, &query, &this, cx),
         Tab::Settings => settings::page(bench, settings, playbook, folder, &query, &this, cx),
     };
@@ -912,7 +920,7 @@ pub fn pane(
                 .w_full()
                 .max_w(px(settings.column()))
                 .mx_auto()
-                .px(px(PAD_X))
+                .px(px(settings.pad_x()))
                 .pt(px(26.))
                 .pb(px(96.))
                 .flex()
@@ -1019,7 +1027,11 @@ fn top_strip(
             .px(px(7.))
             .rounded(theme::radius_2())
             .flex()
-            .min_w_0()
+            // A count is short and says nothing once cut; a branch's name can give way.
+            .map(|pill| match several.is_some() {
+                true => pill.flex_none(),
+                false => pill.min_w_0().max_w(px(260.)),
+            })
             .items_center()
             .gap(px(5.))
             .font_family(theme::mono_font())
@@ -1044,14 +1056,16 @@ fn top_strip(
             .children(moved)
     });
 
-    let tabs = TABS.into_iter().map(|(tab, label)| {
+    let roomy = settings.wide_rows();
+    let tab_pad = if roomy { 10. } else { 7. };
+    let tabs = TABS.into_iter().map(|(tab, label, short)| {
         let active = settings.tab == tab;
         let (this_tab, folder_tab) = (this.clone(), folder.to_owned());
         BaseButton::new(SharedString::from(format!("home-tab-{tab:?}")))
             .accessibility_label(crate::i18n::tr(label))
             .relative()
             .h(px(26.))
-            .px(px(10.))
+            .px(px(tab_pad))
             .rounded(theme::radius_2())
             .flex()
             .flex_none()
@@ -1071,7 +1085,7 @@ fn top_strip(
                 let folder = folder_tab.clone();
                 this_tab.update(cx, |bench, cx| bench.set_playbook_tab(&folder, tab, cx));
             })
-            .child(crate::i18n::tr(label))
+            .child(crate::i18n::tr(if roomy { label } else { short }))
     });
 
     let clear_btn = has_query.then(|| {
@@ -1083,9 +1097,11 @@ fn top_strip(
             })
     });
 
-    let tabs = div().flex().items_center().gap(px(2.)).children(tabs);
+    let tabs = (div().flex().items_center())
+        .when(roomy, |tabs| tabs.gap(px(2.)))
+        .children(tabs);
     let name = div()
-        .flex_none()
+        .min_w(px(48.))
         .max_w(px(180.))
         .truncate()
         .text_size(theme::ui_text(TEXT_SM))
@@ -1107,7 +1123,7 @@ fn top_strip(
             div()
                 .flex_1()
                 .min_w_0()
-                .child(Field::new(&settings.filter).small()),
+                .child(Field::new(&settings.filter).small().aligned()),
         )
         .children(clear_btn);
     let gap = || div().flex_1().min_w(px(8.));
@@ -1137,7 +1153,7 @@ fn top_strip(
                 .children(git_pill)
                 .child(gap())
                 .child(filter),
-            tabs.flex_wrap().ml(px(-10.)).pb(px(8.)),
+            tabs.flex_wrap().mx(px(-tab_pad)).pb(px(8.)),
         ]
     };
 
@@ -1151,7 +1167,7 @@ fn top_strip(
                 .w_full()
                 .max_w(px(settings.column()))
                 .mx_auto()
-                .px(px(PAD_X))
+                .px(px(settings.pad_x()))
                 .flex()
                 .flex_col()
                 .children(rows),

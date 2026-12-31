@@ -689,11 +689,16 @@ pub(crate) fn plain_headline(call: &PersonCall) -> String {
     plain_line(&call.question)
 }
 
-/// How long ago `call` was asked: for a request from the org's server, when its sender sent it.
-pub(crate) fn age(call: &PersonCall) -> String {
+/// When `call` was asked: for a request from the org's server, when its sender sent it.
+pub(crate) fn asked_at(call: &PersonCall) -> u64 {
     let sent = (call.org_project_request.as_ref())
         .and_then(|request| ui::time::written_ms(request.created_at.as_deref()?));
-    ui::time::age(sent.unwrap_or(call.raised_at))
+    sent.unwrap_or(call.raised_at)
+}
+
+/// How long ago `call` was asked, for a tight column.
+pub(crate) fn age(call: &PersonCall) -> String {
+    ui::time::age(asked_at(call))
 }
 
 /// One-line plain name of `call`: its title when set, else its stripped headline.

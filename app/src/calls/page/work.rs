@@ -79,7 +79,7 @@ pub(super) fn sender(
     t: &Tokens,
     cx: &App,
 ) -> gpui_kit::Div {
-    let age = super::super::prose::age(call);
+    let age = ui::time::ago(prose::asked_at(call));
     let under = match under {
         Some(under) => format!("{under} · {age}"),
         None => age,
@@ -340,7 +340,7 @@ pub(super) fn said(
         .rounded(px(8.))
         .border(theme::border())
         .border_color(t.line)
-        .bg(t.surface_composer)
+        .bg(t.surface_card)
         .flex()
         .flex_col()
         .gap(px(2.))

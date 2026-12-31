@@ -19,6 +19,7 @@ use sikemux_browser::find::Step;
 use sikemux_browser::ProjectedTab;
 use sikemux_pages::page_id_of;
 use sikemux_view::layout::{Pane, PaneKind};
+use sikemux_view::runs::RunStatus;
 
 use super::address;
 use super::artifact_bar;
@@ -692,7 +693,7 @@ impl Opening {
             Opening::File => Icon::File,
             Opening::Terminal => Icon::Terminal,
             Opening::Simulator => Icon::Phone,
-            Opening::Pages => Icon::Presentation,
+            Opening::Pages => Icon::Library,
         }
     }
 
@@ -702,7 +703,7 @@ impl Opening {
             Opening::File => t!("File"),
             Opening::Terminal => t!("Terminal"),
             Opening::Simulator => t!("Simulator"),
-            Opening::Pages => t!("Artifacts"),
+            Opening::Pages => t!("Library"),
         }
     }
 
@@ -756,7 +757,7 @@ fn add_menu(agent: &str, cx: &Context<Workbench>) -> impl IntoElement {
             .glyph(13.)
             .width(24.)
             .height(24.),
-        move |popup, window, cx| {
+        move |popup, _, cx| {
             let Some(workbench) = bench.upgrade() else {
                 return popup;
             };
@@ -782,41 +783,44 @@ fn add_menu(agent: &str, cx: &Context<Workbench>) -> impl IntoElement {
             if !runs {
                 return popup;
             }
-            let (bench, agent) = (bench.clone(), agent.clone());
-            popup.separator().submenu_with_icon(
-                Some(Icon::Run.into()),
-                t!("Commands"),
-                window,
-                cx,
-                ui::menu(move |popup, _, cx| commands(&bench, &agent, popup, cx)),
-            )
+            commands(&bench, workbench, &agent, popup.separator(), cx)
         },
     )
 }
 
-/// The project's own commands, each started with a click, then adding one.
-fn commands(bench: &WeakEntity<Workbench>, agent: &str, popup: PopupMenu, cx: &App) -> PopupMenu {
-    let Some(shown) = bench.upgrade() else {
-        return popup;
-    };
-    let shown = shown.read(cx);
+/// The project's own commands, then adding one. A click starts a command, or shows the terminal
+/// of one that already runs.
+fn commands(
+    bench: &WeakEntity<Workbench>,
+    shown: &Workbench,
+    agent: &str,
+    popup: PopupMenu,
+    cx: &App,
+) -> PopupMenu {
     let folder = shown.watched.project.as_deref().unwrap_or_default();
-    let mut any = false;
+    let runs = &shown.feeds.in_front().runs;
+    let popup = popup.item(ui::menu_label(t!("Commands")));
     let popup = crate::tasks::own(shown, folder).fold(popup, |popup, task| {
-        any = true;
         let (bench, agent, id) = (bench.clone(), agent.to_owned(), task.id.clone());
+        let run = crate::tasks::run_of(runs, folder, task);
+        let running = run.map(|listed| listed.run.execution_id.clone());
+        let tone = run.map(|listed| match listed.run.status {
+            RunStatus::Running => ui::Tone::Ok,
+            _ => ui::Tone::Pending,
+        });
         popup.item(
             ui::MenuRow::new(task.label.clone())
+                .icon(Icon::Run)
+                .when_some(tone, |row, tone| row.tail(move |cx| ui::dot(tone, cx)))
                 .item(cx)
                 .on_click(move |_, _, cx| {
-                    let _ = bench.update(cx, |bench, cx| bench.start_task_on_desk(&id, &agent, cx));
+                    let _ = bench.update(cx, |bench, cx| match &running {
+                        Some(run) => bench.show_run_on_desk(run.clone(), &agent, cx),
+                        None => bench.start_task_on_desk(&id, &agent, cx),
+                    });
                 }),
         )
     });
-    let popup = match any {
-        true => popup.separator(),
-        false => popup,
-    };
     let bench = bench.clone();
     popup.item(
         ui::MenuRow::new(t!("Add a command…"))

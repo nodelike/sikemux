@@ -26,11 +26,27 @@ pub(super) fn trust_join_key(home: &Path) -> anyhow::Result<String> {
 }
 
 fn join_key() -> anyhow::Result<String> {
+    of_vector("privateKeyPem")
+}
+
+fn of_vector(field: &str) -> anyhow::Result<String> {
     (serde_json::from_str::<Value>(VECTOR)?)
-        .get("privateKeyPem")
+        .get(field)
         .and_then(Value::as_str)
         .map(str::to_owned)
-        .ok_or_else(|| anyhow!("the join vector has no key"))
+        .ok_or_else(|| anyhow!("the join vector has no {field}"))
+}
+
+/// What the accounts server at `origin` says of itself, with the key its tickets are signed by.
+pub(super) fn auth_config(origin: &str) -> anyhow::Result<Value> {
+    Ok(json!({
+        "provider": "clerk",
+        "apiOrigin": origin,
+        "appOrigin": origin,
+        "clerk": {},
+        "joinKeyId": "dev-1",
+        "joinPublicKey": of_vector("publicKey")?,
+    }))
 }
 
 /// Signs tickets the way the accounts server of a core that trusts the join vector's key does.

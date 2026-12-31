@@ -57,6 +57,17 @@ impl Workbench {
         }
     }
 
+    /// Shows the terminal of the run `execution` on `agent`'s desk.
+    pub(crate) fn show_run_on_desk(
+        &mut self,
+        execution: String,
+        agent: &str,
+        cx: &mut Context<Self>,
+    ) {
+        (self.tasks.to_show).insert(execution, Some(agent.to_owned()));
+        self.show_started_runs(cx);
+    }
+
     /// Starts `task` in the project at `project` once its checks pass.
     pub fn start_task_in(&mut self, project: String, task: &str, cx: &mut Context<Self>) {
         self.run_task(project, task.to_owned(), None, How::Checked, cx);

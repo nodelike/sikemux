@@ -14,8 +14,9 @@ say "Plan the product page cache and show me the numbers."
 settle 10
 front Wren
 settle 2
-key cmd-alt-8
-settle 3
+click 1329,872
+move 1000,300 0.2
+settle 5
 snap pages-library
 prefer themeId aura-day
 settle 2
@@ -31,7 +32,7 @@ click 1036,284
 settle 3
 snap pages-call-open
 front Wren
-settle 10
+settle 16
 snap pages-chat
 click 526,410
 settle 3

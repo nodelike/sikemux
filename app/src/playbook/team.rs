@@ -1,7 +1,11 @@
+mod trust;
+
 use gpui_kit::{
     div, px, AnyElement, App, Context, Entity, FontWeight, IntoElement, ParentElement, Styled,
 };
+use sikemux_view::playbook::Playbook;
 use sikemux_view::teammates::TeammatePresence;
+use sikemux_wire::protocol::PermissionMode;
 
 use super::layout::{gutter_group, match_row, nothing_matches, setting_row};
 use super::PlaybookTab;
@@ -18,15 +22,17 @@ struct Rule {
     decides: Option<&'static str>,
 }
 
-fn zones() -> Vec<Rule> {
+/// Inside the team it depends on `mode`, the one new chats start in.
+fn zones(mode: PermissionMode) -> Vec<Rule> {
     vec![
         Rule {
             icon: Icon::Users,
             covers: t!("Inside your team"),
-            words: t!(
-                "Agents read, write, run commands and hand work to each other without asking."
-            ),
-            decides: Some(t!("No gates")),
+            words: t!("Agents read, write, run commands and hand work to each other. A chat in Safe mode asks before it acts."),
+            decides: Some(match mode {
+                PermissionMode::WorkspaceWrite => t!("Asks first"),
+                PermissionMode::Auto | PermissionMode::Bypass => t!("No need to ask"),
+            }),
         },
         Rule {
             icon: Icon::LogOut,
@@ -76,6 +82,12 @@ fn matching(rules: Vec<Rule>, query: &str) -> Vec<Rule> {
         .collect()
 }
 
+fn mode(bench: &Workbench) -> PermissionMode {
+    (bench.this_view()).map_or_else(PermissionMode::default, |view| {
+        view.workspace.permission_mode
+    })
+}
+
 /// The teammates of the project's organization that match `query`.
 fn people<'a>(
     bench: &'a Workbench,
@@ -97,16 +109,24 @@ fn people<'a>(
         .collect()
 }
 
-pub(super) fn filter_count(bench: &Workbench, folder: &str, query: &str, cx: &App) -> usize {
+pub(super) fn filter_count(
+    bench: &Workbench,
+    playbook: Option<&Playbook>,
+    folder: &str,
+    query: &str,
+    cx: &App,
+) -> usize {
     people(bench, folder, query, cx).len()
-        + matching(zones(), query).len()
+        + matching(zones(mode(bench)), query).len()
+        + trust::count(playbook, query)
         + matching(exits(), query).len()
 }
 
-/// The Team & Safety tab: who is in the project, and what agents may do without asking.
+/// The Team & Safety tab: who is in the project, and when an agent needs a person's yes.
 pub(super) fn page(
     bench: &Workbench,
     settings: &PlaybookTab,
+    playbook: Option<&Playbook>,
     folder: &str,
     query: &str,
     this: &Entity<Workbench>,
@@ -141,6 +161,7 @@ pub(super) fn page(
                 Variant::Outline,
             )
             .sized(24., 9., TEXT_XS)
+            .over_art()
             .on_click(move |_, window, cx| {
                 this.update(cx, |bench, cx| {
                     crate::settings::open(bench, crate::settings::Page::Team, window, cx)
@@ -165,22 +186,30 @@ pub(super) fn page(
         ));
     }
 
-    for (title, desc, rules) in [
+    let mut trust: Vec<AnyElement> = (matching(zones(mode(bench)), query).into_iter())
+        .map(|rule| rule_row(rule, cx))
+        .collect();
+    trust.extend(trust::rows(
+        bench, playbook, folder, query, narrow, this, cx,
+    ));
+    let always: Vec<AnyElement> = (matching(exits(), query).into_iter())
+        .map(|rule| rule_row(rule, cx))
+        .collect();
+    for (title, desc, rows) in [
         (
             t!("Trust"),
-            t!("What agents may do without asking."),
-            matching(zones(), query),
+            t!("When agents go ahead, and when a person decides."),
+            trust,
         ),
         (
             t!("Always asks"),
-            t!("The only times an agent must stop and ask."),
-            matching(exits(), query),
+            t!("The only times an agent must stop and ask, whatever mode its chat is in."),
+            always,
         ),
     ] {
-        if rules.is_empty() {
+        if rows.is_empty() {
             continue;
         }
-        let rows = rules.into_iter().map(|rule| rule_row(rule, cx)).collect();
         groups.push(gutter_group(
             title,
             None,

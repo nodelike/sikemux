@@ -70,7 +70,7 @@ settle 3
 snap teammate-work-settings
 key escape
 settle 1
-click 1274,872
+click 1293,872
 settle 2
 click 1223,188
 settle 4

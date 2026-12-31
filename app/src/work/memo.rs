@@ -23,6 +23,8 @@ use crate::ui::{self, Clicks};
 const COLUMN: f32 = 720.;
 const SIDE_WIDE: f32 = 40.;
 const SIDE_NARROW: f32 = 16.;
+/// How far above the message box the page starts to fade.
+const FOOT_FADE: f32 = 36.;
 /// The room around an ask's card in its frame, and the padding the card brings of its own.
 const ASK_PAD: f32 = 8.;
 const ASK_INSET: f32 = 10.;
@@ -77,7 +79,10 @@ pub(super) fn memo(
         .overflow_y_scroll()
         .track_scroll(&page.memo_scroll)
         .pt(px(20.))
-        .pb(px(28.))
+        .pb(px(match composer.is_some() {
+            true => 28. + FOOT_FADE,
+            false => 28.,
+        }))
         .px(px(side))
         .children(blocks.into_iter().enumerate().map(|(at, block)| {
             div()
@@ -102,6 +107,9 @@ pub(super) fn memo(
                 .flex()
                 .flex_col()
                 .child(scroll)
+                .when(composer.is_some() && watch.is_none(), |it| {
+                    it.child(foot_fade(cx))
+                })
                 .children(drag),
         )
         .children(watch)
@@ -126,6 +134,25 @@ pub(super) fn memo(
                 ))
         }))
         .into_any_element()
+}
+
+/// Lets the words that scroll under the message box thin out before its edge.
+fn foot_fade(cx: &App) -> Div {
+    let surface = Tokens::get(cx).surface;
+    let fade = div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .h(px(FOOT_FADE));
+    match crate::see_through::clear(cx) {
+        true => fade,
+        false => fade.bg(gpui_kit::linear_gradient(
+            0.,
+            gpui_kit::linear_color_stop(surface, 0.),
+            gpui_kit::linear_color_stop(surface.opacity(0.), 1.),
+        )),
+    }
 }
 
 /// State, title, then one row that stays the same width however many hands it passed through:
@@ -180,7 +207,7 @@ fn head(
             .when(matches!(with, With::Outside { .. }), |it| {
                 it.child(parts::external_tag())
             })
-            .child(quiet(format!("· {}", ui::time::age(*since)))),
+            .child(quiet(format!("· {}", ui::time::ago(*since)))),
         (None, Some((who, agent))) => holder
             .child(quiet(t!("Done by").to_owned()))
             .child(parts::named_face(who, agent, 20., faces, cx))
@@ -191,8 +218,8 @@ fn head(
                     .text_color(t.text_secondary)
                     .child(parts::named_words(who, agent)),
             )
-            .child(quiet(format!("· {}", parts::ago(item.since)))),
-        (None, None) => holder.child(quiet(parts::ago(item.since))),
+            .child(quiet(format!("· {}", ui::time::ago(item.since)))),
+        (None, None) => holder.child(quiet(ui::time::ago(item.since))),
     };
     let divider = || div().w(px(1.)).h(px(14.)).bg(t.line);
     let pile = parts::facepile(&others, 20., &faces.me, cx);
@@ -372,7 +399,7 @@ fn request(
                             .justify_between()
                             .text_color(t.text_tertiary)
                             .child(kind)
-                            .child(parts::stamp(parts::ago(said.at), cx)),
+                            .child(parts::stamp(ui::time::ago(said.at), cx)),
                     )
                     .children((said.call.as_ref()).map(|call| {
                         (div().text_color(t.text_tertiary)).child(call.question.clone())
@@ -443,8 +470,8 @@ fn ask(
         .p(px(ASK_PAD))
         .rounded(theme::radius_3())
         .border(theme::border())
-        .border_color(t.line)
-        .bg(t.surface_raised);
+        .border_color(t.border)
+        .bg(t.surface_card);
     Some((framed, drag))
 }
 
@@ -559,7 +586,7 @@ fn strip(
         WorkState::Done => (
             parts::state_mark(item.state, 14., cx),
             line.clone()
-                .unwrap_or_else(|| t!("Done {when}", when = parts::ago(item.since))),
+                .unwrap_or_else(|| t!("Done {when}", when = ui::time::ago(item.since))),
             (item.dropped.as_ref().zip(item.task)).map(|(_, task)| {
                 let this = this.clone();
                 button(&format!("{id}-undrop"), t!("Undo"), ui::Variant::Outline)
@@ -589,8 +616,8 @@ fn strip(
                 .gap(SPACE_3)
                 .rounded(theme::radius_3())
                 .border_1()
-                .border_color(t.line)
-                .bg(t.surface_raised)
+                .border_color(t.border)
+                .bg(t.surface_card)
                 .text_size(theme::ui_text(theme::TEXT_SM))
                 .child(div().flex_none().child(mark))
                 .child(
@@ -622,7 +649,7 @@ fn strip(
 fn blocker_note(item: &WorkItem, cx: &App) -> Option<Div> {
     let blocker = item.blocker.as_ref()?;
     let words = match (blocker.last_checked_at, blocker.next_check_at) {
-        (Some(last), _) => t!("Checked {when}", when = parts::ago(last)),
+        (Some(last), _) => t!("Checked {when}", when = ui::time::ago(last)),
         (None, Some(next)) => t!("Next check {time}", time = ui::time::clock(next)),
         (None, None) => t!("Waiting {age}", age = ui::time::age(blocker.since)),
     };
@@ -633,14 +660,14 @@ fn blocker_note(item: &WorkItem, cx: &App) -> Option<Div> {
 fn standing_note(item: &WorkItem, cx: &App) -> Option<Div> {
     let standing = item.standing.as_ref()?;
     let words = match item.state {
-        WorkState::Paused => t!("Paused {when}", when = parts::ago(standing.paused_at?)),
+        WorkState::Paused => t!("Paused {when}", when = ui::time::ago(standing.paused_at?)),
         WorkState::Watching => match (standing.last_run_at, next_run(item)) {
             (Some(last), Some(next)) => t!(
                 "Last run {when} · next {time}",
-                when = parts::ago(last),
+                when = ui::time::ago(last),
                 time = ui::time::clock(next)
             ),
-            (Some(last), None) => t!("Last run {when}", when = parts::ago(last)),
+            (Some(last), None) => t!("Last run {when}", when = ui::time::ago(last)),
             (None, Some(next)) => t!("Next run {time}", time = ui::time::clock(next)),
             (None, None) => return None,
         },
@@ -958,7 +985,7 @@ fn ledger(item: &WorkItem, runs: &[WorkRun], this: &WeakEntity<Page>, cx: &App) 
                     .flex_none()
                     .flex()
                     .justify_end()
-                    .child(parts::stamp(parts::ago(run.started_at), cx)),
+                    .child(parts::stamp(ui::time::ago(run.started_at), cx)),
             )
     });
     Some(
@@ -1406,7 +1433,7 @@ fn event_row(event: &Event, first: bool, faces: &Faces, cx: &App) -> Div {
             div()
                 .flex_none()
                 .pt(px(2.))
-                .child(parts::stamp(parts::ago(event.at), cx)),
+                .child(parts::stamp(ui::time::ago(event.at), cx)),
         )
 }
 

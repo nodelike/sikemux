@@ -1,0 +1,56 @@
+# One ask in each place it is answered: in its chat, in the top bar's bell,
+# opened beside its chat and on its Work, then the times its Snooze offers. Shot in Dark, then Light.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+prefer keptRunningNoticeShown true
+replies work-ask.json
+project storefront shop-site
+core openChief {"project":"storefront"}
+settle 5
+chat Rimuru
+title "Store console"
+say "Redesign the store console"
+settle 8
+front Rimuru
+settle 3
+snap ask-places-chat-dark
+prefer themeId aura-day
+settle 3
+snap ask-places-chat-light
+prefer themeId aura-noir
+settle 2
+click "Asks"
+move 500,820 0.2
+settle 2
+snap ask-places-bell-dark
+prefer themeId aura-day
+settle 3
+snap ask-places-bell-light
+prefer themeId aura-noir
+settle 2
+key escape
+settle 1
+click 708,664
+move 300,820 0.2
+settle 3
+snap ask-places-beside-dark
+prefer themeId aura-day
+settle 3
+snap ask-places-beside-light
+prefer themeId aura-noir
+settle 2
+key cmd-alt-7
+settle 4
+key cmd-k
+settle 3
+click "Store console redesign"
+settle 3
+click "Snooze"
+move 620,840 0.2
+settle 2
+snap ask-places-snooze-dark
+prefer themeId aura-day
+settle 3
+snap ask-places-snooze-light

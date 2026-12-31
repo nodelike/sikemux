@@ -199,6 +199,7 @@ pub(super) fn toolbar(
         Button::new("home-mem-add", t!("Add"), Variant::Outline)
             .icon(Icon::Plus)
             .sized(26., 9., TEXT_XS)
+            .over_art()
             .on_click(move |_, window, cx| {
                 let folder = folder.clone();
                 this.update(cx, |bench, cx| bench.open_memory_new(&folder, window, cx));

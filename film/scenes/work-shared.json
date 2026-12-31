@@ -1,0 +1,42 @@
+[
+  {
+    "when": "for the first time",
+    "steps": [
+      {
+        "say": "I'm @Chief for Acme. No chats are open here yet, so nothing waits on you. Hand me work, or take a teammate's request from Asks and I'll run it."
+      }
+    ]
+  },
+  {
+    "when": "handed to @Chief by the person",
+    "steps": [
+      {
+        "tool": "mcp__sikemux-tools__task",
+        "call": "task.add",
+        "input": {
+          "title": "Pick a direction for the checkout redesign",
+          "prompt": "Check both checkout directions against the brief on a narrow phone, then name the one to build and why.",
+          "claim": true
+        },
+        "ms": 300
+      },
+      {
+        "tool": "mcp__sikemux-tools__ask",
+        "call": "agent.ask",
+        "input": {
+          "task": 1,
+          "to": "Arjun",
+          "title": "Order summary on tablets",
+          "question": "Should the order summary stay open on tablets, or fold away as it does on phones?",
+          "kind": "taste",
+          "choices": [{ "label": "Stay open" }, { "label": "Fold away" }]
+        },
+        "ms": 400
+      },
+      {
+        "say": "On it. I've asked Arjun one thing about tablets, and I'm checking both directions against the brief meanwhile."
+      }
+    ]
+  },
+  { "when": "", "steps": [{ "say": "Looking into it." }] }
+]

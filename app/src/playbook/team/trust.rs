@@ -7,14 +7,38 @@ use sikemux_calls::playbook::{DismissGraduationParams, GraduateRuleParams};
 use sikemux_view::attention::AttentionPolicy;
 use sikemux_view::playbook::{GraduationCandidate, Playbook};
 
-use super::super::memory::all_entries;
-use super::layout::{clickable_pill, match_row, setting_row};
+use super::super::layout::{clickable_pill, match_row, setting_row};
 use crate::theme::{self, Tokens, SPACE_1H, SPACE_2, TEXT_2XS_H, TEXT_SM};
 use crate::toast;
 use crate::ui::{Button, Variant};
 use crate::workbench::Workbench;
 
-pub(super) fn trust_group(
+/// The questions the person always answers the same way, that match `query`.
+fn offers<'a>(
+    playbook: Option<&'a Playbook>,
+    query: &'a str,
+) -> impl Iterator<Item = &'a GraduationCandidate> {
+    (playbook.into_iter())
+        .flat_map(|playbook| &playbook.graduation_candidates)
+        .filter(move |offer| {
+            let hay = format!(
+                "trust stop asking {} {} {}",
+                offer.proposed_rule, offer.sample_question, offer.picked_label
+            );
+            match_row(query, &hay.to_lowercase())
+        })
+}
+
+fn shows_threshold(query: &str) -> bool {
+    match_row(query, "trust offer to stop asking picks match decide")
+}
+
+pub(super) fn count(playbook: Option<&Playbook>, query: &str) -> usize {
+    offers(playbook, query).count() + usize::from(shows_threshold(query))
+}
+
+/// What the person could stop being asked, and how sure Sikemux is before it offers that.
+pub(super) fn rows(
     bench: &Workbench,
     playbook: Option<&Playbook>,
     folder: &str,
@@ -22,59 +46,13 @@ pub(super) fn trust_group(
     narrow: bool,
     this: &Entity<Workbench>,
     cx: &mut Context<Workbench>,
-) -> Option<Vec<AnyElement>> {
-    let mut rows = Vec::new();
-    let policy = current_attention_policy(bench);
+) -> Vec<AnyElement> {
+    let mut rows: Vec<AnyElement> = offers(playbook, query)
+        .map(|offer| graduation_offer_row(offer, folder, this, cx))
+        .collect();
 
-    if let Some(playbook) = playbook {
-        for candidate in &playbook.graduation_candidates {
-            let hay = format!(
-                "trust graduate {} {} {}",
-                candidate.proposed_rule, candidate.sample_question, candidate.picked_label
-            );
-            if !match_row(query, &hay) {
-                continue;
-            }
-            rows.push(graduation_offer_row(candidate, folder, this, cx));
-        }
-
-        let delegated: Vec<&sikemux_view::playbook::Entry> = all_entries(playbook)
-            .filter(|entry| !entry.knowledge && !entry.stale)
-            .take(5)
-            .collect();
-        for (ix, entry) in delegated.into_iter().enumerate() {
-            if !match_row(query, &format!("trust rule {}", entry.text)) {
-                continue;
-            }
-            let this_open = this.clone();
-            let folder_open = folder.to_owned();
-            let entry_id = entry.id;
-            let open_btn = Button::new(
-                SharedString::from(format!("home-trust-rule-{ix}")),
-                t!("View rule"),
-                Variant::Ghost,
-            )
-            .sized(24., 8., 11.5)
-            .on_click(move |_, window, cx| {
-                let folder = folder_open.clone();
-                this_open.update(cx, |bench, cx| {
-                    bench.set_playbook_tab(&folder, crate::playbook::Tab::Memory, cx);
-                    bench.open_memory_entry(&folder, entry_id, false, window, cx);
-                });
-            })
-            .into_any_element();
-            rows.push(setting_row(
-                entry.text.clone(),
-                None,
-                false,
-                narrow,
-                open_btn,
-                cx,
-            ));
-        }
-    }
-
-    if match_row(query, "trust auto graduate picks match threshold decide") {
+    if shows_threshold(query) {
+        let policy = current_attention_policy(bench);
         let min_picks = policy.auto_graduate_min_picks;
         let match_pct = policy.auto_graduate_min_match_pct;
         let (this_thr, pol_thr) = (this.clone(), policy.clone());
@@ -113,7 +91,7 @@ pub(super) fn trust_group(
         ));
     }
 
-    (!rows.is_empty()).then_some(rows)
+    rows
 }
 
 fn graduation_offer_row(

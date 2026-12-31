@@ -272,8 +272,6 @@ fn composer_binding(
     }
 }
 
-/// What tells the asker of `call` that the message is about it and leaves it open, carried as
-/// context so the transcript shows a chip instead of the call id.
 /// Tells the agent a note goes to which teammates share the Work, as they only hear it from there.
 fn also_on_it(teammates: &[String]) -> String {
     match teammates.is_empty() {
@@ -285,6 +283,8 @@ fn also_on_it(teammates: &[String]) -> String {
     }
 }
 
+/// What tells the asker of `call` that the message is about it and leaves it open, carried as
+/// context so the transcript shows a chip instead of the call id.
 fn call_context(call: &PersonCall) -> ChatContext {
     let about = super::prose::plain_name(call).replace(['\r', '\n'], " ");
     let about = if about.trim().is_empty() {

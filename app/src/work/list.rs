@@ -499,7 +499,7 @@ fn row(
             false => (None, trailing),
         };
         let when = at_end.unwrap_or_else(|| {
-            parts::stamp(until.unwrap_or_else(|| parts::ago(item.since)), cx).into_any_element()
+            parts::stamp(until.unwrap_or_else(|| ui::time::ago(item.since)), cx).into_any_element()
         });
         let line = div()
             .flex()
@@ -574,9 +574,13 @@ fn row(
                 .items_center()
                 .children(holder(20., t.text_primary)),
         )
-        .child(div().w(px(WHEN_W)).flex_none().flex().justify_end().child(
-            trailing.unwrap_or_else(|| parts::stamp(parts::ago(item.since), cx).into_any_element()),
-        ))
+        .child(
+            div().w(px(WHEN_W)).flex_none().flex().justify_end().child(
+                trailing.unwrap_or_else(|| {
+                    parts::stamp(ui::time::ago(item.since), cx).into_any_element()
+                }),
+            ),
+        )
         .into_any_element()
 }
 
@@ -769,7 +773,10 @@ fn saved(page: &Page, id: &str, narrow: bool, cx: &App) -> Option<AnyElement> {
         })
         .flex()
         .items_center()
-        .gap(SPACE_3)
+        .gap(match narrow {
+            true => SPACE_2,
+            false => SPACE_3,
+        })
         .border_b_1()
         .border_color(t.line_soft)
         .whitespace_nowrap()

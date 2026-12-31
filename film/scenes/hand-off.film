@@ -1,0 +1,37 @@
+# Handing a chat on once its account has run out: from the banner's button, then from the chat's
+# own menu. Shot in Dark, then Light.
+stage 1440 900
+window 1440 900
+prefer themeId aura-noir
+prefer starAsked true
+prefer keptRunningNoticeShown true
+replies account-move.json
+project storefront line-shop
+core setFaceStyle {"on":false,"pack":"glow","shape":"mixed","motion":false}
+antigravity-is edon.berisha@gmail.com account-move-first.json
+antigravity-account Studio studio.acme@gmail.com account-move-second.json
+settle 6
+# The app opens an empty chat of its own at start: close it.
+key cmd-w
+wait 1
+chat Vega antigravity gemini-4-neon-high
+title "Move checkout onto payment intents"
+settle 8
+say "Move checkout and refunds onto the new payment intents API. Old receipts must still print."
+settle 15
+click "Hand off"
+move 500,300 0.2
+settle 2
+snap hand-off-banner-dark
+key escape
+settle 1
+prefer themeId aura-day
+settle 2
+click "Hand off"
+move 500,300 0.2
+settle 2
+snap hand-off-banner-light
+key escape
+settle 1
+prefer themeId aura-noir
+settle 2

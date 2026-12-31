@@ -2,13 +2,14 @@
 //! banner over a chat whose account has run out.
 
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
-use gpui_kit::{Anchor, AnyElement, Context, IntoElement, WeakEntity};
+use gpui_kit::{Anchor, AnyElement, App, Context, IntoElement, WeakEntity};
 use sikemux_calls::baton::{BatonReason, CreateBatonParams, ResumeBatonParams};
 use sikemux_calls::call;
 use sikemux_calls::hosts::Reach;
 use sikemux_view::layout::{At, OpenTab, PaneKind};
 
 use crate::icons::Icon;
+use crate::theme;
 use crate::toast;
 use crate::ui;
 use crate::workbench::Workbench;
@@ -182,6 +183,7 @@ pub(crate) fn menu(
     reason: BatonReason,
     weak: WeakEntity<Workbench>,
     popup: PopupMenu,
+    cx: &App,
 ) -> PopupMenu {
     let own = (bench.saved_agent(agent_id)).and_then(|agent| agent.profile_id.as_deref());
     let takers = takers(bench, own);
@@ -191,19 +193,19 @@ pub(crate) fn menu(
     }
     takers.into_iter().fold(popup, |popup, taker| {
         let (weak, agent_id) = (weak.clone(), agent_id.to_owned());
-        let icon = match taker.host {
-            Some(_) => Icon::Server,
-            None => Icon::Run,
+        let row = ui::MenuRow::new(taker.label.clone());
+        let row = match taker.provider.clone() {
+            Some(provider) => {
+                let tint = theme::brand(&provider, cx);
+                row.mark(move || ui::mark_tinted(&provider, 14., tint))
+            }
+            None => row.icon(Icon::Server),
         };
-        popup.item(
-            PopupMenuItem::new(taker.label.clone())
-                .icon(icon)
-                .on_click(move |_, _, cx| {
-                    let _ = weak.update(cx, |bench, cx| {
-                        bench.hand_off_agent(&agent_id, reason, taker.clone(), cx);
-                    });
-                }),
-        )
+        popup.item(row.item(cx).on_click(move |_, _, cx| {
+            let _ = weak.update(cx, |bench, cx| {
+                bench.hand_off_agent(&agent_id, reason, taker.clone(), cx);
+            });
+        }))
     })
 }
 
@@ -221,6 +223,7 @@ pub(crate) fn banner_button(agent_id: &str, weak: &WeakEntity<Workbench>) -> Any
                 BatonReason::QuotaLimit,
                 weak.clone(),
                 popup,
+                cx,
             ),
             None => popup,
         },

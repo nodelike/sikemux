@@ -59,7 +59,7 @@ pub(crate) fn card(answers: Vec<Answered>, t: &Tokens) -> Div {
         .px(SPACE_3H)
         .py(px(11.))
         .rounded(theme::radius_3())
-        .bg(t.surface_raised)
+        .bg(t.surface_card)
         .border(theme::border())
         .border_color(t.border)
         .flex()

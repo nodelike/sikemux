@@ -18,6 +18,7 @@
       { "tool": "mcp__sikemux-tools__page_show", "call": "page.show", "input": { "path": "notes/cache-plan.html", "title": "Cache hit rate by store" }, "ms": 400 },
       { "tool": "mcp__sikemux-tools__page_show", "call": "page.show", "input": { "path": "notes/latency.html", "title": "Warm-up after a deploy" }, "ms": 400 },
       { "tool": "mcp__sikemux-tools__page_show", "call": "page.show", "input": { "path": "notes/mockups.html", "title": "Memory per store" }, "ms": 400 },
+      { "tool": "Bash", "input": { "command": "node scripts/bench-cache.mjs --soak", "description": "Check the numbers hold" }, "result": "steady for 10s", "ms": 12000 },
       { "say": "Three pages on the stores are up." }
     ]
   }

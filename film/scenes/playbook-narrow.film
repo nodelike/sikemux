@@ -39,8 +39,16 @@ settle 1
 snap playbook-narrow-schedules-dark
 prefer themeId aura-day
 settle 3
+move 500,700 0.2
+settle 1
+snap playbook-narrow-schedules-light
 click "Team & Safety"
 settle 2
 move 500,700 0.2
 settle 1
 snap playbook-narrow-team-light
+click "Rules & Memory"
+settle 2
+move 500,700 0.2
+settle 1
+snap playbook-narrow-rules-light

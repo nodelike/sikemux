@@ -317,6 +317,7 @@ pub struct Button {
     wide: bool,
     mouse_only: bool,
     icon_only: bool,
+    over_art: bool,
 }
 
 /// A button can open a popover; it looks the same open or closed.
@@ -350,7 +351,14 @@ impl Button {
             wide: false,
             mouse_only: false,
             icon_only: false,
+            over_art: false,
         }
+    }
+
+    /// Keeps its box on a card's own fill, so a picture behind the pane can't blur its edge.
+    pub fn over_art(mut self) -> Self {
+        self.over_art = true;
+        self
     }
 
     /// Drawn as its icon alone, its label kept for VoiceOver and shown over it.
@@ -474,6 +482,7 @@ impl RenderOnce for Button {
                     "edge",
                     match (lit, self.variant) {
                         (true, _) => t.border_strong,
+                        (false, _) if self.over_art => t.border_strong,
                         (false, Variant::Ghost) => t.border.opacity(0.),
                         (false, _) => t.border,
                     },
@@ -493,6 +502,7 @@ impl RenderOnce for Button {
                     "tint",
                     match (lit, self.wide) {
                         (true, _) => t.surface_hover,
+                        (false, _) if self.over_art => t.surface_card,
                         (false, true) => t.surface_hover.opacity(0.5),
                         (false, false) => t.surface_hover.opacity(0.),
                     },
@@ -966,6 +976,7 @@ pub struct Field {
     small: bool,
     mono: bool,
     invalid: bool,
+    aligned: bool,
     hint: Option<SharedString>,
 }
 
@@ -978,8 +989,15 @@ impl Field {
             small: false,
             mono: false,
             invalid: false,
+            aligned: false,
             hint: None,
         }
+    }
+
+    /// Starts its text where a select's starts, for a field in one column with them.
+    pub fn aligned(mut self) -> Self {
+        self.aligned = true;
+        self
     }
 
     /// For what is typed as code: a path, a command, a colour.
@@ -1030,7 +1048,7 @@ impl RenderOnce for Field {
                 .border_color(t.border),
             false => field
                 .h(px(if self.small { TOOLBAR_HEIGHT } else { 34. }))
-                .px(px(if self.small { 8. } else { 10. }))
+                .px(px(if self.small && !self.aligned { 8. } else { 10. }))
                 .border(crate::theme::border())
                 .border_color(if self.invalid { t.danger } else { t.line })
                 .rounded(radius_2())
@@ -1053,7 +1071,12 @@ impl RenderOnce for Field {
                     }
                 })
                 .text_color(t.text_primary)
-                .child(Input::new(&self.state).appearance(false).bordered(false)),
+                .child(
+                    Input::new(&self.state)
+                        .appearance(false)
+                        .bordered(false)
+                        .when(self.aligned, |input| input.px_0()),
+                ),
         )
         .children(self.hint.map(|keys| kbd(keys, cx).flex_none()))
     }

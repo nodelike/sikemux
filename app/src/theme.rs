@@ -320,6 +320,8 @@ pub struct Tokens {
     pub surface_sunken: Hsla,
     pub surface: Hsla,
     pub surface_raised: Hsla,
+    /// A card that lies on a page: raised in a dark theme, the theme's own white in a light one.
+    pub surface_card: Hsla,
     /// What a chat's composer and its docked strips are filled with.
     pub surface_composer: Hsla,
     pub surface_overlay: Hsla,
@@ -380,6 +382,11 @@ impl Global for Tokens {}
 impl Tokens {
     pub fn new(palette: &Palette) -> Self {
         let (k, t) = (&palette.tokens, &palette.theme.terminal);
+        let (dark, line, lift) = (
+            palette.theme.dark,
+            color(&k.line),
+            color(&palette.theme.chrome.bg_raised),
+        );
         let ansi = [
             &t.black,
             &t.red,
@@ -402,6 +409,10 @@ impl Tokens {
             surface_sunken: color(&k.sunken),
             surface: color(&k.ground),
             surface_raised: color(&k.raised),
+            surface_card: match dark {
+                true => color(&k.raised),
+                false => lift,
+            },
             surface_composer: color(&k.surface_composer),
             surface_overlay: color(&k.overlay),
             surface_hover: color(&k.hover),
@@ -412,14 +423,18 @@ impl Tokens {
             border: color(&k.border),
             border_strong: color(&k.border_strong),
             border_selected: color(&k.border_selected),
-            line: color(&k.line),
-            line_soft: color(&k.line_soft),
+            line,
+            // A light theme's soft line is its white, which no pale ground shows.
+            line_soft: match dark {
+                true => color(&k.line_soft),
+                false => mix(line, color(&k.ground), 0.8),
+            },
             text_primary: color(&k.ink),
             text_secondary: color(&k.secondary),
             text_tertiary: color(&k.tertiary),
             text_disabled: color(&k.disabled),
             ink_faint: color(&k.ink_faint),
-            dark: palette.theme.dark,
+            dark,
             chat_boxes: 1.,
             git_modified: color(&k.git_modified),
             git_untracked: color(&k.git_untracked),
@@ -483,9 +498,17 @@ pub fn sikemux_brand() -> Hsla {
 }
 
 /// The agent's colour in the catalog, Sikemux's own, or a neutral one for a kind it does not list.
+/// A white one turns to the ink on a light theme, where it would vanish.
 pub fn brand(provider: &str, cx: &App) -> Hsla {
     match crate::reads::Catalog::global(cx).kind(provider) {
-        Some(agent) => color(&agent.brand),
+        Some(agent) => {
+            let (brand, t) = (color(&agent.brand), Tokens::get(cx));
+            if brand.l > 0.95 && t.surface_sunken.l > 0.5 {
+                t.text_primary
+            } else {
+                brand
+            }
+        }
         None if provider == "sikemux" => sikemux_brand(),
         None => hex(0x8b8898).into(),
     }

@@ -13,7 +13,7 @@ say "Plan the product page cache and show me the numbers."
 settle 12
 front Wren
 settle 2
-key cmd-alt-8
+click 1329,872
 settle 3
 click 1083,69
 settle 4

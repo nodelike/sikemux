@@ -104,6 +104,7 @@ pub fn apply(tokens: &mut Tokens, cx: &App) {
     tokens.surface.a *= pane;
     tokens.surface_sunken.a *= lifted;
     tokens.surface_raised.a *= lifted;
+    tokens.surface_card.a *= lifted;
     tokens.surface_composer.a *= lifted;
     tokens.surface_overlay.a *= overlay;
     tokens.surface_tooltip.a *= overlay;
@@ -187,7 +188,7 @@ pub fn mix_on_tier(tint: Hsla, base: Hsla, amount: f32) -> Hsla {
 pub fn field_fill(t: &Tokens) -> Hsla {
     Hsla {
         a: 0.62 * t.surface_composer.a,
-        ..t.line_soft
+        ..t.surface_card
     }
 }
 
@@ -195,7 +196,7 @@ pub fn field_fill(t: &Tokens) -> Hsla {
 pub fn table_ground(t: &Tokens) -> Hsla {
     Hsla {
         a: 0.72 * t.surface_composer.a,
-        ..t.line_soft
+        ..t.surface_card
     }
 }
 

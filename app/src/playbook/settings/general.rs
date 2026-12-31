@@ -20,6 +20,9 @@ use crate::toast;
 use crate::ui::{Button, Field, IconButton, Variant};
 use crate::workbench::Workbench;
 
+/// How many letters of a folder's path show.
+const SHOWN_PATH: usize = 38;
+
 pub(super) fn general_group(
     bench: &Workbench,
     settings: &PlaybookTab,
@@ -36,7 +39,7 @@ pub(super) fn general_group(
         let name = if crate::rename_project::can_rename(held) {
             div()
                 .w(px(220.))
-                .child(Field::new(&settings.name).small())
+                .child(Field::new(&settings.name).small().aligned())
                 .into_any_element()
         } else {
             value_pill(held.name.clone(), false, cx).into_any_element()
@@ -347,10 +350,5 @@ pub(super) fn remove_footer(
 }
 
 pub(super) fn short_path(folder: &str) -> String {
-    if let Ok(home) = std::env::var("HOME") {
-        if let Some(rest) = folder.strip_prefix(&home) {
-            return format!("~{rest}");
-        }
-    }
-    folder.to_owned()
+    crate::ui::path::shown(folder, SHOWN_PATH)
 }

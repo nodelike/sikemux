@@ -222,7 +222,7 @@ pub(super) fn work_landing_group(
             narrow,
             div()
                 .w(px(220.))
-                .child(Field::new(&settings.check).small().mono())
+                .child(Field::new(&settings.check).small().mono().aligned())
                 .into_any_element(),
             cx,
         ));

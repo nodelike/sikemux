@@ -444,7 +444,7 @@ impl World {
         from: Option<&Path>,
         remote: Option<&str>,
     ) -> anyhow::Result<PathBuf> {
-        let path = self.work.join("projects").join(name);
+        let path = self.work.join("home/projects").join(name);
         std::fs::create_dir_all(path.parent().unwrap_or(&self.work))?;
         match from {
             Some(from) => {
@@ -896,7 +896,7 @@ impl World {
                     ),
                     Ok("null") => Value::Null,
                     Ok(text) => {
-                        let projects = self.work.join("projects");
+                        let projects = self.work.join("home/projects");
                         let projects =
                             sikemux_process::files::real_path(&projects).unwrap_or(projects);
                         let text = text.replace("$projects", &projects.to_string_lossy());

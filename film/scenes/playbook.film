@@ -46,6 +46,9 @@ settle 2
 move 860,880 0.2
 settle 1
 snap playbook-settings-dark
+scroll -2400
+settle 2
+snap playbook-settings-more-dark
 prefer themeId aura-day
 settle 3
 click "Rules & Memory"
@@ -73,3 +76,6 @@ settle 2
 move 860,880 0.2
 settle 1
 snap playbook-settings-light
+scroll -2400
+settle 2
+snap playbook-settings-more-light

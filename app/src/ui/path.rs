@@ -51,6 +51,11 @@ pub fn middle(path: &str, most: usize) -> String {
     format!("{head}/…/{}", tail.join("/"))
 }
 
+/// A folder on this host as the person reads it: under `~`, and short of `most` letters.
+pub fn shown(path: &str, most: usize) -> String {
+    middle(&tilde(path, this_home().as_deref()), most)
+}
+
 /// Where a save dialog for something exported starts: the Desktop, or home without one.
 pub fn export_folder() -> std::path::PathBuf {
     let Some(home) = this_home() else {

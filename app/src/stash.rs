@@ -1121,6 +1121,7 @@ fn tray_row(
             .children(files)
             .children(pages)
     });
+    let tall = chips.is_some();
     let pending = is_pending_id(&item.id);
     let ago = if pending {
         Some(t!("Saving…").to_owned())
@@ -1131,7 +1132,10 @@ fn tray_row(
     div()
         .id(("stash-tray-row", index))
         .flex()
-        .items_start()
+        .map(|row| match tall {
+            true => row.items_start(),
+            false => row.items_center(),
+        })
         .gap(SPACE_3)
         .p(SPACE_2)
         .rounded(theme::radius_2())
@@ -1158,7 +1162,7 @@ fn tray_row(
         .child(
             div()
                 .flex_none()
-                .pt(SPACE_0)
+                .when(tall, |aside| aside.pt(SPACE_0))
                 .flex()
                 .items_center()
                 .gap(SPACE_1H)

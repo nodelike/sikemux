@@ -70,6 +70,8 @@ run_film() {
           ;;
       esac
     done
+    mkdir -p "$work/run/home"
+    export HOME="$(cd "$work/run/home" && pwd -P)"
     export SIKEMUX_CONFIG_DIR="$work/config"
     export XDG_CONFIG_HOME="$work/xdg/config"
     export XDG_DATA_HOME="$work/xdg/data"

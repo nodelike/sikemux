@@ -455,7 +455,7 @@ pub(super) fn snooze_control(
     let _ = cx;
     ui::menu_button(
         SharedString::from(format!("{id_prefix}-snooze-{id}")),
-        Anchor::TopRight,
+        Anchor::TopLeft,
         trigger,
         move |popup, _, cx| snooze_menu_items(popup, &id, on_snooze.clone(), cx),
     )

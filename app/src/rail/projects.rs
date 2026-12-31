@@ -897,17 +897,16 @@ fn surfaces(
         rows.push(keyed.row(surface.id, label, row, cx));
     }
 
+    let library = crate::workbench::actions::FocusPages::ID;
     let row = TreeRow {
         id: "surface-library",
         glyph: Icon::Library,
         label: t!("Library"),
         lit: in_library,
         tail: false,
-        ends: None,
+        ends: keymap::hint(library, cx).map(Ends::Keys),
     };
-    let row = tree_row(row, cx).clicks(move |_, _, cx| {
-        let _ = bench.update(cx, |bench, cx| bench.show_library(cx));
-    });
+    let row = tree_row(row, cx).clicks(move |_, window, cx| keymap::dispatch(library, window, cx));
     rows.push(keyed.row("surface-library", t!("Library"), row, cx));
 
     let playbook = crate::workbench::actions::FocusPlaybook::ID;

@@ -435,7 +435,6 @@ impl Workbench {
                 Some(reply::About::Page { agent, .. } | reply::About::Work { agent, .. }) => {
                     self.agent_by_id(agent).is_none()
                 }
-
                 None => true,
             })
             .cloned()

@@ -109,7 +109,7 @@ fn tile(
         .rounded(radius_2())
         .border(theme::border())
         .disabled(sending || waiting)
-        .bg(t.surface_composer)
+        .bg(t.surface_card)
         .border_color(t.line)
         .hover(move |style| style.bg(hover))
         .on_click(move |click, window, cx| {

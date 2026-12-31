@@ -616,17 +616,27 @@ impl Page {
     }
 }
 
-/// What an empty note about `item` says, naming the agent it goes to and any teammate on it.
+/// What an empty note about `item` says. It goes to `agent` alone, who passes on what is meant
+/// for the teammates on it.
 fn hint(item: &WorkItem, agent: &str) -> String {
-    let people = item.teammates();
-    match people.is_empty() {
-        true => t!("Add a note or tell @{name} what to do next…", name = agent),
-        false => t!(
-            "Reply to {people} & @{name}…",
-            people = people.join(", "),
-            name = agent
-        ),
-    }
+    let people = match item.teammates().as_slice() {
+        [] => return t!("Add a note or tell @{name} what to do next…", name = agent),
+        [one] => one.clone(),
+        [one, two] => format!("{one} & {two}"),
+        [one, two, rest @ ..] => {
+            t!(
+                "{one}, {two} & {n} more",
+                one = one,
+                two = two,
+                n = rest.len()
+            )
+        }
+    };
+    t!(
+        "Tell @{name} what to do or pass on to {people}…",
+        name = agent,
+        people = people
+    )
 }
 
 /// The teammates on the Work `is` picks out, for the agent a note about it goes to.

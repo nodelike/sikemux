@@ -8,8 +8,8 @@ use gpui_kit::{
 use sikemux_view::agent_accounts::{CliStatus as AgentStatus, FREE_MODELS};
 
 use super::layout::{
-    dots_anchor, dots_seed, luminance_fit, sized_mark, tile_brand, Room, LABEL_LINE,
-    LEAST_DENSITY_FIT, MARK_BOX, MARK_TO_NAME, TILES_ACROSS,
+    dots_anchor, dots_seed, luminance_fit, sized_mark, Room, LABEL_LINE, LEAST_DENSITY_FIT,
+    MARK_BOX, MARK_TO_NAME, TILES_ACROSS,
 };
 use super::nav::{choose, go, keep_press, keyed_tile, listed_agents, run_step, start_agent};
 use super::running::{self, Going};
@@ -241,7 +241,7 @@ fn agent_tile(
     let going_here = running::going(bench)
         .filter(|(kind, _)| *kind == agent.kind)
         .map(|(_, going)| going);
-    let brand = tile_brand(&agent.kind, cx);
+    let brand = theme::brand(&agent.kind, cx);
     let busy = running::busy(bench);
     let (edge, left) = (room.fit(40., 10.), room.fit(44., 14.));
     let (name_size, word_size) = (room.fit(30., 16.), room.fit(17., 13.));

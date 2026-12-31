@@ -57,12 +57,13 @@ pub(super) struct NewTrigger {
     _typing: Vec<Subscription>,
 }
 
-/// The heading's way in: New trigger.
+/// The heading's way in: New schedule.
 pub(super) fn entry(folder: &str, this: &Entity<Workbench>) -> AnyElement {
     let this = this.clone();
     let folder = folder.to_owned();
-    Button::new("playbook-new-trigger", t!("New trigger"), Variant::Outline)
+    Button::new("playbook-new-trigger", t!("New schedule"), Variant::Outline)
         .icon(Icon::Plus)
+        .over_art()
         .on_click(move |_, window, cx| {
             this.update(cx, |bench, cx| toggle(bench, &folder, window, cx))
         })
@@ -256,7 +257,7 @@ pub(super) fn sheet(
         .pt(SPACE_3H)
         .pb(SPACE_2)
         .child(
-            ui::text(t!("New trigger"), TEXT_SM, FontWeight::SEMIBOLD).text_color(t.text_primary),
+            ui::text(t!("New schedule"), TEXT_SM, FontWeight::SEMIBOLD).text_color(t.text_primary),
         );
     let foot = div()
         .flex()
@@ -291,7 +292,7 @@ pub(super) fn sheet(
         })
         .child({
             let (this, folder) = (this.clone(), folder.to_owned());
-            Button::new("new-trigger-add", t!("Add trigger"), Variant::Primary)
+            Button::new("new-trigger-add", t!("Add schedule"), Variant::Primary)
                 .disabled(!ready)
                 .on_click(move |_, _, cx| this.update(cx, |bench, cx| add(bench, &folder, cx)))
         });
@@ -524,13 +525,13 @@ fn add(bench: &mut Workbench, folder: &str, cx: &mut Context<Workbench>) {
     let folder = folder.to_owned();
     bench.report(
         asked,
-        t!("The trigger was not added"),
+        t!("The schedule was not added"),
         move |bench, _, cx| {
             if let Some(settings) = bench.settings_of(&folder) {
                 settings.new_trigger = None;
             }
             bench.reload_playbook(&folder, cx);
-            bench.notify(toast::success(t!("Trigger added")), cx);
+            bench.notify(toast::success(t!("Schedule added")), cx);
         },
         cx,
     );

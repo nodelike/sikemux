@@ -724,7 +724,12 @@ impl RenderOnce for Composer {
                     .rounded(theme::radius_3());
                 #[cfg(test)]
                 let card = card.debug_selector(|| "composer-card".into());
-                card.children(promise).child(
+                // What opens over the box goes under it, so the box's round corners close it.
+                let card = card
+                    .children(promise)
+                    .children(self.menu)
+                    .children(self.tray.map(|tray| ui::dock_shell(cx).child(tray)));
+                card.child(
                     div()
                         .relative()
                         .w_full()
@@ -775,9 +780,7 @@ impl RenderOnce for Composer {
                         .child(match controls {
                             Some(controls) => controls.into_any_element(),
                             None => bar.into_any_element(),
-                        })
-                        .children(self.menu)
-                        .children(self.tray.map(|tray| ui::dock_shell(cx).child(tray))),
+                        }),
                 )
             })
             .children(context)
@@ -1896,8 +1899,12 @@ pub(crate) fn send(
         true => (ui::icon(Icon::Stop, 18.), job, -FRAC_PI_2),
         false => (ui::icon(Icon::ArrowUp, 15.), 1. - job, FRAC_PI_2),
     };
+    let ready = stopping || drafted;
     let mark = mark
-        .text_color(t.surface_sunken)
+        .text_color(match ready {
+            true => t.surface_sunken,
+            false => t.text_tertiary,
+        })
         .opacity(turned)
         .with_transformation(
             Transformation::rotate(radians(from * (1. - turned)))
@@ -1916,7 +1923,7 @@ pub(crate) fn send(
         } else {
             t!("Send message")
         })
-        .disabled(!stopping && !drafted)
+        .disabled(!ready)
         .ml(px(3.))
         .size(px(30.))
         .flex_none()
@@ -1924,8 +1931,10 @@ pub(crate) fn send(
         .items_center()
         .justify_center()
         .rounded(theme::radius_2())
-        .bg(t.text_primary)
-        .when(!stopping && !drafted, |button| button.opacity(0.28))
+        .bg(match ready {
+            true => t.text_primary,
+            false => t.surface_active,
+        })
         .when_some(about, |button, about| button.tooltip(ui::tooltip(about)))
         .when(by_mouse, |button| button.focusable(false).tab_stop(false))
         .on_click(move |event, window, cx| {

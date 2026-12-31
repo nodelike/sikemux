@@ -51,10 +51,10 @@ pub fn age(at: u64) -> String {
     }
 }
 
-/// How long ago in words: `now`, `5m ago`, `3h ago`.
+/// How long ago in words: `just now`, `5m ago`, `3h ago`.
 pub fn ago(at: u64) -> String {
     match age(at) {
-        now if now == t!("now") => now,
+        now if now == t!("now") => t!("just now").into(),
         age => t!("{age} ago", age = age),
     }
 }

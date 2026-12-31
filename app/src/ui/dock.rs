@@ -425,7 +425,8 @@ impl RenderOnce for DockMenu {
                 .child(text)
         });
         shell(cx)
-            .py(SPACE_1)
+            .pt(SPACE_1)
+            .pb(theme::radius_3() + SPACE_1)
             .children(heading)
             .children(placeholders)
             .children(list)
@@ -433,15 +434,17 @@ impl RenderOnce for DockMenu {
     }
 }
 
-/// The tab docked over the composer's top edge, open at the bottom where it meets it.
+/// The sheet that opens over the composer, as wide as it, so nothing of the chat shows at its
+/// sides. Its foot runs under the composer's round corners.
 pub fn shell(cx: &App) -> Div {
     let t = Tokens::get(cx);
     div()
         .absolute()
-        .left(px(19.))
-        .right(px(19.))
+        .left_0()
+        .right_0()
         .bottom(relative(1.))
-        .mb(px(1.))
+        .mb(-theme::radius_3())
+        .pb(theme::radius_3())
         .flex()
         .flex_col()
         .border_t(crate::theme::border())

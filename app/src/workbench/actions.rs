@@ -118,8 +118,12 @@ commands! {
     /// Stops every agent on every host, or lets them work again.
     ToggleFreeze = "swarm.freeze" acts |bench, _, cx| bench.toggle_freeze(cx);
     FocusPlaybook = "window.playbook" opens |bench, _, _| bench.open_playbook();
-    /// The pages agents showed in the project in front, on the tab rail.
-    FocusPages = "window.pages" opens |bench, _, cx| bench.open_rail_on(sikemux_view::prefs::TabRailPage::Pages, cx);
+    /// The Library of the project in front.
+    FocusPages = "window.pages" opens |bench, _, cx| {
+        if bench.project().is_some() {
+            bench.show_library(cx);
+        }
+    };
     /// The project's Work on the nearest agent's desk.
     FocusTasks = "window.tasks" opens |bench, _, cx| bench.front_tasks(cx);
     /// Moves the keys to the next of the window's areas: the rails and the view in front.

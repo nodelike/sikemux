@@ -285,17 +285,6 @@ pub(super) fn luminance_fit(colour: Hsla) -> f32 {
     (lum(reference) / lum(colour.to_rgb()).max(0.001)).sqrt()
 }
 
-/// An agent's brand colour, or the ink where a white one would vanish on a light theme.
-pub(super) fn tile_brand(kind: &str, cx: &App) -> Hsla {
-    let t = theme::Tokens::get(cx);
-    let brand = theme::brand(kind, cx);
-    if brand.l > 0.95 && t.surface_sunken.l > 0.5 {
-        t.text_primary
-    } else {
-        brand
-    }
-}
-
 pub(super) fn sized_mark(kind: &str, target: f32, cx: &App) -> (Div, f32, f32) {
     let [left, top, right, bottom, area] = mark_ink(kind);
     let (ink_width, ink_height) = (right - left, bottom - top);
@@ -314,7 +303,7 @@ pub(super) fn sized_mark(kind: &str, target: f32, cx: &App) -> (Div, f32, f32) {
                 .absolute()
                 .left(px(-left * size))
                 .top(px(box_height / 2. - (top + bottom) / 2. * size))
-                .child(ui::mark_tinted(kind, size, tile_brand(kind, cx))),
+                .child(ui::mark(kind, size, cx)),
         );
     (slot, box_width, box_height)
 }

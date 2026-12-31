@@ -1517,12 +1517,12 @@ fn org_group(
     let after = remade.map(|at| match vault.writes {
         true => t!(
             "Made again {when}. Add the org's keys again. Shared projects' rules come back as members share theirs again.",
-            when = when(at)
+            when = ago(at)
         ),
         false => t!(
             "An admin made {org}'s vault again {when}. Its keys come back as admins add them. Rules you wrote for shared projects are kept as Only you; share them again with a tap.",
             org = vault.name,
-            when = when(at)
+            when = ago(at)
         ),
     });
     let asks = waiting && full.is_none();
@@ -1649,14 +1649,6 @@ fn org_menu(
 /// How long the notes about a vault made again stay up.
 const WEEK_MS: u64 = 7 * 86_400_000;
 
-/// When something happened, to end a sentence: `just now` or `3d ago`.
-fn when(at: u64) -> String {
-    match now_ms().saturating_sub(at) < 60_000 {
-        true => t!("just now").into(),
-        false => ago(at),
-    }
-}
-
 /// A host that could open the org's vault for this one: whose it is and when it was last online.
 fn opener_row(opener: &ShownOrgOpener, cx: &App) -> AnyElement {
     let t = Tokens::get(cx).clone();
@@ -1669,8 +1661,8 @@ fn opener_row(opener: &ShownOrgOpener, cx: &App) -> AnyElement {
     let seen = match (opener.online, opener.last_online, whose.is_some()) {
         (true, _, true) => t!("online now").to_owned(),
         (true, _, false) => t!("Online now").to_owned(),
-        (false, Some(at), true) => t!("last online {ago}", ago = when(at)),
-        (false, Some(at), false) => t!("Last online {ago}", ago = when(at)),
+        (false, Some(at), true) => t!("last online {ago}", ago = ago(at)),
+        (false, Some(at), false) => t!("Last online {ago}", ago = ago(at)),
         (false, None, true) => t!("not online since it was linked").to_owned(),
         (false, None, false) => t!("Not online since it was linked").to_owned(),
     };
@@ -1759,7 +1751,7 @@ fn remake_said(wake: Option<&(String, Option<u64>)>, hosts: &[String]) -> String
         Some(at) => t!(
             "Do this only if no host that has it is coming back. Pasting this host's code on {host}, last online {ago}, opens the vault here with nothing lost.",
             host = host,
-            ago = when(*at)
+            ago = ago(*at)
         ),
         None => t!(
             "Do this only if no host that has it is coming back. Pasting this host's code on {host} opens the vault here with nothing lost.",

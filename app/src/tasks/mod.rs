@@ -11,6 +11,7 @@ use gpui_kit::{AnyElement, Context, Window};
 use sikemux_calls::call;
 use sikemux_calls::harness::RunSelector;
 use sikemux_calls::tasks::{RunView, Source, TaskView};
+use sikemux_view::runs::RunStatus;
 use sikemux_view::workspace::ProjectInfo;
 
 use crate::workbench::Workbench;
@@ -37,6 +38,19 @@ pub(crate) fn own<'a>(bench: &'a Workbench, folder: &str) -> impl Iterator<Item 
         (bench.feeds.in_front().tasks.as_ref()).filter(|read| read.project.as_os_str() == folder);
     (read.into_iter().flat_map(|read| &read.tasks))
         .filter(|task| !matches!(task.source, Source::Detected | Source::Rerun))
+}
+
+/// The run of `task` still going in the project at `folder`.
+pub(crate) fn run_of<'a>(
+    runs: &'a [RunView],
+    folder: &str,
+    task: &TaskView,
+) -> Option<&'a RunView> {
+    runs.iter().find(|listed| {
+        listed.run.project == folder
+            && listed.run.task_id == task.id
+            && matches!(listed.run.status, RunStatus::Running | RunStatus::Starting)
+    })
 }
 
 /// Whether the project at `folder` starts commands here. One with no folder of its own does only

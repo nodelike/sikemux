@@ -15,19 +15,22 @@ hold 1
 settle 2
 snap desk-commands-tabs-dark
 click "Open on this desk"
+move 860,880 0.2
 settle 1
-snap desk-commands-plus-dark
-move "Commands"
-settle 2
 snap desk-commands-menu-dark
 click "Storefront"
 settle 4
 snap desk-commands-running-dark
+click "Open on this desk"
+move 860,880 0.2
+settle 1
+snap desk-commands-menu-running-dark
+key escape
+settle 1
 prefer themeId aura-day
 settle 3
 snap desk-commands-running-light
 click "Open on this desk"
+move 860,880 0.2
 settle 1
-move "Commands"
-settle 2
-snap desk-commands-menu-light
+snap desk-commands-menu-running-light

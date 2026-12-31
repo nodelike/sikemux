@@ -1,16 +1,14 @@
-//! When Sikemux and its agents may reach the person, how much agents may use, and what they may
-//! send on the person's behalf. One policy for every project on this host.
+//! When Sikemux and its agents may reach the person, and how much agents may use. One policy for
+//! every project on this host.
 
-use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     div, px, AnyElement, App, Context, Entity, IntoElement, ParentElement, Styled, Window,
 };
 use sikemux_calls::call;
-use sikemux_view::attention::{AttentionPolicy, OutboundBudgetRule, OutboundScope, OverflowMode};
+use sikemux_view::attention::AttentionPolicy;
 use sikemux_view::prefs::PreferenceChange;
 
 use crate::core::Target;
-use crate::icons::Icon;
 use crate::playbook::{clickable_pill, quiet_word_pill};
 use crate::settings::index::Page::Notifications;
 use crate::settings::index::{row, section, Entry};
@@ -73,7 +71,7 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
         Notifications,
         "Reaching you",
         "Always ring for",
-        "always rings access actions money over limit immediate",
+        "always rings access actions money immediate",
     ),
     section(
         Notifications,
@@ -91,17 +89,6 @@ pub(in crate::settings) const ENTRIES: &[Entry] = &[
         "What agents may use",
         "Pause at",
         "pause at spend limit dollars budget cost money freeze stop swarm",
-    ),
-    section(
-        Notifications,
-        "What agents may send",
-        "outbound limits email slack discord stable releases digest reject plan limits",
-    ),
-    row(
-        Notifications,
-        "What agents may send",
-        "Limit what agents send",
-        "outbound limits enabled host-wide external sends caps",
     ),
 ];
 
@@ -243,7 +230,6 @@ pub fn render(
         notifications(bench, lit, this, cx),
         reaching_you(&policy, lit, this, cx),
         agent_use(bench, pages.limits.as_ref(), lit, cx),
-        outbound(&policy, lit, this, cx),
     ]
 }
 
@@ -418,7 +404,7 @@ fn reaching_you(
     );
 
     let t = Tokens::get(cx);
-    let chips = [t!("Access"), t!("Actions"), t!("Money"), t!("Over limit")].map(|label| {
+    let chips = [t!("Access"), t!("Actions"), t!("Money")].map(|label| {
         div()
             .h(px(24.))
             .px(px(8.))
@@ -497,239 +483,4 @@ fn set_batch(policy: &mut AttentionPolicy, at: usize, minutes: u16) {
     if let Some(slot) = windows.get_mut(at) {
         *slot = minutes;
     }
-}
-
-struct Channel {
-    id: &'static str,
-    fallback_id: &'static str,
-    scope: OutboundScope,
-    target_pattern: &'static str,
-    icon: Icon,
-    name: &'static str,
-    hint: Option<&'static str>,
-    presets: &'static [(u32, u64)],
-}
-
-const CHANNELS: [Channel; 4] = [
-    Channel {
-        id: "channel:email",
-        fallback_id: "default:recipient",
-        scope: OutboundScope::Recipient,
-        target_pattern: "email:*",
-        icon: Icon::Gmail,
-        name: n!("Email"),
-        hint: Some(n!("To one contact.")),
-        presets: &[(5, 86_400), (2, 86_400), (10, 86_400), (1, 86_400)],
-    },
-    Channel {
-        id: "channel:slack",
-        fallback_id: "default:channel",
-        scope: OutboundScope::Channel,
-        target_pattern: "slack:*",
-        icon: Icon::Slack,
-        name: n!("Slack"),
-        hint: Some(n!("In one channel.")),
-        presets: &[(20, 86_400), (5, 3600), (10, 3600), (50, 86_400)],
-    },
-    Channel {
-        id: "channel:discord",
-        fallback_id: "default:channel",
-        scope: OutboundScope::Channel,
-        target_pattern: "discord:*",
-        icon: Icon::Discord,
-        name: n!("Discord"),
-        hint: Some(n!("In one channel.")),
-        presets: &[(20, 86_400), (5, 3600), (10, 3600), (50, 86_400)],
-    },
-    Channel {
-        id: "default:release",
-        fallback_id: "default:release",
-        scope: OutboundScope::Release,
-        target_pattern: "*",
-        icon: Icon::Shield,
-        name: n!("Stable releases"),
-        hint: None,
-        presets: &[(1, 72 * 3600), (1, 48 * 3600), (1, 24 * 3600)],
-    },
-];
-
-fn rate(max_sends: u32, window_secs: u64) -> String {
-    match window_secs {
-        3600 => t!("{count} an hour", count = max_sends),
-        86_400 => t!("{count} a day", count = max_sends),
-        secs if secs.is_multiple_of(3600) => {
-            t!(
-                "{count} in {hours} h",
-                count = max_sends,
-                hours = secs / 3600
-            )
-        }
-        secs => t!("{count} / {secs} s", count = max_sends, secs = secs),
-    }
-}
-
-fn overflow(mode: OverflowMode) -> &'static str {
-    match mode {
-        OverflowMode::BundleIntoDigest => t!("digest"),
-        OverflowMode::RejectWithBackoff => t!("reject"),
-        OverflowMode::HoldForPersonCall | OverflowMode::Unknown => t!("ask me"),
-    }
-}
-
-/// The channel's own rule, else the rule its kind falls back to, else its first preset.
-fn rule_of(policy: &AttentionPolicy, channel: &Channel) -> OutboundBudgetRule {
-    let rules = &policy.outbound_rules;
-    if let Some(rule) = rules.iter().find(|rule| rule.id == channel.id) {
-        return rule.clone();
-    }
-    if let Some(rule) = rules.iter().find(|rule| rule.id == channel.fallback_id) {
-        return OutboundBudgetRule {
-            id: channel.id.to_owned(),
-            scope: channel.scope,
-            target_pattern: channel.target_pattern.to_owned(),
-            ..rule.clone()
-        };
-    }
-    let (max_sends, window_secs) = channel.presets.first().copied().unwrap_or((1, 86_400));
-    OutboundBudgetRule {
-        id: channel.id.to_owned(),
-        scope: channel.scope,
-        target_pattern: channel.target_pattern.to_owned(),
-        max_sends,
-        window_secs,
-        bundle_window_secs: (channel.scope == OutboundScope::Channel).then_some(30 * 60),
-        release_cooldown_secs: (channel.scope == OutboundScope::Release).then_some(window_secs),
-        overflow: OverflowMode::HoldForPersonCall,
-    }
-}
-
-fn with_rule(policy: &AttentionPolicy, rule: OutboundBudgetRule) -> AttentionPolicy {
-    let mut changed = policy.clone();
-    match changed
-        .outbound_rules
-        .iter_mut()
-        .find(|kept| kept.id == rule.id)
-    {
-        Some(kept) => *kept = rule,
-        None => changed.outbound_rules.push(rule),
-    }
-    changed
-}
-
-/// Whether agents' sends are limited, and how much each channel may take before it asks.
-fn outbound(
-    policy: &AttentionPolicy,
-    lit: &dyn Fn(&str) -> bool,
-    this: &Entity<Workbench>,
-    cx: &App,
-) -> AnyElement {
-    let on = policy.outbound_budget_enabled;
-    let limited = {
-        let (this, policy) = (this.clone(), policy.clone());
-        gpui_kit::component::switch::Switch::new("limits-outbound-on")
-            .checked(on)
-            .on_change(move |on, _, cx| {
-                let mut changed = policy.clone();
-                changed.outbound_budget_enabled = *on;
-                let said = match *on {
-                    true => t!("Send limits on"),
-                    false => t!("Send limits paused"),
-                };
-                save(&this, changed, said.to_owned(), cx);
-            })
-    };
-    let master = rows::row(
-        t!("Limit what agents send"),
-        Some(t!("Applies to every project on this host.")),
-        limited,
-        cx,
-    );
-    let t = Tokens::get(cx);
-    let channels = CHANNELS.iter().enumerate().map(|(at, channel)| {
-        let rule = rule_of(policy, channel);
-        let rate_pill = {
-            let (this, policy, rule) = (this.clone(), policy.clone(), rule.clone());
-            let presets = channel.presets;
-            clickable_pill(
-                gpui_kit::SharedString::from(format!("limits-rate-{at}")),
-                rate(rule.max_sends, rule.window_secs),
-                false,
-                move |_, cx| {
-                    let (max_sends, window_secs) =
-                        next((rule.max_sends, rule.window_secs), presets);
-                    let changed = OutboundBudgetRule {
-                        max_sends,
-                        window_secs,
-                        release_cooldown_secs: match rule.scope {
-                            OutboundScope::Release => Some(window_secs),
-                            _ => rule.release_cooldown_secs,
-                        },
-                        ..rule.clone()
-                    };
-                    let said = t!("Set to {rate}", rate = rate(max_sends, window_secs));
-                    save(&this, with_rule(&policy, changed), said, cx);
-                },
-                cx,
-            )
-        };
-        let over_pill = {
-            let (this, policy, rule) = (this.clone(), policy.clone(), rule.clone());
-            clickable_pill(
-                gpui_kit::SharedString::from(format!("limits-over-{at}")),
-                overflow(rule.overflow),
-                false,
-                move |_, cx| {
-                    let mode = match rule.overflow {
-                        OverflowMode::HoldForPersonCall | OverflowMode::Unknown => {
-                            OverflowMode::BundleIntoDigest
-                        }
-                        OverflowMode::BundleIntoDigest => OverflowMode::RejectWithBackoff,
-                        OverflowMode::RejectWithBackoff => OverflowMode::HoldForPersonCall,
-                    };
-                    let changed = OutboundBudgetRule {
-                        overflow: mode,
-                        ..rule.clone()
-                    };
-                    let said = t!("Then {mode}", mode = overflow(mode));
-                    save(&this, with_rule(&policy, changed), said, cx);
-                },
-                cx,
-            )
-        };
-        let mark = ui::picture(channel.icon, 15., t.text_secondary).into_any_element();
-        rows::row_with(
-            Some(mark),
-            crate::i18n::tr(channel.name),
-            channel.hint.map(|hint| crate::i18n::tr(hint).into()),
-            controls([rate_pill, quiet_word_pill(t!("then"), cx), over_pill]),
-            cx,
-        )
-        .when(!on, |row| row.opacity(0.5))
-    });
-    let defaults = sikemux_view::attention::default_outbound_rules();
-    let reset = (policy.outbound_rules != defaults).then(|| {
-        let (this, policy) = (this.clone(), policy.clone());
-        ui::Button::new("limits-reset", t!("Reset defaults"), ui::Variant::Ghost)
-            .sized(24., 8., 11.5)
-            .on_click(move |_, _, cx| {
-                let mut changed = policy.clone();
-                changed.outbound_rules = sikemux_view::attention::default_outbound_rules();
-                save(
-                    &this,
-                    changed,
-                    t!("Send limits back to defaults").to_owned(),
-                    cx,
-                );
-            })
-            .into_any_element()
-    });
-    rows::section_with(
-        n!("What agents may send"),
-        None,
-        reset,
-        None,
-        lit("What agents may send"),
-        div().child(master).children(channels),
-        cx,
-    )
 }

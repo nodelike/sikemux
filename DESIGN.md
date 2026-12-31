@@ -15,7 +15,7 @@ made for other apps.
 - A chosen row, tab or menu item gets `--surface-chosen` across the whole item;
   hover is `--surface-hover`. Never a coloured stripe down the left edge.
 - Agent and provider marks keep their brand colour everywhere, whatever the
-  agent's state.
+  agent's state. A white one (Grok) turns to the text ink in a light theme.
 - Group labels are spaced capitals with a hairline after them (PROJECTS).
 - The project tree stays a tree: spine, tick, bare icons, and the current page
   in the accent, not filled pills.
@@ -31,7 +31,8 @@ made for other apps.
   button that settles it shows `⌘↩`, and no other key is drawn.
 - An ask reads the same wherever it opens: over a chat, under the bell, on its own page and inside
   its Work, one card with the choices, `Or answer in your own words…` and `Go with this`. It sits
-  on the raised surface with one hairline, never a tint of warn or accent.
+  on the card surface (`surface_card`: white in a light theme, the raised step in a dark one) with
+  one hairline, never a tint of warn or accent.
 - An ask's `Against it:` sits inside the option that is the pick, under its reason, at the
   reason's size and ink with the label a step stronger. It stays there when another option is
   chosen. With no pick on screen it stands on its own outside the options. Clicking a link in it
@@ -95,7 +96,8 @@ made for other apps.
 - The left rail is PROJECTS. An open project's rows are Work, Files, Agents, Changes, Library and
   Playbook: Work wears the count of what needs the person in warn ink and nothing at zero, Files
   shows only with a folder and Changes only with a repository. Files and Agents turn the right rail
-  to that page; the others open on the desk. Hosts live only in the top bar's Devices gauge: a dot
+  to that page; the others open on the desk, and a row's shortcut does what a click on it does.
+  Hosts live only in the top bar's Devices gauge: a dot
   under strain, no count, faded with one healthy device. Its popover is a glance card,
   one-line device rows and Open Devices, never load tables.
 - A phone's drawer lists every project once, in the Mac rail's own order and never grouped by
@@ -192,6 +194,8 @@ made for other apps.
   full-width block fill); an agent's HTML keeps its own selection.
 - The Library's search is a bare line: a hairline under it at rest, the accent
   when focused, no box or fill.
+- A button over the Playbook's art fills with the card surface and wears the strong border, so its
+  edge holds over the picture.
 - A Library card's picture shows the artifact's whole width from its top, in the
   theme worn, and follows the card's rounded corners inside its border.
 - An artifact's bar is its title and version, then Send pins, Share, Snip and `⋯`, led by Back to
@@ -209,10 +213,11 @@ made for other apps.
 - Settings pages are one sheet, not stacked cards: each section is a spaced-capital
   label over a hairline, then hairline rows.
 - Each kind of setting has one home. Settings is you and this host, including
-  Notifications & limits (quiet hours, question batches, what agents may use and send).
+  Notifications & limits (quiet hours, question batches, what agents may use).
   A project's Playbook is one project: Rules & Memory, Decisions, Team & Safety, Schedules and
-  Settings, all in one column width, with the tabs on a line of their own in a narrow pane; a
-  host-wide setting shows there only as one row with Open in Settings. Devices is the only
+  Settings, all in one column width. A narrow pane gives the tabs a line of their own and shorter
+  names (`Rules`, `Team`). Trust sits in Team & Safety alone. A host-wide setting shows in the
+  Playbook only as one row with Open in Settings. Devices is the only
   list of hosts and phones; Account says how many and offers Manage in Devices.
 - Several Sikemux servers draw as one. The rail and pickers never name a server; an org whose
   server can't be reached wears the muted ring and says why on hover, and what is already
@@ -234,8 +239,9 @@ made for other apps.
   All list. It opens in place, each line offering Add to chat and Remove, and is gone when empty.
 - A Work's page keeps the chat's own composer at its foot in every state, a chat open beside
   it or not. Its empty draft names who reads it: `Add a note or tell @Nami what to do next…`, or
-  `Reply to Ankit & @Nami…` once a teammate is on it, never "everyone". An open ask is answered in
-  its own card above, so the composer only ever sends a note. Dropped Work shows none.
+  `Tell @Nami what to do or pass on to Ankit…` once a teammate is on it, never "everyone". An open
+  ask is answered in its own card above, so the composer only ever sends a note. The page fades out
+  over its last 36px above the composer. Dropped Work shows none.
 - Work's STATE column is one plain label. Standing work that is watching or paused stays
   quiet (secondary and tertiary ink, no accent); its Triggers, Playbook and Runs show only
   when they hold something, so finite work wears none of that chrome.
@@ -410,9 +416,11 @@ made for other apps.
   banner above home says so and leads to Voice settings.
 - The composer's box has a neutral edge: `--border` at rest, `--border-strong` while it is
   written or spoken in, never the accent, YOLO included. Its one `+` adds
-  files or a folder; typing `&` lists what was saved for later.
-- What a project can run is a Command, never a task or process: the desk's `+` lists them under
-  Commands, and the Playbook's Settings adds, changes and stops them.
+  files or a folder; typing `&` lists what was saved for later. The sheets `&`, `/` and `@` open
+  are as wide as the box and run behind its top corners, so the chat never shows between them.
+- What a project can run is a Command, never a task or process: the desk's `+` lists them by name
+  under Commands, one that runs with the live dot, whose click shows its terminal. The Playbook's
+  Settings adds, changes and stops them.
 - The line under the composer is words, not chips: one size, one grey, set apart by space, with
   no pill, fill or hairline, each brightening on hover. On the left the host, only when more than
   one is linked, then the project until the first message, then the branch; on the right who
@@ -425,7 +433,8 @@ made for other apps.
   Only scheduled runs: a clock and `4 scheduled`. Both: the live dot and `5 triggers`, with the
   split (`1 watching · 4 scheduled`) in its tooltip and in the popover it opens.
 - The composer's primary control (Send, Stop, Speak) is `--text-primary` with dark ink, never
-  the accent; `--live` marks only a call that is on.
+  the accent; `--live` marks only a call that is on. With nothing to send it rests on
+  `--surface-active` with a tertiary arrow, so it still reads as Send in a light theme.
 - On a phone's sign-in screens, Continue on an address the person types is filled with the
   accent; a provider's own button (Microsoft, Okta) is `--text-primary` with dark ink.
 - Sizes under 11px in the rails and lists are deliberate; don't round them up.
