@@ -51,20 +51,37 @@ type BoxedWork = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum LaneKey {
     /// Terminal control operations on the same PTY session (`Attach`, `ResetModes`,
-    /// `TerminalInput`, `TerminalClear`, `Resize`, `Detach`).
+    /// `TerminalInput`, `TerminalClear`, `Resize`, `Detach`, `Call("typeInTerminal")`).
     Terminal(SessionId),
     /// Draft mutations (`Call("setDraft")`) for the same draft key.
     Draft(String),
     /// Window registration, focus, and screen visibility updates for this connection.
     OnScreen,
     /// Per-agent chat lifecycle and turn mutations (`AcpStart`, `AcpWake`, `AcpPrompt`,
-    /// `AcpEdit`, `AcpSteer`). `AcpCancel` and `AcpStop` intentionally bypass this lane so
-    /// they can interrupt a slow start, wake, or turn immediately.
+    /// `AcpEdit`, `AcpSteer`, and `Call` equivalents `promptChat`, `editMessage`,
+    /// `steerQueued`, `dropQueued`). `AcpCancel` and `AcpStop` intentionally bypass this
+    /// lane so they can interrupt a slow start, wake, or turn immediately.
     Chat(String),
+    /// Per-agent mode, config, account, and metadata mutations (`AcpSetPermissionMode`,
+    /// `AcpSetConfig`, `AcpSwitchAccount`, and `Call` equivalents `updateAgent`,
+    /// `moveChatAccount`, `renameAgent`, `keepHistory`). Kept separate from `Chat` so
+    /// mode/config switches never block behind an active start, wake, or turn while
+    /// preserving strict per-agent FIFO ordering.
+    ChatConfig(String),
     /// Chat subscription lifecycle (`AcpAttach`, `AcpDetach`) for the same chat.
     ChatAttach(String),
     /// Remote notification and device-revocation mutations for this connection.
     Remote,
+    /// Per-session voice dictation/duet audio chunks and stop mutations
+    /// (`voiceDictationAudio`, `voiceDictationStop`, `voiceDuetUpdate`, `voiceDuetStop`).
+    Voice(String),
+    /// Per-document LSP lifecycle mutations (`lsp.open`, `lsp.change`, `lsp.save`,
+    /// `lsp.close`).
+    LspDoc {
+        project: String,
+        language: String,
+        path: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,9 +96,13 @@ impl LaneKey {
     fn teardown(&self) -> LaneTeardown {
         match self {
             Self::Terminal(_) | Self::OnScreen => LaneTeardown::Abort,
-            Self::Chat(_) | Self::ChatAttach(_) | Self::Draft(_) | Self::Remote => {
-                LaneTeardown::FinishActive
-            }
+            Self::Chat(_)
+            | Self::ChatConfig(_)
+            | Self::ChatAttach(_)
+            | Self::Draft(_)
+            | Self::Remote
+            | Self::Voice(_)
+            | Self::LspDoc { .. } => LaneTeardown::FinishActive,
         }
     }
 }
@@ -268,6 +289,56 @@ fn spawn_core(
     });
 }
 
+fn non_empty_str<'a>(params: &'a serde_json::Value, field: &str) -> Option<&'a str> {
+    params
+        .get(field)
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+}
+
+fn is_chat_turn_call(method: &str) -> bool {
+    matches!(method, "promptChat" | "editMessage" | "steerQueued")
+}
+
+/// Maps `Request::Call` methods that mutate ordered per-entity state onto their keyed lane.
+/// Read-only calls, independent creations, and interactive/signing admin RPCs stay unkeyed.
+fn call_lane(method: &str, params: &serde_json::Value) -> Option<LaneKey> {
+    match method {
+        "setDraft" => Some(LaneKey::Draft(
+            params
+                .get("key")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        )),
+        "onScreen" => Some(LaneKey::OnScreen),
+        "typeInTerminal" => params
+            .get("session")
+            .and_then(serde_json::Value::as_u64)
+            .map(LaneKey::Terminal),
+        "promptChat" | "editMessage" | "steerQueued" | "dropQueued" => {
+            non_empty_str(params, "agentId").map(|id| LaneKey::Chat(id.to_owned()))
+        }
+        "updateAgent" | "moveChatAccount" | "renameAgent" | "keepHistory" => {
+            non_empty_str(params, "agentId").map(|id| LaneKey::ChatConfig(id.to_owned()))
+        }
+        "voiceDictationAudio" | "voiceDictationStop" | "voiceDuetUpdate" | "voiceDuetStop" => {
+            non_empty_str(params, "sessionId").map(|id| LaneKey::Voice(id.to_owned()))
+        }
+        "lsp.open" | "lsp.change" | "lsp.save" | "lsp.close" => {
+            let project = non_empty_str(params, "project")?;
+            let language = non_empty_str(params, "language")?;
+            let path = non_empty_str(params, "path")?;
+            Some(LaneKey::LspDoc {
+                project: project.to_owned(),
+                language: language.to_owned(),
+                path: path.to_owned(),
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Returns the agent id for requests serialized on `LaneKey::Chat` so a bypassing
 /// `AcpCancel` or `AcpStop` with a newer arrival sequence supersedes older queued turns.
 fn chat_turn_agent_id(request: &Request) -> Option<&str> {
@@ -277,6 +348,9 @@ fn chat_turn_agent_id(request: &Request) -> Option<&str> {
         | Request::AcpPrompt(ask::AcpPrompt { agent_id, .. })
         | Request::AcpEdit(ask::AcpEdit { agent_id, .. })
         | Request::AcpSteer(ask::AcpSteer { agent_id, .. }) => Some(agent_id),
+        Request::Call(ask::Call { method, params }) if is_chat_turn_call(method) => {
+            non_empty_str(params, "agentId")
+        }
         _ => None,
     }
 }
@@ -1182,16 +1256,22 @@ impl Dispatcher<'_> {
             }
             Request::Call(ask::Call { method, params }) => {
                 let counted = calls::row(&method).counted;
-                let draft_key = (method == "setDraft").then(|| {
-                    params
-                        .get("key")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned()
-                });
-                let is_on_screen = method == "onScreen";
+                let lane = call_lane(&method, &params);
+                let turn_agent = match &lane {
+                    Some(LaneKey::Chat(agent_id)) if is_chat_turn_call(&method) => {
+                        Some(agent_id.clone())
+                    }
+                    _ => None,
+                };
+                let cancel = turn_agent.as_ref().map(|_| self.cancel.clone());
                 let device = client.peer.device_id();
                 let run_call = super::layout::asked_by(device, async move {
+                    if let (Some(cancel), Some(agent_id)) = (cancel, turn_agent) {
+                        if let Some(reason) = cancel.superseded_chat_reason(&agent_id, seq) {
+                            client.respond(request_id, Err(reason.into()));
+                            return;
+                        }
+                    }
                     let started_at = Instant::now();
                     if !matches!(counted, Counted::No) {
                         let activity_core = core.clone();
@@ -1216,10 +1296,8 @@ impl Dispatcher<'_> {
                         log_slow_request(&label, client.id, request_id, received_at, started_at);
                     }
                 });
-                if let Some(key) = draft_key {
-                    self.lanes.enqueue(LaneKey::Draft(key), permit, run_call);
-                } else if is_on_screen {
-                    self.lanes.enqueue(LaneKey::OnScreen, permit, run_call);
+                if let Some(lane) = lane {
+                    self.lanes.enqueue(lane, permit, run_call);
                 } else {
                     spawn_core(permit, run_call);
                 }
@@ -1275,50 +1353,54 @@ impl Dispatcher<'_> {
                 });
             }
             Request::AcpSetPermissionMode(ask::AcpSetPermissionMode { agent_id, mode }) => {
-                spawn_core(permit, async move {
-                    let started_at = Instant::now();
-                    let result =
-                        match super::yolo_policy::enforce_mode_switch(&core, &agent_id, mode) {
-                            sikemux_drivers::policy::YoloDecision::Allowed => {
-                                match chat::start_permission_mode_switch(&core, &agent_id, mode) {
-                                    Ok(chat::PendingPermissionMode::Done(result)) => result,
-                                    Ok(pending @ chat::PendingPermissionMode::Waiting { .. }) => {
-                                        pending.finish().await
+                self.lanes
+                    .enqueue(LaneKey::ChatConfig(agent_id.clone()), permit, async move {
+                        let started_at = Instant::now();
+                        let result =
+                            match super::yolo_policy::enforce_mode_switch(&core, &agent_id, mode) {
+                                sikemux_drivers::policy::YoloDecision::Allowed => {
+                                    match chat::start_permission_mode_switch(&core, &agent_id, mode)
+                                    {
+                                        Ok(chat::PendingPermissionMode::Done(result)) => result,
+                                        Ok(
+                                            pending @ chat::PendingPermissionMode::Waiting {
+                                                ..
+                                            },
+                                        ) => pending.finish().await,
+                                        Err(error) => Err(error),
                                     }
-                                    Err(error) => Err(error),
                                 }
-                            }
-                            sikemux_drivers::policy::YoloDecision::Denied { reason } => {
-                                if super::yolo_policy::needs_on_demand_refresh_for_agent(
-                                    &core, &agent_id,
-                                ) {
-                                    super::yolo_policy::refresh_if_expired_for_agent(
+                                sikemux_drivers::policy::YoloDecision::Denied { reason } => {
+                                    if super::yolo_policy::needs_on_demand_refresh_for_agent(
                                         &core, &agent_id,
-                                    )
-                                    .await;
-                                    match super::yolo_policy::enforce_mode_switch(
-                                        &core, &agent_id, mode,
                                     ) {
-                                        sikemux_drivers::policy::YoloDecision::Allowed => {
-                                            match chat::start_permission_mode_switch(
-                                                &core, &agent_id, mode,
-                                            ) {
-                                                Ok(pending) => pending.finish().await,
-                                                Err(error) => Err(error),
+                                        super::yolo_policy::refresh_if_expired_for_agent(
+                                            &core, &agent_id,
+                                        )
+                                        .await;
+                                        match super::yolo_policy::enforce_mode_switch(
+                                            &core, &agent_id, mode,
+                                        ) {
+                                            sikemux_drivers::policy::YoloDecision::Allowed => {
+                                                match chat::start_permission_mode_switch(
+                                                    &core, &agent_id, mode,
+                                                ) {
+                                                    Ok(pending) => pending.finish().await,
+                                                    Err(error) => Err(error),
+                                                }
                                             }
+                                            sikemux_drivers::policy::YoloDecision::Denied {
+                                                reason,
+                                            } => Err(CoreError::from(reason)),
                                         }
-                                        sikemux_drivers::policy::YoloDecision::Denied {
-                                            reason,
-                                        } => Err(CoreError::from(reason)),
+                                    } else {
+                                        Err(CoreError::from(reason))
                                     }
-                                } else {
-                                    Err(CoreError::from(reason))
                                 }
-                            }
-                        };
-                    client.answer::<ask::AcpSetPermissionMode>(request_id, result);
-                    log_slow_request(kind, client.id, request_id, received_at, started_at);
-                });
+                            };
+                        client.answer::<ask::AcpSetPermissionMode>(request_id, result);
+                        log_slow_request(kind, client.id, request_id, received_at, started_at);
+                    });
             }
             Request::RemoteStatus => {
                 self.tasks.spawn(permit, async move {
@@ -1639,21 +1721,23 @@ impl Dispatcher<'_> {
                 config_id,
                 value,
             }) => {
-                spawn_core(permit, async move {
-                    let started_at = Instant::now();
-                    super::yolo_policy::refresh_if_expired_for_agent(&core, &agent_id).await;
-                    let result = chat::set_config(&core, &agent_id, config_id, value).await;
-                    client.answer::<ask::AcpSetConfig>(request_id, result);
-                    log_slow_request(kind, client.id, request_id, received_at, started_at);
-                });
+                self.lanes
+                    .enqueue(LaneKey::ChatConfig(agent_id.clone()), permit, async move {
+                        let started_at = Instant::now();
+                        super::yolo_policy::refresh_if_expired_for_agent(&core, &agent_id).await;
+                        let result = chat::set_config(&core, &agent_id, config_id, value).await;
+                        client.answer::<ask::AcpSetConfig>(request_id, result);
+                        log_slow_request(kind, client.id, request_id, received_at, started_at);
+                    });
             }
             Request::AcpSwitchAccount(ask::AcpSwitchAccount { agent_id, account }) => {
-                spawn_core(permit, async move {
-                    let started_at = Instant::now();
-                    let result = chat::move_chat(&core, &agent_id, account).await;
-                    client.answer::<ask::AcpSwitchAccount>(request_id, result);
-                    log_slow_request(kind, client.id, request_id, received_at, started_at);
-                });
+                self.lanes
+                    .enqueue(LaneKey::ChatConfig(agent_id.clone()), permit, async move {
+                        let started_at = Instant::now();
+                        let result = chat::move_chat(&core, &agent_id, account).await;
+                        client.answer::<ask::AcpSwitchAccount>(request_id, result);
+                        log_slow_request(kind, client.id, request_id, received_at, started_at);
+                    });
             }
         }
     }
@@ -2659,5 +2743,364 @@ mod tests {
         );
         assert!(dead.is_closed());
         assert!(!feed.has_subscriber(dead.id));
+    }
+
+    #[tokio::test]
+    async fn acp_set_permission_mode_preserves_order_without_blocking_active_chat_turn() {
+        use sikemux_chat::server::chat::{ChatCommand, Origin};
+        use sikemux_wire::protocol::{ChatLaunch, ChatStart, PermissionMode, Response};
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+
+        let core = Core::new(Default::default(), None).expect("core");
+        let make_launch = |agent_id: &str| ChatLaunch {
+            agent_id: agent_id.into(),
+            provider: "antigravity".into(),
+            cwd: PathBuf::from("/tmp"),
+            program: PathBuf::from("antigravity"),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            mcp_servers: Vec::new(),
+            resume_id: None,
+            permission_mode: PermissionMode::WorkspaceWrite,
+            model: None,
+            model_provider: None,
+            effort: None,
+            account: None,
+            fallbacks: Vec::new(),
+        };
+        let mut mode_chat = core
+            .chats()
+            .insert(&core, make_launch("agent-mode"), Origin::default(), None)
+            .expect("insert agent-mode");
+        mode_chat.chat.mark_ready(ChatStart {
+            session_id: "sess-mode".into(),
+            capabilities: serde_json::Value::Null,
+            setup: serde_json::Value::Null,
+        });
+        let mut other_chat = core
+            .chats()
+            .insert(&core, make_launch("agent-other"), Origin::default(), None)
+            .expect("insert agent-other");
+        other_chat.chat.mark_ready(ChatStart {
+            session_id: "sess-other".into(),
+            capabilities: serde_json::Value::Null,
+            setup: serde_json::Value::Null,
+        });
+
+        let (client, mut frames) = ClientConn::inside(&core, Peer::App);
+        let mut lanes = KeyedLanes::new();
+        let release_turn = Arc::new(Notify::new());
+        let (turn_started_tx, turn_started_rx) = oneshot::channel();
+
+        // Hold LaneKey::Chat("agent-mode") occupied to simulate an active start/wake/turn.
+        {
+            let release = release_turn.clone();
+            lanes.enqueue(LaneKey::Chat("agent-mode".into()), None, async move {
+                let _ = turn_started_tx.send(());
+                release.notified().await;
+            });
+        }
+        turn_started_rx.await.expect("chat lane occupied");
+
+        let (mut tx, queues) = TestQueueSenders::new(16);
+        let runner = sikemux_base::runtime::spawn_task({
+            let (core, client) = (core.clone(), client.clone());
+            async move {
+                run_inner(
+                    &core,
+                    &client,
+                    queues,
+                    Arc::new(Semaphore::new(MAX_IN_FLIGHT_REQUESTS)),
+                    lanes,
+                    ConnectionTasks::new(),
+                )
+                .await;
+            }
+        });
+
+        // Submit three back-to-back mode switches for agent-mode plus one for agent-other.
+        tx.send(
+            1,
+            Request::AcpSetPermissionMode(ask::AcpSetPermissionMode {
+                agent_id: "agent-mode".into(),
+                mode: PermissionMode::Bypass,
+            }),
+        )
+        .await;
+        tx.send(
+            2,
+            Request::AcpSetPermissionMode(ask::AcpSetPermissionMode {
+                agent_id: "agent-mode".into(),
+                mode: PermissionMode::WorkspaceWrite,
+            }),
+        )
+        .await;
+        tx.send(
+            3,
+            Request::AcpSetPermissionMode(ask::AcpSetPermissionMode {
+                agent_id: "agent-mode".into(),
+                mode: PermissionMode::Bypass,
+            }),
+        )
+        .await;
+        tx.send(
+            4,
+            Request::AcpSetPermissionMode(ask::AcpSetPermissionMode {
+                agent_id: "agent-other".into(),
+                mode: PermissionMode::Bypass,
+            }),
+        )
+        .await;
+
+        // First command on agent-mode must arrive immediately despite LaneKey::Chat being held.
+        let first_reply = match tokio::time::timeout(Duration::from_secs(2), mode_chat.queue.recv())
+            .await
+            .expect("first permission mode switch must not block on LaneKey::Chat")
+            .expect("command")
+        {
+            ChatCommand::SetPermissionMode { mode, reply } => {
+                assert_eq!(mode, PermissionMode::Bypass);
+                reply
+            }
+            _ => panic!("unexpected command for agent-mode switch 1"),
+        };
+
+        // Meanwhile, agent-other must proceed independently without waiting on agent-mode's lane.
+        let other_reply =
+            match tokio::time::timeout(Duration::from_secs(2), other_chat.queue.recv())
+                .await
+                .expect("other agent config lane must not block behind agent-mode")
+                .expect("other command")
+            {
+                ChatCommand::SetPermissionMode { mode, reply } => {
+                    assert_eq!(mode, PermissionMode::Bypass);
+                    reply
+                }
+                _ => panic!("unexpected command for agent-other"),
+            };
+        other_reply.send(Ok(())).expect("reply agent-other");
+
+        let other_frame = tokio::time::timeout(Duration::from_secs(2), frames.recv())
+            .await
+            .expect("agent-other response")
+            .expect("frame");
+        client.took(other_frame.len());
+        assert!(matches!(
+            decode_reply(&other_frame),
+            Some((4, Ok(Response::Done)))
+        ));
+
+        // While Bypass is still awaiting reply, WorkspaceWrite must stay queued behind it.
+        tokio::task::yield_now().await;
+        assert!(
+            mode_chat.queue.try_recv().is_err(),
+            "second AcpSetPermissionMode must not overtake an in-flight switch for the same agent"
+        );
+
+        let mut received_modes = vec![PermissionMode::Bypass];
+        first_reply.send(Ok(())).expect("reply 1");
+
+        // Second switch (WorkspaceWrite) arrives strictly after Bypass completes.
+        let second_reply =
+            match tokio::time::timeout(Duration::from_secs(2), mode_chat.queue.recv())
+                .await
+                .expect("second permission mode switch")
+                .expect("command 2")
+            {
+                ChatCommand::SetPermissionMode { mode, reply } => {
+                    received_modes.push(mode);
+                    reply
+                }
+                _ => panic!("unexpected command for agent-mode switch 2"),
+            };
+        tokio::task::yield_now().await;
+        assert!(
+            mode_chat.queue.try_recv().is_err(),
+            "third AcpSetPermissionMode must not overtake the second switch"
+        );
+        second_reply.send(Ok(())).expect("reply 2");
+
+        // Third switch (Bypass) arrives strictly last.
+        let third_reply = match tokio::time::timeout(Duration::from_secs(2), mode_chat.queue.recv())
+            .await
+            .expect("third permission mode switch")
+            .expect("command 3")
+        {
+            ChatCommand::SetPermissionMode { mode, reply } => {
+                received_modes.push(mode);
+                reply
+            }
+            _ => panic!("unexpected command for agent-mode switch 3"),
+        };
+        third_reply.send(Ok(())).expect("reply 3");
+
+        assert_eq!(
+            received_modes,
+            vec![
+                PermissionMode::Bypass,
+                PermissionMode::WorkspaceWrite,
+                PermissionMode::Bypass,
+            ]
+        );
+
+        let mut reply_ids = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while reply_ids.len() < 3 {
+                if let Some(frame) = frames.recv().await {
+                    client.took(frame.len());
+                    if let Some((id, outcome)) = decode_reply(&frame) {
+                        assert!(
+                            matches!(outcome, Ok(Response::Done)),
+                            "unexpected outcome for {id}: {outcome:?}"
+                        );
+                        reply_ids.push(id);
+                    }
+                }
+            }
+        })
+        .await
+        .expect("all three mode switches reply while LaneKey::Chat remains held");
+        assert_eq!(reply_ids, vec![1, 2, 3]);
+
+        drop(tx);
+        release_turn.notify_one();
+        let _ = runner.await;
+    }
+
+    #[tokio::test]
+    async fn chat_config_lane_finishes_active_work_on_disconnect() {
+        let mut lanes = KeyedLanes::new();
+        let sem = Arc::new(Semaphore::new(2));
+        let release = Arc::new(Notify::new());
+        let ran_queued = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = oneshot::channel();
+        let (done_tx, done_rx) = oneshot::channel();
+
+        {
+            let release = release.clone();
+            let permit = Arc::clone(&sem).acquire_owned().await.expect("p1");
+            lanes.enqueue(
+                LaneKey::ChatConfig("agent-cfg".into()),
+                Some(permit),
+                async move {
+                    let _ = started_tx.send(());
+                    release.notified().await;
+                    let _ = done_tx.send(());
+                },
+            );
+        }
+        {
+            let ran = ran_queued.clone();
+            let permit = Arc::clone(&sem).acquire_owned().await.expect("p2");
+            lanes.enqueue(
+                LaneKey::ChatConfig("agent-cfg".into()),
+                Some(permit),
+                async move {
+                    ran.store(true, Ordering::Release);
+                },
+            );
+        }
+
+        started_rx.await.expect("active config switch started");
+        drop(lanes);
+        tokio::task::yield_now().await;
+        assert_eq!(
+            sem.available_permits(),
+            0,
+            "active ChatConfig mutation must not be aborted mid-await on disconnect"
+        );
+
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), done_rx)
+            .await
+            .expect("active ChatConfig mutation completes after disconnect")
+            .expect("done");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sem.available_permits() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("permits released");
+        assert!(
+            !ran_queued.load(Ordering::Acquire),
+            "unstarted queued ChatConfig work must not run after disconnect"
+        );
+    }
+
+    #[test]
+    fn call_lane_routes_ordered_per_entity_calls_and_tracks_turn_cancel() {
+        use serde_json::json;
+
+        assert_eq!(
+            call_lane("updateAgent", &json!({ "agentId": "ag-1" })),
+            Some(LaneKey::ChatConfig("ag-1".into()))
+        );
+        assert_eq!(
+            call_lane("moveChatAccount", &json!({ "agentId": "ag-1" })),
+            Some(LaneKey::ChatConfig("ag-1".into()))
+        );
+        assert_eq!(
+            call_lane("renameAgent", &json!({ "agentId": "ag-1" })),
+            Some(LaneKey::ChatConfig("ag-1".into()))
+        );
+        assert_eq!(
+            call_lane("keepHistory", &json!({ "agentId": "ag-1" })),
+            Some(LaneKey::ChatConfig("ag-1".into()))
+        );
+        assert_eq!(
+            call_lane("promptChat", &json!({ "agentId": "ag-1" })),
+            Some(LaneKey::Chat("ag-1".into()))
+        );
+        assert_eq!(
+            call_lane("editMessage", &json!({ "agentId": "ag-1" })),
+            Some(LaneKey::Chat("ag-1".into()))
+        );
+        assert_eq!(
+            call_lane("steerQueued", &json!({ "agentId": "ag-1" })),
+            Some(LaneKey::Chat("ag-1".into()))
+        );
+        assert_eq!(
+            call_lane("dropQueued", &json!({ "agentId": "ag-1" })),
+            Some(LaneKey::Chat("ag-1".into()))
+        );
+        assert_eq!(
+            call_lane("typeInTerminal", &json!({ "session": 42 })),
+            Some(LaneKey::Terminal(42))
+        );
+        assert_eq!(
+            call_lane("voiceDictationAudio", &json!({ "sessionId": "v-1" })),
+            Some(LaneKey::Voice("v-1".into()))
+        );
+        assert_eq!(
+            call_lane("voiceDictationStop", &json!({ "sessionId": "v-1" })),
+            Some(LaneKey::Voice("v-1".into()))
+        );
+        assert_eq!(
+            call_lane(
+                "lsp.change",
+                &json!({ "project": "/repo", "language": "rust", "path": "src/lib.rs" })
+            ),
+            Some(LaneKey::LspDoc {
+                project: "/repo".into(),
+                language: "rust".into(),
+                path: "src/lib.rs".into(),
+            })
+        );
+        assert_eq!(call_lane("workspace", &json!({})), None);
+        assert_eq!(call_lane("updateAgent", &json!({ "agentId": "" })), None);
+
+        let prompt_req = Request::Call(ask::Call {
+            method: "promptChat".into(),
+            params: json!({ "agentId": "ag-1", "text": "hi" }),
+        });
+        assert_eq!(chat_turn_agent_id(&prompt_req), Some("ag-1"));
+
+        let drop_req = Request::Call(ask::Call {
+            method: "dropQueued".into(),
+            params: json!({ "agentId": "ag-1", "ids": [] }),
+        });
+        assert_eq!(chat_turn_agent_id(&drop_req), None);
     }
 }
