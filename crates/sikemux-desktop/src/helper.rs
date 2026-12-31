@@ -209,6 +209,72 @@ impl HelperClient {
         let _ = helper.writer.send(line);
     }
 
+    /// Sends a lease release frame to an already-running helper and awaits completion
+    /// (bounded to 2s) so virtual-display unpark & teardown complete before returning.
+    pub async fn release_lease_and_wait(&self, lease_id: u64) {
+        enum Action {
+            None,
+            Retire(Helper),
+            Wait {
+                id: u64,
+                waiting: Waiting,
+                receiver: oneshot::Receiver<Reply>,
+            },
+        }
+        let action = {
+            let mut slot = self.helper.locked();
+            let Some(helper) = slot.as_mut() else {
+                return;
+            };
+            helper.active_leases.remove(&lease_id);
+            if helper.stale_permissions
+                && helper.active_leases.is_empty()
+                && helper.waiting.locked().senders.is_empty()
+            {
+                slot.take().map_or(Action::None, Action::Retire)
+            } else {
+                let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+                let (sender, receiver) = oneshot::channel();
+                helper.waiting.locked().senders.insert(id, sender);
+                let line = format!(
+                    "{}\n",
+                    json!({ "id": id, "type": "lease_end", "leaseId": lease_id })
+                );
+                if helper.writer.send(line).is_err() {
+                    helper.waiting.locked().senders.remove(&id);
+                    Action::None
+                } else {
+                    Action::Wait {
+                        id,
+                        waiting: Arc::clone(&helper.waiting),
+                        receiver,
+                    }
+                }
+            }
+        };
+        match action {
+            Action::None => {}
+            Action::Retire(old) => {
+                let _ = sikemux_base::runtime::spawn_blocking(move || {
+                    retire(old, "restarting desktop helper to refresh permissions");
+                })
+                .await;
+            }
+            Action::Wait {
+                id,
+                waiting,
+                receiver,
+            } => {
+                if tokio::time::timeout(Duration::from_secs(2), receiver)
+                    .await
+                    .is_err()
+                {
+                    waiting.locked().senders.remove(&id);
+                }
+            }
+        }
+    }
+
     /// Sends a non-blocking lease release frame to an already-running helper.
     /// If the helper already observed missing TCC permissions, retires it instead so the
     /// next turn starts a fresh helper that re-queries macOS TCC without HIServices cache staleness.

@@ -55,7 +55,8 @@ const AX_MESSAGING_TIMEOUT_SECS: f32 = 0.15;
 const AX_WAKE_POLL_SLICE: Duration = Duration::from_millis(50);
 const AX_WAKE_MAX_WAIT: Duration = Duration::from_millis(500);
 const ACTIVATE_WAIT_TIMEOUT: Duration = Duration::from_millis(1500);
-const ACTIVATE_AX_POLL_TIMEOUT: Duration = Duration::from_millis(120);
+const ACTIVATE_AX_POLL_TIMEOUT: Duration = Duration::from_millis(150);
+const TEXT_VERIFY_TIMEOUT: Duration = Duration::from_millis(140);
 const CLIPBOARD_RESTORE_DELAY: Duration = Duration::from_millis(250);
 const MAX_CACHED_GENS_PER_WINDOW: usize = 3;
 const MAX_CACHED_WINDOWS: usize = 16;
@@ -76,6 +77,8 @@ const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
 const K_CG_EVENT_RIGHT_MOUSE_UP: u32 = 4;
 const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
 const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
+const K_CG_EVENT_FLAGS_CHANGED: u32 = 12;
+const K_CG_EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
 const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
 const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
 const K_CG_EVENT_TARGET_WINDOW_ID: u32 = 51;
@@ -134,7 +137,9 @@ extern "C" {
     fn CGMainDisplayID() -> u32;
     fn CGDisplayBounds(display: u32) -> CGRect;
     fn CGGetActiveDisplayList(max_displays: u32, active: *mut u32, count: *mut u32) -> i32;
+    fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
     fn CGEventCreate(source: *mut c_void) -> *mut c_void;
+    fn CGEventSetType(event: *mut c_void, event_type: u32);
     fn CGEventGetLocation(event: *mut c_void) -> CGPoint;
     fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> i32;
     fn CGAssociateMouseAndMouseCursorPosition(connected: u8) -> i32;
@@ -549,7 +554,14 @@ impl Backend {
         );
     }
 
-    pub fn on_all_leases_drained(&self) {
+    pub fn current_lease_epoch(&self) -> u64 {
+        self.lease_epoch.load(Ordering::SeqCst)
+    }
+
+    pub fn on_all_leases_drained(&self, epoch: u64) {
+        if self.lease_epoch.load(Ordering::SeqCst) != epoch {
+            return;
+        }
         self.restore_virtual_display_lease_windows();
         self.observer_registry.clear_all();
     }
@@ -1168,6 +1180,7 @@ impl Backend {
         let started = Instant::now();
         let deadline = started + ACTIVATE_WAIT_TIMEOUT;
         let mut retried_window_menu = false;
+        let mut retried_ax_frontmost = false;
         while Instant::now() < deadline {
             if self.abort.escape_gen() != start_escape_gen {
                 return Err(HelperError::human_takeover());
@@ -1188,6 +1201,14 @@ impl Backend {
                     {
                         retried_window_menu = true;
                         let _ = bring_window_to_current_space_non_disruptive(w);
+                    }
+                }
+            } else if !retried_ax_frontmost && started.elapsed() >= Duration::from_millis(350) {
+                retried_ax_frontmost = true;
+                let _ = set_pid_ax_frontmost(window.pid);
+                if let Some(ref w) = live {
+                    if raise_ax_window(w) {
+                        raised = true;
                     }
                 }
             }
@@ -2228,8 +2249,17 @@ impl Backend {
                     let _ = set_ax_focused(&el);
                     target_el = Some(el);
                 }
-                let (effective, route) = self.deliver_paste_from_clipboard(
-                    window,
+                let mut verify_el = if let Some(el) = target_el.clone() {
+                    Some(el)
+                } else {
+                    wait_for_focused_text_input(window.pid, &self.abort, agent_id, started_tok)?
+                        .filter(|el| !ax_is_secure_element(el))
+                };
+                let mut verify_before = verify_el.as_ref().and_then(ax_read_string_value);
+                let mut verify_is_text = verify_el.as_ref().is_some_and(ax_is_text_input_control);
+
+                let (mut effective, mut route) = self.deliver_paste_from_clipboard(
+                    &window,
                     target_el.as_ref(),
                     requested_delivery,
                     window_parked,
@@ -2243,6 +2273,114 @@ impl Backend {
                     "ax_menu_paste",
                     "transient_paste",
                 )?;
+                if !verify_is_text {
+                    if let Some(focused) = ax_focused_element_for_pid(window.pid)
+                        .filter(|el| !ax_is_secure_element(el))
+                    {
+                        if ax_is_text_input_control(&focused) {
+                            verify_el = Some(focused);
+                            verify_before = None;
+                            verify_is_text = true;
+                        }
+                    }
+                }
+                if let Some(ref el) = verify_el {
+                    let mut outcome = poll_verify_text_write(
+                        el,
+                        text,
+                        req.replace,
+                        verify_before.as_deref(),
+                        verify_is_text,
+                        false,
+                        &self.abort,
+                        agent_id,
+                        started_tok,
+                    )?;
+                    if outcome == TextWriteVerification::NotApplied
+                        && requested_delivery == Delivery::Auto
+                        && effective == Delivery::Background
+                    {
+                        let (fg_eff, fg_route) = self.deliver_paste_from_clipboard(
+                            &window,
+                            target_el.as_ref(),
+                            Delivery::Foreground,
+                            window_parked,
+                            "paste_text",
+                            req.replace,
+                            &held,
+                            agent_id,
+                            started_tok,
+                            &set_effective_delivery,
+                            || write_pasteboard_text(text, true),
+                            "ax_menu_paste",
+                            "transient_paste",
+                        )?;
+                        effective = fg_eff;
+                        route = fg_route;
+                        outcome = poll_verify_text_write(
+                            el,
+                            text,
+                            req.replace,
+                            verify_before.as_deref(),
+                            verify_is_text,
+                            false,
+                            &self.abort,
+                            agent_id,
+                            started_tok,
+                        )?;
+                    }
+                    if outcome == TextWriteVerification::NotApplied
+                        && effective == Delivery::Foreground
+                        && !text.is_empty()
+                    {
+                        let snapshot = snapshot_pasteboard();
+                        let change_count = write_pasteboard_text(text, true)?;
+                        let _restore_guard =
+                            ClipboardRestoreGuard::new(self, snapshot, change_count);
+                        if req.replace {
+                            if !try_ax_menu_item(window.pid, &["Edit", "Select All"]) {
+                                send_key_combo(
+                                    &window,
+                                    Delivery::Foreground,
+                                    "a",
+                                    &["meta".into()],
+                                    &held,
+                                )?;
+                            }
+                            std::thread::sleep(Duration::from_millis(15));
+                        }
+                        if try_ax_menu_item(window.pid, &["Edit", "Paste"]) {
+                            route = "ax_menu_paste";
+                        } else {
+                            send_key_combo(
+                                &window,
+                                Delivery::Foreground,
+                                "v",
+                                &["meta".into()],
+                                &held,
+                            )?;
+                            route = "transient_paste";
+                        }
+                        outcome = poll_verify_text_write(
+                            el,
+                            text,
+                            req.replace,
+                            verify_before.as_deref(),
+                            verify_is_text,
+                            false,
+                            &self.abort,
+                            agent_id,
+                            started_tok,
+                        )?;
+                    }
+                    if outcome == TextWriteVerification::NotApplied {
+                        return Err(text_input_not_applied_error(
+                            &window.app,
+                            "paste_text",
+                            requested_delivery,
+                        ));
+                    }
+                }
                 Ok(json!({
                     "ok": true,
                     "delivery": effective,
@@ -2271,7 +2409,7 @@ impl Backend {
                     target_el = Some(el);
                 }
                 let (effective, route) = self.deliver_paste_from_clipboard(
-                    window,
+                    &window,
                     target_el.as_ref(),
                     requested_delivery,
                     window_parked,
@@ -2304,6 +2442,7 @@ impl Backend {
                     .ok_or_else(|| HelperError::invalid("type/fill requires text"))?;
                 let replace_existing = req.replace || req.kind == "fill";
                 let mut target_el: Option<CFType> = None;
+                let mut is_sensitive = req.vault_fill;
 
                 if req.node_id.is_some() || req.node_path.is_some() {
                     let el = self.resolve_target_element(&window, req)?;
@@ -2311,8 +2450,10 @@ impl Backend {
                     if !req.vault_fill && verified.is_secure {
                         return Err(HelperError::secure_input());
                     }
+                    if verified.is_secure {
+                        is_sensitive = true;
+                    }
                     if replace_existing {
-                        let is_sensitive = verified.is_secure || req.vault_fill;
                         let before = (!is_sensitive).then(|| ax_read_string_value(&el)).flatten();
                         let cf_val = CFString::new(text);
                         // SAFETY: attempting direct AXValue write before synthetic typing.
@@ -2364,9 +2505,20 @@ impl Backend {
                     target_el = Some(el);
                 }
 
+                let verify_el = if is_sensitive {
+                    None
+                } else if let Some(el) = target_el.clone() {
+                    Some(el)
+                } else {
+                    wait_for_focused_text_input(window.pid, &self.abort, agent_id, started_tok)?
+                        .filter(|el| !ax_is_secure_element(el))
+                };
+                let verify_before = verify_el.as_ref().and_then(ax_read_string_value);
+                let verify_is_text = verify_el.as_ref().is_some_and(ax_is_text_input_control);
+
                 if should_use_transient_paste(text, req.vault_fill) {
-                    let (effective, route) = self.deliver_paste_from_clipboard(
-                        window,
+                    let (mut effective, mut route) = self.deliver_paste_from_clipboard(
+                        &window,
                         target_el.as_ref(),
                         requested_delivery,
                         window_parked,
@@ -2380,6 +2532,59 @@ impl Backend {
                         "ax_menu_paste",
                         "transient_paste",
                     )?;
+                    if let Some(ref el) = verify_el {
+                        let mut outcome = poll_verify_text_write(
+                            el,
+                            text,
+                            replace_existing,
+                            verify_before.as_deref(),
+                            verify_is_text,
+                            is_sensitive,
+                            &self.abort,
+                            agent_id,
+                            started_tok,
+                        )?;
+                        if outcome == TextWriteVerification::NotApplied
+                            && requested_delivery == Delivery::Auto
+                            && effective == Delivery::Background
+                        {
+                            let (fg_eff, fg_route) = self.deliver_paste_from_clipboard(
+                                &window,
+                                target_el.as_ref(),
+                                Delivery::Foreground,
+                                window_parked,
+                                &req.kind,
+                                replace_existing,
+                                &held,
+                                agent_id,
+                                started_tok,
+                                &set_effective_delivery,
+                                || write_pasteboard_text(text, true),
+                                "ax_menu_paste",
+                                "transient_paste",
+                            )?;
+                            effective = fg_eff;
+                            route = fg_route;
+                            outcome = poll_verify_text_write(
+                                el,
+                                text,
+                                replace_existing,
+                                verify_before.as_deref(),
+                                verify_is_text,
+                                is_sensitive,
+                                &self.abort,
+                                agent_id,
+                                started_tok,
+                            )?;
+                        }
+                        if outcome == TextWriteVerification::NotApplied {
+                            return Err(text_input_not_applied_error(
+                                &window.app,
+                                &req.kind,
+                                requested_delivery,
+                            ));
+                        }
+                    }
                     return Ok(json!({
                         "ok": true,
                         "delivery": effective,
@@ -2388,7 +2593,7 @@ impl Backend {
                 }
 
                 let probe = MacPreflightProbe { backend: self };
-                let mut effective = resolve_auto_delivery(
+                let mut effective = resolve_keyboard_auto_delivery(
                     requested_delivery,
                     frontmost_application_pid() == Some(window.pid),
                     window_parked,
@@ -2427,7 +2632,7 @@ impl Backend {
                 if !report.ok {
                     return Err(HelperError::preflight(&report));
                 }
-                let dispatch_delivery = match effective {
+                let mut dispatch_delivery = match effective {
                     Delivery::Auto => Delivery::Foreground,
                     other => other,
                 };
@@ -2457,10 +2662,119 @@ impl Backend {
                     agent_id,
                     started_tok,
                 )?;
+                let mut route = if dispatch_delivery == Delivery::Background {
+                    "cgevent_pid_unicode"
+                } else {
+                    "cgevent_hid_unicode"
+                };
+
+                if let Some(ref el) = verify_el {
+                    let mut outcome = poll_verify_text_write(
+                        el,
+                        text,
+                        replace_existing,
+                        verify_before.as_deref(),
+                        verify_is_text,
+                        is_sensitive,
+                        &self.abort,
+                        agent_id,
+                        started_tok,
+                    )?;
+                    if outcome == TextWriteVerification::NotApplied
+                        && requested_delivery == Delivery::Auto
+                        && dispatch_delivery == Delivery::Background
+                    {
+                        dispatch_delivery = Delivery::Foreground;
+                        set_effective_delivery(dispatch_delivery);
+                        window = self.activate_and_wait(&window)?;
+                        self.ensure_target_element_focused(
+                            &window,
+                            target_el.as_ref(),
+                            dispatch_delivery,
+                            &held,
+                            agent_id,
+                            started_tok,
+                        )?;
+                        if replace_existing {
+                            send_key_combo(
+                                &window,
+                                dispatch_delivery,
+                                "a",
+                                &["meta".into()],
+                                &held,
+                            )?;
+                            std::thread::sleep(Duration::from_millis(15));
+                            send_key_combo(&window, dispatch_delivery, "backspace", &[], &held)?;
+                            std::thread::sleep(Duration::from_millis(15));
+                        }
+                        send_unicode_text(
+                            &window,
+                            dispatch_delivery,
+                            text,
+                            req.vault_fill,
+                            &self.abort,
+                            agent_id,
+                            started_tok,
+                        )?;
+                        route = "cgevent_hid_unicode";
+                        outcome = poll_verify_text_write(
+                            el,
+                            text,
+                            replace_existing,
+                            verify_before.as_deref(),
+                            verify_is_text,
+                            is_sensitive,
+                            &self.abort,
+                            agent_id,
+                            started_tok,
+                        )?;
+                    }
+                    if outcome == TextWriteVerification::NotApplied
+                        && !is_sensitive
+                        && dispatch_delivery == Delivery::Foreground
+                        && !text.is_empty()
+                    {
+                        let (fg_eff, fg_route) = self.deliver_paste_from_clipboard(
+                            &window,
+                            target_el.as_ref(),
+                            Delivery::Foreground,
+                            window_parked,
+                            &req.kind,
+                            replace_existing,
+                            &held,
+                            agent_id,
+                            started_tok,
+                            &set_effective_delivery,
+                            || write_pasteboard_text(text, true),
+                            "ax_menu_paste",
+                            "transient_paste",
+                        )?;
+                        dispatch_delivery = fg_eff;
+                        route = fg_route;
+                        outcome = poll_verify_text_write(
+                            el,
+                            text,
+                            replace_existing,
+                            verify_before.as_deref(),
+                            verify_is_text,
+                            is_sensitive,
+                            &self.abort,
+                            agent_id,
+                            started_tok,
+                        )?;
+                    }
+                    if outcome == TextWriteVerification::NotApplied {
+                        return Err(text_input_not_applied_error(
+                            &window.app,
+                            &req.kind,
+                            requested_delivery,
+                        ));
+                    }
+                }
                 Ok(json!({
                     "ok": true,
                     "delivery": dispatch_delivery,
-                    "route": if dispatch_delivery == Delivery::Background { "cgevent_pid_unicode" } else { "cgevent_hid_unicode" },
+                    "route": route,
                 }))
             }
             "key" => {
@@ -2473,7 +2787,7 @@ impl Backend {
                     .as_deref()
                     .ok_or_else(|| HelperError::invalid("key action requires key"))?;
                 let probe = MacPreflightProbe { backend: self };
-                let mut effective = resolve_auto_delivery(
+                let mut effective = resolve_keyboard_auto_delivery(
                     requested_delivery,
                     frontmost_application_pid() == Some(window.pid),
                     window_parked,
@@ -2595,7 +2909,7 @@ impl Backend {
         }))
     }
 
-    pub fn isolated(&self, req: &IsolatedRequest) -> HelperResult<Value> {
+    pub fn isolated(&self, req: &IsolatedRequest, lease_active: bool) -> HelperResult<Value> {
         if is_session_locked() {
             return Err(HelperError::session_locked());
         }
@@ -2612,10 +2926,11 @@ impl Backend {
                 .ok_or_else(|| {
                     HelperError::not_found(format!("window {wid} not found for virtual display"))
                 })?;
+            let lease_scoped = lease_active && !req.persist;
             return self.park_window_with_offspace_recovery(
                 req.session_id.as_deref(),
                 &win,
-                false,
+                lease_scoped,
                 agent_id,
                 started_tok,
             );
@@ -2664,8 +2979,18 @@ impl Backend {
         if focused_now == Some(true) || (set_ok && focused_now.is_none()) {
             return Ok(());
         }
-        if perform_ax_action(el, "AXPress") && ax_is_focused(el) == Some(true) {
-            return Ok(());
+        if perform_ax_action(el, "AXPress") {
+            let focus_deadline = Instant::now() + Duration::from_millis(100);
+            loop {
+                if ax_is_focused(el) == Some(true) {
+                    return Ok(());
+                }
+                if Instant::now() >= focus_deadline {
+                    break;
+                }
+                self.abort.check(agent_id, started_tok)?;
+                std::thread::sleep(Duration::from_millis(15));
+            }
         }
         if let Some(bounds) = ax_element_bounds(el) {
             let (cx, cy) = clamp_to_displays(bounds.center().0, bounds.center().1);
@@ -2718,7 +3043,7 @@ impl Backend {
     #[allow(clippy::too_many_arguments)]
     fn deliver_paste_from_clipboard(
         &self,
-        mut window: WindowInfo,
+        window: &WindowInfo,
         target_el: Option<&CFType>,
         requested_delivery: Delivery,
         window_parked: bool,
@@ -2732,8 +3057,9 @@ impl Backend {
         menu_route: &'static str,
         key_route: &'static str,
     ) -> HelperResult<(Delivery, &'static str)> {
+        let mut window = window.clone();
         let probe = MacPreflightProbe { backend: self };
-        let mut effective = resolve_auto_delivery(
+        let mut effective = resolve_keyboard_auto_delivery(
             requested_delivery,
             frontmost_application_pid() == Some(window.pid),
             window_parked,
@@ -3216,6 +3542,32 @@ fn resolve_auto_delivery(
             if window_parked {
                 Delivery::Background
             } else if is_frontmost || needs_foreground_unparked {
+                Delivery::Foreground
+            } else {
+                Delivery::Auto
+            }
+        }
+    }
+}
+
+/// Keyboard and paste actions on Mac Catalyst / Electron windows require foreground activation
+/// even when parked on a virtual display, because inactive Catalyst/Electron windows drop
+/// background PID key events and disable `Edit > Paste`.
+fn resolve_keyboard_auto_delivery(
+    requested: Delivery,
+    is_frontmost: bool,
+    window_parked: bool,
+    is_electron_or_catalyst: bool,
+) -> Delivery {
+    match requested {
+        Delivery::Foreground => Delivery::Foreground,
+        Delivery::Background => Delivery::Background,
+        Delivery::Auto => {
+            if is_electron_or_catalyst {
+                Delivery::Foreground
+            } else if window_parked {
+                Delivery::Background
+            } else if is_frontmost {
                 Delivery::Foreground
             } else {
                 Delivery::Auto
@@ -4044,11 +4396,11 @@ fn nsdata_to_vec(data: &NSData) -> Vec<u8> {
         if len == 0 {
             return Vec::new();
         }
-        let ptr: *const u8 = msg_send![data, bytes];
+        let ptr: *const c_void = msg_send![data, bytes];
         if ptr.is_null() {
             return Vec::new();
         }
-        std::slice::from_raw_parts(ptr, len).to_vec()
+        std::slice::from_raw_parts(ptr.cast::<u8>(), len).to_vec()
     }
 }
 
@@ -6064,6 +6416,179 @@ fn ax_read_placeholder_value(el: &CFType) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+fn ax_is_secure_element(el: &CFType) -> bool {
+    let role = ax_copy_attr(el, "AXRole")
+        .and_then(|v| v.downcast::<CFString>())
+        .map(|s| s.to_string());
+    let subrole = ax_copy_attr(el, "AXSubrole")
+        .and_then(|v| v.downcast::<CFString>())
+        .map(|s| s.to_string());
+    role.as_deref() == Some("AXSecureTextField") || subrole.as_deref() == Some("AXSecureTextField")
+}
+
+fn ax_is_text_input_control(el: &CFType) -> bool {
+    let role = ax_copy_attr(el, "AXRole")
+        .and_then(|v| v.downcast::<CFString>())
+        .map(|s| s.to_string());
+    let subrole = ax_copy_attr(el, "AXSubrole")
+        .and_then(|v| v.downcast::<CFString>())
+        .map(|s| s.to_string());
+    matches!(
+        role.as_deref(),
+        Some("AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField")
+    ) || matches!(subrole.as_deref(), Some("AXSearchField" | "AXTextField"))
+}
+
+fn ax_focused_element_for_pid(pid: u32) -> Option<CFType> {
+    let pid_i32 = i32::try_from(pid).ok().filter(|&p| p > 0)?;
+    // SAFETY: AXUIElementCreateApplication returns a retained handle or null.
+    let app_raw = unsafe { AXUIElementCreateApplication(pid_i32) };
+    if app_raw.is_null() {
+        return None;
+    }
+    // SAFETY: wrapping retained application element.
+    let app_el = unsafe { CFType::wrap_under_create_rule(app_raw) };
+    // SAFETY: setting per-call AX messaging timeout.
+    unsafe { AXUIElementSetMessagingTimeout(app_el.as_CFTypeRef(), AX_MESSAGING_TIMEOUT_SECS) };
+    ax_copy_attr(&app_el, "AXFocusedUIElement")
+}
+
+/// Polls briefly for an asynchronous focus transition (e.g. Mac Catalyst `UISearchBar` activating
+/// after `AXPress`) so back-to-back `click(field)` + `pasteText(...)` does not fire before the
+/// field becomes first responder. Returns immediately when a text or secure field is focused.
+fn wait_for_focused_text_input(
+    pid: u32,
+    abort: &AbortSignal,
+    agent_id: Option<&str>,
+    started_tok: AbortToken,
+) -> HelperResult<Option<CFType>> {
+    let deadline = Instant::now() + Duration::from_millis(100);
+    loop {
+        abort.check(agent_id, started_tok)?;
+        let focused = ax_focused_element_for_pid(pid);
+        if focused
+            .as_ref()
+            .is_some_and(|el| ax_is_secure_element(el) || ax_is_text_input_control(el))
+            || Instant::now() >= deadline
+        {
+            return Ok(focused);
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextWriteVerification {
+    Applied,
+    NotApplied,
+    Unverifiable,
+}
+
+fn verify_interactive_text_write(
+    expected: &str,
+    replace_existing: bool,
+    before: Option<&str>,
+    after: Option<&str>,
+    placeholder: Option<&str>,
+    is_text_control: bool,
+    is_sensitive: bool,
+) -> TextWriteVerification {
+    if is_sensitive {
+        return TextWriteVerification::Applied;
+    }
+    if expected.is_empty() {
+        if !replace_existing {
+            return TextWriteVerification::Applied;
+        }
+        return if ax_value_write_applied("", before, after, placeholder, false) {
+            TextWriteVerification::Applied
+        } else {
+            TextWriteVerification::NotApplied
+        };
+    }
+    let after_matches_placeholder = after.is_some_and(|rb| {
+        placeholder.is_some_and(|ph| {
+            !ph.is_empty()
+                && (rb == ph || {
+                    let clean_ph = strip_bidi_controls(ph);
+                    !clean_ph.is_empty() && strip_bidi_controls(rb) == clean_ph
+                })
+        })
+    });
+    let effective_after = if after_matches_placeholder {
+        None
+    } else {
+        after
+    };
+    if ax_value_write_applied(expected, before, effective_after, placeholder, false) {
+        if !replace_existing && before == effective_after {
+            return TextWriteVerification::NotApplied;
+        }
+        return TextWriteVerification::Applied;
+    }
+    // If the field exposes a string value (or is a known text input control), seeing zero
+    // change or an empty/None value means the text did not land.
+    if before.is_some() || effective_after.is_some() || is_text_control {
+        return TextWriteVerification::NotApplied;
+    }
+    TextWriteVerification::Unverifiable
+}
+
+#[allow(clippy::too_many_arguments)]
+fn poll_verify_text_write(
+    el: &CFType,
+    expected: &str,
+    replace_existing: bool,
+    before: Option<&str>,
+    is_text_control: bool,
+    is_sensitive: bool,
+    abort: &AbortSignal,
+    agent_id: Option<&str>,
+    started_tok: AbortToken,
+) -> HelperResult<TextWriteVerification> {
+    if is_sensitive {
+        return Ok(TextWriteVerification::Applied);
+    }
+    let placeholder = ax_read_placeholder_value(el);
+    let deadline = Instant::now() + TEXT_VERIFY_TIMEOUT;
+    loop {
+        abort.check(agent_id, started_tok)?;
+        let after = ax_read_string_value(el);
+        let outcome = verify_interactive_text_write(
+            expected,
+            replace_existing,
+            before,
+            after.as_deref(),
+            placeholder.as_deref(),
+            is_text_control,
+            false,
+        );
+        if outcome != TextWriteVerification::NotApplied || Instant::now() >= deadline {
+            return Ok(outcome);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn text_input_not_applied_error(
+    app: &str,
+    action_kind: &str,
+    requested_delivery: Delivery,
+) -> HelperError {
+    if requested_delivery == Delivery::Background {
+        HelperError::background_unavailable(format!(
+            "Background {action_kind} to '{app}' did not apply any text (inactive Mac Catalyst/Electron windows drop background input); retry with delivery: \"auto\" or \"foreground\"."
+        ))
+    } else {
+        HelperError::new(
+            "input_not_applied",
+            format!(
+                "{action_kind} to '{app}' completed without changing the target field value; ensure the field is editable and focused."
+            ),
+        )
+    }
+}
+
 fn check_focus_click_preflight(report: &PreflightReport) -> HelperResult<bool> {
     if report.ok {
         Ok(true)
@@ -6499,18 +7024,19 @@ where
     FOpen: FnMut() -> bool,
     FWait: FnMut(&mut dyn FnMut() -> bool) -> bool,
 {
+    // Try fast AXFrontmost first (~15ms on worker threads) before NSRunningApplication.activate,
+    // which stalls >1s on headless worker threads without a main-thread NSRunLoop and is often
+    // ignored under macOS 14+ cooperative activation.
     let mut out = ActivateSequenceOutcome {
-        ns_activate_ok: try_ns_activate(),
+        ax_frontmost_ok: try_ax_frontmost(),
         ..Default::default()
     };
-    if is_ready() {
+    if wait_for_ready(&mut is_ready) {
         out.became_ready = true;
         return out;
     }
-    // macOS 14+ cooperative activation frequently ignores NSRunningApplication.activateWithOptions
-    // from background helpers even when it returns YES; escalate via AXFrontmost first.
-    out.ax_frontmost_ok = try_ax_frontmost();
-    if wait_for_ready(&mut is_ready) {
+    out.ns_activate_ok = try_ns_activate();
+    if is_ready() {
         out.became_ready = true;
         return out;
     }
@@ -6705,6 +7231,7 @@ fn activate_pid_with_mode(
     }
 
     let target_wid = window.and_then(|w| u32::try_from(w.window_id).ok());
+    let _ = unhide_pid_without_activate(pid);
     let out = run_activate_sequence(
         mode,
         || ns_unhide_and_activate_pid(pid),
@@ -6725,7 +7252,7 @@ fn activate_pid_with_mode(
                 if check_ready() {
                     return true;
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(15));
             }
             check_ready()
         },
@@ -7026,6 +7553,46 @@ fn send_scroll(
     Ok(())
 }
 
+struct PrivateEventSource(*mut c_void);
+
+impl PrivateEventSource {
+    fn new() -> Self {
+        // SAFETY: CGEventSourceCreate returns a retained CGEventSourceRef or null.
+        Self(unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE) })
+    }
+
+    fn as_ptr(&self) -> *mut c_void {
+        self.0
+    }
+}
+
+impl Drop for PrivateEventSource {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: releasing retained CGEventSourceRef created by CGEventSourceCreate.
+            unsafe { CFRelease(self.0.cast()) };
+        }
+    }
+}
+
+/// Resets global HID modifier flags after posting a modified key chord (e.g. Cmd+A / Cmd+V)
+/// so macOS does not leave Command/Shift/Ctrl/Alt stuck down for subsequent key events.
+fn clear_hid_modifier_flags(src: &PrivateEventSource) {
+    // SAFETY: creating a clean synthetic flagsChanged event with zero modifiers.
+    let ev = unsafe { CGEventCreate(src.as_ptr()) };
+    if ev.is_null() {
+        return;
+    }
+    // SAFETY: configuring and posting retained CGEventRef, then releasing it.
+    unsafe {
+        CGEventSetType(ev, K_CG_EVENT_FLAGS_CHANGED);
+        CGEventSetFlags(ev, 0);
+        CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, SYNTHETIC_TAG);
+        CGEventPost(K_CG_HID_EVENT_TAP, ev);
+        CFRelease(ev);
+    }
+}
+
 fn send_unicode_text(
     window: &WindowInfo,
     delivery: Delivery,
@@ -7035,6 +7602,7 @@ fn send_unicode_text(
     agent_id: Option<&str>,
     started_tok: AbortToken,
 ) -> HelperResult<()> {
+    let src = PrivateEventSource::new();
     for ch in text.chars() {
         abort.check(agent_id, started_tok)?;
         // SAFETY: re-checking Secure Input mid-stream in case focus entered a password prompt.
@@ -7042,29 +7610,43 @@ fn send_unicode_text(
             return Err(HelperError::secure_input());
         }
         if ch == '\n' || ch == '\r' {
-            // SAFETY: creating synthetic Return key down event.
-            let down = unsafe { CGEventCreateKeyboardEvent(std::ptr::null_mut(), 36, true) };
+            // SAFETY: creating synthetic Return key down event with clean modifier flags.
+            let down = unsafe { CGEventCreateKeyboardEvent(src.as_ptr(), 36, true) };
+            if !down.is_null() {
+                // SAFETY: clearing modifier flags on valid CGEvent.
+                unsafe { CGEventSetFlags(down, 0) };
+            }
             stamp_and_post(down, window, delivery, None);
-            // SAFETY: creating synthetic Return key up event.
-            let up = unsafe { CGEventCreateKeyboardEvent(std::ptr::null_mut(), 36, false) };
+            // SAFETY: creating synthetic Return key up event with clean modifier flags.
+            let up = unsafe { CGEventCreateKeyboardEvent(src.as_ptr(), 36, false) };
+            if !up.is_null() {
+                // SAFETY: clearing modifier flags on valid CGEvent.
+                unsafe { CGEventSetFlags(up, 0) };
+            }
             stamp_and_post(up, window, delivery, None);
             continue;
         }
         let mut buf = [0u16; 2];
         let encoded = ch.encode_utf16(&mut buf);
         // SAFETY: creating synthetic keyboard down event and attaching UTF-16 code units.
-        let down = unsafe { CGEventCreateKeyboardEvent(std::ptr::null_mut(), 0, true) };
+        let down = unsafe { CGEventCreateKeyboardEvent(src.as_ptr(), 0, true) };
         if !down.is_null() {
-            // SAFETY: encoded slice is valid for its exact length.
-            unsafe { CGEventKeyboardSetUnicodeString(down, encoded.len(), encoded.as_ptr()) };
+            // SAFETY: clearing modifier flags and attaching valid UTF-16 slice.
+            unsafe {
+                CGEventSetFlags(down, 0);
+                CGEventKeyboardSetUnicodeString(down, encoded.len(), encoded.as_ptr());
+            }
         }
         stamp_and_post(down, window, delivery, None);
 
-        // SAFETY: creating matching keyboard up event.
-        let up = unsafe { CGEventCreateKeyboardEvent(std::ptr::null_mut(), 0, false) };
+        // SAFETY: creating matching keyboard up event with clean modifier flags.
+        let up = unsafe { CGEventCreateKeyboardEvent(src.as_ptr(), 0, false) };
         if !up.is_null() {
-            // SAFETY: encoded slice is valid for its exact length.
-            unsafe { CGEventKeyboardSetUnicodeString(up, encoded.len(), encoded.as_ptr()) };
+            // SAFETY: clearing modifier flags and attaching valid UTF-16 slice.
+            unsafe {
+                CGEventSetFlags(up, 0);
+                CGEventKeyboardSetUnicodeString(up, encoded.len(), encoded.as_ptr());
+            }
         }
         stamp_and_post(up, window, delivery, None);
         std::thread::sleep(Duration::from_millis(4));
@@ -7091,27 +7673,31 @@ fn send_key_combo(
             _ => {}
         }
     }
+    let src = PrivateEventSource::new();
     let held_key = HeldInput::Key {
         code: u32::from(keycode),
     };
-    // SAFETY: creating key down event with modifier flags.
-    let down = unsafe { CGEventCreateKeyboardEvent(std::ptr::null_mut(), keycode, true) };
-    if !down.is_null() && flags != 0 {
-        // SAFETY: setting modifier flags on valid CGEvent.
+    // SAFETY: creating key down event with explicit modifier flags.
+    let down = unsafe { CGEventCreateKeyboardEvent(src.as_ptr(), keycode, true) };
+    if !down.is_null() {
+        // SAFETY: explicitly setting modifier flags (including 0) on valid CGEvent.
         unsafe { CGEventSetFlags(down, flags) };
     }
     held.push(held_key);
     stamp_and_post(down, window, delivery, None);
     std::thread::sleep(Duration::from_millis(16));
 
-    // SAFETY: creating matching key up event.
-    let up = unsafe { CGEventCreateKeyboardEvent(std::ptr::null_mut(), keycode, false) };
-    if !up.is_null() && flags != 0 {
-        // SAFETY: setting modifier flags on valid CGEvent.
+    // SAFETY: creating matching key up event with explicit modifier flags.
+    let up = unsafe { CGEventCreateKeyboardEvent(src.as_ptr(), keycode, false) };
+    if !up.is_null() {
+        // SAFETY: explicitly setting modifier flags (including 0) on valid CGEvent.
         unsafe { CGEventSetFlags(up, flags) };
     }
     stamp_and_post(up, window, delivery, None);
     held.remove_last(held_key);
+    if delivery == Delivery::Foreground && flags != 0 {
+        clear_hid_modifier_flags(&src);
+    }
     Ok(())
 }
 
@@ -7153,9 +7739,13 @@ fn release_held_input(
             stamp_and_post(up, &dummy_window, delivery, Some(pt));
         }
         HeldInput::Key { code } => {
+            let src = PrivateEventSource::new();
             // SAFETY: releasing a held key during abort/drop cleanup.
-            let up =
-                unsafe { CGEventCreateKeyboardEvent(std::ptr::null_mut(), code as u16, false) };
+            let up = unsafe { CGEventCreateKeyboardEvent(src.as_ptr(), code as u16, false) };
+            if !up.is_null() {
+                // SAFETY: clearing modifier flags on released key event.
+                unsafe { CGEventSetFlags(up, 0) };
+            }
             stamp_and_post(up, &dummy_window, delivery, None);
         }
     }
@@ -8123,30 +8713,37 @@ mod tests {
     }
 
     #[test]
-    fn activate_sequence_escalates_past_ignored_ns_activate_and_guards_open_bundle() {
-        // 1. macOS 14+ ignores activateWithOptions (even returning YES); AXFrontmost succeeds
-        //    and makes the target ready so `open -b` is never spawned.
+    fn activate_sequence_tries_fast_ax_frontmost_first_and_guards_open_bundle() {
+        // 1. AXFrontmost runs FIRST (~15ms) before slow NSRunningApplication.activateWithOptions
+        //    (>1s stall on headless worker threads) and skips NS activate + `open -b` once ready.
+        let order = std::cell::RefCell::new(Vec::new());
         let ready = std::cell::Cell::new(false);
-        let ax_called = std::cell::Cell::new(false);
+        let ns_called = std::cell::Cell::new(false);
         let open_called = std::cell::Cell::new(false);
         let out = run_activate_sequence(
             ActivateMode::Target,
-            || true, // NSRunningApplication.activateWithOptions returned YES, but ignored
             || {
-                ax_called.set(true);
+                ns_called.set(true);
+                order.borrow_mut().push("ns");
+                true
+            },
+            || {
+                order.borrow_mut().push("ax");
                 ready.set(true);
                 true
             },
             || ready.get(),
             || {
                 open_called.set(true);
+                order.borrow_mut().push("open");
                 true
             },
             |check| check(),
         );
+        assert_eq!(*order.borrow(), vec!["ax"]);
         assert!(
-            ax_called.get(),
-            "AXFrontmost must run when NS activate was ignored"
+            !ns_called.get(),
+            "NS activate must be skipped once fast AXFrontmost succeeds"
         );
         assert!(
             !open_called.get(),
@@ -8155,47 +8752,54 @@ mod tests {
         assert!(out.became_ready);
         assert!(out.ax_frontmost_ok);
 
-        // 2. Off-Space target where both NS activate and AXFrontmost fail to switch frontmost/Space:
-        //    Target mode falls back to validated `open -b`.
-        let ax_called = std::cell::Cell::new(false);
+        // 2. When AXFrontmost does not make the target ready, escalate to NS activate and then
+        //    validated `open -b` in Target mode.
+        let order2 = std::cell::RefCell::new(Vec::new());
         let open_called = std::cell::Cell::new(false);
         let out = run_activate_sequence(
             ActivateMode::Target,
-            || false,
             || {
-                ax_called.set(true);
+                order2.borrow_mut().push("ns");
+                false
+            },
+            || {
+                order2.borrow_mut().push("ax");
                 false
             },
             || open_called.get(),
             || {
                 open_called.set(true);
+                order2.borrow_mut().push("open");
                 true
             },
             |check| check(),
         );
-        assert!(ax_called.get());
-        assert!(open_called.get(), "Target mode must fall back to open -b");
+        assert_eq!(*order2.borrow(), vec!["ax", "ns", "open"]);
         assert!(out.open_bundle_ok);
         assert!(out.became_ready);
 
-        // 3. RestorePrevious mode tries NS activate + AXFrontmost and NEVER invokes `open -b`.
-        let ax_called = std::cell::Cell::new(false);
+        // 3. RestorePrevious mode tries AXFrontmost -> NS activate and NEVER invokes `open -b`.
+        let order3 = std::cell::RefCell::new(Vec::new());
         let open_called = std::cell::Cell::new(false);
         let out = run_activate_sequence(
             ActivateMode::RestorePrevious,
-            || false,
             || {
-                ax_called.set(true);
+                order3.borrow_mut().push("ns");
+                false
+            },
+            || {
+                order3.borrow_mut().push("ax");
                 true
             },
             || false,
             || {
                 open_called.set(true);
+                order3.borrow_mut().push("open");
                 true
             },
             |check| check(),
         );
-        assert!(ax_called.get());
+        assert_eq!(*order3.borrow(), vec!["ax", "ns"]);
         assert!(
             !open_called.get(),
             "RestorePrevious must never spawn open -b fallback"
@@ -8698,21 +9302,32 @@ mod tests {
         assert!(!should_try_auto_ax_menu_paste(Some(false)));
 
         // 5. Live headless smoke check on macOS: once AppKit is loaded (as Backend::new does),
-        //    AXUIElementCreateSystemWide -> AXFocusedApplication and live_frontmost_pid() both
-        //    resolve a live positive PID on a worker thread with no running main-thread NSRunLoop.
+        //    live_frontmost_pid() resolves a live positive PID on a worker thread with no running
+        //    main-thread NSRunLoop (preferring AXFocusedApplication when the frontmost app answers
+        //    AX, and falling back to GetFrontProcess when e.g. a CEF/Spotify window returns
+        //    kAXErrorCannotComplete).
         // SAFETY: initializes AppKit WindowServer connection just as Backend::new does.
         let _ = unsafe { NSApplicationLoad() };
         // SAFETY: read-only TCC preflight check.
         if unsafe { AXIsProcessTrusted() } {
-            let (ax_pid, live_pid) =
-                std::thread::spawn(|| (live_frontmost_pid_via_ax(), live_frontmost_pid()))
-                    .join()
-                    .expect("worker thread must not panic");
+            let (ax_pid, his_pid, live_pid) = std::thread::spawn(|| {
+                (
+                    live_frontmost_pid_via_ax(),
+                    live_frontmost_pid_via_his(),
+                    live_frontmost_pid(),
+                )
+            })
+            .join()
+            .expect("worker thread must not panic");
             assert!(
-                ax_pid.is_some_and(|pid| pid > 0),
-                "live_frontmost_pid_via_ax() should resolve a live positive PID without NSRunLoop"
+                live_pid.is_some_and(|pid| pid > 0),
+                "live_frontmost_pid() should resolve a live positive PID without NSRunLoop"
             );
-            assert_eq!(live_pid, ax_pid);
+            if let Some(ax) = ax_pid {
+                assert_eq!(live_pid, Some(ax));
+            } else {
+                assert_eq!(live_pid, his_pid);
+            }
         }
     }
 
@@ -8910,6 +9525,92 @@ mod tests {
                 Delivery::Background
             ),
             AxValueFillOutcome::FallbackToInteractive
+        );
+    }
+
+    #[test]
+    fn parked_catalyst_keyboard_delivery_and_interactive_readback_verification() {
+        // 1. Parked Electron/Catalyst windows escalate keyboard/paste Auto delivery to Foreground
+        //    so inactive Catalyst does not drop PID events; native parked windows stay Background.
+        assert_eq!(
+            resolve_keyboard_auto_delivery(Delivery::Auto, false, true, true),
+            Delivery::Foreground
+        );
+        assert_eq!(
+            resolve_keyboard_auto_delivery(Delivery::Auto, false, true, false),
+            Delivery::Background
+        );
+        assert_eq!(
+            resolve_keyboard_auto_delivery(Delivery::Background, false, true, true),
+            Delivery::Background
+        );
+        assert_eq!(
+            resolve_keyboard_auto_delivery(Delivery::Foreground, false, true, false),
+            Delivery::Foreground
+        );
+
+        // 2. Catalyst AXSearchField (is_text_control=true) with None -> None reports NotApplied
+        //    instead of falsely succeeding, while None -> Some("Kishore") reports Applied.
+        assert_eq!(
+            verify_interactive_text_write("Kishore", true, None, None, None, true, false),
+            TextWriteVerification::NotApplied
+        );
+        assert_eq!(
+            verify_interactive_text_write(
+                "Kishore",
+                true,
+                None,
+                Some("Kishore"),
+                None,
+                true,
+                false
+            ),
+            TextWriteVerification::Applied
+        );
+        assert_eq!(
+            verify_interactive_text_write(
+                "Kishore",
+                false,
+                Some("Kishore"),
+                Some("Kishore"),
+                None,
+                true,
+                false
+            ),
+            TextWriteVerification::NotApplied
+        );
+        assert_eq!(
+            verify_interactive_text_write(
+                "Kishore",
+                true,
+                None,
+                Some("Search"),
+                Some("Search"),
+                true,
+                false
+            ),
+            TextWriteVerification::NotApplied
+        );
+
+        // 3. Non-text custom containers that never expose AXValue report Unverifiable rather than
+        //    false-failing, and sensitive fields skip read-back and report Applied.
+        assert_eq!(
+            verify_interactive_text_write("hello", true, None, None, None, false, false),
+            TextWriteVerification::Unverifiable
+        );
+        assert_eq!(
+            verify_interactive_text_write("s3cr3t", true, None, None, None, true, true),
+            TextWriteVerification::Applied
+        );
+
+        // 4. Honest error code distinguishes explicit Background vs Auto/Foreground failures.
+        assert_eq!(
+            text_input_not_applied_error("WhatsApp", "fill", Delivery::Background).code,
+            "background_unavailable"
+        );
+        assert_eq!(
+            text_input_not_applied_error("WhatsApp", "fill", Delivery::Auto).code,
+            "input_not_applied"
         );
     }
 }

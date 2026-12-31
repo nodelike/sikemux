@@ -2302,3 +2302,47 @@ async fn desktop_open_skips_activate_for_background_and_isolated_and_ocr_default
     assert_eq!(act_res["value"]["afterSpace"], json!(true));
     assert_eq!(act_res["value"]["afterFront"], json!(true));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn release_lease_and_wait_awaits_helper_cleanup_reply_before_returning() {
+    use crate::helper::{HelperClient, Program};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let marker = tmp.path().join("cleanup_done");
+    let script = format!(
+        r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"type":"lease_start"'*)
+      printf '{{"id":%s,"type":"result","leaseId":1,"escapeGen":0}}\n' "$id"
+      ;;
+    *'"type":"lease_end"'*)
+      sleep 0.08
+      : > "{}"
+      printf '{{"id":%s,"type":"result","released":true}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+        marker.display()
+    );
+    let program = Program {
+        path: PathBuf::from("/bin/sh"),
+        args: vec!["-c".into(), script.into()],
+    };
+    let client = HelperClient::default();
+
+    let mut lease_req = Map::new();
+    lease_req.insert("type".into(), json!("lease_start"));
+    let started = client.call(program, lease_req).await.expect("lease_start");
+    let lease_id = started["leaseId"].as_u64().expect("leaseId");
+    assert!(!marker.exists());
+
+    client.release_lease_and_wait(lease_id).await;
+    assert!(
+        marker.exists(),
+        "release_lease_and_wait must wait for the helper's lease_end cleanup reply before returning"
+    );
+}

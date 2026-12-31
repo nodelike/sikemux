@@ -1100,9 +1100,17 @@ struct LeaseGuard<'a> {
     lease_id: u64,
 }
 
+impl LeaseGuard<'_> {
+    fn disarm(&mut self) {
+        self.lease_id = 0;
+    }
+}
+
 impl Drop for LeaseGuard<'_> {
     fn drop(&mut self) {
-        self.manager.end_lease(self.lease_id);
+        if self.lease_id != 0 {
+            self.manager.end_lease(self.lease_id);
+        }
     }
 }
 
@@ -1150,7 +1158,7 @@ pub(crate) async fn run_tool(
 
     let (cancel_flag, cancel_notify) = manager.begin_agent_run(agent_id);
     let (lease_id, escape_gen) = manager.start_lease().await?;
-    let _lease = LeaseGuard { manager, lease_id };
+    let mut lease = LeaseGuard { manager, lease_id };
 
     let backend = LiveBackend {
         manager,
@@ -1171,6 +1179,11 @@ pub(crate) async fn run_tool(
         Some(on_abort),
     )
     .await;
+
+    // Await lease teardown (restoring parked windows & dropping empty virtual displays) before
+    // returning; LeaseGuard::drop still fires on panic or future cancellation.
+    lease.disarm();
+    manager.end_lease_await(lease_id).await;
 
     let secrets = manager.blind_secrets(agent_id);
     if !secrets.is_empty() {

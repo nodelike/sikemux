@@ -42,6 +42,7 @@ const SIKEMUX_VIRTUAL_PRODUCT_ID: u32 = 0x4456;
 const SIKEMUX_VIRTUAL_SERIAL_BASE: u32 = 0x534B_0001;
 const DISPLAY_READY_TIMEOUT: Duration = Duration::from_millis(400);
 const PARK_VERIFY_TIMEOUT: Duration = Duration::from_millis(150);
+const POST_DROP_SETTLE: Duration = Duration::from_millis(40);
 
 /// Outcome of applying a window frame during virtual display parking or restoration.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -317,6 +318,19 @@ fn rect_is_on_display(bounds: Rect, display: Rect) -> bool {
     let overlap_x = (bounds.x + bounds.w).min(display.x + display.w) - bounds.x.max(display.x);
     let overlap_y = (bounds.y + bounds.h).min(display.y + display.h) - bounds.y.max(display.y);
     origin_inside && overlap_x > 0.0 && overlap_y > 0.0
+}
+
+fn rect_contained_in_any_display(bounds: Rect, displays: &[Rect]) -> bool {
+    if !bounds.is_valid() {
+        return false;
+    }
+    displays.iter().any(|d| {
+        d.is_valid()
+            && bounds.x >= d.x - 4.0
+            && bounds.y >= d.y - 4.0
+            && bounds.x + bounds.w <= d.x + d.w + 4.0
+            && bounds.y + bounds.h <= d.y + d.h + 4.0
+    })
 }
 
 fn fit_frame_in_display(orig: Rect, display: Rect) -> Rect {
@@ -904,6 +918,113 @@ impl VirtualDisplayManager {
         Ok(payload)
     }
 
+    fn restore_entries_and_prune_sessions<L, S>(
+        &self,
+        entries: Vec<ParkedWindow>,
+        virtual_ids: &HashSet<u32>,
+        explicit_close_ids: Option<Vec<String>>,
+        close_all_empty_sessions: bool,
+        lookup_window: &L,
+        set_frame: &S,
+    ) -> (usize, usize)
+    where
+        L: Fn(u64) -> Option<WindowInfo>,
+        S: Fn(&WindowInfo, Rect, bool) -> HelperResult<FrameApplyOutcome>,
+    {
+        let physical = physical_display_bounds(virtual_ids);
+        let mut candidate_sessions: HashSet<String> = HashSet::new();
+        let mut restored_targets: Vec<(ParkedWindow, Rect)> = Vec::with_capacity(entries.len());
+        let mut restored_count = 0usize;
+
+        // Step 1: Move every restored window back to a physical display BEFORE dropping any
+        // virtual display handle so apps return to their exact saved screen & frame.
+        for entry in entries {
+            candidate_sessions.insert(entry.session_id.clone());
+            let safe_bounds = clamp_frame_to_displays(entry.original_bounds, &physical);
+            if let Some(win) = lookup_window(entry.window_id) {
+                if win.pid == entry.pid {
+                    let needs_resize = (safe_bounds.w - win.bounds.w).abs() > 1.0
+                        || (safe_bounds.h - win.bounds.h).abs() > 1.0;
+                    if set_frame(&win, safe_bounds, needs_resize).is_ok() {
+                        restored_count += 1;
+                    }
+                    restored_targets.push((entry, safe_bounds));
+                }
+            }
+        }
+
+        // Step 2: Tear down any virtual display session that is explicitly closed or now has
+        // zero remaining parked windows, so phantom displays never linger after drive completion.
+        let dropped_handles: Vec<VirtualDisplaySession> = {
+            let Ok(mut guard) = self.state.lock() else {
+                return (restored_count, 0);
+            };
+            let occupied_sessions: HashSet<String> = guard
+                .parked
+                .values()
+                .map(|p| p.session_id.clone())
+                .collect();
+            let to_close: Vec<String> = if let Some(explicit) = explicit_close_ids {
+                explicit
+            } else if close_all_empty_sessions {
+                guard
+                    .sessions
+                    .keys()
+                    .filter(|sid| !occupied_sessions.contains(*sid))
+                    .cloned()
+                    .collect()
+            } else {
+                candidate_sessions
+                    .into_iter()
+                    .filter(|sid| {
+                        guard.sessions.contains_key(sid) && !occupied_sessions.contains(sid)
+                    })
+                    .collect()
+            };
+            let mut removed = Vec::with_capacity(to_close.len());
+            for sid in to_close {
+                if let Some(sess) = guard.sessions.remove(&sid) {
+                    removed.push(sess);
+                }
+            }
+            removed
+        };
+
+        let closed_count = dropped_handles.len();
+        let dropped_real_display = dropped_handles.iter().any(|s| s._handle.0.is_some());
+        drop(dropped_handles);
+
+        // Step 3: If a virtual display was torn down and WindowServer/Catalyst nudged a restored
+        // window partially off the physical screen while the virtual display was still attached,
+        // re-apply its physical-display frame once the display is gone.
+        if closed_count > 0 && !restored_targets.is_empty() {
+            if dropped_real_display {
+                std::thread::sleep(POST_DROP_SETTLE);
+            }
+            let live_physical = physical_display_bounds(&HashSet::new());
+            let bounds_pool = if live_physical.is_empty() {
+                &physical
+            } else {
+                &live_physical
+            };
+            for (entry, safe_bounds) in restored_targets {
+                if let Some(live) = lookup_window(entry.window_id) {
+                    if live.pid == entry.pid
+                        && !rect_contained_in_any_display(live.bounds, bounds_pool)
+                    {
+                        let final_bounds = clamp_frame_to_displays(safe_bounds, bounds_pool);
+                        let _ = set_frame(&live, final_bounds, false);
+                    }
+                }
+            }
+        }
+
+        if dropped_real_display {
+            prune_stale_colorsync_entries();
+        }
+        (restored_count, closed_count)
+    }
+
     pub fn restore_window<L, S>(
         &self,
         window_id: u64,
@@ -926,17 +1047,15 @@ impl VirtualDisplayManager {
         let Some(entry) = parked else {
             return Ok(false);
         };
-        let physical = physical_display_bounds(&virtual_ids);
-        let safe_bounds = clamp_frame_to_displays(entry.original_bounds, &physical);
-        if let Some(win) = lookup_window(entry.window_id) {
-            if win.pid == entry.pid {
-                let needs_resize = (safe_bounds.w - win.bounds.w).abs() > 1.0
-                    || (safe_bounds.h - win.bounds.h).abs() > 1.0;
-                let _ = set_frame(&win, safe_bounds, needs_resize);
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        let (restored, _) = self.restore_entries_and_prune_sessions(
+            vec![entry],
+            &virtual_ids,
+            None,
+            false,
+            lookup_window,
+            set_frame,
+        );
+        Ok(restored > 0)
     }
 
     pub fn restore_lease_windows<L, S>(&self, lookup_window: &L, set_frame: &S)
@@ -944,11 +1063,12 @@ impl VirtualDisplayManager {
         L: Fn(u64) -> Option<WindowInfo>,
         S: Fn(&WindowInfo, Rect, bool) -> HelperResult<FrameApplyOutcome>,
     {
-        let (to_restore, virtual_ids) = {
+        let (to_restore, virtual_ids, has_sessions) = {
             let Ok(mut guard) = self.state.lock() else {
                 return;
             };
             let virtual_ids: HashSet<u32> = guard.sessions.values().map(|s| s.display_id).collect();
+            let has_sessions = !guard.sessions.is_empty();
             let lease_wids: Vec<u64> = guard
                 .parked
                 .values()
@@ -961,23 +1081,20 @@ impl VirtualDisplayManager {
                     items.push(p);
                 }
             }
-            (items, virtual_ids)
+            (items, virtual_ids, has_sessions)
         };
 
-        if to_restore.is_empty() {
+        if to_restore.is_empty() && !has_sessions {
             return;
         }
-        let physical = physical_display_bounds(&virtual_ids);
-        for entry in to_restore {
-            let safe_bounds = clamp_frame_to_displays(entry.original_bounds, &physical);
-            if let Some(win) = lookup_window(entry.window_id) {
-                if win.pid == entry.pid {
-                    let needs_resize = (safe_bounds.w - win.bounds.w).abs() > 1.0
-                        || (safe_bounds.h - win.bounds.h).abs() > 1.0;
-                    let _ = set_frame(&win, safe_bounds, needs_resize);
-                }
-            }
-        }
+        let _ = self.restore_entries_and_prune_sessions(
+            to_restore,
+            &virtual_ids,
+            None,
+            true,
+            lookup_window,
+            set_frame,
+        );
     }
 
     pub fn restore_all_windows<L, S>(&self, lookup_window: &L, set_frame: &S) -> usize
@@ -994,21 +1111,15 @@ impl VirtualDisplayManager {
             (items, virtual_ids)
         };
 
-        let physical = physical_display_bounds(&virtual_ids);
-        let mut count = 0usize;
-        for entry in to_restore {
-            let safe_bounds = clamp_frame_to_displays(entry.original_bounds, &physical);
-            if let Some(win) = lookup_window(entry.window_id) {
-                if win.pid == entry.pid {
-                    let needs_resize = (safe_bounds.w - win.bounds.w).abs() > 1.0
-                        || (safe_bounds.h - win.bounds.h).abs() > 1.0;
-                    if set_frame(&win, safe_bounds, needs_resize).is_ok() {
-                        count += 1;
-                    }
-                }
-            }
-        }
-        count
+        let (restored, _) = self.restore_entries_and_prune_sessions(
+            to_restore,
+            &virtual_ids,
+            None,
+            true,
+            lookup_window,
+            set_frame,
+        );
+        restored
     }
 
     /// Best-effort non-blocking restore safe for panic hooks (never blocks on mutexes or joins threads).
@@ -1022,11 +1133,10 @@ impl VirtualDisplayManager {
         };
         let virtual_ids: HashSet<u32> = guard.sessions.values().map(|s| s.display_id).collect();
         let to_restore: Vec<ParkedWindow> = guard.parked.drain().map(|(_, p)| p).collect();
+        let dropped_handles: Vec<VirtualDisplaySession> =
+            guard.sessions.drain().map(|(_, s)| s).collect();
         drop(guard);
 
-        if to_restore.is_empty() {
-            return;
-        }
         let physical = physical_display_bounds(&virtual_ids);
         for entry in to_restore {
             let safe_bounds = clamp_frame_to_displays(entry.original_bounds, &physical);
@@ -1038,6 +1148,7 @@ impl VirtualDisplayManager {
                 }
             }
         }
+        drop(dropped_handles);
     }
 
     pub fn close_session<L, S>(
@@ -1050,7 +1161,6 @@ impl VirtualDisplayManager {
         L: Fn(u64) -> Option<WindowInfo>,
         S: Fn(&WindowInfo, Rect, bool) -> HelperResult<FrameApplyOutcome>,
     {
-        // Step 1: Identify target sessions and restore every parked window BEFORE dropping any display!
         let (target_ids, to_restore, virtual_ids) = {
             let mut guard = self
                 .state
@@ -1082,41 +1192,14 @@ impl VirtualDisplayManager {
             (target_ids, items, virtual_ids)
         };
 
-        let physical = physical_display_bounds(&virtual_ids);
-        let mut restored_count = 0usize;
-        for entry in to_restore {
-            let safe_bounds = clamp_frame_to_displays(entry.original_bounds, &physical);
-            if let Some(win) = lookup_window(entry.window_id) {
-                if win.pid == entry.pid {
-                    let needs_resize = (safe_bounds.w - win.bounds.w).abs() > 1.0
-                        || (safe_bounds.h - win.bounds.h).abs() > 1.0;
-                    if set_frame(&win, safe_bounds, needs_resize).is_ok() {
-                        restored_count += 1;
-                    }
-                }
-            }
-        }
-
-        // Step 2: Now that windows are back on physical displays, drop the CGVirtualDisplay handles.
-        let mut closed = 0usize;
-        let dropped_handles: Vec<VirtualDisplaySession> = {
-            let mut guard = self
-                .state
-                .lock()
-                .map_err(|_| HelperError::new("lock_failed", "virtual display mutex poisoned"))?;
-            let mut removed = Vec::new();
-            for sid in target_ids {
-                if let Some(sess) = guard.sessions.remove(&sid) {
-                    removed.push(sess);
-                    closed += 1;
-                }
-            }
-            removed
-        };
-        drop(dropped_handles);
-        if closed > 0 {
-            prune_stale_colorsync_entries();
-        }
+        let (restored_count, closed) = self.restore_entries_and_prune_sessions(
+            to_restore,
+            &virtual_ids,
+            Some(target_ids),
+            false,
+            lookup_window,
+            set_frame,
+        );
 
         Ok(json!({
             "ok": true,
@@ -1387,5 +1470,168 @@ mod tests {
         );
         assert!(res.is_err());
         assert!(!mgr.is_window_parked(win.window_id));
+    }
+
+    #[test]
+    fn lease_end_restores_parked_windows_tears_down_empty_display_and_heals_offscreen_drift() {
+        let mgr = VirtualDisplayManager::default();
+        let vd_bounds = Rect {
+            x: 1800.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1080.0,
+        };
+        insert_test_session(&mgr, "default", vd_bounds);
+
+        let orig = Rect {
+            x: 32.0,
+            y: 80.0,
+            w: 1200.0,
+            h: 800.0,
+        };
+        let win = sample_window(orig);
+        let live_bounds = std::cell::Cell::new(orig);
+        let set_calls = std::cell::RefCell::new(Vec::new());
+
+        mgr.park_window(
+            Some("default"),
+            &win,
+            &|wid| {
+                (wid == win.window_id).then(|| WindowInfo {
+                    bounds: live_bounds.get(),
+                    ..win.clone()
+                })
+            },
+            &|_w, frame, _resize| {
+                live_bounds.set(frame);
+                Ok(FrameApplyOutcome::Applied)
+            },
+            true,
+        )
+        .expect("lease-scoped park should succeed");
+        assert!(mgr.is_window_parked(win.window_id));
+        assert_eq!(
+            mgr.list_sessions()["sessions"].as_array().map(Vec::len),
+            Some(1)
+        );
+
+        // Simulate Catalyst jumping to X = -626 on first pre-drop restore; post-drop safety net
+        // must detect the off-screen bounds and re-apply the physical frame.
+        mgr.restore_lease_windows(
+            &|wid| {
+                (wid == win.window_id).then(|| WindowInfo {
+                    bounds: live_bounds.get(),
+                    ..win.clone()
+                })
+            },
+            &|_w, frame, _resize| {
+                let mut calls = set_calls.borrow_mut();
+                calls.push(frame);
+                if calls.len() == 1 {
+                    live_bounds.set(Rect {
+                        x: -626.0,
+                        y: frame.y,
+                        w: frame.w,
+                        h: frame.h,
+                    });
+                } else {
+                    live_bounds.set(frame);
+                }
+                Ok(FrameApplyOutcome::Applied)
+            },
+        );
+
+        assert!(!mgr.is_window_parked(win.window_id));
+        assert_eq!(
+            mgr.list_sessions()["sessions"].as_array().map(Vec::len),
+            Some(0),
+            "empty virtual display session must be torn down after lease-scoped windows restore"
+        );
+        assert_eq!(
+            set_calls.borrow().len(),
+            2,
+            "post-drop verification must re-apply physical frame when Catalyst drifted off-left"
+        );
+        assert!(live_bounds.get().x >= 0.0);
+    }
+
+    #[test]
+    fn persistent_park_survives_lease_end_while_single_restore_tears_down_empty_session() {
+        let mgr = VirtualDisplayManager::default();
+        let vd_bounds = Rect {
+            x: 1800.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1080.0,
+        };
+        insert_test_session(&mgr, "persist-desk", vd_bounds);
+        let orig = Rect {
+            x: 100.0,
+            y: 80.0,
+            w: 1000.0,
+            h: 700.0,
+        };
+        let win = sample_window(orig);
+        let live_bounds = std::cell::Cell::new(orig);
+
+        mgr.park_window(
+            Some("persist-desk"),
+            &win,
+            &|wid| {
+                (wid == win.window_id).then(|| WindowInfo {
+                    bounds: live_bounds.get(),
+                    ..win.clone()
+                })
+            },
+            &|_w, frame, _resize| {
+                live_bounds.set(frame);
+                Ok(FrameApplyOutcome::Applied)
+            },
+            false,
+        )
+        .expect("explicit persist park should succeed");
+
+        mgr.restore_lease_windows(
+            &|wid| {
+                (wid == win.window_id).then(|| WindowInfo {
+                    bounds: live_bounds.get(),
+                    ..win.clone()
+                })
+            },
+            &|_w, frame, _resize| {
+                live_bounds.set(frame);
+                Ok(FrameApplyOutcome::Applied)
+            },
+        );
+        assert!(
+            mgr.is_window_parked(win.window_id),
+            "explicit persist:true park must survive lease end"
+        );
+        assert_eq!(
+            mgr.list_sessions()["sessions"].as_array().map(Vec::len),
+            Some(1)
+        );
+
+        let restored = mgr
+            .restore_window(
+                win.window_id,
+                &|wid| {
+                    (wid == win.window_id).then(|| WindowInfo {
+                        bounds: live_bounds.get(),
+                        ..win.clone()
+                    })
+                },
+                &|_w, frame, _resize| {
+                    live_bounds.set(frame);
+                    Ok(FrameApplyOutcome::Applied)
+                },
+            )
+            .expect("restore_window");
+        assert!(restored);
+        assert_eq!(
+            mgr.list_sessions()["sessions"].as_array().map(Vec::len),
+            Some(0),
+            "restoring the last window on a virtual display must tear down the empty session"
+        );
     }
 }

@@ -248,6 +248,12 @@ impl DesktopManager {
         }
     }
 
+    pub(crate) async fn end_lease_await(&self, lease_id: u64) {
+        if lease_id != 0 {
+            self.helper.release_lease_and_wait(lease_id).await;
+        }
+    }
+
     pub(crate) fn remember_windows(&self, windows: &[WindowInfo]) {
         let mut map = self.known_windows.locked();
         if map.len() + windows.len() > MAX_KNOWN_WINDOWS {

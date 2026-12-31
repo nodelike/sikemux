@@ -422,6 +422,9 @@ pub struct IsolatedRequest {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub pid: Option<u32>,
     #[serde(default)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub persist: bool,
+    #[serde(default)]
     pub agent_id: Option<String>,
     #[serde(default)]
     pub escape_gen: Option<u64>,

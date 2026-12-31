@@ -1131,7 +1131,7 @@ async fn handle_isolated(
             }
         }
     }
-    for key in ["sessionId", "backend", "width", "height"] {
+    for key in ["sessionId", "backend", "width", "height", "persist"] {
         if let Some(val) = params.get(key) {
             req.insert(key.into(), val.clone());
         }

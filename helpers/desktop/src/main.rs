@@ -99,6 +99,13 @@ impl LeasePool {
         false
     }
 
+    fn has_active_leases(&self) -> bool {
+        self.state
+            .lock()
+            .ok()
+            .is_some_and(|guard| !guard.active.is_empty())
+    }
+
     fn reap_idle(&self) {
         if let Ok(mut guard) = self.state.lock() {
             if guard.active.is_empty()
@@ -233,14 +240,19 @@ fn main() {
             if drained {
                 #[cfg(target_os = "macos")]
                 {
+                    let epoch = backend.current_lease_epoch();
                     let restore = backend.take_lease_restore();
                     let b = Arc::clone(&backend);
+                    let stdout = Arc::clone(&stdout);
                     std::thread::spawn(move || {
-                        b.on_all_leases_drained();
-                        if let Some((epoch, saved)) = restore {
-                            b.finish_lease_restore(epoch, saved);
+                        b.on_all_leases_drained(epoch);
+                        if let Some((restore_epoch, saved)) = restore {
+                            b.finish_lease_restore(restore_epoch, saved);
                         }
+                        let reply = json!({ "id": id, "type": "result", "released": true });
+                        emit(&stdout, &reply);
                     });
+                    continue;
                 }
             }
             let reply = json!({ "id": id, "type": "result", "released": true });
@@ -497,7 +509,14 @@ fn dispatch(
                 let token = abort.snapshot(req.agent_id.as_deref(), req.escape_gen);
                 abort.check(req.agent_id.as_deref(), token)?;
             }
-            backend.isolated(&req)
+            #[cfg(target_os = "macos")]
+            {
+                backend.isolated(&req, leases.has_active_leases())
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                backend.isolated(&req)
+            }
         }
         "ping" => Ok(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") })),
         other => Err(HelperError::invalid(format!(
