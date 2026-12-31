@@ -287,7 +287,7 @@ type CGEventSetWindowLocationFn = unsafe extern "C" fn(*mut c_void, CGPoint);
 type SlEventPostToPidFn = unsafe extern "C" fn(i32, *mut c_void);
 type SlpsPostEventRecordToFn = unsafe extern "C" fn(*const ProcessSerialNumber, *const u8) -> i32;
 type GetProcessForPidFn = unsafe extern "C" fn(i32, *mut ProcessSerialNumber) -> i32;
-type GetFrontProcessFn = unsafe extern "C" fn(*mut ProcessSerialNumber) -> i32;
+type GetFrontProcessFn = unsafe extern "C" fn(*mut ProcessSerialNumber) -> i16;
 type GetProcessPidFn = unsafe extern "C" fn(*const ProcessSerialNumber, *mut i32) -> i32;
 
 struct SkyLight {
@@ -1689,9 +1689,8 @@ impl Backend {
                 if !req.vault_fill && verified.is_secure {
                     return Err(HelperError::secure_input());
                 }
-                let before = (!verified.is_secure && !val.is_empty())
-                    .then(|| ax_read_string_value(&el))
-                    .flatten();
+                let is_sensitive = verified.is_secure || req.vault_fill;
+                let before = (!is_sensitive).then(|| ax_read_string_value(&el)).flatten();
                 let cf_val = CFString::new(val);
                 // SAFETY: setting AXValue string on a valid retained AXUIElementRef.
                 let err = unsafe {
@@ -1702,14 +1701,18 @@ impl Backend {
                     )
                 };
                 if err == 0 {
-                    let after = (!verified.is_secure && !val.is_empty())
-                        .then(|| ax_read_string_value(&el))
-                        .flatten();
+                    let after = (!is_sensitive).then(|| ax_read_string_value(&el)).flatten();
+                    let placeholder = (!is_sensitive
+                        && val.is_empty()
+                        && after.as_deref().is_some_and(|s| !s.is_empty()))
+                    .then(|| ax_read_placeholder_value(&el))
+                    .flatten();
                     if ax_value_write_applied(
                         val,
                         before.as_deref(),
                         after.as_deref(),
-                        verified.is_secure,
+                        placeholder.as_deref(),
+                        is_sensitive,
                     ) {
                         Ok(json!({ "ok": true, "delivery": "background", "route": "ax_value" }))
                     } else {
@@ -2309,9 +2312,8 @@ impl Backend {
                         return Err(HelperError::secure_input());
                     }
                     if replace_existing {
-                        let before = (!verified.is_secure && !text.is_empty())
-                            .then(|| ax_read_string_value(&el))
-                            .flatten();
+                        let is_sensitive = verified.is_secure || req.vault_fill;
+                        let before = (!is_sensitive).then(|| ax_read_string_value(&el)).flatten();
                         let cf_val = CFString::new(text);
                         // SAFETY: attempting direct AXValue write before synthetic typing.
                         let err = unsafe {
@@ -2321,15 +2323,22 @@ impl Backend {
                                 cf_val.as_CFTypeRef(),
                             )
                         };
-                        let after = (err == 0 && !verified.is_secure && !text.is_empty())
+                        let after = (err == 0 && !is_sensitive)
                             .then(|| ax_read_string_value(&el))
                             .flatten();
+                        let placeholder = (err == 0
+                            && !is_sensitive
+                            && text.is_empty()
+                            && after.as_deref().is_some_and(|s| !s.is_empty()))
+                        .then(|| ax_read_placeholder_value(&el))
+                        .flatten();
                         match classify_ax_value_fill_result(
                             err,
                             text,
                             before.as_deref(),
                             after.as_deref(),
-                            verified.is_secure,
+                            placeholder.as_deref(),
+                            is_sensitive,
                             requested_delivery,
                         ) {
                             AxValueFillOutcome::Applied => {
@@ -2637,6 +2646,16 @@ impl Backend {
         agent_id: Option<&str>,
         started_tok: AbortToken,
     ) -> HelperResult<()> {
+        self.abort.check(agent_id, started_tok)?;
+        if let Some(blocker) = active_os_auth_surface() {
+            return Err(HelperError::new(
+                "blocked_surface",
+                format!(
+                    "Refusing to focus element in '{}' while OS authentication/security surface '{}' is active.",
+                    window.app, blocker
+                ),
+            ));
+        }
         let Some(el) = target_el else {
             return Ok(());
         };
@@ -2663,25 +2682,35 @@ impl Backend {
                     delivery,
                 },
             );
-            if ptr_report.ok {
-                self.abort.check(agent_id, started_tok)?;
-                if delivery == Delivery::Foreground {
-                    self.note_agent_cursor(cx, cy);
-                }
-                send_mouse_click(
-                    window,
-                    delivery,
-                    cx,
-                    cy,
-                    false,
-                    1,
-                    held,
-                    &self.abort,
-                    agent_id,
-                    started_tok,
-                )?;
-                std::thread::sleep(Duration::from_millis(30));
+            if !check_focus_click_preflight(&ptr_report)? {
+                return Ok(());
             }
+            self.abort.check(agent_id, started_tok)?;
+            if let Some(blocker) = active_os_auth_surface() {
+                return Err(HelperError::new(
+                    "blocked_surface",
+                    format!(
+                        "Refusing to click element in '{}' while OS authentication/security surface '{}' is active.",
+                        window.app, blocker
+                    ),
+                ));
+            }
+            if delivery == Delivery::Foreground {
+                self.note_agent_cursor(cx, cy);
+            }
+            send_mouse_click(
+                window,
+                delivery,
+                cx,
+                cy,
+                false,
+                1,
+                held,
+                &self.abort,
+                agent_id,
+                started_tok,
+            )?;
+            std::thread::sleep(Duration::from_millis(30));
         }
         Ok(())
     }
@@ -2774,18 +2803,21 @@ impl Backend {
                 Ok((Delivery::Background, key_route))
             }
             Delivery::Auto => {
-                // Unparked native app under Auto: try silent AX Edit > Paste first; if unavailable,
-                // elevate to foreground before sending Cmd+V so keystrokes are never silently dropped.
-                let mut select_ok = true;
-                if replace {
-                    select_ok = try_ax_menu_item(window.pid, &["Edit", "Select All"]);
-                    if select_ok {
-                        std::thread::sleep(Duration::from_millis(15));
+                // Unparked native app under Auto: try silent AX Edit > Paste first only when the
+                // target element is not explicitly unfocused; otherwise elevate to foreground and
+                // focus it before sending Cmd+V so edits never land in the wrong field.
+                if should_try_auto_ax_menu_paste(target_el.and_then(ax_is_focused)) {
+                    let mut select_ok = true;
+                    if replace {
+                        select_ok = try_ax_menu_item(window.pid, &["Edit", "Select All"]);
+                        if select_ok {
+                            std::thread::sleep(Duration::from_millis(15));
+                        }
                     }
-                }
-                if select_ok && try_ax_menu_item(window.pid, &["Edit", "Paste"]) {
-                    set_effective_delivery(Delivery::Background);
-                    return Ok((Delivery::Background, menu_route));
+                    if select_ok && try_ax_menu_item(window.pid, &["Edit", "Paste"]) {
+                        set_effective_delivery(Delivery::Background);
+                        return Ok((Delivery::Background, menu_route));
+                    }
                 }
                 effective = Delivery::Foreground;
                 set_effective_delivery(effective);
@@ -3819,6 +3851,7 @@ fn is_blocking_os_auth_window(
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct FrontmostAuthCheck {
     strict_blocker: Option<String>,
+    stale_ns_ws_blocker: Option<String>,
     coreservices_label: Option<String>,
 }
 
@@ -3827,22 +3860,40 @@ fn check_frontmost_auth_candidates(
     ns_ws: Option<&FrontmostIdentity>,
 ) -> FrontmostAuthCheck {
     let mut result = FrontmostAuthCheck::default();
-    for candidate in [live_ax, ns_ws].into_iter().flatten() {
+    let label_for = |candidate: &FrontmostIdentity| {
         let name = candidate.name.as_str();
         let bid = candidate.bundle_id.as_deref().unwrap_or_default();
-        let label = if !name.is_empty() {
+        if !name.is_empty() {
             name.to_owned()
         } else {
             bid.to_owned()
-        };
+        }
+    };
+    if let Some(candidate) = live_ax {
+        let name = candidate.name.as_str();
+        let bid = candidate.bundle_id.as_deref().unwrap_or_default();
         if is_strict_os_auth_owner(name) || is_strict_os_auth_owner(bid) {
-            if result.strict_blocker.is_none() {
-                result.strict_blocker = Some(label);
+            result.strict_blocker = Some(label_for(candidate));
+        } else if is_coreservices_ui_agent(name) || is_coreservices_ui_agent(bid) {
+            result.coreservices_label = Some(label_for(candidate));
+        }
+    }
+    if let Some(candidate) = ns_ws {
+        let name = candidate.name.as_str();
+        let bid = candidate.bundle_id.as_deref().unwrap_or_default();
+        if is_strict_os_auth_owner(name) || is_strict_os_auth_owner(bid) {
+            if live_ax.is_none() {
+                if result.strict_blocker.is_none() {
+                    result.strict_blocker = Some(label_for(candidate));
+                }
+            } else {
+                result.stale_ns_ws_blocker = Some(label_for(candidate));
             }
-        } else if (is_coreservices_ui_agent(name) || is_coreservices_ui_agent(bid))
+        } else if live_ax.is_none()
+            && (is_coreservices_ui_agent(name) || is_coreservices_ui_agent(bid))
             && result.coreservices_label.is_none()
         {
-            result.coreservices_label = Some(label);
+            result.coreservices_label = Some(label_for(candidate));
         }
     }
     result
@@ -3853,6 +3904,7 @@ fn active_os_auth_surface() -> Option<String> {
     let live_ax_id = live_ax_pid.and_then(frontmost_identity_for_pid);
     let ns_ws_id = ns_workspace_frontmost_identity();
     let ns_ws_pid = ns_ws_id.as_ref().map(|id| id.pid);
+    let active_front_pid = select_frontmost_pid(live_ax_pid, ns_ws_pid);
 
     let auth_check = check_frontmost_auth_candidates(live_ax_id.as_ref(), ns_ws_id.as_ref());
     if auth_check.strict_blocker.is_some() {
@@ -3862,7 +3914,9 @@ fn active_os_auth_surface() -> Option<String> {
     // SAFETY: CGWindowListCopyWindowInfo returns visible on-screen windows in front-to-back order.
     let list = unsafe { CGWindowListCopyWindowInfo(ON_SCREEN_ONLY | EXCLUDE_DESKTOP, 0) };
     if list.is_null() {
-        return auth_check.coreservices_label;
+        return auth_check
+            .stale_ns_ws_blocker
+            .or(auth_check.coreservices_label);
     }
     // SAFETY: wrapping retained CFArray from CGWindowListCopyWindowInfo.
     let list: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(list) };
@@ -3916,6 +3970,15 @@ fn active_os_auth_surface() -> Option<String> {
                 w: 0.0,
                 h: 0.0,
             });
+        let owner_pid = number("kCGWindowOwnerPID").map(|v| v as u32);
+        if auth_check.stale_ns_ws_blocker.is_some()
+            && owner_pid.is_some()
+            && owner_pid == ns_ws_pid
+            && bounds.w > 0.0
+            && bounds.h > 0.0
+        {
+            return auth_check.stale_ns_ws_blocker;
+        }
         let is_top_layer0 =
             if !top_layer0_seen && layer == 0 && bounds.w >= 24.0 && bounds.h >= 24.0 {
                 top_layer0_seen = true;
@@ -3931,9 +3994,8 @@ fn active_os_auth_surface() -> Option<String> {
         if !is_strict_os_auth_owner(&owner) && !is_coreservices_ui_agent(&owner) {
             continue;
         }
-        let owner_pid = number("kCGWindowOwnerPID").map(|v| v as u32);
-        let owner_is_frontmost = is_top_layer0
-            || owner_pid.is_some_and(|p| live_ax_pid == Some(p) || ns_ws_pid == Some(p));
+        let owner_is_frontmost =
+            is_top_layer0 || owner_pid.is_some_and(|p| active_front_pid == Some(p));
         if is_blocking_os_auth_window(&owner, layer, bounds, owner_is_frontmost) {
             return Some(owner);
         }
@@ -5996,6 +6058,26 @@ fn ax_read_string_value(el: &CFType) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+fn ax_read_placeholder_value(el: &CFType) -> Option<String> {
+    ax_copy_attr(el, "AXPlaceholderValue")
+        .and_then(|v| v.downcast::<CFString>())
+        .map(|s| s.to_string())
+}
+
+fn check_focus_click_preflight(report: &PreflightReport) -> HelperResult<bool> {
+    if report.ok {
+        Ok(true)
+    } else if !is_healable_preflight(report) {
+        Err(HelperError::preflight(report))
+    } else {
+        Ok(false)
+    }
+}
+
+fn should_try_auto_ax_menu_paste(target_focused: Option<bool>) -> bool {
+    target_focused != Some(false)
+}
+
 fn normalize_ax_value_for_compare(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -6004,10 +6086,25 @@ fn ax_value_write_applied(
     intended: &str,
     before: Option<&str>,
     after: Option<&str>,
-    is_secure: bool,
+    placeholder: Option<&str>,
+    is_sensitive: bool,
 ) -> bool {
-    if is_secure || intended.is_empty() {
+    if is_sensitive {
         return true;
+    }
+    if intended.is_empty() {
+        return match after {
+            None | Some("") => true,
+            Some(rb) => placeholder.is_some_and(|ph| {
+                if ph.is_empty() {
+                    return false;
+                }
+                rb == ph || {
+                    let clean_ph = strip_bidi_controls(ph);
+                    !clean_ph.is_empty() && strip_bidi_controls(rb) == clean_ph
+                }
+            }),
+        };
     }
     let Some(rb) = after else {
         return false;
@@ -6051,13 +6148,14 @@ fn classify_ax_value_fill_result(
     intended: &str,
     before: Option<&str>,
     after: Option<&str>,
-    is_secure: bool,
+    placeholder: Option<&str>,
+    is_sensitive: bool,
     requested_delivery: Delivery,
 ) -> AxValueFillOutcome {
     if set_err != 0 {
         return AxValueFillOutcome::FallbackToInteractive;
     }
-    if ax_value_write_applied(intended, before, after, is_secure) {
+    if ax_value_write_applied(intended, before, after, placeholder, is_sensitive) {
         AxValueFillOutcome::Applied
     } else if requested_delivery == Delivery::Background {
         AxValueFillOutcome::BackgroundNotApplied
@@ -8444,8 +8542,12 @@ mod tests {
         assert!(resolve_app_frontmost(100, None, true));
         assert!(!resolve_app_frontmost(200, None, false));
 
-        // 3. active_os_auth_surface frontmost check fails closed if EITHER live AX PID OR
-        //    NSWorkspace reports an OS auth surface (by localizedName or bundleIdentifier).
+        // 3. active_os_auth_surface frontmost check:
+        //    - live AX strict auth owner is an unconditional strict blocker.
+        //    - NSWorkspace strict auth owner is an unconditional strict blocker when live AX is
+        //      unavailable, and a corroboration-gated `stale_ns_ws_blocker` when live AX already
+        //      reports a non-auth app (so a stale NSWorkspace cache from startup never wedges the
+        //      helper after an auth prompt closes).
         let normal = FrontmostIdentity {
             pid: 200,
             name: "WhatsApp".into(),
@@ -8472,9 +8574,19 @@ mod tests {
             res_ax_blocker.strict_blocker.as_deref(),
             Some("SecurityAgent")
         );
+        assert_eq!(res_ax_blocker.stale_ns_ws_blocker, None);
 
-        let res_ns_blocker = check_frontmost_auth_candidates(Some(&normal), Some(&ns_local_auth));
-        assert_eq!(res_ns_blocker.strict_blocker.as_deref(), Some("Auth"));
+        // Live AX unavailable -> NSWorkspace auth owner still fails closed unconditionally.
+        let res_ns_only_blocker = check_frontmost_auth_candidates(None, Some(&ns_local_auth));
+        assert_eq!(res_ns_only_blocker.strict_blocker.as_deref(), Some("Auth"));
+        assert_eq!(res_ns_only_blocker.stale_ns_ws_blocker, None);
+
+        // Live AX is non-auth (WhatsApp) while NSWorkspace holds a stale auth owner -> does NOT
+        // set unconditional strict_blocker, so helper is not permanently wedged when no visible
+        // auth window remains; still preserved in stale_ns_ws_blocker for null/window corroboration.
+        let res_stale_ns = check_frontmost_auth_candidates(Some(&normal), Some(&ns_local_auth));
+        assert_eq!(res_stale_ns.strict_blocker, None);
+        assert_eq!(res_stale_ns.stale_ns_ws_blocker.as_deref(), Some("Auth"));
 
         let res_ax_only_cs = check_frontmost_auth_candidates(Some(&coreservices), None);
         assert_eq!(res_ax_only_cs.strict_blocker, None);
@@ -8483,11 +8595,109 @@ mod tests {
             Some("CoreServicesUIAgent")
         );
 
+        let res_stale_ns_cs = check_frontmost_auth_candidates(Some(&normal), Some(&coreservices));
+        assert_eq!(res_stale_ns_cs.strict_blocker, None);
+        assert_eq!(res_stale_ns_cs.stale_ns_ws_blocker, None);
+        assert_eq!(res_stale_ns_cs.coreservices_label, None);
+
         let res_clean = check_frontmost_auth_candidates(Some(&normal), Some(&normal));
         assert_eq!(res_clean.strict_blocker, None);
+        assert_eq!(res_clean.stale_ns_ws_blocker, None);
         assert_eq!(res_clean.coreservices_label, None);
 
-        // 4. Live headless smoke check on macOS: once AppKit is loaded (as Backend::new does),
+        // 4. ensure_target_element_focused preflight propagation & entry abort guard +
+        //    Delivery::Auto AX menu paste focus gate.
+        use crate::preflight::{PreflightCheckResult, PreflightMode};
+        let sec_occluded_report = PreflightReport::from_checks(
+            PreflightMode::Pointer,
+            vec![PreflightCheckResult {
+                check: PreflightCheck::NotOccluded,
+                status: PreflightStatus::Fail,
+                reason: Some("occluded by SecurityAgent".into()),
+                hint: None,
+                details: Some(json!({
+                    "occludedBy": "SecurityAgent",
+                    "securitySurface": true
+                })),
+            }],
+        );
+        let sec_err = check_focus_click_preflight(&sec_occluded_report)
+            .expect_err("securitySurface preflight failure must propagate");
+        assert_eq!(sec_err.code, "preflight_failed");
+
+        let root_missing_report = PreflightReport::from_checks(
+            PreflightMode::Pointer,
+            vec![PreflightCheckResult {
+                check: PreflightCheck::RootExists,
+                status: PreflightStatus::Fail,
+                reason: Some("window closed".into()),
+                hint: None,
+                details: None,
+            }],
+        );
+        assert_eq!(
+            check_focus_click_preflight(&root_missing_report)
+                .expect_err("RootExists failure must propagate")
+                .code,
+            "preflight_failed"
+        );
+
+        let healable_occluded_report = PreflightReport::from_checks(
+            PreflightMode::Pointer,
+            vec![PreflightCheckResult {
+                check: PreflightCheck::NotOccluded,
+                status: PreflightStatus::Fail,
+                reason: Some("occluded by Finder".into()),
+                hint: None,
+                details: Some(json!({
+                    "occludedBy": "Finder",
+                    "securitySurface": false
+                })),
+            }],
+        );
+        assert!(!check_focus_click_preflight(&healable_occluded_report)
+            .expect("healable occlusion skips best-effort click cleanly"));
+
+        let abort = AbortSignal::default();
+        let started_tok = abort.snapshot(Some("agent-1"), None);
+        abort.trigger_escape();
+        let backend = Backend::new(abort);
+        let held = HeldInputs::new(|_| {});
+        let win = WindowInfo {
+            window_id: 42,
+            pid: 200,
+            app: "WhatsApp".into(),
+            bundle_id: Some("net.whatsapp.WhatsApp".into()),
+            title: "WhatsApp".into(),
+            bounds: Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 800.0,
+                h: 600.0,
+            },
+            scale: 2.0,
+            frontmost: true,
+            on_current_space: true,
+            minimized: false,
+            elevated: false,
+        };
+        let abort_err = backend
+            .ensure_target_element_focused(
+                &win,
+                None,
+                Delivery::Foreground,
+                &held,
+                Some("agent-1"),
+                started_tok,
+            )
+            .expect_err("pre-escaped abort token must abort at entry");
+        assert_eq!(abort_err.code, "human_takeover");
+
+        assert!(should_try_auto_ax_menu_paste(None));
+        assert!(should_try_auto_ax_menu_paste(Some(true)));
+        assert!(!should_try_auto_ax_menu_paste(Some(false)));
+
+        // 5. Live headless smoke check on macOS: once AppKit is loaded (as Backend::new does),
         //    AXUIElementCreateSystemWide -> AXFocusedApplication and live_frontmost_pid() both
         //    resolve a live positive PID on a worker thread with no running main-thread NSRunLoop.
         // SAFETY: initializes AppKit WindowServer connection just as Backend::new does.
@@ -8519,7 +8729,15 @@ mod tests {
             (Some("Search Alice"), Some("Search Alice")),
         ] {
             assert_eq!(
-                classify_ax_value_fill_result(0, "Alice", before, after, false, Delivery::Auto),
+                classify_ax_value_fill_result(
+                    0,
+                    "Alice",
+                    before,
+                    after,
+                    None,
+                    false,
+                    Delivery::Auto
+                ),
                 AxValueFillOutcome::FallbackToInteractive,
                 "Auto must fall back on silent no-op before={before:?} after={after:?}"
             );
@@ -8529,6 +8747,7 @@ mod tests {
                     "Alice",
                     before,
                     after,
+                    None,
                     false,
                     Delivery::Foreground
                 ),
@@ -8541,6 +8760,7 @@ mod tests {
                     "Alice",
                     before,
                     after,
+                    None,
                     false,
                     Delivery::Background
                 ),
@@ -8567,6 +8787,7 @@ mod tests {
                     intended,
                     before,
                     after,
+                    None,
                     false,
                     Delivery::Background
                 ),
@@ -8575,26 +8796,119 @@ mod tests {
             );
         }
 
-        // 3. Empty intended text and secure (vault) fields never false-positive as silent no-ops.
+        // 3. Clearing with empty text ("") detects Catalyst silent no-ops when old non-placeholder
+        //    text remains, while accepting "", None, or AXPlaceholderValue as cleared.
+        assert_eq!(
+            classify_ax_value_fill_result(
+                0,
+                "",
+                Some("Alice"),
+                Some("Alice"),
+                Some("Search"),
+                false,
+                Delivery::Auto
+            ),
+            AxValueFillOutcome::FallbackToInteractive
+        );
+        assert_eq!(
+            classify_ax_value_fill_result(
+                0,
+                "",
+                Some("Alice"),
+                Some("Alice"),
+                None,
+                false,
+                Delivery::Background
+            ),
+            AxValueFillOutcome::BackgroundNotApplied
+        );
         assert_eq!(
             classify_ax_value_fill_result(
                 0,
                 "",
                 Some("old"),
                 Some(""),
+                None,
                 false,
                 Delivery::Background
             ),
             AxValueFillOutcome::Applied
         );
         assert_eq!(
-            classify_ax_value_fill_result(0, "s3cr3t", None, Some(""), true, Delivery::Background),
+            classify_ax_value_fill_result(
+                0,
+                "",
+                Some("old"),
+                None,
+                None,
+                false,
+                Delivery::Background
+            ),
+            AxValueFillOutcome::Applied
+        );
+        assert_eq!(
+            classify_ax_value_fill_result(
+                0,
+                "",
+                Some("old"),
+                Some("Search"),
+                Some("Search"),
+                false,
+                Delivery::Background
+            ),
             AxValueFillOutcome::Applied
         );
 
-        // 4. Non-zero AXError falls back to interactive path regardless of delivery.
+        // 4. Sensitive fields (AXSecureTextField or req.vault_fill on custom password fields)
+        //    skip read-back and never false-positive as silent no-ops.
         assert_eq!(
-            classify_ax_value_fill_result(-25205, "Alice", None, None, false, Delivery::Background),
+            classify_ax_value_fill_result(
+                0,
+                "s3cr3t",
+                None,
+                None,
+                None,
+                true,
+                Delivery::Background
+            ),
+            AxValueFillOutcome::Applied
+        );
+        assert_eq!(
+            classify_ax_value_fill_result(
+                0,
+                "s3cr3t",
+                None,
+                Some(""),
+                None,
+                true,
+                Delivery::Background
+            ),
+            AxValueFillOutcome::Applied
+        );
+        assert_eq!(
+            classify_ax_value_fill_result(
+                0,
+                "",
+                Some("••••"),
+                Some("••••"),
+                None,
+                true,
+                Delivery::Background
+            ),
+            AxValueFillOutcome::Applied
+        );
+
+        // 5. Non-zero AXError falls back to interactive path regardless of delivery.
+        assert_eq!(
+            classify_ax_value_fill_result(
+                -25205,
+                "Alice",
+                None,
+                None,
+                None,
+                false,
+                Delivery::Background
+            ),
             AxValueFillOutcome::FallbackToInteractive
         );
     }
