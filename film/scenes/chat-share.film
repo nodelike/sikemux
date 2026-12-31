@@ -1,6 +1,6 @@
 # Chats between teammates on a project Acme shares: Maya shares a copy of one of theirs, which
-# opens read only on the desk and stays in the rail's Library and the full one, then the person
-# sends a chat of their own from the team's list and from the chat's own menu.
+# waits in Asks, opens read only on the desk and stays in the Library's From teammates, then the
+# person sends a chat of their own from the team's list and finds it in the chat's Share menu.
 stage 1440 900
 window 1440 900
 prefer themeId aura-noir
@@ -11,8 +11,51 @@ team acme https://acme.invalid/storefront.git
 project storefront shop-site
 chat Rimuru
 title "Checkout layout"
+settle 3
+org-catalog org-projects.json vendor-reviews=viewer
+settle 4
+core shareProject {"project":"$project","org":"org_acme"}
+settle 3
 say "Build the new checkout form."
 settle 6
-chat-share Maya "Gift card refunds fail" pages/shared-chat.html "Found the cause. Can you decide what to do with the 14 that already failed?"
+chat-share Maya "Gift card refunds fail" pages/shared-chat.html "Found the cause. Can you decide what to do with the 14 that failed?"
 settle 4
+move 720,150
 snap chat-share-rail
+click "Asks"
+move 640,560
+settle 3
+snap chat-share-asks
+key escape
+settle 1
+key cmd-alt-8
+settle 3
+click 1235,188
+settle 5
+move 720,850
+snap chat-share-desk
+click 95,278
+settle 4
+click 687,73
+move 720,700
+settle 2
+snap chat-share-library
+key cmd-alt-4
+trust Maya active
+settle 3
+click 1210,23
+settle 2
+move 1150,142
+settle 1
+move 1214,140
+settle 2
+snap chat-share-team
+click
+settle 3
+move 720,850
+snap chat-share-send
+key escape
+settle 1
+click 583,69
+settle 2
+snap chat-share-menu

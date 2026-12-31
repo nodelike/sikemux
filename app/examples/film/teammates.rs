@@ -53,6 +53,15 @@ impl RecordedApi {
         let port = listener.local_addr()?.port();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_flag = stop.clone();
+        let url = format!("http://127.0.0.1:{port}");
+        let auth = json!({
+            "provider": "clerk",
+            "apiOrigin": url,
+            "appOrigin": url,
+            "clerk": {},
+            "joinKeyId": "dev-1",
+            "joinPublicKey": super::linked::join_public_key()?,
+        });
 
         std::thread::spawn(move || {
             for stream in listener.incoming() {
@@ -60,12 +69,20 @@ impl RecordedApi {
                     break;
                 }
                 let Ok(mut stream) = stream else { continue };
-                let _ = handle_recorded_http(&mut stream, &orgs, &shares, &profile, &served, &held);
+                let _ = handle_recorded_http(
+                    &mut stream,
+                    &auth,
+                    &orgs,
+                    &shares,
+                    &profile,
+                    &served,
+                    &held,
+                );
             }
         });
 
         Ok(Self {
-            url: format!("http://127.0.0.1:{port}"),
+            url,
             catalogs,
             live,
             _guard: stop,
@@ -187,6 +204,7 @@ fn hold_live(
 
 fn handle_recorded_http(
     stream: &mut std::net::TcpStream,
+    auth: &Value,
     orgs: &Value,
     shares: &Mutex<Value>,
     profile: &Value,
@@ -290,6 +308,7 @@ fn handle_recorded_http(
         ("GET", path) if path.starts_with("/ee/v1/orgs/") && path.ends_with("/catalog") => {
             ("404 Not Found", b"{}".to_vec())
         }
+        ("GET", "/v1/auth/config") => ("200 OK", serde_json::to_vec(auth).unwrap_or_default()),
         ("GET", "/v1/account/orgs") => {
             let mut orgs = orgs.clone();
             let served = catalogs.lock().unwrap_or_else(|e| e.into_inner());

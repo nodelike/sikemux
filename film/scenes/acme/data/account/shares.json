@@ -23,7 +23,8 @@
             "name": "Maya",
             "imageUrl": null,
             "you": false,
-            "online": true
+            "online": true,
+            "hosts": ["9f47b447c3efca68e2dcd05a1afd467376b9c01155b1985f4f679bf031d082cc"]
           },
           {
             "id": "mem_theo",

@@ -26,8 +26,17 @@ pub(super) fn trust_join_key(home: &Path) -> anyhow::Result<String> {
 }
 
 fn join_key() -> anyhow::Result<String> {
+    vector_text("privateKeyPem")
+}
+
+/// The join vector's public key, as an accounts server names it to the cores it serves.
+pub(super) fn join_public_key() -> anyhow::Result<String> {
+    vector_text("publicKey")
+}
+
+fn vector_text(key: &str) -> anyhow::Result<String> {
     (serde_json::from_str::<Value>(VECTOR)?)
-        .get("privateKeyPem")
+        .get(key)
         .and_then(Value::as_str)
         .map(str::to_owned)
         .ok_or_else(|| anyhow!("the join vector has no key"))
