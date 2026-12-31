@@ -8,7 +8,7 @@
 use crate::server::remote_state::RemoteParts;
 use crate::server::repo_state::RepoParts;
 use crate::server::workspace_state::{WorkspaceCore, WorkspaceParts};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -606,7 +606,63 @@ fn push_once(
         });
     }
     if !unpushed.iter().any(|commit| commit.mine) {
-        let rebased = at == head || rebase_branch(signing, top, branch, &at, &head, true, LANDED)?;
+        if unpushed.is_empty() {
+            if let Some(remote_tip) = base.as_deref() {
+                if at != remote_tip && (at != head || !is_ancestor(top, &at, remote_tip)) {
+                    if !local_covered_by_remote(top, fork.as_deref(), remote_tip, &at)? {
+                        return Err(Attempt::Failed(format!(
+                            "{branch} has local commits not on {remote}/{branch}, so it was left as it is"
+                        )));
+                    }
+                    land::steps(top, branch, &at, remote_tip)?;
+                    let rebased =
+                        rebase_branch(signing, top, branch, &at, remote_tip, true, LANDED)?;
+                    return Ok(Pushed {
+                        checkout: top.to_owned(),
+                        remote: remote.to_owned(),
+                        branch: branch.to_owned(),
+                        pushed: Vec::new(),
+                        kept: Vec::new(),
+                        note: Some(match rebased {
+                            true => "Every commit here is on the remote already.".to_owned(),
+                            false => not_landed_here(remote, branch),
+                        }),
+                        sent_back: Vec::new(),
+                        blocked: Vec::new(),
+                        output: None,
+                        tip: rebased.then(|| remote_tip.to_owned()),
+                        rebased: HashMap::new(),
+                    });
+                }
+            } else if at != head {
+                let rebased = rebase_branch(signing, top, branch, &at, &head, true, LANDED)?;
+                return Ok(Pushed {
+                    checkout: top.to_owned(),
+                    remote: remote.to_owned(),
+                    branch: branch.to_owned(),
+                    pushed: Vec::new(),
+                    kept: Vec::new(),
+                    note: Some(match rebased {
+                        true => "Every commit here is on the remote already.".to_owned(),
+                        false => not_landed_here(remote, branch),
+                    }),
+                    sent_back: Vec::new(),
+                    blocked: Vec::new(),
+                    output: None,
+                    tip: None,
+                    rebased: HashMap::new(),
+                });
+            }
+        }
+        let rebased = if at == head {
+            true
+        } else if moved {
+            return Err(Attempt::Failed(format!(
+                "{remote}/{branch} moved while landing and other agents' unpushed commits remain on {branch}"
+            )));
+        } else {
+            rebase_branch(signing, top, branch, &at, &head, true, LANDED)?
+        };
         return Ok(Pushed {
             checkout: top.to_owned(),
             remote: remote.to_owned(),
@@ -681,16 +737,28 @@ fn push_once(
         true => "onto the remote's newest commits",
         false => WITHOUT_THEIRS,
     };
+    let is_landing = at != head;
+    let landing_commits: HashSet<String> = if is_landing {
+        git(top, &["rev-list", &format!("{at}..{head}")])?
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let base = base.ok_or_else(|| cannot_go_alone(last_mine))?;
     let mut tip = base.clone();
     let mut going: Vec<(&Unpushed, Option<String>)> = Vec::new();
     let mut rebased: HashMap<String, String> = HashMap::new();
     let mut blocked: Vec<Blocked> = Vec::new();
-    for (at, commit) in unpushed.iter().enumerate() {
+    for (idx, commit) in unpushed.iter().enumerate() {
         if !commit.mine {
             continue;
         }
         let before = tip.clone();
+        // Never silently drop pre-existing local commits that were not part of this land attempt.
+        let can_drop =
+            moved && drop_clashing && (!is_landing || landing_commits.contains(&commit.id));
         match replay(signing, top, &tip, &[commit], clash) {
             Ok(next) => {
                 let made = (next != before).then(|| next.clone());
@@ -700,21 +768,42 @@ fn push_once(
                 tip = next;
                 going.push((commit, made));
             }
-            Err(_) if moved && drop_clashing => blocked.push(Blocked {
+            Err(_) if can_drop => blocked.push(Blocked {
                 id: commit.id.clone(),
                 subject: commit.subject.clone(),
                 files: clashes(top, &tip, &commit.id),
                 owners: Vec::new(),
             }),
             Err(why) => {
-                let with_theirs: Vec<&Unpushed> = unpushed.iter().take(at + 1).collect();
+                let with_theirs: Vec<&Unpushed> = unpushed.iter().take(idx + 1).collect();
                 let stuck = !moved || replay(signing, top, &base, &with_theirs, clash).is_ok();
                 return Err(match stuck {
-                    true => cannot_go_alone(at),
+                    true => cannot_go_alone(idx),
                     false => Attempt::Failed(format!("{why}; pull and settle it, then push again")),
                 });
             }
         }
+    }
+    if is_landing && going.is_empty() && !blocked.is_empty() {
+        let detail: Vec<String> = blocked
+            .iter()
+            .map(|off| {
+                if off.files.is_empty() {
+                    format!("{} {} does not apply {clash}", short(&off.id), off.subject)
+                } else {
+                    format!(
+                        "{} {} clashes in {}",
+                        short(&off.id),
+                        off.subject,
+                        off.files.join(", ")
+                    )
+                }
+            })
+            .collect();
+        return Err(Attempt::Failed(format!(
+            "{}; sync and settle it, then land again",
+            detail.join("; ")
+        )));
     }
     let left: Vec<&Unpushed> = (unpushed.iter())
         .filter(|commit| !going.iter().any(|(gone, _)| gone.id == commit.id))
@@ -722,14 +811,15 @@ fn push_once(
         .collect();
     let pushed_list: Vec<String> = going
         .iter()
-        .map(|(commit, made)| {
-            let id = made.as_deref().unwrap_or(&commit.id);
-            match commit.by.as_str() {
+        .filter_map(|(commit, made)| {
+            let id = made.as_deref()?;
+            Some(match commit.by.as_str() {
                 NO_AGENT => format!("{} {}", short(id), commit.subject),
                 by => format!("{} {} (by {by})", short(id), commit.subject),
-            }
+            })
         })
         .collect();
+    let needs_push = tip != base;
     let pushed = Pushed {
         checkout: top.to_owned(),
         remote: remote.to_owned(),
@@ -752,19 +842,6 @@ fn push_once(
         tip: None,
         rebased: HashMap::new(),
     };
-    let landing = at != head;
-    if going.is_empty() && pushed.blocked.is_empty() {
-        let rebased_branch =
-            !landing || rebase_branch(signing, top, branch, &at, &head, true, LANDED)?;
-        return Ok(Pushed {
-            note: match rebased_branch {
-                true => pushed.note.clone(),
-                false => Some(not_landed_here(remote, branch)),
-            },
-            rebased,
-            ..pushed
-        });
-    }
     let mut rebuilt = tip.clone();
     for commit in &left {
         let before = rebuilt.clone();
@@ -778,32 +855,49 @@ fn push_once(
         return Err(cannot_go_alone(last_mine));
     }
     land::steps(top, branch, &at, &rebuilt)?;
-    let output = send(top, remote, &format!("{tip}:refs/heads/{branch}"), &[])?;
-    let rebased_branch = rebase_branch(
-        signing,
-        top,
-        branch,
-        &at,
-        &rebuilt,
-        moved || landing,
-        match landing {
-            true => LANDED,
-            false => "push: other agents' unpushed commits go after the pushed ones",
-        },
-    )?;
-    let moving = (!rebased_branch).then(|| match landing {
+    let output = if needs_push {
+        send(top, remote, &format!("{tip}:refs/heads/{branch}"), &[])?
+    } else {
+        None
+    };
+    let rebased_branch = at == rebuilt
+        || rebase_branch(
+            signing,
+            top,
+            branch,
+            &at,
+            &rebuilt,
+            moved || is_landing,
+            match is_landing {
+                true => LANDED,
+                false => "push: other agents' unpushed commits go after the pushed ones",
+            },
+        )?;
+    let moving = (!rebased_branch).then(|| match is_landing {
         true => not_landed_here(remote, branch),
         false => format!(
             "{branch} moved while pushing, so it still holds your pushed commits as they were; run git pull --rebase in this checkout to drop them"
         ),
     });
+    let already_on_remote = !needs_push && pushed.blocked.is_empty() && left.is_empty();
+    let note = match (moving, pushed.note.clone()) {
+        (Some(moving), Some(waits)) => Some(format!("{waits} {moving}")),
+        (Some(moving), None) => Some(moving),
+        (None, Some(waits)) => Some(waits),
+        (None, None) if already_on_remote => {
+            Some("Every commit here is on the remote already.".to_owned())
+        }
+        (None, None) => None,
+    };
+    let final_tip = if needs_push || (rebased_branch && pushed.blocked.is_empty()) {
+        Some(tip)
+    } else {
+        None
+    };
     Ok(Pushed {
-        tip: Some(tip),
+        tip: final_tip,
         output,
-        note: match (moving, pushed.note.clone()) {
-            (Some(moving), Some(waits)) => Some(format!("{waits} {moving}")),
-            (moving, waits) => moving.or(waits),
-        },
+        note,
         rebased,
         ..pushed
     })
@@ -879,18 +973,23 @@ fn send(
     args.extend(flags);
     args.extend([remote, refspec]);
     let output = push.output(&args)?;
-    let said = crate::git::said(&output);
+    let all = crate::git::all_said(&output);
+    let said = crate::git::tail(&all);
     if output.status.success() {
         return Ok((!said.is_empty()).then_some(said));
     }
+    let lower = all.to_ascii_lowercase();
     let raced = [
         "non-fast-forward",
         "fetch first",
         "stale info",
         "cannot lock ref",
+        "failed to lock",
+        "remote contains work that you do not have",
+        "tip of your current branch is behind",
     ]
     .iter()
-    .any(|sign| said.contains(sign));
+    .any(|sign| lower.contains(sign));
     match raced {
         true => Err(Attempt::Raced),
         false => Err(Attempt::Failed(format!("git push failed: {said}"))),
@@ -950,6 +1049,39 @@ fn last_on_remote(top: &Path, remote: &str, head: &str) -> Result<Option<String>
     .map(line))
 }
 
+fn is_ancestor(top: &Path, earlier: &str, commit: &str) -> bool {
+    git(top, &["merge-base", "--is-ancestor", earlier, commit]).is_ok()
+}
+
+/// Whether every commit on `local` is already present on `remote_tip` (directly or as an
+/// equivalent patch with no local merges), so converging `local` to `remote_tip` drops no work.
+fn local_covered_by_remote(
+    top: &Path,
+    fork: Option<&str>,
+    remote_tip: &str,
+    local: &str,
+) -> Result<bool, String> {
+    if local == remote_tip || is_ancestor(top, local, remote_tip) {
+        return Ok(true);
+    }
+    let range = fork.map_or_else(|| local.to_owned(), |fork| format!("{fork}..{local}"));
+    if git(top, &["rev-list", "--merges", "--count", &range])?.trim() != "0" {
+        return Ok(false);
+    }
+    let missing = git(
+        top,
+        &[
+            "log",
+            "--cherry-pick",
+            "--right-only",
+            "--first-parent",
+            "--format=%H",
+            &format!("{remote_tip}...{local}"),
+        ],
+    )?;
+    Ok(missing.trim().is_empty())
+}
+
 /// Moves `branch` from `head` to `rebuilt`, the pushed commits first and the
 /// others after them, taking along commits others made on it meanwhile. With
 /// the remote `moved` on, the checkout's files take its new commits as landing
@@ -967,6 +1099,9 @@ fn rebase_branch(
     let mut from = head.to_owned();
     let mut onto = rebuilt.to_owned();
     for _ in 0..ATTEMPTS {
+        if from == onto {
+            return Ok(true);
+        }
         let Ok(steps) = land::steps(top, branch, &from, &onto) else {
             return Ok(false);
         };
@@ -984,6 +1119,12 @@ fn rebase_branch(
             return Ok(true);
         }
         let now = line(git(top, &["rev-parse", &target])?);
+        if now == onto {
+            return Ok(true);
+        }
+        if !is_ancestor(top, &from, &now) {
+            return Ok(false);
+        }
         let later = git(top, &["rev-list", "--reverse", &format!("{from}..{now}")])?;
         let later: Vec<Unpushed> = later
             .lines()

@@ -1512,9 +1512,10 @@ async fn put_on(core: &Arc<Core>, key: &Key, stacked: Stack) {
     if let Some(pushed) = &pushed {
         super::push::tell_sent_back(core, &tokio::runtime::Handle::current(), pushed);
     }
-    let sent_back = |agent: &str| {
-        (pushed.iter().flat_map(|pushed| &pushed.blocked))
-            .any(|blocked| blocked.owners.iter().any(|owner| owner == agent))
+    let sent_back = |agent: &str, commits: &[String]| {
+        (pushed.iter().flat_map(|pushed| &pushed.blocked)).any(|blocked| {
+            commits.contains(&blocked.id) || blocked.owners.iter().any(|owner| owner == agent)
+        })
     };
     for (waiting, commits, stays) in &landed {
         let stays = stays
@@ -1533,7 +1534,7 @@ async fn put_on(core: &Arc<Core>, key: &Key, stacked: Stack) {
             );
             let landed = format!("Landed {} on {}{local}.", titles(&key.0, commits), key.1);
             tell_lead(core, &waiting.agent, landed, true);
-        } else if sent_back(&waiting.agent) {
+        } else if sent_back(&waiting.agent, commits) {
             tell_lead(
                 core,
                 &waiting.agent,
@@ -1774,10 +1775,10 @@ fn landed(
     for laid in &stacked.laid {
         let waiting = &laid.waiting;
         let blocked = pushed.is_some_and(|pushed| {
-            pushed
-                .blocked
-                .iter()
-                .any(|blocked| blocked.owners.iter().any(|owner| owner == &waiting.agent))
+            pushed.blocked.iter().any(|blocked| {
+                laid.commits.contains(&blocked.id)
+                    || blocked.owners.iter().any(|owner| owner == &waiting.agent)
+            })
         });
         let landed_commits = resolved_landed_commits(laid, pushed, blocked);
         let own_tip = landed_commits
@@ -2745,6 +2746,25 @@ async fn rust_check_at(
         .map_err(|error| error.to_string())
 }
 
+/// Whether a changed path affects dependency resolution, feature unification, or build/lint
+/// settings across the entire Cargo workspace and therefore requires workspace-wide clippy.
+fn is_workspace_rust_trigger(path: &str, members: &[Member]) -> bool {
+    let trimmed = path.trim_start_matches("./");
+    if WORKSPACE_FILES.contains(&trimmed)
+        || trimmed.starts_with(".cargo/")
+        || trimmed == ".config/hakari.toml"
+        || trimmed == "crates/workspace-hack"
+        || trimmed.starts_with("crates/workspace-hack/")
+        || trimmed.ends_with("/Cargo.lock")
+    {
+        return true;
+    }
+    if let Some(dir) = trimmed.strip_suffix("/Cargo.toml") {
+        return members.iter().any(|member| member.dir == dir) || dir.starts_with("patches/");
+    }
+    owner(members, trimmed).is_some_and(|member| member.name == "workspace-hack")
+}
+
 /// The check for what changed from `from` to `to`, with what to call it:
 /// rustfmt and `cargo clippy --no-deps` of the crates it changes or whose files
 /// they read, of every crate when it changes how they all build or lint, none
@@ -2764,8 +2784,9 @@ fn rust_check(
         .split('\0')
         .filter(|path| !path.is_empty())
         .collect();
-    let every =
-        (changed.iter()).any(|path| WORKSPACE_FILES.contains(path) || path.starts_with(".cargo/"));
+    let every = changed
+        .iter()
+        .any(|path| is_workspace_rust_trigger(path, members));
     let reads = reads(repo, to, members);
     let mut changed_crates = BTreeSet::new();
     for path in changed {
@@ -4050,6 +4071,166 @@ mod tests {
             notice_b.contains(&shorts(&landed_on_main[2..4]))
                 && !notice_b.contains(&shorts(&pre_b)),
             "agent B notice must report post-rebase SHAs, not pre-rebase: {notice_b}"
+        );
+    }
+
+    #[test]
+    fn rust_check_widens_to_workspace_for_manifests_lock_and_workspace_hack() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(repo, &["init", "-b", "main"]).unwrap();
+        git(repo, &["config", "user.email", "test@example.com"]).unwrap();
+        git(repo, &["config", "user.name", "Test"]).unwrap();
+
+        std::fs::create_dir_all(repo.join("crates/alpha/src")).unwrap();
+        std::fs::create_dir_all(repo.join("crates/beta/src")).unwrap();
+        std::fs::create_dir_all(repo.join("crates/workspace-hack/src")).unwrap();
+        std::fs::create_dir_all(repo.join(".cargo")).unwrap();
+        std::fs::write(repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::write(repo.join("Cargo.lock"), "# lock v1\n").unwrap();
+        std::fs::write(repo.join("rust-toolchain.toml"), "[toolchain]\n").unwrap();
+        std::fs::write(repo.join(".cargo/config.toml"), "[build]\n").unwrap();
+        std::fs::write(
+            repo.join("crates/alpha/Cargo.toml"),
+            "[package]\nname = \"alpha\"\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("crates/alpha/src/lib.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::write(
+            repo.join("crates/beta/Cargo.toml"),
+            "[package]\nname = \"beta\"\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("crates/beta/src/lib.rs"), "pub fn b() {}\n").unwrap();
+        std::fs::write(
+            repo.join("crates/workspace-hack/Cargo.toml"),
+            "[package]\nname = \"workspace-hack\"\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("crates/workspace-hack/src/lib.rs"), "// hack\n").unwrap();
+        git(repo, &["add", "."]).unwrap();
+        git(repo, &["commit", "-m", "init"]).unwrap();
+        let mut prev = line(git(repo, &["rev-parse", "HEAD"]).unwrap());
+
+        let members = vec![
+            Member {
+                name: "alpha".to_owned(),
+                dir: "crates/alpha".to_owned(),
+            },
+            Member {
+                name: "beta".to_owned(),
+                dir: "crates/beta".to_owned(),
+            },
+            Member {
+                name: "workspace-hack".to_owned(),
+                dir: "crates/workspace-hack".to_owned(),
+            },
+        ];
+
+        let commit_edit = |path: &str, body: &str, msg: &str| -> String {
+            std::fs::write(repo.join(path), body).unwrap();
+            git(repo, &["add", path]).unwrap();
+            git(repo, &["commit", "-m", msg]).unwrap();
+            line(git(repo, &["rev-parse", "HEAD"]).unwrap())
+        };
+
+        // 1. Editing crates/workspace-hack/Cargo.toml widens to --workspace.
+        let rev = commit_edit(
+            "crates/workspace-hack/Cargo.toml",
+            "[package]\nname = \"workspace-hack\"\n# edited\n",
+            "edit workspace-hack manifest",
+        );
+        let (label, cmd) = rust_check(repo, &members, &prev, &rev)
+            .unwrap()
+            .expect("workspace-hack Cargo.toml check");
+        assert_eq!(label, "rustfmt and cargo clippy on every crate");
+        assert!(
+            cmd.contains(
+                "cargo clippy --workspace --no-deps --all-targets --all-features -- -D warnings"
+            ),
+            "expected workspace clippy for workspace-hack Cargo.toml: {cmd}"
+        );
+        prev = rev;
+
+        // 2. Editing any file under crates/workspace-hack/** widens to --workspace even if
+        //    workspace-hack is omitted from members.
+        let rev = commit_edit(
+            "crates/workspace-hack/src/lib.rs",
+            "// hack updated\n",
+            "edit workspace-hack src",
+        );
+        let members_without_hack = &members[..2];
+        let (label, cmd) = rust_check(repo, members_without_hack, &prev, &rev)
+            .unwrap()
+            .expect("workspace-hack src check");
+        assert_eq!(label, "rustfmt and cargo clippy on every crate");
+        assert!(cmd.contains("cargo clippy --workspace"), "{cmd}");
+        prev = rev;
+
+        // 3. Editing a member crate's Cargo.toml widens to --workspace.
+        let rev = commit_edit(
+            "crates/alpha/Cargo.toml",
+            "[package]\nname = \"alpha\"\n# dep change\n",
+            "edit member Cargo.toml",
+        );
+        let (label, cmd) = rust_check(repo, &members, &prev, &rev)
+            .unwrap()
+            .expect("member Cargo.toml check");
+        assert_eq!(label, "rustfmt and cargo clippy on every crate");
+        assert!(cmd.contains("cargo clippy --workspace"), "{cmd}");
+        prev = rev;
+
+        // 4. Editing Cargo.lock, root Cargo.toml, rust-toolchain.toml, or .cargo/config.toml
+        //    widens to --workspace.
+        for (path, body, msg) in [
+            ("Cargo.lock", "# lock v2\n", "edit Cargo.lock"),
+            (
+                "Cargo.toml",
+                "[workspace]\n# updated\n",
+                "edit root Cargo.toml",
+            ),
+            (
+                "rust-toolchain.toml",
+                "[toolchain]\nchannel = \"1.88\"\n",
+                "edit rust-toolchain.toml",
+            ),
+            (
+                ".cargo/config.toml",
+                "[build]\njobs = 4\n",
+                "edit cargo config",
+            ),
+        ] {
+            let rev = commit_edit(path, body, msg);
+            let (label, cmd) = rust_check(repo, &members, &prev, &rev)
+                .unwrap()
+                .unwrap_or_else(|| panic!("expected workspace check for {path}"));
+            assert_eq!(label, "rustfmt and cargo clippy on every crate", "{path}");
+            assert!(
+                cmd.contains("cargo clippy --workspace"),
+                "expected workspace clippy for {path}: {cmd}"
+            );
+            prev = rev;
+        }
+
+        // 5. Editing a single crate's .rs file stays fast-scoped to -p alpha.
+        let rev = commit_edit(
+            "crates/alpha/src/lib.rs",
+            "pub fn a() -> u32 { 42 }\n",
+            "edit alpha lib.rs",
+        );
+        let (label, cmd) = rust_check(repo, &members, &prev, &rev)
+            .unwrap()
+            .expect("scoped alpha check");
+        assert_eq!(label, "rustfmt and cargo clippy on alpha");
+        assert!(
+            cmd.contains(
+                "cargo clippy -p alpha --no-deps --all-targets --all-features -- -D warnings"
+            ),
+            "expected scoped clippy for single .rs edit: {cmd}"
+        );
+        assert!(
+            !cmd.contains("--workspace") && !cmd.contains("-p beta"),
+            "single .rs edit must not widen to workspace or beta: {cmd}"
         );
     }
 }

@@ -326,3 +326,464 @@ fn release_lines_allow_merge_commits_while_main_stays_linear_and_protected() {
     assert_eq!(release_line(&work), None);
     assert!(!protected(&work, "origin", "feat/hotfix"));
 }
+
+#[cfg(unix)]
+fn install_once_racing_pre_push_hook(work: &Path, marker: &Path, peer_script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let hook = work.join(".git/hooks/pre-push");
+    let script = format!(
+        "#!/bin/sh\nset -eu\nif [ ! -f '{}' ]; then\n  touch '{}'\n  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX\n  {}\nfi\nexit 0\n",
+        marker.display(),
+        marker.display(),
+        peer_script
+    );
+    std::fs::write(&hook, script).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_disjoint_push_race_retries_and_converges_without_divergence() {
+    let root = tempfile::tempdir().unwrap();
+    let root = sikemux_process::files::real_path(root.path()).unwrap();
+    let remote = root.join("remote.git");
+    let work = root.join("work");
+    let peer = root.join("peer");
+    git_in(&root, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+    git_in(&root, &["clone", "-q", &remote.to_string_lossy(), "work"]);
+    git_in(&work, &["checkout", "-q", "-b", "main"]);
+    commit(&work, "base.txt", "base\n", "base");
+    git_in(&work, &["push", "-q", "-u", "origin", "main"]);
+    let m0 = line(git_in(&work, &["rev-parse", "main"]));
+
+    // Prepare peer with a disjoint commit ready to race during work's first push attempt.
+    git_in(&root, &["clone", "-q", &remote.to_string_lossy(), "peer"]);
+    commit(&peer, "peer.txt", "from peer\n", "peer: disjoint");
+    let peer_sha = line(git_in(&peer, &["rev-parse", "main"]));
+
+    // Worker cuts a branch from m0 and adds a disjoint commit, while main checkout keeps dirty wip.
+    git_in(&work, &["checkout", "-q", "-b", "worker"]);
+    commit(&work, "worker.txt", "from worker\n", "worker: disjoint");
+    let worker_sha = line(git_in(&work, &["rev-parse", "HEAD"]));
+    git_in(&work, &["checkout", "-q", "main"]);
+    std::fs::write(work.join("dirty.txt"), "local wip\n").unwrap();
+
+    // Inject a true mid-push non-fast-forward race on the first push attempt.
+    let marker = root.join("raced-once");
+    install_once_racing_pre_push_hook(
+        &work,
+        &marker,
+        &format!("git -C '{}' push -q origin main", peer.display()),
+    );
+
+    let landing = Landing {
+        branch: "main",
+        from: &m0,
+        to: &worker_sha,
+    };
+    let signing = Signing {
+        key: None,
+        hosts: Vec::new(),
+    };
+    let pushed = push_holding(
+        &work,
+        "origin",
+        |_| Ok((true, "worker".to_owned())),
+        true,
+        false,
+        &signing,
+        Some(&landing),
+    )
+    .unwrap();
+
+    assert!(
+        marker.exists(),
+        "racing hook should have fired on attempt 1"
+    );
+    let remote_tip = line(git_in(&remote, &["rev-parse", "refs/heads/main"]));
+    let local_tip = line(git_in(&work, &["rev-parse", "refs/heads/main"]));
+    let tracking_tip = line(git_in(&work, &["rev-parse", "refs/remotes/origin/main"]));
+    assert_eq!(local_tip, remote_tip);
+    assert_eq!(tracking_tip, remote_tip);
+    assert_eq!(
+        git_in(
+            &work,
+            &[
+                "rev-list",
+                "--left-right",
+                "--count",
+                "refs/heads/main...refs/remotes/origin/main"
+            ]
+        ),
+        "0\t0"
+    );
+    assert_ne!(remote_tip, worker_sha, "commit should have been rebased");
+    assert_eq!(
+        line(git_in(&remote, &["rev-parse", "refs/heads/main^"])),
+        peer_sha
+    );
+    assert_eq!(pushed.rebased.get(&worker_sha), Some(&remote_tip));
+    assert_eq!(pushed.tip.as_deref(), Some(remote_tip.as_str()));
+    assert_eq!(
+        std::fs::read_to_string(work.join("worker.txt")).unwrap(),
+        "from worker\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(work.join("peer.txt")).unwrap(),
+        "from peer\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(work.join("dirty.txt")).unwrap(),
+        "local wip\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_identical_patch_push_race_converges_local_main_to_origin() {
+    let root = tempfile::tempdir().unwrap();
+    let root = sikemux_process::files::real_path(root.path()).unwrap();
+    let remote = root.join("remote.git");
+    let work = root.join("work");
+    let peer = root.join("peer");
+    git_in(&root, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+    git_in(&root, &["clone", "-q", &remote.to_string_lossy(), "work"]);
+    git_in(&work, &["checkout", "-q", "-b", "main"]);
+    commit(
+        &work,
+        "ctx.txt",
+        "line1\nline2\nline3\nline4\nline5\nline6\n",
+        "base",
+    );
+    git_in(&work, &["push", "-q", "-u", "origin", "main"]);
+    let m0 = line(git_in(&work, &["rev-parse", "main"]));
+
+    // Variant A: mid-push race where origin/main receives a newer commit + identical patch.
+    git_in(&root, &["clone", "-q", &remote.to_string_lossy(), "peer"]);
+    commit(&peer, "other.txt", "other\n", "peer: earlier commit");
+    commit(&peer, "same.txt", "identical patch\n", "peer: same fix");
+    let peer_tip = line(git_in(&peer, &["rev-parse", "main"]));
+
+    git_in(&work, &["checkout", "-q", "-b", "worker-same"]);
+    commit(&work, "same.txt", "identical patch\n", "worker: same fix");
+    let worker_sha = line(git_in(&work, &["rev-parse", "HEAD"]));
+    git_in(&work, &["checkout", "-q", "main"]);
+    std::fs::write(work.join("dirty.txt"), "keep dirty\n").unwrap();
+
+    let marker = root.join("raced-identical");
+    install_once_racing_pre_push_hook(
+        &work,
+        &marker,
+        &format!("git -C '{}' push -q origin main", peer.display()),
+    );
+
+    let landing = Landing {
+        branch: "main",
+        from: &m0,
+        to: &worker_sha,
+    };
+    let signing = Signing {
+        key: None,
+        hosts: Vec::new(),
+    };
+    let pushed = push_holding(
+        &work,
+        "origin",
+        |_| Ok((true, "worker".to_owned())),
+        true,
+        false,
+        &signing,
+        Some(&landing),
+    )
+    .unwrap();
+
+    assert!(marker.exists());
+    assert_eq!(
+        line(git_in(&work, &["rev-parse", "refs/heads/main"])),
+        peer_tip
+    );
+    assert_eq!(
+        line(git_in(&work, &["rev-parse", "refs/remotes/origin/main"])),
+        peer_tip
+    );
+    assert_eq!(
+        git_in(
+            &work,
+            &[
+                "rev-list",
+                "--left-right",
+                "--count",
+                "refs/heads/main...refs/remotes/origin/main"
+            ]
+        ),
+        "0\t0",
+        "local main must converge to origin/main rather than stranding duplicate commit"
+    );
+    assert_eq!(pushed.tip.as_deref(), Some(peer_tip.as_str()));
+    assert_eq!(
+        std::fs::read_to_string(work.join("dirty.txt")).unwrap(),
+        "keep dirty\n"
+    );
+    let _ = std::fs::remove_file(work.join(".git/hooks/pre-push"));
+
+    // Variant B: shifted-context identical tree change (patch-id differs, replay produces empty).
+    let m1 = line(git_in(&work, &["rev-parse", "refs/heads/main"]));
+    git_in(&work, &["checkout", "-q", "-b", "worker-ctx"]);
+    commit(
+        &work,
+        "ctx.txt",
+        "line1\nline2\nline3\nline4\nLINE5\nline6\n",
+        "worker: line5",
+    );
+    let worker_ctx_sha = line(git_in(&work, &["rev-parse", "HEAD"]));
+    git_in(&work, &["checkout", "-q", "main"]);
+
+    commit(
+        &peer,
+        "ctx.txt",
+        "LINE1\nline2\nline3\nline4\nLINE5\nline6\n",
+        "peer: line1 and line5",
+    );
+    git_in(&peer, &["push", "-q", "origin", "main"]);
+    let peer_ctx_tip = line(git_in(&peer, &["rev-parse", "main"]));
+
+    let ctx_landing = Landing {
+        branch: "main",
+        from: &m1,
+        to: &worker_ctx_sha,
+    };
+    let pushed_ctx = push_holding(
+        &work,
+        "origin",
+        |_| Ok((true, "worker".to_owned())),
+        true,
+        false,
+        &signing,
+        Some(&ctx_landing),
+    )
+    .unwrap();
+    assert_eq!(
+        line(git_in(&work, &["rev-parse", "refs/heads/main"])),
+        peer_ctx_tip
+    );
+    assert_eq!(
+        git_in(
+            &work,
+            &[
+                "rev-list",
+                "--left-right",
+                "--count",
+                "refs/heads/main...refs/remotes/origin/main"
+            ]
+        ),
+        "0\t0"
+    );
+    assert_eq!(pushed_ctx.tip.as_deref(), Some(peer_ctx_tip.as_str()));
+    assert!(pushed_ctx.pushed.is_empty());
+
+    // Variant C: local main already holds an unpushed duplicate commit when push runs.
+    commit(&peer, "extra.txt", "extra\n", "peer: extra");
+    commit(&peer, "dup.txt", "dup body\n", "peer: dup");
+    git_in(&peer, &["push", "-q", "origin", "main"]);
+    let peer_dup_tip = line(git_in(&peer, &["rev-parse", "main"]));
+
+    commit(&work, "dup.txt", "dup body\n", "local: dup");
+    let pushed_local = push_holding(
+        &work,
+        "origin",
+        |_| Ok((true, "worker".to_owned())),
+        true,
+        false,
+        &signing,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        line(git_in(&work, &["rev-parse", "refs/heads/main"])),
+        peer_dup_tip
+    );
+    assert_eq!(
+        git_in(
+            &work,
+            &[
+                "rev-list",
+                "--left-right",
+                "--count",
+                "refs/heads/main...refs/remotes/origin/main"
+            ]
+        ),
+        "0\t0"
+    );
+    assert_eq!(pushed_local.tip.as_deref(), Some(peer_dup_tip.as_str()));
+    assert_eq!(
+        std::fs::read_to_string(work.join("dirty.txt")).unwrap(),
+        "keep dirty\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn conflicting_push_race_and_unrelated_local_commits_fail_closed_safely() {
+    let root = tempfile::tempdir().unwrap();
+    let root = sikemux_process::files::real_path(root.path()).unwrap();
+    let remote = root.join("remote.git");
+    let work = root.join("work");
+    let peer = root.join("peer");
+    git_in(&root, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+    git_in(&root, &["clone", "-q", &remote.to_string_lossy(), "work"]);
+    git_in(&work, &["checkout", "-q", "-b", "main"]);
+    commit(&work, "shared.txt", "base\n", "base");
+    commit(&work, "peer_dirty.txt", "base\n", "peer dirty base");
+    git_in(&work, &["push", "-q", "-u", "origin", "main"]);
+    let m0 = line(git_in(&work, &["rev-parse", "main"]));
+
+    git_in(&root, &["clone", "-q", &remote.to_string_lossy(), "peer"]);
+    commit(&peer, "shared.txt", "remote change\n", "peer: conflict");
+    let peer_conflict_sha = line(git_in(&peer, &["rev-parse", "main"]));
+
+    // Subcase A: mid-push conflict race leaves local main at pre-land m0 and dirty files intact.
+    git_in(&work, &["checkout", "-q", "-b", "worker-conflict"]);
+    commit(&work, "shared.txt", "worker change\n", "worker: conflict");
+    let worker_sha = line(git_in(&work, &["rev-parse", "HEAD"]));
+    git_in(&work, &["checkout", "-q", "main"]);
+    std::fs::write(work.join("dirty.txt"), "do not touch\n").unwrap();
+
+    let marker = root.join("raced-conflict");
+    install_once_racing_pre_push_hook(
+        &work,
+        &marker,
+        &format!("git -C '{}' push -q origin main", peer.display()),
+    );
+
+    let landing = Landing {
+        branch: "main",
+        from: &m0,
+        to: &worker_sha,
+    };
+    let signing = Signing {
+        key: None,
+        hosts: Vec::new(),
+    };
+    let err = push_holding(
+        &work,
+        "origin",
+        |_| Ok((true, "worker".to_owned())),
+        true,
+        false,
+        &signing,
+        Some(&landing),
+    )
+    .err()
+    .expect("conflicting push race must fail closed");
+    let err_msg = String::from(err);
+    assert!(
+        err_msg.contains("shared.txt"),
+        "expected conflicting file in error: {err_msg}"
+    );
+    assert!(marker.exists());
+    assert_eq!(line(git_in(&work, &["rev-parse", "refs/heads/main"])), m0);
+    assert_eq!(
+        line(git_in(&remote, &["rev-parse", "refs/heads/main"])),
+        peer_conflict_sha
+    );
+    assert_eq!(
+        git_in(
+            &work,
+            &[
+                "rev-list",
+                "--left-right",
+                "--count",
+                "refs/heads/main...refs/remotes/origin/main"
+            ]
+        ),
+        "0\t1",
+        "local main must stay cleanly behind origin/main, never diverged"
+    );
+    assert_eq!(
+        std::fs::read_to_string(work.join("dirty.txt")).unwrap(),
+        "do not touch\n"
+    );
+    let _ = std::fs::remove_file(work.join(".git/hooks/pre-push"));
+
+    // Subcase B: dirty file clash with origin/main on identical-patch race fails closed.
+    commit(&peer, "peer_dirty.txt", "remote edit\n", "peer: dirty file");
+    commit(&peer, "same_b.txt", "same b\n", "peer: same b");
+    git_in(&peer, &["push", "-q", "origin", "main"]);
+
+    git_in(&work, &["checkout", "-q", "-b", "worker-same-b", &m0]);
+    commit(&work, "same_b.txt", "same b\n", "worker: same b");
+    let worker_same_b = line(git_in(&work, &["rev-parse", "HEAD"]));
+    git_in(&work, &["checkout", "-q", "main"]);
+    std::fs::write(work.join("peer_dirty.txt"), "my uncommitted edit\n").unwrap();
+
+    let dirty_landing = Landing {
+        branch: "main",
+        from: &m0,
+        to: &worker_same_b,
+    };
+    assert!(push_holding(
+        &work,
+        "origin",
+        |_| Ok((true, "worker".to_owned())),
+        true,
+        false,
+        &signing,
+        Some(&dirty_landing),
+    )
+    .is_err());
+    assert_eq!(line(git_in(&work, &["rev-parse", "refs/heads/main"])), m0);
+    assert_eq!(
+        std::fs::read_to_string(work.join("peer_dirty.txt")).unwrap(),
+        "my uncommitted edit\n"
+    );
+    // Restore clean peer_dirty.txt before Subcase C.
+    git_in(&work, &["checkout", "--", "peer_dirty.txt"]);
+
+    // Subcase C: pre-existing unrelated local commit on main is never destroyed on conflict.
+    commit(
+        &work,
+        "shared.txt",
+        "precious local commit\n",
+        "local: unrelated",
+    );
+    let local_commit = line(git_in(&work, &["rev-parse", "refs/heads/main"]));
+    git_in(&work, &["checkout", "-q", "-b", "worker-on-local"]);
+    commit(&work, "extra_w.txt", "worker on top\n", "worker: on top");
+    let worker_on_local = line(git_in(&work, &["rev-parse", "HEAD"]));
+    git_in(&work, &["checkout", "-q", "main"]);
+
+    let on_local_landing = Landing {
+        branch: "main",
+        from: &local_commit,
+        to: &worker_on_local,
+    };
+    let err = push_holding(
+        &work,
+        "origin",
+        |_| Ok((true, "worker".to_owned())),
+        true,
+        false,
+        &signing,
+        Some(&on_local_landing),
+    )
+    .err()
+    .expect("clashing pre-existing local commit must fail closed without dropping it");
+    let err_msg = String::from(err);
+    assert!(
+        err_msg.contains("does not apply"),
+        "unexpected error: {err_msg}"
+    );
+    assert_eq!(
+        line(git_in(&work, &["rev-parse", "refs/heads/main"])),
+        local_commit,
+        "pre-existing local commit must remain intact on main"
+    );
+    assert_eq!(
+        std::fs::read_to_string(work.join("shared.txt")).unwrap(),
+        "precious local commit\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(work.join("dirty.txt")).unwrap(),
+        "do not touch\n"
+    );
+}
