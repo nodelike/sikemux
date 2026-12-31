@@ -809,6 +809,36 @@ impl Memory {
         self.rev.load(Ordering::Acquire)
     }
 
+    /// Reloads hydrated stores from `memory.sqlite3` into live RAM without restarting the core,
+    /// preserving transient runtime mappings (`keys`, `spaces`, `shared`, `wide`) and notifying
+    /// connected clients.
+    pub(crate) fn reload_from_db(core: &Core) -> Result<usize, String> {
+        let memory = core.memory();
+        let reloaded = {
+            let mut db = memory.db.locked();
+            db.reload()
+                .map_err(|error| format!("reload memory.sqlite3: {error}"))?
+        };
+        let count = reloaded.len();
+        {
+            let mut state = memory.state.locked();
+            for mut held in reloaded {
+                if let Some(existing) = state.held.get(&held.key) {
+                    if matches!(existing.seeding, Some(Seeding::Reading { .. })) {
+                        held.seeding = existing.seeding.clone();
+                    }
+                } else if matches!(held.seeding, Some(Seeding::Reading { .. })) {
+                    held.seeding = None;
+                }
+                state.held.insert(held.key.clone(), held);
+            }
+        }
+        memory.rev.fetch_add(1, Ordering::AcqRel);
+        memory.wake.now();
+        tell_clients(core, false);
+        Ok(count)
+    }
+
     pub(crate) fn db(&self) -> &Mutex<db::Db> {
         &self.db
     }

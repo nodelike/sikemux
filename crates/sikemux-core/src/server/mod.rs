@@ -148,7 +148,7 @@ mod outbound_budget;
 pub mod outside;
 pub(crate) use sikemux_repo::server::overlap;
 pub(crate) use sikemux_serve::server::part;
-mod parts;
+pub(crate) mod parts;
 pub(crate) use sikemux_repo::server::person_calls;
 pub mod pictures;
 mod pins;

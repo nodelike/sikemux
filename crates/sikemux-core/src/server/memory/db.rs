@@ -330,6 +330,13 @@ impl Db {
         }
     }
 
+    /// Reloads all non-deleted stores and entries from `memory.sqlite3` after external
+    /// hydration (e.g. Cloud State pull), resetting the dirty-write fingerprint cache.
+    pub(super) fn reload(&mut self) -> rusqlite::Result<Vec<Held>> {
+        self.written.clear();
+        self.load()
+    }
+
     fn load(&mut self) -> rusqlite::Result<Vec<Held>> {
         let mut stores: BTreeMap<String, Held> = BTreeMap::new();
         {
@@ -361,9 +368,12 @@ impl Db {
                 }
             }
         }
-        let mut entries = self
-            .connection
-            .prepare("SELECT key, kind, id, nth, pos, body FROM entries ORDER BY key, kind, pos")?;
+        let mut entries = self.connection.prepare(
+            "SELECT key, kind, id, nth, pos, body
+             FROM entries
+             WHERE deleted_at_ms IS NULL
+             ORDER BY key, kind, pos",
+        )?;
         let rows = entries.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,

@@ -339,6 +339,7 @@ async fn upload_identity_bundle(
             epoch: generation,
             size_bytes,
             ttl_seconds: None,
+            expected_version: None,
         })
         .await?;
     api.upload_blob(&ticket.upload_url, envelope).await?;
@@ -350,6 +351,7 @@ async fn upload_identity_bundle(
             content_hmac,
             ttl_seconds: None,
             no_expiry: None,
+            expected_version: None,
         },
     )
     .await?;

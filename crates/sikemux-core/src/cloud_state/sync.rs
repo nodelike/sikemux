@@ -12,7 +12,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -22,14 +22,16 @@ use sha2::{Digest, Sha256};
 use sikemux_crypto::object::{ObjectDek, ObjectPlace};
 use sikemux_fold::ChatEvent;
 use sikemux_process::files::write_atomic;
+use sikemux_process::sync::Locked;
 use sikemux_remote::server::cloud_state::{
-    brain_object_id, chat_archive_object_id, chunked_envelope_cipher_range, media_blob_object_id,
-    open_chunked_envelope, open_chunked_envelope_range, parse_chunked_envelope_header,
+    brain_object_id, chat_archive_object_id, chunked_envelope_cipher_range, cloud_state_conflict,
+    is_cloud_state_forbidden, media_blob_object_id, open_chunked_envelope,
+    open_chunked_envelope_range, org_project_scope_id, parse_chunked_envelope_header,
     seal_chunked_envelope, source_blob_object_id, unlock_from_local_keychain, CloudStateApi,
-    CloudStateCompactRequest, CloudStateDeltaAppend, CloudStateObjectDeleteResult,
-    CloudStateObjectUploadCommit, CloudStateObjectUploadStart, CloudStateTier,
-    HttpCloudStateClient, LocalCloudStateMeta, ScopeKeyManager, SystemKeychainStore,
-    ENVELOPE_HEADER_PROBE_BYTES,
+    CloudStateCompactRequest, CloudStateDeltaAppend, CloudStateObjectConflictDetail,
+    CloudStateObjectDeleteResult, CloudStateObjectUploadCommit, CloudStateObjectUploadStart,
+    CloudStateTier, HttpCloudStateClient, LocalCloudStateMeta, ScopeKeyManager, ScopeSealKey,
+    SystemKeychainStore, ENVELOPE_HEADER_PROBE_BYTES,
 };
 use sikemux_remote::server::registry::ServerContext;
 use sikemux_remote::server::remote_state::RemoteParts;
@@ -37,8 +39,8 @@ use tokio::sync::Mutex;
 
 use super::archive::{fold_log, fold_reader, ArchiveBlob};
 use super::brain::{
-    capture_brain, hydrate_brain, is_forbidden_cloud_path, row_matches_cloud_scope, BrainSnapshot,
-    HydrationReport, SEARCH_INDEX_FILE,
+    capture_brain, hydrate_brain, is_forbidden_cloud_path, is_foreign_host_path,
+    row_matches_cloud_scope, BrainSnapshot, HydrationReport, SEARCH_INDEX_FILE,
 };
 use super::manifest::Manifest;
 use super::redact::{Redactor, Scope};
@@ -46,12 +48,17 @@ use super::restore::{
     encode_restored_log_zst, referenced_media_blob_ids, restore_archive, RestoredChat,
 };
 use super::source_blobs::SourceBlobCache;
+use crate::server::board_state::BoardParts;
+use crate::server::changed::{ChangedCore, What};
+use crate::server::parts::Parts;
 use crate::server::workspace_state::WorkspaceParts;
 
 const DEFAULT_BRAIN_DEBOUNCE: Duration = Duration::from_secs(5);
 const DEFAULT_ARCHIVE_IDLE_DEBOUNCE: Duration = Duration::from_secs(15);
 const BACKGROUND_SWEEP_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const DEFAULT_COMPACT_AFTER_DELTAS: usize = 16;
+const MAX_CAS_ATTEMPTS: usize = 4;
+const DENIED_SCOPE_COOLDOWN: Duration = Duration::from_secs(15 * 60);
 
 /// Policy knobs controlling privacy, redaction, and sync cadence for a host.
 #[derive(Clone, Debug)]
@@ -89,6 +96,9 @@ pub enum BrainSyncOutcome {
     Uploaded {
         object_id: String,
         epoch: u32,
+        version: u32,
+        cas_retries: usize,
+        merged_report: Option<Box<HydrationReport>>,
         sha256: String,
         bytes: usize,
         manifest_records: usize,
@@ -134,7 +144,7 @@ pub enum PullMergeOutcome {
         object_id: String,
         epoch: u32,
         content_hmac: String,
-        report: HydrationReport,
+        report: Box<HydrationReport>,
         dirty_scopes_synced: usize,
     },
 }
@@ -156,6 +166,7 @@ pub struct CloudStateSyncEngine {
     server_id: String,
     source_blob_cache: SourceBlobCache,
     mirror_cache_base: Option<PathBuf>,
+    denied_scopes: std::sync::Mutex<BTreeSet<String>>,
 }
 
 impl CloudStateSyncEngine {
@@ -173,6 +184,7 @@ impl CloudStateSyncEngine {
             server_id: "primary".to_owned(),
             source_blob_cache: SourceBlobCache::default_host(),
             mirror_cache_base: None,
+            denied_scopes: std::sync::Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -195,6 +207,14 @@ impl CloudStateSyncEngine {
         &self.source_blob_cache
     }
 
+    pub fn is_scope_denied(&self, scope_id: &str) -> bool {
+        self.denied_scopes.locked().contains(scope_id)
+    }
+
+    pub fn clear_denied_scope(&self, scope_id: &str) {
+        self.denied_scopes.locked().remove(scope_id);
+    }
+
     fn effective_mirror_cache_base(&self) -> PathBuf {
         self.mirror_cache_base.clone().unwrap_or_else(|| {
             sikemux_process::paths::cache_dir()
@@ -202,41 +222,217 @@ impl CloudStateSyncEngine {
         })
     }
 
-    fn is_scope_revoked_error(err: &str) -> bool {
+    fn is_explicit_revocation_message(err: &str) -> bool {
         let lower = err.to_ascii_lowercase();
-        lower.contains("403")
-            || lower.contains("forbidden")
-            || lower.contains("revoked")
-            || lower.contains("not a member")
-            || lower.contains("membership")
+        lower.contains("revoked")
             || lower.contains("no epoch wrap for user")
             || lower.contains("not accessible to this member")
     }
 
-    async fn handle_scope_error(&self, scope_id: &str, err: String) -> String {
-        if Self::is_scope_revoked_error(&err) {
-            self.scopes.lock().await.evict_scope(scope_id);
-            let cache_base = self.effective_mirror_cache_base();
-            crate::server::memory::mirror::wipe_scope_by_data_dir_in(
-                &self.data_dir,
-                &cache_base,
-                &self.server_id,
-                scope_id,
-            );
-            self.source_blob_cache.evict_scope(scope_id);
+    fn is_read_only_write_error(err: &str, is_write: bool) -> bool {
+        if !is_write {
+            return false;
         }
-        err
+        let lower = err.to_ascii_lowercase();
+        lower.contains("read-only") || lower.contains("read only") || lower.contains("viewer")
     }
 
-    async fn check_scope_result<T, E: ToString>(
+    fn is_org_wide_scope(scope_id: &str) -> bool {
+        scope_id
+            .strip_prefix("org:")
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains(':'))
+    }
+
+    async fn handle_core_error(
         &self,
         scope_id: &str,
-        res: Result<T, E>,
+        error: &crate::server::CoreError,
+        is_write: bool,
+    ) -> String {
+        let msg = error.to_string();
+        if Self::is_read_only_write_error(&msg, is_write) {
+            return msg;
+        }
+        let forbidden = is_cloud_state_forbidden(error);
+        let explicit_revocation = Self::is_explicit_revocation_message(&msg);
+        if forbidden || explicit_revocation {
+            self.denied_scopes.locked().insert(scope_id.to_owned());
+            self.scopes.lock().await.evict_scope(scope_id);
+            // Guest/unpermitted 403 on org-wide `org:<raw>` must never wipe granted
+            // `org:<raw>:<project_hash>` mirrors or enter a local wipe loop.
+            let should_wipe_mirror = explicit_revocation || !Self::is_org_wide_scope(scope_id);
+            if should_wipe_mirror {
+                let cache_base = self.effective_mirror_cache_base();
+                crate::server::memory::mirror::wipe_scope_by_data_dir_in(
+                    &self.data_dir,
+                    &cache_base,
+                    &self.server_id,
+                    scope_id,
+                );
+                self.source_blob_cache.evict_scope(scope_id);
+            }
+        }
+        msg
+    }
+
+    async fn check_scope_result<T>(
+        &self,
+        scope_id: &str,
+        res: Result<T, crate::server::CoreError>,
+    ) -> Result<T, String> {
+        self.check_scope_result_mode(scope_id, res, false).await
+    }
+
+    async fn check_scope_result_mode<T>(
+        &self,
+        scope_id: &str,
+        res: Result<T, crate::server::CoreError>,
+        is_write: bool,
     ) -> Result<T, String> {
         match res {
             Ok(val) => Ok(val),
-            Err(error) => Err(self.handle_scope_error(scope_id, error.to_string()).await),
+            Err(error) => Err(self.handle_core_error(scope_id, &error, is_write).await),
         }
+    }
+
+    async fn write_key_for_scope(
+        &self,
+        scope_id: &str,
+    ) -> Result<
+        (
+            u32,
+            ScopeSealKey,
+            std::collections::BTreeMap<String, sikemux_remote::server::cloud_state::PinnedKtTail>,
+        ),
+        String,
+    > {
+        let res = {
+            let mut scopes = self.scopes.lock().await;
+            let key_res = if scope_id.starts_with("project:") {
+                scopes
+                    .ensure_org_project_epoch(self.api.as_ref(), scope_id)
+                    .await
+                    .map(|(epoch, epoch_key)| (epoch, ScopeSealKey::Shared(epoch_key)))
+            } else {
+                scopes.active_write_key(self.api.as_ref(), scope_id).await
+            };
+            key_res.map(|(epoch, seal_key)| (epoch, seal_key, scopes.kt_tails()))
+        };
+        self.check_scope_result_mode(scope_id, res, true).await
+    }
+
+    async fn merge_conflict_brain(
+        &self,
+        scope_id: &str,
+        object_id: &str,
+        conflict: &CloudStateObjectConflictDetail,
+        local_meta: &mut LocalCloudStateMeta,
+    ) -> Result<Option<HydrationReport>, String> {
+        if conflict.current_version == 0 {
+            local_meta.object_versions.insert(object_id.to_owned(), 0);
+            local_meta
+                .save(&self.data_dir)
+                .map_err(|error| format!("save cloud-state.json: {error}"))?;
+            return Ok(None);
+        }
+
+        let (remote_obj, download_url) =
+            match (conflict.object.clone(), conflict.download_url.clone()) {
+                (Some(obj), Some(url)) => (obj, url),
+                _ => {
+                    let Some(fetched) = self
+                        .check_scope_result(scope_id, self.api.get_object(object_id).await)
+                        .await?
+                    else {
+                        local_meta.object_versions.insert(object_id.to_owned(), 0);
+                        local_meta
+                            .save(&self.data_dir)
+                            .map_err(|error| format!("save cloud-state.json: {error}"))?;
+                        return Ok(None);
+                    };
+                    (fetched.object, fetched.download_url)
+                }
+            };
+
+        let Some(wrapped_dek) = remote_obj.wrapped_dek.as_deref() else {
+            local_meta
+                .object_versions
+                .insert(object_id.to_owned(), remote_obj.version);
+            local_meta
+                .save(&self.data_dir)
+                .map_err(|error| format!("save cloud-state.json: {error}"))?;
+            return Ok(None);
+        };
+
+        let read_key_res = {
+            let mut scopes = self.scopes.lock().await;
+            scopes
+                .read_key_for_epoch(self.api.as_ref(), scope_id, remote_obj.epoch)
+                .await
+        };
+        let seal_key = self.check_scope_result(scope_id, read_key_res).await?;
+        let (dek, kt_tails) = {
+            let scopes = self.scopes.lock().await;
+            let place = ObjectPlace {
+                scope_id,
+                object_id,
+                epoch: remote_obj.epoch,
+            };
+            let dek = seal_key
+                .unwrap_dek(place, wrapped_dek)
+                .map_err(|error| error.to_string())?;
+            (dek, scopes.kt_tails())
+        };
+
+        let envelope = self
+            .check_scope_result(scope_id, self.api.download_blob(&download_url).await)
+            .await?;
+
+        let data_dir = self.data_dir.clone();
+        let server_id = self.server_id.clone();
+        let cache_base = self.effective_mirror_cache_base();
+        let scope_owned = scope_id.to_owned();
+        let object_owned = object_id.to_owned();
+        let expected_hmac = remote_obj.content_hmac.clone();
+
+        let report =
+            sikemux_base::runtime::spawn_blocking(move || -> Result<HydrationReport, String> {
+                let plain_zst = open_chunked_envelope(
+                    &dek,
+                    &scope_owned,
+                    &object_owned,
+                    &envelope,
+                    Some(&expected_hmac),
+                )
+                .map_err(|error| error.to_string())?;
+                let snapshot = BrainSnapshot::decode_zstd(&plain_zst)?;
+                let report = hydrate_brain(&data_dir, &snapshot)?;
+                if !report.dirty_scopes.is_empty() {
+                    let _ = crate::server::memory::mirror::sync_dirty_scopes_from_db_in(
+                        &data_dir,
+                        &cache_base,
+                        &server_id,
+                        &report.dirty_scopes,
+                    );
+                }
+                Ok(report)
+            })
+            .await
+            .map_err(|error| format!("brain conflict merge task failed: {error}"))??;
+
+        local_meta.object_versions.insert(
+            object_id.to_owned(),
+            conflict.current_version.max(remote_obj.version),
+        );
+        local_meta
+            .last_pulled_brain_hmac
+            .insert(scope_id.to_owned(), remote_obj.content_hmac);
+        local_meta.kt_tails.extend(kt_tails);
+        local_meta
+            .save(&self.data_dir)
+            .map_err(|error| format!("save cloud-state.json: {error}"))?;
+
+        Ok(Some(report))
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -275,62 +471,69 @@ impl CloudStateSyncEngine {
 
     /// Captures Tier-1 Compounding Brain state from `data_dir` (off the async runtime via
     /// `spawn_blocking`), encrypts it into an AAD-bound chunked `AssetSeal` envelope, and uploads
-    /// it if its content changed since the last sync.
+    /// it using optimistic CAS (`expectedVersion`) with bounded HTTP 409 fetch-merge-retry.
     pub async fn sync_brain(&self, scope_id: &str) -> Result<BrainSyncOutcome, String> {
-        let data_dir = self.data_dir.clone();
-        let scope = scope_id.to_owned();
-        let scope_kind = Self::scope_kind(scope_id);
-        let redactor = self.redactor_for(scope_id);
-
-        let (plain_zst, plain_sha256, manifest_records, empty_shared) =
-            sikemux_base::runtime::spawn_blocking(
-                move || -> Result<(Vec<u8>, String, usize, bool), String> {
-                    let snapshot = capture_brain(&data_dir, &scope, scope_kind, &redactor)?;
-                    let empty_shared = scope_kind == Scope::SharedOrg
-                        && snapshot.memory.stores.is_empty()
-                        && snapshot.memory.entries.is_empty()
-                        && snapshot.memory.memory_edges.is_empty()
-                        && snapshot.memory.sources.is_empty()
-                        && snapshot.trigger_state.is_none();
-                    let count = if snapshot.search_manifest_zstd_b64.is_empty() {
-                        0
-                    } else {
-                        let manifest_bytes = STANDARD
-                            .decode(&snapshot.search_manifest_zstd_b64)
-                            .map_err(|error| format!("decode captured manifest: {error}"))?;
-                        let manifest = Manifest::decode(&manifest_bytes)
-                            .map_err(|error| format!("parse captured manifest: {error}"))?;
-                        manifest.records().count()
-                    };
-                    let sha = sha256_hex(&snapshot.content_bytes()?);
-                    let zst = snapshot.encode_zstd()?;
-                    Ok((zst, sha, count, empty_shared))
-                },
-            )
-            .await
-            .map_err(|error| format!("brain capture task failed: {error}"))??;
-
-        if empty_shared {
-            return Ok(BrainSyncOutcome::SkippedUnchanged {
-                sha256: plain_sha256,
-            });
-        }
-
-        let mut local_meta = LocalCloudStateMeta::load(&self.data_dir);
-        if local_meta.brain_hashes.get(scope_id) == Some(&plain_sha256) {
-            return Ok(BrainSyncOutcome::SkippedUnchanged {
-                sha256: plain_sha256,
-            });
+        if self.is_scope_denied(scope_id) {
+            return Err(format!("cloud state scope {scope_id} is denied"));
         }
 
         let object_id = brain_object_id(scope_id);
-        let write_key_res = {
-            let mut scopes = self.scopes.lock().await;
-            scopes.active_write_key(self.api.as_ref(), scope_id).await
-        };
-        let (epoch, seal_key) = self.check_scope_result(scope_id, write_key_res).await?;
-        let (wrapped_dek, dek, kt_tails) = {
-            let scopes = self.scopes.lock().await;
+        let scope_kind = Self::scope_kind(scope_id);
+        let mut merged_report: Option<HydrationReport> = None;
+
+        for attempt in 0..MAX_CAS_ATTEMPTS {
+            let data_dir = self.data_dir.clone();
+            let scope = scope_id.to_owned();
+            let redactor = self.redactor_for(scope_id);
+
+            let (plain_zst, plain_sha256, manifest_records, empty_shared) =
+                sikemux_base::runtime::spawn_blocking(
+                    move || -> Result<(Vec<u8>, String, usize, bool), String> {
+                        let snapshot = capture_brain(&data_dir, &scope, scope_kind, &redactor)?;
+                        let empty_shared = scope_kind == Scope::SharedOrg
+                            && snapshot.memory.stores.is_empty()
+                            && snapshot.memory.entries.is_empty()
+                            && snapshot.memory.memory_edges.is_empty()
+                            && snapshot.memory.sources.is_empty()
+                            && snapshot.trigger_state.is_none();
+                        let count = if snapshot.search_manifest_zstd_b64.is_empty() {
+                            0
+                        } else {
+                            let manifest_bytes = STANDARD
+                                .decode(&snapshot.search_manifest_zstd_b64)
+                                .map_err(|error| format!("decode captured manifest: {error}"))?;
+                            let manifest = Manifest::decode(&manifest_bytes)
+                                .map_err(|error| format!("parse captured manifest: {error}"))?;
+                            manifest.records().count()
+                        };
+                        let sha = sha256_hex(&snapshot.content_bytes()?);
+                        let zst = snapshot.encode_zstd()?;
+                        Ok((zst, sha, count, empty_shared))
+                    },
+                )
+                .await
+                .map_err(|error| format!("brain capture task failed: {error}"))??;
+
+            if attempt == 0 && empty_shared {
+                return Ok(BrainSyncOutcome::SkippedUnchanged {
+                    sha256: plain_sha256,
+                });
+            }
+
+            let mut local_meta = LocalCloudStateMeta::load(&self.data_dir);
+            if attempt == 0 && local_meta.brain_hashes.get(scope_id) == Some(&plain_sha256) {
+                return Ok(BrainSyncOutcome::SkippedUnchanged {
+                    sha256: plain_sha256,
+                });
+            }
+
+            let expected_version = local_meta
+                .object_versions
+                .get(&object_id)
+                .copied()
+                .unwrap_or(0);
+
+            let (epoch, seal_key, kt_tails) = self.write_key_for_scope(scope_id).await?;
             let dek = ObjectDek::generate()
                 .ok_or_else(|| "could not generate ObjectDek for brain".to_owned())?;
             let place = ObjectPlace {
@@ -338,87 +541,153 @@ impl CloudStateSyncEngine {
                 object_id: &object_id,
                 epoch,
             };
-            let wrapped = seal_key
+            let wrapped_dek = seal_key
                 .wrap_dek(&dek, place)
                 .map_err(|error| error.to_string())?;
-            (wrapped, dek, scopes.kt_tails())
-        };
 
-        let scope_owned = scope_id.to_owned();
-        let object_owned = object_id.clone();
-        let (envelope, content_hmac) =
-            sikemux_base::runtime::spawn_blocking(move || -> Result<(Vec<u8>, String), String> {
-                seal_chunked_envelope(&dek, &scope_owned, &object_owned, &plain_zst)
-                    .map_err(|error| error.to_string())
-            })
+            let scope_owned = scope_id.to_owned();
+            let object_owned = object_id.clone();
+            let (envelope, content_hmac) = sikemux_base::runtime::spawn_blocking(
+                move || -> Result<(Vec<u8>, String), String> {
+                    seal_chunked_envelope(&dek, &scope_owned, &object_owned, &plain_zst)
+                        .map_err(|error| error.to_string())
+                },
+            )
             .await
             .map_err(|error| format!("brain seal task failed: {error}"))??;
 
-        let size_bytes = envelope.len() as u64;
-        let ticket = self
-            .check_scope_result(
+            let size_bytes = envelope.len() as u64;
+            let ticket = match self
+                .api
+                .upload_start(&CloudStateObjectUploadStart {
+                    object_id: Some(object_id.clone()),
+                    scope_id: scope_id.to_owned(),
+                    tier: CloudStateTier::Brain,
+                    epoch,
+                    size_bytes,
+                    ttl_seconds: None,
+                    expected_version: Some(expected_version),
+                })
+                .await
+            {
+                Ok(ticket) => ticket,
+                Err(error) => {
+                    if let Some(conflict) = cloud_state_conflict(&error) {
+                        if attempt + 1 < MAX_CAS_ATTEMPTS {
+                            if let Some(report) = self
+                                .merge_conflict_brain(
+                                    scope_id,
+                                    &object_id,
+                                    &conflict,
+                                    &mut local_meta,
+                                )
+                                .await?
+                            {
+                                match merged_report.as_mut() {
+                                    Some(acc) => acc.merge_from(report),
+                                    None => merged_report = Some(report),
+                                }
+                            }
+                            tokio::time::sleep(Duration::from_millis(25 * (1u64 << attempt))).await;
+                            continue;
+                        }
+                        return Err(format!(
+                            "cloud state brain CAS conflict persisted after {MAX_CAS_ATTEMPTS} attempts: {error}"
+                        ));
+                    }
+                    return Err(self.handle_core_error(scope_id, &error, true).await);
+                }
+            };
+
+            self.check_scope_result_mode(
                 scope_id,
-                self.api
-                    .upload_start(&CloudStateObjectUploadStart {
-                        object_id: Some(object_id.clone()),
-                        scope_id: scope_id.to_owned(),
-                        tier: CloudStateTier::Brain,
-                        epoch,
-                        size_bytes,
+                self.api.upload_blob(&ticket.upload_url, envelope).await,
+                true,
+            )
+            .await?;
+
+            match self
+                .api
+                .upload_commit(
+                    &object_id,
+                    &CloudStateObjectUploadCommit {
+                        upload_id: ticket.upload_id,
+                        wrapped_dek,
+                        content_hmac,
                         ttl_seconds: None,
-                    })
-                    .await,
-            )
-            .await?;
+                        no_expiry: None,
+                        expected_version: Some(expected_version),
+                    },
+                )
+                .await
+            {
+                Ok(committed) => {
+                    local_meta
+                        .brain_hashes
+                        .insert(scope_id.to_owned(), plain_sha256.clone());
+                    local_meta
+                        .last_pulled_brain_hmac
+                        .insert(scope_id.to_owned(), committed.content_hmac.clone());
+                    local_meta
+                        .object_versions
+                        .insert(object_id.clone(), committed.version);
+                    local_meta.kt_tails.extend(kt_tails);
+                    local_meta
+                        .save(&self.data_dir)
+                        .map_err(|error| format!("save cloud-state.json: {error}"))?;
 
-        self.check_scope_result(
-            scope_id,
-            self.api.upload_blob(&ticket.upload_url, envelope).await,
-        )
-        .await?;
+                    return Ok(BrainSyncOutcome::Uploaded {
+                        object_id,
+                        epoch: committed.epoch,
+                        version: committed.version,
+                        cas_retries: attempt,
+                        merged_report: merged_report.map(Box::new),
+                        sha256: plain_sha256,
+                        bytes: size_bytes as usize,
+                        manifest_records,
+                    });
+                }
+                Err(error) => {
+                    if let Some(conflict) = cloud_state_conflict(&error) {
+                        if attempt + 1 < MAX_CAS_ATTEMPTS {
+                            if let Some(report) = self
+                                .merge_conflict_brain(
+                                    scope_id,
+                                    &object_id,
+                                    &conflict,
+                                    &mut local_meta,
+                                )
+                                .await?
+                            {
+                                match merged_report.as_mut() {
+                                    Some(acc) => acc.merge_from(report),
+                                    None => merged_report = Some(report),
+                                }
+                            }
+                            tokio::time::sleep(Duration::from_millis(25 * (1u64 << attempt))).await;
+                            continue;
+                        }
+                        return Err(format!(
+                            "cloud state brain CAS conflict persisted after {MAX_CAS_ATTEMPTS} attempts: {error}"
+                        ));
+                    }
+                    return Err(self.handle_core_error(scope_id, &error, true).await);
+                }
+            }
+        }
 
-        let committed = self
-            .check_scope_result(
-                scope_id,
-                self.api
-                    .upload_commit(
-                        &object_id,
-                        &CloudStateObjectUploadCommit {
-                            upload_id: ticket.upload_id,
-                            wrapped_dek,
-                            content_hmac,
-                            ttl_seconds: None,
-                            no_expiry: None,
-                        },
-                    )
-                    .await,
-            )
-            .await?;
-
-        local_meta
-            .brain_hashes
-            .insert(scope_id.to_owned(), plain_sha256.clone());
-        local_meta
-            .last_pulled_brain_hmac
-            .insert(scope_id.to_owned(), committed.content_hmac.clone());
-        local_meta.kt_tails.extend(kt_tails);
-        local_meta
-            .save(&self.data_dir)
-            .map_err(|error| format!("save cloud-state.json: {error}"))?;
-
-        Ok(BrainSyncOutcome::Uploaded {
-            object_id,
-            epoch: committed.epoch,
-            sha256: plain_sha256,
-            bytes: size_bytes as usize,
-            manifest_records,
-        })
+        Err(format!(
+            "cloud state brain CAS conflict persisted after {MAX_CAS_ATTEMPTS} attempts"
+        ))
     }
 
     /// Pulls the latest remote Tier-1 Brain snapshot for `scope_id` if its `content_hmac` changed
     /// since the last pull, merges `TopicCard` replicas deterministically into `memory.sqlite3`,
     /// and immediately refreshes only the dirty scopes in the disposable Markdown mirror.
     pub async fn pull_and_merge_brain(&self, scope_id: &str) -> Result<PullMergeOutcome, String> {
+        if self.is_scope_denied(scope_id) {
+            return Err(format!("cloud state scope {scope_id} is denied"));
+        }
         let mut local_meta = LocalCloudStateMeta::load(&self.data_dir);
 
         if !scope_id.starts_with("personal:") {
@@ -448,6 +717,12 @@ impl CloudStateSyncEngine {
         if self.data_dir.join("memory.sqlite3").exists()
             && local_meta.last_pulled_brain_hmac.get(scope_id) == Some(&remote_hmac)
         {
+            if local_meta.object_versions.get(&object_id).copied() != Some(fetched.object.version) {
+                local_meta
+                    .object_versions
+                    .insert(object_id, fetched.object.version);
+                let _ = local_meta.save(&self.data_dir);
+            }
             return Ok(PullMergeOutcome::UpToDate {
                 content_hmac: remote_hmac,
             });
@@ -527,6 +802,9 @@ impl CloudStateSyncEngine {
         local_meta
             .last_pulled_brain_hmac
             .insert(scope_id.to_owned(), remote_hmac.clone());
+        local_meta
+            .object_versions
+            .insert(object_id.clone(), fetched.object.version);
         local_meta.kt_tails.extend(kt_tails);
         local_meta
             .save(&self.data_dir)
@@ -536,7 +814,7 @@ impl CloudStateSyncEngine {
             object_id,
             epoch: fetched.object.epoch,
             content_hmac: remote_hmac,
-            report,
+            report: Box::new(report),
             dirty_scopes_synced,
         })
     }
@@ -557,6 +835,9 @@ impl CloudStateSyncEngine {
     /// content-addressed Tier-2 R2 `AssetSeal` blobs with `no_expiry: Some(true)`
     /// (`ttl_expires_at: null`) and caches plaintext locally under [`SourceBlobCache`].
     pub async fn sync_source_blobs(&self, scope_id: &str) -> Result<SourceBlobSyncOutcome, String> {
+        if self.is_scope_denied(scope_id) {
+            return Err(format!("cloud state scope {scope_id} is denied"));
+        }
         let data_dir = self.data_dir.clone();
         let scope_owned = scope_id.to_owned();
         let scope_kind = Self::scope_kind(scope_id);
@@ -678,25 +959,17 @@ impl CloudStateSyncEngine {
                 continue;
             }
 
-            let write_key_res = {
-                let mut scopes = self.scopes.lock().await;
-                scopes.active_write_key(self.api.as_ref(), scope_id).await
+            let (epoch, seal_key, kt_tails) = self.write_key_for_scope(scope_id).await?;
+            let dek = ObjectDek::generate()
+                .ok_or_else(|| "could not generate ObjectDek for source blob".to_owned())?;
+            let place = ObjectPlace {
+                scope_id,
+                object_id: &object_id,
+                epoch,
             };
-            let (epoch, seal_key) = self.check_scope_result(scope_id, write_key_res).await?;
-            let (wrapped_dek, dek, kt_tails) = {
-                let scopes = self.scopes.lock().await;
-                let dek = ObjectDek::generate()
-                    .ok_or_else(|| "could not generate ObjectDek for source blob".to_owned())?;
-                let place = ObjectPlace {
-                    scope_id,
-                    object_id: &object_id,
-                    epoch,
-                };
-                let wrapped = seal_key
-                    .wrap_dek(&dek, place)
-                    .map_err(|error| error.to_string())?;
-                (wrapped, dek, scopes.kt_tails())
-            };
+            let wrapped_dek = seal_key
+                .wrap_dek(&dek, place)
+                .map_err(|error| error.to_string())?;
 
             let scope_for_seal = scope_id.to_owned();
             let object_for_seal = object_id.clone();
@@ -710,50 +983,82 @@ impl CloudStateSyncEngine {
             .map_err(|error| format!("source blob seal task failed: {error}"))??;
 
             let size_bytes = envelope.len() as u64;
-            let ticket = self
-                .check_scope_result(
-                    scope_id,
-                    self.api
-                        .upload_start(&CloudStateObjectUploadStart {
-                            object_id: Some(object_id.clone()),
-                            scope_id: scope_id.to_owned(),
-                            tier: CloudStateTier::Media,
-                            epoch,
-                            size_bytes,
-                            ttl_seconds: None,
-                        })
-                        .await,
-                )
-                .await?;
+            let ticket = match self
+                .api
+                .upload_start(&CloudStateObjectUploadStart {
+                    object_id: Some(object_id.clone()),
+                    scope_id: scope_id.to_owned(),
+                    tier: CloudStateTier::Media,
+                    epoch,
+                    size_bytes,
+                    ttl_seconds: None,
+                    expected_version: Some(0),
+                })
+                .await
+            {
+                Ok(ticket) => ticket,
+                Err(error) => {
+                    if let Some(conflict) = cloud_state_conflict(&error) {
+                        if conflict.current_version >= 1 {
+                            // Content-addressed blob already uploaded concurrently by another host.
+                            recorded.insert(content_sha256);
+                            local_meta
+                                .object_versions
+                                .insert(object_id, conflict.current_version);
+                            meta_dirty = true;
+                            outcome.skipped_existing += 1;
+                            continue;
+                        }
+                    }
+                    return Err(self.handle_core_error(scope_id, &error, true).await);
+                }
+            };
 
-            self.check_scope_result(
+            self.check_scope_result_mode(
                 scope_id,
                 self.api.upload_blob(&ticket.upload_url, envelope).await,
+                true,
             )
             .await?;
 
-            self.check_scope_result(
-                scope_id,
-                self.api
-                    .upload_commit(
-                        &object_id,
-                        &CloudStateObjectUploadCommit {
-                            upload_id: ticket.upload_id,
-                            wrapped_dek,
-                            content_hmac,
-                            ttl_seconds: None,
-                            no_expiry: Some(true),
-                        },
-                    )
-                    .await,
-            )
-            .await?;
-
-            recorded.insert(content_sha256);
-            local_meta.kt_tails.extend(kt_tails);
-            meta_dirty = true;
-            outcome.uploaded += 1;
-            outcome.bytes_uploaded += size_bytes as usize;
+            match self
+                .api
+                .upload_commit(
+                    &object_id,
+                    &CloudStateObjectUploadCommit {
+                        upload_id: ticket.upload_id,
+                        wrapped_dek,
+                        content_hmac,
+                        ttl_seconds: None,
+                        no_expiry: Some(true),
+                        expected_version: Some(0),
+                    },
+                )
+                .await
+            {
+                Ok(meta) => {
+                    local_meta.object_versions.insert(object_id, meta.version);
+                    recorded.insert(content_sha256);
+                    local_meta.kt_tails.extend(kt_tails);
+                    meta_dirty = true;
+                    outcome.uploaded += 1;
+                    outcome.bytes_uploaded += size_bytes as usize;
+                }
+                Err(error) => {
+                    if let Some(conflict) = cloud_state_conflict(&error) {
+                        if conflict.current_version >= 1 {
+                            local_meta
+                                .object_versions
+                                .insert(object_id, conflict.current_version);
+                            recorded.insert(content_sha256);
+                            meta_dirty = true;
+                            outcome.skipped_existing += 1;
+                            continue;
+                        }
+                    }
+                    return Err(self.handle_core_error(scope_id, &error, true).await);
+                }
+            }
         }
 
         if meta_dirty {
@@ -955,6 +1260,9 @@ impl CloudStateSyncEngine {
         &self,
         scope_id: &str,
     ) -> Result<Option<HydrationReport>, String> {
+        if self.is_scope_denied(scope_id) {
+            return Err(format!("cloud state scope {scope_id} is denied"));
+        }
         let mut local_meta = LocalCloudStateMeta::load(&self.data_dir);
 
         if !scope_id.starts_with("personal:") {
@@ -1053,6 +1361,9 @@ impl CloudStateSyncEngine {
         local_meta
             .last_pulled_brain_hmac
             .insert(scope_id.to_owned(), fetched.object.content_hmac);
+        local_meta
+            .object_versions
+            .insert(object_id, fetched.object.version);
         local_meta.kt_tails.extend(kt_tails);
         local_meta
             .save(&self.data_dir)
@@ -1189,18 +1500,15 @@ impl CloudStateSyncEngine {
             }
         }
 
-        let existing = self
-            .check_scope_result(scope_id, self.api.get_object(&object_id).await)
-            .await?;
-        let has_existing = existing.is_some();
+        let plain_bytes = archive.bytes;
+        for attempt in 0..MAX_CAS_ATTEMPTS {
+            let existing = self
+                .check_scope_result(scope_id, self.api.get_object(&object_id).await)
+                .await?;
+            let has_existing = existing.is_some();
+            let expected_version = existing.as_ref().map(|obj| obj.object.version).unwrap_or(0);
 
-        let write_key_res = {
-            let mut scopes = self.scopes.lock().await;
-            scopes.active_write_key(self.api.as_ref(), scope_id).await
-        };
-        let (epoch, seal_key) = self.check_scope_result(scope_id, write_key_res).await?;
-        let (wrapped_dek, dek, kt_tails) = {
-            let scopes = self.scopes.lock().await;
+            let (epoch, seal_key, kt_tails) = self.write_key_for_scope(scope_id).await?;
             let place = ObjectPlace {
                 scope_id,
                 object_id: &object_id,
@@ -1218,98 +1526,132 @@ impl CloudStateSyncEngine {
                 None => ObjectDek::generate()
                     .ok_or_else(|| "could not generate ObjectDek for chat archive".to_owned())?,
             };
-            let wrapped = seal_key
+            let wrapped_dek = seal_key
                 .wrap_dek(&dek, place)
                 .map_err(|error| error.to_string())?;
-            (wrapped, dek, scopes.kt_tails())
-        };
 
-        let scope_owned = scope_id.to_owned();
-        let object_owned = object_id.clone();
-        let plain_bytes = archive.bytes;
-        let (envelope, content_hmac) =
-            sikemux_base::runtime::spawn_blocking(move || -> Result<(Vec<u8>, String), String> {
-                seal_chunked_envelope(&dek, &scope_owned, &object_owned, &plain_bytes)
-                    .map_err(|error| error.to_string())
-            })
+            let scope_owned = scope_id.to_owned();
+            let object_owned = object_id.clone();
+            let plain_for_seal = plain_bytes.clone();
+            let (envelope, content_hmac) = sikemux_base::runtime::spawn_blocking(
+                move || -> Result<(Vec<u8>, String), String> {
+                    seal_chunked_envelope(&dek, &scope_owned, &object_owned, &plain_for_seal)
+                        .map_err(|error| error.to_string())
+                },
+            )
             .await
             .map_err(|error| format!("archive seal task failed: {error}"))??;
 
-        let size_bytes = envelope.len() as u64;
-        let ticket = self
-            .api
-            .upload_start(&CloudStateObjectUploadStart {
-                object_id: Some(object_id.clone()),
-                scope_id: scope_id.to_owned(),
-                tier: CloudStateTier::Archive,
-                epoch,
-                size_bytes,
-                ttl_seconds: None,
-            })
-            .await
-            .map_err(|error| error.to_string())?;
-
-        self.api
-            .upload_blob(&ticket.upload_url, envelope)
-            .await
-            .map_err(|error| error.to_string())?;
-
-        let (final_epoch, deltas_pruned) = if compacted_up_to_seq > 0 && has_existing {
-            let compacted = self
+            let size_bytes = envelope.len() as u64;
+            let ticket = match self
                 .api
-                .compact_object(
-                    &object_id,
-                    &CloudStateCompactRequest {
-                        upload_id: ticket.upload_id,
-                        epoch,
-                        wrapped_dek,
-                        content_hmac,
-                        up_to_seq: compacted_up_to_seq,
-                    },
-                )
+                .upload_start(&CloudStateObjectUploadStart {
+                    object_id: Some(object_id.clone()),
+                    scope_id: scope_id.to_owned(),
+                    tier: CloudStateTier::Archive,
+                    epoch,
+                    size_bytes,
+                    ttl_seconds: None,
+                    expected_version: Some(expected_version),
+                })
                 .await
-                .map_err(|error| error.to_string())?;
-            (compacted.object.epoch, compacted.compacted_deltas)
-        } else {
-            let committed = self
-                .api
-                .upload_commit(
-                    &object_id,
-                    &CloudStateObjectUploadCommit {
-                        upload_id: ticket.upload_id,
-                        wrapped_dek,
-                        content_hmac,
-                        ttl_seconds: None,
-                        no_expiry: None,
-                    },
-                )
-                .await
-                .map_err(|error| error.to_string())?;
-            (committed.epoch, 0)
-        };
+            {
+                Ok(ticket) => ticket,
+                Err(error) => {
+                    if cloud_state_conflict(&error).is_some() && attempt + 1 < MAX_CAS_ATTEMPTS {
+                        tokio::time::sleep(Duration::from_millis(25 * (1u64 << attempt))).await;
+                        continue;
+                    }
+                    return Err(self.handle_core_error(scope_id, &error, true).await);
+                }
+            };
 
-        local_meta
-            .chat_last_digest
-            .insert(object_id.clone(), archive_sha);
-        if compacted_up_to_seq > 0 {
-            local_meta
-                .chat_compacted_seq
-                .insert(object_id.clone(), compacted_up_to_seq);
+            self.check_scope_result_mode(
+                scope_id,
+                self.api.upload_blob(&ticket.upload_url, envelope).await,
+                true,
+            )
+            .await?;
+
+            let commit_res = if compacted_up_to_seq > 0 && has_existing {
+                self.api
+                    .compact_object(
+                        &object_id,
+                        &CloudStateCompactRequest {
+                            upload_id: ticket.upload_id,
+                            epoch,
+                            wrapped_dek,
+                            content_hmac,
+                            up_to_seq: compacted_up_to_seq,
+                            expected_version: Some(expected_version),
+                        },
+                    )
+                    .await
+                    .map(|compacted| {
+                        (
+                            compacted.object.epoch,
+                            compacted.object.version,
+                            compacted.compacted_deltas,
+                        )
+                    })
+            } else {
+                self.api
+                    .upload_commit(
+                        &object_id,
+                        &CloudStateObjectUploadCommit {
+                            upload_id: ticket.upload_id,
+                            wrapped_dek,
+                            content_hmac,
+                            ttl_seconds: None,
+                            no_expiry: None,
+                            expected_version: Some(expected_version),
+                        },
+                    )
+                    .await
+                    .map(|committed| (committed.epoch, committed.version, 0u64))
+            };
+
+            match commit_res {
+                Ok((final_epoch, final_version, deltas_pruned)) => {
+                    local_meta
+                        .chat_last_digest
+                        .insert(object_id.clone(), archive_sha);
+                    local_meta
+                        .object_versions
+                        .insert(object_id.clone(), final_version);
+                    if compacted_up_to_seq > 0 {
+                        local_meta
+                            .chat_compacted_seq
+                            .insert(object_id.clone(), compacted_up_to_seq);
+                    }
+                    local_meta.kt_tails.extend(kt_tails);
+                    local_meta
+                        .save(&self.data_dir)
+                        .map_err(|error| format!("save cloud-state.json: {error}"))?;
+
+                    return Ok(ArchiveSyncOutcome::Uploaded {
+                        object_id,
+                        epoch: final_epoch,
+                        media_uploaded,
+                        local_only_skipped,
+                        archive_bytes: size_bytes as usize,
+                        compacted_up_to_seq,
+                        deltas_pruned,
+                    });
+                }
+                Err(error) => {
+                    if cloud_state_conflict(&error).is_some() && attempt + 1 < MAX_CAS_ATTEMPTS {
+                        tokio::time::sleep(Duration::from_millis(25 * (1u64 << attempt))).await;
+                        continue;
+                    }
+                    return Err(self.handle_core_error(scope_id, &error, true).await);
+                }
+            }
         }
-        local_meta.kt_tails.extend(kt_tails);
-        local_meta
-            .save(&self.data_dir)
-            .map_err(|error| format!("save cloud-state.json: {error}"))?;
 
-        Ok(ArchiveSyncOutcome::Uploaded {
-            object_id,
-            epoch: final_epoch,
-            media_uploaded,
-            local_only_skipped,
-            archive_bytes: size_bytes as usize,
-            compacted_up_to_seq,
-            deltas_pruned,
-        })
+        Err(format!(
+            "cloud state archive CAS conflict persisted after {MAX_CAS_ATTEMPTS} attempts"
+        ))
     }
 
     /// Pulls and decrypts a historical chat archive on demand (including any uncompacted hot-turn
@@ -1475,30 +1817,23 @@ impl CloudStateSyncEngine {
         }
 
         // Seed an empty initial archive object so hot deltas attach cleanly before compaction.
-        let (epoch, wrapped_dek, dek) = {
-            let mut scopes = self.scopes.lock().await;
-            let (epoch, seal_key) = scopes
-                .active_write_key(self.api.as_ref(), scope_id)
-                .await
-                .map_err(|error| error.to_string())?;
-            let dek = ObjectDek::generate()
-                .ok_or_else(|| "could not generate ObjectDek for archive bootstrap".to_owned())?;
-            let place = ObjectPlace {
-                scope_id,
-                object_id,
-                epoch,
-            };
-            let wrapped = seal_key
-                .wrap_dek(&dek, place)
-                .map_err(|error| error.to_string())?;
-            (epoch, wrapped, dek)
+        let (epoch, seal_key, _) = self.write_key_for_scope(scope_id).await?;
+        let dek = ObjectDek::generate()
+            .ok_or_else(|| "could not generate ObjectDek for archive bootstrap".to_owned())?;
+        let place = ObjectPlace {
+            scope_id,
+            object_id,
+            epoch,
         };
+        let wrapped_dek = seal_key
+            .wrap_dek(&dek, place)
+            .map_err(|error| error.to_string())?;
 
         let (envelope, content_hmac) = seal_chunked_envelope(&dek, scope_id, object_id, &[])
             .map_err(|error| error.to_string())?;
         let size_bytes = envelope.len() as u64;
 
-        let ticket = self
+        let ticket = match self
             .api
             .upload_start(&CloudStateObjectUploadStart {
                 object_id: Some(object_id.to_owned()),
@@ -1507,16 +1842,54 @@ impl CloudStateSyncEngine {
                 epoch,
                 size_bytes,
                 ttl_seconds: None,
+                expected_version: Some(0),
             })
             .await
-            .map_err(|error| error.to_string())?;
+        {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                if cloud_state_conflict(&error).is_some() {
+                    if let Some(existing) = self
+                        .check_scope_result(scope_id, self.api.get_object(object_id).await)
+                        .await?
+                    {
+                        if let Some(wrapped) = existing.object.wrapped_dek.as_deref() {
+                            let mut scopes = self.scopes.lock().await;
+                            let read_key = scopes
+                                .read_key_for_epoch(
+                                    self.api.as_ref(),
+                                    scope_id,
+                                    existing.object.epoch,
+                                )
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            let winner_dek = read_key
+                                .unwrap_dek(
+                                    ObjectPlace {
+                                        scope_id,
+                                        object_id,
+                                        epoch: existing.object.epoch,
+                                    },
+                                    wrapped,
+                                )
+                                .map_err(|e| e.to_string())?;
+                            return Ok((existing.object.epoch, winner_dek));
+                        }
+                    }
+                }
+                return Err(self.handle_core_error(scope_id, &error, true).await);
+            }
+        };
 
-        self.api
-            .upload_blob(&ticket.upload_url, envelope)
-            .await
-            .map_err(|error| error.to_string())?;
+        self.check_scope_result_mode(
+            scope_id,
+            self.api.upload_blob(&ticket.upload_url, envelope).await,
+            true,
+        )
+        .await?;
 
-        self.api
+        match self
+            .api
             .upload_commit(
                 object_id,
                 &CloudStateObjectUploadCommit {
@@ -1525,51 +1898,75 @@ impl CloudStateSyncEngine {
                     content_hmac,
                     ttl_seconds: None,
                     no_expiry: None,
+                    expected_version: Some(0),
                 },
             )
             .await
-            .map_err(|error| error.to_string())?;
-
-        Ok((epoch, dek))
+        {
+            Ok(_) => Ok((epoch, dek)),
+            Err(error) => {
+                if cloud_state_conflict(&error).is_some() {
+                    if let Some(existing) = self
+                        .check_scope_result(scope_id, self.api.get_object(object_id).await)
+                        .await?
+                    {
+                        if let Some(wrapped) = existing.object.wrapped_dek.as_deref() {
+                            let mut scopes = self.scopes.lock().await;
+                            let read_key = scopes
+                                .read_key_for_epoch(
+                                    self.api.as_ref(),
+                                    scope_id,
+                                    existing.object.epoch,
+                                )
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            let winner_dek = read_key
+                                .unwrap_dek(
+                                    ObjectPlace {
+                                        scope_id,
+                                        object_id,
+                                        epoch: existing.object.epoch,
+                                    },
+                                    wrapped,
+                                )
+                                .map_err(|e| e.to_string())?;
+                            return Ok((existing.object.epoch, winner_dek));
+                        }
+                    }
+                }
+                Err(self.handle_core_error(scope_id, &error, true).await)
+            }
+        }
     }
 
     async fn upload_media_blob(&self, scope_id: &str, blob: &ArchiveBlob) -> Result<(), String> {
         let object_id = media_blob_object_id(scope_id, &blob.id);
         if self
-            .api
-            .get_object(&object_id)
-            .await
-            .map_err(|error| error.to_string())?
+            .check_scope_result(scope_id, self.api.get_object(&object_id).await)
+            .await?
             .is_some()
         {
             return Ok(());
         }
 
-        let (epoch, wrapped_dek, dek) = {
-            let mut scopes = self.scopes.lock().await;
-            let (epoch, seal_key) = scopes
-                .active_write_key(self.api.as_ref(), scope_id)
-                .await
-                .map_err(|error| error.to_string())?;
-            let dek = ObjectDek::generate()
-                .ok_or_else(|| "could not generate ObjectDek for media blob".to_owned())?;
-            let place = ObjectPlace {
-                scope_id,
-                object_id: &object_id,
-                epoch,
-            };
-            let wrapped = seal_key
-                .wrap_dek(&dek, place)
-                .map_err(|error| error.to_string())?;
-            (epoch, wrapped, dek)
+        let (epoch, seal_key, _) = self.write_key_for_scope(scope_id).await?;
+        let dek = ObjectDek::generate()
+            .ok_or_else(|| "could not generate ObjectDek for media blob".to_owned())?;
+        let place = ObjectPlace {
+            scope_id,
+            object_id: &object_id,
+            epoch,
         };
+        let wrapped_dek = seal_key
+            .wrap_dek(&dek, place)
+            .map_err(|error| error.to_string())?;
 
         let (envelope, content_hmac) =
             seal_chunked_envelope(&dek, scope_id, &object_id, &blob.data)
                 .map_err(|error| error.to_string())?;
         let size_bytes = envelope.len() as u64;
 
-        let ticket = self
+        let ticket = match self
             .api
             .upload_start(&CloudStateObjectUploadStart {
                 object_id: Some(object_id.clone()),
@@ -1578,16 +1975,28 @@ impl CloudStateSyncEngine {
                 epoch,
                 size_bytes,
                 ttl_seconds: None,
+                expected_version: Some(0),
             })
             .await
-            .map_err(|error| error.to_string())?;
+        {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                if cloud_state_conflict(&error).is_some_and(|c| c.current_version >= 1) {
+                    return Ok(());
+                }
+                return Err(self.handle_core_error(scope_id, &error, true).await);
+            }
+        };
 
-        self.api
-            .upload_blob(&ticket.upload_url, envelope)
-            .await
-            .map_err(|error| error.to_string())?;
+        self.check_scope_result_mode(
+            scope_id,
+            self.api.upload_blob(&ticket.upload_url, envelope).await,
+            true,
+        )
+        .await?;
 
-        self.api
+        match self
+            .api
             .upload_commit(
                 &object_id,
                 &CloudStateObjectUploadCommit {
@@ -1596,12 +2005,19 @@ impl CloudStateSyncEngine {
                     content_hmac,
                     ttl_seconds: None,
                     no_expiry: None,
+                    expected_version: Some(0),
                 },
             )
             .await
-            .map_err(|error| error.to_string())?;
-
-        Ok(())
+        {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                if cloud_state_conflict(&error).is_some_and(|c| c.current_version >= 1) {
+                    return Ok(());
+                }
+                Err(self.handle_core_error(scope_id, &error, true).await)
+            }
+        }
     }
 
     async fn download_media_blob(
@@ -1724,7 +2140,202 @@ fn is_valid_cloud_scope_suffix(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
 }
 
-fn discover_active_cloud_scopes(
+/// Summary of live in-memory Core stores refreshed after Cloud State hydration.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LiveReloadSummary {
+    pub memory_stores_reloaded: usize,
+    pub boards_reloaded: usize,
+    pub workspace_spaces_added: usize,
+    pub workspace_projects_updated: usize,
+}
+
+/// Refreshes live in-memory Core state (`Memory`, `Boards`, and portable `Workspaces` metadata)
+/// after `hydrate_brain` writes merged files to `data_dir`, without restarting or clobbering
+/// host-local paths.
+pub(crate) fn reload_hydrated_core_state(
+    core: &crate::server::Core,
+    data_dir: &Path,
+    report: &HydrationReport,
+) -> LiveReloadSummary {
+    let mut summary = LiveReloadSummary::default();
+
+    if report.memory_stores > 0
+        || report.memory_entries > 0
+        || report.research_topic_cards > 0
+        || report.sources > 0
+    {
+        match crate::server::memory::Memory::reload_from_db(core) {
+            Ok(stores) => summary.memory_stores_reloaded = stores,
+            Err(error) => {
+                eprintln!("sikemux cloud-state: live memory reload failed: {error}");
+            }
+        }
+    }
+
+    if !report.hydrated_boards.is_empty() {
+        let boards_dir = data_dir.join("boards");
+        for file_name in &report.hydrated_boards {
+            let path = boards_dir.join(file_name);
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                continue;
+            };
+            let key = val
+                .get("project")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            if key.is_empty() {
+                continue;
+            }
+            if let Some(obj) = val.as_object_mut() {
+                let foreign_folder = obj
+                    .get("folder")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(is_foreign_host_path);
+                if foreign_folder {
+                    obj.insert("folder".into(), serde_json::Value::String(String::new()));
+                }
+            }
+            let exists_in_ram = {
+                let state = core.boards().state.locked();
+                state.boards.contains_key(&key)
+            };
+            if !exists_in_ram {
+                let raw_folder = val.get("folder").and_then(|v| v.as_str()).unwrap_or("");
+                let local_folder = if !raw_folder.is_empty() && !is_foreign_host_path(raw_folder) {
+                    raw_folder.to_owned()
+                } else if !is_foreign_host_path(&key) {
+                    key.clone()
+                } else {
+                    String::new()
+                };
+                let mut state = core.boards().state.locked();
+                state
+                    .boards
+                    .entry(key.clone())
+                    .or_insert_with(|| crate::server::board::Board::empty(&key, &local_folder));
+            }
+            if crate::server::board::record::merge_in(core, &key, val).is_ok() {
+                core.boards().wake.now();
+                summary.boards_reloaded += 1;
+            }
+        }
+    }
+
+    if report.hydrated_workspace {
+        let ws_path = data_dir.join("workspace.json");
+        if let Ok(bytes) = std::fs::read(&ws_path) {
+            if let Ok(ws_val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                // 1. Merge hydrated spaces into live Workspaces without dropping local spaces.
+                if let Some(spaces_val) = ws_val.get("spaces") {
+                    if let Ok(hydrated_spaces) = serde_json::from_value::<
+                        Vec<sikemux_view::workspace::SpaceInfo>,
+                    >(spaces_val.clone())
+                    {
+                        let mut live_spaces = core.workspaces().spaces();
+                        let mut added = 0usize;
+                        for space in hydrated_spaces {
+                            if !live_spaces.iter().any(|existing| existing.id == space.id) {
+                                live_spaces.push(space);
+                                added += 1;
+                            }
+                        }
+                        if added > 0
+                            && crate::server::workspace::set_spaces(
+                                core,
+                                sikemux_calls::workspace::SpacesParams {
+                                    spaces: live_spaces,
+                                },
+                            )
+                            .is_ok()
+                        {
+                            summary.workspace_spaces_added = added;
+                        }
+                    }
+                }
+
+                // 2. Merge portable non-path project metadata into matching live projects while
+                // strictly preserving host-local `path`, `repos`, and `attached_folders`.
+                if let Some(projects_val) = ws_val.get("projects") {
+                    if let Ok(hydrated_projects) = serde_json::from_value::<
+                        Vec<sikemux_view::workspace::ProjectInfo>,
+                    >(projects_val.clone())
+                    {
+                        if let Ok(updated) =
+                            core.workspaces().mutate_projects(|live_projects, _, _| {
+                                let mut changed = 0usize;
+                                for remote_proj in &hydrated_projects {
+                                    let matched = live_projects.iter_mut().find(|lp| {
+                                        (lp.identity.is_some()
+                                            && lp.identity == remote_proj.identity)
+                                            || (lp
+                                                .org_project
+                                                .as_ref()
+                                                .zip(remote_proj.org_project.as_ref()))
+                                            .is_some_and(|(a, b)| {
+                                                a.org_id == b.org_id
+                                                    && a.org_project_id == b.org_project_id
+                                            })
+                                            || lp.id == remote_proj.id
+                                    });
+                                    let Some(lp) = matched else {
+                                        continue;
+                                    };
+                                    let mut touched = false;
+                                    if lp.space.is_none() && remote_proj.space.is_some() {
+                                        lp.space = remote_proj.space.clone();
+                                        touched = true;
+                                    }
+                                    if lp.org_project.is_none() && remote_proj.org_project.is_some()
+                                    {
+                                        lp.org_project = remote_proj.org_project.clone();
+                                        touched = true;
+                                    }
+                                    if !lp.pinned && remote_proj.pinned {
+                                        lp.pinned = true;
+                                        touched = true;
+                                    }
+                                    if touched {
+                                        changed += 1;
+                                    }
+                                }
+                                Ok(changed)
+                            })
+                        {
+                            summary.workspace_projects_updated = updated;
+                        }
+                    }
+                }
+
+                // 3. Apply hydrated modelPicks when missing locally.
+                if let Some(picks_obj) = ws_val.get("modelPicks").and_then(|v| v.as_object()) {
+                    for (kind, pick_val) in picks_obj {
+                        if core.workspaces().model_pick(kind).is_none() {
+                            if let Ok(pick) = serde_json::from_value(pick_val.clone()) {
+                                let _ = core.workspaces().keep_model_pick(kind, pick);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if summary.boards_reloaded > 0
+        || summary.workspace_spaces_added > 0
+        || summary.workspace_projects_updated > 0
+    {
+        core.changed(What::View);
+    }
+
+    summary
+}
+
+pub(crate) fn discover_active_cloud_scopes(
     core: &crate::server::Core,
     server: &ServerContext,
     personal_scope: &str,
@@ -1742,11 +2353,56 @@ fn discover_active_cloud_scopes(
     if let Some(orgs) = server.account.orgs() {
         for org in orgs {
             let raw = server.raw_org_id(&org.id).unwrap_or_else(|| org.id.clone());
-            if is_valid_cloud_scope_suffix(&raw) {
-                server_org_ids.insert(org.id.clone());
-                server_org_ids.insert(raw.clone());
+            if !is_valid_cloud_scope_suffix(&raw) {
+                continue;
+            }
+            let canonical = server.canonical_org_id(&raw);
+            server_org_ids.insert(org.id.clone());
+            server_org_ids.insert(raw.clone());
+            server_org_ids.insert(canonical.clone());
+
+            // Guests do not hold org-wide scope access; skip `org:<raw>` so they never enter
+            // a 403 wipe/retry loop and sync only their granted `project:<raw>:<proj>` scopes.
+            if org.role != sikemux_view::device::OrgRole::Guest {
                 push_unique(format!("org:{raw}"));
             }
+
+            // Discover active EE org projects for this org from the cached org catalog.
+            for project in core.org_catalog_sync().cached_projects(&canonical) {
+                if project.status == sikemux_calls::org_catalog::OrgProjectStatus::Active
+                    && is_valid_cloud_scope_suffix(&project.id)
+                {
+                    push_unique(org_project_scope_id(&raw, &project.id));
+                }
+            }
+        }
+    }
+
+    // Also include active org projects linked on open workspaces belonging to this server.
+    for project in core.workspaces().projects() {
+        let Some(link) = project.org_project.as_ref() else {
+            continue;
+        };
+        if link.org_sync_state != sikemux_view::org_catalog::OrgSyncState::Active {
+            continue;
+        }
+        if !is_valid_cloud_scope_suffix(&link.org_project_id) {
+            continue;
+        }
+        let raw_org = if let Some((owning_server, raw)) = core.servers().for_org_str(&link.org_id) {
+            if owning_server.server_id != server.server_id {
+                continue;
+            }
+            raw.into_inner()
+        } else if server_org_ids.contains(&link.org_id) {
+            server
+                .raw_org_id(&link.org_id)
+                .unwrap_or_else(|| link.org_id.clone())
+        } else {
+            continue;
+        };
+        if is_valid_cloud_scope_suffix(&raw_org) {
+            push_unique(org_project_scope_id(&raw_org, &link.org_project_id));
         }
     }
 
@@ -1797,6 +2453,7 @@ pub(crate) async fn serve(core: Arc<crate::server::Core>, data_dir: PathBuf) {
     let mut sweep = tokio::time::interval(BACKGROUND_SWEEP_INTERVAL);
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut hydrated_scopes: BTreeSet<String> = BTreeSet::new();
+    let mut denied_scopes: HashMap<String, Instant> = HashMap::new();
 
     loop {
         tokio::select! {
@@ -1808,6 +2465,9 @@ pub(crate) async fn serve(core: Arc<crate::server::Core>, data_dir: PathBuf) {
                 while rx.try_recv().is_ok() {}
             }
         }
+
+        let now = Instant::now();
+        denied_scopes.retain(|_, until| *until > now);
 
         let mut servers = core.servers().list();
         if servers.is_empty() {
@@ -1856,6 +2516,9 @@ pub(crate) async fn serve(core: Arc<crate::server::Core>, data_dir: PathBuf) {
 
             for scope_id in &active_scopes {
                 let scope_key = format!("{}|{scope_id}", server.server_id.as_str());
+                if denied_scopes.contains_key(&scope_key) {
+                    continue;
+                }
                 let is_personal = scope_id == &personal_scope;
                 let needs_fresh_hydration = is_personal
                     && !hydrated_scopes.contains(&scope_key)
@@ -1864,14 +2527,19 @@ pub(crate) async fn serve(core: Arc<crate::server::Core>, data_dir: PathBuf) {
 
                 if needs_fresh_hydration {
                     match engine.hydrate_fresh_host(scope_id).await {
-                        Ok(Some(_)) => {
-                            hydrated_scopes.insert(scope_key);
+                        Ok(Some(report)) => {
+                            reload_hydrated_core_state(&core, &data_dir, &report);
+                            hydrated_scopes.insert(scope_key.clone());
                             continue;
                         }
                         Ok(None) => {
-                            hydrated_scopes.insert(scope_key);
+                            hydrated_scopes.insert(scope_key.clone());
                         }
                         Err(error) => {
+                            if engine.is_scope_denied(scope_id) {
+                                denied_scopes
+                                    .insert(scope_key, Instant::now() + DENIED_SCOPE_COOLDOWN);
+                            }
                             eprintln!(
                                 "sikemux cloud-state: fresh-host hydration for {scope_id} deferred: {error}"
                             );
@@ -1879,17 +2547,58 @@ pub(crate) async fn serve(core: Arc<crate::server::Core>, data_dir: PathBuf) {
                         }
                     }
                 } else {
-                    hydrated_scopes.insert(scope_key);
+                    hydrated_scopes.insert(scope_key.clone());
                 }
 
-                // Pull-before-push with deterministic TopicCard merge & dirty mirror sync.
-                if let Err(error) = engine.pull_and_merge_brain(scope_id).await {
-                    eprintln!("sikemux cloud-state: pull/merge for {scope_id} deferred: {error}");
+                // Pull-before-push with deterministic merge, live RAM reload, and dirty mirror sync.
+                match engine.pull_and_merge_brain(scope_id).await {
+                    Ok(PullMergeOutcome::Merged { report, .. }) => {
+                        reload_hydrated_core_state(&core, &data_dir, &report);
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        if engine.is_scope_denied(scope_id) {
+                            denied_scopes
+                                .insert(scope_key.clone(), Instant::now() + DENIED_SCOPE_COOLDOWN);
+                            eprintln!(
+                                "sikemux cloud-state: pull/merge for {scope_id} denied: {error}"
+                            );
+                            continue;
+                        }
+                        eprintln!(
+                            "sikemux cloud-state: pull/merge for {scope_id} deferred: {error}"
+                        );
+                    }
                 }
-                if let Err(error) = engine.sync_brain(scope_id).await {
-                    eprintln!("sikemux cloud-state: brain sync for {scope_id} deferred: {error}");
+                match engine.sync_brain(scope_id).await {
+                    Ok(BrainSyncOutcome::Uploaded {
+                        merged_report: Some(report),
+                        ..
+                    }) => {
+                        reload_hydrated_core_state(&core, &data_dir, &report);
+                    }
+                    Ok(BrainSyncOutcome::Uploaded { cas_retries, .. }) if cas_retries > 0 => {
+                        let _ = crate::server::memory::Memory::reload_from_db(&core);
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        if engine.is_scope_denied(scope_id) {
+                            denied_scopes
+                                .insert(scope_key.clone(), Instant::now() + DENIED_SCOPE_COOLDOWN);
+                            eprintln!(
+                                "sikemux cloud-state: brain sync for {scope_id} denied: {error}"
+                            );
+                            continue;
+                        }
+                        eprintln!(
+                            "sikemux cloud-state: brain sync for {scope_id} deferred: {error}"
+                        );
+                    }
                 }
                 if let Err(error) = engine.sync_source_blobs(scope_id).await {
+                    if engine.is_scope_denied(scope_id) {
+                        denied_scopes.insert(scope_key, Instant::now() + DENIED_SCOPE_COOLDOWN);
+                    }
                     eprintln!(
                         "sikemux cloud-state: source blob sync for {scope_id} deferred: {error}"
                     );

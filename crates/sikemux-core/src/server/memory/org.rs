@@ -1757,8 +1757,9 @@ async fn push_cloud_state(core: &Arc<Core>, shared: &Shared, scope_id: &str) {
         let mut scopes = mgr.lock().await;
         super::org_cloud_state::pull_org_project_memory(api.as_ref(), &mut scopes, scope_id).await
     };
-    match remote_pull {
+    let expected_version = match remote_pull {
         Ok(Some(pulled)) => {
+            let remote_ver = pulled.object_version;
             let needs_rebase = {
                 let state = core.memory().state.locked();
                 state
@@ -1780,8 +1781,9 @@ async fn push_cloud_state(core: &Arc<Core>, shared: &Shared, scope_id: &str) {
                     },
                 );
             }
+            remote_ver
         }
-        Ok(None) => {}
+        Ok(None) => 0,
         Err(super::org_cloud_state::CloudOrgMemoryError::Revoked(_)) => {
             if let Some(op_id) = shared.org_project_id.as_deref() {
                 purge_cached_plaintext(core, &shared.org, op_id);
@@ -1795,7 +1797,7 @@ async fn push_cloud_state(core: &Arc<Core>, shared: &Shared, scope_id: &str) {
             );
             return;
         }
-    }
+    };
 
     let (next_revision, body, checked) = {
         let memory = core.memory();
@@ -1832,12 +1834,13 @@ async fn push_cloud_state(core: &Arc<Core>, shared: &Shared, scope_id: &str) {
 
     let pushed = {
         let mut scopes = mgr.lock().await;
-        super::org_cloud_state::push_org_project_memory(
+        super::org_cloud_state::push_org_project_memory_cas(
             api.as_ref(),
             &mut scopes,
             scope_id,
             next_revision,
             &body,
+            Some(expected_version),
         )
         .await
     };
@@ -1848,7 +1851,7 @@ async fn push_cloud_state(core: &Arc<Core>, shared: &Shared, scope_id: &str) {
             if let Some(held) = state.held.get_mut(&key) {
                 held.base = Some(Base {
                     revision: pushed.revision,
-                    body,
+                    body: pushed.body,
                     made: Some(made),
                 });
                 held.refused.clear();

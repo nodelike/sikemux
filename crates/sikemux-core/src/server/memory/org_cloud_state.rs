@@ -10,14 +10,15 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sikemux_crypto::object::{ObjectDek, ObjectPlace};
 use sikemux_remote::server::cloud_state::{
-    open_chunked_envelope, org_project_scope_id, org_scope_id, project_memory_object_id,
-    seal_chunked_envelope, unlock_from_local_keychain, CloudStateApi, CloudStateObjectUploadCommit,
-    CloudStateObjectUploadStart, CloudStateTier, HttpCloudStateClient, ScopeKeyManager,
-    ScopeSealKey, SystemKeychainStore,
+    cloud_state_conflict, open_chunked_envelope, org_project_scope_id, org_scope_id,
+    project_memory_object_id, seal_chunked_envelope, unlock_from_local_keychain, CloudStateApi,
+    CloudStateObjectConflictDetail, CloudStateObjectUploadCommit, CloudStateObjectUploadStart,
+    CloudStateTier, HttpCloudStateClient, ScopeKeyManager, ScopeSealKey, SystemKeychainStore,
 };
 use sikemux_remote::server::remote_state::RemoteParts;
 use tokio::sync::Mutex;
@@ -28,6 +29,7 @@ use crate::server::Core;
 
 const DOC_VERSION: u32 = 1;
 const CLOUD_MADE_PREFIX: &str = "cloud-state:";
+const MAX_CAS_ATTEMPTS: usize = 4;
 
 /// Sealed payload stored at `project_memory_object_id(scope_id)` in `CloudStateTier::Brain`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -42,15 +44,18 @@ pub(super) struct CloudProjectMemoryDoc {
 pub(super) struct PulledCloudProjectMemory {
     pub doc: CloudProjectMemoryDoc,
     pub epoch: u32,
+    pub object_version: u32,
     pub content_hmac: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct PushedCloudProjectMemory {
     pub revision: i64,
     pub epoch: u32,
+    pub object_version: u32,
     pub object_id: String,
     pub content_hmac: String,
+    pub body: Body,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -267,13 +272,69 @@ pub(super) async fn pull_org_project_memory(
     Ok(Some(PulledCloudProjectMemory {
         doc,
         epoch: got.object.epoch,
+        object_version: got.object.version,
         content_hmac: got.object.content_hmac,
     }))
+}
+
+async fn open_conflict_doc(
+    api: &dyn CloudStateApi,
+    scopes: &mut ScopeKeyManager,
+    scope_id: &str,
+    object_id: &str,
+    conflict: &CloudStateObjectConflictDetail,
+) -> Result<Option<(CloudProjectMemoryDoc, u32)>, CloudOrgMemoryError> {
+    if conflict.current_version == 0 {
+        return Ok(None);
+    }
+    if let (Some(obj), Some(download_url)) =
+        (conflict.object.as_ref(), conflict.download_url.as_deref())
+    {
+        if let Some(wrapped_dek) = obj.wrapped_dek.as_deref() {
+            let seal_key = scopes
+                .read_key_for_epoch(api, scope_id, obj.epoch)
+                .await
+                .map_err(|err| {
+                    let classified = classify_scope_error(err.to_string());
+                    if matches!(classified, CloudOrgMemoryError::Revoked(_)) {
+                        scopes.evict_scope(scope_id);
+                    }
+                    classified
+                })?;
+            let place = ObjectPlace {
+                scope_id,
+                object_id,
+                epoch: obj.epoch,
+            };
+            let dek = seal_key
+                .unwrap_dek(place, wrapped_dek)
+                .map_err(|e| CloudOrgMemoryError::Transport(format!("unwrap object DEK: {e}")))?;
+            let ciphertext = api
+                .download_blob(download_url)
+                .await
+                .map_err(|e| classify_scope_error(e.to_string()))?;
+            let plain_zst = open_chunked_envelope(
+                &dek,
+                scope_id,
+                object_id,
+                &ciphertext,
+                Some(&obj.content_hmac),
+            )
+            .map_err(|e| CloudOrgMemoryError::Transport(format!("open envelope: {e}")))?;
+            let doc = decode_doc_zstd(&plain_zst)?;
+            return Ok(Some((doc, conflict.current_version)));
+        }
+    }
+    match pull_org_project_memory(api, scopes, scope_id).await? {
+        Some(pulled) => Ok(Some((pulled.doc, pulled.object_version))),
+        None => Ok(None),
+    }
 }
 
 /// Encrypts and uploads the org project's memory document to `cloud_state`, automatically
 /// bootstrapping epoch 1, rotating when `rotate_required` is set (e.g. after member/grant
 /// revocation), and backfilling epoch wraps for newly authorized teammates and guests.
+#[cfg(test)]
 pub(super) async fn push_org_project_memory(
     api: &dyn CloudStateApi,
     scopes: &mut ScopeKeyManager,
@@ -281,86 +342,154 @@ pub(super) async fn push_org_project_memory(
     revision: i64,
     body: &Body,
 ) -> Result<PushedCloudProjectMemory, CloudOrgMemoryError> {
-    let (epoch, epoch_key) = match scopes.ensure_org_project_epoch(api, scope_id).await {
-        Ok(pair) => pair,
-        Err(err) => {
-            let classified = classify_scope_error(err.to_string());
-            if matches!(classified, CloudOrgMemoryError::Revoked(_)) {
-                scopes.evict_scope(scope_id);
-            }
-            return Err(classified);
-        }
-    };
+    push_org_project_memory_cas(api, scopes, scope_id, revision, body, None).await
+}
 
-    let doc = CloudProjectMemoryDoc {
-        version: DOC_VERSION,
-        revision,
-        body: body.clone(),
-    };
-    let plain_zst = encode_doc_zstd(&doc)?;
+/// Same as `push_org_project_memory`, with explicit optimistic CAS `expected_version` and
+/// bounded HTTP 409 fetch-merge-retry.
+pub(super) async fn push_org_project_memory_cas(
+    api: &dyn CloudStateApi,
+    scopes: &mut ScopeKeyManager,
+    scope_id: &str,
+    revision: i64,
+    body: &Body,
+    expected_version: Option<u32>,
+) -> Result<PushedCloudProjectMemory, CloudOrgMemoryError> {
     let object_id = project_memory_object_id(scope_id);
-    let dek = ObjectDek::generate()
-        .ok_or_else(|| CloudOrgMemoryError::Transport("could not generate ObjectDek".into()))?;
-    let place = ObjectPlace {
-        scope_id,
-        object_id: &object_id,
-        epoch,
-    };
-    let wrapped_dek = ScopeSealKey::Shared(epoch_key)
-        .wrap_dek(&dek, place)
-        .map_err(|e| CloudOrgMemoryError::Transport(format!("wrap object DEK: {e}")))?;
-    let (envelope, content_hmac) = seal_chunked_envelope(&dek, scope_id, &object_id, &plain_zst)
-        .map_err(|e| CloudOrgMemoryError::Transport(format!("seal envelope: {e}")))?;
-    let size_bytes = envelope.len() as u64;
+    let mut current_expected = expected_version.unwrap_or(0);
+    let mut current_revision = revision;
+    let mut working_body = body.clone();
 
-    let ticket = api
-        .upload_start(&CloudStateObjectUploadStart {
-            object_id: Some(object_id.clone()),
-            scope_id: scope_id.to_owned(),
-            tier: CloudStateTier::Brain,
+    for attempt in 0..MAX_CAS_ATTEMPTS {
+        let (epoch, epoch_key) = match scopes.ensure_org_project_epoch(api, scope_id).await {
+            Ok(pair) => pair,
+            Err(err) => {
+                let classified = classify_scope_error(err.to_string());
+                if matches!(classified, CloudOrgMemoryError::Revoked(_)) {
+                    scopes.evict_scope(scope_id);
+                }
+                return Err(classified);
+            }
+        };
+
+        let doc = CloudProjectMemoryDoc {
+            version: DOC_VERSION,
+            revision: current_revision,
+            body: working_body.clone(),
+        };
+        let plain_zst = encode_doc_zstd(&doc)?;
+        let dek = ObjectDek::generate()
+            .ok_or_else(|| CloudOrgMemoryError::Transport("could not generate ObjectDek".into()))?;
+        let place = ObjectPlace {
+            scope_id,
+            object_id: &object_id,
             epoch,
-            size_bytes,
-            ttl_seconds: None,
-        })
-        .await
-        .map_err(|e| {
-            let classified = classify_scope_error(e.to_string());
-            if matches!(classified, CloudOrgMemoryError::Revoked(_)) {
-                scopes.evict_scope(scope_id);
-            }
-            classified
-        })?;
+        };
+        let wrapped_dek = ScopeSealKey::Shared(epoch_key)
+            .wrap_dek(&dek, place)
+            .map_err(|e| CloudOrgMemoryError::Transport(format!("wrap object DEK: {e}")))?;
+        let (envelope, content_hmac) =
+            seal_chunked_envelope(&dek, scope_id, &object_id, &plain_zst)
+                .map_err(|e| CloudOrgMemoryError::Transport(format!("seal envelope: {e}")))?;
+        let size_bytes = envelope.len() as u64;
 
-    api.upload_blob(&ticket.upload_url, envelope)
-        .await
-        .map_err(|e| classify_scope_error(e.to_string()))?;
-
-    let _meta = api
-        .upload_commit(
-            &object_id,
-            &CloudStateObjectUploadCommit {
-                upload_id: ticket.upload_id,
-                wrapped_dek,
-                content_hmac: content_hmac.clone(),
+        let ticket = match api
+            .upload_start(&CloudStateObjectUploadStart {
+                object_id: Some(object_id.clone()),
+                scope_id: scope_id.to_owned(),
+                tier: CloudStateTier::Brain,
+                epoch,
+                size_bytes,
                 ttl_seconds: None,
-                no_expiry: None,
-            },
-        )
-        .await
-        .map_err(|e| {
-            let classified = classify_scope_error(e.to_string());
-            if matches!(classified, CloudOrgMemoryError::Revoked(_)) {
-                scopes.evict_scope(scope_id);
+                expected_version: Some(current_expected),
+            })
+            .await
+        {
+            Ok(ticket) => ticket,
+            Err(err) => {
+                if let Some(conflict) = cloud_state_conflict(&err) {
+                    if attempt + 1 < MAX_CAS_ATTEMPTS {
+                        if let Some((remote_doc, remote_ver)) =
+                            open_conflict_doc(api, scopes, scope_id, &object_id, &conflict).await?
+                        {
+                            let mut merged = remote_doc.body;
+                            merged.merge_from(working_body);
+                            working_body = merged;
+                            current_revision = remote_doc.revision.max(current_revision) + 1;
+                            current_expected = remote_ver;
+                        } else {
+                            current_expected = conflict.current_version;
+                        }
+                        tokio::time::sleep(Duration::from_millis(25 * (1u64 << attempt))).await;
+                        continue;
+                    }
+                }
+                let classified = classify_scope_error(err.to_string());
+                if matches!(classified, CloudOrgMemoryError::Revoked(_)) {
+                    scopes.evict_scope(scope_id);
+                }
+                return Err(classified);
             }
-            classified
-        })?;
+        };
 
-    Ok(PushedCloudProjectMemory {
-        revision,
-        epoch,
-        object_id,
-        content_hmac,
-    })
+        api.upload_blob(&ticket.upload_url, envelope)
+            .await
+            .map_err(|e| classify_scope_error(e.to_string()))?;
+
+        match api
+            .upload_commit(
+                &object_id,
+                &CloudStateObjectUploadCommit {
+                    upload_id: ticket.upload_id,
+                    wrapped_dek,
+                    content_hmac: content_hmac.clone(),
+                    ttl_seconds: None,
+                    no_expiry: None,
+                    expected_version: Some(current_expected),
+                },
+            )
+            .await
+        {
+            Ok(meta) => {
+                return Ok(PushedCloudProjectMemory {
+                    revision: current_revision,
+                    epoch,
+                    object_version: meta.version,
+                    object_id,
+                    content_hmac,
+                    body: working_body,
+                });
+            }
+            Err(err) => {
+                if let Some(conflict) = cloud_state_conflict(&err) {
+                    if attempt + 1 < MAX_CAS_ATTEMPTS {
+                        if let Some((remote_doc, remote_ver)) =
+                            open_conflict_doc(api, scopes, scope_id, &object_id, &conflict).await?
+                        {
+                            let mut merged = remote_doc.body;
+                            merged.merge_from(working_body);
+                            working_body = merged;
+                            current_revision = remote_doc.revision.max(current_revision) + 1;
+                            current_expected = remote_ver;
+                        } else {
+                            current_expected = conflict.current_version;
+                        }
+                        tokio::time::sleep(Duration::from_millis(25 * (1u64 << attempt))).await;
+                        continue;
+                    }
+                }
+                let classified = classify_scope_error(err.to_string());
+                if matches!(classified, CloudOrgMemoryError::Revoked(_)) {
+                    scopes.evict_scope(scope_id);
+                }
+                return Err(classified);
+            }
+        }
+    }
+
+    Err(CloudOrgMemoryError::Transport(format!(
+        "cloud_state CAS conflict persisted after {MAX_CAS_ATTEMPTS} attempts for {scope_id}"
+    )))
 }
 
 /// Zero-loss upgrade seed helper: merges legacy `org_vault_entries` `Body` (if any) with
@@ -388,14 +517,15 @@ pub(super) async fn migrate_legacy_body_if_missing(
         return Ok(None);
     }
 
-    let pushed = push_org_project_memory(api, scopes, scope_id, 1, &merged).await?;
+    let pushed = push_org_project_memory_cas(api, scopes, scope_id, 1, &merged, Some(0)).await?;
     Ok(Some(PulledCloudProjectMemory {
         doc: CloudProjectMemoryDoc {
             version: DOC_VERSION,
             revision: pushed.revision,
-            body: merged,
+            body: pushed.body,
         },
         epoch: pushed.epoch,
+        object_version: pushed.object_version,
         content_hmac: pushed.content_hmac,
     }))
 }
@@ -754,5 +884,92 @@ mod tests {
             .expect("migrated doc present");
         assert_eq!(guest_read.doc.body.rules_slice().len(), 3);
         assert_eq!(guest_read.doc.body.knowledge_slice().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn org_project_memory_cas_409_fetches_merges_and_retries() {
+        let server = Arc::new(MockCloudStateServer::new());
+        let (alice_api, mut alice_scopes) = setup_user(&server, "user_alice", 0x11).await;
+        let (bob_api, mut bob_scopes) = setup_user(&server, "user_bob", 0x22).await;
+
+        let scope_id = org_project_scope_id("org-acme", "proj-cas");
+        server.set_scope_members(
+            &scope_id,
+            vec![
+                ("user_alice".into(), ScopeMemberRole::Owner),
+                ("user_bob".into(), ScopeMemberRole::Member),
+            ],
+            "user_alice",
+        );
+
+        let v1 = Body::from_parts(
+            2,
+            vec![rule(1, "Shared baseline rule")],
+            vec![],
+            BTreeMap::from([(1, "member-alice".into())]),
+        );
+        let p1 =
+            push_org_project_memory_cas(&alice_api, &mut alice_scopes, &scope_id, 1, &v1, Some(0))
+                .await
+                .expect("alice creates v1");
+        assert_eq!(p1.object_version, 1);
+
+        let bob_v2 = Body::from_parts(
+            3,
+            vec![
+                rule(1, "Shared baseline rule"),
+                rule(2, "Bob concurrent rule"),
+            ],
+            vec![],
+            BTreeMap::from([(1, "member-alice".into()), (2, "member-bob".into())]),
+        );
+        let p2 =
+            push_org_project_memory_cas(&bob_api, &mut bob_scopes, &scope_id, 2, &bob_v2, Some(1))
+                .await
+                .expect("bob updates to v2");
+        assert_eq!(p2.object_version, 2);
+
+        // Alice still holds stale expected_version = 1 and writes her own concurrent rule.
+        let alice_stale = Body::from_parts(
+            3,
+            vec![
+                rule(1, "Shared baseline rule"),
+                rule(2, "Alice concurrent rule"),
+            ],
+            vec![],
+            BTreeMap::from([(1, "member-alice".into()), (2, "member-alice".into())]),
+        );
+        let p3 = push_org_project_memory_cas(
+            &alice_api,
+            &mut alice_scopes,
+            &scope_id,
+            2,
+            &alice_stale,
+            Some(1),
+        )
+        .await
+        .expect("alice resolves 409 conflict via fetch-merge-retry");
+
+        assert_eq!(p3.object_version, 3);
+        assert!(
+            server.conflict_409_count() >= 1,
+            "stale expected_version must trigger HTTP 409 before merge-retry"
+        );
+        let texts: Vec<&str> = p3
+            .body
+            .rules_slice()
+            .iter()
+            .map(|r| r.text.as_str())
+            .collect();
+        assert!(texts.contains(&"Shared baseline rule"));
+        assert!(texts.contains(&"Bob concurrent rule"));
+        assert!(texts.contains(&"Alice concurrent rule"));
+
+        let pulled = pull_org_project_memory(&bob_api, &mut bob_scopes, &scope_id)
+            .await
+            .expect("bob pulls merged v3")
+            .expect("v3 exists");
+        assert_eq!(pulled.object_version, 3);
+        assert_eq!(pulled.doc.body.rules_slice().len(), 3);
     }
 }

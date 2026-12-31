@@ -208,6 +208,8 @@ pub struct LocalCloudStateMeta {
     #[serde(default)]
     pub last_pulled_brain_hmac: BTreeMap<String, String>,
     #[serde(default)]
+    pub object_versions: BTreeMap<String, u32>,
+    #[serde(default)]
     pub uploaded_source_blobs: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub chat_compacted_seq: BTreeMap<String, u64>,

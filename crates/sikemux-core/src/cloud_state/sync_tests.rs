@@ -1623,3 +1623,1082 @@ async fn scope_revocation_403_evicts_source_blob_cache_and_mirror() {
         "403 revocation must evict cached Tier-2 source blobs for the scope"
     );
 }
+
+#[tokio::test]
+async fn p0_1_cas_expected_version_and_409_fetch_merge_retry_preserves_concurrent_hosts() {
+    let server = MockCloudStateServer::new();
+    let api: Arc<dyn sikemux_remote::server::cloud_state::CloudStateApi> =
+        Arc::new(server.client_for("usr_cas"));
+
+    let host_a = TempDir::new().unwrap();
+    let host_b = TempDir::new().unwrap();
+    let host_c = TempDir::new().unwrap();
+    let secrets_a = MemorySecretStore::new();
+
+    let enrolled_a = enroll_first_host(
+        api.as_ref(),
+        &secrets_a,
+        "cloud",
+        "usr_cas",
+        &device_key(0x91),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let scope_id = "personal:usr_cas".to_owned();
+    seed_memory_sqlite(host_a.path(), false);
+
+    let engine_a = CloudStateSyncEngine::new(
+        api.clone(),
+        ScopeKeyManager::new(enrolled_a.session.clone()),
+        host_a.path().to_path_buf(),
+        SyncPolicy::default(),
+    );
+    let engine_b = CloudStateSyncEngine::new(
+        api.clone(),
+        ScopeKeyManager::new(enrolled_a.session.clone()),
+        host_b.path().to_path_buf(),
+        SyncPolicy::default(),
+    );
+    let engine_c = CloudStateSyncEngine::new(
+        api.clone(),
+        ScopeKeyManager::new(enrolled_a.session),
+        host_c.path().to_path_buf(),
+        SyncPolicy::default(),
+    );
+
+    // 1. Host A uploads v1 with expectedVersion = 0.
+    match engine_a.sync_brain(&scope_id).await.expect("host A v1") {
+        BrainSyncOutcome::Uploaded {
+            version,
+            cas_retries,
+            ..
+        } => {
+            assert_eq!(version, 1);
+            assert_eq!(cas_retries, 0);
+        }
+        other => panic!("expected Uploaded v1, got {other:?}"),
+    }
+
+    // 2. Host B hydrates v1 (records object version = 1), adds a concurrent rule, uploads v2.
+    engine_b
+        .hydrate_fresh_host(&scope_id)
+        .await
+        .expect("host B hydrate v1")
+        .expect("v1 exists");
+    {
+        let conn = Connection::open(host_b.path().join("memory.sqlite3")).unwrap();
+        conn.execute(
+            "INSERT INTO entries (key, kind, id, nth, pos, body, updated_at_ms)
+             VALUES ('personal', 'rule', 50, 0, 50, ?1, 1735000500000)",
+            params![json!({
+                "id": 50,
+                "syncId": "sync-host-b",
+                "text": "Host B concurrent CAS rule",
+                "learned": { "at": 1735000500000i64 }
+            })
+            .to_string()],
+        )
+        .unwrap();
+    }
+    match engine_b.sync_brain(&scope_id).await.expect("host B v2") {
+        BrainSyncOutcome::Uploaded {
+            version,
+            cas_retries,
+            ..
+        } => {
+            assert_eq!(version, 2);
+            assert_eq!(cas_retries, 0);
+        }
+        other => panic!("expected Uploaded v2, got {other:?}"),
+    }
+
+    // 3. Host A (still believing remote is v1) adds its own concurrent rule and syncs.
+    {
+        let conn = Connection::open(host_a.path().join("memory.sqlite3")).unwrap();
+        conn.execute(
+            "INSERT INTO entries (key, kind, id, nth, pos, body, updated_at_ms)
+             VALUES ('personal', 'rule', 50, 0, 50, ?1, 1735000600000)",
+            params![json!({
+                "id": 50,
+                "syncId": "sync-host-a",
+                "text": "Host A concurrent CAS rule",
+                "learned": { "at": 1735000600000i64 }
+            })
+            .to_string()],
+        )
+        .unwrap();
+    }
+    match engine_a
+        .sync_brain(&scope_id)
+        .await
+        .expect("host A resolves 409 conflict")
+    {
+        BrainSyncOutcome::Uploaded {
+            version,
+            cas_retries,
+            merged_report,
+            ..
+        } => {
+            assert_eq!(version, 3);
+            assert_eq!(cas_retries, 1);
+            assert!(merged_report.is_some());
+        }
+        other => panic!("expected Uploaded v3 after CAS retry, got {other:?}"),
+    }
+
+    assert!(
+        server.conflict_409_count() >= 1,
+        "stale expectedVersion must trigger HTTP 409"
+    );
+    let brain_id = sikemux_remote::server::cloud_state::brain_object_id(&scope_id);
+    assert_eq!(server.raw_object_version(&brain_id), Some(3));
+    let versions: Vec<Option<u32>> = server
+        .commit_expected_versions()
+        .into_iter()
+        .filter(|(obj_id, _)| obj_id == &brain_id)
+        .map(|(_, v)| v)
+        .collect();
+    assert_eq!(versions, vec![Some(0), Some(1), Some(2)]);
+
+    // 4. Fresh Host C hydrates v3 and sees BOTH concurrent rules with zero data loss.
+    engine_c
+        .hydrate_fresh_host(&scope_id)
+        .await
+        .expect("host C hydrate v3")
+        .expect("v3 exists");
+    let conn_c = Connection::open(host_c.path().join("memory.sqlite3")).unwrap();
+    let mut stmt = conn_c
+        .prepare("SELECT body FROM entries WHERE key = 'personal' AND kind = 'rule'")
+        .unwrap();
+    let bodies: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(
+        bodies
+            .iter()
+            .any(|b| b.contains("Host A concurrent CAS rule")),
+        "merged v3 must keep Host A rule"
+    );
+    assert!(
+        bodies
+            .iter()
+            .any(|b| b.contains("Host B concurrent CAS rule")),
+        "merged v3 must keep Host B rule"
+    );
+}
+
+#[test]
+fn p0_2_hydrate_brain_preserves_host_local_paths_and_reloads_live_ram() {
+    use crate::cloud_state::brain::{capture_brain, hydrate_brain, is_foreign_os_path_for};
+    use crate::cloud_state::redact::Redactor;
+    use crate::cloud_state::sync::reload_hydrated_core_state;
+    use crate::server::{Core, ServerCore};
+    use sikemux_board::server::board_state::BoardParts;
+    use sikemux_remote::server::workspace_state::WorkspaceParts;
+
+    // Cross-OS foreign path classification check for both macOS and Linux targets.
+    assert!(is_foreign_os_path_for(
+        "/home/bob/repo",
+        "macos",
+        Some("/Users/alice")
+    ));
+    assert!(is_foreign_os_path_for(
+        "C:\\Users\\carol\\repo",
+        "macos",
+        Some("/Users/alice")
+    ));
+    assert!(!is_foreign_os_path_for(
+        "/Users/alice/repo",
+        "macos",
+        Some("/Users/alice")
+    ));
+    assert!(is_foreign_os_path_for(
+        "/Users/alice/repo",
+        "linux",
+        Some("/home/bob")
+    ));
+    assert!(is_foreign_os_path_for(
+        "/Applications/App.app",
+        "linux",
+        Some("/home/bob")
+    ));
+    assert!(!is_foreign_os_path_for(
+        "/home/bob/repo",
+        "linux",
+        Some("/home/bob")
+    ));
+
+    let local_dir = TempDir::new().unwrap();
+    let remote_dir = TempDir::new().unwrap();
+    let local_repo = local_dir.path().join("local-repo");
+    std::fs::create_dir_all(&local_repo).unwrap();
+    let local_path = local_repo.to_string_lossy().into_owned();
+    let foreign_path = if cfg!(target_os = "macos") {
+        "/home/remote-linux/repo"
+    } else {
+        "/Users/remote-mac/repo"
+    };
+
+    // Seed local disk state BEFORE booting Core so Core loads local workspace, board, and memory.
+    std::fs::create_dir_all(local_dir.path().join("boards")).unwrap();
+    std::fs::write(
+        local_dir.path().join("workspace.json"),
+        serde_json::to_vec_pretty(&json!({
+            "version": 1,
+            "spaces": [{
+                "id": "space-local",
+                "name": "Local Space"
+            }],
+            "projects": [{
+                "id": "proj-1",
+                "name": "Atlas",
+                "path": &local_path,
+                "repos": [],
+                "attachedFolders": []
+            }],
+            "modelPicks": {
+                "claude": { "model": "local-pick" }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        local_dir.path().join("boards/proj-1.json"),
+        serde_json::to_vec_pretty(&json!({
+            "version": 1,
+            "project": "proj-1",
+            "folder": &local_path,
+            "next": 2,
+            "cards": [{
+                "id": 1,
+                "title": "Newer local card",
+                "status": "open",
+                "at": 1000,
+                "updatedAt": 5000
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        local_dir.path().join("chat-goals.json"),
+        serde_json::to_vec_pretty(&json!({
+            "agent-1": {
+                "goal": {
+                    "project": &local_path,
+                    "card": 1,
+                    "name": "Local Goal",
+                    "undoable": false,
+                    "unshown": false
+                },
+                "at": 5000
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Boot Core so Core creates/opens real production memory.sqlite3 and loads local state into RAM.
+    let core = Core::new(Default::default(), Some(local_dir.path())).expect("boot core");
+    let before_spaces = core.workspaces().spaces();
+    assert!(before_spaces.iter().any(|s| s.id == "space-local"));
+    assert!(!before_spaces.iter().any(|s| s.id == "space-cloud"));
+
+    // Build a remote brain snapshot coming from a foreign OS host.
+    std::fs::create_dir_all(remote_dir.path().join("boards")).unwrap();
+    std::fs::write(
+        remote_dir.path().join("workspace.json"),
+        serde_json::to_vec_pretty(&json!({
+            "version": 1,
+            "spaces": [{
+                "id": "space-cloud",
+                "name": "Cloud Space"
+            }],
+            "projects": [{
+                "id": "proj-1",
+                "name": "Atlas",
+                "path": foreign_path,
+                "space": "space-cloud",
+                "repos": [{ "id": "r-foreign", "name": "remote-repo", "path": foreign_path }],
+                "attachedFolders": [{ "id": "f-foreign", "name": "remote-folder", "path": foreign_path }]
+            }],
+            "modelPicks": {
+                "claude": { "model": "stale-remote-pick" },
+                "gemini": { "model": "remote-gemini" }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        remote_dir.path().join("boards/proj-1.json"),
+        serde_json::to_vec_pretty(&json!({
+            "version": 1,
+            "project": "proj-1",
+            "folder": foreign_path,
+            "next": 3,
+            "cards": [
+                {
+                    "id": 1,
+                    "title": "Stale remote card overwrite",
+                    "status": "open",
+                    "at": 1000,
+                    "updatedAt": 1000
+                },
+                {
+                    "id": 2,
+                    "title": "New remote board card",
+                    "status": "open",
+                    "at": 4000,
+                    "updatedAt": 4000
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        remote_dir.path().join("chat-goals.json"),
+        serde_json::to_vec_pretty(&json!({
+            "agent-1": {
+                "goal": {
+                    "project": foreign_path,
+                    "card": 99,
+                    "name": "Stale Remote Goal",
+                    "undoable": false,
+                    "unshown": false
+                },
+                "at": 1000
+            },
+            "agent-2": {
+                "goal": {
+                    "project": foreign_path,
+                    "card": 2,
+                    "name": "Remote Cloud Goal",
+                    "undoable": false,
+                    "unshown": false
+                },
+                "at": 4000
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    // Seed remote memory.sqlite3 with real schema via a temporary Core, then insert a personal rule.
+    {
+        let _remote_core =
+            Core::new(Default::default(), Some(remote_dir.path())).expect("boot remote core");
+    }
+    {
+        let conn = Connection::open(remote_dir.path().join("memory.sqlite3")).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO stores (key, meta) VALUES ('personal', ?1)",
+            params![json!({
+                "key": "personal",
+                "store": "personal",
+                "next": 78,
+                "rules": [],
+                "knowledge": []
+            })
+            .to_string()],
+        )
+        .unwrap();
+        let rule_json = serde_json::to_string(&sikemux_view::memory::MemoryRule {
+            id: 77,
+            text: "Hydrated rule visible in live RAM".into(),
+            sensitive: false,
+            learned: sikemux_view::memory::Learned {
+                agent: None,
+                name: None,
+                feed: None,
+                turn: None,
+                at: 1_735_000_900_000,
+                with: None,
+                person: None,
+            },
+            was: None,
+            moved: None,
+            pinned: false,
+            supersedes: None,
+            superseded_by: None,
+            sync_id: Some("sync-ram-reload".into()),
+            updated_at: Some(1_735_000_900_000),
+            anchored_paths: Vec::new(),
+            anchored_sha: None,
+            stale: None,
+        })
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entries (key, kind, id, nth, pos, body, updated_at_ms)
+             VALUES ('personal', 'rule', 77, 0, 77, ?1, 1735000900000)",
+            params![rule_json],
+        )
+        .unwrap();
+    }
+
+    let remote_snap = capture_brain(
+        remote_dir.path(),
+        "personal:usr_alice",
+        Scope::Personal,
+        &Redactor::default(),
+    )
+    .expect("capture remote brain");
+
+    let report = hydrate_brain(local_dir.path(), &remote_snap).expect("hydrate brain");
+    assert!(report.hydrated_workspace);
+    assert!(report.hydrated_chat_goals);
+    assert!(report.hydrated_boards.contains(&"proj-1.json".to_owned()));
+
+    // Verify workspace.json preserved local OS path and merged portable fields.
+    let ws_disk: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(local_dir.path().join("workspace.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        ws_disk["projects"][0]["path"].as_str(),
+        Some(local_path.as_str())
+    );
+    assert_eq!(
+        ws_disk["projects"][0]["space"].as_str(),
+        Some("space-cloud")
+    );
+    assert_eq!(
+        ws_disk["modelPicks"]["claude"]["model"].as_str(),
+        Some("local-pick")
+    );
+    assert_eq!(
+        ws_disk["modelPicks"]["gemini"]["model"].as_str(),
+        Some("remote-gemini")
+    );
+
+    // Verify boards/proj-1.json kept newer local card 1, merged card 2, and preserved local folder.
+    let board_disk: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(local_dir.path().join("boards/proj-1.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(board_disk["folder"].as_str(), Some(local_path.as_str()));
+    let cards = board_disk["cards"].as_array().unwrap();
+    assert_eq!(cards.len(), 2);
+    assert!(cards
+        .iter()
+        .any(|c| c["id"] == 1 && c["title"] == "Newer local card"));
+    assert!(cards
+        .iter()
+        .any(|c| c["id"] == 2 && c["title"] == "New remote board card"));
+
+    // Verify chat-goals.json kept newer local agent-1 (and local path), merged agent-2,
+    // and stripped the foreign OS path from agent-2's goal.project.
+    let goals_disk: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(local_dir.path().join("chat-goals.json")).unwrap())
+            .unwrap();
+    assert_eq!(goals_disk["agent-1"]["goal"]["card"], 1);
+    assert_eq!(
+        goals_disk["agent-1"]["goal"]["project"].as_str(),
+        Some(local_path.as_str())
+    );
+    assert_eq!(goals_disk["agent-2"]["goal"]["card"], 2);
+    assert_eq!(goals_disk["agent-2"]["goal"]["project"].as_str(), Some(""));
+
+    // Live RAM reload without restarting Core.
+    let reloaded = reload_hydrated_core_state(&core, local_dir.path(), &report);
+    assert!(reloaded.memory_stores_reloaded >= 1);
+    assert!(reloaded.boards_reloaded >= 1);
+    assert!(reloaded.workspace_spaces_added >= 1);
+
+    let (live_rules, _) =
+        crate::server::memory::for_playbook(&core, "", &crate::server::access::Peer::App);
+    assert!(
+        live_rules
+            .iter()
+            .any(|e| e.text.contains("Hydrated rule visible in live RAM")),
+        "live Core memory RAM must reflect hydrated rule immediately without restart"
+    );
+
+    let live_spaces = core.workspaces().spaces();
+    assert!(
+        live_spaces.iter().any(|s| s.id == "space-cloud"),
+        "live Workspaces RAM must include hydrated space"
+    );
+    let live_proj = core
+        .workspaces()
+        .projects()
+        .into_iter()
+        .find(|p| p.id == "proj-1")
+        .expect("proj-1 still in RAM");
+    assert_eq!(live_proj.path.to_string_lossy(), local_path.as_str());
+    assert_eq!(live_proj.space.as_deref(), Some("space-cloud"));
+
+    let live_boards = core.boards().state.lock().unwrap();
+    let live_board = live_boards
+        .boards
+        .get("proj-1")
+        .expect("hydrated board loaded in live RAM");
+    assert_eq!(live_board.cards.len(), 2);
+}
+
+#[test]
+fn p0_3_hydrate_memory_sqlite_guards_updated_at_and_remaps_colliding_integer_ids() {
+    use crate::cloud_state::brain::{capture_brain, hydrate_brain};
+    use crate::cloud_state::redact::Redactor;
+
+    let local_dir = TempDir::new().unwrap();
+    let remote_dir = TempDir::new().unwrap();
+
+    // Local SQLite: store next=3, entry id=1 (sync-shared, newer updated_at=2000),
+    // entry id=2 (Host A local rule, no syncId), entry id=9 (sync-tombstone, older updated_at=1000).
+    let init_schema = |dir: &std::path::Path| {
+        let conn = Connection::open(dir.join("memory.sqlite3")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE stores (key TEXT PRIMARY KEY, meta TEXT NOT NULL);
+             CREATE TABLE entries (
+                key TEXT NOT NULL, kind TEXT NOT NULL, id INTEGER NOT NULL,
+                nth INTEGER NOT NULL, pos INTEGER NOT NULL, body TEXT NOT NULL,
+                entry_subtype TEXT, source_refs_json TEXT, topics_json TEXT,
+                review_after TEXT, deleted_at_ms INTEGER, updated_at_ms INTEGER,
+                PRIMARY KEY (key, kind, id, nth)
+             );
+             CREATE TABLE memory_edges (
+                edge_id TEXT PRIMARY KEY,
+                store_key TEXT NOT NULL,
+                org_id TEXT,
+                from_kind TEXT NOT NULL,
+                from_id INTEGER NOT NULL,
+                to_kind TEXT NOT NULL,
+                to_id INTEGER NOT NULL,
+                relation TEXT NOT NULL,
+                valid_at INTEGER NOT NULL,
+                invalid_at INTEGER,
+                reason TEXT,
+                created_by TEXT NOT NULL
+             );
+             CREATE TABLE sources (
+                source_id TEXT PRIMARY KEY,
+                store_key TEXT NOT NULL,
+                org_id TEXT,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                author TEXT,
+                canonical_url TEXT,
+                published_at INTEGER,
+                ingested_at INTEGER NOT NULL,
+                content_sha256 TEXT NOT NULL,
+                trust_class TEXT NOT NULL DEFAULT 'primary',
+                raw_text_zstd BLOB NOT NULL,
+                raw_chars INTEGER NOT NULL,
+                raw_bytes INTEGER NOT NULL,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                topics_json TEXT NOT NULL DEFAULT '[]',
+                distill_status TEXT NOT NULL DEFAULT 'distilled',
+                last_mined_at INTEGER,
+                archived_at INTEGER,
+                deleted_at_ms INTEGER
+             );
+             CREATE TABLE source_chunks (
+                chunk_id TEXT PRIMARY KEY,
+                source_id TEXT NOT NULL,
+                store_key TEXT NOT NULL,
+                org_id TEXT,
+                chunk_index INTEGER NOT NULL,
+                char_start INTEGER NOT NULL,
+                char_end INTEGER NOT NULL,
+                anchor_label TEXT,
+                context_header TEXT NOT NULL,
+                body TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        conn
+    };
+
+    let local_conn = init_schema(local_dir.path());
+    local_conn
+        .execute(
+            "INSERT INTO stores (key, meta) VALUES ('personal', '{\"next\":3}')",
+            [],
+        )
+        .unwrap();
+    local_conn
+        .execute(
+            "INSERT INTO entries (key, kind, id, nth, pos, body, updated_at_ms, deleted_at_ms)
+             VALUES
+               ('personal', 'rule', 1, 0, 0, ?1, 2000, NULL),
+               ('personal', 'rule', 2, 0, 1, ?2, 1500, NULL),
+               ('personal', 'rule', 9, 0, 2, ?3, 1000, NULL)",
+            params![
+                json!({"id": 1, "syncId": "sync-shared", "text": "Newer local rule", "learned": {"at": 2000}}).to_string(),
+                json!({"id": 2, "text": "Host A local-id-2 rule", "learned": {"at": 1500}}).to_string(),
+                json!({"id": 9, "syncId": "sync-tombstone", "text": "To be tombstoned", "learned": {"at": 1000}}).to_string(),
+            ],
+        )
+        .unwrap();
+    drop(local_conn);
+
+    // Remote SQLite: stale id=1 (updated_at=1000), colliding id=2 with different logical identity,
+    // edge referencing from_id=2 -> to_id=1, and newer tombstone for sync-tombstone (deleted_at=3000).
+    let remote_conn = init_schema(remote_dir.path());
+    remote_conn
+        .execute(
+            "INSERT INTO stores (key, meta) VALUES ('personal', '{\"next\":3}')",
+            [],
+        )
+        .unwrap();
+    remote_conn
+        .execute(
+            "INSERT INTO entries (key, kind, id, nth, pos, body, updated_at_ms, deleted_at_ms)
+             VALUES
+               ('personal', 'rule', 1, 0, 0, ?1, 1000, NULL),
+               ('personal', 'rule', 2, 0, 1, ?2, 1600, NULL),
+               ('personal', 'rule', 9, 0, 2, ?3, 3000, 3000)",
+            params![
+                json!({"id": 1, "syncId": "sync-shared", "text": "Stale remote rule", "learned": {"at": 1000}}).to_string(),
+                json!({"id": 2, "text": "Host B colliding-id-2 rule", "learned": {"at": 1600}}).to_string(),
+                json!({"id": 9, "syncId": "sync-tombstone", "text": "To be tombstoned", "learned": {"at": 1000}}).to_string(),
+            ],
+        )
+        .unwrap();
+    remote_conn
+        .execute(
+            "INSERT INTO memory_edges (edge_id, store_key, org_id, from_kind, from_id, to_kind, to_id, relation, valid_at, invalid_at, reason, created_by)
+             VALUES ('edge-1', 'personal', NULL, 'rule', 2, 'rule', 1, 'relates_to', 1600, NULL, NULL, 'host-b')",
+            [],
+        )
+        .unwrap();
+    drop(remote_conn);
+
+    let snap = capture_brain(
+        remote_dir.path(),
+        "personal:usr_alice",
+        Scope::Personal,
+        &Redactor::default(),
+    )
+    .expect("capture remote memory");
+
+    let report = hydrate_brain(local_dir.path(), &snap).expect("hydrate memory sqlite");
+    assert!(
+        report.memory_entries_skipped_stale >= 1,
+        "stale remote entry must be skipped"
+    );
+    assert_eq!(
+        report.memory_entries_remapped, 1,
+        "colliding integer ID must be remapped to a fresh ID"
+    );
+
+    let conn = Connection::open(local_dir.path().join("memory.sqlite3")).unwrap();
+    let id1_body: String = conn
+        .query_row(
+            "SELECT body FROM entries WHERE key='personal' AND kind='rule' AND id=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        id1_body.contains("Newer local rule"),
+        "stale remote row must never overwrite newer local row"
+    );
+
+    let id2_body: String = conn
+        .query_row(
+            "SELECT body FROM entries WHERE key='personal' AND kind='rule' AND id=2",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        id2_body.contains("Host A local-id-2 rule"),
+        "local entry at id=2 must be preserved"
+    );
+
+    let (remapped_id, remapped_body): (i64, String) = conn
+        .query_row(
+            "SELECT id, body FROM entries WHERE key='personal' AND kind='rule' AND body LIKE '%Host B colliding-id-2 rule%'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!(
+        remapped_id >= 3 && remapped_id != 9,
+        "colliding remote entry must receive a fresh non-colliding integer ID, got {remapped_id}"
+    );
+    let remapped_json: serde_json::Value = serde_json::from_str(&remapped_body).unwrap();
+    assert_eq!(remapped_json["id"].as_i64(), Some(remapped_id));
+
+    let meta_str: String = conn
+        .query_row("SELECT meta FROM stores WHERE key='personal'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let meta_json: serde_json::Value = serde_json::from_str(&meta_str).unwrap();
+    assert!(meta_json["next"].as_i64().unwrap_or(0) > remapped_id);
+
+    let (edge_from, edge_to): (i64, i64) = conn
+        .query_row(
+            "SELECT from_id, to_id FROM memory_edges WHERE store_key='personal' AND relation='relates_to'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        edge_from, remapped_id,
+        "memory_edges.from_id must be remapped alongside colliding entry ID"
+    );
+    assert_eq!(edge_to, 1);
+
+    let tomb_deleted: Option<i64> = conn
+        .query_row(
+            "SELECT deleted_at_ms FROM entries WHERE key='personal' AND kind='rule' AND id=9",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(tomb_deleted, Some(3000));
+}
+
+#[tokio::test]
+async fn p0_4_ee_project_scope_classification_discovery_isolation_and_guest_403_no_wipe_loop() {
+    use crate::cloud_state::brain::row_matches_cloud_scope;
+    use crate::cloud_state::sync::discover_active_cloud_scopes;
+    use crate::server::memory::mirror::{
+        load_or_create_host_salt, scope_dir_in, sync_dirty_scopes_from_db_in,
+    };
+    use crate::server::parts::Parts;
+    use crate::server::shares::org_project_key_str;
+    use crate::server::{Core, ServerCore};
+    use sikemux_calls::org_catalog::{
+        BitbucketLocalMode, GitPermission, OrgCatalogProject, OrgCatalogResponse, OrgProjectStatus,
+        ProjectAccessSource, ProjectCreationPolicy, ProjectDefaultAccess, ProjectExecutionPolicy,
+        ProjectRole,
+    };
+    use sikemux_remote::server::cloud_state::{org_project_scope_id, ScopeMemberRole};
+    use sikemux_remote::server::registry::{ServerContext, ServerEntry};
+    use sikemux_view::device::{AccountInfo, AccountOrg, OrgRole};
+
+    // Part A: Strict fail-closed scope classification (no personal leak, no `_ => true`).
+    let proj_scope = org_project_scope_id("acme", "proj-secret");
+    let proj_store_key = format!("org:acme:{}", org_project_key_str("acme", "proj-secret"));
+    let other_proj_key = format!("org:acme:{}", org_project_key_str("acme", "proj-other"));
+
+    assert!(row_matches_cloud_scope(&proj_scope, None, &proj_scope));
+    assert!(row_matches_cloud_scope(
+        &proj_store_key,
+        Some("acme"),
+        &proj_scope
+    ));
+    assert!(!row_matches_cloud_scope("personal", None, &proj_scope));
+    assert!(!row_matches_cloud_scope("global", None, &proj_scope));
+    assert!(!row_matches_cloud_scope("project:atlas", None, &proj_scope));
+    assert!(!row_matches_cloud_scope(
+        "org:acme",
+        Some("acme"),
+        &proj_scope
+    ));
+    assert!(!row_matches_cloud_scope(
+        &other_proj_key,
+        Some("acme"),
+        &proj_scope
+    ));
+
+    assert!(row_matches_cloud_scope(
+        "org:acme",
+        Some("acme"),
+        "org:acme"
+    ));
+    assert!(!row_matches_cloud_scope("personal", None, "org:acme"));
+    assert!(!row_matches_cloud_scope(
+        &proj_store_key,
+        Some("acme"),
+        "org:acme"
+    ));
+    assert!(!row_matches_cloud_scope(&proj_scope, None, "org:acme"));
+
+    assert!(row_matches_cloud_scope(
+        "personal",
+        None,
+        "personal:usr_alice"
+    ));
+    assert!(row_matches_cloud_scope(
+        "project:atlas",
+        None,
+        "personal:usr_alice"
+    ));
+    assert!(!row_matches_cloud_scope(
+        "org:acme",
+        Some("acme"),
+        "personal:usr_alice"
+    ));
+    assert!(!row_matches_cloud_scope(
+        &proj_store_key,
+        Some("acme"),
+        "personal:usr_alice"
+    ));
+    assert!(!row_matches_cloud_scope(
+        &proj_scope,
+        None,
+        "personal:usr_alice"
+    ));
+
+    for bad_scope in [
+        "",
+        "unknown:foo",
+        "org:",
+        "project:acme",
+        "project::p1",
+        "space:",
+    ] {
+        assert!(
+            !row_matches_cloud_scope("personal", None, bad_scope),
+            "malformed/unknown scope '{bad_scope}' must fail closed"
+        );
+    }
+
+    // Part B: Track 2 ServerContext scope discovery (Guest skips org:<raw>, discovers project:<raw>:<proj>).
+    let core_dir = TempDir::new().unwrap();
+    let core = Core::new(Default::default(), Some(core_dir.path())).expect("core");
+    let ee_entry = ServerEntry::from_origin("https://ee.acme.example", None, None, false)
+        .expect("ee server entry");
+    let server_ctx =
+        ServerContext::new(ee_entry, Some(core_dir.path())).expect("ee server context");
+    let canonical_org = server_ctx.canonical_org_id("acme");
+
+    core.org_catalog_sync().store_cached(
+        canonical_org.clone(),
+        OrgCatalogResponse {
+            org_id: "acme".into(),
+            org_role: OrgRole::Guest,
+            project_creation: ProjectCreationPolicy::AdminsOnly,
+            can_create_projects: false,
+            revocation_epoch: 1,
+            bitbucket_local_mode: BitbucketLocalMode::Proxy,
+            projects: vec![OrgCatalogProject {
+                id: "proj-secret".into(),
+                org_id: "acme".into(),
+                slug: "proj-secret".into(),
+                name: "Secret Project".into(),
+                description: String::new(),
+                default_access: ProjectDefaultAccess::AssignedOnly,
+                default_project_role: ProjectRole::Contributor,
+                execution_policy: ProjectExecutionPolicy::Any,
+                production_approval_quorum: 1,
+                discoverable: false,
+                status: OrgProjectStatus::Active,
+                created_by: "usr_alice".into(),
+                created_at: "2026-12-30T00:00:00Z".into(),
+                updated_at: "2026-12-30T00:00:00Z".into(),
+                archived_at: None,
+                repos: Vec::new(),
+                effective_role: ProjectRole::Contributor,
+                can_write: true,
+                can_manage: false,
+                can_approve_production: false,
+                git_permission: GitPermission::Write,
+                access_source: ProjectAccessSource::Direct,
+                via_break_glass: false,
+                vault_epoch: 1,
+            }],
+            org_vcs_boundaries: Vec::new(),
+        },
+        None,
+        1_735_000_000,
+    );
+
+    server_ctx.account.stand_in(AccountInfo {
+        name: Some("Guest".into()),
+        email: Some("guest@example.com".into()),
+        picture_hash: None,
+        staff: false,
+        flags: Vec::new(),
+        features: None,
+        orgs: vec![AccountOrg {
+            id: canonical_org.clone(),
+            name: "Acme".into(),
+            role: OrgRole::Guest,
+            active: true,
+            preview: false,
+            hidden: false,
+            logo: None,
+        }],
+        last_fold_id: None,
+        pending_approval: false,
+        pending_approval_reason: None,
+    });
+    let guest_scopes = discover_active_cloud_scopes(&core, &server_ctx, "personal:usr_guest");
+    assert!(guest_scopes.contains(&"personal:usr_guest".to_owned()));
+    assert!(guest_scopes.contains(&proj_scope));
+    assert!(
+        !guest_scopes.contains(&"org:acme".to_owned()),
+        "Guest must NOT discover org:<raw> scope"
+    );
+
+    server_ctx.account.stand_in(AccountInfo {
+        name: Some("Member".into()),
+        email: Some("member@acme.com".into()),
+        picture_hash: None,
+        staff: false,
+        flags: Vec::new(),
+        features: None,
+        orgs: vec![AccountOrg {
+            id: canonical_org,
+            name: "Acme".into(),
+            role: OrgRole::Member,
+            active: true,
+            preview: false,
+            hidden: false,
+            logo: None,
+        }],
+        last_fold_id: None,
+        pending_approval: false,
+        pending_approval_reason: None,
+    });
+    let member_scopes = discover_active_cloud_scopes(&core, &server_ctx, "personal:usr_member");
+    assert!(member_scopes.contains(&"org:acme".to_owned()));
+    assert!(member_scopes.contains(&proj_scope));
+
+    // Part C: End-to-end project:<org>:<proj> sync (zero personal leak) + Guest 403 no-wipe-loop.
+    let server = MockCloudStateServer::new();
+    let alice_api: Arc<dyn sikemux_remote::server::cloud_state::CloudStateApi> =
+        Arc::new(server.client_for("usr_alice"));
+    let guest_api: Arc<dyn sikemux_remote::server::cloud_state::CloudStateApi> =
+        Arc::new(server.client_for("usr_guest"));
+
+    let alice_dir = TempDir::new().unwrap();
+    let guest_dir = TempDir::new().unwrap();
+    let guest_mirror_base = TempDir::new().unwrap();
+    let alice_secrets = MemorySecretStore::new();
+    let guest_secrets = MemorySecretStore::new();
+
+    let alice_enrolled = enroll_first_host(
+        alice_api.as_ref(),
+        &alice_secrets,
+        "ee",
+        "usr_alice",
+        &device_key(0xA1),
+        None,
+    )
+    .await
+    .unwrap();
+    let guest_enrolled = enroll_first_host(
+        guest_api.as_ref(),
+        &guest_secrets,
+        "ee",
+        "usr_guest",
+        &device_key(0xA2),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // org:acme ACL excludes guest; project:acme:proj-secret includes Alice and Guest.
+    server.set_scope_members(
+        "org:acme",
+        vec![("usr_alice".into(), ScopeMemberRole::Owner)],
+        "usr_alice",
+    );
+    server.set_scope_members(
+        &proj_scope,
+        vec![
+            ("usr_alice".into(), ScopeMemberRole::Owner),
+            ("usr_guest".into(), ScopeMemberRole::Member),
+        ],
+        "usr_alice",
+    );
+
+    seed_memory_sqlite(alice_dir.path(), false);
+    {
+        let conn = Connection::open(alice_dir.path().join("memory.sqlite3")).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO stores (key, meta) VALUES (?1, '{\"next\":2}')",
+            params![&proj_store_key],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entries (key, kind, id, nth, pos, body, updated_at_ms)
+             VALUES (?1, 'rule', 1, 0, 0, ?2, 1735000700000)",
+            params![
+                &proj_store_key,
+                json!({"id": 1, "text": "Project secret shared rule"}).to_string(),
+            ],
+        )
+        .unwrap();
+    }
+
+    let alice_engine = CloudStateSyncEngine::new(
+        alice_api.clone(),
+        ScopeKeyManager::new(alice_enrolled.session),
+        alice_dir.path().to_path_buf(),
+        SyncPolicy::default(),
+    )
+    .with_server_id("ee");
+
+    alice_engine
+        .sync_brain(&proj_scope)
+        .await
+        .expect("alice syncs project:<org>:<proj>");
+
+    // Seed Guest local SQLite + project mirror before Guest pulls.
+    seed_memory_sqlite(guest_dir.path(), false);
+    let guest_engine = CloudStateSyncEngine::new(
+        guest_api.clone(),
+        ScopeKeyManager::new(guest_enrolled.session),
+        guest_dir.path().to_path_buf(),
+        SyncPolicy::default(),
+    )
+    .with_server_id("ee")
+    .with_mirror_cache_base(guest_mirror_base.path().to_path_buf());
+
+    match guest_engine
+        .pull_and_merge_brain(&proj_scope)
+        .await
+        .expect("guest pulls granted project:<org>:<proj>")
+    {
+        super::PullMergeOutcome::Merged { .. } => {}
+        other => panic!("expected Merged on guest project pull, got {other:?}"),
+    }
+
+    // Confirm Guest received project rule and ZERO Alice personal entries leaked into proj_scope.
+    let guest_conn = Connection::open(guest_dir.path().join("memory.sqlite3")).unwrap();
+    let proj_count: i64 = guest_conn
+        .query_row(
+            "SELECT COUNT(*) FROM entries WHERE key = ?1 AND body LIKE '%Project secret shared rule%'",
+            params![&proj_store_key],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(proj_count, 1);
+
+    let guest_salt = load_or_create_host_salt(&guest_conn).unwrap();
+    drop(guest_conn);
+    sync_dirty_scopes_from_db_in(
+        guest_dir.path(),
+        guest_mirror_base.path(),
+        "ee",
+        &[(proj_store_key.clone(), Some("acme".to_owned()))],
+    );
+    let guest_proj_mirror =
+        scope_dir_in(guest_mirror_base.path(), &guest_salt, "ee", &proj_store_key);
+    assert!(guest_proj_mirror.exists());
+
+    // Guest hits 403 on org:acme (not revoked, simply lacks org-wide permission).
+    // Must NOT wipe the granted project mirror and must mark org:acme denied to stop retry loops.
+    assert!(guest_engine.pull_and_merge_brain("org:acme").await.is_err());
+    assert!(
+        guest_engine.is_scope_denied("org:acme"),
+        "403 on org:acme must record scope as denied"
+    );
+    assert!(
+        guest_proj_mirror.exists(),
+        "403 on org:acme must NEVER wipe guest's granted project mirror"
+    );
+    assert!(
+        !guest_engine.is_scope_denied(&proj_scope),
+        "project:<org>:<proj> must remain permitted"
+    );
+    // Subsequent call on org:acme short-circuits immediately via denied_scopes without looping.
+    let err2 = guest_engine
+        .pull_and_merge_brain("org:acme")
+        .await
+        .expect_err("denied org:acme short-circuits");
+    assert!(err2.contains("denied"));
+}
