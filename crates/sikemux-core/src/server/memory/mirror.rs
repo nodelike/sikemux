@@ -1365,6 +1365,7 @@ pub(crate) fn sync_dirty_scopes_from_db_in(
     let Ok(conn) = Connection::open(&db_path) else {
         return Vec::new();
     };
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
     let egress_store =
         crate::server::space::summary_egress::SummaryEgressRegistry::new(Some(data_dir));
     let mut seen = BTreeSet::new();
@@ -1443,6 +1444,7 @@ pub(crate) fn sync_all_scopes_from_db_in(
     let Ok(conn) = Connection::open(&db_path) else {
         return Vec::new();
     };
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
     let egress_store =
         crate::server::space::summary_egress::SummaryEgressRegistry::new(Some(data_dir));
     let scopes = discover_scopes_in_db(&conn);

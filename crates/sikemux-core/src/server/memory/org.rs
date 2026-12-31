@@ -1875,20 +1875,35 @@ async fn push_cloud_state(core: &Arc<Core>, shared: &Shared, scope_id: &str) {
     }
 }
 
-fn remap_body_id(body: &mut Body, old_id: u64, new_id: u64) {
-    if old_id == new_id {
+fn remap_body_ids(body: &mut Body, moves: &[(u64, u64)]) {
+    let map: HashMap<u64, u64> = moves
+        .iter()
+        .copied()
+        .filter(|(old_id, new_id)| old_id != new_id)
+        .collect();
+    if map.is_empty() {
         return;
     }
-    for rule in body.rules.iter_mut().filter(|rule| rule.id == old_id) {
-        rule.id = new_id;
+    for rule in &mut body.rules {
+        if let Some(&new_id) = map.get(&rule.id) {
+            rule.id = new_id;
+        }
     }
-    for known in body.knowledge.iter_mut().filter(|known| known.id == old_id) {
-        known.id = new_id;
+    for known in &mut body.knowledge {
+        if let Some(&new_id) = map.get(&known.id) {
+            known.id = new_id;
+        }
     }
-    if let Some(writer) = body.writers.remove(&old_id) {
+    let moved_writers: Vec<(u64, String)> = map
+        .iter()
+        .filter_map(|(&old_id, &new_id)| body.writers.remove(&old_id).map(|w| (new_id, w)))
+        .collect();
+    for (new_id, writer) in moved_writers {
         body.writers.insert(new_id, writer);
     }
-    body.next = body.next.max(new_id.saturating_add(1));
+    if let Some(max_new) = map.values().copied().max() {
+        body.next = body.next.max(max_new.saturating_add(1));
+    }
 }
 
 /// Applies the committed Cloud State body back into live `held` after a push (including any
@@ -1915,27 +1930,32 @@ fn apply_pushed_cloud_base(
 
     let remote_entries = remote.body.entries();
     let pre_entries = diff_base.entries();
+    let mut claimed_targets: HashSet<u64> = pre_entries
+        .iter()
+        .filter_map(|(old_id, pre_entry)| {
+            (remote_entries.get(old_id) == Some(pre_entry)).then_some(*old_id)
+        })
+        .collect();
     let mut id_moves: Vec<(u64, u64)> = Vec::new();
     for (old_id, pre_entry) in &pre_entries {
         if remote_entries.get(old_id) == Some(pre_entry) {
             continue;
         }
-        if let Some((new_id, _)) = remote_entries
-            .iter()
-            .find(|(rid, re)| *rid != old_id && re.same_words(pre_entry))
-        {
+        if let Some((new_id, _)) = remote_entries.iter().find(|(rid, re)| {
+            *rid != old_id && !claimed_targets.contains(rid) && re.same_words(pre_entry)
+        }) {
+            claimed_targets.insert(*new_id);
             id_moves.push((*old_id, *new_id));
         }
     }
 
     let final_body = if mine.same_entries(&diff_base) {
-        for &(old_id, new_id) in &id_moves {
-            moving::renumbered(held, old_id, new_id);
-        }
+        moving::renumbered_batch(held, &id_moves);
         remote.body.clone()
     } else {
         // Move any newly added in-flight local entries out of target IDs that pre-push entries
-        // were remapped to during a 409 merge before rebasing.
+        // were remapped to during a 409 merge, then apply all remappings simultaneously so
+        // chained shifts (e.g. `[(2, 3), (3, 4)]`) never collide or drop in-flight edits.
         let mut temp_next = mine
             .next
             .max(remote.body.next)
@@ -1948,24 +1968,20 @@ fn apply_pushed_cloud_base(
             .copied()
             .filter(|id| !pre_entries.contains_key(id) && move_targets.contains(id))
             .collect();
+        let mut all_moves = id_moves.clone();
         for id in in_flight_colliders {
             let fresh = temp_next;
             temp_next = temp_next.saturating_add(1);
-            remap_body_id(&mut mine, id, fresh);
-            moving::renumbered(held, id, fresh);
+            all_moves.push((id, fresh));
         }
-        for &(old_id, new_id) in &id_moves {
-            remap_body_id(&mut diff_base, old_id, new_id);
-            remap_body_id(&mut mine, old_id, new_id);
-            moving::renumbered(held, old_id, new_id);
-        }
+        remap_body_ids(&mut diff_base, &id_moves);
+        remap_body_ids(&mut mine, &all_moves);
+        moving::renumbered_batch(held, &all_moves);
         held.next = held.next.max(remote.body.next).max(temp_next);
         let (rebased_body, moved) =
             rebased(&remote.body, &diff_base, &mine, || state.next_id(&key));
         if let Some(held) = state.held.get_mut(&key) {
-            for (old, new) in moved {
-                moving::renumbered(held, old, new);
-            }
+            moving::renumbered_batch(held, &moved);
         }
         rebased_body
     };
@@ -2458,5 +2474,235 @@ mod wave_a3_tests {
             !Body::of(held).same_entries(&held.base.as_ref().unwrap().body),
             "in-flight local rule remains pending for next push without dropping Host B's rule"
         );
+    }
+
+    #[test]
+    fn p1_2_apply_pushed_cloud_base_handles_chained_id_shifts_and_metadata() {
+        // Case A: no in-flight edits, chained shift [(2, 3), (3, 4)] must move metadata
+        // simultaneously without collapsing entry #2's metadata onto entry #4.
+        let dir_a = tempfile::tempdir().expect("tempdir a");
+        let core_a = Core::new(
+            sikemux_wire::protocol::BuildIdentity::default(),
+            Some(dir_a.path()),
+        )
+        .expect("core a");
+        let shared = Shared {
+            org: "acme".into(),
+            name: "Acme".into(),
+            project: "proj-chain".into(),
+            org_project_id: Some("proj-chain".into()),
+            cloud_scope_org: Some(sikemux_accounts::RawOrgId::parse("acme").unwrap()),
+            use_cloud_state: true,
+            member: "member-a".into(),
+            writes: true,
+            active: true,
+            members: BTreeMap::from([
+                ("member-a".into(), Some("Alice".into())),
+                ("member-b".into(), Some("Bob".into())),
+            ]),
+            child_name: None,
+            child_rel: None,
+        };
+        let key = shared.key();
+
+        let base_body = Body::from_parts(
+            2,
+            vec![test_rule(1, "Base rule")],
+            Vec::new(),
+            BTreeMap::from([(1, "member-a".into())]),
+        );
+
+        let pre_push_a = {
+            let memory = core_a.memory();
+            let mut state = memory.state.locked();
+            let mut held = Held::new(&key, Store::Org);
+            held.next = 4;
+            held.rules.push(test_rule(1, "Base rule"));
+            held.rules.push(test_rule(2, "Local rule two"));
+            held.rules.push(test_rule(3, "Local rule three"));
+            held.writers.insert(1, "member-a".into());
+            held.writers.insert(2, "member-a".into());
+            held.writers.insert(3, "member-a".into());
+            held.renumbered.insert(10, 2);
+            held.renumbered.insert(20, 3);
+            held.not_now.insert(2);
+            held.waiting.insert(2);
+            held.waiting.insert(3);
+            held.dropped.insert(2, "alice".into());
+            held.dropped.insert(3, "bob".into());
+            held.absorbed.push(moving::Absorbed::for_test(
+                2,
+                "proj:other",
+                test_rule(91, "Absorbed for two"),
+            ));
+            held.absorbed.push(moving::Absorbed::for_test(
+                3,
+                "proj:other",
+                test_rule(92, "Absorbed for three"),
+            ));
+            held.base = Some(Base {
+                revision: 1,
+                body: base_body.clone(),
+                made: Some("2026-12-30T00:00:00Z".into()),
+            });
+            let snap = Body::of(&held);
+            state.held.insert(key.clone(), held);
+            memory.save(&mut state, &key);
+            snap
+        };
+
+        // 409 merge inserts Host B at #2, shifting Local #2 -> #3 and Local #3 -> #4.
+        let committed_v3 = Body::from_parts(
+            5,
+            vec![
+                test_rule(1, "Base rule"),
+                test_rule(2, "Host B inserted at two"),
+                test_rule(3, "Local rule two"),
+                test_rule(4, "Local rule three"),
+            ],
+            Vec::new(),
+            BTreeMap::from([
+                (1, "member-a".into()),
+                (2, "member-b".into()),
+                (3, "member-a".into()),
+                (4, "member-a".into()),
+            ]),
+        );
+
+        apply_pushed_cloud_base(
+            &core_a,
+            &shared,
+            &pre_push_a,
+            &[],
+            Base {
+                revision: 3,
+                body: committed_v3.clone().shared_part(),
+                made: Some("2026-12-30T00:01:00Z".into()),
+            },
+        );
+
+        {
+            let state = core_a.memory().state.locked();
+            let held = state.held.get(&key).expect("held a");
+            assert_eq!(held.renumbered.get(&2), Some(&3));
+            assert_eq!(held.renumbered.get(&3), Some(&4));
+            assert_eq!(held.renumbered.get(&10), Some(&3));
+            assert_eq!(held.renumbered.get(&20), Some(&4));
+            assert!(held.not_now.contains(&3) && !held.not_now.contains(&4));
+            assert!(held.waiting.contains(&3) && held.waiting.contains(&4));
+            assert_eq!(held.dropped.get(&3).map(String::as_str), Some("alice"));
+            assert_eq!(held.dropped.get(&4).map(String::as_str), Some("bob"));
+            let absorbed_intos: Vec<u64> = held.absorbed.iter().map(|a| a.target_id()).collect();
+            assert_eq!(absorbed_intos, vec![3, 4]);
+        }
+
+        // Case B: with in-flight edit to #2, in-flight delete of #3, and in-flight new rule #4
+        // colliding with the target of (3 -> 4), chained shift [(2, 3), (3, 4)] must preserve
+        // #2's edit on #3, apply #3's delete to #4, preserve #4's new rule on #5, and keep
+        // metadata exact.
+        let dir_b = tempfile::tempdir().expect("tempdir b");
+        let core_b = Core::new(
+            sikemux_wire::protocol::BuildIdentity::default(),
+            Some(dir_b.path()),
+        )
+        .expect("core b");
+
+        let pre_push_b = {
+            let memory = core_b.memory();
+            let mut state = memory.state.locked();
+            let mut held = Held::new(&key, Store::Org);
+            held.next = 4;
+            held.rules.push(test_rule(1, "Base rule"));
+            held.rules.push(test_rule(2, "Local rule two"));
+            held.rules.push(test_rule(3, "Local rule three"));
+            held.writers.insert(1, "member-a".into());
+            held.writers.insert(2, "member-a".into());
+            held.writers.insert(3, "member-c".into());
+            held.renumbered.insert(10, 2);
+            held.renumbered.insert(20, 3);
+            held.not_now.insert(2);
+            held.waiting.insert(2);
+            held.dropped.insert(2, "alice".into());
+            held.dropped.insert(3, "bob".into());
+            held.absorbed.push(moving::Absorbed::for_test(
+                2,
+                "proj:other",
+                test_rule(91, "Absorbed for two"),
+            ));
+            held.absorbed.push(moving::Absorbed::for_test(
+                3,
+                "proj:other",
+                test_rule(92, "Absorbed for three"),
+            ));
+            held.base = Some(Base {
+                revision: 1,
+                body: base_body,
+                made: Some("2026-12-30T00:00:00Z".into()),
+            });
+            let snap = Body::of(&held);
+
+            // In-flight local mutations while push is running:
+            // 1) edit #2 in place
+            held.rules
+                .iter_mut()
+                .find(|r| r.id == 2)
+                .expect("rule 2")
+                .text = "Local rule two edited in flight".into();
+            // 2) delete #3
+            held.rules.retain(|r| r.id != 3);
+            held.writers.remove(&3);
+            // 3) add new #4 (colliding with 3 -> 4 target)
+            held.rules.push(test_rule(4, "In-flight new rule four"));
+            held.writers.insert(4, "member-a".into());
+            held.next = 5;
+
+            state.held.insert(key.clone(), held);
+            memory.save(&mut state, &key);
+            snap
+        };
+
+        apply_pushed_cloud_base(
+            &core_b,
+            &shared,
+            &pre_push_b,
+            &[],
+            Base {
+                revision: 3,
+                body: committed_v3.shared_part(),
+                made: Some("2026-12-30T00:01:00Z".into()),
+            },
+        );
+
+        let state = core_b.memory().state.locked();
+        let held = state.held.get(&key).expect("held b");
+        let by_id: BTreeMap<u64, &str> =
+            held.rules.iter().map(|r| (r.id, r.text.as_str())).collect();
+        assert_eq!(by_id.get(&1), Some(&"Base rule"));
+        assert_eq!(by_id.get(&2), Some(&"Host B inserted at two"));
+        assert_eq!(
+            by_id.get(&3),
+            Some(&"Local rule two edited in flight"),
+            "in-flight edit to #2 must land on #3 without being dropped or duplicated"
+        );
+        assert!(
+            !by_id.contains_key(&4),
+            "in-flight delete of #3 must delete #4 (not #3)"
+        );
+        assert_eq!(
+            by_id.get(&5),
+            Some(&"In-flight new rule four"),
+            "in-flight #4 must shift cleanly to #5"
+        );
+        assert_eq!(held.rules.len(), 4);
+        assert_eq!(held.renumbered.get(&2), Some(&3));
+        assert_eq!(held.renumbered.get(&3), Some(&4));
+        assert_eq!(held.renumbered.get(&10), Some(&3));
+        assert_eq!(held.renumbered.get(&20), Some(&4));
+        assert!(held.not_now.contains(&3) && !held.not_now.contains(&4));
+        assert!(held.waiting.contains(&3) && !held.waiting.contains(&4));
+        assert_eq!(held.dropped.get(&3).map(String::as_str), Some("alice"));
+        assert_eq!(held.dropped.get(&4).map(String::as_str), Some("bob"));
+        let absorbed_intos: Vec<u64> = held.absorbed.iter().map(|a| a.target_id()).collect();
+        assert_eq!(absorbed_intos, vec![3, 4]);
     }
 }

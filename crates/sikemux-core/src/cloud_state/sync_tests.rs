@@ -3896,3 +3896,255 @@ fn audit_p1_4_and_p2_board_renumber_dedup_foreign_paths_fts_and_mail_trigger_gat
         "shared org capture must NEVER include personal mail trigger cursors"
     );
 }
+
+#[test]
+fn p1_1_hydrate_memory_sqlite_isolates_topic_card_hashes_and_receipt_seqs() {
+    use crate::cloud_state::brain::{
+        hydrate_brain, BrainSnapshot, MemoryEntryRow, MemorySnapshot, MemoryStoreRow,
+    };
+    use rusqlite::{params, Connection};
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("memory.sqlite3");
+
+    // Seed local DB using canonical v6 schema with:
+    // - store `personal` (`next = 3`)
+    // - rule #1, knowledge #2
+    // - a `topic_card` row with a 63-bit SHA-256 hash ID (~4.6e18)
+    // - a `receipt` row with `seq = 1` (same integer as rule #1!)
+    const TOPIC_CARD_HASH_ID: i64 = 4_611_686_018_427_387_904;
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        crate::server::memory::db::create_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO stores (key, meta) VALUES ('personal', ?1)",
+            params![r#"{"next":3}"#],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO entries (key, kind, id, nth, pos, body, updated_at_ms)
+             VALUES
+               ('personal', 'rule', 1, 0, 0, ?1, 2000),
+               ('personal', 'knowledge', 2, 0, 1, ?2, 2000),
+               ('personal', 'topic_card', ?3, 0, 0, ?4, 2000),
+               ('personal', 'receipt', 1, 0, 0, ?5, 2000)",
+            params![
+                json!({"id": 1, "syncId": "local-rule-1", "text": "Local rule one"}).to_string(),
+                json!({"id": 2, "syncId": "local-know-2", "text": "Local knowledge two"})
+                    .to_string(),
+                TOPIC_CARD_HASH_ID,
+                json!({
+                    "cardId": "card-local-hash",
+                    "title": "Local Topic Card",
+                    "text": "Stored with 63-bit hash ID"
+                })
+                .to_string(),
+                json!({"seq": 1, "at": 2000, "note": "Local receipt seq 1"}).to_string(),
+            ],
+        )
+        .unwrap();
+    }
+
+    // Hydrate a remote snapshot containing:
+    // - colliding rule #1, colliding knowledge #2, colliding decision #1
+    // - a remote `topic_card` with another 63-bit hash ID
+    // - a newer update to `receipt` seq=1 and a new `receipt` seq=2 (same integer as knowledge #2!)
+    const REMOTE_TOPIC_CARD_HASH_ID: i64 = 6_123_456_789_012_345_678;
+    let snap = BrainSnapshot {
+        schema_version: crate::cloud_state::BRAIN_SCHEMA_VERSION,
+        scope_id: "personal:usr_p1_1".into(),
+        captured_at_ms: 5000,
+        memory: MemorySnapshot {
+            stores: vec![MemoryStoreRow {
+                key: "personal".into(),
+                meta: r#"{"next":3}"#.into(),
+            }],
+            entries: vec![
+                MemoryEntryRow {
+                    key: "personal".into(),
+                    kind: "topic_card".into(),
+                    id: REMOTE_TOPIC_CARD_HASH_ID,
+                    nth: 0,
+                    pos: 0,
+                    body: json!({
+                        "cardId": "card-remote-hash",
+                        "title": "Remote Topic Card",
+                        "text": "Remote card with 63-bit hash ID"
+                    })
+                    .to_string(),
+                    entry_subtype: Some("topic_card".into()),
+                    source_refs_json: None,
+                    topics_json: None,
+                    review_after: None,
+                    deleted_at_ms: None,
+                    updated_at_ms: Some(5000),
+                },
+                MemoryEntryRow {
+                    key: "personal".into(),
+                    kind: "receipt".into(),
+                    id: 1,
+                    nth: 0,
+                    pos: 0,
+                    body: json!({"seq": 1, "at": 5000, "note": "Updated receipt seq 1"})
+                        .to_string(),
+                    entry_subtype: None,
+                    source_refs_json: None,
+                    topics_json: None,
+                    review_after: None,
+                    deleted_at_ms: None,
+                    updated_at_ms: Some(5000),
+                },
+                MemoryEntryRow {
+                    key: "personal".into(),
+                    kind: "receipt".into(),
+                    id: 2,
+                    nth: 0,
+                    pos: 1,
+                    body: json!({"seq": 2, "at": 5000, "note": "Remote receipt seq 2"}).to_string(),
+                    entry_subtype: None,
+                    source_refs_json: None,
+                    topics_json: None,
+                    review_after: None,
+                    deleted_at_ms: None,
+                    updated_at_ms: Some(5000),
+                },
+                MemoryEntryRow {
+                    key: "personal".into(),
+                    kind: "rule".into(),
+                    id: 1,
+                    nth: 0,
+                    pos: 0,
+                    body: json!({"id": 1, "syncId": "remote-rule-1", "text": "Remote rule one"})
+                        .to_string(),
+                    entry_subtype: None,
+                    source_refs_json: None,
+                    topics_json: None,
+                    review_after: None,
+                    deleted_at_ms: None,
+                    updated_at_ms: Some(5000),
+                },
+                MemoryEntryRow {
+                    key: "personal".into(),
+                    kind: "knowledge".into(),
+                    id: 2,
+                    nth: 0,
+                    pos: 1,
+                    body: json!({
+                        "id": 2,
+                        "syncId": "remote-know-2",
+                        "text": "Remote knowledge two"
+                    })
+                    .to_string(),
+                    entry_subtype: None,
+                    source_refs_json: None,
+                    topics_json: None,
+                    review_after: None,
+                    deleted_at_ms: None,
+                    updated_at_ms: Some(5000),
+                },
+                MemoryEntryRow {
+                    key: "personal".into(),
+                    kind: "decision".into(),
+                    id: 1,
+                    nth: 0,
+                    pos: 2,
+                    body: json!({
+                        "id": 1,
+                        "syncId": "remote-dec-1",
+                        "text": "Remote decision one"
+                    })
+                    .to_string(),
+                    entry_subtype: None,
+                    source_refs_json: None,
+                    topics_json: None,
+                    review_after: None,
+                    deleted_at_ms: None,
+                    updated_at_ms: Some(5000),
+                },
+            ],
+            memory_edges: Vec::new(),
+            sources: Vec::new(),
+            source_chunks: Vec::new(),
+        },
+        boards: Default::default(),
+        chat_goals: None,
+        workspace: None,
+        sessions: Vec::new(),
+        pages: Vec::new(),
+        search_manifest_zstd_b64: String::new(),
+        trigger_state: None,
+    };
+
+    hydrate_brain(dir.path(), &snap).expect("hydrate p1_1");
+
+    let conn = Connection::open(&db_path).unwrap();
+    // 1. stores.meta.next must stay small and sequential (6), NEVER poisoned by 63-bit hashes.
+    let meta_raw: String = conn
+        .query_row(
+            "SELECT meta FROM stores WHERE key = 'personal'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let meta: Value = serde_json::from_str(&meta_raw).unwrap();
+    let next_val = meta.get("next").and_then(Value::as_i64).unwrap();
+    assert_eq!(
+        next_val, 6,
+        "stores.meta.next must be small and sequential (5 shared entries -> next=6), got {next_val}"
+    );
+
+    // 2. Shared rule/knowledge/decision entries must have 5 unique small IDs (1..=5).
+    let mut stmt = conn
+        .prepare(
+            "SELECT kind, id, body FROM entries
+             WHERE key = 'personal' AND kind IN ('rule', 'knowledge', 'decision')
+             ORDER BY id",
+        )
+        .unwrap();
+    let shared_rows: Vec<(String, i64, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let shared_ids: Vec<i64> = shared_rows.iter().map(|(_, id, _)| *id).collect();
+    assert_eq!(shared_ids, vec![1, 2, 3, 4, 5]);
+
+    // 3. Receipt rows must remain keyed by their own `seq` (1 and 2) without colliding with
+    //    rule #1 or knowledge #2 and without rewriting `"seq"`.
+    let mut rstmt = conn
+        .prepare(
+            "SELECT id, body FROM entries WHERE key = 'personal' AND kind = 'receipt' ORDER BY id",
+        )
+        .unwrap();
+    let receipts: Vec<(i64, Value)> = rstmt
+        .query_map([], |r| {
+            let body: String = r.get(1)?;
+            Ok((r.get(0)?, serde_json::from_str(&body).unwrap()))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(receipts[0].0, 1);
+    assert_eq!(receipts[0].1.get("seq").and_then(Value::as_i64), Some(1));
+    assert_eq!(
+        receipts[0].1.get("note").and_then(Value::as_str),
+        Some("Updated receipt seq 1")
+    );
+    assert_eq!(receipts[1].0, 2);
+    assert_eq!(receipts[1].1.get("seq").and_then(Value::as_i64), Some(2));
+    assert_eq!(
+        receipts[1].1.get("note").and_then(Value::as_str),
+        Some("Remote receipt seq 2")
+    );
+
+    // 4. Both 63-bit topic_card rows must remain preserved untouched.
+    let card_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM entries WHERE key = 'personal' AND kind = 'topic_card'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(card_count, 2);
+}

@@ -2017,6 +2017,10 @@ fn upsert_entry_fts(
     Ok(())
 }
 
+fn uses_shared_held_id_space(kind: &str) -> bool {
+    matches!(kind, "rule" | "knowledge" | "decision")
+}
+
 fn hydrate_memory_sqlite(
     path: &Path,
     mem: &MemorySnapshot,
@@ -2055,10 +2059,11 @@ fn hydrate_memory_sqlite(
         report.memory_stores += 1;
     }
 
-    // Track per-(key, kind) local entries, per-store occupied IDs across ALL kinds (since
-    // rule/knowledge/decision share one `Held.next` counter), per-store max integer ID, and
-    // remapped remote IDs so colliding host-local IDs never overwrite each other and all
-    // `(id, nth)` rows of a colliding entry remap together.
+    // Track per-(key, kind) local entries, per-store occupied IDs strictly for
+    // rule/knowledge/decision (which share one `Held.next` counter), per-store max integer ID,
+    // and remapped remote IDs so colliding host-local IDs never overwrite each other and all
+    // `(id, nth)` rows of a colliding entry remap together. `topic_card` (63-bit hashes) and
+    // `receipt` (independent `receipt.seq`) stay outside `Held.next`.
     let mut local_entries_cache: HashMap<(String, String), Vec<LocalEntryMeta>> = HashMap::new();
     let mut store_occupied_ids: HashMap<String, BTreeSet<i64>> = HashMap::new();
     let mut store_max_id: HashMap<String, i64> = HashMap::new();
@@ -2084,6 +2089,94 @@ fn hydrate_memory_sqlite(
                 report.research_topic_cards += 1;
                 continue;
             }
+        }
+
+        if entry.kind == "receipt" {
+            let remote_body_val: Value = serde_json::from_str(&entry.body).unwrap_or_default();
+            let remote_ts = entry_effective_timestamp(
+                entry.updated_at_ms,
+                entry.deleted_at_ms,
+                &remote_body_val,
+            );
+            let existing: Option<(i64, String, Option<i64>, Option<i64>)> = tx
+                .query_row(
+                    "SELECT rowid, body, updated_at_ms, deleted_at_ms
+                     FROM entries
+                     WHERE key = ?1 AND kind = 'receipt' AND id = ?2 AND nth = ?3",
+                    params![entry.key, entry.id, entry.nth],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()
+                .map_err(|e| format!("query local receipt: {e}"))?;
+            if let Some((rowid, local_body, local_updated, local_deleted)) = existing {
+                let local_body_val: Value = serde_json::from_str(&local_body).unwrap_or_default();
+                let local_ts =
+                    entry_effective_timestamp(local_updated, local_deleted, &local_body_val);
+                let tombstone_wins_tie = remote_ts == local_ts
+                    && entry.deleted_at_ms.is_some()
+                    && local_deleted.is_none();
+                if remote_ts < local_ts || (remote_ts == local_ts && !tombstone_wins_tie) {
+                    report.memory_entries_skipped_stale += 1;
+                    continue;
+                }
+                let effective_deleted = match (local_deleted, entry.deleted_at_ms) {
+                    (Some(l), Some(r)) => Some(l.max(r)),
+                    (Some(l), None) if remote_ts <= l => Some(l),
+                    (_, r) => r,
+                };
+                let effective_updated = match (local_updated, entry.updated_at_ms) {
+                    (Some(l), Some(r)) => Some(l.max(r)),
+                    (l, r) => r.or(l),
+                };
+                tx.execute(
+                    "UPDATE entries SET
+                        pos = ?1,
+                        body = ?2,
+                        entry_subtype = ?3,
+                        source_refs_json = ?4,
+                        topics_json = ?5,
+                        review_after = ?6,
+                        deleted_at_ms = ?7,
+                        updated_at_ms = ?8
+                     WHERE rowid = ?9",
+                    params![
+                        entry.pos,
+                        entry.body,
+                        entry.entry_subtype,
+                        entry.source_refs_json,
+                        entry.topics_json,
+                        entry.review_after,
+                        effective_deleted,
+                        effective_updated,
+                        rowid,
+                    ],
+                )
+                .map_err(|e| format!("update receipt entry: {e}"))?;
+                upsert_entry_fts(&tx, rowid, "receipt", &entry.body, effective_deleted)?;
+            } else {
+                tx.execute(
+                    "INSERT INTO entries (
+                        key, kind, id, nth, pos, body, entry_subtype, source_refs_json,
+                        topics_json, review_after, deleted_at_ms, updated_at_ms
+                     ) VALUES (?1, 'receipt', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    params![
+                        entry.key,
+                        entry.id,
+                        entry.nth,
+                        entry.pos,
+                        entry.body,
+                        entry.entry_subtype,
+                        entry.source_refs_json,
+                        entry.topics_json,
+                        entry.review_after,
+                        entry.deleted_at_ms,
+                        entry.updated_at_ms,
+                    ],
+                )
+                .map_err(|e| format!("insert receipt entry: {e}"))?;
+            }
+            report.memory_entries += 1;
+            continue;
         }
 
         let bucket_key = (entry.key.clone(), entry.kind.clone());
@@ -2112,41 +2205,47 @@ fn hydrate_memory_sqlite(
             local_entries_cache.insert(bucket_key.clone(), collected);
         }
 
-        if !store_occupied_ids.contains_key(&entry.key) {
-            let mut stmt = tx
-                .prepare("SELECT DISTINCT id FROM entries WHERE key = ?1")
-                .map_err(|e| format!("query store ids: {e}"))?;
-            let ids: BTreeSet<i64> = stmt
-                .query_map(params![entry.key], |row| row.get(0))
-                .map_err(|e| format!("map store ids: {e}"))?
-                .flatten()
-                .collect();
-            store_occupied_ids.insert(entry.key.clone(), ids);
-        }
+        let shared_id_space = uses_shared_held_id_space(&entry.kind);
+        if shared_id_space {
+            if !store_occupied_ids.contains_key(&entry.key) {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT DISTINCT id FROM entries
+                         WHERE key = ?1 AND kind IN ('rule', 'knowledge', 'decision')",
+                    )
+                    .map_err(|e| format!("query store ids: {e}"))?;
+                let ids: BTreeSet<i64> = stmt
+                    .query_map(params![entry.key], |row| row.get(0))
+                    .map_err(|e| format!("map store ids: {e}"))?
+                    .flatten()
+                    .collect();
+                store_occupied_ids.insert(entry.key.clone(), ids);
+            }
 
-        if !store_max_id.contains_key(&entry.key) {
-            let db_max = store_occupied_ids
-                .get(&entry.key)
-                .and_then(|ids| ids.iter().next_back().copied())
-                .unwrap_or(0);
-            let meta_next: i64 = tx
-                .query_row(
-                    "SELECT meta FROM stores WHERE key = ?1",
-                    params![entry.key],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()
-                .ok()
-                .flatten()
-                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                .and_then(|val| {
-                    val.get("next")
-                        .or_else(|| val.get("next_id"))
-                        .and_then(Value::as_i64)
-                })
-                .unwrap_or(1)
-                .saturating_sub(1);
-            store_max_id.insert(entry.key.clone(), db_max.max(meta_next));
+            if !store_max_id.contains_key(&entry.key) {
+                let db_max = store_occupied_ids
+                    .get(&entry.key)
+                    .and_then(|ids| ids.iter().next_back().copied())
+                    .unwrap_or(0);
+                let meta_next: i64 = tx
+                    .query_row(
+                        "SELECT meta FROM stores WHERE key = ?1",
+                        params![entry.key],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .and_then(|val| {
+                        val.get("next")
+                            .or_else(|| val.get("next_id"))
+                            .and_then(Value::as_i64)
+                    })
+                    .unwrap_or(1)
+                    .saturating_sub(1);
+                store_max_id.insert(entry.key.clone(), db_max.max(meta_next));
+            }
         }
 
         let remote_body_val: Value = serde_json::from_str(&entry.body).unwrap_or_default();
@@ -2251,47 +2350,64 @@ fn hydrate_memory_sqlite(
         }
 
         // 2. New logical entry (or additional `nth` row of an already-remapped entry):
-        //    check per-store occupied IDs across ALL kinds so shared `Held.next` IDs never collide,
-        //    and keep sibling `(id, nth)` rows grouped under one target ID.
-        let occupied = store_occupied_ids.entry(entry.key.clone()).or_default();
-        let (target_id, final_body) = if let Some(&existing_target) = remapped_ids.get(&remap_key) {
-            let slot_free = !local_bucket
-                .iter()
-                .any(|local| local.id == existing_target && local.nth == entry.nth);
-            if slot_free {
-                (
-                    existing_target,
-                    rewrite_body_id(&entry.body, existing_target),
-                )
-            } else {
+        //    for `rule`/`knowledge`/`decision`, check per-store occupied IDs across the shared
+        //    `Held.next` space and keep sibling `(id, nth)` rows grouped under one target ID;
+        //    for other non-shared kinds, keep IDs isolated to their own `(key, kind)` bucket so
+        //    they never poison `stores.meta.next`.
+        let (target_id, final_body) = if shared_id_space {
+            let occupied = store_occupied_ids.entry(entry.key.clone()).or_default();
+            if let Some(&existing_target) = remapped_ids.get(&remap_key) {
+                let slot_free = !local_bucket
+                    .iter()
+                    .any(|local| local.id == existing_target && local.nth == entry.nth);
+                if slot_free {
+                    (
+                        existing_target,
+                        rewrite_body_id(&entry.body, existing_target),
+                    )
+                } else {
+                    let max_entry = store_max_id.entry(entry.key.clone()).or_insert(0);
+                    *max_entry = max_entry.saturating_add(1).max(1);
+                    let allocated = *max_entry;
+                    occupied.insert(allocated);
+                    report.memory_entries_remapped += 1;
+                    (allocated, rewrite_body_id(&entry.body, allocated))
+                }
+            } else if entry.nth > 0
+                && remote_accepted_ids.contains(&remap_key)
+                && !local_bucket
+                    .iter()
+                    .any(|local| local.id == entry.id && local.nth == entry.nth)
+            {
+                (entry.id, entry.body.clone())
+            } else if occupied.contains(&entry.id) {
                 let max_entry = store_max_id.entry(entry.key.clone()).or_insert(0);
                 *max_entry = max_entry.saturating_add(1).max(1);
                 let allocated = *max_entry;
                 occupied.insert(allocated);
+                remapped_ids.insert(remap_key, allocated);
                 report.memory_entries_remapped += 1;
                 (allocated, rewrite_body_id(&entry.body, allocated))
+            } else {
+                let max_entry = store_max_id.entry(entry.key.clone()).or_insert(0);
+                *max_entry = (*max_entry).max(entry.id);
+                occupied.insert(entry.id);
+                remote_accepted_ids.insert(remap_key);
+                (entry.id, entry.body.clone())
             }
-        } else if entry.nth > 0
-            && remote_accepted_ids.contains(&remap_key)
-            && !local_bucket
-                .iter()
-                .any(|local| local.id == entry.id && local.nth == entry.nth)
-        {
-            (entry.id, entry.body.clone())
-        } else if occupied.contains(&entry.id) {
-            let max_entry = store_max_id.entry(entry.key.clone()).or_insert(0);
-            *max_entry = max_entry.saturating_add(1).max(1);
-            let allocated = *max_entry;
-            occupied.insert(allocated);
-            remapped_ids.insert(remap_key, allocated);
-            report.memory_entries_remapped += 1;
-            (allocated, rewrite_body_id(&entry.body, allocated))
         } else {
-            let max_entry = store_max_id.entry(entry.key.clone()).or_insert(0);
-            *max_entry = (*max_entry).max(entry.id);
-            occupied.insert(entry.id);
-            remote_accepted_ids.insert(remap_key);
-            (entry.id, entry.body.clone())
+            let exact_slot_taken = local_bucket
+                .iter()
+                .any(|local| local.id == entry.id && local.nth == entry.nth);
+            if exact_slot_taken {
+                let bucket_max = local_bucket.iter().map(|local| local.id).max().unwrap_or(0);
+                let allocated = bucket_max.saturating_add(1).max(1);
+                remapped_ids.insert(remap_key, allocated);
+                report.memory_entries_remapped += 1;
+                (allocated, rewrite_body_id(&entry.body, allocated))
+            } else {
+                (entry.id, entry.body.clone())
+            }
         };
 
         tx.execute(
