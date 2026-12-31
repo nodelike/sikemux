@@ -424,4 +424,168 @@ describe("OidcRefreshCoordinator", () => {
     tabB.coordinator.close();
     tabCStorageOnly.coordinator.close();
   });
+
+  it("does not invoke fetchRefresh when closed while waiting on the storage fallback lock", async () => {
+    const now = () => 1_700_000_000_000;
+    const hub = new FakeChannelHub(0);
+    const sharedStorage = new FakeSharedStorage();
+
+    let releaseHolder!: () => void;
+    const holderDone = new Promise<void>((resolve) => {
+      releaseHolder = resolve;
+    });
+    let waiterCalls = 0;
+
+    const holder = makeTab({
+      tabId: "tab-holder",
+      now,
+      locks: null,
+      hub,
+      sharedStorage,
+      fetchRefresh: async () => {
+        await holderDone;
+        return { kind: "error" };
+      },
+    });
+    const waiter = makeTab({
+      tabId: "tab-waiter",
+      now,
+      locks: null,
+      hub,
+      sharedStorage,
+      fetchRefresh: async () => {
+        waiterCalls += 1;
+        return { kind: "error" };
+      },
+    });
+
+    const pHolder = holder.coordinator.refresh();
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    const pWaiter = waiter.coordinator.refresh();
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    // Close the waiting tab while it is still spinning on the storage lease lock.
+    waiter.coordinator.close();
+    const waiterResult = await pWaiter;
+    assert.equal(waiterResult, null);
+    assert.equal(waiterCalls, 0);
+
+    releaseHolder();
+    await pHolder;
+    holder.coordinator.close();
+  });
+
+  it("does not apply payload or broadcast if closed while fetchRefresh is in flight", async () => {
+    const now = () => 1_700_000_000_000;
+    const locks = new FakeLockManager();
+    const hub = new FakeChannelHub(0);
+    const sharedStorage = new FakeSharedStorage();
+
+    let resolveFetch!: (outcome: OidcRefreshOutcome) => void;
+    const tabA = makeTab({
+      tabId: "tab-a",
+      now,
+      locks,
+      hub,
+      sharedStorage,
+      fetchRefresh: () =>
+        new Promise<OidcRefreshOutcome>((resolve) => {
+          resolveFetch = resolve;
+        }),
+    });
+    const tabB = makeTab({
+      tabId: "tab-b",
+      now,
+      locks,
+      hub,
+      sharedStorage,
+      fetchRefresh: async () => ({ kind: "error" }),
+    });
+
+    const pA = tabA.coordinator.refresh();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    tabA.coordinator.close();
+    const payload: FakePayload = {
+      accessToken: "jwt-late",
+      expiresAtMs: now() + 15 * 60_000,
+      userId: "user_ada",
+    };
+    resolveFetch({
+      kind: "ok",
+      rawPayload: payload,
+      accessToken: payload.accessToken,
+      expiresAtMs: payload.expiresAtMs,
+    });
+
+    assert.equal(await pA, null);
+    assert.equal(tabA.getToken(), null);
+    assert.equal(tabB.getToken(), null);
+    tabB.coordinator.close();
+  });
+
+  it("rethrows an error thrown by fetchRefresh once without falling back and re-running it", async () => {
+    const now = () => 1_700_000_000_000;
+    const locks = new FakeLockManager();
+    const hub = new FakeChannelHub(0);
+    const sharedStorage = new FakeSharedStorage();
+
+    let calls = 0;
+    const tab = makeTab({
+      tabId: "tab-err",
+      now,
+      locks,
+      hub,
+      sharedStorage,
+      fetchRefresh: async () => {
+        calls += 1;
+        throw new Error("unexpected refresh bug");
+      },
+    });
+
+    await assert.rejects(
+      () => tab.coordinator.refresh(),
+      /unexpected refresh bug/,
+    );
+    assert.equal(calls, 1);
+    tab.coordinator.close();
+  });
+
+  it("falls back to storage lease lock only when navigator.locks.request itself throws", async () => {
+    const now = () => 1_700_000_000_000;
+    const hub = new FakeChannelHub(0);
+    const sharedStorage = new FakeSharedStorage();
+    const brokenLocks: LockManagerLike = {
+      async request() {
+        throw new Error("SecurityError: Web Locks blocked");
+      },
+    };
+
+    let calls = 0;
+    const tab = makeTab({
+      tabId: "tab-sec",
+      now,
+      locks: brokenLocks,
+      hub,
+      sharedStorage,
+      fetchRefresh: async () => {
+        calls += 1;
+        const payload: FakePayload = {
+          accessToken: "jwt-after-lock-fallback",
+          expiresAtMs: now() + 15 * 60_000,
+          userId: "user_ada",
+        };
+        return {
+          kind: "ok",
+          rawPayload: payload,
+          accessToken: payload.accessToken,
+          expiresAtMs: payload.expiresAtMs,
+        };
+      },
+    });
+
+    const token = await tab.coordinator.refresh();
+    assert.equal(token, "jwt-after-lock-fallback");
+    assert.equal(calls, 1);
+    tab.coordinator.close();
+  });
 });

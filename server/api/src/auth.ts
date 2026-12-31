@@ -103,6 +103,11 @@ export function attachStandingCache(db: Kysely<Tables>, cache: StandingCache) {
   standingCaches.set(db, cache);
 }
 
+/** Evicts cached standing for `userId` on the `StandingCache` attached to `db`, if any. */
+export function invalidateStandingCache(db: Kysely<Tables>, userId: string) {
+  standingCaches.get(db)?.changed(userId);
+}
+
 export interface Identity {
   userId: string;
   /**
@@ -143,7 +148,9 @@ const DEFAULT_APP_HOST = "app.sikemux.com";
 export function appHostOf(appOrigin?: string | null): string {
   if (!appOrigin) return DEFAULT_APP_HOST;
   const parsed = URL.parse(appOrigin.trim());
-  return parsed?.host || DEFAULT_APP_HOST;
+  if (!parsed || (parsed.protocol !== "http:" && parsed.protocol !== "https:"))
+    return DEFAULT_APP_HOST;
+  return parsed.host || DEFAULT_APP_HOST;
 }
 
 /** Refuses a sign-in to an account that was deleted but can still be restored. */

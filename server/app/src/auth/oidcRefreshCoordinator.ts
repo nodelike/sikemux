@@ -344,54 +344,62 @@ export class OidcRefreshCoordinator {
   refresh({ skipCache = false }: { skipCache?: boolean } = {}): Promise<
     string | null
   > {
+    if (this.closed) return Promise.resolve(null);
     if (this.inFlight) return this.inFlight;
     const attemptStartedAt = this.now();
-    const work = this.withCrossTabLock(async () => {
-      const reused = this.tryReuseFreshToken(attemptStartedAt, skipCache);
-      if (reused !== null) return reused;
+    const work = this.withCrossTabLock(
+      async () => {
+        if (this.closed) return null;
+        const reused = this.tryReuseFreshToken(attemptStartedAt, skipCache);
+        if (reused !== null) return reused;
 
-      if (this.wasSignedOutSince(attemptStartedAt)) {
-        this.onSignedOut();
+        if (this.wasSignedOutSince(attemptStartedAt)) {
+          if (!this.closed) this.onSignedOut();
+          return null;
+        }
+
+        if (await this.tryAdoptFromPeer(attemptStartedAt)) {
+          if (this.closed) return null;
+          const adopted = this.tryReuseFreshToken(attemptStartedAt, skipCache);
+          if (adopted !== null) return adopted;
+        }
+
+        if (this.closed) return null;
+        if (this.wasSignedOutSince(attemptStartedAt)) {
+          this.onSignedOut();
+          return null;
+        }
+
+        const outcome = await this.fetchRefresh();
+        if (this.closed) return null;
+        if (outcome.kind === "ok") {
+          const refreshedAt = this.now();
+          this.lastRawPayload = outcome.rawPayload;
+          this.lastRefreshedAt = refreshedAt;
+          this.lastExpiresAtMs = outcome.expiresAtMs;
+          this.onAdoptPayload(outcome.rawPayload);
+          this.writeMeta({
+            senderId: this.tabId,
+            refreshedAt,
+            expiresAtMs: outcome.expiresAtMs,
+          });
+          this.postChannel({
+            type: "refreshed",
+            senderId: this.tabId,
+            refreshedAt,
+            expiresAtMs: outcome.expiresAtMs,
+            rawPayload: outcome.rawPayload,
+          });
+          return outcome.accessToken;
+        }
+        if (outcome.kind === "unauthorized") {
+          this.onSignedOut();
+          this.broadcastSignOut();
+        }
         return null;
-      }
-
-      if (await this.tryAdoptFromPeer(attemptStartedAt)) {
-        const adopted = this.tryReuseFreshToken(attemptStartedAt, skipCache);
-        if (adopted !== null) return adopted;
-      }
-
-      if (this.wasSignedOutSince(attemptStartedAt)) {
-        this.onSignedOut();
-        return null;
-      }
-
-      const outcome = await this.fetchRefresh();
-      if (outcome.kind === "ok") {
-        const refreshedAt = this.now();
-        this.lastRawPayload = outcome.rawPayload;
-        this.lastRefreshedAt = refreshedAt;
-        this.lastExpiresAtMs = outcome.expiresAtMs;
-        this.onAdoptPayload(outcome.rawPayload);
-        this.writeMeta({
-          senderId: this.tabId,
-          refreshedAt,
-          expiresAtMs: outcome.expiresAtMs,
-        });
-        this.postChannel({
-          type: "refreshed",
-          senderId: this.tabId,
-          refreshedAt,
-          expiresAtMs: outcome.expiresAtMs,
-          rawPayload: outcome.rawPayload,
-        });
-        return outcome.accessToken;
-      }
-      if (outcome.kind === "unauthorized") {
-        this.onSignedOut();
-        this.broadcastSignOut();
-      }
-      return null;
-    }).finally(() => {
+      },
+      () => null,
+    ).finally(() => {
       this.inFlight = null;
     });
     this.inFlight = work;
@@ -575,24 +583,53 @@ export class OidcRefreshCoordinator {
     }
   }
 
-  private async withCrossTabLock<T>(fn: () => Promise<T>): Promise<T> {
+  private async withCrossTabLock<T>(
+    fn: () => Promise<T>,
+    onClosed: () => T,
+  ): Promise<T> {
+    if (this.closed) return onClosed();
     if (this.locks) {
+      let ranCallback = false;
+      let outcome:
+        { ok: true; value: T } | { ok: false; error: unknown } | undefined;
       try {
-        return await this.locks.request(
+        await this.locks.request(
           this.lockName,
           { mode: "exclusive" },
-          fn,
+          async () => {
+            ranCallback = true;
+            if (this.closed) {
+              outcome = { ok: true, value: onClosed() };
+              return;
+            }
+            try {
+              outcome = { ok: true, value: await fn() };
+            } catch (error) {
+              outcome = { ok: false, error };
+            }
+          },
         );
       } catch {
-        // Fall through to storage lock if Web Locks reject in restricted contexts.
+        // Fall through to storage lock only when navigator.locks.request itself throws.
+        if (!ranCallback) {
+          return this.withStorageFallbackLock(fn, onClosed);
+        }
+      }
+      if (outcome) {
+        if (outcome.ok) return outcome.value;
+        throw outcome.error;
       }
     }
-    return this.withStorageFallbackLock(fn);
+    return this.withStorageFallbackLock(fn, onClosed);
   }
 
-  private async withStorageFallbackLock<T>(fn: () => Promise<T>): Promise<T> {
+  private async withStorageFallbackLock<T>(
+    fn: () => Promise<T>,
+    onClosed: () => T,
+  ): Promise<T> {
+    if (this.closed) return onClosed();
     const storage = this.storage;
-    if (!storage) return fn();
+    if (!storage) return this.closed ? onClosed() : fn();
 
     let acquired = false;
     const deadline = this.now() + this.fallbackLockTtlMs;
@@ -626,13 +663,14 @@ export class OidcRefreshCoordinator {
           }
         }
       } catch {
-        return fn();
+        return this.closed ? onClosed() : fn();
       }
       if (this.now() >= deadline) break;
       await this.waitForFallbackTick(this.fallbackPollMs);
     }
 
     try {
+      if (this.closed) return onClosed();
       return await fn();
     } finally {
       if (acquired) {

@@ -1,9 +1,9 @@
 import { randomBytes } from "node:crypto";
-import { validator, type Definitions } from "@sikemux/protocol";
+import { validator, type Definitions, type LiveRole } from "@sikemux/protocol";
 import type { Kysely } from "kysely";
 import type { RawData, WebSocket } from "ws";
 
-import { checkStanding, type Identity, type Verifier } from "../auth.ts";
+import { checkStanding, isWeb, type Identity, type Verifier } from "../auth.ts";
 import type { Tables } from "../db.ts";
 import { signedBy } from "../devices/signature.ts";
 import { hostAccounts } from "../devices/standing.ts";
@@ -82,6 +82,7 @@ export interface SocketContext {
 
 export class HelloRefused extends Error {}
 export class HelloPendingApproval extends HelloRefused {}
+export class HelloAccountFrozen extends HelloRefused {}
 class HelloLimited extends HelloRefused {}
 
 /** Truncates a WebSocket close reason to <= 120 UTF-8 bytes (RFC 6455 cap is 123). */
@@ -350,6 +351,17 @@ export abstract class ChallengedSocket<
         );
         return;
       }
+      if (error instanceof HelloAccountFrozen) {
+        this.log.info(
+          { role: hello.role, key: hello.key?.slice(0, 8), why: error.message },
+          `held a ${this.kind.name} hello for a frozen account`,
+        );
+        this.close(
+          this.kind.codes.overloaded,
+          trimCloseReason(error.message || "account frozen"),
+        );
+        return;
+      }
       for (const key of failedHelloKeys(this.kind.name, this.ip, hello.key))
         limiter.allow(key, options.failedHellosPerMinute);
       this.log.info(
@@ -378,7 +390,10 @@ export abstract class ChallengedSocket<
     token: string,
     userId: string,
     accepts: (identity: Identity) => boolean,
-    onReauthenticated?: (identity: Identity) => void,
+    options?: {
+      role?: LiveRole | undefined;
+      onReauthenticated?: ((identity: Identity) => void) | undefined;
+    },
   ) {
     this.serially(async () => {
       const { verifier, db } = this.base;
@@ -395,12 +410,12 @@ export abstract class ChallengedSocket<
           !(await this.base.extension.isSessionStanding(db, {
             userId: identity.userId,
             sessionId: identity.sessionId,
-            role: "web",
+            role: options?.role ?? (isWeb(identity) ? "web" : "client"),
           }))
         ) {
           throw new HelloRefused("the session was revoked");
         }
-        onReauthenticated?.(identity);
+        options?.onReauthenticated?.(identity);
         this.watchExpiry(identity.expiresAt);
       } catch (error) {
         if (!(error instanceof HelloRefused || error instanceof ApiFailure))

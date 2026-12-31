@@ -2,6 +2,7 @@ import release from "@sikemux/protocol/release.json" with { type: "json" };
 import { sql, type Kysely } from "kysely";
 
 import { audit, type Actor } from "../audit.ts";
+import { invalidateStandingCache, type StandingCache } from "../auth.ts";
 import type { Tables } from "../db.ts";
 import { removeDevice } from "../devices/removal.ts";
 import { appendEvent, notifyAccount } from "../events/log.ts";
@@ -160,6 +161,7 @@ export async function markDeleted(
         storedRequestUploads,
       };
     });
+  invalidateStandingCache(db, userId);
   if (storedPages.length && stash) await removePageFiles(stash, storedPages);
   if (storedRequestUploads.length && stash)
     await removeStashFiles(stash, storedRequestUploads);
@@ -173,9 +175,17 @@ export async function markDeleted(
 export async function freezeAccount(
   db: Kysely<Tables>,
   userId: string,
-  { actor, detail }: { actor: Actor; detail?: Record<string, unknown> },
+  {
+    actor,
+    detail,
+    standingCache,
+  }: {
+    actor: Actor;
+    detail?: Record<string, unknown>;
+    standingCache?: StandingCache | undefined;
+  },
 ): Promise<Date> {
-  return db.transaction().execute(async (trx) => {
+  const frozenAt = await db.transaction().execute(async (trx) => {
     await trx
       .insertInto("users")
       .values({ id: userId })
@@ -196,6 +206,9 @@ export async function freezeAccount(
     });
     return row.frozen_at ?? new Date();
   });
+  standingCache?.changed(userId);
+  invalidateStandingCache(db, userId);
+  return frozenAt;
 }
 
 /**

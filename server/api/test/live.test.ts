@@ -754,7 +754,7 @@ describe("device pending approval", () => {
 });
 
 describe("frozen accounts and immediate session revocation", () => {
-  it("refuses new host, client, and web live connections when the account is frozen", async () => {
+  it("refuses new host, client, and web live connections when the account is frozen without sending 4401 to hosts", async () => {
     await start();
     const mac = await host("user_a");
     const iphone = await phone("user_a", "sess_phone");
@@ -762,7 +762,10 @@ describe("frozen accounts and immediate session revocation", () => {
     await freezeAccount(database.db, "user_a", { actor: "system" });
 
     const hostConn = await hostPeer(api.url, mac);
-    expect(await hostConn.closed).toBe(LiveCloseCode.unauthenticated);
+    const hostCloseCode = await hostConn.closed;
+    expect(hostCloseCode).toBe(LiveCloseCode.overloaded);
+    expect(hostCloseCode).not.toBe(LiveCloseCode.unauthenticated);
+    expect(hostCloseCode).not.toBe(LiveCloseCode.revoked);
 
     const clientConn = await clientPeer(api.url, iphone, "user_a", {
       sessionId: "sess_phone",
@@ -773,7 +776,7 @@ describe("frozen accounts and immediate session revocation", () => {
     expect(await webConn.closed).toBe(LiveCloseCode.unauthenticated);
   });
 
-  it("closes open host, client, and web live sockets promptly when the account is frozen", async () => {
+  it("closes open host, client, and web live sockets promptly when the account is frozen without sending 4401 to hosts", async () => {
     await start();
     const mac = await host("user_a");
     const iphone = await phone("user_a", "sess_phone");
@@ -788,7 +791,10 @@ describe("frozen accounts and immediate session revocation", () => {
 
     await freezeAccount(database.db, "user_a", { actor: "system" });
 
-    expect(await hostConn.closed).toBe(LiveCloseCode.unauthenticated);
+    const hostCloseCode = await hostConn.closed;
+    expect(hostCloseCode).toBe(LiveCloseCode.overloaded);
+    expect(hostCloseCode).not.toBe(LiveCloseCode.unauthenticated);
+    expect(hostCloseCode).not.toBe(LiveCloseCode.revoked);
     expect(await clientConn.closed).toBe(LiveCloseCode.unauthenticated);
     expect(await webConn.closed).toBe(LiveCloseCode.unauthenticated);
     expect(hostConn.messages.some((m) => m.type === "revoked")).toBe(false);
@@ -854,9 +860,16 @@ describe("frozen accounts and immediate session revocation", () => {
     expect(await webKept.closed).toBe(LiveCloseCode.unauthenticated);
   });
 
-  it("closes a client live socket when its session token expires", async () => {
-    await start({ authGraceMs: 100 });
-    const iphone = await phone("user_a", "sess_expiring");
+  it("keeps a client live socket open past short JWT expiry while still closing immediately on session revocation", async () => {
+    const revokedSessions = new Set<string>();
+    await start(
+      { authGraceMs: 50 },
+      {
+        isSessionStanding: async (_db, { sessionId }) =>
+          !revokedSessions.has(sessionId),
+      },
+    );
+    const iphone = await phone("user_a", "sess_short_lived");
     const peer = kept(new Peer(api.url));
     const nonce = await peer.challenge();
     peer.send({
@@ -866,10 +879,18 @@ describe("frozen accounts and immediate session revocation", () => {
       signature: signLive(iphone, nonce),
       token: await sessionToken("user_a", {
         expiresIn: "1s",
-        claims: { sid: "sess_expiring" },
+        claims: { sid: "sess_short_lived" },
       }),
     });
     await peer.until("ready");
+
+    // Client sockets cannot renew in-place via type:auth, so watchExpiry must not kick them.
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    expect(peer.closeCode).toBeUndefined();
+
+    // Revocation still closes the open client socket immediately on hub.notifyAccount.
+    revokedSessions.add("sess_short_lived");
+    api.live.hub.notifyAccount("user_a");
     expect(await peer.closed).toBe(LiveCloseCode.unauthenticated);
   });
 });

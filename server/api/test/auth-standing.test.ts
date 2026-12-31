@@ -1,7 +1,12 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 
 import { freezeAccount, markDeleted } from "../src/account/deletion.ts";
-import { appHostOf } from "../src/auth.ts";
+import {
+  appHostOf,
+  attachStandingCache,
+  checkStanding,
+  StandingCache,
+} from "../src/auth.ts";
 import type { Database } from "../src/db.ts";
 import { bodySha256, requestMessage } from "../src/devices/signature.ts";
 import { standingDevices } from "../src/devices/standing.ts";
@@ -95,6 +100,27 @@ describe("frozen account enforcement on signed host/device HTTP requests", () =>
       "locked for its safety",
     );
   });
+
+  it("evicts attached StandingCache synchronously on freezeAccount without LISTEN", async () => {
+    const cache = new StandingCache();
+    attachStandingCache(database.db, cache);
+
+    await checkStanding(database.db, {
+      userId: "user_cached",
+      via: "session",
+      sessionId: "sess_cached",
+    });
+
+    await freezeAccount(database.db, "user_cached", { actor: "system" });
+
+    await expect(
+      checkStanding(database.db, {
+        userId: "user_cached",
+        via: "session",
+        sessionId: "sess_cached",
+      }),
+    ).rejects.toThrow(/locked for its safety/);
+  });
 });
 
 describe("dynamic appOrigin host in API error messages", () => {
@@ -102,6 +128,10 @@ describe("dynamic appOrigin host in API error messages", () => {
     expect(appHostOf(undefined)).toBe("app.sikemux.com");
     expect(appHostOf("")).toBe("app.sikemux.com");
     expect(appHostOf("not-a-url")).toBe("app.sikemux.com");
+    expect(appHostOf("javascript://evil.example/path")).toBe("app.sikemux.com");
+    expect(appHostOf("ftp://files.acme.example")).toBe("app.sikemux.com");
+    expect(appHostOf("file:///etc/passwd")).toBe("app.sikemux.com");
+    expect(appHostOf("http://localhost:5173")).toBe("localhost:5173");
     expect(appHostOf("https://sikemux.acme.example")).toBe(
       "sikemux.acme.example",
     );

@@ -123,6 +123,32 @@ function navigateAfterCallback(target: string) {
   dispatchEvent(new PopStateEvent("popstate"));
 }
 
+const REFRESH_FETCH_TIMEOUT_MS = 15_000;
+
+function withTimeoutSignal(timeoutMs: number): {
+  signal: AbortSignal | undefined;
+  cleanup: () => void;
+} {
+  if (
+    typeof AbortSignal !== "undefined" &&
+    typeof AbortSignal.timeout === "function"
+  ) {
+    return {
+      signal: AbortSignal.timeout(timeoutMs),
+      cleanup: () => undefined,
+    };
+  }
+  if (typeof AbortController !== "undefined") {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    return {
+      signal: controller.signal,
+      cleanup: () => clearTimeout(timer),
+    };
+  }
+  return { signal: undefined, cleanup: () => undefined };
+}
+
 /**
  * Runtime OIDC auth provider backed by the server's BFF endpoints:
  * - In-memory access JWT (never persisted to Web Storage)
@@ -210,6 +236,9 @@ export function OidcAuthProvider({
             : null;
         },
         fetchRefresh: async () => {
+          const { signal, cleanup } = withTimeoutSignal(
+            REFRESH_FETCH_TIMEOUT_MS,
+          );
           try {
             const response = await fetch(refreshUrl, {
               method: "POST",
@@ -218,6 +247,7 @@ export function OidcAuthProvider({
                 accept: "application/json",
                 "x-sikemux-auth": "1",
               },
+              ...(signal ? { signal } : {}),
             });
             if (!response.ok) {
               return response.status === 401 || response.status === 403
@@ -239,6 +269,8 @@ export function OidcAuthProvider({
             };
           } catch {
             return { kind: "error" };
+          } finally {
+            cleanup();
           }
         },
         onAdoptPayload: (raw) => {

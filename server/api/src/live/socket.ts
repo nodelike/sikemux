@@ -17,10 +17,12 @@ import { liveMessage, signedBy } from "../devices/signature.ts";
 import { backlog } from "../events/backlog.ts";
 import { latestEventId } from "../events/log.ts";
 import type { ServerExtension } from "../extension.ts";
+import { ApiFailure } from "../http.ts";
 import type { Logger } from "../log.ts";
 import type { Pusher } from "../push/send.ts";
 import {
   ChallengedSocket,
+  HelloAccountFrozen,
   HelloPendingApproval,
   HelloRefused,
   trimCloseReason,
@@ -127,7 +129,6 @@ type Who =
       key: string;
       cursor: number;
       sessionId?: string | undefined;
-      expiresAt?: Date | undefined;
       /** Why the device is no longer on the account, when it is not. */
       gone?: RevokeReason;
     };
@@ -216,9 +217,12 @@ export class LiveSocket extends ChallengedSocket<
       case "auth":
         if (who.role !== "web")
           return this.refuse("only the web app sends auth");
-        this.reauthenticate(message.token, who.userId, isWeb, (identity) => {
-          who.sessionId = identity.sessionId;
-          who.expiresAt = identity.expiresAt;
+        this.reauthenticate(message.token, who.userId, isWeb, {
+          role: who.role,
+          onReauthenticated: (identity) => {
+            who.sessionId = identity.sessionId;
+            who.expiresAt = identity.expiresAt;
+          },
         });
         return;
       case "leave":
@@ -314,9 +318,6 @@ export class LiveSocket extends ChallengedSocket<
       const now = Date.now();
       this.lastSeenTouch = now;
       this.context.lastSeen.touch(who.key, new Date(now));
-      if (who.role === "client" && who.expiresAt) {
-        this.watchExpiry(who.expiresAt);
-      }
       this.send({ type: "ready", latest, heartbeatMs: options.heartbeatMs });
       const user = await db
         .selectFrom("users")
@@ -400,7 +401,14 @@ export class LiveSocket extends ChallengedSocket<
           throw new HelloRefused("the session was revoked");
         }
       } else {
-        await checkStanding(db, { userId: device.user_id, via: "host" });
+        try {
+          await checkStanding(db, { userId: device.user_id, via: "host" });
+        } catch (error) {
+          if (error instanceof ApiFailure && error.status === 403) {
+            throw new HelloAccountFrozen("account frozen");
+          }
+          throw error;
+        }
       }
       if (this.context.extension?.isDeviceStanding) {
         const standing = await this.context.extension.isDeviceStanding(db, {
@@ -424,7 +432,6 @@ export class LiveSocket extends ChallengedSocket<
           key: hello.key,
           cursor: Number(device.acked_event_id),
           sessionId: identity?.sessionId,
-          expiresAt: identity?.expiresAt,
         };
       }
       return {
@@ -461,6 +468,7 @@ export class LiveSocket extends ChallengedSocket<
   ): Promise<
     | { kind: "revoked"; reason: RevokeReason }
     | { kind: "pending_approval"; message: string }
+    | { kind: "frozen"; reason: string }
     | { kind: "unauthenticated"; reason: string }
     | null
   > {
@@ -474,6 +482,9 @@ export class LiveSocket extends ChallengedSocket<
       return { kind: "revoked", reason: "account_deleted" };
     }
     if (user?.frozen_at) {
+      if (who.role === "host") {
+        return { kind: "frozen", reason: "account frozen" };
+      }
       return { kind: "unauthenticated", reason: "account frozen" };
     }
     if (who.role === "web") {
@@ -563,6 +574,18 @@ export class LiveSocket extends ChallengedSocket<
           LiveCloseCode.pendingApproval,
           trimCloseReason(outcome.message),
         );
+        return;
+      }
+      if (outcome.kind === "frozen") {
+        this.log.info(
+          {
+            role: who.role,
+            key: keyOf(who)?.slice(0, 8),
+            reason: outcome.reason,
+          },
+          "closed a live connection for a frozen account",
+        );
+        this.close(LiveCloseCode.overloaded, trimCloseReason(outcome.reason));
         return;
       }
       if (outcome.kind === "unauthenticated") {
