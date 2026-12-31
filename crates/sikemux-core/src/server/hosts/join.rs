@@ -20,11 +20,12 @@ use sikemux_wire::accounts::protocol::JoinTicket;
 use sikemux_wire::protocol::PendingDevice;
 
 use super::super::join::{clean, NAME_LIMIT, PLATFORM_LIMIT};
+use super::super::registry::ServerContext;
 use super::super::remote::{
     self, answer_to_on, ask_person_on, Answer, Asking, Joining, RemotePairing, StoredLink,
 };
 use super::super::{Core, CoreError, CoreResult};
-use super::{addresses_of, adopt_on, dial, introduction, link};
+use super::{addresses_of, adopt_on, dial_on, introduction, link};
 
 const STEP: Duration = Duration::from_secs(15);
 /// Time for the other host to read the answer before the connection closes.
@@ -50,14 +51,17 @@ pub(crate) struct LinkParams {
 /// host's devices and links.
 pub(crate) async fn link_host(core: &Arc<Core>, params: LinkParams) -> CoreResult<RemotePairing> {
     let name = clean(&params.name, NAME_LIMIT);
-    if core.remote().core_id().as_ref() != Some(&params.ticket.phone) {
-        return Err("that ticket is for another host".into());
-    }
-    core.remote().approve_host(&params.ticket.host)?;
-    if let Linking::Declined = link_with(core, params).await? {
+    let server = core
+        .servers()
+        .all()
+        .into_iter()
+        .find(|s| s.remote.core_id().as_ref() == Some(&params.ticket.phone))
+        .ok_or_else(|| CoreError::from("that ticket is for another host"))?;
+    server.remote.approve_host(&params.ticket.host)?;
+    if let Linking::Declined = link_with_on(core, &server, params).await? {
         return Err(format!("{name} did not allow the link").into());
     }
-    Ok(remote::pairing(core))
+    Ok(remote::pairing_on(core, &server))
 }
 
 /// How asking another host to link ended, short of failing.
@@ -83,9 +87,13 @@ struct Hello {
     tailnet_id: Option<String>,
 }
 
-pub(super) async fn link_with(core: &Arc<Core>, params: LinkParams) -> CoreResult<Linking> {
-    let own = core
-        .remote()
+pub(super) async fn link_with_on(
+    core: &Arc<Core>,
+    server: &Arc<ServerContext>,
+    params: LinkParams,
+) -> CoreResult<Linking> {
+    let own = server
+        .remote
         .core_id()
         .ok_or_else(|| CoreError::from("this host's key has not loaded"))?;
     let ticket = params.ticket;
@@ -97,7 +105,7 @@ pub(super) async fn link_with(core: &Arc<Core>, params: LinkParams) -> CoreResul
     }
     let name = clean(&params.name, NAME_LIMIT);
     let addresses = addresses_of(&json!(params.addresses));
-    let (connection, server_id) = dial(core, &ticket.host, &addresses)
+    let (connection, server_id) = dial_on(core, server, &ticket.host, &addresses)
         .await
         .map_err(|error| CoreError::from(format!("{name} is out of reach: {error}")))?;
     let mut hello = introduction(core);
@@ -169,11 +177,11 @@ pub(super) async fn link_with(core: &Arc<Core>, params: LinkParams) -> CoreResul
         last_seen: Some(epoch_ms()),
         addresses: known,
     };
-    core.remote().add_link(link, remote::AdmittedBy::ThisHost)?;
+    server.remote.add_link(link, remote::AdmittedBy::ThisHost)?;
     core.tailscale()
         .note_host_tailnet_id(core, &ticket.host, tailnet_id, false);
     adopt_on(core, &ticket.host, connection, Some(&server_id));
-    remote::announce(core);
+    remote::announce_on(core, server);
     Ok(Linking::Linked)
 }
 

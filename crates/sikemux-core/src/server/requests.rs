@@ -496,18 +496,24 @@ pub(super) fn admit(core: &Core, client: &ClientConn, rule: &Rule) -> CoreResult
         return Err(upgrade::UPDATING.into());
     }
     core.permit(&client.peer, rule.needs)?;
-    if client.peer == Peer::Local && rule.only_the_app(core.remote().setup()) {
+    if client.peer == Peer::Local
+        && rule.only_the_app(core.servers().personal_default().remote.setup())
+    {
         return Err(access::APP_ONLY.into());
     }
     if rule.signs.is_some() {
         match &client.peer {
             Peer::Device { server_id, .. } => {
-                let Some(server) = core.servers().get_str(server_id) else {
+                let Some(server) = core.servers().for_peer(server_id) else {
                     return Err(access::UNPAIRED.into());
                 };
                 server.remote.may_sign(&client.peer)?;
             }
-            _ => core.remote().may_sign(&client.peer)?,
+            _ => core
+                .servers()
+                .personal_default()
+                .remote
+                .may_sign(&client.peer)?,
         }
     }
     Ok(())
@@ -519,12 +525,18 @@ async fn sign(core: &Core, client: &ClientConn, signs: Option<&str>) -> CoreResu
     match signs {
         Some(what) => match &client.peer {
             Peer::Device { server_id, .. } => {
-                let Some(server) = core.servers().get_str(server_id) else {
+                let Some(server) = core.servers().for_peer(server_id) else {
                     return Err(access::UNPAIRED.into());
                 };
                 server.remote.sign(&client.peer, what).await
             }
-            _ => core.remote().sign(&client.peer, what).await,
+            _ => {
+                core.servers()
+                    .personal_default()
+                    .remote
+                    .sign(&client.peer, what)
+                    .await
+            }
         },
         None => Ok(()),
     }
@@ -1405,7 +1417,10 @@ impl Dispatcher<'_> {
             Request::RemoteStatus => {
                 self.tasks.spawn(permit, async move {
                     let started_at = Instant::now();
-                    let status = blocking(move || Ok(Box::new(core.remote().status()))).await;
+                    let status = blocking(move || {
+                        Ok(Box::new(core.servers().personal_default().remote.status()))
+                    })
+                    .await;
                     client.answer::<ask::RemoteStatus>(request_id, status);
                     log_slow_request(kind, client.id, request_id, received_at, started_at);
                 });
@@ -1605,14 +1620,11 @@ impl Dispatcher<'_> {
                         let server = match &client.peer {
                             Peer::Device { server_id, .. } => core
                                 .servers()
-                                .get_str(server_id)
+                                .for_peer(server_id)
                                 .ok_or_else(|| CoreError::from(access::UNPAIRED))?,
-                            _ => core
-                                .servers()
-                                .list()
-                                .into_iter()
-                                .find(|s| s.remote.is_pending(&id))
-                                .unwrap_or_else(|| core.servers().primary()),
+                            _ => core.servers().for_pending_device(&id).ok_or_else(|| {
+                                CoreError::from("no pending pairing request with that id")
+                            })?,
                         };
                         server.remote.answer(&id, allow.then_some(access))?;
                         Ok(remote::announce_on(&core, &server))
@@ -1628,9 +1640,9 @@ impl Dispatcher<'_> {
                         let server = match &client.peer {
                             Peer::Device { server_id, .. } => core
                                 .servers()
-                                .get_str(server_id)
+                                .for_peer(server_id)
                                 .ok_or_else(|| CoreError::from(access::UNPAIRED))?,
-                            _ => core.servers().primary(),
+                            _ => core.servers().personal_default(),
                         };
                         server.remote.allow(devices)?;
                         Ok(remote::announce_on(&core, &server))
@@ -1653,12 +1665,10 @@ impl Dispatcher<'_> {
                     let started_at = Instant::now();
                     client.answer::<ask::Unpair>(request_id, Ok(()));
                     client.wait_flushed(SHUTDOWN_FLUSH).await;
-                    let result = match core.servers().get_str(&server_id) {
-                        Some(server) => remote::forget_leaving_on(&core, &server, &id),
-                        None => Ok(core.remote().status()),
-                    };
-                    if let Err(error) = result {
-                        eprintln!("sikemux core: could not unpair {id}: {error}");
+                    if let Some(server) = core.servers().for_peer(&server_id) {
+                        if let Err(error) = remote::forget_leaving_on(&core, &server, &id) {
+                            eprintln!("sikemux core: could not unpair {id}: {error}");
+                        }
                     }
                     log_slow_request(kind, client.id, request_id, received_at, started_at);
                 });

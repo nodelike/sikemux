@@ -1344,7 +1344,7 @@ pub fn commit(
         let signer = me
             .map(|me| agent(core, me))
             .or_else(|| known(core, dir, agent_id));
-        let key = core.remote().host_key();
+        let key = core.servers().any_host_key();
         let managed = super::footer::in_managed_project(core, dir);
         let attributed = managed && attributed(dir);
         let signed = |commit: &Commit| {

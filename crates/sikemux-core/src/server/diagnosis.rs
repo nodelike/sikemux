@@ -16,8 +16,9 @@ use super::hosts::{DialFailure, DialState};
 use super::Core;
 
 pub(crate) fn diagnose(core: &Core, params: DiagnosisParams) -> HostDiagnosis {
-    let status = core.remote().status();
-    let endpoint = core.remote().endpoint();
+    let server = core.servers().personal_default();
+    let status = server.remote.status();
+    let endpoint = server.remote.endpoint();
     let relay_up = endpoint.as_ref().is_some_and(|endpoint| {
         (endpoint.home_relay_status().get().iter()).any(|relay| relay.is_connected())
     });
@@ -202,9 +203,12 @@ mod tests {
     #[tokio::test]
     async fn diagnose_passes_online_when_tailnet_is_connected_without_relay() {
         let core = Core::new(BuildIdentity::default(), None).expect("core");
-        core.remote()
-            .stand_in(SecretKey::generate(), Some("user_diag"), Vec::new());
-        core.remote().listen_on_loopback();
+        core.servers().primary().remote.stand_in(
+            SecretKey::generate(),
+            Some("user_diag"),
+            Vec::new(),
+        );
+        core.servers().primary().remote.listen_on_loopback();
         remote::set_enabled(&core, true).await.expect("enable");
 
         // Without Tailscale or a live relay, ReachStep::Online fails with NoRelay.

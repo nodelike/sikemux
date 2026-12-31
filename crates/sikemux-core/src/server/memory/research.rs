@@ -1845,7 +1845,7 @@ pub(crate) async fn tool_save(core: &Arc<Core>, request: &HarnessRequest) -> Res
             None => input.markdown,
         };
 
-        let origin_host_id = core.remote().core_id();
+        let origin_host_id = core.servers().any_core_id();
         let mirror_org_id = org_id.clone();
         let req = SaveCardRequest {
             store_key: store_key.clone(),
@@ -1921,7 +1921,7 @@ pub(crate) async fn tool_ingest(
             caller_space_id,
             caller_org_id,
         } = resolve_caller_context(&core, &project, input.scope)?;
-        let origin_host_id = core.remote().core_id();
+        let origin_host_id = core.servers().any_core_id();
         let now = epoch_ms();
         let mut metadata = serde_json::Map::new();
         metadata.insert("originHostId".into(), json!(origin_host_id));

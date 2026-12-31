@@ -43,7 +43,7 @@ pub(crate) fn send(core: &Core, agent_id: &str) {
         return;
     };
     let mut holders = core.hosts().copies.holders(&identity);
-    holders.retain(|host| core.remote().link(host).is_some());
+    holders.retain(|host| core.servers().find_link(host).is_some());
     let (Some(core), Ok(chat), false) = (
         core.arc(),
         core.chats().running(agent_id),

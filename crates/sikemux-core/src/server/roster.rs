@@ -425,7 +425,7 @@ fn hosts_summary(core: &Core, full: bool) -> Option<Value> {
     use super::hosts::machine::{status_here, HostStatus, PROTOCOL_GEN};
     const GIB: u64 = 1 << 30;
 
-    let links = core.remote().links();
+    let links = core.servers().all_links();
     if links.is_empty() {
         return None;
     }

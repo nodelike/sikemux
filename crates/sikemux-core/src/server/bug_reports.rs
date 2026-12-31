@@ -1036,10 +1036,11 @@ async fn submit_inner(
         turnstile_token: None,
     };
 
-    let response = if core.remote().signed_in_api().is_some() {
+    let bug_server = core.servers().primary_for_cloud_only("bug_reports");
+    let response = if bug_server.remote.signed_in_api().is_some() {
         let bytes = serde_json::to_vec(&payload).map_err(CoreError::from)?;
-        crate::server::account::api::host_send_any(
-            core,
+        crate::server::account::api::host_send_any_on(
+            &bug_server,
             Method::POST,
             "/v1/bug-reports",
             Some(crate::server::account::api::Upload {
@@ -1123,7 +1124,9 @@ async fn submit_inner(
 }
 
 fn accounts_api_base(core: &Core) -> String {
-    core.remote()
+    core.servers()
+        .primary_for_cloud_only("bug_reports")
+        .remote
         .inner
         .locked()
         .accounts_api
@@ -1287,7 +1290,10 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let base = format!("http://{addr}");
-        core.remote().set_accounts_api(&base);
+        core.servers()
+            .primary_for_cloud_only("bug_reports_test")
+            .remote
+            .set_accounts_api(&base);
 
         let spy = tokio::spawn(async move {
             loop {

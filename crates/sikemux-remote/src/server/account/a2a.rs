@@ -285,6 +285,7 @@ pub async fn ticket_v2(core: &Core, request: &PeerTicketV2Request) -> CoreResult
         .servers()
         .for_org_str(&request.from_org)
         .ok_or_else(|| CoreError::from("no connected server owns that organization"))?;
+    let raw_org = raw_org.into_inner();
     let outbound = PeerTicketV2Request {
         from_org: raw_org.clone(),
         to_org: Some(raw_org),

@@ -2361,7 +2361,7 @@ while True:
             .await
             .unwrap(),
         };
-        core.account().stand_in(AccountInfo {
+        core.servers().primary().account.stand_in(AccountInfo {
             name: Some("Tester".into()),
             email: None,
             picture_hash: None,
@@ -2383,8 +2383,11 @@ while True:
         });
         let mut map = HashMap::new();
         map.insert(org_id.to_owned(), policy);
-        core.account().set_autonomy_policies(map);
-        core.account().set_orgs_policy_reachable(true);
+        core.servers().primary().account.set_autonomy_policies(map);
+        core.servers()
+            .primary()
+            .account
+            .set_orgs_policy_reachable(true);
         let space_id = format!("space-{org_id}");
         crate::server::workspace::set_spaces(
             core,

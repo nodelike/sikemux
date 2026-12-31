@@ -38,7 +38,7 @@ pub(super) struct Shared {
     /// Catalog org project ID when synced over `cloud_state` `scope_epochs` (`project:<org>:<id>`).
     pub(super) org_project_id: Option<String>,
     /// Server-raw org UUID used in HTTP `cloud_state` scope IDs (`project:<raw_org>:<id>`).
-    pub(super) cloud_scope_org: Option<String>,
+    pub(super) cloud_scope_org: Option<sikemux_accounts::RawOrgId>,
     /// True when this project's E2EE sync converges onto `cloud_state` `scope_epochs`.
     pub(super) use_cloud_state: bool,
     /// This account's membership in the org.
@@ -95,10 +95,11 @@ impl Shared {
         if !self.use_cloud_state {
             return None;
         }
-        let raw_org = self.cloud_scope_org.as_deref()?;
+        let raw_org = self.cloud_scope_org.as_ref()?;
         let op_id = self.org_project_id.as_deref()?;
         Some(sikemux_remote::server::cloud_state::org_project_scope_id(
-            raw_org, op_id,
+            raw_org.as_str(),
+            op_id,
         ))
     }
 
@@ -650,14 +651,19 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
     );
     let mut promotions: Vec<LegacyPromotion> = Vec::new();
     let mut shared_orgs = HashMap::new();
-    let mut approves_cache: HashMap<String, bool> = HashMap::new();
-    let mut cloud_raw_org_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut approves_cache: HashMap<sikemux_accounts::CanonicalOrgId, bool> = HashMap::new();
+    let mut cloud_raw_org_cache: HashMap<
+        sikemux_accounts::CanonicalOrgId,
+        Option<sikemux_accounts::RawOrgId>,
+    > = HashMap::new();
     for list in &registry.orgs {
-        let canonical = crate::server::shares::canonical_org_id(core, &list.org);
+        let Some(canonical) = crate::server::shares::canonical_org_id_typed(core, &list.org) else {
+            continue;
+        };
         if cloud_raw_org_cache.contains_key(&canonical) {
             continue;
         }
-        let raw_org = super::org_cloud_state::session_for_org(core, &list.org)
+        let raw_org = super::org_cloud_state::session_for_org(core, &canonical)
             .await
             .map(|(_, raw, _)| raw);
         cloud_raw_org_cache.insert(canonical, raw_org);
@@ -675,10 +681,13 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
         else {
             continue;
         };
-        let canonical_org = crate::server::shares::canonical_org_id(core, &list.org);
+        let Some(canonical_org) = crate::server::shares::canonical_org_id_typed(core, &list.org)
+        else {
+            continue;
+        };
         shared_orgs
             .entry(local_key.clone())
-            .or_insert_with(|| canonical_org.clone());
+            .or_insert_with(|| canonical_org.as_str().to_owned());
         let (Some(me), Some(org)) = (
             list.members.iter().find(|member| member.you),
             orgs.iter()
@@ -687,7 +696,7 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
             continue;
         };
         if org.hidden {
-            aside.insert(canonical_org);
+            aside.insert(canonical_org.as_str().to_owned());
             continue;
         }
         let cloud_scope_org = cloud_raw_org_cache.get(&canonical_org).cloned().flatten();
@@ -701,7 +710,7 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
                     continue;
                 }
                 None => {
-                    aside.insert(canonical_org);
+                    aside.insert(canonical_org.as_str().to_owned());
                     continue;
                 }
             }
@@ -710,7 +719,7 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
         let approves = match approves_cache.get(&canonical_org).copied() {
             Some(value) => value,
             None => {
-                let value = crate::server::account::org_policy(core, &list.org)
+                let value = crate::server::account::org_policy(core, &canonical_org)
                     .await
                     .admins_approve_rules;
                 approves_cache.insert(canonical_org.clone(), value);
@@ -718,9 +727,12 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
             }
         };
         let writes = org.active && !link.is_viewer() && (manages || !approves);
-        let project = crate::server::shares::org_project_key(&canonical_org, &link.org_project_id);
+        let project = crate::server::shares::org_project_key_for_canonical(
+            &canonical_org,
+            &link.org_project_id,
+        );
         let unified = Shared {
-            org: canonical_org.clone(),
+            org: canonical_org.as_str().to_owned(),
             name: org.name.clone(),
             project: project.clone(),
             org_project_id: Some(link.org_project_id.clone()),
@@ -775,19 +787,29 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
         if org.hidden || vault::holds_key(core, &list.org) != Some(true) {
             continue;
         }
-        let canonical_org = crate::server::shares::canonical_org_id(core, &list.org);
+        let Some(canonical_org) = crate::server::shares::canonical_org_id_typed(core, &list.org)
+        else {
+            continue;
+        };
         let approves = match approves_cache.get(&canonical_org).copied() {
             Some(value) => value,
             None => {
-                (crate::server::account::org_policy(core, &list.org).await).admins_approve_rules
+                (crate::server::account::org_policy(core, &canonical_org).await)
+                    .admins_approve_rules
             }
         };
         let manages = vault::manages_org(core, &list.org);
         let writes = org.active && (manages || !approves);
-        let shared_wide = Shared::wide(&canonical_org, &org.name, &me.id, org.active, writes);
+        let shared_wide = Shared::wide(
+            canonical_org.as_str(),
+            &org.name,
+            &me.id,
+            org.active,
+            writes,
+        );
         let members = first_names(list);
         wide.insert(
-            canonical_org,
+            canonical_org.into_inner(),
             Shared {
                 members,
                 ..shared_wide
@@ -808,7 +830,10 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
         if org.hidden || !org.active {
             continue;
         }
-        let canonical_org = crate::server::shares::canonical_org_id(core, &list.org);
+        let Some(canonical_org) = crate::server::shares::canonical_org_id_typed(core, &list.org)
+        else {
+            continue;
+        };
         let cloud_scope_org = cloud_raw_org_cache.get(&canonical_org).cloned().flatten();
         let use_cloud_state = cloud_scope_org.is_some();
         if !use_cloud_state && vault::holds_key(core, &list.org) != Some(true) {
@@ -816,19 +841,24 @@ async fn sharing(core: &Arc<Core>) -> Option<Sharing> {
         }
         let members = first_names(list);
         let mut seen_projects: HashSet<String> = HashSet::new();
-        for cproj in core.org_catalog_sync().cached_projects(&canonical_org) {
+        for cproj in core
+            .org_catalog_sync()
+            .cached_projects(canonical_org.as_str())
+        {
             if cproj.status != sikemux_view::org_catalog::OrgProjectStatus::Active {
                 continue;
             }
-            let project_key = crate::server::shares::org_project_key(&canonical_org, &cproj.id);
-            if local_shared_keys.contains(&(canonical_org.clone(), project_key.clone())) {
+            let project_key =
+                crate::server::shares::org_project_key_for_canonical(&canonical_org, &cproj.id);
+            if local_shared_keys.contains(&(canonical_org.as_str().to_owned(), project_key.clone()))
+            {
                 continue;
             }
             if !seen_projects.insert(project_key.clone()) {
                 continue;
             }
             admin_review.push(Shared {
-                org: canonical_org.clone(),
+                org: canonical_org.as_str().to_owned(),
                 name: org.name.clone(),
                 project: project_key,
                 org_project_id: Some(cproj.id.clone()),
@@ -1070,12 +1100,12 @@ fn forget_org(core: &Core, state: &mut State, key: &str, kept_for: Option<KeptFo
 /// without copying org entries into the local project store.
 pub(crate) fn purge_cached_plaintext(core: &Core, org_id: &str, org_project_id: &str) {
     let canonical = crate::server::shares::canonical_org_id(core, org_id);
-    let mut hashes = vec![crate::server::shares::org_project_key(
+    let mut hashes = vec![crate::server::shares::org_project_key_str(
         &canonical,
         org_project_id,
     )];
     if canonical != org_id {
-        hashes.push(crate::server::shares::org_project_key(
+        hashes.push(crate::server::shares::org_project_key_str(
             org_id,
             org_project_id,
         ));
@@ -1193,7 +1223,11 @@ async fn mirror(core: &Arc<Core>, shared: &Shared) {
 }
 
 async fn mirror_cloud_state(core: &Arc<Core>, shared: &Shared, scope_id: &str) {
-    let Some((api, _raw, mgr)) = super::org_cloud_state::session_for_org(core, &shared.org).await
+    let Some(canonical_org) = sikemux_accounts::CanonicalOrgId::parse(&shared.org) else {
+        return;
+    };
+    let Some((api, _raw, mgr)) =
+        super::org_cloud_state::session_for_org(core, &canonical_org).await
     else {
         return;
     };
@@ -1707,7 +1741,11 @@ pub(super) async fn push(core: &Arc<Core>, shared: &Shared) {
 }
 
 async fn push_cloud_state(core: &Arc<Core>, shared: &Shared, scope_id: &str) {
-    let Some((api, _raw, mgr)) = super::org_cloud_state::session_for_org(core, &shared.org).await
+    let Some(canonical_org) = sikemux_accounts::CanonicalOrgId::parse(&shared.org) else {
+        return;
+    };
+    let Some((api, _raw, mgr)) =
+        super::org_cloud_state::session_for_org(core, &canonical_org).await
     else {
         return;
     };
@@ -1966,7 +2004,7 @@ mod wave_a3_tests {
         let org_id = "org-acme";
         let op_id = "op-studio";
         let legacy_hash = crate::server::shares::key("github.com/acme/studio");
-        let unified_hash = crate::server::shares::org_project_key(org_id, op_id);
+        let unified_hash = crate::server::shares::org_project_key_str(org_id, op_id);
         let legacy_key = format!("org:{org_id}:{legacy_hash}");
         let target_key = format!("org:{org_id}:{unified_hash}");
 
@@ -1996,7 +2034,7 @@ mod wave_a3_tests {
             name: "Acme".into(),
             project: unified_hash.clone(),
             org_project_id: Some(op_id.into()),
-            cloud_scope_org: Some(org_id.into()),
+            cloud_scope_org: Some(sikemux_accounts::RawOrgId::parse(org_id).unwrap()),
             use_cloud_state: true,
             member: "member-me".into(),
             writes: true,

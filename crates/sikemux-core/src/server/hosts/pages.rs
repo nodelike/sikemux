@@ -206,7 +206,7 @@ async fn sync_page(
     ask_num: Option<u64>,
     archived_for: Option<&str>,
 ) {
-    if core.remote().links().is_empty() || !crate::pages::is_page_id(id) {
+    if core.servers().all_links().is_empty() || !crate::pages::is_page_id(id) {
         return;
     }
     let targets = sync_targets(core, agent_id, owner_agent, project);
@@ -410,8 +410,8 @@ pub(crate) async fn fetch_from_linked_hosts(core: &Arc<Core>, id: &str) -> bool 
         return false;
     };
     let hosts: Vec<String> = core
-        .remote()
-        .links()
+        .servers()
+        .all_links()
         .into_iter()
         .filter(|link| core.hosts().reachable(&link.id))
         .map(|link| link.id)
@@ -467,7 +467,7 @@ pub(crate) async fn list_elsewhere(
     every: bool,
     limit: i64,
 ) -> Vec<ListedPage> {
-    let links = core.remote().links();
+    let links = core.servers().all_links();
     if links.is_empty() {
         return Vec::new();
     }
@@ -586,7 +586,7 @@ pub(crate) async fn list_elsewhere_for_agents(
     words: &[String],
     limit: i64,
 ) -> Vec<ListedPage> {
-    let links = core.remote().links();
+    let links = core.servers().all_links();
     if links.is_empty() || team.is_empty() {
         return Vec::new();
     }
@@ -674,7 +674,7 @@ pub(crate) async fn versions_elsewhere(
     project: &str,
     title: &str,
 ) -> Vec<PageVersion> {
-    let links = core.remote().links();
+    let links = core.servers().all_links();
     if links.is_empty() || project.is_empty() || title.is_empty() {
         return Vec::new();
     }
@@ -965,8 +965,8 @@ pub(crate) async fn sync_share_to_linked_hosts(
     share: Option<page_index::Link>,
 ) {
     let hosts: Vec<String> = core
-        .remote()
-        .links()
+        .servers()
+        .all_links()
         .into_iter()
         .filter(|link| core.hosts().reachable(&link.id))
         .map(|link| link.id)
@@ -1072,8 +1072,8 @@ pub(crate) async fn find_share_elsewhere(
     query: FindPageShareParams,
 ) -> Option<page_index::Link> {
     let hosts: Vec<String> = core
-        .remote()
-        .links()
+        .servers()
+        .all_links()
         .into_iter()
         .filter(|link| core.hosts().reachable(&link.id))
         .map(|link| link.id)
@@ -1281,7 +1281,7 @@ fn sync_targets(
             markers
         };
         if targets.is_empty() && (identity.is_some() || root_commit.is_some()) {
-            for link in core.remote().links() {
+            for link in core.servers().all_links() {
                 if core.hosts().copies.has_repo(
                     &link.id,
                     identity.as_deref(),
@@ -1294,7 +1294,7 @@ fn sync_targets(
     }
     targets
         .into_iter()
-        .filter(|host| core.remote().link(host).is_some())
+        .filter(|host| core.servers().find_link(host).is_some())
         .collect()
 }
 

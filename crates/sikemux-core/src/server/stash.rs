@@ -58,9 +58,9 @@ pub(crate) fn server_for_peer(core: &Core, peer: &Peer) -> CoreResult<Arc<Server
     match peer {
         Peer::Device { server_id, .. } => core
             .servers()
-            .get_str(server_id)
+            .for_peer(server_id)
             .ok_or_else(|| CoreError::from(super::access::UNPAIRED)),
-        _ => Ok(core.servers().primary()),
+        _ => Ok(core.servers().personal_default()),
     }
 }
 

@@ -3,14 +3,12 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use super::{account, join, notify, registry, remote, share, vault, Core};
+use super::{join, notify, registry, vault, Core};
 
 pub struct RemoteFields {
     /// Simultaneous multi-server registry (`0..N` isolated `ServerContext` planes).
+    /// Primary server resolution is always dynamic via `servers` (never frozen at startup).
     pub servers: Arc<registry::ServerRegistry>,
-    /// Primary `ServerContext` (same `Arc` as the startup primary in `servers`) so existing
-    /// single-server `RemoteParts::{remote, account, shares}` borrow directly with zero friction.
-    pub primary: Arc<registry::ServerContext>,
     /// The account's vault of sign-ins, as this host holds it.
     pub vault: vault::Vault,
     pub notify: notify::Notifier,
@@ -28,10 +26,8 @@ impl RemoteFields {
             data_dir,
             default_api_override,
         ));
-        let primary = servers.primary();
         Self {
             servers,
-            primary,
             vault: vault::Vault::default(),
             notify: notify::Notifier::default(),
             joins: join::Joins::default(),
@@ -42,11 +38,8 @@ impl RemoteFields {
 
 pub trait RemoteParts {
     fn servers(&self) -> &Arc<registry::ServerRegistry>;
-    fn remote(&self) -> &remote::Remote;
     fn vault(&self) -> &vault::Vault;
     fn notify(&self) -> &notify::Notifier;
-    fn shares(&self) -> &share::Shares;
-    fn account(&self) -> &account::Account;
     fn joins(&self) -> &join::Joins;
     fn remote_above(&self) -> &super::remote_above::RemoteAbove;
 }
@@ -56,24 +49,12 @@ impl RemoteParts for Core {
         &self.kept::<RemoteFields>().servers
     }
 
-    fn remote(&self) -> &remote::Remote {
-        &self.kept::<RemoteFields>().primary.remote
-    }
-
     fn vault(&self) -> &vault::Vault {
         &self.kept::<RemoteFields>().vault
     }
 
     fn notify(&self) -> &notify::Notifier {
         &self.kept::<RemoteFields>().notify
-    }
-
-    fn shares(&self) -> &share::Shares {
-        &self.kept::<RemoteFields>().primary.shares
-    }
-
-    fn account(&self) -> &account::Account {
-        &self.kept::<RemoteFields>().primary.account
     }
 
     fn joins(&self) -> &join::Joins {

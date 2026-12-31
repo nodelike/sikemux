@@ -145,7 +145,7 @@ fn noted<'a>(
     let commits: HashMap<&str, &[Agent]> =
         commits.filter(|(_, agents)| !agents.is_empty()).collect();
     let hashes: Vec<&str> = commits.keys().copied().collect();
-    let mut notes = note::read(dir, &hashes, &core.remote().host_keys());
+    let mut notes = note::read(dir, &hashes, &core.servers().all_host_keys());
     notes.retain(|commit, note| {
         let agents = commits.get(commit.as_str()).copied().unwrap_or_default();
         note.retain(|key, _| agents.iter().any(|agent| agent.key() == key));

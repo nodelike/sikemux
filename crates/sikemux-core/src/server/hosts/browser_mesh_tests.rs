@@ -34,7 +34,8 @@ const TINY_PNG: &[u8] = &[
 fn remote_core(dir: &Path, secret: &iroh::SecretKey) -> Arc<Core> {
     let core = Core::new(Default::default(), Some(dir)).expect("core");
     {
-        let mut inner = core.remote().inner.locked();
+        let primary = core.servers().primary();
+        let mut inner = primary.remote.inner.locked();
         inner.direct_only = true;
         inner.secret = Some(secret.clone());
         inner.stored.owner = Some("user_2test".into());
@@ -72,7 +73,9 @@ async fn link_headless_and_browser_home(
     let id_sanctum = ep_sanctum.id().to_string();
 
     temple
-        .remote()
+        .servers()
+        .primary()
+        .remote
         .add_link(
             StoredLink {
                 id: id_sanctum.clone(),
@@ -87,7 +90,9 @@ async fn link_headless_and_browser_home(
         )
         .expect("link sanctum on temple");
     sanctum
-        .remote()
+        .servers()
+        .primary()
+        .remote
         .add_link(
             StoredLink {
                 id: id_temple.clone(),
@@ -537,7 +542,9 @@ async fn remote_browser_prefers_spawning_lead_host_over_idle_secondary_mac() {
     let id_throne = ep_throne.id().to_string();
 
     temple
-        .remote()
+        .servers()
+        .primary()
+        .remote
         .add_link(
             StoredLink {
                 id: id_throne.clone(),
@@ -552,7 +559,9 @@ async fn remote_browser_prefers_spawning_lead_host_over_idle_secondary_mac() {
         )
         .expect("link throne on temple");
     throne
-        .remote()
+        .servers()
+        .primary()
+        .remote
         .add_link(
             StoredLink {
                 id: id_temple.clone(),
@@ -1244,7 +1253,8 @@ async fn org_shed_blocks_browser_and_vault_mesh_and_personal_vault_scope() {
     .expect("shed core");
     shed.agent_vault().use_test_key(Some(&shed_dir));
     {
-        let mut inner = shed.remote().inner.locked();
+        let primary = shed.servers().primary();
+        let mut inner = primary.remote.inner.locked();
         inner.direct_only = true;
         inner.secret = Some(ep_shed.secret_key().clone());
         inner.stored.owner = Some("user_org_admin".into());
@@ -1255,7 +1265,9 @@ async fn org_shed_blocks_browser_and_vault_mesh_and_personal_vault_scope() {
     let id_throne = ep_throne.id().to_string();
 
     // Even if a desktop peer is linked and reports browser_home: true, OrgShed MUST ignore it.
-    shed.remote()
+    shed.servers()
+        .primary()
+        .remote
         .add_link(
             StoredLink {
                 id: id_throne.clone(),
@@ -1270,7 +1282,9 @@ async fn org_shed_blocks_browser_and_vault_mesh_and_personal_vault_scope() {
         )
         .expect("link throne");
     throne
-        .remote()
+        .servers()
+        .primary()
+        .remote
         .add_link(
             StoredLink {
                 id: id_shed.clone(),
@@ -1488,7 +1502,9 @@ async fn headless_linux_peer_fallback_serves_remote_browser_and_takeover_pin() {
     let id_monolith = ep_monolith.id().to_string();
 
     temple
-        .remote()
+        .servers()
+        .primary()
+        .remote
         .add_link(
             StoredLink {
                 id: id_monolith.clone(),
@@ -1503,7 +1519,9 @@ async fn headless_linux_peer_fallback_serves_remote_browser_and_takeover_pin() {
         )
         .expect("link monolith");
     monolith
-        .remote()
+        .servers()
+        .primary()
+        .remote
         .add_link(
             StoredLink {
                 id: id_temple.clone(),

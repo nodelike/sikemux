@@ -531,6 +531,26 @@ pub(crate) async fn run_command(
 /// config, in the strip `at` names, else with the terminals of no project. Answers the tab's id.
 pub(crate) async fn open_ssh_terminal(core: &Arc<Core>, params: SshParams) -> CoreResult<String> {
     let at = params.at.unwrap_or_else(At::terminals);
+    if !at.terminals {
+        if let Some(target) = project_target(core, &at.project) {
+            let project_path = PathBuf::from(&target.project_path);
+            super::yolo_policy::refresh_if_expired_for_project_or_cwd(
+                core,
+                Some(&at.project),
+                &project_path,
+            )
+            .await;
+            let policy = super::exec_policy::resolve_for_project_or_cwd(
+                core,
+                Some(&at.project),
+                &project_path,
+                None,
+            );
+            if let Some(reason) = policy.evaluate_ssh_execution().denied_reason() {
+                return Err(CoreError::from(reason));
+            }
+        }
+    }
     let host = checked_address(&params.host)?;
     let context = to_host(host, &at, LaunchKind::Ssh);
     let id = terminal(core, opening_size(core), None, context, None).await?;

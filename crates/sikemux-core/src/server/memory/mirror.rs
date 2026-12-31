@@ -79,11 +79,19 @@ pub(crate) fn mirrors_root_in(cache_base: &Path) -> PathBuf {
 
 pub(crate) fn server_id_for_scope(core: &Core, org_id: Option<&str>) -> String {
     if let Some(org) = org_id {
-        if let Some((server, _)) = core.servers().for_org_str(org) {
-            return server.server_id.as_str().to_owned();
+        if let Some(canonical) = sikemux_accounts::CanonicalOrgId::parse(org) {
+            if let Some((server, _)) = core.servers().for_org(&canonical) {
+                return server.server_id.as_str().to_owned();
+            }
+            // Keep disconnected org scopes isolated in their own server hash bucket.
+            return canonical.server_id().as_str().to_owned();
         }
     }
-    core.servers().primary().server_id.as_str().to_owned()
+    core.servers()
+        .personal_default()
+        .server_id
+        .as_str()
+        .to_owned()
 }
 
 /// Computes the 32-hex opaque server hash (`blake3("sikemux-mirror-v1:server:" || salt || server_id)[..16]`).
@@ -1646,7 +1654,7 @@ fn wipe_scope_matching_in(
             .split_once(':')
             .filter(|(o, p)| !o.is_empty() && !p.is_empty())
         {
-            let project_hash = crate::server::shares::org_project_key(org_id, org_project_id);
+            let project_hash = crate::server::shares::org_project_key_str(org_id, org_project_id);
             let canonical_store_key = format!("org:{org_id}:{project_hash}");
             let hash_suffix = format!(":{project_hash}");
             keys.insert(canonical_store_key.clone());
@@ -1982,8 +1990,8 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
 
         let org_id = "org-acme";
-        let proj_a_hash = crate::server::shares::org_project_key(org_id, "proj-a");
-        let proj_b_hash = crate::server::shares::org_project_key(org_id, "proj-b");
+        let proj_a_hash = crate::server::shares::org_project_key_str(org_id, "proj-a");
+        let proj_b_hash = crate::server::shares::org_project_key_str(org_id, "proj-b");
         let store_a = format!("org:{org_id}:{proj_a_hash}");
         let store_b = format!("org:{org_id}:{proj_b_hash}");
 

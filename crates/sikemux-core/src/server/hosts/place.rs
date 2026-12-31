@@ -1239,8 +1239,8 @@ fn build_selected(
 }
 
 pub(crate) fn has_connected_peer(core: &Core) -> bool {
-    core.remote()
-        .links()
+    core.servers()
+        .all_links()
         .iter()
         .any(|link| core.hosts().is_connected(&link.id))
 }
@@ -1437,7 +1437,7 @@ pub(crate) fn resolve(core: &Arc<Core>, request: PlaceRequest<'_>) -> Result<Tar
         pending: local_pending,
     });
 
-    for link in core.remote().links() {
+    for link in core.servers().all_links() {
         if !core.hosts().is_connected(&link.id) {
             rejected.push(format!("{}: away", link.name));
             continue;

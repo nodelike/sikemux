@@ -195,7 +195,10 @@ pub(crate) fn reached(core: &Core, alias: &str) -> Option<String> {
 
 async fn probe(core: &Arc<Core>, alias: &str) -> Probe {
     let ran = run(alias, &probe_script(), PROBE_TIMEOUT, |_| {}).await;
-    let (answer, reached) = read(&ran, core.remote().owner().as_deref());
+    let (answer, reached) = read(
+        &ran,
+        core.servers().personal_default().remote.owner().as_deref(),
+    );
     Probe {
         answer,
         reached,

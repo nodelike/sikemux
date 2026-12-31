@@ -53,7 +53,7 @@ pub(crate) fn remote_home_for(
     if !core.hosts().is_connected(&lead_host) {
         return None;
     }
-    let link = core.remote().link(&lead_host)?;
+    let link = core.servers().find_link(&lead_host)?;
     Some((link.id, link.name, Some(lead_id)))
 }
 

@@ -140,7 +140,7 @@ pub(crate) fn repo_key_for_project(core: &Core, project: &str) -> String {
     };
     if let Some(link) = shares::project_org_link(core, &folder) {
         let canonical = shares::canonical_org_id(core, &link.org_id);
-        return shares::org_project_key(&canonical, &link.org_project_id);
+        return shares::org_project_key_str(&canonical, &link.org_project_id);
     }
     let known_identity = core
         .workspaces()
@@ -876,8 +876,8 @@ const MAX_REMOTE_PAGE_CHECKS: usize = 8;
 fn has_reachable_linked_hosts(core: &Core) -> bool {
     core.config().data_dir.is_some()
         && core
-            .remote()
-            .links()
+            .servers()
+            .all_links()
             .iter()
             .any(|link| core.hosts().reachable(&link.id))
 }
@@ -1048,7 +1048,8 @@ mod tests {
         let core = Core::new(Default::default(), Some(dir.path())).unwrap();
         {
             use sikemux_process::sync::Locked;
-            core.remote().inner.locked().secret = Some(iroh::SecretKey::generate());
+            core.servers().primary().remote.inner.locked().secret =
+                Some(iroh::SecretKey::generate());
         }
         let scope = Scope::Project {
             repo_key: repo_key_for_project(&core, &proj_str),

@@ -372,7 +372,7 @@ fn alerts_named(core: &Core) -> Vec<(HostAlerted, Option<String>)> {
     if offline.is_empty() {
         return listed;
     }
-    let links = core.remote().links();
+    let links = core.servers().all_links();
     for (host, since) in offline {
         let Some(link) = links.iter().find(|link| link.id == host) else {
             continue;

@@ -38,7 +38,7 @@ fn test_core(data_dir: Option<&std::path::Path>) -> Arc<Core> {
     let core = Core::new(BuildIdentity::default(), data_dir).expect("core");
     let key = random_key().expect("key");
     *core.agent_vault().store.locked() = VaultStore::new(data_dir, Some(key));
-    core.remote().answer_window_with(true);
+    core.servers().primary().remote.answer_window_with(true);
     core
 }
 
@@ -3357,7 +3357,7 @@ async fn vault_read_enforces_org_scope_isolation_org_taint_and_extracted_private
     }
 
     let core = test_core(Some(&data));
-    core.account().stand_in(AccountInfo {
+    core.servers().primary().account.stand_in(AccountInfo {
         name: Some("Tester".into()),
         email: None,
         picture_hash: None,

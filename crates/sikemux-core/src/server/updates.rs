@@ -570,7 +570,7 @@ async fn update_by_itself(core: &Arc<Core>) {
     if !quiet_on_windows(core).await {
         return;
     }
-    let force = core.remote().too_old();
+    let force = core.servers().any_too_old();
     if force {
         eprintln!("sikemux core: this version is too old for the account, so it updates now");
     }
@@ -587,7 +587,7 @@ async fn quiet_on_windows(core: &Core) -> bool {
         let rested = core.updates().quiet.notified();
         let mid_turn = core.chats().in_turn() > 0
             || (core.running_agents().iter()).any(|agent| core.agent_now(agent).maybe_mid_turn());
-        if !mid_turn || core.remote().too_old() {
+        if !mid_turn || core.servers().any_too_old() {
             return true;
         }
         if tokio::time::timeout_at(until, rested).await.is_err() {

@@ -1583,17 +1583,21 @@ async fn prepare_containment(
     };
 
     super::yolo_policy::refresh_if_expired_for_cwd_or_agent(core, &cwd, Some(&agent_id)).await;
-    let org_policy = super::yolo_policy::resolve_for_cwd(core, &cwd)
-        .or_else(|| super::yolo_policy::resolve_for_agent(core, &agent_id))
-        .unwrap_or_default();
+    let project_key =
+        (!project_dir.as_os_str().is_empty()).then(|| project_dir.to_string_lossy().into_owned());
+    let exec_policy = super::exec_policy::resolve_for_project_or_cwd(
+        core,
+        project_key.as_deref(),
+        &cwd,
+        Some(&agent_id),
+    );
     let taint = core.space().taint().state(&agent_id);
-    let env_override = std::env::var("SIKEMUX_SANDBOX").ok();
-    let Some(mode) = desired_sandbox_mode(&org_policy, &taint, env_override.as_deref()) else {
+    let Some(mode) = exec_policy.desired_sandbox_mode() else {
         return Ok(ContainmentPlan::default());
     };
 
     if let SpawnTarget::Task { request } = target {
-        if taint.external_chat.is_none() && org_blocks_uncontained(&org_policy).is_none() {
+        if exec_policy.blocks_uncontained().is_none() {
             if core.tasks().take_uncontained_once(&request.execution_id) {
                 return Ok(ContainmentPlan::default());
             }
@@ -1603,17 +1607,18 @@ async fn prepare_containment(
     }
 
     let workspace_loopback_allowed = mode == sikemux_sandbox::SandboxMode::WorkspaceWrite
-        && taint.external_chat.is_none()
-        && org_policy.effective_shell_risk_cap() != sikemux_drivers::policy::ShellRiskCap::ReadOnly
+        && !exec_policy.taint_external_chat
+        && exec_policy.max_autonomous_shell_risk != sikemux_drivers::policy::ShellRiskCap::ReadOnly
         && !project_dir.as_os_str().is_empty();
     let network_enforced = sikemux_sandbox::probe_capability().network_enforced;
     let macos_per_port_loopback = cfg!(target_os = "macos") && network_enforced;
-    let requires_network_isolation = org_policy.egress_mode
+    let requires_network_isolation = exec_policy.egress_mode
         != sikemux_drivers::policy::EgressMode::Standard
-        || taint.external_chat.is_some();
+        || exec_policy.taint_external_chat;
 
-    let (grant, network) = if org_policy.egress_mode == sikemux_drivers::policy::EgressMode::Offline
-        || (!network_enforced && !has_model_proxy && taint.external_chat.is_some())
+    let (grant, network) = if exec_policy.egress_mode
+        == sikemux_drivers::policy::EgressMode::Offline
+        || (!network_enforced && !has_model_proxy && exec_policy.taint_external_chat)
     {
         (None, sikemux_sandbox::NetworkPolicy::DenyAll)
     } else {
@@ -1731,7 +1736,7 @@ async fn prepare_containment(
     policy = policy
         .with_allow_scoped_pty(allow_scoped_pty)
         .with_network(network)
-        .with_require_enforced(org_policy.enforce_fail_closed)
+        .with_require_enforced(exec_policy.enforce_fail_closed)
         .with_isolated_readable_parent(super::memory::mirror::mirrors_root());
     for mirror_dir in
         super::memory::mirror::ensure_permitted_scope_dirs_for_project(core, &workspace_root_str)
@@ -1832,58 +1837,6 @@ fn ensure_private_non_symlink_dir(path: &Path) -> Option<PathBuf> {
         Ok(()) => verify(path),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => verify(path),
         Err(_) => None,
-    }
-}
-
-pub(crate) fn org_blocks_uncontained(
-    org_policy: &sikemux_drivers::policy::OrgAutonomyPolicy,
-) -> Option<&'static str> {
-    if org_policy.egress_mode == sikemux_drivers::policy::EgressMode::Offline {
-        return Some("Offline organization policy forbids uncontained process launches");
-    }
-    if org_policy.enforce_fail_closed {
-        return Some("Fail-closed organization policy forbids uncontained process launches");
-    }
-    if org_policy.effective_shell_risk_cap() == sikemux_drivers::policy::ShellRiskCap::ReadOnly {
-        return Some(
-            "Read-only organization shell risk policy forbids uncontained process launches",
-        );
-    }
-    None
-}
-
-pub(crate) fn desired_sandbox_mode(
-    org_policy: &sikemux_drivers::policy::OrgAutonomyPolicy,
-    taint: &super::space::taint::TaintState,
-    env_override: Option<&str>,
-) -> Option<sikemux_sandbox::SandboxMode> {
-    if let Some(raw) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
-        match raw.to_ascii_lowercase().as_str() {
-            "0" | "off" | "false" => {
-                if !org_policy.enforce_fail_closed {
-                    return None;
-                }
-            }
-            "read_only" | "readonly" | "ro" => return Some(sikemux_sandbox::SandboxMode::ReadOnly),
-            "1" | "true" | "on" | "workspace_write" | "workspace" => {
-                return Some(sikemux_sandbox::SandboxMode::WorkspaceWrite);
-            }
-            _ => {}
-        }
-    }
-
-    let strict_org = org_policy.egress_mode != sikemux_drivers::policy::EgressMode::Standard
-        || org_policy.max_autonomous_shell_risk.is_some()
-        || org_policy.enforce_fail_closed;
-    let is_tainted = taint.read_private || taint.read_untrusted;
-    if !strict_org && !is_tainted {
-        return None;
-    }
-
-    if org_policy.effective_shell_risk_cap() == sikemux_drivers::policy::ShellRiskCap::ReadOnly {
-        Some(sikemux_sandbox::SandboxMode::ReadOnly)
-    } else {
-        Some(sikemux_sandbox::SandboxMode::WorkspaceWrite)
     }
 }
 

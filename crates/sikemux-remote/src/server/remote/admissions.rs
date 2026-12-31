@@ -155,19 +155,29 @@ impl Remote {
 
 /// Tells the person and the linked hosts of everyone let in since they were last told.
 pub fn tell_admitted(core: &Core) {
-    let news = std::mem::take(&mut core.remote().inner.locked().news);
-    for News { admission, tell } in news {
-        if tell {
-            say(core, &admission);
+    for server in core.servers().all() {
+        let news = std::mem::take(&mut server.remote.inner.locked().news);
+        for News { admission, tell } in news {
+            if tell {
+                say(core, &admission);
+            }
+            (core.remote_above().hosts_admitted)(core, &admission);
         }
-        (core.remote_above().hosts_admitted)(core, &admission);
     }
 }
 
-/// The linked host named `host` let in `admission`: keeps a copy, and tells the person unless
-/// they know of it.
-pub fn heard_admitted(core: &Core, host: String, admission: Admission) -> CoreResult<()> {
-    if core.remote().core_id().as_ref() == Some(&admission.key) {
+/// The linked host `host_key` (named `host`) let in `admission`: keeps a copy on the owning
+/// server, and tells the person unless they know of it.
+pub fn heard_admitted(
+    core: &Core,
+    host_key: &str,
+    host: String,
+    admission: Admission,
+) -> CoreResult<()> {
+    let Some(server) = core.servers().for_link(host_key) else {
+        return Ok(());
+    };
+    if server.remote.core_id().as_ref() == Some(&admission.key) {
         return Ok(());
     }
     let copy = Admission {
@@ -179,7 +189,7 @@ pub fn heard_admitted(core: &Core, host: String, admission: Admission) -> CoreRe
         told_with: Vec::new(),
         ..admission
     };
-    let first = core.remote().change(|stored| {
+    let first = server.remote.change(|stored| {
         (stored.admissions).retain(|kept| kept.key != copy.key || kept.told_by != copy.told_by);
         stored.keep_admission(copy.clone());
         Ok(stored.note_told(&copy.key))

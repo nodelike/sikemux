@@ -221,7 +221,7 @@ async fn dispatch(
             return Ok(reply);
         }
         "unlink" => {
-            if core.remote().forget_link(host) {
+            if core.servers().forget_link_any(host) {
                 super::unlinked(core, host, "the person there removed the link");
             }
             return Ok(Value::Null);

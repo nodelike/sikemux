@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
+use sikemux_accounts::{CanonicalOrgId, RawOrgId};
 use sikemux_remote::server::account::api::{
     host_send_any_on_with_headers, AgentAuditHeaders, Upload,
 };
@@ -16,8 +17,8 @@ use crate::server::Core;
 
 pub(crate) struct OrgHttp {
     server: Arc<ServerContext>,
-    raw_org: String,
-    canonical_org: String,
+    raw_org: RawOrgId,
+    canonical_org: CanonicalOrgId,
     headers: Vec<(&'static str, String)>,
 }
 
@@ -34,11 +35,11 @@ impl OrgHttp {
     }
 
     pub(crate) fn raw_org(&self) -> &str {
-        &self.raw_org
+        self.raw_org.as_str()
     }
 
     pub(crate) fn canonical_org(&self) -> &str {
-        &self.canonical_org
+        self.canonical_org.as_str()
     }
 
     pub(crate) fn segment(name: &str, value: &str) -> Result<String, String> {

@@ -651,11 +651,12 @@ pub async fn stop_detached_server(core: &Core, server: &Arc<ServerContext>) {
 }
 
 pub async fn set_enabled(core: &Arc<Core>, enabled: bool) -> CoreResult<RemoteStatus> {
-    if enabled && core.remote().inner.locked().stored.owner.is_none() {
+    let server = core.servers().personal_default();
+    if enabled && server.remote.inner.locked().stored.owner.is_none() {
         return Err(SIGNED_OUT.into());
     }
-    if let Some(required) = core
-        .remote()
+    if let Some(required) = server
+        .remote
         .inner
         .locked()
         .update_required
@@ -664,22 +665,22 @@ pub async fn set_enabled(core: &Arc<Core>, enabled: bool) -> CoreResult<RemoteSt
     {
         return Err(update_first(required));
     }
-    core.remote().change(|stored| {
+    server.remote.change(|stored| {
         stored.enabled = enabled;
         Ok(())
     })?;
     if enabled {
-        if let Err(error) = listen(core).await {
-            core.remote().change(|stored| {
+        if let Err(error) = listen_on(core, &server).await {
+            server.remote.change(|stored| {
                 stored.enabled = false;
                 Ok(())
             })?;
             return Err(error);
         }
     } else {
-        stop_on(core, &core.servers().primary()).await;
+        stop_on(core, &server).await;
     }
-    Ok(announce(core))
+    Ok(announce_on(core, &server))
 }
 
 /// Switches per-host `Tailnet only` mode on or off, rebinding the primary listener immediately
@@ -688,7 +689,7 @@ pub async fn set_tailnet_only(
     core: &Arc<Core>,
     setting: TailnetOnlySetting,
 ) -> CoreResult<RemoteStatus> {
-    let server = core.servers().primary();
+    let server = core.servers().personal_default();
     let (previous, enabled, direct_only) = {
         let inner = server.remote.inner.locked();
         (
@@ -706,16 +707,16 @@ pub async fn set_tailnet_only(
         }
     }
     if previous == setting.tailnet_only {
-        return Ok(core.remote().status());
+        return Ok(server.remote.status());
     }
-    core.remote().change(|stored| {
+    server.remote.change(|stored| {
         stored.tailnet_only = setting.tailnet_only;
         Ok(())
     })?;
     if enabled {
         stop_on(core, &server).await;
         if let Err(error) = listen_on(core, &server).await {
-            let _ = core.remote().change(|stored| {
+            let _ = server.remote.change(|stored| {
                 stored.tailnet_only = previous;
                 Ok(())
             });
@@ -723,7 +724,7 @@ pub async fn set_tailnet_only(
             return Err(error);
         }
     }
-    Ok(announce(core))
+    Ok(announce_on(core, &server))
 }
 
 /// Keeps the primary listener aligned with Tailscale's live state while `Tailnet only` is on.

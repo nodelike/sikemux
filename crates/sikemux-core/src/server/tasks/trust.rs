@@ -129,15 +129,10 @@ pub(crate) fn validate_containment_request(
         return Ok(());
     }
     if let Some(agent_id) = agent_id {
-        let org_policy = crate::server::yolo_policy::resolve_for_cwd(core, cwd)
-            .or_else(|| crate::server::yolo_policy::resolve_for_agent(core, agent_id))
-            .unwrap_or_default();
-        let taint = core.space().taint().state(agent_id);
-        if taint.external_chat.is_some() {
-            return Err("External-chat tainted agents cannot request uncontained launches".into());
-        }
-        if let Some(reason) = crate::server::launching::org_blocks_uncontained(&org_policy) {
-            return Err(reason.into());
+        let policy =
+            crate::server::exec_policy::resolve_for_project_or_cwd(core, None, cwd, Some(agent_id));
+        if let Some(reason) = policy.blocks_uncontained() {
+            return Err(reason.to_owned());
         }
     }
     Ok(())
@@ -157,14 +152,13 @@ pub(super) fn containment_trust_for(
     let Some(agent_id) = run.agent_id.as_deref() else {
         return Ok(None);
     };
-    let org_policy = crate::server::yolo_policy::resolve_for_cwd(core, &task.cwd)
-        .or_else(|| crate::server::yolo_policy::resolve_for_agent(core, agent_id))
-        .unwrap_or_default();
-    let taint = core.space().taint().state(agent_id);
-    let env_override = std::env::var("SIKEMUX_SANDBOX").ok();
-    if crate::server::launching::desired_sandbox_mode(&org_policy, &taint, env_override.as_deref())
-        .is_none()
-    {
+    let policy = crate::server::exec_policy::resolve_for_project_or_cwd(
+        core,
+        None,
+        &task.cwd,
+        Some(agent_id),
+    );
+    if policy.desired_sandbox_mode().is_none() {
         return Ok(None);
     }
 
@@ -428,7 +422,7 @@ mod tests {
         std::fs::create_dir_all(&project_dir).unwrap();
 
         let core = Core::new(Default::default(), Some(&data)).unwrap();
-        core.account().stand_in(AccountInfo {
+        core.servers().primary().account.stand_in(AccountInfo {
             name: Some("Tester".into()),
             email: None,
             picture_hash: None,
@@ -459,8 +453,11 @@ mod tests {
                 ..OrgAutonomyPolicyRecord::default()
             },
         );
-        core.account().set_autonomy_policies(map);
-        core.account().set_orgs_policy_reachable(true);
+        core.servers().primary().account.set_autonomy_policies(map);
+        core.servers()
+            .primary()
+            .account
+            .set_orgs_policy_reachable(true);
 
         let project =
             crate::server::workspace::add_project(&core, AddProjectParams::at(project_dir.clone()))

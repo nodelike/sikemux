@@ -32,10 +32,14 @@ struct Host {
 
 async fn host(vector: &Vector) -> Host {
     let core = Core::new(BuildIdentity::default(), None).unwrap();
-    core.remote()
+    core.servers()
+        .primary()
+        .remote
         .stand_in(SecretKey::generate(), Some(ACCOUNT), Vec::new());
-    core.remote().listen_on_loopback();
-    core.remote()
+    core.servers().primary().remote.listen_on_loopback();
+    core.servers()
+        .primary()
+        .remote
         .trust_join_key(&vector.ticket.key_id, vector.public);
     remote::set_enabled(&core, true).await.unwrap();
     Host { core }
@@ -51,7 +55,7 @@ async fn locked_host(vector: &Vector) -> Host {
 
 impl Host {
     fn status(&self) -> RemoteStatus {
-        self.core.remote().status()
+        self.core.servers().primary().remote.status()
     }
 
     fn addr(&self) -> EndpointAddr {
@@ -140,7 +144,9 @@ async fn a_phone_with_a_ticket_joins_once_the_person_allows_it() {
         .saturating_sub(sikemux_process::clock::epoch_ms());
     assert!(waits > 580_000 && waits <= 600_000, "{waits}");
     host.core
-        .remote()
+        .servers()
+        .primary()
+        .remote
         .answer(&request.id, Some(DeviceAccess::Watch))
         .unwrap();
 
@@ -246,7 +252,7 @@ async fn a_device_let_in_by_ticket_is_told_of_before_its_answer_and_unpairing_ke
 
     join::join(&endpoint, host.addr(), &hello).await.unwrap();
     assert_eq!(said_to_join(&mut frames), ["Pixel 8"]);
-    let admitted = host.core.remote().admissions();
+    let admitted = host.core.servers().primary().remote.admissions();
     assert_eq!(admitted.len(), 1);
     assert_eq!(admitted[0].key, id);
     assert_eq!(admitted[0].how, AdmittedBy::Ticket);
@@ -254,13 +260,13 @@ async fn a_device_let_in_by_ticket_is_told_of_before_its_answer_and_unpairing_ke
 
     remote::forget_leaving(&host.core, &id).unwrap();
     assert!(host.status().devices.is_empty());
-    let left = host.core.remote().admissions();
+    let left = host.core.servers().primary().remote.admissions();
     assert_eq!(left.len(), 1);
     assert!(left[0].left_at.is_some());
 
     join::join(&endpoint, host.addr(), &hello).await.unwrap();
     assert!(said_to_join(&mut frames).is_empty(), "once for each device");
-    assert_eq!(host.core.remote().admissions().len(), 2);
+    assert_eq!(host.core.servers().primary().remote.admissions().len(), 2);
     remote::stop(&host.core).await;
 }
 
@@ -272,7 +278,7 @@ async fn devices_on_the_account_at_sign_in_are_told_of_together_and_any_other_al
     host.core.register_client(app);
     let [first, second, unseen] = [(); 3].map(|()| SecretKey::generate());
     let listed = [(&first, "Pixel 8"), (&second, "iPad")];
-    (host.core.remote())
+    (host.core.servers().primary().remote)
         .note_listed(
             listed
                 .map(|(key, name)| (key.public().to_string(), name.into()))
@@ -288,7 +294,7 @@ async fn devices_on_the_account_at_sign_in_are_told_of_together_and_any_other_al
     assert_eq!(said_to_join(&mut frames).len(), 2);
     let told_with = |key: &SecretKey| {
         let key = key.public().to_string();
-        let admissions = host.core.remote().admissions();
+        let admissions = host.core.servers().primary().remote.admissions();
         let admission = admissions.iter().find(|one| one.key == key).unwrap();
         admission.told_with.clone()
     };
@@ -314,7 +320,11 @@ async fn a_linked_host_tells_of_a_device_let_in_elsewhere_and_its_remove_reaches
     let (desk, headless) = (host(&vector).await, host(&vector).await);
     let hosts = vec![desk.status().core_id, headless.status().core_id];
     let (accounts, _) = super::approval::accounts_server(hosts).await;
-    desk.core.remote().set_accounts_api(&accounts);
+    desk.core
+        .servers()
+        .primary()
+        .remote
+        .set_accounts_api(&accounts);
     let linking = vector.signed(|ticket| {
         ticket.account = ACCOUNT.into();
         ticket.host = headless.status().core_id;
@@ -337,7 +347,16 @@ async fn a_linked_host_tells_of_a_device_let_in_elsewhere_and_its_remove_reaches
         .await
         .unwrap();
 
-    let copy = || (desk.core.remote().admissions().into_iter()).find(|one| one.key == id);
+    let copy = || {
+        (desk
+            .core
+            .servers()
+            .primary()
+            .remote
+            .admissions()
+            .into_iter())
+        .find(|one| one.key == id)
+    };
     until("the copy", || copy().is_some()).await;
     let told = copy().unwrap();
     assert_eq!(told.told_by.as_deref(), Some("Headless"));
@@ -358,7 +377,7 @@ async fn a_linked_host_tells_of_a_device_let_in_elsewhere_and_its_remove_reaches
         (headless.status().devices.iter()).all(|device| device.id != id)
     })
     .await;
-    let records = headless.core.remote().admissions();
+    let records = headless.core.servers().primary().remote.admissions();
     let record = records.iter().find(|one| one.key == id).unwrap();
     assert!(record.left_at.is_some());
     assert!(copy().unwrap().left_at.is_some());
@@ -386,7 +405,9 @@ async fn allowing_a_phone_at_sign_in_answers_it_if_it_is_already_waiting() {
     });
     host.until_asked().await;
     host.core
-        .remote()
+        .servers()
+        .primary()
+        .remote
         .allow(vec![allowed(&key, DeviceAccess::Watch)])
         .unwrap();
 
@@ -408,8 +429,8 @@ fn only_device_keys_can_be_allowed() {
     let core = Core::new(BuildIdentity::default(), None).unwrap();
     let mut device = allowed(&SecretKey::generate(), DeviceAccess::Full);
     device.id = "not-a-key".into();
-    assert!(core.remote().allow(vec![device]).is_err());
-    assert!(core.remote().status().devices.is_empty());
+    assert!(core.servers().primary().remote.allow(vec![device]).is_err());
+    assert!(core.servers().primary().remote.status().devices.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -424,7 +445,12 @@ async fn a_phone_the_person_denies_is_not_paired() {
         async move { join::join(&endpoint, addr, &hello).await }
     });
     let request = host.until_asked().await;
-    host.core.remote().answer(&request.id, None).unwrap();
+    host.core
+        .servers()
+        .primary()
+        .remote
+        .answer(&request.id, None)
+        .unwrap();
     assert_eq!(joining.await.unwrap().unwrap(), JoinReply::Denied);
     assert!(host.status().devices.is_empty());
     remote::stop(&host.core).await;
@@ -468,7 +494,14 @@ async fn a_bad_ticket_is_refused_without_asking_anyone() {
 async fn tailnet_only_host_refuses_valid_join_ticket_from_non_tailnet_peer() {
     let vector = vector();
     let host = host(&vector).await;
-    host.core.remote().inner.locked().stored.tailnet_only = true;
+    host.core
+        .servers()
+        .primary()
+        .remote
+        .inner
+        .locked()
+        .stored
+        .tailnet_only = true;
 
     let key = SecretKey::generate();
     let endpoint = phone(&key).await;

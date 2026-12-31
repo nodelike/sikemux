@@ -116,7 +116,7 @@ mod tests {
         std::fs::create_dir_all(&child).unwrap();
 
         let core = Core::new(Default::default(), Some(&data)).unwrap();
-        core.account().stand_in(AccountInfo {
+        core.servers().primary().account.stand_in(AccountInfo {
             name: Some("Me".into()),
             email: None,
             picture_hash: None,
@@ -165,7 +165,7 @@ mod tests {
             .await
             .unwrap();
 
-        let key = shares::org_project_key("org-acme", "op-web");
+        let key = shares::org_project_key_str("org-acme", "op-web");
         core.workspaces()
             .mutate_projects(|projects, _, _| {
                 if let Some(p) = projects.iter_mut().find(|p| p.id == child_proj.id) {

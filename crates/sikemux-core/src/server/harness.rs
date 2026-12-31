@@ -1647,7 +1647,10 @@ fn record_visual_verification_receipt(
     if duplicate {
         return;
     }
-    let host_key = core.remote().host_key().map(|key| key.public().to_string());
+    let host_key = core
+        .servers()
+        .any_host_key()
+        .map(|key| key.public().to_string());
     let mut new = board::verifier::NewReceipt::org(
         sikemux_view::proof::ProofKind::VisualCheck,
         sikemux_view::proof::RiskTier::Low,

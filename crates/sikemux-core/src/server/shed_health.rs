@@ -26,11 +26,15 @@ pub fn begin_shed_drain(core: &Core) -> ShedDrainSummary {
         .runs
         .interrupt_active_for_drain("shed_drain", now);
 
-    let released_leases = core
-        .remote()
-        .core_id()
+    let mut seen_hosts = std::collections::HashSet::new();
+    let released_leases: usize = core
+        .servers()
+        .all()
+        .into_iter()
+        .filter_map(|server| server.remote.core_id())
+        .filter(|host_id| seen_hosts.insert(host_id.clone()))
         .map(|host_id| core.leases().release_all_for_host(&host_id, now))
-        .unwrap_or(0);
+        .sum();
 
     core.flush_parts();
     core.host_mode().set_drain_state(ShedDrainState::Standby);
@@ -99,11 +103,15 @@ pub(crate) fn response_for(core: &Core, path: &str) -> (&'static str, String) {
         .host_mode()
         .drain_state()
         .unwrap_or(ShedDrainState::Active);
-    let active_leases = core
-        .remote()
-        .core_id()
+    let mut seen_hosts = std::collections::HashSet::new();
+    let active_leases: u32 = core
+        .servers()
+        .all()
+        .into_iter()
+        .filter_map(|server| server.remote.core_id())
+        .filter(|host_id| seen_hosts.insert(host_id.clone()))
         .map(|host_id| core.leases().active_count_for_host(&host_id, now))
-        .unwrap_or(0);
+        .sum();
     response_for_state(mode, meta, drain_state, active_leases, path)
 }
 

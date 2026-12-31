@@ -224,7 +224,7 @@ pub(super) fn project_lease_epoch_for_firing(
     let Some(identity) = identity else {
         return Some(0);
     };
-    let host_id = core.remote().core_id().unwrap_or_default();
+    let host_id = core.servers().any_core_id().unwrap_or_default();
     match core
         .leases()
         .can_fire_or_unmanaged(&identity, &host_id, now)
@@ -260,7 +260,7 @@ pub(super) async fn on_board(
         }
         None => trigger.prompt.clone(),
     };
-    let here = core.remote().core_id().unwrap_or_default();
+    let here = core.servers().any_core_id().unwrap_or_default();
     let fired = (trigger.id, here.as_str());
     let title = derive_board_trigger_title(trigger, request, subject.as_ref());
     match super::super::board::add_for_trigger(&core, project, fired, &title, &details, subject) {

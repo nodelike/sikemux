@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sikemux_accounts::auth_config::AuthConfig;
-use sikemux_accounts::{OrgRef, ServerId};
+use sikemux_accounts::{CanonicalOrgId, OrgRef, RawOrgId, ServerId};
 use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use sikemux_view::device::{
@@ -436,24 +436,37 @@ impl ServerContext {
         }
     }
 
+    /// Scopes a validated server-local [`RawOrgId`] into this server's [`CanonicalOrgId`].
+    pub fn canonical_org(&self, raw_org_id: &RawOrgId) -> CanonicalOrgId {
+        raw_org_id.scope_to(&self.server_id)
+    }
+
+    /// Extracts the server-local [`RawOrgId`] iff `org` belongs to this server.
+    pub fn extract_raw_org(&self, org: &CanonicalOrgId) -> Option<RawOrgId> {
+        (org.server_id() == self.server_id).then(|| org.raw_org_id())
+    }
+
     /// Scopes a server-local raw org ID into its canonical cross-server identifier:
     /// bare `<org_id>` for Cloud, `<server_id>/<org_id>` for self-hosted servers.
     pub fn canonical_org_id(&self, raw_org_id: &str) -> String {
         if raw_org_id.contains('/') {
             // Already scoped; preserve if it belongs to this server.
-            if let Some(parsed) = OrgRef::parse(raw_org_id) {
-                if parsed.server_id == self.server_id {
-                    return parsed.to_canonical();
+            if let Some(parsed) = CanonicalOrgId::parse(raw_org_id) {
+                if parsed.server_id() == self.server_id {
+                    return parsed.into_inner();
                 }
             }
+        }
+        if let Some(raw) = RawOrgId::parse(raw_org_id) {
+            return self.canonical_org(&raw).into_inner();
         }
         OrgRef::new(self.server_id.clone(), raw_org_id).to_canonical()
     }
 
     /// Extracts the raw server-local org ID if `org_id` belongs to this server.
     pub fn raw_org_id(&self, org_id: &str) -> Option<String> {
-        let parsed = OrgRef::parse(org_id)?;
-        (parsed.server_id == self.server_id).then_some(parsed.org_id)
+        let parsed = CanonicalOrgId::parse(org_id)?;
+        self.extract_raw_org(&parsed).map(RawOrgId::into_inner)
     }
 
     pub fn reach(&self) -> (ServerReach, Option<String>) {

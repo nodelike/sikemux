@@ -1571,7 +1571,7 @@ async fn secondary_attached_repo_worktree_commits_with_marker_syncs_and_pushes()
     let core = Core::new(Default::default(), Some(&data_dir)).unwrap();
     let host_secret = iroh::SecretKey::generate();
     let host_public = host_secret.public();
-    core.remote().inner.lock().unwrap().secret = Some(host_secret);
+    core.servers().primary().remote.inner.lock().unwrap().secret = Some(host_secret);
     let project =
         crate::server::workspace::add_project(&core, AddProjectParams::at(primary.clone()))
             .await
@@ -2144,9 +2144,18 @@ async fn closed_and_disconnected_remote_worker_lineage_enables_lead_and_same_lea
 
     // --- 1. Lead host setup ---
     let lead_core = Core::new(Default::default(), Some(&lead_data)).unwrap();
-    lead_core.remote().inner.lock().unwrap().secret = Some(lead_key.clone());
     lead_core
-        .remote()
+        .servers()
+        .primary()
+        .remote
+        .inner
+        .lock()
+        .unwrap()
+        .secret = Some(lead_key.clone());
+    lead_core
+        .servers()
+        .primary()
+        .remote
         .inner
         .lock()
         .unwrap()
@@ -2414,7 +2423,14 @@ async fn closed_and_disconnected_remote_worker_lineage_enables_lead_and_same_lea
     );
 
     let throne_core = Core::new(Default::default(), Some(&throne_data)).unwrap();
-    throne_core.remote().inner.lock().unwrap().secret = Some(throne_key.clone());
+    throne_core
+        .servers()
+        .primary()
+        .remote
+        .inner
+        .lock()
+        .unwrap()
+        .secret = Some(throne_key.clone());
     // Note: throne intentionally does NOT have temple's link key (hub-and-spoke topology) to prove
     // propagated lineage works even without a direct temple<->throne link; AND we test linked-host
     // signature verification separately below.
@@ -2552,7 +2568,9 @@ async fn closed_and_disconnected_remote_worker_lineage_enables_lead_and_same_lea
 
     // 3b. Different-lead worker MUST be blocked (and when signed by linked host, shows agent name, not `(no agent)`).
     throne_core
-        .remote()
+        .servers()
+        .primary()
+        .remote
         .inner
         .lock()
         .unwrap()
@@ -2722,7 +2740,7 @@ async fn multi_repo_chief_git_commit_offered_and_repo_targeted_paths() {
 
     let core = Core::new(Default::default(), Some(&data_dir)).unwrap();
     let host_key = iroh::SecretKey::generate();
-    core.remote().inner.lock().unwrap().secret = Some(host_key);
+    core.servers().primary().remote.inner.lock().unwrap().secret = Some(host_key);
 
     // 1. 0-repo non-git workspace must NOT be offered git tools (Rule #134).
     let non_git_project =

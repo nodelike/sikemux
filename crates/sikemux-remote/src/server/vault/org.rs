@@ -402,7 +402,9 @@ fn raw_org_id(server: &ServerContext, org_id: &str) -> String {
 }
 
 fn resolve_org(core: &Core, org_id: &str) -> Option<(Arc<ServerContext>, String)> {
-    core.servers().for_org_str(org_id)
+    core.servers()
+        .for_org_str(org_id)
+        .map(|(server, raw)| (server, raw.into_inner()))
 }
 
 fn app_host(server: &ServerContext) -> String {
@@ -834,9 +836,8 @@ fn model_keys(held: &Held) -> impl Iterator<Item = (&String, ModelKey)> {
 
 #[cfg(any(test, feature = "testing"))]
 pub(super) async fn sync_org(core: &Core, org: &AccountOrg, me: &Me) -> CoreResult<()> {
-    let server = resolve_org(core, &org.id)
-        .map(|(server, _)| server)
-        .unwrap_or_else(|| core.servers().primary());
+    let (server, _) = resolve_org(core, &org.id)
+        .ok_or_else(|| CoreError::from("no connected server owns that organization"))?;
     sync_org_on(core, &server, org, me).await
 }
 
@@ -1235,8 +1236,9 @@ fn held_on(core: &Core, server_id: &ServerId, raw_org: &str) -> Held {
 
 #[cfg(any(test, feature = "testing"))]
 pub(super) fn keep_from_before(core: &Core, org: &str, key: Key, generation: i64) {
-    let (server, raw) =
-        resolve_org(core, org).unwrap_or_else(|| (core.servers().primary(), org.to_owned()));
+    let Some((server, raw)) = resolve_org(core, org) else {
+        return;
+    };
     let held = Held {
         generation,
         key: Some(key),
@@ -1785,9 +1787,8 @@ pub(super) async fn let_in_to(
     me: &Me,
     code: &str,
 ) -> CoreResult<OrgLetInAnswer> {
-    let server = resolve_org(core, &org.id)
-        .map(|(server, _)| server)
-        .unwrap_or_else(|| core.servers().primary());
+    let (server, _) = resolve_org(core, &org.id)
+        .ok_or_else(|| CoreError::from("no connected server owns that organization"))?;
     let_in_to_on(core, &server, org, me, code).await
 }
 
@@ -2029,8 +2030,8 @@ async fn writable_on(
 /// The org's vault while it is open here and may be written to.
 #[cfg(any(test, feature = "testing"))]
 pub(super) fn open_to_writes(core: &Core, org: &AccountOrg) -> CoreResult<Held> {
-    let (server, raw) =
-        resolve_org(core, &org.id).unwrap_or_else(|| (core.servers().primary(), org.id.clone()));
+    let (server, raw) = resolve_org(core, &org.id)
+        .ok_or_else(|| CoreError::from("no connected server owns that organization"))?;
     open_to_writes_on(core, &server.server_id, org, &raw)
 }
 
@@ -2064,8 +2065,8 @@ fn open_to_writes_on(
 /// Makes the org's vault, its first key sealed for this host alone.
 #[cfg(any(test, feature = "testing"))]
 pub(super) async fn make_vault(core: &Core, org: &str, me: &Me) -> CoreResult<()> {
-    let (server, raw) =
-        resolve_org(core, org).unwrap_or_else(|| (core.servers().primary(), org.to_owned()));
+    let (server, raw) = resolve_org(core, org)
+        .ok_or_else(|| CoreError::from("no connected server owns that organization"))?;
     make_vault_on(core, &server, &raw, me).await
 }
 

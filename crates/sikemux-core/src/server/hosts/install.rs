@@ -74,7 +74,7 @@ pub(crate) fn check_ssh_host(core: &Arc<Core>, params: AliasParams) -> CoreResul
 pub(crate) async fn install_host(core: &Arc<Core>, params: InstallParams) -> CoreResult<Value> {
     let alias = spare::checked_address(&params.alias)?.to_owned();
     let signs_in = matches!(params.work, SetUpWork::Install | SetUpWork::SignIn);
-    if signs_in && core.remote().owner().is_none() {
+    if signs_in && core.servers().personal_default().remote.owner().is_none() {
         return Err(format!(
             "this host is not signed in to your Sikemux account, so it cannot add {alias} to it"
         )
@@ -359,7 +359,10 @@ async fn sign_in(core: &Arc<Core>, alias: &str) -> Done {
                     ..
                 }) => {
                     outcome = Some(match account {
-                        Some(account) if Some(&account) != core.remote().owner().as_ref() => {
+                        Some(account)
+                            if Some(&account)
+                                != core.servers().personal_default().remote.owner().as_ref() =>
+                        {
                             Err(format!("{alias} is signed in to another Sikemux account"))
                         }
                         _ => Ok(()),

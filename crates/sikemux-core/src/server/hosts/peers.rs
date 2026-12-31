@@ -281,7 +281,7 @@ fn unknown_on(core: &Core, caller: &str, caller_project: &str, wanted: &str) -> 
         Some(Err(_)) => return Vec::new(),
         None => None,
     };
-    (core.remote().links().into_iter())
+    (core.servers().all_links().into_iter())
         .map(|link| link.id)
         .filter(|host| on.as_ref().is_none_or(|on| on == host))
         .filter(|host| core.hosts().reachable(host))

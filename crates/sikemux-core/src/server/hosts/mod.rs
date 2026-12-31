@@ -933,13 +933,13 @@ fn linked_hosts_for_device(
     }
 }
 
-async fn dial(
+async fn dial_on(
     core: &Core,
+    server: &crate::server::registry::ServerContext,
     id: &str,
     addresses: &[String],
 ) -> Result<(Connection, String), DialError> {
     let failed = |failure, message: String| DialError { failure, message };
-    let server = server_for_link(core, id).unwrap_or_else(|| core.servers().primary());
     let server_id = server.server_id.to_string();
     let endpoint = server.remote.endpoint().ok_or_else(|| {
         failed(
@@ -965,10 +965,20 @@ async fn dial(
     }
 }
 
+async fn dial(
+    core: &Core,
+    id: &str,
+    addresses: &[String],
+) -> Result<(Connection, String), DialError> {
+    let server = server_for_link(core, id).ok_or_else(|| DialError {
+        failure: DialFailure::Other,
+        message: "host is not linked on any connected server".into(),
+    })?;
+    dial_on(core, &server, id, addresses).await
+}
+
 fn find_link_any_server(core: &Core, host: &str) -> Option<StoredLink> {
-    server_for_link(core, host)
-        .and_then(|server| server.remote.link(host))
-        .or_else(|| core.remote().link(host))
+    core.servers().find_link(host)
 }
 
 async fn dial_fresh(core: &Arc<Core>, host: &str) -> Result<Connection, Failed> {
@@ -1427,7 +1437,7 @@ fn replaces(core: &Core, host: &str, old: &Connection, new: &Connection) -> bool
     }
     let own = server_for_link(core, host)
         .and_then(|server| server.remote.core_id())
-        .or_else(|| core.remote().core_id())
+        .or_else(|| core.servers().any_core_id())
         .unwrap_or_default();
     let dialer = |connection: &Connection| match connection.side() {
         iroh::endpoint::Side::Client => own.as_str(),
@@ -1993,8 +2003,16 @@ mod tests {
         )
         .expect("core");
         let peer_id = iroh::SecretKey::generate().public().to_string();
-        core.remote().inner.locked().stored.enabled = true;
-        core.remote()
+        core.servers()
+            .primary()
+            .remote
+            .inner
+            .locked()
+            .stored
+            .enabled = true;
+        core.servers()
+            .primary()
+            .remote
             .add_link(
                 StoredLink {
                     id: peer_id.clone(),
@@ -2040,7 +2058,13 @@ mod tests {
             &["192.168.1.50:41234".into(), "[fe80::1]:41235".into()],
             None,
         );
-        let saved = core.remote().link(&peer_id).expect("link").addresses;
+        let saved = core
+            .servers()
+            .primary()
+            .remote
+            .link(&peer_id)
+            .expect("link")
+            .addresses;
         assert_eq!(saved[0], "100.64.9.2:41234");
         assert_eq!(saved[1], "[fd7a:115c:a1e0::9]:41235");
         assert!(saved.contains(&"192.168.1.50:41234".to_owned()));

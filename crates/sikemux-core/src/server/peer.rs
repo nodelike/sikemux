@@ -311,9 +311,9 @@ pub(crate) fn purge_org_project(
     project_folder: &str,
 ) {
     let canonical = shares::canonical_org_id(core, org_id);
-    let mut keys = vec![shares::org_project_key(&canonical, org_project_id)];
+    let mut keys = vec![shares::org_project_key_str(&canonical, org_project_id)];
     if canonical != org_id {
-        keys.push(shares::org_project_key(org_id, org_project_id));
+        keys.push(shares::org_project_key_str(org_id, org_project_id));
     }
 
     let mut aborted = false;

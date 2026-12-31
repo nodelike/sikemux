@@ -1800,7 +1800,7 @@ pub(crate) fn resolve_bound_folder(
             if let Some(folder) = core.peer().a2a.bound_project_uid(scope_id, uid) {
                 return authorize_bound_folder(core, &ticket.to_org, &folder, true);
             }
-            if uid == &shares::org_space_key(&ticket.to_org) {
+            if uid == &shares::org_space_key_str(&ticket.to_org) {
                 if !shares::hidden(core, &ticket.to_org) {
                     if let Some(folder) =
                         crate::server::peer_work::org_space_home_folder(core, &ticket.to_org)
@@ -3222,7 +3222,7 @@ mod tests {
 
         let core = Core::new(Default::default(), Some(&data_dir)).unwrap();
         let org_id = "org-nodelike".to_owned();
-        core.account().stand_in(AccountInfo {
+        core.servers().primary().account.stand_in(AccountInfo {
             name: Some("Kishore".into()),
             email: None,
             picture_hash: None,
@@ -5082,7 +5082,10 @@ mod tests {
                 ..OrgAutonomyPolicyRecord::default()
             },
         );
-        core.account().set_autonomy_policies(policies);
+        core.servers()
+            .primary()
+            .account
+            .set_autonomy_policies(policies);
         let policy_err = thread_reply(
             &core,
             A2AThreadReplyParams {
@@ -5096,7 +5099,10 @@ mod tests {
             policy_err.contains("Your org has turned off"),
             "unexpected org policy error: {policy_err}"
         );
-        core.account().set_autonomy_policies(HashMap::new());
+        core.servers()
+            .primary()
+            .account
+            .set_autonomy_policies(HashMap::new());
 
         swarm_safety::set_a2a_spend_caps_for_test(&core, Some(0.10), Some(5.00));
         swarm_safety::bind_a2a_thread(&core, "a2a-cap-reply", thread_id);
@@ -6524,7 +6530,9 @@ mod tests {
         assert!(refresh_orgs_single_flight_on(&core, &ee, None).await);
         assert_eq!(orgs_fetches.load(Ordering::SeqCst), 1);
 
-        let (pol1, reachable1, ver1) = autonomy_policy_verified(&core, &qualified_org_id);
+        let qualified_org_typed =
+            sikemux_accounts::CanonicalOrgId::parse(&qualified_org_id).expect("canonical org");
+        let (pol1, reachable1, ver1) = autonomy_policy_verified(&core, &qualified_org_typed);
         assert!(reachable1);
         assert_eq!(pol1.as_ref().and_then(|p| p.policy_version), Some(1));
         assert!(
@@ -6543,10 +6551,10 @@ mod tests {
         );
 
         // On-demand recovery fetches policyVersion 2 (valid now, inside proactive renewal window).
-        assert!(refresh_org_policy_if_expired(&core, &qualified_org_id).await);
+        assert!(refresh_org_policy_if_expired(&core, &qualified_org_typed).await);
         assert_eq!(orgs_fetches.load(Ordering::SeqCst), 2);
 
-        let (pol2, reachable2, ver2) = autonomy_policy_verified(&core, &qualified_org_id);
+        let (pol2, reachable2, ver2) = autonomy_policy_verified(&core, &qualified_org_typed);
         assert!(reachable2);
         assert_eq!(pol2.as_ref().and_then(|p| p.policy_version), Some(2));
         assert_eq!(
@@ -6565,7 +6573,7 @@ mod tests {
         sikemux_remote::server::account::start_policy_renewal(Arc::downgrade(&core));
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
-                let (pol, reachable, ver) = autonomy_policy_verified(&core, &qualified_org_id);
+                let (pol, reachable, ver) = autonomy_policy_verified(&core, &qualified_org_typed);
                 assert!(reachable);
                 assert_eq!(
                     ver,

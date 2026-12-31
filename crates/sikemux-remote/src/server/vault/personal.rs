@@ -14,7 +14,7 @@ use crate::accounts::vault::{
     VaultPersonalEntryPut, VaultPersonalReseal,
 };
 
-use super::super::account::api::{as_host, host_send_any, Upload};
+use super::super::account::api::{as_host_on, host_send_any_on, Upload};
 use super::super::remote_state::RemoteParts;
 use super::super::workspace_state::WorkspaceParts;
 use super::super::{Core, CoreError, CoreResult};
@@ -137,7 +137,8 @@ pub fn mode(core: &Core) -> VaultHostMode {
 
 /// The items and documents of the person's own vault, as the server lists them.
 pub async fn read(core: &Core) -> CoreResult<VaultPersonal> {
-    as_host(core, Method::GET, "/v1/vault/personal", None).await
+    let server = core.servers().primary_for_cloud_only("personal_vault");
+    as_host_on(core, &server, Method::GET, "/v1/vault/personal", None).await
 }
 
 async fn written<T: serde::de::DeserializeOwned>(
@@ -204,7 +205,8 @@ pub async fn put_item(
         content_type: "application/json".into(),
         headers: Vec::new(),
     };
-    let response = host_send_any(core, Method::PUT, &path, Some(body)).await?;
+    let server = core.servers().primary_for_cloud_only("personal_vault");
+    let response = host_send_any_on(&server, Method::PUT, &path, Some(body)).await?;
     some(written(response, &path).await?, &path)
 }
 
@@ -213,7 +215,8 @@ pub async fn delete_item(core: &Core, id: &str, revision: i64) -> CoreResult<Wri
         "/v1/vault/personal/entries/{}?revision={revision}",
         checked(id)?
     );
-    let response = host_send_any(core, Method::DELETE, &path, None).await?;
+    let server = core.servers().primary_for_cloud_only("personal_vault");
+    let response = host_send_any_on(&server, Method::DELETE, &path, None).await?;
     Ok(none(written::<serde_json::Value>(response, &path).await?))
 }
 
@@ -233,13 +236,15 @@ pub async fn put_doc(
         content_type: "application/octet-stream".into(),
         headers: Vec::new(),
     };
-    let response = host_send_any(core, Method::PUT, &path, Some(body)).await?;
+    let server = core.servers().primary_for_cloud_only("personal_vault");
+    let response = host_send_any_on(&server, Method::PUT, &path, Some(body)).await?;
     some(written(response, &path).await?, &path)
 }
 
 pub async fn get_doc(core: &Core, id: &str) -> CoreResult<Vec<u8>> {
     let path = format!("/v1/vault/personal/docs/{}", checked(id)?);
-    let response = host_send_any(core, Method::GET, &path, None).await?;
+    let server = core.servers().primary_for_cloud_only("personal_vault");
+    let response = host_send_any_on(&server, Method::GET, &path, None).await?;
     if !response.status().is_success() {
         return Err(format!(
             "the accounts server answered {} to {path}",
@@ -268,7 +273,8 @@ pub async fn set_mode(core: &Core, host: &str, mode: VaultHostMode) -> CoreResul
         content_type: "application/json".into(),
         headers: Vec::new(),
     };
-    let response = host_send_any(core, Method::PUT, &path, Some(body)).await?;
+    let server = core.servers().primary_for_cloud_only("personal_vault");
+    let response = host_send_any_on(&server, Method::PUT, &path, Some(body)).await?;
     if !response.status().is_success() {
         let status = response.status();
         let said = response.text().await.unwrap_or_default();

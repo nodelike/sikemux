@@ -328,7 +328,7 @@ fn org_variants_for(core: &Core, org_id: &str) -> Vec<String> {
     let canonical = crate::server::shares::canonical_org_id(core, org_id);
     push(canonical);
     if let Some((_, raw)) = core.servers().for_org_str(org_id) {
-        push(raw);
+        push(raw.into_inner());
     }
     variants
 }

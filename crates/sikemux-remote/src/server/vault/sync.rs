@@ -23,7 +23,7 @@ use crate::accounts::vault::{
     VaultKeysAdd, VaultRotate, VaultState, VaultUse, VaultUsesAdd, VaultVouches, WrappedKey,
 };
 
-use super::super::account::api::{as_host, host_request};
+use super::super::account::api::{as_host_on, host_request_on};
 use super::super::{connection::blocking, Core, CoreError, CoreResult};
 use super::floor::{self, Floor};
 use super::hosts;
@@ -115,10 +115,11 @@ fn new_id() -> CoreResult<String> {
 }
 
 async fn round(core: &Arc<Core>) -> CoreResult<()> {
+    let server = core.servers().primary_for_cloud_only("account_vault");
     let (Some(account), Some(host), true) = (
-        core.remote().owner(),
-        core.remote().host_key(),
-        core.remote().signed_in_api().is_some(),
+        server.remote.owner(),
+        server.remote.host_key(),
+        server.remote.signed_in_api().is_some(),
     ) else {
         let mut state = core.vault().state.locked();
         if state.account.is_some() || state.status != Status::Off {
@@ -200,13 +201,15 @@ pub(super) async fn open(
     host: &iroh::SecretKey,
     secret: &Key,
 ) -> CoreResult<Option<(Key, Remote)>> {
+    let server = core.servers().primary_for_cloud_only("account_vault");
     let pq = super::ensure_host_pq_key(core, host).await;
-    let read: VaultState = as_host(core, Method::GET, "/v1/vault", None).await?;
+    let read: VaultState = as_host_on(core, &server, Method::GET, "/v1/vault", None).await?;
     let vault = match read.vault {
         Some(vault) => vault,
         None => {
             create(core, account, me, host, secret, pq.as_ref()).await?;
-            let read: VaultState = as_host(core, Method::GET, "/v1/vault", None).await?;
+            let read: VaultState =
+                as_host_on(core, &server, Method::GET, "/v1/vault", None).await?;
             read.vault
                 .ok_or_else(|| CoreError::from("the account has no vault after making one"))?
         }
@@ -228,7 +231,8 @@ pub(super) async fn open(
         floor.generation = vault.generation;
         save_floor(core, account, &vault.recovery_key, floor.clone()).await?;
     }
-    let listed: DeviceList = as_host(core, Method::GET, "/v1/devices?role=host", None).await?;
+    let listed: DeviceList =
+        as_host_on(core, &server, Method::GET, "/v1/devices?role=host", None).await?;
     let held = held_key(core, account, &vault.recovery_key, vault.generation).await;
     let me_trust = Me::with_pq(host, pq.clone());
     let pins = trusted(core, account, &me_trust, &vault).await?;
@@ -433,8 +437,8 @@ pub(super) async fn trusted(
         }
     };
     let pins = {
-        let remote = core.remote();
-        let approved = |host: &str| remote.person_approved_host(host);
+        let server = core.servers().primary_for_cloud_only("account_vault");
+        let approved = |host: &str| server.remote.person_approved_host(host);
         let learned = hosts::Learned {
             account,
             me,
@@ -511,7 +515,10 @@ async fn let_in_pasted(
     let put = json!(VaultVouches {
         vouches: vec![vouch],
     });
-    if let Err(error) = host_request(core, Method::PUT, "/v1/vault/vouches", Some(put)).await {
+    let server = core.servers().primary_for_cloud_only("account_vault");
+    if let Err(error) =
+        host_request_on(core, &server, Method::PUT, "/v1/vault/vouches", Some(put)).await
+    {
         *pins = before;
         keep_pins(core, account, pins).await?;
         core.vault().state.locked().pins = Some(pins.clone());
@@ -529,11 +536,14 @@ async fn let_in_pasted(
 /// other hosts come to trust them too.
 async fn add_vouches(core: &Core, account: &str, me: &Me, vault: &Remote, pins: &Pins) {
     let missing = hosts::unvouched(pins, account, me, vault, epoch_ms().cast_signed());
+    let server = core.servers().primary_for_cloud_only("account_vault");
     for vouches in missing.chunks(16) {
         let put = json!(VaultVouches {
             vouches: vouches.to_vec(),
         });
-        if let Err(error) = host_request(core, Method::PUT, "/v1/vault/vouches", Some(put)).await {
+        if let Err(error) =
+            host_request_on(core, &server, Method::PUT, "/v1/vault/vouches", Some(put)).await
+        {
             eprintln!("sikemux core: what this host says of the account's other hosts was not kept: {error}");
         }
     }
@@ -660,7 +670,15 @@ async fn create(
     let text = seal::recovery_text(&recovery);
     let keeping = (account.to_owned(), text.clone());
     blocking(move || local::keep_recovery(&keeping.0, &keeping.1).map_err(CoreError::from)).await?;
-    host_request(core, Method::POST, "/v1/vault", Some(json!(create))).await?;
+    let server = core.servers().primary_for_cloud_only("account_vault");
+    host_request_on(
+        core,
+        &server,
+        Method::POST,
+        "/v1/vault",
+        Some(json!(create)),
+    )
+    .await?;
     core.vault().state.locked().recovery_text = Some(text);
     super::inbox_changed(core);
     Ok(())
@@ -731,7 +749,15 @@ pub(super) async fn add_keys(
         generation: vault.generation,
         keys,
     };
-    host_request(core, Method::PUT, "/v1/vault/keys", Some(json!(add))).await?;
+    let server = core.servers().primary_for_cloud_only("account_vault");
+    host_request_on(
+        core,
+        &server,
+        Method::PUT,
+        "/v1/vault/keys",
+        Some(json!(add)),
+    )
+    .await?;
     super::inbox_changed(core);
     Ok(())
 }
@@ -815,7 +841,15 @@ pub(super) async fn rotate(
         entries,
         personal: (!personal.is_empty()).then_some(personal),
     };
-    host_request(core, Method::POST, "/v1/vault/rotate", Some(json!(rotate))).await?;
+    let server = core.servers().primary_for_cloud_only("account_vault");
+    host_request_on(
+        core,
+        &server,
+        Method::POST,
+        "/v1/vault/rotate",
+        Some(json!(rotate)),
+    )
+    .await?;
     if vault.mode == Some(VaultHostMode::Full) {
         keep_key(core, account, &vault.recovery_key, generation, &next).await;
     }
@@ -1376,8 +1410,11 @@ async fn reconcile(
             revision: write.revision,
         };
         let path = format!("/v1/vault/entries/{}", write.id);
+        let server = core.servers().primary_for_cloud_only("account_vault");
         let written: CoreResult<VaultEntry> =
-            match as_host::<VaultEntry>(core, Method::PUT, &path, Some(json!(put))).await {
+            match as_host_on::<VaultEntry>(core, &server, Method::PUT, &path, Some(json!(put)))
+                .await
+            {
                 Ok(written) if written.revision == write.revision + 1 => Ok(written),
                 Ok(written) => Err(format!(
                     "the accounts server put vault entry {} at revision {}, not {}",
@@ -1422,9 +1459,10 @@ async fn reconcile(
         blocking(move || local::save(data_dir.as_deref(), &saving).map_err(CoreError::from))
             .await?;
     }
+    let server = core.servers().primary_for_cloud_only("account_vault");
     for (id, revision) in plan.deletes {
         let path = format!("/v1/vault/entries/{id}?revision={revision}");
-        if let Err(error) = host_request(core, Method::DELETE, &path, None).await {
+        if let Err(error) = host_request_on(core, &server, Method::DELETE, &path, None).await {
             core.vault().state.locked().dirty = true;
             let data_dir = core.data_dir().clone();
             let saving = plan.local;
@@ -1475,7 +1513,8 @@ async fn keep_to_rules(core: &Core) {
     let Ok(Some(local)) = blocking(move || Ok(local::read(data_dir.as_deref()))).await else {
         return;
     };
-    if core.remote().owner().as_deref() != Some(local.account.as_str()) {
+    let server = core.servers().primary_for_cloud_only("account_vault");
+    if server.remote.owner().as_deref() != Some(local.account.as_str()) {
         return;
     }
     let mut state = core.vault().state.locked();
@@ -1592,13 +1631,20 @@ async fn send_uses(core: &Arc<Core>) {
         }
         return;
     }
+    let server = core.servers().primary_for_cloud_only("account_vault");
     let mut sent = true;
     for chunk in uses.chunks(200) {
         let add = VaultUsesAdd {
             uses: chunk.to_vec(),
         };
-        if let Err(error) =
-            host_request(core, Method::POST, "/v1/vault/uses", Some(json!(add))).await
+        if let Err(error) = host_request_on(
+            core,
+            &server,
+            Method::POST,
+            "/v1/vault/uses",
+            Some(json!(add)),
+        )
+        .await
         {
             eprintln!("sikemux core: the account vault's uses were not sent: {error}");
             sent = false;
@@ -1693,14 +1739,17 @@ pub async fn recover(core: &Arc<Core>, typed: &str) -> CoreResult<()> {
         &seal::wrap_context(&account, generation, RECOVERY_HOLDER),
     )
     .ok_or_else(|| CoreError::from("that recovery key does not open this account's vault"))?;
-    let host = core
-        .remote()
+    let server = core.servers().primary_for_cloud_only("account_vault");
+    let host = server
+        .remote
         .host_key()
         .ok_or_else(|| CoreError::from("this host has no key"))?;
     let host_secret = seal::host_secret(&host);
     let pq = super::ensure_host_pq_key(core, &host).await;
     let my_pq = match pq.as_ref() {
-        Some(pq) if super::publish_pq_key(core, &host, pq, None).await => Some(pq.public()),
+        Some(pq) if super::publish_pq_key_on(core, &server, &host, pq, None).await => {
+            Some(pq.public())
+        }
         _ => None,
     };
     let mine = wrap_for(&key, &host_secret, &account, generation, &me, my_pq)
@@ -1709,7 +1758,14 @@ pub async fn recover(core: &Arc<Core>, typed: &str) -> CoreResult<()> {
         generation,
         keys: vec![mine],
     };
-    host_request(core, Method::PUT, "/v1/vault/keys", Some(json!(add))).await?;
+    host_request_on(
+        core,
+        &server,
+        Method::PUT,
+        "/v1/vault/keys",
+        Some(json!(add)),
+    )
+    .await?;
     core.vault().wake();
     Ok(())
 }

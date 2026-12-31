@@ -354,7 +354,7 @@ pub(crate) async fn serve(core: Arc<Core>, data_dir: PathBuf) {
             core.preferences().get().update_channel,
             host.channel,
         );
-        let primary = core.servers().primary();
+        let primary = core.servers().primary_for_cloud_only("usage_telemetry");
         let account = primary.remote.owner();
         let staff = primary.account.shown().is_some_and(|shown| shown.staff);
         sentry_core::Hub::main().configure_scope(|scope| {
@@ -397,7 +397,7 @@ fn sharing(core: &Core, install: Install) -> Sharing {
         install,
         explicit_shares,
         preferences.onboarding_complete,
-        core.remote().owner().is_some(),
+        core.servers().any_signed_in(),
         org_shed,
         org_allows_outbound,
     )

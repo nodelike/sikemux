@@ -658,16 +658,18 @@ impl RoutingDirectoryCache {
             .filter(|call| call.waits_on_person())
             .collect();
         let seated = chief::seated(core);
-        let org_names: HashMap<String, String> = core
-            .account()
-            .shown()
-            .map(|acct| {
-                acct.orgs
-                    .into_iter()
-                    .map(|org| (org.id, org.name))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut org_names: HashMap<String, String> = HashMap::new();
+        for server in core.servers().all() {
+            if let Some(acct) = server.account.shown() {
+                for org in acct.orgs {
+                    if let Some(raw) = sikemux_accounts::RawOrgId::parse(&org.id) {
+                        let canonical = server.canonical_org(&raw).into_inner();
+                        org_names.insert(canonical, org.name.clone());
+                    }
+                    org_names.entry(org.id).or_insert(org.name);
+                }
+            }
+        }
 
         // Compute fast metadata fingerprint before rebuilding.
         let mut hasher = std::collections::hash_map::DefaultHasher::new();

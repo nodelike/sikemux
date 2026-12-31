@@ -695,12 +695,22 @@ pub fn let_go_on(core: &Core, server: &ServerContext, reason: Option<RevokeReaso
 
 /// Takes a device or linked host off this host only, as the person chose.
 pub fn revoke(core: &Core, id: &str) -> CoreResult<RemoteStatus> {
-    let server = core
+    let Some(server) = core
         .servers()
-        .list()
-        .into_iter()
-        .find(|server| server.remote.is_paired(id) || server.remote.link(id).is_some())
-        .unwrap_or_else(|| core.servers().primary());
+        .for_device(id)
+        .or_else(|| core.servers().for_link(id))
+        .or_else(|| {
+            core.servers().all().into_iter().find(|server| {
+                server
+                    .remote
+                    .admissions()
+                    .iter()
+                    .any(|admission| admission.key == id)
+            })
+        })
+    else {
+        return Err("no paired device or linked host has that id".into());
+    };
     revoke_on(core, &server, id)
 }
 
@@ -715,12 +725,9 @@ pub fn revoke_on(
 
 /// Forgets a device that left this host by itself, as on signing out.
 pub fn forget_leaving(core: &Core, id: &str) -> CoreResult<RemoteStatus> {
-    let server = core
-        .servers()
-        .list()
-        .into_iter()
-        .find(|server| server.remote.is_paired(id))
-        .unwrap_or_else(|| core.servers().primary());
+    let Some(server) = core.servers().for_device(id) else {
+        return Ok(core.servers().personal_default().remote.status());
+    };
     forget_leaving_on(core, &server, id)
 }
 

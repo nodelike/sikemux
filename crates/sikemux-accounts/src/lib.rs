@@ -7,6 +7,7 @@ pub mod discovery;
 pub mod hooks;
 pub mod host;
 pub mod live;
+pub mod org_id;
 pub mod orgvault;
 pub mod peer;
 pub mod share;
@@ -17,6 +18,7 @@ pub mod vault;
 
 pub mod protocol;
 
+pub use org_id::{CanonicalOrgId, RawOrgId};
 pub use sikemux_client::accounts::config::{
     canonical_origin, OrgRef, ServerId, ServerIdError, CLOUD_API_ORIGIN, CLOUD_SERVER_ID,
 };

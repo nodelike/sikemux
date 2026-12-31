@@ -124,9 +124,13 @@ fn decode_doc_zstd(bytes: &[u8]) -> Result<CloudProjectMemoryDoc, CloudOrgMemory
 /// for `org_id` if the owning server is signed in and has an unlocked Cloud State keychain.
 pub(super) async fn session_for_org(
     core: &Arc<Core>,
-    org_id: &str,
-) -> Option<(Arc<dyn CloudStateApi>, String, Arc<Mutex<ScopeKeyManager>>)> {
-    let (server, raw_org) = core.servers().for_org_str(org_id)?;
+    org_id: &sikemux_accounts::CanonicalOrgId,
+) -> Option<(
+    Arc<dyn CloudStateApi>,
+    sikemux_accounts::RawOrgId,
+    Arc<Mutex<ScopeKeyManager>>,
+)> {
+    let (server, raw_org) = core.servers().for_org(org_id)?;
     server.remote.signed_in_api()?;
     let user_id = server.remote.owner()?;
     let cache_key = (server.server_id.as_str().to_owned(), user_id.clone());
@@ -171,7 +175,7 @@ pub(crate) async fn evict_org_project_scope_keys(
     let raw_org = core
         .servers()
         .for_org_str(org_id)
-        .map(|(_, raw)| raw)
+        .map(|(_, raw)| raw.into_inner())
         .unwrap_or_else(|| org_id.to_owned());
 
     let mut scope_ids = vec![org_project_scope_id(&raw_org, org_project_id)];

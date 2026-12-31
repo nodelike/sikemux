@@ -626,7 +626,13 @@ impl Store {
 
     /// The account whose copy is read and written now.
     pub(super) fn account(&self) -> Option<String> {
-        self.core.get()?.upgrade()?.remote().owner()
+        self.core
+            .get()?
+            .upgrade()?
+            .servers()
+            .primary_for_cloud_only("personal_mods_data")
+            .remote
+            .owner()
     }
 
     pub(super) fn with<T>(&self, work: impl FnOnce(&mut Open) -> CoreResult<T>) -> CoreResult<T> {
@@ -1251,7 +1257,9 @@ fn namer(core: &Core) -> impl Fn(&str) -> Option<String> + '_ {
 }
 
 pub(crate) fn host_key(core: &Core) -> CoreResult<String> {
-    core.remote()
+    core.servers()
+        .primary_for_cloud_only("personal_mods_sync")
+        .remote
         .core_id()
         .ok_or_else(|| CoreError::from("this host's key has not loaded yet; try again"))
 }

@@ -205,7 +205,7 @@ fn hosts_untold(core: &Core, chief: &str) -> Option<ChatContext> {
     const GIB: u64 = 1 << 30;
     const HOSTS_CHARS: usize = 900;
 
-    let links = core.remote().links();
+    let links = core.servers().all_links();
     if links.is_empty() {
         core.chiefs().seat(chief, |seat| {
             seat.hosts_told = None;

@@ -43,7 +43,7 @@ async fn setup_polyrepo_with_alex() -> (Arc<Core>, tempfile::TempDir, String, St
 
     let core = Core::new(Default::default(), Some(&data_dir)).unwrap();
     let org_id = "org-acme".to_owned();
-    core.account().stand_in(AccountInfo {
+    core.servers().primary().account.stand_in(AccountInfo {
         name: Some("Kishore Gunalan".into()),
         email: None,
         picture_hash: None,
@@ -70,7 +70,7 @@ async fn setup_polyrepo_with_alex() -> (Arc<Core>, tempfile::TempDir, String, St
             .unwrap();
     let folder = project.path.to_string_lossy().into_owned();
     let op_id = "op-acme".to_owned();
-    let project_key = shares::org_project_key(&org_id, &op_id);
+    let project_key = shares::org_project_key_str(&org_id, &op_id);
 
     core.workspaces()
         .mutate_projects(|projects, _, _| {
@@ -669,7 +669,7 @@ async fn setup_fernhill_polyrepo_with_vikas(
 
     let core = Core::new(Default::default(), Some(&data_dir)).unwrap();
     let org_id = "org-fernhill".to_owned();
-    core.account().stand_in(AccountInfo {
+    core.servers().primary().account.stand_in(AccountInfo {
         name: Some("Kishore Gunalan".into()),
         email: None,
         picture_hash: None,
@@ -696,9 +696,9 @@ async fn setup_fernhill_polyrepo_with_vikas(
             .unwrap();
     let folder = project.path.to_string_lossy().into_owned();
     let op_id = format!("op-{parent_name}");
-    let proj_key = shares::org_project_key(&org_id, &op_id);
-    let sales_key = shares::org_project_key(&org_id, "op-sales");
-    let ai_key = shares::org_project_key(&org_id, "op-ai");
+    let proj_key = shares::org_project_key_str(&org_id, &op_id);
+    let sales_key = shares::org_project_key_str(&org_id, "op-sales");
+    let ai_key = shares::org_project_key_str(&org_id, "op-ai");
 
     core.workspaces()
         .mutate_projects(|projects, _, _| {
@@ -1319,7 +1319,7 @@ async fn online_org_teammate_with_member_hosts_and_zero_shares_resolves_cleanly(
         .unwrap();
     let folder = project.path.to_string_lossy().into_owned();
     let org_id = "org-swishx".to_owned();
-    core.account().stand_in(AccountInfo {
+    core.servers().primary().account.stand_in(AccountInfo {
         name: Some("Ankit".into()),
         email: None,
         picture_hash: None,
@@ -1476,7 +1476,7 @@ async fn hosts_for_member_orders_dedups_and_ignores_blank_hosts() {
     let dir = tempfile::tempdir().unwrap();
     let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
     let org_id = "org-swishx".to_owned();
-    core.account().stand_in(AccountInfo {
+    core.servers().primary().account.stand_in(AccountInfo {
         name: Some("Ankit".into()),
         email: None,
         picture_hash: None,
@@ -1569,7 +1569,7 @@ async fn member_hosts_respects_revocation_inactive_plan_and_hidden_org() {
     let core = Arc::new(Core::new(Default::default(), Some(dir.path())).unwrap());
     let org_id = "org-swishx".to_owned();
     let set_org = |active: bool, hidden: bool| {
-        core.account().stand_in(AccountInfo {
+        core.servers().primary().account.stand_in(AccountInfo {
             name: Some("Ankit".into()),
             email: None,
             picture_hash: None,
@@ -1665,7 +1665,7 @@ async fn resolve_bound_folder_routes_uncloned_org_project_to_org_space_but_respe
 
     let core = Arc::new(Core::new(Default::default(), Some(&data)).unwrap());
     let org_id = "org-swishx".to_owned();
-    core.account().stand_in(AccountInfo {
+    core.servers().primary().account.stand_in(AccountInfo {
         name: Some("Kishore".into()),
         email: None,
         picture_hash: None,
@@ -1819,13 +1819,13 @@ async fn resolve_bound_folder_routes_uncloned_org_project_to_org_space_but_respe
     let explicit_space = crate::server::peer_a2a::resolve_bound_folder(
         &core,
         &unscoped_ticket,
-        &ProjectBinding::ProjectUid(shares::org_space_key(&org_id)),
+        &ProjectBinding::ProjectUid(shares::org_space_key_str(&org_id)),
     )
     .expect("explicit org_space_key must still route to active org space home");
     assert_eq!(explicit_space, space_home);
 
     // P1-2: hidden org fails closed on inbound uncloned-project and org-space fallbacks.
-    core.account().stand_in(AccountInfo {
+    core.servers().primary().account.stand_in(AccountInfo {
         name: Some("Kishore".into()),
         email: None,
         picture_hash: None,
@@ -1867,14 +1867,14 @@ async fn resolve_bound_folder_routes_uncloned_org_project_to_org_space_but_respe
         crate::server::peer_a2a::resolve_bound_folder(
             &core,
             &ticket,
-            &ProjectBinding::ProjectUid(shares::org_space_key(&org_id)),
+            &ProjectBinding::ProjectUid(shares::org_space_key_str(&org_id)),
         )
         .is_err(),
         "hidden org must fail closed on explicit org_space_key fallback"
     );
 
     // Inactive Team plan (non-hidden) must also fail closed via `authorize_bound_folder(..., false)`.
-    core.account().stand_in(AccountInfo {
+    core.servers().primary().account.stand_in(AccountInfo {
         name: Some("Kishore".into()),
         email: None,
         picture_hash: None,

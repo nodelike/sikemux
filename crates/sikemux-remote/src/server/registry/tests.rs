@@ -216,11 +216,38 @@ fn org_routing_never_leaks_across_servers_and_views_omit_pii() {
 
     let (resolved_cloud, raw_cloud) = registry.for_org_str(&cloud_canon).unwrap();
     assert_eq!(resolved_cloud.server_id, cloud.server_id);
-    assert_eq!(raw_cloud, "org_eng");
+    assert_eq!(raw_cloud.as_str(), "org_eng");
 
     let (resolved_ee, raw_ee) = registry.for_org_str(&ee_canon).unwrap();
     assert_eq!(resolved_ee.server_id, ee.server_id);
-    assert_eq!(raw_ee, "org_eng");
+    assert_eq!(raw_ee.as_str(), "org_eng");
+
+    let typed_cloud = sikemux_accounts::CanonicalOrgId::parse(&cloud_canon).unwrap();
+    let typed_ee = sikemux_accounts::CanonicalOrgId::parse(&ee_canon).unwrap();
+    assert_eq!(
+        registry.for_org(&typed_cloud).unwrap().0.server_id,
+        cloud.server_id
+    );
+    assert_eq!(
+        registry.for_org(&typed_ee).unwrap().0.server_id,
+        ee.server_id
+    );
+    assert_eq!(
+        registry.for_org(&typed_ee).unwrap().1,
+        sikemux_accounts::RawOrgId::parse("org_eng").unwrap()
+    );
+
+    // Dynamic make_primary switches primary() and personal_default() without any frozen startup cache.
+    let ee_primary_entry =
+        ServerEntry::from_origin("https://sikemux.fernhill.example", None, None, true).unwrap();
+    registry.add_or_update(ee_primary_entry, true).unwrap();
+    assert_eq!(registry.primary().server_id, ee.server_id);
+    assert_eq!(registry.personal_default().server_id, ee.server_id);
+    assert_eq!(registry.cloud().unwrap().server_id, cloud.server_id);
+    assert_eq!(
+        registry.primary_for_cloud_only("test_cloud_only").server_id,
+        cloud.server_id
+    );
 
     // Unknown server-scoped org NEVER falls back to Cloud.
     let unknown_id = ServerId::from_origin("https://other.corp.example").unwrap();

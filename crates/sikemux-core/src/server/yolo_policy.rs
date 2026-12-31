@@ -7,133 +7,19 @@ use std::sync::Arc;
 
 use serde_json::json;
 use sikemux_chat::server::chat::ChatCommand;
-use sikemux_drivers::policy::{
-    self, A2ATrustCeiling, ActionScope, AutoModePolicy, EgressMode, InsightSharingLevel,
-    OrgAutonomyPolicy, PolicyIntegrityFailure, ShellRiskCap, YoloDecision, YoloMode,
-};
+use sikemux_drivers::policy::{ActionScope, InsightSharingLevel, OrgAutonomyPolicy, YoloDecision};
 use sikemux_fold::ChatEventKind;
 use sikemux_view::org_catalog::{OrgSyncState, PermissionPolicyLock, ProjectExecutionPolicy};
 use sikemux_view::workspace::{ProjectInfo, SpaceInfo};
 use sikemux_wire::protocol::PermissionMode;
 
-use super::account::PolicyVerification;
 use super::changed::{ChangedCore, What};
 use super::chat_state::ChatParts;
+use super::exec_policy;
 use super::parts::Parts;
 use super::remote_state::RemoteParts;
 use super::workspace_state::WorkspaceParts;
-use super::{account, shares, Core};
-
-const ENV_YOLO_MODE: &str = "SIKEMUX_ORG_YOLO_MODE";
-const ENV_FAIL_CLOSED: &str = "SIKEMUX_ORG_ENFORCE_FAIL_CLOSED";
-const ENV_MAX_SHELL_RISK: &str = "SIKEMUX_ORG_MAX_SHELL_RISK";
-const ENV_ALLOWED_CLI_PROVIDERS: &str = "SIKEMUX_ORG_ALLOWED_CLI_PROVIDERS";
-const ENV_INSIGHT_SHARING_LEVEL: &str = "SIKEMUX_ORG_INSIGHT_SHARING_LEVEL";
-
-fn env_policy_override() -> Option<OrgAutonomyPolicy> {
-    let raw_mode = std::env::var(ENV_YOLO_MODE).ok();
-    let fail_closed = std::env::var(ENV_FAIL_CLOSED)
-        .ok()
-        .map(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes"
-            )
-        })
-        .unwrap_or(false);
-    let raw_shell_risk = std::env::var(ENV_MAX_SHELL_RISK).ok();
-    let raw_allowed_clis = std::env::var(ENV_ALLOWED_CLI_PROVIDERS).ok();
-    let raw_insight = std::env::var(ENV_INSIGHT_SHARING_LEVEL).ok();
-
-    let mode_text = raw_mode.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let shell_risk_text = raw_shell_risk
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let insight_text = raw_insight
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if mode_text.is_none()
-        && !fail_closed
-        && shell_risk_text.is_none()
-        && raw_allowed_clis.is_none()
-        && insight_text.is_none()
-    {
-        return None;
-    }
-    let yolo_mode = match mode_text {
-        Some(raw) => YoloMode::parse(raw).unwrap_or(if fail_closed {
-            YoloMode::Disabled
-        } else {
-            YoloMode::Allowed
-        }),
-        None => YoloMode::Allowed,
-    };
-    let max_autonomous_shell_risk = shell_risk_text.and_then(|raw| {
-        ShellRiskCap::parse(raw).or(if fail_closed {
-            Some(ShellRiskCap::ReadOnly)
-        } else {
-            None
-        })
-    });
-    let allowed_cli_providers = raw_allowed_clis.map(|raw| {
-        raw.split(',')
-            .map(str::trim)
-            .filter(|entry| !entry.is_empty())
-            .map(|entry| entry.to_ascii_lowercase())
-            .collect::<Vec<_>>()
-    });
-    let insight_sharing_level =
-        insight_text.map(|raw| InsightSharingLevel::parse(raw).unwrap_or(InsightSharingLevel::Off));
-    Some(OrgAutonomyPolicy {
-        yolo_mode,
-        enforce_fail_closed: fail_closed,
-        org_name: None,
-        policy_reachable: true,
-        max_autonomous_shell_risk,
-        allowed_cli_providers,
-        insight_sharing_level,
-        ..OrgAutonomyPolicy::default()
-    })
-}
-
-fn resolve_org_id_for_cwd(core: &Core, cwd: &Path) -> Option<String> {
-    if let Some(org_id) = shares::project_org(core, cwd) {
-        return Some(org_id);
-    }
-    let folder = core.workspaces().project_of(cwd);
-    let candidate = if folder.is_empty() {
-        cwd.to_string_lossy().into_owned()
-    } else {
-        folder.clone()
-    };
-    let active_or_tampered = |org_id: String| -> Option<String> {
-        if shares::active(core, &org_id) {
-            return Some(org_id);
-        }
-        let (_, _, verification) = account::autonomy_policy_verified(core, &org_id);
-        matches!(verification, PolicyVerification::Tampered { .. }).then_some(org_id)
-    };
-    if let Some(org_id) = shares::project_org_link(core, &candidate)
-        .map(|link| link.org_id)
-        .or_else(|| shares::shared_with(core, &candidate))
-        .and_then(active_or_tampered)
-    {
-        return Some(org_id);
-    }
-    let space_id = core
-        .workspaces()
-        .project_by_path_or_id(&candidate)
-        .and_then(|project| project.space)?;
-    let org_id = core
-        .workspaces()
-        .spaces()
-        .into_iter()
-        .find(|space| space.id == space_id)
-        .and_then(|space| space.org_id)?;
-    active_or_tampered(org_id)
-}
+use super::{account, Core};
 
 fn org_display_name(core: &Core, org_id: &str) -> Option<String> {
     core.servers()
@@ -146,95 +32,11 @@ fn org_display_name(core: &Core, org_id: &str) -> Option<String> {
 /// Resolves the active org autonomy policy for `org_id` directly (used by org-scoped A2A
 /// gates as well as `resolve_for_cwd`).
 pub(crate) fn resolve_for_org(core: &Core, org_id: &str) -> Option<OrgAutonomyPolicy> {
-    if let Some(override_policy) = env_policy_override() {
+    if let Some(override_policy) = exec_policy::env_policy_override() {
         return Some(override_policy);
     }
-    let (record, reachable, verification) = account::autonomy_policy_verified(core, org_id);
-    let integrity_failure = match verification {
-        PolicyVerification::Valid | PolicyVerification::UnsignedAllowed => None,
-        PolicyVerification::Tampered { reason } => {
-            Some(PolicyIntegrityFailure::Tampered { reason })
-        }
-        PolicyVerification::Stale { reason } => Some(PolicyIntegrityFailure::Stale { reason }),
-    };
-
-    let Some(record) = record else {
-        if matches!(
-            integrity_failure,
-            Some(PolicyIntegrityFailure::Tampered { .. })
-        ) {
-            return Some(OrgAutonomyPolicy {
-                yolo_mode: YoloMode::Disabled,
-                enforce_fail_closed: true,
-                org_name: org_display_name(core, org_id),
-                policy_reachable: reachable,
-                max_autonomous_shell_risk: Some(ShellRiskCap::ReadOnly),
-                insight_sharing_level: Some(InsightSharingLevel::Off),
-                integrity_failure,
-                a2a_enabled: false,
-                a2a_max_trust: Some(A2ATrustCeiling::PullOnly),
-                ..OrgAutonomyPolicy::default()
-            });
-        }
-        return None;
-    };
-
-    let yolo_mode = match record.yolo_mode.as_deref() {
-        Some(raw) => YoloMode::parse(raw).unwrap_or(if record.enforce_fail_closed {
-            YoloMode::Disabled
-        } else {
-            YoloMode::Allowed
-        }),
-        None => YoloMode::Allowed,
-    };
-    let max_autonomous_shell_risk = record.max_autonomous_shell_risk.as_deref().and_then(|raw| {
-        ShellRiskCap::parse(raw).or(if record.enforce_fail_closed {
-            Some(ShellRiskCap::ReadOnly)
-        } else {
-            None
-        })
-    });
-    let auto_mode_policy = record
-        .auto_mode_policy
-        .as_deref()
-        .and_then(AutoModePolicy::parse)
-        .unwrap_or_default();
-    let egress_mode = record
-        .egress_mode
-        .as_deref()
-        .and_then(EgressMode::parse)
-        .unwrap_or_default();
-    let insight_sharing_level = record
-        .insight_sharing_level
-        .as_deref()
-        .map(|raw| InsightSharingLevel::parse(raw).unwrap_or(InsightSharingLevel::Off));
-    let a2a_max_trust = record.a2a_max_trust.as_deref().and_then(|raw| {
-        A2ATrustCeiling::parse(raw).or(if record.enforce_fail_closed {
-            Some(A2ATrustCeiling::PullOnly)
-        } else {
-            None
-        })
-    });
-
-    Some(OrgAutonomyPolicy {
-        yolo_mode,
-        enforce_fail_closed: record.enforce_fail_closed,
-        org_name: Some(record.org_name),
-        policy_reachable: reachable,
-        max_autonomous_shell_risk,
-        allowed_cli_providers: record.allowed_cli_providers,
-        auto_mode_policy,
-        egress_mode,
-        allowed_egress_domains: record.allowed_egress_domains,
-        insight_sharing_level,
-        policy_version: record.policy_version,
-        integrity_failure,
-        a2a_enabled: record.a2a_enabled.unwrap_or(true),
-        a2a_max_trust,
-        a2a_max_wakes_per_hour: record.a2a_max_wakes_per_hour,
-        a2a_max_hops: record.a2a_max_hops,
-        a2a_max_turns: record.a2a_max_turns,
-    })
+    let canonical_org = sikemux_accounts::CanonicalOrgId::parse(org_id)?;
+    exec_policy::resolve_for_org(core, &canonical_org).org_policy
 }
 
 /// Evaluates the strictest active org `InsightSharingLevel` across the host (or `None` when
@@ -242,7 +44,7 @@ pub(crate) fn resolve_for_org(core: &Core, org_id: &str) -> Option<OrgAutonomyPo
 ///
 /// Always fails closed when any org policy is unreachable, tampered, or stale.
 pub(crate) fn host_org_insight_sharing(core: &Core) -> Option<InsightSharingLevel> {
-    if let Some(override_policy) = env_policy_override() {
+    if let Some(override_policy) = exec_policy::env_policy_override() {
         return Some(override_policy.effective_insight_sharing());
     }
     let mut org_ids: Vec<String> = core
@@ -264,21 +66,9 @@ pub(crate) fn host_org_insight_sharing(core: &Core) -> Option<InsightSharingLeve
     }
     let mut strictest = InsightSharingLevel::DesignPartnerCards;
     for org_id in org_ids {
-        let level = match resolve_for_org(core, &org_id) {
-            Some(policy) => policy.effective_insight_sharing(),
-            None => {
-                let (_, reachable, verification) = account::autonomy_policy_verified(core, &org_id);
-                if reachable
-                    && matches!(
-                        verification,
-                        PolicyVerification::Valid | PolicyVerification::UnsignedAllowed
-                    )
-                {
-                    InsightSharingLevel::LocalOnly
-                } else {
-                    InsightSharingLevel::Off
-                }
-            }
+        let level = match sikemux_accounts::CanonicalOrgId::parse(&org_id) {
+            Some(canonical) => exec_policy::resolve_for_org(core, &canonical).insight_sharing_level,
+            None => InsightSharingLevel::Off,
         };
         strictest = strictest.min(level);
     }
@@ -295,53 +85,8 @@ fn resolve_org_id_for_project_or_cwd(
     project_key: Option<&str>,
     cwd: &Path,
 ) -> Option<String> {
-    if let Some(project) = project_key.and_then(|key| core.workspaces().project_by_path_or_id(key))
-    {
-        if let Some(link) = project.org_project.as_ref().filter(|link| link.is_active()) {
-            if shares::active(core, &link.org_id) {
-                return Some(link.org_id.clone());
-            }
-        }
-        if let Some(org_id) = shares::project_org(core, &project.path) {
-            return Some(org_id);
-        }
-        if let Some(space_id) = project.space.as_deref() {
-            if let Some(org_id) = core
-                .workspaces()
-                .spaces()
-                .into_iter()
-                .find(|space| space.id == space_id)
-                .and_then(|space| space.org_id)
-            {
-                if shares::active(core, &org_id) {
-                    return Some(org_id);
-                }
-            }
-        }
-    }
-    resolve_org_id_for_cwd(core, cwd)
-}
-
-fn combine_optional_policies(
-    a: Option<OrgAutonomyPolicy>,
-    b: Option<OrgAutonomyPolicy>,
-) -> Option<OrgAutonomyPolicy> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(a.strictest(&b)),
-        (Some(a), None) | (None, Some(a)) => Some(a),
-        (None, None) => None,
-    }
-}
-
-fn resolve_remote_org_policy_entry(
-    core: &Core,
-    entry: &super::hosts::team::RemoteOrgPolicy,
-) -> Option<OrgAutonomyPolicy> {
-    let local_for_org = entry
-        .org_id
-        .as_deref()
-        .and_then(|org_id| resolve_for_org(core, org_id));
-    combine_optional_policies(local_for_org, entry.policy.clone())
+    exec_policy::resolve_bound_org_for_project_or_cwd(core, project_key, cwd)
+        .map(sikemux_accounts::CanonicalOrgId::into_inner)
 }
 
 /// Resolves both the owning org ID and effective org autonomy policy for `(project_key, cwd)`
@@ -351,39 +96,22 @@ pub(crate) fn resolve_org_and_policy_for_project_or_cwd(
     project_key: Option<&str>,
     cwd: &Path,
 ) -> (Option<String>, Option<OrgAutonomyPolicy>) {
-    let org_id = resolve_org_id_for_project_or_cwd(core, project_key, cwd).or_else(|| {
-        core.hosts()
-            .team
-            .remote_org_policy_for_cwd(cwd)
-            .and_then(|entry| entry.org_id)
-    });
-    let policy = resolve_for_project_or_cwd(core, project_key, cwd);
-    (org_id, policy)
+    let effective = exec_policy::resolve_for_project_or_cwd(core, project_key, cwd, None);
+    let org_id = effective
+        .org_id
+        .map(sikemux_accounts::CanonicalOrgId::into_inner)
+        .or_else(|| {
+            core.hosts()
+                .team
+                .remote_org_policy_for_cwd(cwd)
+                .and_then(|entry| entry.org_id)
+        });
+    (org_id, effective.org_policy)
 }
 
 /// Resolves the active org autonomy policy for `cwd`, or `None` for solo/personal projects.
 pub(crate) fn resolve_for_cwd(core: &Core, cwd: &Path) -> Option<OrgAutonomyPolicy> {
-    resolve_for_project_or_cwd(core, None, cwd)
-}
-
-/// Resolves the active org autonomy policy for `project_key` (path or canonical project ID) first,
-/// falling back to `cwd` and any wire-propagated remote org policy for `host-projects/` checkouts.
-pub(crate) fn resolve_for_project_or_cwd(
-    core: &Core,
-    project_key: Option<&str>,
-    cwd: &Path,
-) -> Option<OrgAutonomyPolicy> {
-    if let Some(override_policy) = env_policy_override() {
-        return Some(override_policy);
-    }
-    let local = resolve_org_id_for_project_or_cwd(core, project_key, cwd)
-        .and_then(|org_id| resolve_for_org(core, &org_id));
-    let remote = core
-        .hosts()
-        .team
-        .remote_org_policy_for_cwd(cwd)
-        .and_then(|entry| resolve_remote_org_policy_entry(core, &entry));
-    combine_optional_policies(local, remote)
+    exec_policy::resolve_for_cwd(core, cwd).org_policy
 }
 
 fn agent_project_and_cwd(core: &Core, agent_id: &str) -> Option<(Option<String>, PathBuf)> {
@@ -500,27 +228,20 @@ pub(crate) fn org_project_clamp_reason(
 
 /// Resolves the active org autonomy policy for a running or recorded `agent_id`.
 pub(crate) fn resolve_for_agent(core: &Core, agent_id: &str) -> Option<OrgAutonomyPolicy> {
-    if let Some(override_policy) = env_policy_override() {
-        return Some(override_policy);
-    }
-    let local = agent_project_and_cwd(core, agent_id)
-        .and_then(|(project, cwd)| resolve_for_project_or_cwd(core, project.as_deref(), &cwd));
-    let remote = core
-        .hosts()
-        .team
-        .remote_org_policy(agent_id)
-        .and_then(|entry| resolve_remote_org_policy_entry(core, &entry));
-    combine_optional_policies(local, remote)
+    exec_policy::resolve_for_agent(core, agent_id).org_policy
 }
 
 /// Whether `org_id` has a cached signed policy that expired past `CLOCK_SKEW_SECS` (never
 /// `Tampered`) on an eligible signed-in server and should attempt an on-demand refresh before
 /// failing closed.
 pub(crate) fn needs_on_demand_refresh_for_org(core: &Core, org_id: &str) -> bool {
-    if env_policy_override().is_some() {
+    if exec_policy::env_policy_override().is_some() {
         return false;
     }
-    account::stale_expired_server_for_org(core, org_id).is_some()
+    let Some(canonical) = sikemux_accounts::CanonicalOrgId::parse(org_id) else {
+        return false;
+    };
+    account::stale_expired_server_for_org(core, &canonical).is_some()
 }
 
 /// Whether the org governing `(project_key, cwd)` needs an on-demand refresh for an expired
@@ -530,7 +251,7 @@ pub(crate) fn needs_on_demand_refresh_for_project_or_cwd(
     project_key: Option<&str>,
     cwd: &Path,
 ) -> bool {
-    if env_policy_override().is_some() {
+    if exec_policy::env_policy_override().is_some() {
         return false;
     }
     resolve_org_id_for_project_or_cwd(core, project_key, cwd)
@@ -540,7 +261,7 @@ pub(crate) fn needs_on_demand_refresh_for_project_or_cwd(
 /// Whether the org governing `agent_id` needs an on-demand refresh for an expired signed policy
 /// before failing closed.
 pub(crate) fn needs_on_demand_refresh_for_agent(core: &Core, agent_id: &str) -> bool {
-    if env_policy_override().is_some() {
+    if exec_policy::env_policy_override().is_some() {
         return false;
     }
     let Some((project, cwd)) = agent_project_and_cwd(core, agent_id) else {
@@ -552,10 +273,13 @@ pub(crate) fn needs_on_demand_refresh_for_agent(core: &Core, agent_id: &str) -> 
 /// If `org_id`'s cached policy is `Stale` due to `expires_at` (never `Tampered`) on an eligible
 /// signed-in server, awaits one bounded single-flight refresh before callers re-evaluate policy.
 pub(crate) async fn refresh_if_expired_for_org(core: &Arc<Core>, org_id: &str) -> bool {
-    if env_policy_override().is_some() {
+    if exec_policy::env_policy_override().is_some() {
         return false;
     }
-    account::refresh_org_policy_if_expired(core, org_id).await
+    let Some(canonical) = sikemux_accounts::CanonicalOrgId::parse(org_id) else {
+        return false;
+    };
+    account::refresh_org_policy_if_expired(core, &canonical).await
 }
 
 /// Bounded single-flight refresh when the org governing `(project_key, cwd)` has an expired
@@ -565,7 +289,7 @@ pub(crate) async fn refresh_if_expired_for_project_or_cwd(
     project_key: Option<&str>,
     cwd: &Path,
 ) -> bool {
-    if env_policy_override().is_some() {
+    if exec_policy::env_policy_override().is_some() {
         return false;
     }
     let org_id = resolve_org_id_for_project_or_cwd(core, project_key, cwd).or_else(|| {
@@ -587,7 +311,7 @@ pub(crate) async fn refresh_if_expired_for_cwd(core: &Arc<Core>, cwd: &Path) -> 
 
 /// Bounded single-flight refresh when the org governing `agent_id` has an expired cached policy.
 pub(crate) async fn refresh_if_expired_for_agent(core: &Arc<Core>, agent_id: &str) -> bool {
-    if env_policy_override().is_some() {
+    if exec_policy::env_policy_override().is_some() {
         return false;
     }
     if let Some((project, cwd)) = agent_project_and_cwd(core, agent_id) {
@@ -613,7 +337,7 @@ pub(crate) async fn refresh_if_expired_for_agent_or_cwd(
     agent_id: &str,
     cwd: &Path,
 ) -> bool {
-    if env_policy_override().is_some() {
+    if exec_policy::env_policy_override().is_some() {
         return false;
     }
     let agent_org = agent_project_and_cwd(core, agent_id).and_then(|(project, agent_cwd)| {
@@ -623,7 +347,7 @@ pub(crate) async fn refresh_if_expired_for_agent_or_cwd(
     if let Some(ref org_id) = agent_org {
         refreshed |= refresh_if_expired_for_org(core, org_id).await;
     }
-    if let Some(cwd_org) = resolve_org_id_for_cwd(core, cwd) {
+    if let Some(cwd_org) = resolve_org_id_for_project_or_cwd(core, None, cwd) {
         if agent_org.as_deref() != Some(cwd_org.as_str()) {
             refreshed |= refresh_if_expired_for_org(core, &cwd_org).await;
         }
@@ -637,10 +361,10 @@ pub(crate) async fn refresh_if_expired_for_cwd_or_agent(
     cwd: &Path,
     agent_id: Option<&str>,
 ) -> bool {
-    if env_policy_override().is_some() {
+    if exec_policy::env_policy_override().is_some() {
         return false;
     }
-    if let Some(org_id) = resolve_org_id_for_cwd(core, cwd) {
+    if let Some(org_id) = resolve_org_id_for_project_or_cwd(core, None, cwd) {
         return refresh_if_expired_for_org(core, &org_id).await;
     }
     if let Some(agent_id) = agent_id {
@@ -671,73 +395,20 @@ pub(crate) fn enforce_launch_for_project(
     mode: PermissionMode,
     provider: &str,
 ) -> (PermissionMode, Option<String>) {
-    let active = resolve_for_project_or_cwd(core, project_key, cwd);
+    let effective = exec_policy::resolve_for_project_or_cwd(core, project_key, cwd, None);
     let supports_auto =
         sikemux_agents::agent_catalog::agent(provider).is_some_and(|agent| agent.auto);
-    let (mut clamped, mut reason) =
-        policy::evaluate_launch_mode(active.as_ref(), mode, supports_auto);
-    if clamped > PermissionMode::WorkspaceWrite {
-        if let Some(org_reason) = org_project_clamp_reason(core, project_key, cwd) {
+    let (clamped, reason) = effective.evaluate_launch_mode(mode, supports_auto);
+    if clamped < mode {
+        if let Some(ref why) = reason {
             eprintln!(
-                "sikemux core: clamped permission mode from {} to {} ({org_reason})",
-                clamped.as_str(),
-                PermissionMode::WorkspaceWrite.as_str()
+                "sikemux core: clamped permission mode from {} to {} ({why})",
+                mode.as_str(),
+                clamped.as_str()
             );
-            clamped = PermissionMode::WorkspaceWrite;
-            reason = Some(org_reason);
         }
     }
     (clamped, reason)
-}
-
-fn build_permission_policy_lock(
-    active: Option<&OrgAutonomyPolicy>,
-    org_clamp: Option<String>,
-    org_name: Option<String>,
-) -> Option<PermissionPolicyLock> {
-    let fail_closed_reason = active.and_then(OrgAutonomyPolicy::fail_closed_reason);
-    let unchecked = fail_closed_reason.is_some();
-    if unchecked || org_clamp.is_some() {
-        return Some(PermissionPolicyLock {
-            max_mode: PermissionMode::WorkspaceWrite,
-            locked_modes: vec![PermissionMode::Auto, PermissionMode::Bypass],
-            reason: fail_closed_reason.or(org_clamp),
-            org_name,
-            unchecked,
-        });
-    }
-
-    let policy = active?;
-    let auto_decision = policy::evaluate_mode_switch(Some(policy), PermissionMode::Auto, true);
-    let bypass_decision = policy::evaluate_mode_switch(Some(policy), PermissionMode::Bypass, true);
-    let mut locked_modes = Vec::new();
-    if !auto_decision.is_allowed() {
-        locked_modes.push(PermissionMode::Auto);
-    }
-    if !bypass_decision.is_allowed() {
-        locked_modes.push(PermissionMode::Bypass);
-    }
-    if locked_modes.is_empty() {
-        return None;
-    }
-    let max_mode = if !locked_modes.contains(&PermissionMode::Bypass) {
-        PermissionMode::Bypass
-    } else if !locked_modes.contains(&PermissionMode::Auto) {
-        PermissionMode::Auto
-    } else {
-        PermissionMode::WorkspaceWrite
-    };
-    let reason = bypass_decision
-        .denied_reason()
-        .or_else(|| auto_decision.denied_reason())
-        .map(str::to_owned);
-    Some(PermissionPolicyLock {
-        max_mode,
-        locked_modes,
-        reason,
-        org_name,
-        unchecked: false,
-    })
 }
 
 /// Computes the additive org/project permission policy lock state broadcast on `ChatHead` and
@@ -747,27 +418,7 @@ pub(crate) fn permission_policy_lock(
     project_key: Option<&str>,
     cwd: &Path,
 ) -> Option<PermissionPolicyLock> {
-    let active = resolve_for_project_or_cwd(core, project_key, cwd);
-    let org_clamp = org_project_clamp_reason(core, project_key, cwd);
-    let org_name = active
-        .as_ref()
-        .and_then(|p| p.org_name.clone())
-        .or_else(|| {
-            project_key
-                .and_then(|key| core.workspaces().project_by_path_or_id(key))
-                .or_else(|| {
-                    let from_cwd = core.workspaces().project_of(cwd);
-                    core.workspaces().project_by_path_or_id(&from_cwd)
-                })
-                .and_then(|project| project.org_project)
-                .and_then(|link| org_display_name(core, &link.org_id))
-        })
-        .or_else(|| {
-            resolve_org_id_for_project_or_cwd(core, project_key, cwd)
-                .and_then(|org_id| org_display_name(core, &org_id))
-        });
-
-    build_permission_policy_lock(active.as_ref(), org_clamp, org_name)
+    exec_policy::resolve_for_project_or_cwd(core, project_key, cwd, None).permission_policy_lock()
 }
 
 /// Batch-populates `ProjectInfo.permission_policy` for `device_view::workspace_view` while
@@ -778,19 +429,14 @@ pub(crate) fn apply_permission_policy_locks(
     spaces: &[SpaceInfo],
     projects: &mut [ProjectInfo],
 ) {
-    let env_override = env_policy_override();
+    let env_override = exec_policy::env_policy_override();
     let org_names: HashMap<String, String> = core
         .servers()
         .all_orgs()
         .into_iter()
         .map(|org| (org.id, org.name))
         .collect();
-    let space_orgs: HashMap<&str, &str> = spaces
-        .iter()
-        .filter_map(|space| Some((space.id.as_str(), space.org_id.as_deref()?)))
-        .collect();
-    let mut active_orgs: HashMap<String, bool> = HashMap::new();
-    let mut org_policies: HashMap<String, Option<OrgAutonomyPolicy>> = HashMap::new();
+    let mut org_cache = HashMap::new();
     let mut pending_moves_by_org: HashMap<
         String,
         Vec<sikemux_view::org_catalog::PendingOrgServerMove>,
@@ -814,50 +460,16 @@ pub(crate) fn apply_permission_policy_locks(
         } else {
             None
         };
-        let mut is_active_org = |org_id: &str| -> bool {
-            if let Some(&active) = active_orgs.get(org_id) {
-                return active;
-            }
-            let active = shares::active(core, org_id);
-            active_orgs.insert(org_id.to_owned(), active);
-            active
-        };
-        let org_id = project
-            .org_project
-            .as_ref()
-            .filter(|link| link.is_active() && is_active_org(&link.org_id))
-            .map(|link| link.org_id.clone())
-            .or_else(|| shares::project_org(core, &project.path))
-            .or_else(|| {
-                let space_id = project.space.as_deref()?;
-                let org_id = *space_orgs.get(space_id)?;
-                is_active_org(org_id).then(|| org_id.to_owned())
-            });
-
-        let active_policy = if let Some(override_policy) = env_override.as_ref() {
-            Some(override_policy.clone())
-        } else if let Some(ref org_id) = org_id {
-            org_policies
-                .entry(org_id.clone())
-                .or_insert_with(|| resolve_for_org(core, org_id))
-                .clone()
-        } else {
-            None
-        };
-
-        let org_name = active_policy
-            .as_ref()
-            .and_then(|p| p.org_name.clone())
-            .or_else(|| {
-                project
-                    .org_project
-                    .as_ref()
-                    .and_then(|link| org_names.get(&link.org_id).cloned())
-            })
-            .or_else(|| org_id.as_ref().and_then(|id| org_names.get(id).cloned()));
-
-        project.permission_policy =
-            build_permission_policy_lock(active_policy.as_ref(), org_clamp, org_name);
+        let effective = exec_policy::resolve_for_project_row(
+            core,
+            project,
+            spaces,
+            env_override.as_ref(),
+            &org_names,
+            &mut org_cache,
+            org_clamp,
+        );
+        project.permission_policy = effective.permission_policy_lock();
     }
 }
 
@@ -1068,30 +680,14 @@ pub(crate) fn enforce_terminal_args_for_project(
     cwd: &Path,
     args: &mut Vec<String>,
 ) -> Option<String> {
-    let active = resolve_for_project_or_cwd(core, project_key, cwd);
-    let reason = match policy::evaluate_mode_switch(active.as_ref(), PermissionMode::Bypass, false)
-    {
-        YoloDecision::Denied { reason } => Some(reason),
-        YoloDecision::Allowed => org_project_clamp_reason(core, project_key, cwd),
-    };
-    if let Some(reason) = reason {
-        let stripped = policy::strip_bypass_flags(args);
-        if !stripped.is_empty() {
-            eprintln!(
-                "sikemux core: stripped autonomous bypass flags ({}) under org policy: {reason}",
-                stripped.join(", ")
-            );
-        }
-        return Some(reason);
-    }
-    None
+    exec_policy::resolve_for_project_or_cwd(core, project_key, cwd, None)
+        .evaluate_terminal_args(args)
 }
 
 /// Checks whether `provider` (for example `"claude"`, `"codex"`, `"antigravity"`) is allowed
 /// in `cwd` under the org's `allowedCliProviders` policy.
 pub(crate) fn check_cli_provider(core: &Core, cwd: &Path, provider: &str) -> YoloDecision {
-    let active = resolve_for_cwd(core, cwd);
-    policy::evaluate_cli_provider(active.as_ref(), provider)
+    exec_policy::resolve_for_cwd(core, cwd).evaluate_cli_provider(provider)
 }
 
 /// Why nothing may run in `cwd` on this host, when its organization keeps the project's work on
@@ -1138,39 +734,21 @@ pub(crate) fn enforce_mode_switch(
     agent_id: &str,
     mode: PermissionMode,
 ) -> YoloDecision {
-    let active = resolve_for_agent(core, agent_id);
     let supports_auto = provider_supports_auto(agent_provider(core, agent_id).as_deref());
-    let decision = policy::evaluate_mode_switch(active.as_ref(), mode, supports_auto);
-    if !decision.is_allowed() {
-        return decision;
+    let decision =
+        exec_policy::resolve_for_agent(core, agent_id).evaluate_mode_switch(mode, supports_auto);
+    if let Some(reason) = decision.denied_reason() {
+        eprintln!(
+            "sikemux core: denied permission mode switch to {} for {agent_id} ({reason})",
+            mode.as_str()
+        );
     }
-    if mode > PermissionMode::WorkspaceWrite {
-        if let Some((project, cwd)) = agent_project_and_cwd(core, agent_id) {
-            if let Some(reason) = org_project_clamp_reason(core, project.as_deref(), &cwd) {
-                eprintln!(
-                    "sikemux core: denied permission mode switch to {} for {agent_id} ({reason})",
-                    mode.as_str()
-                );
-                return YoloDecision::Denied { reason };
-            }
-        }
-    }
-    YoloDecision::Allowed
+    decision
 }
 
 /// Checks whether `agent_id` may enter or use autonomous bypass mode for `scope`.
 pub(crate) fn check_agent_bypass(core: &Core, agent_id: &str, scope: ActionScope) -> YoloDecision {
-    let active = resolve_for_agent(core, agent_id);
-    let decision = policy::evaluate(active.as_ref(), scope);
-    if !decision.is_allowed() {
-        return decision;
-    }
-    if let Some((project, cwd)) = agent_project_and_cwd(core, agent_id) {
-        if let Some(reason) = org_project_clamp_reason(core, project.as_deref(), &cwd) {
-            return YoloDecision::Denied { reason };
-        }
-    }
-    YoloDecision::Allowed
+    exec_policy::resolve_for_agent(core, agent_id).evaluate_bypass(scope)
 }
 
 /// Returns `true` when `agent_id` is allowed to use YOLO bypass for `scope`.
@@ -1181,8 +759,7 @@ pub(crate) fn allows_bypass_for_agent(core: &Core, agent_id: &str, scope: Action
 /// Evaluates an autonomous shell command against the org's `maxAutonomousShellRisk` cap for `cwd`.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn check_shell_command(core: &Core, cwd: &Path, command: &str) -> YoloDecision {
-    let active = resolve_for_cwd(core, cwd);
-    policy::evaluate_shell_command(active.as_ref(), command)
+    exec_policy::resolve_for_cwd(core, cwd).evaluate_shell_command(command)
 }
 
 /// Evaluates an autonomous shell command for `agent_id` running in `cwd`, falling back to the
@@ -1193,27 +770,8 @@ pub(crate) fn check_shell_command_for_agent(
     cwd: &Path,
     command: &str,
 ) -> YoloDecision {
-    if let Some(id) = agent_id {
-        if core.space().taint().external_chat(id).is_some() {
-            if crate::server::space::taint::is_shell_network_egress(command) {
-                return YoloDecision::Denied {
-                    reason: "Blocked by external A2A ChatTaint sandbox: outbound network egress via shell is hard-blocked during external peer turns.".into(),
-                };
-            }
-            let risk = policy::classify_shell_command_risk(command);
-            if risk > ShellRiskCap::ReadOnly {
-                return YoloDecision::Denied {
-                    reason: format!(
-                        "Blocked by external A2A ChatTaint sandbox: shell risk is clamped to read_only during external peer turns (command requires {}).",
-                        risk.as_str()
-                    ),
-                };
-            }
-        }
-    }
-    let active =
-        resolve_for_cwd(core, cwd).or_else(|| agent_id.and_then(|id| resolve_for_agent(core, id)));
-    policy::evaluate_shell_command(active.as_ref(), command)
+    exec_policy::resolve_for_project_or_cwd(core, None, cwd, agent_id)
+        .evaluate_shell_command(command)
 }
 
 #[cfg(test)]
@@ -1225,6 +783,7 @@ mod tests {
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
     use sikemux_calls::workspace::SpacesParams;
+    use sikemux_drivers::policy::{self, YoloMode};
     use sikemux_view::device::{AccountInfo, AccountOrg, OrgRole};
     use sikemux_view::workspace::SpaceInfo;
 
@@ -1233,6 +792,7 @@ mod tests {
         canonical_policy_payload, OrgAutonomyPolicyRecord, PolicySigningKeys,
     };
     use crate::server::remote_state::RemoteParts;
+    use crate::server::shares;
     use crate::server::workspace::AddProjectParamsExt;
     use crate::server::{workspace, ServerCore};
 
@@ -1268,7 +828,7 @@ mod tests {
         std::fs::create_dir_all(&project_dir).unwrap();
 
         let core = Core::new(Default::default(), Some(&data)).unwrap();
-        core.account().stand_in(AccountInfo {
+        core.servers().primary().account.stand_in(AccountInfo {
             name: Some("Tester".into()),
             email: None,
             picture_hash: None,
@@ -1292,8 +852,11 @@ mod tests {
         if let Some(record) = policy {
             map.insert(record.org_id.clone(), record);
         }
-        core.account().set_autonomy_policies(map);
-        core.account().set_orgs_policy_reachable(reachable);
+        core.servers().primary().account.set_autonomy_policies(map);
+        core.servers()
+            .primary()
+            .account
+            .set_orgs_policy_reachable(reachable);
 
         let project = workspace::add_project(
             &core,
@@ -1517,7 +1080,9 @@ mod tests {
         sign_record(&mut record, &kp);
 
         let (_dir, core, project_path) = setup_org_project(Some(record.clone()), true).await;
-        core.account()
+        core.servers()
+            .primary()
+            .account
             .set_policy_signing_keys(Some(PolicySigningKeys::new().with_key_id("acme-k1", pk)));
 
         let (auto_mode, auto_reason) =
@@ -1545,7 +1110,7 @@ mod tests {
         tampered.max_autonomous_shell_risk = Some("unrestricted".into());
         let mut map = HashMap::new();
         map.insert(tampered.org_id.clone(), tampered);
-        core.account().set_autonomy_policies(map);
+        core.servers().primary().account.set_autonomy_policies(map);
 
         let (tampered_mode, tampered_reason) =
             enforce_launch(&core, &project_path, PermissionMode::Bypass, "claude");
@@ -1578,7 +1143,9 @@ mod tests {
         sign_record(&mut record, &kp);
 
         let (_dir, core, project_path) = setup_org_project(Some(record), true).await;
-        core.account()
+        core.servers()
+            .primary()
+            .account
             .set_policy_signing_keys(Some(PolicySigningKeys::new().with_key_id("acme-k2", pk)));
 
         let (mode, reason) = enforce_launch(&core, &project_path, PermissionMode::Bypass, "claude");
@@ -1663,17 +1230,23 @@ mod tests {
         assert_eq!(head_json["permissionPolicy"], *policy_json);
 
         // 3. Fail-closed unreachable marks unchecked: true.
-        core.account().set_autonomy_policies(HashMap::from([(
-            "org-acme".into(),
-            OrgAutonomyPolicyRecord {
-                org_id: "org-acme".into(),
-                org_name: "Acme".into(),
-                yolo_mode: Some("allowed".into()),
-                enforce_fail_closed: true,
-                ..OrgAutonomyPolicyRecord::default()
-            },
-        )]));
-        core.account().set_orgs_policy_reachable(false);
+        core.servers()
+            .primary()
+            .account
+            .set_autonomy_policies(HashMap::from([(
+                "org-acme".into(),
+                OrgAutonomyPolicyRecord {
+                    org_id: "org-acme".into(),
+                    org_name: "Acme".into(),
+                    yolo_mode: Some("allowed".into()),
+                    enforce_fail_closed: true,
+                    ..OrgAutonomyPolicyRecord::default()
+                },
+            )]));
+        core.servers()
+            .primary()
+            .account
+            .set_orgs_policy_reachable(false);
         reconcile_live_chats(&core);
         let unchecked_lock = inserted
             .chat
@@ -1690,17 +1263,23 @@ mod tests {
         );
 
         // 4. Policy relaxed back to unrestricted clears permissionPolicy to None.
-        core.account().set_autonomy_policies(HashMap::from([(
-            "org-acme".into(),
-            OrgAutonomyPolicyRecord {
-                org_id: "org-acme".into(),
-                org_name: "Acme".into(),
-                yolo_mode: Some("allowed".into()),
-                enforce_fail_closed: false,
-                ..OrgAutonomyPolicyRecord::default()
-            },
-        )]));
-        core.account().set_orgs_policy_reachable(true);
+        core.servers()
+            .primary()
+            .account
+            .set_autonomy_policies(HashMap::from([(
+                "org-acme".into(),
+                OrgAutonomyPolicyRecord {
+                    org_id: "org-acme".into(),
+                    org_name: "Acme".into(),
+                    yolo_mode: Some("allowed".into()),
+                    enforce_fail_closed: false,
+                    ..OrgAutonomyPolicyRecord::default()
+                },
+            )]));
+        core.servers()
+            .primary()
+            .account
+            .set_orgs_policy_reachable(true);
         reconcile_live_chats(&core);
         assert!(inserted
             .chat
@@ -1773,17 +1352,20 @@ mod tests {
         }
 
         // Org sync arrives disabling YOLO (while leaving Auto allowed).
-        core.account().set_autonomy_policies(HashMap::from([(
-            "org-acme".into(),
-            OrgAutonomyPolicyRecord {
-                org_id: "org-acme".into(),
-                org_name: "Acme".into(),
-                yolo_mode: Some("disabled".into()),
-                auto_mode_policy: Some("allowed".into()),
-                enforce_fail_closed: false,
-                ..OrgAutonomyPolicyRecord::default()
-            },
-        )]));
+        core.servers()
+            .primary()
+            .account
+            .set_autonomy_policies(HashMap::from([(
+                "org-acme".into(),
+                OrgAutonomyPolicyRecord {
+                    org_id: "org-acme".into(),
+                    org_name: "Acme".into(),
+                    yolo_mode: Some("disabled".into()),
+                    auto_mode_policy: Some("allowed".into()),
+                    enforce_fail_closed: false,
+                    ..OrgAutonomyPolicyRecord::default()
+                },
+            )]));
         (core.remote_above().autonomy_policies_changed)(&core);
 
         // Claude clamps from Bypass -> Auto; Antigravity (no Auto) clamps from Bypass -> Safe.
@@ -2183,7 +1765,10 @@ mod tests {
 
         // Rotating signing keys must invalidate the Ed25519 verification cache so stale
         // signatures fail closed instead of reusing the cached valid result.
-        core.account().set_policy_signing_keys(None);
+        core.servers()
+            .primary()
+            .account
+            .set_policy_signing_keys(None);
         let invalidated_view = crate::server::device_view::DeviceViewCore::workspace_view(&*core);
         let invalidated_org = invalidated_view
             .projects
@@ -2229,31 +1814,37 @@ mod tests {
         static SYNC_NEEDS_FLAG: AtomicBool = AtomicBool::new(false);
 
         fn tighten_policy_no_reconcile(core: &Core) {
-            core.account().set_autonomy_policies(HashMap::from([(
-                "org-acme".into(),
-                OrgAutonomyPolicyRecord {
-                    org_id: "org-acme".into(),
-                    org_name: "Acme".into(),
-                    yolo_mode: Some("disabled".into()),
-                    auto_mode_policy: Some("disabled".into()),
-                    enforce_fail_closed: true,
-                    ..OrgAutonomyPolicyRecord::default()
-                },
-            )]));
+            core.servers()
+                .primary()
+                .account
+                .set_autonomy_policies(HashMap::from([(
+                    "org-acme".into(),
+                    OrgAutonomyPolicyRecord {
+                        org_id: "org-acme".into(),
+                        org_name: "Acme".into(),
+                        yolo_mode: Some("disabled".into()),
+                        auto_mode_policy: Some("disabled".into()),
+                        enforce_fail_closed: true,
+                        ..OrgAutonomyPolicyRecord::default()
+                    },
+                )]));
         }
 
         fn allow_policy(core: &Core) {
-            core.account().set_autonomy_policies(HashMap::from([(
-                "org-acme".into(),
-                OrgAutonomyPolicyRecord {
-                    org_id: "org-acme".into(),
-                    org_name: "Acme".into(),
-                    yolo_mode: Some("allowed".into()),
-                    auto_mode_policy: Some("allowed".into()),
-                    enforce_fail_closed: true,
-                    ..OrgAutonomyPolicyRecord::default()
-                },
-            )]));
+            core.servers()
+                .primary()
+                .account
+                .set_autonomy_policies(HashMap::from([(
+                    "org-acme".into(),
+                    OrgAutonomyPolicyRecord {
+                        org_id: "org-acme".into(),
+                        org_name: "Acme".into(),
+                        yolo_mode: Some("allowed".into()),
+                        auto_mode_policy: Some("allowed".into()),
+                        enforce_fail_closed: true,
+                        ..OrgAutonomyPolicyRecord::default()
+                    },
+                )]));
         }
 
         struct PolicyToctouBackend;
@@ -2673,7 +2264,9 @@ mod tests {
         });
 
         let (_dir, core, project_path) = setup_org_project(Some(expired), true).await;
-        core.account()
+        core.servers()
+            .primary()
+            .account
             .set_policy_signing_keys(Some(PolicySigningKeys::new().with_key_id("acme-k1", pk)));
 
         // Before signing in the remote owner, confirm sync check fails closed with online wording
@@ -2795,7 +2388,9 @@ mod tests {
         });
 
         let (_dir, core, project_path) = setup_org_project(Some(expired.clone()), true).await;
-        core.account()
+        core.servers()
+            .primary()
+            .account
             .set_policy_signing_keys(Some(PolicySigningKeys::new().with_key_id("acme-k1", pk)));
         let primary = core.servers().primary();
         primary.remote.stand_in(
@@ -2827,7 +2422,9 @@ mod tests {
         // 3. Tampered cached signature must NEVER trigger refresh and must clamp fail-closed.
         let mut tampered = expired.clone();
         tampered.enforce_fail_closed = false;
-        core.account()
+        core.servers()
+            .primary()
+            .account
             .set_autonomy_policies(HashMap::from([("org-acme".into(), tampered)]));
         assert!(!refresh_if_expired_for_cwd(&core, &project_path).await);
         assert_eq!(
@@ -2840,7 +2437,9 @@ mod tests {
         assert!(reason.as_deref().unwrap().contains("integrity"));
 
         // 4. Server refreshes with a fresh signed policy that forbids Bypass -> STILL denies Bypass.
-        core.account()
+        core.servers()
+            .primary()
+            .account
             .set_autonomy_policies(HashMap::from([("org-acme".into(), expired)]));
         assert!(refresh_if_expired_for_cwd(&core, &project_path).await);
         assert_eq!(hits.load(Ordering::SeqCst), 3);
@@ -2882,7 +2481,9 @@ mod tests {
         });
 
         let (_dir, core, project_path) = setup_org_project(Some(expired), true).await;
-        core.account()
+        core.servers()
+            .primary()
+            .account
             .set_policy_signing_keys(Some(PolicySigningKeys::new().with_key_id("acme-k1", pk)));
         let primary = core.servers().primary();
         primary.remote.stand_in(
@@ -2949,8 +2550,9 @@ mod tests {
         ee.account.set_orgs_policy_reachable(false);
 
         let canonical_org = ee.canonical_org_id("org-acme");
+        let canonical_org_typed = sikemux_accounts::CanonicalOrgId::parse(&canonical_org).unwrap();
         let (rec, reachable, verification) =
-            account::autonomy_policy_verified(&core, &canonical_org);
+            account::autonomy_policy_verified(&core, &canonical_org_typed);
         assert!(rec.is_none());
         assert!(!reachable);
         assert!(
@@ -3001,8 +2603,9 @@ mod tests {
         let detached_entry =
             ServerEntry::from_origin("https://detached.acme.example", None, None, false).unwrap();
         let detached_org = format!("{}/org-acme", detached_entry.server_id);
+        let detached_org_typed = sikemux_accounts::CanonicalOrgId::parse(&detached_org).unwrap();
         let (rec_disc, reach_disc, ver_disc) =
-            account::autonomy_policy_verified(&core, &detached_org);
+            account::autonomy_policy_verified(&core, &detached_org_typed);
         assert!(rec_disc.is_none());
         assert!(!reach_disc);
         assert!(

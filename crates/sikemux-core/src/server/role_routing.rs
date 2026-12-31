@@ -958,7 +958,7 @@ pub(crate) fn chain_clis_for(
 fn cli_available_on_any_peer(core: &Core, cli: &str) -> bool {
     use crate::server::parts::Parts;
     use crate::server::remote_state::RemoteParts;
-    core.remote().links().into_iter().any(|link| {
+    core.servers().all_links().into_iter().any(|link| {
         core.hosts().is_connected(&link.id)
             && core.hosts().machines.get(&link.id).is_some_and(|status| {
                 !status.is_cli_auth_expired(cli) && status.cli_room(cli).is_some()

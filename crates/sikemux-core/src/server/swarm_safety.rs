@@ -1374,8 +1374,8 @@ pub(crate) async fn unfreeze_all(
     let mut handled_peer: Option<String> = None;
     if let Some(origin) = remote_spend_origin {
         let origin_linked = core
-            .remote()
-            .links()
+            .servers()
+            .all_links()
             .iter()
             .any(|link| link.id == origin.host_id);
         if origin_linked && core.hosts().reachable(&origin.host_id) {
@@ -1568,7 +1568,7 @@ async fn freeze_linked_hosts(
 ) -> Vec<RemoteFreezeResult> {
     let mut asking = JoinSet::new();
     let mut results = Vec::new();
-    for link in core.remote().links() {
+    for link in core.servers().all_links() {
         if !core.hosts().reachable(&link.id) {
             results.push(RemoteFreezeResult {
                 host_id: link.id,
@@ -1629,7 +1629,7 @@ async fn unfreeze_linked_hosts(
     skip_host_id: Option<&str>,
 ) -> Vec<(String, String)> {
     let mut asking = JoinSet::new();
-    for link in core.remote().links() {
+    for link in core.servers().all_links() {
         if skip_host_id == Some(link.id.as_str()) {
             continue;
         }
@@ -2242,7 +2242,7 @@ fn assemble_graph_telemetry(
     let local_host_id = hosts::machine::LOCAL_KEY.to_owned();
     let local_host_name = host::shown_name(core);
     let local_info = host::info();
-    let links = core.remote().links();
+    let links = core.servers().all_links();
     let link_names: HashMap<String, String> = links
         .iter()
         .map(|link| (link.id.clone(), link.name.clone()))
@@ -2563,7 +2563,8 @@ fn assemble_graph_telemetry(
     });
 
     for link in links {
-        let reachable = core.remote().endpoint().is_some() && core.hosts().is_connected(&link.id);
+        let reachable =
+            core.servers().any_endpoint_listening() && core.hosts().is_connected(&link.id);
         let status = core.hosts().machines.get(&link.id);
         let (counted_workers, counted_agents) =
             host_counts.get(&link.id).copied().unwrap_or((0, 0));

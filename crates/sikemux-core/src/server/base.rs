@@ -747,7 +747,10 @@ pub(super) fn repo_above() -> RepoAbove {
         board_ci_card: board::ci_card,
         board_check_passed: board::check_passed,
         board_record_receipt: |core, project, input| {
-            let host_key = core.remote().host_key().map(|key| key.public().to_string());
+            let host_key = core
+                .servers()
+                .any_host_key()
+                .map(|key| key.public().to_string());
             let mut new = board::verifier::NewReceipt::command(
                 input.kind,
                 input.tier,
@@ -1140,8 +1143,8 @@ fn record_process_verification_receipt(
             .or_else(|| sha.clone())
             .unwrap_or_else(|| "workspace".to_owned());
         let host_key = core_arc
-            .remote()
-            .host_key()
+            .servers()
+            .any_host_key()
             .map(|key| key.public().to_string());
         let mut new = board::verifier::NewReceipt::command(
             sikemux_view::proof::ProofKind::ProcessCheck,

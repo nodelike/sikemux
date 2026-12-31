@@ -460,9 +460,9 @@ calls! { core, client, method, params;
         let server = match &client.peer {
             Peer::Device { server_id, .. } => core
                 .servers()
-                .get_str(server_id)
+                .for_peer(server_id)
                 .ok_or_else(|| CoreError::from(super::access::UNPAIRED))?,
-            _ => core.servers().primary(),
+            _ => core.servers().personal_default(),
         };
         answer(server.account.shown())
     },
@@ -735,7 +735,7 @@ calls! { core, client, method, params;
         remote::set_require_approval_for_peer(&core, &client.peer, params)?
     },
     "tailnetOnly": NoDevice => answer(remote::TailnetOnlySetting {
-        tailnet_only: core.remote().tailnet_only(),
+        tailnet_only: core.servers().personal_default().remote.tailnet_only(),
     }),
     "setTailnetOnly": NoDevice => {
         let params: remote::TailnetOnlySetting = parse(params)?;
@@ -1660,12 +1660,18 @@ pub(crate) async fn record_write(
 pub(crate) async fn sign_peer(core: &Core, peer: &Peer, what: &str) -> CoreResult<()> {
     match peer {
         Peer::Device { server_id, .. } => {
-            let Some(server) = core.servers().get_str(server_id) else {
+            let Some(server) = core.servers().for_peer(server_id) else {
                 return Err(super::access::UNPAIRED.into());
             };
             server.remote.sign(peer, what).await
         }
-        _ => core.remote().sign(peer, what).await,
+        _ => {
+            core.servers()
+                .personal_default()
+                .remote
+                .sign(peer, what)
+                .await
+        }
     }
 }
 

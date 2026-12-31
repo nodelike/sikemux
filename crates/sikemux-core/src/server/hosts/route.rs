@@ -10,7 +10,6 @@ use crate::server::changed::What;
 use crate::server::chat_state::ChatParts;
 use crate::server::device_view::DeviceViewCore;
 use crate::server::parts::Parts;
-use crate::server::remote_state::RemoteParts;
 use crate::server::workspace_state::WorkspaceCore;
 use crate::server::workspace_state::WorkspaceParts;
 use std::collections::{HashMap, HashSet};
@@ -1500,7 +1499,7 @@ pub(crate) fn permit(core: &Core, worker: &Foreign, request_id: &str, option_id:
 pub(super) fn permit_here(core: &Core, host: &str, params: PermitParams) -> CoreResult<Value> {
     let server_id = super::server_for_link(core, host)
         .map(|s| s.server_id.to_string())
-        .unwrap_or_else(|| core.servers().primary().server_id.to_string());
+        .ok_or_else(|| CoreError::from("host is not linked on any connected server"))?;
     super::super::chat::reply_permission(
         core,
         &params.agent_id,

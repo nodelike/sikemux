@@ -229,9 +229,11 @@ impl Host {
         kept.locked().link(&me, member);
         let base = serve(kept.clone(), me).await;
         let core = Core::new(BuildIdentity::default(), None).unwrap();
-        core.remote()
+        core.servers()
+            .primary()
+            .remote
             .stand_in(secret.clone(), Some(member), Vec::new());
-        core.remote().set_accounts_api(&base);
+        core.servers().primary().remote.set_accounts_api(&base);
         let org = AccountOrg {
             id: kept.locked().org.clone(),
             name: "Team".into(),

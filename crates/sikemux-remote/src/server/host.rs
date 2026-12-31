@@ -75,10 +75,15 @@ pub fn note_account_name(name: Option<String>) {
 /// What this host is called where the person sees it: its name on the account, which the
 /// person may have chosen, else what the computer is called.
 pub fn shown_name(core: &super::Core) -> String {
+    let signed_in = core
+        .servers()
+        .all()
+        .iter()
+        .any(|server| server.remote.owner().is_some());
     let named = (ACCOUNT_NAME.lock())
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone()
-        .filter(|_| core.remote().owner().is_some());
+        .filter(|_| signed_in);
     named.unwrap_or_else(|| info().name)
 }
 

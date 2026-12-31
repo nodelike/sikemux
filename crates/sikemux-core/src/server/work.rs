@@ -69,8 +69,8 @@ pub(crate) async fn detail(
 
 fn host_summary(core: &Core) -> DeviceHostSummary {
     let host_id = core
-        .remote()
-        .host_key()
+        .servers()
+        .any_host_key()
         .map(|key| key.public().to_string())
         .unwrap_or_else(|| super::hosts::machine::LOCAL_KEY.to_owned());
     let host_name = super::host::shown_name(core);

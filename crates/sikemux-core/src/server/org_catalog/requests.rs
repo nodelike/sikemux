@@ -99,8 +99,10 @@ pub async fn approve_request(
     let response: OrgCatalogApproveRequestResponse =
         as_host_for_org(core, &params.org_id, Method::POST, &suffix, Some(body))
             .await
-            .map_err(|error| answered_elsewhere(core, &canonical_org, &request_id, error))?;
-    settle_org_project_request_ask(core, &canonical_org, &request_id, CallResult::Heard);
+            .map_err(|error| {
+                answered_elsewhere(core, canonical_org.as_str(), &request_id, error)
+            })?;
+    settle_org_project_request_ask(core, canonical_org.as_str(), &request_id, CallResult::Heard);
     sync::wake(core);
     Ok(response)
 }
@@ -131,8 +133,8 @@ pub async fn reject_request(
         Some(Value::Object(body)),
     )
     .await
-    .map_err(|error| answered_elsewhere(core, &canonical_org, &request_id, error))?;
-    settle_org_project_request_ask(core, &canonical_org, &request_id, CallResult::Heard);
+    .map_err(|error| answered_elsewhere(core, canonical_org.as_str(), &request_id, error))?;
+    settle_org_project_request_ask(core, canonical_org.as_str(), &request_id, CallResult::Heard);
     sync::wake(core);
     Ok(response)
 }

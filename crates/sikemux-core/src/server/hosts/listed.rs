@@ -34,9 +34,9 @@ fn rows_inner(core: &Core, trigger_probes: bool) -> Vec<HostRow> {
     if trigger_probes && !core.hosts().listed.swap(true, Ordering::AcqRel) {
         core.hosts().wake.now();
     }
-    let links = core.remote().links();
+    let links = core.servers().all_links();
     let installed = core.hosts().installed.locked().clone();
-    let listening = core.remote().endpoint().is_some();
+    let listening = core.servers().any_endpoint_listening();
     let mut setups: BTreeMap<String, super::install::SetupRow> =
         super::install::rows(core).into_iter().collect();
     let mut asking: Vec<String> = Vec::new();

@@ -120,7 +120,7 @@ async fn the_bar_shows_only_the_front_projects_org() {
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
     let core = Core::new(Default::default(), Some(&data)).unwrap();
-    core.account().stand_in(AccountInfo {
+    core.servers().primary().account.stand_in(AccountInfo {
         name: Some("Me".into()),
         email: None,
         picture_hash: None,
@@ -174,7 +174,7 @@ async fn live_host_presence_marks_teammate_active_without_shared_repos_and_flips
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
     let core = Core::new(Default::default(), Some(&data)).unwrap();
-    core.account().stand_in(AccountInfo {
+    core.servers().primary().account.stand_in(AccountInfo {
         name: Some("Me".into()),
         email: None,
         picture_hash: None,
@@ -283,7 +283,7 @@ async fn unshared_polyrepo_with_teammate_child_share_connects_presence_and_org_s
     std::fs::create_dir_all(&data).unwrap();
     std::fs::create_dir_all(parent.join("northstar-web")).unwrap();
     let core = Core::new(Default::default(), Some(&data)).unwrap();
-    core.account().stand_in(AccountInfo {
+    core.servers().primary().account.stand_in(AccountInfo {
         name: Some("Sam".into()),
         email: None,
         picture_hash: None,

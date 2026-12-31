@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use sha2::{Digest, Sha256};
+use sikemux_accounts::{CanonicalOrgId, RawOrgId, ServerId};
 use sikemux_calls::org_catalog::OrgCatalogConnectProjectParams;
 use sikemux_git::remote::ProjectIdentities;
 use sikemux_process::files::real_path;
@@ -64,27 +65,32 @@ pub(crate) fn key(identity: &str) -> String {
     hex
 }
 
-fn normalize_raw_org_for_key(org: &str) -> String {
-    let (is_non_cloud, raw_org) = match sikemux_accounts::OrgRef::parse(org) {
-        Some(parsed) => (!parsed.server_id.is_cloud(), parsed.org_id),
-        None => (false, org.trim().to_owned()),
-    };
-    if let Ok(parsed) = uuid::Uuid::parse_str(&raw_org) {
-        parsed.hyphenated().to_string()
-    } else if is_non_cloud {
-        raw_org.to_ascii_lowercase()
-    } else {
-        raw_org
-    }
-}
-
-/// Canonical hashed project key for an org catalog project (`sha256("orgproj:<raw_org>:<id>")`).
-pub(crate) fn org_project_key(org_id: &str, org_project_id: &str) -> String {
-    let normalized_org = normalize_raw_org_for_key(org_id);
+/// Canonical hashed project key for an org catalog project (`sha256("orgproj:<raw_org>:<id>")`),
+/// taking a compile-time `RawOrgId` + owning `ServerId` so callers cannot pass a server-prefixed
+/// `CanonicalOrgId` or mis-normalize Cloud vs EE casing.
+pub(crate) fn org_project_key(
+    org_id: &RawOrgId,
+    server_id: &ServerId,
+    org_project_id: &str,
+) -> String {
+    let normalized_org = org_id.normalized_for_server_key(server_id);
     key(&org_project_identity(
         &normalized_org,
         org_project_id.trim(),
     ))
+}
+
+/// Derives `org_project_key` from a typed [`CanonicalOrgId`].
+pub(crate) fn org_project_key_for_canonical(org: &CanonicalOrgId, org_project_id: &str) -> String {
+    org_project_key(&org.raw_org_id(), &org.server_id(), org_project_id)
+}
+
+/// Parses a wire/storage org string into [`CanonicalOrgId`] and computes `org_project_key`.
+pub(crate) fn org_project_key_str(org_id: &str, org_project_id: &str) -> String {
+    if let Some(canonical) = CanonicalOrgId::parse(org_id) {
+        return org_project_key_for_canonical(&canonical, org_project_id);
+    }
+    key(&org_project_identity(org_id.trim(), org_project_id.trim()))
 }
 
 /// True when `identity` is a synthetic workspace or org-project identity rather than a git remote.
@@ -92,17 +98,25 @@ pub(crate) fn is_non_git_identity(identity: &str) -> bool {
     is_workspace_identity(identity) || is_org_project_identity(identity)
 }
 
-/// Resolves an org identifier (raw or `<server>/<org>`) to its canonical form when a connected
+/// Resolves an org identifier (raw or `<server>/<org>`) to its typed [`CanonicalOrgId`] when valid.
+pub(crate) fn canonical_org_id_typed(core: &Core, raw: &str) -> Option<CanonicalOrgId> {
+    let parsed = CanonicalOrgId::parse(raw)?;
+    if let Some((server, raw_org)) = core.servers().for_org(&parsed) {
+        return Some(server.canonical_org(&raw_org));
+    }
+    Some(parsed)
+}
+
+/// Resolves an org identifier (raw or `<server>/<org>`) to its canonical string when a connected
 /// server owns it, otherwise returns the trimmed input unchanged.
 pub(crate) fn canonical_org_id(core: &Core, raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    if let Some((server, raw_org)) = core.servers().for_org_str(trimmed) {
-        return server.canonical_org_id(&raw_org);
-    }
-    trimmed.to_owned()
+    canonical_org_id_typed(core, trimmed)
+        .map(CanonicalOrgId::into_inner)
+        .unwrap_or_else(|| trimmed.to_owned())
 }
 
 /// Canonical org ID equality check across raw and server-prefixed org IDs.
@@ -117,25 +131,11 @@ pub(crate) fn orgs_equal(core: &Core, a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
-    let ca = canonical_org_id(core, a);
-    let cb = canonical_org_id(core, b);
-    if ca == cb {
-        return true;
-    }
     match (
-        sikemux_accounts::OrgRef::parse(&ca),
-        sikemux_accounts::OrgRef::parse(&cb),
+        canonical_org_id_typed(core, a),
+        canonical_org_id_typed(core, b),
     ) {
-        (Some(pa), Some(pb)) => {
-            if pa.server_id != pb.server_id {
-                return false;
-            }
-            if !pa.server_id.is_cloud() || uuid::Uuid::parse_str(&pa.org_id).is_ok() {
-                pa.org_id.eq_ignore_ascii_case(&pb.org_id)
-            } else {
-                pa.org_id == pb.org_id
-            }
-        }
+        (Some(ca), Some(cb)) => ca.same_org(&cb),
         _ => false,
     }
 }
@@ -205,9 +205,24 @@ pub(crate) fn project_renamed(core: &Core, old_root: &Path, new_root: &Path) {
     }
 }
 
-pub(crate) fn org_space_key(org: &str) -> String {
-    let normalized = normalize_raw_org_for_key(org);
+/// Canonical hashed space key for an org space (`sha256("org-space:<raw_org>")`),
+/// taking a compile-time `RawOrgId` + owning `ServerId`.
+pub(crate) fn org_space_key(org: &RawOrgId, server_id: &ServerId) -> String {
+    let normalized = org.normalized_for_server_key(server_id);
     key(&format!("org-space:{normalized}"))
+}
+
+/// Derives `org_space_key` from a typed [`CanonicalOrgId`].
+pub(crate) fn org_space_key_for_canonical(org: &CanonicalOrgId) -> String {
+    org_space_key(&org.raw_org_id(), &org.server_id())
+}
+
+/// Parses a wire/storage org string into [`CanonicalOrgId`] and computes `org_space_key`.
+pub(crate) fn org_space_key_str(org: &str) -> String {
+    if let Some(canonical) = CanonicalOrgId::parse(org) {
+        return org_space_key_for_canonical(&canonical);
+    }
+    key(&format!("org-space:{}", org.trim()))
 }
 
 fn known_project_for_path(core: &Core, path: &Path) -> Option<ProjectInfo> {
@@ -471,24 +486,10 @@ pub(crate) fn project_org(core: &Core, path: &Path) -> Option<String> {
 }
 
 /// Returns the connected server to use for personal (non-org-bounded) operations:
-/// Cloud (`primary()`) when signed in, otherwise the sole signed-in server (supporting EE-only
-/// accounts without Cloud sign-in), falling back to `primary()` when signed out everywhere.
+/// dynamic primary when signed in, otherwise the sole signed-in server (supporting EE-only
+/// accounts without Cloud sign-in), falling back to primary when signed out everywhere.
 pub(crate) fn default_personal_server(core: &Core) -> Arc<crate::server::registry::ServerContext> {
-    let primary = core.servers().primary();
-    if primary.remote.signed_in_api().is_some() || primary.remote.owner().is_some() {
-        return primary;
-    }
-    let mut signed_in = core
-        .servers()
-        .list()
-        .into_iter()
-        .filter(|s| s.remote.signed_in_api().is_some() || s.remote.owner().is_some());
-    if let Some(only) = signed_in.next() {
-        if signed_in.next().is_none() {
-            return only;
-        }
-    }
-    primary
+    core.servers().personal_default()
 }
 
 /// Returns the connected server for a personal (non-org-bounded) operation invoked by `peer`:
@@ -501,7 +502,7 @@ pub(crate) fn personal_server_for_peer(
     match peer {
         super::access::Peer::Device { server_id, .. } => core
             .servers()
-            .get_str(server_id)
+            .for_peer(server_id)
             .ok_or_else(|| crate::server::CoreError::from(super::access::UNPAIRED)),
         _ => Ok(default_personal_server(core)),
     }
@@ -706,14 +707,14 @@ pub(crate) fn share_keys(core: &Core, path: &Path) -> Vec<String> {
     let folder = path.to_string_lossy();
     if let Some(link) = project_org_link(core, &folder) {
         let canonical = canonical_org_id(core, &link.org_id);
-        let mut keys = vec![org_project_key(&canonical, &link.org_project_id)];
+        let mut keys = vec![org_project_key_str(&canonical, &link.org_project_id)];
         if link.org_id != canonical {
-            keys.push(org_project_key(&link.org_id, &link.org_project_id));
+            keys.push(org_project_key_str(&link.org_id, &link.org_project_id));
         }
         return keys;
     }
     if let Some(org) = space_home_org(core, &folder) {
-        return vec![org_space_key(&org)];
+        return vec![org_space_key_str(&org)];
     }
     Vec::new()
 }

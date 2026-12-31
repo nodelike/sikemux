@@ -2436,7 +2436,7 @@ mod remote_only_tests {
 
         let core = Core::new(Default::default(), Some(&data)).expect("core");
         enable_test_launchers(&core, tmp.path());
-        core.account().stand_in(AccountInfo {
+        core.servers().primary().account.stand_in(AccountInfo {
             name: Some("Tester".into()),
             email: None,
             picture_hash: None,
@@ -2456,7 +2456,10 @@ mod remote_only_tests {
                 logo: None,
             }],
         });
-        core.account().set_orgs_policy_reachable(true);
+        core.servers()
+            .primary()
+            .account
+            .set_orgs_policy_reachable(true);
 
         let project = add_project(&core, AddProjectParams::at(repo.clone()))
             .await
@@ -2502,7 +2505,10 @@ mod remote_only_tests {
                 ..OrgAutonomyPolicyRecord::default()
             },
         );
-        core.account().set_autonomy_policies(disabled_map);
+        core.servers()
+            .primary()
+            .account
+            .set_autonomy_policies(disabled_map);
 
         assert_eq!(
             remote_worker_permission_mode(&core, &yolo_lead, &project.id, &repo, "antigravity"),
@@ -2563,7 +2569,10 @@ mod remote_only_tests {
                 ..OrgAutonomyPolicyRecord::default()
             },
         );
-        core.account().set_autonomy_policies(internal_map);
+        core.servers()
+            .primary()
+            .account
+            .set_autonomy_policies(internal_map);
         assert_eq!(
             remote_worker_permission_mode(&core, &yolo_lead, &project.id, &repo, "antigravity"),
             PermissionMode::Bypass
@@ -2626,7 +2635,10 @@ mod remote_only_tests {
                 ..OrgAutonomyPolicyRecord::default()
             },
         );
-        core.account().set_autonomy_policies(capped_map);
+        core.servers()
+            .primary()
+            .account
+            .set_autonomy_policies(capped_map);
         assert_eq!(
             remote_worker_permission_mode(&core, &yolo_lead, &project.id, &repo, "antigravity"),
             PermissionMode::WorkspaceWrite

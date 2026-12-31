@@ -336,8 +336,16 @@ async fn emit_harness_card_and_harness_state_push_clear_expired_auth_and_wake_ag
         last_seen: None,
         addresses: vec!["127.0.0.1:1".into()],
     };
-    core.remote().inner.locked().stored.enabled = true;
-    core.remote()
+    core.servers()
+        .primary()
+        .remote
+        .inner
+        .locked()
+        .stored
+        .enabled = true;
+    core.servers()
+        .primary()
+        .remote
         .add_link(nexus.clone(), AdmittedBy::Ticket)
         .unwrap();
 
@@ -487,8 +495,18 @@ async fn sign_in_tool_reauth_forces_waiting_card_for_own_linked_host() {
         last_seen: None,
         addresses: vec!["127.0.0.1:1".into()],
     };
-    core.remote().inner.locked().stored.enabled = true;
-    core.remote().add_link(temple, AdmittedBy::Ticket).unwrap();
+    core.servers()
+        .primary()
+        .remote
+        .inner
+        .locked()
+        .stored
+        .enabled = true;
+    core.servers()
+        .primary()
+        .remote
+        .add_link(temple, AdmittedBy::Ticket)
+        .unwrap();
 
     // Even without an auth_expired flag, reauth: true emits an open card targeting temple.
     let request = HarnessRequest {
@@ -548,8 +566,18 @@ async fn add_account_validates_harnesses_and_emits_waiting_card_for_local_and_re
         last_seen: None,
         addresses: vec!["127.0.0.1:1".into()],
     };
-    core.remote().inner.locked().stored.enabled = true;
-    core.remote().add_link(temple, AdmittedBy::Ticket).unwrap();
+    core.servers()
+        .primary()
+        .remote
+        .inner
+        .locked()
+        .stored
+        .enabled = true;
+    core.servers()
+        .primary()
+        .remote
+        .add_link(temple, AdmittedBy::Ticket)
+        .unwrap();
 
     // Missing harnesses must fail clearly.
     let no_harnesses = HarnessRequest {
@@ -678,8 +706,16 @@ async fn add_account_card_ignores_passive_ready_and_completes_on_added_account_s
         last_seen: None,
         addresses: vec!["127.0.0.1:1".into()],
     };
-    core.remote().inner.locked().stored.enabled = true;
-    core.remote()
+    core.servers()
+        .primary()
+        .remote
+        .inner
+        .locked()
+        .stored
+        .enabled = true;
+    core.servers()
+        .primary()
+        .remote
         .add_link(temple.clone(), AdmittedBy::Ticket)
         .unwrap();
 

@@ -1516,19 +1516,11 @@ pub(crate) async fn resume_baton(
 }
 
 fn own_host_id(core: &Core) -> Option<String> {
-    core.remote().core_id().or_else(|| {
-        core.servers()
-            .list()
-            .into_iter()
-            .find_map(|server| server.remote.core_id())
-    })
+    core.servers().any_core_id()
 }
 
 fn is_own_host_id(core: &Core, host_id: &str) -> bool {
-    core.servers()
-        .list()
-        .into_iter()
-        .any(|server| server.remote.core_id().as_deref() == Some(host_id))
+    core.servers().is_own_host_id(host_id)
 }
 
 #[cfg(test)]

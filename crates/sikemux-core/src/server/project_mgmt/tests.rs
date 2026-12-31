@@ -3824,13 +3824,13 @@ async fn org_space_chief_publish_org_and_create_org_connect_org_ref_end_to_end()
         Core::new(Default::default(), Some(&dir.path().join("data"))).expect("core with data_dir");
 
     let (base_url, mock_projects) = spawn_mock_ee_catalog_server("org_nodelike", Vec::new()).await;
-    core.remote().stand_in(
+    core.servers().primary().remote.stand_in(
         iroh::SecretKey::generate(),
         Some("member-kishore"),
         Vec::new(),
     );
-    core.remote().set_accounts_api(&base_url);
-    core.account().stand_in(AccountInfo {
+    core.servers().primary().remote.set_accounts_api(&base_url);
+    core.servers().primary().account.stand_in(AccountInfo {
         name: Some("Kishore".into()),
         email: None,
         picture_hash: None,
@@ -4554,10 +4554,13 @@ async fn revoked_org_projects_in_space_are_listed_and_relinkable_without_cross_o
         vec![new_alpha.clone(), new_beta.clone(), new_gamma.clone()],
     )
     .await;
-    core.remote()
-        .stand_in(iroh::SecretKey::generate(), Some("member-1"), Vec::new());
-    core.remote().set_accounts_api(&base_url);
-    core.account().stand_in(AccountInfo {
+    core.servers().primary().remote.stand_in(
+        iroh::SecretKey::generate(),
+        Some("member-1"),
+        Vec::new(),
+    );
+    core.servers().primary().remote.set_accounts_api(&base_url);
+    core.servers().primary().account.stand_in(AccountInfo {
         name: Some("Tester".into()),
         email: None,
         picture_hash: None,

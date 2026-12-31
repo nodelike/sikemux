@@ -219,7 +219,7 @@ async fn send_work_request_inner(
     let project_binding = if let Some(pid) = org_project_id.as_ref() {
         ProjectBinding::ProjectUid(pid.clone())
     } else if is_space_home || project_key.is_empty() {
-        ProjectBinding::ProjectUid(shares::org_space_key(&params.org))
+        ProjectBinding::ProjectUid(shares::org_space_key_str(&params.org))
     } else {
         ProjectBinding::RepoHash(project_key.clone())
     };
@@ -350,7 +350,7 @@ fn build_work_status_message(
     let project_binding = ProjectBinding::ProjectUid(
         clean_org_project_id
             .clone()
-            .unwrap_or_else(|| shares::org_space_key(org)),
+            .unwrap_or_else(|| shares::org_space_key_str(org)),
     );
     PeerAgentMessage {
         message_id: format!("work-status:{request_id}:{stage}"),

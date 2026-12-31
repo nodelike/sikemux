@@ -48,7 +48,8 @@ fn remote_core(dir: &Path, secret: &iroh::SecretKey) -> Arc<Core> {
     use sikemux_process::sync::Locked;
     let core = Core::new(Default::default(), Some(dir)).expect("core");
     {
-        let mut inner = core.remote().inner.locked();
+        let primary = core.servers().primary();
+        let mut inner = primary.remote.inner.locked();
         inner.direct_only = true;
         inner.secret = Some(secret.clone());
         inner.stored.owner = Some("user_2test".into());
@@ -84,7 +85,9 @@ async fn link_cores(
     let b = remote_core(b_dir, ep_b.secret_key());
     let id_a = ep_a.id().to_string();
     let id_b = ep_b.id().to_string();
-    a.remote()
+    a.servers()
+        .primary()
+        .remote
         .add_link(
             StoredLink {
                 id: id_b.clone(),
@@ -98,7 +101,9 @@ async fn link_cores(
             AdmittedBy::Ticket,
         )
         .expect("link b on a");
-    b.remote()
+    b.servers()
+        .primary()
+        .remote
         .add_link(
             StoredLink {
                 id: id_a.clone(),

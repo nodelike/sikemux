@@ -86,7 +86,7 @@ pub async fn register(core: &Core, registration: &ShareRegistration) -> CoreResu
         .for_org_str(&registration.org)
         .ok_or_else(|| CoreError::from("no connected server owns that organization"))?;
     let outbound = ShareRegistration {
-        org: raw_org,
+        org: raw_org.into_inner(),
         project: registration.project.clone(),
         host: registration.host.clone(),
         repo: registration.repo.clone(),
@@ -117,7 +117,7 @@ pub async fn move_share(core: &Core, share: &ShareMove) -> CoreResult<()> {
         .for_org_str(&share.org)
         .ok_or_else(|| CoreError::from("no connected server owns that organization"))?;
     let outbound = ShareMove {
-        org: raw_org,
+        org: raw_org.into_inner(),
         project: share.project.clone(),
         host: share.host.clone(),
     };
@@ -238,7 +238,7 @@ pub async fn request_repo_approval(
         .servers()
         .for_org_str(org)
         .ok_or_else(|| CoreError::from("no connected server owns that organization"))?;
-    let path = format!("/v1/orgs/{raw_org}/repo-requests");
+    let path = format!("/v1/orgs/{}/repo-requests", raw_org.as_str());
     let body = OrgRepoRequestCreate {
         target: target.to_owned(),
     };
@@ -262,7 +262,7 @@ pub async fn remove(core: &Core, removal: &ShareRemoval) -> CoreResult<()> {
         .for_org_str(&removal.org)
         .ok_or_else(|| CoreError::from("no connected server owns that organization"))?;
     let outbound = ShareRemoval {
-        org: raw_org,
+        org: raw_org.into_inner(),
         project: removal.project.clone(),
     };
     let body = serde_json::to_value(&outbound)?;
@@ -285,7 +285,7 @@ pub async fn ticket(core: &Core, request: &PeerTicketRequest) -> CoreResult<Peer
         .for_org_str(&request.org)
         .ok_or_else(|| CoreError::from("no connected server owns that organization"))?;
     let outbound = PeerTicketRequest {
-        org: raw_org,
+        org: raw_org.into_inner(),
         host: request.host.clone(),
     };
     ticket_on(core, &server, &outbound).await

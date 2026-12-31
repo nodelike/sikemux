@@ -3267,7 +3267,7 @@ pub(crate) async fn purge_revoked_org_project(core: &Arc<Core>, revoked: &Revoke
     let raw_org = core
         .servers()
         .for_org_str(&revoked.org_id)
-        .map(|(_, raw)| raw)
+        .map(|(_, raw)| raw.into_inner())
         .unwrap_or_else(|| revoked.org_id.clone());
 
     // 1. Org memory RAM + SQLite + local markdown mirror + Cloud State scope epoch keys.
@@ -3293,18 +3293,21 @@ pub(crate) async fn purge_revoked_org_project(core: &Arc<Core>, revoked: &Revoke
     }
 
     // 2. Cached org vault project entries (and whole-org PDEK/keys on org removal).
-    let mut project_keys = vec![shares::org_project_key(
+    let mut project_keys = vec![shares::org_project_key_str(
         &canonical_org,
         &revoked.org_project_id,
     )];
     if canonical_org != revoked.org_id {
-        project_keys.push(shares::org_project_key(
+        project_keys.push(shares::org_project_key_str(
             &revoked.org_id,
             &revoked.org_project_id,
         ));
     }
     if raw_org != canonical_org && raw_org != revoked.org_id {
-        project_keys.push(shares::org_project_key(&raw_org, &revoked.org_project_id));
+        project_keys.push(shares::org_project_key_str(
+            &raw_org,
+            &revoked.org_project_id,
+        ));
     }
     let member_ids = core.peer().registry_member_ids(core, &revoked.org_id);
     crate::server::vault::org::evict_project_cache(
@@ -4009,7 +4012,7 @@ pub(crate) async fn reconcile_cached_local(
         let raw_org = core
             .servers()
             .for_org_str(&canonical_org)
-            .map(|(_, raw)| raw);
+            .map(|(_, raw)| raw.into_inner());
         super::super::triggers::cloud::enforce_org_catalog_revocation_epochs(
             core,
             &canonical_org,
@@ -4102,7 +4105,7 @@ pub(crate) async fn sync_all(
     let target_orgs: Vec<String> = match only_org.map(str::trim).filter(|s| !s.is_empty()) {
         Some(requested) => {
             let (_, _, canonical) = super::resolve_org_server(core, requested)?;
-            vec![canonical]
+            vec![canonical.into_inner()]
         }
         None => shown_orgs.iter().map(|org| org.id.clone()).collect(),
     };
@@ -4131,64 +4134,63 @@ pub(crate) async fn sync_all(
             let active_set: HashSet<String> = shown_orgs.iter().map(|org| org.id.clone()).collect();
             super::requests::settle_removed_org_project_request_asks(core, &active_set);
             let workspaces = core.workspaces();
-            let org_revoked = workspaces.mutate_projects(|projects, spaces, _| {
-                // Preserve org display names and logos before whole-org revocation so 0-repo
-                // projects can still match, auto-rebind, and show their org mark after delayed
-                // membership. Prefer the authoritative org record; only fall back to a dedicated
-                // non-"Work" org Space when the org is no longer in `active_set`.
-                for project in projects.iter_mut() {
-                    let Some(link) = project.org_project.as_mut() else {
-                        continue;
-                    };
-                    if let Some(org) = shares::known_org(core, &link.org_id).or_else(|| {
-                        shown_orgs
-                            .iter()
-                            .find(|org| shares::orgs_equal(core, &org.id, &link.org_id))
-                            .cloned()
-                    }) {
-                        if link.org_name.is_none() {
-                            let trimmed = org.name.trim();
-                            if !trimmed.is_empty() {
-                                link.org_name = Some(trimmed.to_owned());
+            let org_revoked =
+                workspaces.mutate_projects(|projects, spaces, _| {
+                    // Preserve org display names and logos before whole-org revocation so 0-repo
+                    // projects can still match, auto-rebind, and show their org mark after delayed
+                    // membership. Prefer the authoritative org record; only fall back to a dedicated
+                    // non-"Work" org Space when the org is no longer in `active_set`.
+                    for project in projects.iter_mut() {
+                        let Some(link) = project.org_project.as_mut() else {
+                            continue;
+                        };
+                        if let Some(org) = shares::known_org(core, &link.org_id).or_else(|| {
+                            shown_orgs
+                                .iter()
+                                .find(|org| shares::orgs_equal(core, &org.id, &link.org_id))
+                                .cloned()
+                        }) {
+                            if link.org_name.is_none() {
+                                let trimmed = org.name.trim();
+                                if !trimmed.is_empty() {
+                                    link.org_name = Some(trimmed.to_owned());
+                                }
+                            }
+                            if link.org_logo.is_none() {
+                                link.org_logo = org.logo;
                             }
                         }
-                        if link.org_logo.is_none() {
-                            link.org_logo = org.logo;
+                        if link.org_name.is_some()
+                            || active_set
+                                .iter()
+                                .any(|active| org_ids_match(active, &link.org_id))
+                        {
+                            continue;
+                        }
+                        if let Some(name) = spaces.iter().find_map(|space| {
+                            space
+                                .org_id
+                                .as_deref()
+                                .is_some_and(|oid| org_ids_match(oid, &link.org_id))
+                                .then(|| usable_org_space_name(space))
+                                .flatten()
+                        }) {
+                            link.org_name = Some(name.to_owned());
                         }
                     }
-                    if link.org_name.is_some()
-                        || active_set
-                            .iter()
-                            .any(|active| org_ids_match(active, &link.org_id))
-                    {
-                        continue;
-                    }
-                    if let Some(name) = spaces.iter().find_map(|space| {
-                        space
-                            .org_id
-                            .as_deref()
-                            .is_some_and(|oid| org_ids_match(oid, &link.org_id))
-                            .then(|| usable_org_space_name(space))
-                            .flatten()
-                    }) {
-                        link.org_name = Some(name.to_owned());
-                    }
-                }
-                Ok(revoke_removed_orgs_detailed(
-                    projects,
-                    &active_set,
-                    |org_id| match core.servers().for_org_str(org_id) {
-                        Some((server, _)) => server.account.shown().is_some(),
-                        None => {
-                            sikemux_accounts::OrgRef::parse(org_id).is_some_and(|parsed| {
-                                core.servers().get(&parsed.server_id).is_none()
-                            }) || core.servers().primary().account.shown().is_some()
-                        }
-                    },
-                    |path| workspaces.is_managed_project(path),
-                    now_ms,
-                ))
-            })?;
+                    Ok(revoke_removed_orgs_detailed(
+                        projects,
+                        &active_set,
+                        |org_id| match core.servers().for_org_str(org_id) {
+                            Some((server, _)) => server.account.shown().is_some(),
+                            None => sikemux_accounts::CanonicalOrgId::parse(org_id).is_some_and(
+                                |parsed| core.servers().get(&parsed.server_id()).is_none(),
+                            ),
+                        },
+                        |path| workspaces.is_managed_project(path),
+                        now_ms,
+                    ))
+                })?;
             if !org_revoked.revoked.is_empty() {
                 summary.projects_revoked += org_revoked.revoked.len();
                 revoked_details.extend(org_revoked.revoked);
@@ -4207,21 +4209,24 @@ pub(crate) async fn sync_all(
             core.org_catalog_sync()
                 .etags
                 .locked()
-                .get(&canonical_org)
+                .get(canonical_org.as_str())
                 .cloned()
         } else {
             None
         };
         let fetch_result =
             super::fetch_catalog_if_modified(core, org_id, cached_etag.as_deref()).await;
-        if core.servers().for_org_str(&canonical_org).is_none() {
+        if core.servers().for_org(&canonical_org).is_none() {
             continue;
         }
         let catalog = match fetch_result {
             Ok(super::CatalogFetch::NotModified) => {
                 core.org_catalog_sync()
-                    .touch_synced_at(&canonical_org, now_ms);
-                match core.org_catalog_sync().cached_catalog(&canonical_org) {
+                    .touch_synced_at(canonical_org.as_str(), now_ms);
+                match core
+                    .org_catalog_sync()
+                    .cached_catalog(canonical_org.as_str())
+                {
                     Some(cached) => cached,
                     None => {
                         summary.synced_orgs += 1;
@@ -4231,9 +4236,10 @@ pub(crate) async fn sync_all(
             }
             Ok(super::CatalogFetch::Modified { catalog, etag }) => {
                 let known = core.org_catalog_sync().creates_in();
-                any_changed |= known.get(&canonical_org) != Some(&catalog.can_create_projects);
+                any_changed |=
+                    known.get(canonical_org.as_str()) != Some(&catalog.can_create_projects);
                 core.org_catalog_sync().store_cached(
-                    canonical_org.clone(),
+                    canonical_org.as_str().to_owned(),
                     catalog.clone(),
                     etag,
                     now_ms,
@@ -4252,8 +4258,8 @@ pub(crate) async fn sync_all(
                 }
                 eprintln!("sikemux core: {canonical_org} did not show its projects: {error}");
                 summary.forbidden.push(
-                    shares::known_org(core, &canonical_org)
-                        .map_or_else(|| canonical_org.clone(), |org| org.name),
+                    shares::known_org(core, canonical_org.as_str())
+                        .map_or_else(|| canonical_org.as_str().to_owned(), |org| org.name),
                 );
                 continue;
             }
@@ -4266,17 +4272,17 @@ pub(crate) async fn sync_all(
             }
         };
 
-        synced_catalogs.push((canonical_org.clone(), catalog.clone()));
+        synced_catalogs.push((canonical_org.as_str().to_owned(), catalog.clone()));
         super::super::triggers::cloud::enforce_org_catalog_revocation_epochs(
             core,
-            &canonical_org,
-            Some(&raw_org),
+            canonical_org.as_str(),
+            Some(raw_org.as_str()),
             &catalog,
         );
 
         let Some(outcome) = reconcile_single_org_in_workspace(
             core,
-            &canonical_org,
+            canonical_org.as_str(),
             &catalog,
             &known_identities,
             now_ms,
@@ -5213,7 +5219,7 @@ mod tests {
         let proj = add_project(&core, AddProjectParams::at(repo_dir.clone()))
             .await
             .unwrap();
-        let proj_key = crate::server::shares::org_project_key("org-acme", "op-revoked");
+        let proj_key = crate::server::shares::org_project_key_str("org-acme", "op-revoked");
 
         // (1) Seed org memory in RAM + SQLite.
         let mem_key =

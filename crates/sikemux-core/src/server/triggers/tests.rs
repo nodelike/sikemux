@@ -588,9 +588,11 @@ async fn mirrored_webhook_delivery_returns_unhandled_without_deleting_remote_hoo
 
     let dir = tempfile::tempdir().unwrap();
     let core = Core::new(Default::default(), Some(dir.path())).unwrap();
-    core.remote()
+    core.servers()
+        .primary()
+        .remote
         .stand_in(SecretKey::generate(), Some("user_2abc"), Vec::new());
-    core.remote().set_accounts_api(&base);
+    core.servers().primary().remote.set_accounts_api(&base);
 
     let project_dir = dir.path().join("repo-takeover");
     std::fs::create_dir_all(&project_dir).unwrap();
@@ -832,7 +834,12 @@ async fn standby_or_unleased_webhook_delivery_defers_for_retry_while_filtered_an
 
     // 4. Once this host acquires the lease, retrying the SAME delivery ID succeeds and creates a card.
     assert!(core.leases().release(&identity, "host-other", now));
-    let this_host = core.remote().core_id().unwrap_or_default();
+    let this_host = core
+        .servers()
+        .primary()
+        .remote
+        .core_id()
+        .unwrap_or_default();
     core.leases()
         .acquire(
             &identity,
@@ -933,9 +940,11 @@ async fn scope_sealed_webhook_unseals_filters_dedupes_and_never_deletes_unowned_
 
     let dir = tempfile::tempdir().unwrap();
     let core = Core::new(Default::default(), Some(dir.path())).unwrap();
-    core.remote()
+    core.servers()
+        .primary()
+        .remote
         .stand_in(SecretKey::generate(), Some("user_2abc"), Vec::new());
-    core.remote().set_accounts_api(&base);
+    core.servers().primary().remote.set_accounts_api(&base);
 
     let project_dir = dir.path().join("sealed-repo");
     std::fs::create_dir_all(&project_dir).unwrap();
@@ -1258,7 +1267,9 @@ async fn offline_fallback_and_cloud_delivery_dedupe_and_failover() {
 
     let dir = tempfile::tempdir().unwrap();
     let core = Core::new(Default::default(), Some(dir.path())).unwrap();
-    core.remote()
+    core.servers()
+        .primary()
+        .remote
         .stand_in(SecretKey::generate(), Some("user_2abc"), Vec::new());
 
     let project_dir = dir.path().join("cloud-sched-proj");
@@ -1689,8 +1700,11 @@ async fn phase3_repo_path_rebasing_resolution_and_missing_repo_failover() {
     //    so a capable host with the repo checked out can claim it.
     let dir = tempfile::tempdir().unwrap();
     let core = Core::new(Default::default(), Some(dir.path())).unwrap();
-    core.remote()
-        .stand_in(SecretKey::generate(), Some("user_repo_test"), Vec::new());
+    core.servers().primary().remote.stand_in(
+        SecretKey::generate(),
+        Some("user_repo_test"),
+        Vec::new(),
+    );
     let project_dir = dir.path().join("non-matching-project");
     std::fs::create_dir_all(&project_dir).unwrap();
     let project = add_project(&core, AddProjectParams::at(project_dir))
@@ -1823,8 +1837,11 @@ async fn cloud_triggers_enforce_revocation_epochs_and_inactive_org_projects() {
 
     let dir = tempfile::tempdir().unwrap();
     let core = Core::new(Default::default(), Some(dir.path())).unwrap();
-    core.remote()
-        .stand_in(SecretKey::generate(), Some("user_rev_test"), Vec::new());
+    core.servers().primary().remote.stand_in(
+        SecretKey::generate(),
+        Some("user_rev_test"),
+        Vec::new(),
+    );
 
     let project_dir = dir.path().join("org-rev-project");
     std::fs::create_dir_all(&project_dir).unwrap();

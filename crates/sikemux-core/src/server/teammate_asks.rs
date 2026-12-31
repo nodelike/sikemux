@@ -1727,7 +1727,6 @@ fn owner_name_for_org(core: &Core, org: &str) -> String {
         .for_org_str(org)
         .and_then(|(server, _)| server.account.shown())
         .and_then(|account| account.name)
-        .or_else(|| core.account().shown().and_then(|account| account.name))
         .unwrap_or_else(|| "a teammate".to_owned())
 }
 

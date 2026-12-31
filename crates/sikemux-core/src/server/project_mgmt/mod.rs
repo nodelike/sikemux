@@ -5446,7 +5446,8 @@ pub(crate) async fn publish_for_person(
     core: &Arc<Core>,
     params: OrgCatalogPublishParams,
 ) -> CoreResult<ProjectInfo> {
-    let (_, _, org_id) = org_catalog::resolve_org_server(core, &params.org_id)?;
+    let (_, _, canonical_org) = org_catalog::resolve_org_server(core, &params.org_id)?;
+    let org_id = canonical_org.into_inner();
     let project = core
         .workspaces()
         .project_info(&params.project_id)
@@ -5525,7 +5526,7 @@ async fn publish_project(
         ));
     }
     let canonical_org = org_catalog::resolve_org_server(core, &org_id)
-        .map(|(_, _, canonical)| canonical)
+        .map(|(_, _, canonical)| canonical.into_inner())
         .unwrap_or_else(|_| canonical_org_key(&org_id));
     let cached_catalog = core
         .org_catalog_sync()

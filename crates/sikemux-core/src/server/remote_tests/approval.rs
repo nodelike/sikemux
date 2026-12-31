@@ -101,10 +101,12 @@ impl Host {
             .collect();
         let (base, asked) = accounts_server(hosts).await;
         let core = Core::new(BuildIdentity::default(), None).unwrap();
-        core.remote()
+        core.servers()
+            .primary()
+            .remote
             .stand_in(secret.clone(), Some(ACCOUNT), Vec::new());
-        core.remote().listen_on_loopback();
-        core.remote().set_accounts_api(&base);
+        core.servers().primary().remote.listen_on_loopback();
+        core.servers().primary().remote.set_accounts_api(&base);
         if lock {
             let setting = serde_json::from_value(json!({ "requireApproval": true })).unwrap();
             remote::set_require_approval(&core, setting).unwrap();
@@ -154,10 +156,16 @@ impl Host {
 
     async fn asks_about(&self, key: &str) -> PendingDevice {
         until("the host asked the person", || {
-            !self.core.remote().pending_links().is_empty()
+            !self
+                .core
+                .servers()
+                .primary()
+                .remote
+                .pending_links()
+                .is_empty()
         })
         .await;
-        let mut pending = self.core.remote().pending_links();
+        let mut pending = self.core.servers().primary().remote.pending_links();
         assert_eq!(pending.len(), 1);
         let request = pending.remove(0);
         assert_eq!(request.device_id, key);
@@ -224,14 +232,19 @@ async fn a_locked_host_links_with_a_listed_host_only_once_the_person_allows_it()
     let request = host.asks_about(&other).await;
     assert_eq!(request.name, "Studio");
     assert!(host.tickets().is_empty());
-    assert!(host.core.remote().links().is_empty());
+    assert!(host.core.servers().primary().remote.links().is_empty());
 
     host.look().await;
-    assert_eq!(host.core.remote().pending_links().len(), 1);
+    assert_eq!(
+        host.core.servers().primary().remote.pending_links().len(),
+        1
+    );
     assert!(host.tickets().is_empty());
 
     host.core
-        .remote()
+        .servers()
+        .primary()
+        .remote
         .answer(&request.id, Some(DeviceAccess::Full))
         .unwrap();
     host.look().await;
@@ -244,10 +257,21 @@ async fn a_host_the_person_denies_is_neither_linked_nor_asked_about_again() {
     let host = Host::new(&[&other], true).await;
     host.look().await;
     let request = host.asks_about(&other).await;
-    host.core.remote().answer(&request.id, None).unwrap();
+    host.core
+        .servers()
+        .primary()
+        .remote
+        .answer(&request.id, None)
+        .unwrap();
     host.look().await;
     assert!(host.tickets().is_empty());
-    assert!(host.core.remote().pending_links().is_empty());
+    assert!(host
+        .core
+        .servers()
+        .primary()
+        .remote
+        .pending_links()
+        .is_empty());
     assert!(host.vault_keys(&[&other], &[]).await[0].is_empty());
 }
 
@@ -258,15 +282,32 @@ async fn a_card_goes_once_the_host_is_let_in_another_way() {
     let host = Host::new(&[&other], true).await;
     host.look().await;
     host.asks_about(&other).await;
-    host.core.remote().approve_host(&other).unwrap();
-    assert!(host.core.remote().pending_links().is_empty());
+    host.core
+        .servers()
+        .primary()
+        .remote
+        .approve_host(&other)
+        .unwrap();
+    assert!(host
+        .core
+        .servers()
+        .primary()
+        .remote
+        .pending_links()
+        .is_empty());
 
     let host = Host::new(&[&other], true).await;
     host.look().await;
     host.asks_about(&other).await;
     let setting = serde_json::from_value(json!({ "requireApproval": false })).unwrap();
     remote::set_require_approval(&host.core, setting).unwrap();
-    assert!(host.core.remote().pending_links().is_empty());
+    assert!(host
+        .core
+        .servers()
+        .primary()
+        .remote
+        .pending_links()
+        .is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -275,7 +316,13 @@ async fn an_unlocked_host_links_with_a_listed_host_without_asking() {
     let host = Host::new(&[&other], false).await;
     host.look().await;
     assert_eq!(host.tickets(), vec![other]);
-    assert!(host.core.remote().pending_links().is_empty());
+    assert!(host
+        .core
+        .servers()
+        .primary()
+        .remote
+        .pending_links()
+        .is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -287,7 +334,12 @@ async fn a_locked_host_seals_the_vault_key_only_for_hosts_the_person_allowed() {
     assert!(handed.is_empty());
     assert_eq!(replaced, sorted(&[&me]));
 
-    host.core.remote().approve_host(&new).unwrap();
+    host.core
+        .servers()
+        .primary()
+        .remote
+        .approve_host(&new)
+        .unwrap();
     let [handed, replaced] = host.vault_keys(&[&new], &[&me, &held]).await;
     assert_eq!(handed, sorted(&[&new]));
     assert_eq!(replaced, sorted(&[&me, &new]));
@@ -460,9 +512,16 @@ async fn account_vault_automatically_rotates_v2_wrap_to_v3_and_converges() {
     });
 
     let core = Core::new(BuildIdentity::default(), None).unwrap();
-    core.remote().stand_in(me_secret, Some(ACCOUNT), Vec::new());
-    core.remote().set_accounts_api(&base);
-    core.remote().approve_host(&legacy_key).unwrap();
+    core.servers()
+        .primary()
+        .remote
+        .stand_in(me_secret, Some(ACCOUNT), Vec::new());
+    core.servers().primary().remote.set_accounts_api(&base);
+    core.servers()
+        .primary()
+        .remote
+        .approve_host(&legacy_key)
+        .unwrap();
 
     // First round: host publishes ML-KEM-768 key, opens legacy v2 wrap, and triggers
     // automatic rotation 1 -> 2 (returning None so the next round reads generation 2).

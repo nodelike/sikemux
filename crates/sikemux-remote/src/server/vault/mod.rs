@@ -272,7 +272,7 @@ pub(super) async fn publish_pq_key(
     pq: &seal::PqKeyPair,
     advertised: Option<(&str, &str)>,
 ) -> bool {
-    let server = core.servers().primary();
+    let server = core.servers().primary_for_cloud_only("account_vault");
     publish_pq_key_on(core, &server, host, pq, advertised).await
 }
 
@@ -446,7 +446,9 @@ pub mod keys {
         key: &Key,
     ) -> CoreResult<()> {
         let host = core
-            .remote()
+            .servers()
+            .primary_for_cloud_only("account_vault")
+            .remote
             .host_key()
             .ok_or_else(|| CoreError::from("no host key"))?;
         let secret = seal::host_secret(&host);
@@ -464,7 +466,9 @@ pub mod keys {
         key: &Key,
     ) -> CoreResult<bool> {
         let host = core
-            .remote()
+            .servers()
+            .primary_for_cloud_only("account_vault")
+            .remote
             .host_key()
             .ok_or_else(|| CoreError::from("no host key"))?;
         let secret = seal::host_secret(&host);
@@ -520,7 +524,9 @@ pub mod keys {
 
     pub async fn open_account_vault(core: &Arc<Core>, account: &str) -> CoreResult<Option<Key>> {
         let host = core
-            .remote()
+            .servers()
+            .primary_for_cloud_only("account_vault")
+            .remote
             .host_key()
             .ok_or_else(|| CoreError::from("no host key"))?;
         let me = host.public().to_string();

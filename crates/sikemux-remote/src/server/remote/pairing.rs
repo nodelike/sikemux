@@ -10,7 +10,10 @@ pub use sikemux_calls::remote::ApprovalSetting;
 pub use sikemux_calls::remote::{DeviceChange, PairingAnswer, RemotePairing};
 
 pub fn set_access(core: &Core, id: &str, access: DeviceAccess) -> CoreResult<RemoteStatus> {
-    let server = server_holding_device(core, id).unwrap_or_else(|| core.servers().primary());
+    let server = core
+        .servers()
+        .for_device(id)
+        .ok_or_else(|| CoreError::from("no paired device has that id"))?;
     set_access_on(core, &server, id, access)
 }
 
@@ -32,29 +35,12 @@ pub fn set_access_on(
     Ok(announce_on(core, server))
 }
 
-fn server_holding_device(
-    core: &Core,
-    id: &str,
-) -> Option<Arc<crate::server::registry::ServerContext>> {
-    core.servers()
-        .list()
-        .into_iter()
-        .find(|server| server.remote.is_paired(id))
-}
-
-fn server_holding_pending(
-    core: &Core,
-    id: &str,
-) -> Option<Arc<crate::server::registry::ServerContext>> {
-    core.servers()
-        .list()
-        .into_iter()
-        .find(|server| server.remote.is_pending(id))
-}
-
 /// Gives the device `id` paired here the name the account now has for it.
 pub fn rename_paired(core: &Core, id: &str, name: &str) -> CoreResult<()> {
-    rename_paired_on(core, &core.servers().primary(), id, name)
+    let Some(server) = core.servers().for_device(id) else {
+        return Ok(());
+    };
+    rename_paired_on(core, &server, id, name)
 }
 
 /// Gives the device `id` paired on `server` the name its account now has for it.
@@ -147,8 +133,10 @@ pub fn admissions_for_peer(
 }
 
 pub fn answer_pairing(core: &Core, answer: PairingAnswer) -> CoreResult<RemotePairing> {
-    let server =
-        server_holding_pending(core, &answer.id).unwrap_or_else(|| core.servers().primary());
+    let server = core
+        .servers()
+        .for_pending_device(&answer.id)
+        .ok_or_else(|| CoreError::from("no pending pairing request has that id"))?;
     server
         .remote
         .answer(&answer.id, answer.allow.then_some(answer.access))?;
@@ -261,9 +249,9 @@ pub fn require_approval_for_peer(core: &Core, peer: &Peer) -> CoreResult<Approva
     let server = match peer {
         Peer::Device { server_id, .. } => core
             .servers()
-            .get_str(server_id)
+            .for_server_str(server_id)
             .ok_or_else(|| CoreError::from(access::UNPAIRED))?,
-        _ => core.servers().primary(),
+        _ => core.servers().personal_default(),
     };
     Ok(ApprovalSetting {
         require_approval: server.remote.requires_approval(),
@@ -301,9 +289,9 @@ pub fn set_require_approval_for_peer(
     let server = match peer {
         Peer::Device { server_id, .. } => core
             .servers()
-            .get_str(server_id)
+            .for_server_str(server_id)
             .ok_or_else(|| CoreError::from(access::UNPAIRED))?,
-        _ => core.servers().primary(),
+        _ => core.servers().personal_default(),
     };
     set_require_approval_on(core, &server, setting)
 }

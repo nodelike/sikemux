@@ -1082,7 +1082,7 @@ pub(crate) fn broadcast_harness_state(
     } else {
         format!("harness:{kind}")
     };
-    for link in core.remote().links() {
+    for link in core.servers().all_links() {
         super::post(
             core,
             &link.id,
@@ -1149,7 +1149,7 @@ async fn fetch_status(core: &Arc<Core>, host: &str) {
         Ok(answer) => {
             if let Ok(status) = serde_json::from_value::<HostStatus>(answer) {
                 if let Some(kind) = status.kind {
-                    if core.remote().link_kind(host, kind) {
+                    if core.servers().set_link_kind_any(host, kind) {
                         core.changed(What::Read(Topic::Hosts));
                     }
                 }

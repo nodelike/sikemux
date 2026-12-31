@@ -211,16 +211,9 @@ pub(crate) async fn verify_turn_artifact_links(core: &Arc<Core>, agent_id: &str)
     let Ok(Some((from, until, urls))) = extracted else {
         return;
     };
-    let has_reachable_host = core
-        .remote()
-        .links()
-        .iter()
-        .any(|link| core.hosts().reachable(&link.id));
-    let has_offline_host = core
-        .remote()
-        .links()
-        .iter()
-        .any(|link| !core.hosts().reachable(&link.id));
+    let links = core.servers().all_links();
+    let has_reachable_host = links.iter().any(|link| core.hosts().reachable(&link.id));
+    let has_offline_host = links.iter().any(|link| !core.hosts().reachable(&link.id));
     let mut invalid = Vec::new();
     for url in urls {
         let id = url
@@ -3684,8 +3677,8 @@ pub(crate) async fn read_page(core: &Core, params: PageParams) -> CoreResult<Pag
     );
     let desk = desk_for(core, params.agent, shown);
     let has_offline_host = core
-        .remote()
-        .links()
+        .servers()
+        .all_links()
         .iter()
         .any(|link| !core.hosts().reachable(&link.id));
     blocking(move || {

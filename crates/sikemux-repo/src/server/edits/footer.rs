@@ -334,7 +334,7 @@ fn footer(
         tree: &tree,
         parents: &parents,
     };
-    let key = core.remote().host_key();
+    let key = core.servers().any_host_key();
     let note = staged
         .ok()
         .and_then(|(owners, diff)| note::of(&owners, &diff, &keys, fallback.is_none()))
@@ -601,7 +601,7 @@ pub fn verified(core: &Core, dir: &Path, commit: &str) -> Result<Vec<Agent>, Str
         tree: &tree,
         parents: &parents,
     };
-    let hosts = core.remote().host_keys();
+    let hosts = core.servers().all_host_keys();
     if let Some((_, signed)) = trailers::verify(&message, &made_of, &hosts) {
         if !signed.is_empty() {
             return Ok(signed);

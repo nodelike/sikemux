@@ -710,7 +710,7 @@ async fn agent_teammate_status_modes_and_untrusted_fanout_guards() {
         .await
         .unwrap();
     let folder = added.path.to_string_lossy().into_owned();
-    core.account().stand_in(AccountInfo {
+    core.servers().primary().account.stand_in(AccountInfo {
         name: Some("Kishore".into()),
         email: None,
         picture_hash: None,
@@ -744,7 +744,7 @@ async fn agent_teammate_status_modes_and_untrusted_fanout_guards() {
                     hosts: None,
                 }],
                 shares: vec![SharedProject {
-                    project: shares::org_space_key("org-1"),
+                    project: shares::org_space_key_str("org-1"),
                     member: "mem-1".into(),
                     host: "host-1".into(),
                 }],
@@ -886,26 +886,29 @@ async fn auto_triage_chief_opt_in_policy_caps_rate_limits_and_fallback() {
     std::fs::create_dir_all(&proj).unwrap();
 
     let core = Arc::new(Core::new(Default::default(), Some(&data)).unwrap());
-    core.account().stand_in(sikemux_view::device::AccountInfo {
-        name: Some("Kishore".into()),
-        email: None,
-        picture_hash: None,
-        staff: false,
-        flags: Vec::new(),
-        features: None,
-        last_fold_id: None,
-        pending_approval: false,
-        pending_approval_reason: None,
-        orgs: vec![sikemux_view::device::AccountOrg {
-            id: "org-1".into(),
-            name: "Nodelike".into(),
-            role: sikemux_view::device::OrgRole::Owner,
-            active: true,
-            preview: false,
-            hidden: false,
-            logo: None,
-        }],
-    });
+    core.servers()
+        .primary()
+        .account
+        .stand_in(sikemux_view::device::AccountInfo {
+            name: Some("Kishore".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: vec![sikemux_view::device::AccountOrg {
+                id: "org-1".into(),
+                name: "Nodelike".into(),
+                role: sikemux_view::device::OrgRole::Owner,
+                active: true,
+                preview: false,
+                hidden: false,
+                logo: None,
+            }],
+        });
     let added_proj = workspace::add_project(&core, AddProjectParams::at(proj.clone()))
         .await
         .unwrap();
@@ -952,7 +955,10 @@ async fn auto_triage_chief_opt_in_policy_caps_rate_limits_and_fallback() {
             ..OrgAutonomyPolicyRecord::default()
         },
     );
-    core.account().set_autonomy_policies(policies);
+    core.servers()
+        .primary()
+        .account
+        .set_autonomy_policies(policies);
     assert!(!teammate_asks::org_allows_auto_triage(&core, "org-1"));
     assert!(teammate_asks::set_trust(
         &core,
@@ -980,7 +986,10 @@ async fn auto_triage_chief_opt_in_policy_caps_rate_limits_and_fallback() {
             ..OrgAutonomyPolicyRecord::default()
         },
     );
-    core.account().set_autonomy_policies(policies);
+    core.servers()
+        .primary()
+        .account
+        .set_autonomy_policies(policies);
     assert!(teammate_asks::org_allows_auto_triage(&core, "org-1"));
     let _ = teammate_asks::set_trust(
         &core,
@@ -1137,7 +1146,7 @@ async fn folderless_org_space_unblocks_discovery_and_org_routes_without_leaking_
     std::fs::create_dir_all(&unshared_repo).unwrap();
 
     let core = Arc::new(Core::new(Default::default(), Some(&data)).unwrap());
-    core.account().stand_in(AccountInfo {
+    core.servers().primary().account.stand_in(AccountInfo {
         name: Some("Kishore".into()),
         email: None,
         picture_hash: None,
@@ -1230,7 +1239,7 @@ async fn folderless_org_space_unblocks_discovery_and_org_routes_without_leaking_
                     },
                 ],
                 shares: vec![SharedProject {
-                    project: shares::org_space_key("org-pilot"),
+                    project: shares::org_space_key_str("org-pilot"),
                     member: "mem-dushyant".into(),
                     host: "host-dushyant".into(),
                 }],
@@ -1386,26 +1395,29 @@ async fn typed_peer_agent_message_work_request_and_status_dispatch_via_handle_ag
     std::fs::create_dir_all(&proj).unwrap();
 
     let core = Arc::new(Core::new(Default::default(), Some(&data)).unwrap());
-    core.account().stand_in(sikemux_view::device::AccountInfo {
-        name: Some("Kishore".into()),
-        email: None,
-        picture_hash: None,
-        staff: false,
-        flags: Vec::new(),
-        features: None,
-        last_fold_id: None,
-        pending_approval: false,
-        pending_approval_reason: None,
-        orgs: vec![sikemux_view::device::AccountOrg {
-            id: "org-1".into(),
-            name: "Nodelike".into(),
-            role: sikemux_view::device::OrgRole::Owner,
-            active: true,
-            preview: false,
-            hidden: false,
-            logo: None,
-        }],
-    });
+    core.servers()
+        .primary()
+        .account
+        .stand_in(sikemux_view::device::AccountInfo {
+            name: Some("Kishore".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: vec![sikemux_view::device::AccountOrg {
+                id: "org-1".into(),
+                name: "Nodelike".into(),
+                role: sikemux_view::device::OrgRole::Owner,
+                active: true,
+                preview: false,
+                hidden: false,
+                logo: None,
+            }],
+        });
     let added_proj = workspace::add_project(&core, AddProjectParams::at(proj.clone()))
         .await
         .unwrap();
@@ -1431,7 +1443,10 @@ async fn typed_peer_agent_message_work_request_and_status_dispatch_via_handle_ag
             ..OrgAutonomyPolicyRecord::default()
         },
     );
-    core.account().set_autonomy_policies(policies);
+    core.servers()
+        .primary()
+        .account
+        .set_autonomy_policies(policies);
 
     let _ = teammate_asks::set_trust(
         &core,
@@ -1573,26 +1588,29 @@ async fn p0_2_work_dispatch_enforces_scope_authorization_dedup_and_status_owners
     std::fs::create_dir_all(&shared_dir).unwrap();
 
     let core = Arc::new(Core::new(Default::default(), Some(&data)).unwrap());
-    core.account().stand_in(sikemux_view::device::AccountInfo {
-        name: Some("Kishore".into()),
-        email: None,
-        picture_hash: None,
-        staff: false,
-        flags: Vec::new(),
-        features: None,
-        last_fold_id: None,
-        pending_approval: false,
-        pending_approval_reason: None,
-        orgs: vec![sikemux_view::device::AccountOrg {
-            id: "org-1".into(),
-            name: "Nodelike".into(),
-            role: sikemux_view::device::OrgRole::Owner,
-            active: true,
-            preview: false,
-            hidden: false,
-            logo: None,
-        }],
-    });
+    core.servers()
+        .primary()
+        .account
+        .stand_in(sikemux_view::device::AccountInfo {
+            name: Some("Kishore".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: vec![sikemux_view::device::AccountOrg {
+                id: "org-1".into(),
+                name: "Nodelike".into(),
+                role: sikemux_view::device::OrgRole::Owner,
+                active: true,
+                preview: false,
+                hidden: false,
+                logo: None,
+            }],
+        });
     // Add an UNSHARED personal project FIRST — must NEVER be used as fallback!
     let _ = workspace::add_project(&core, AddProjectParams::at(personal_dir.clone()))
         .await
@@ -1848,14 +1866,20 @@ async fn p1_4_pull_only_and_org_policy_clamp_disable_auto_triage_chief() {
             ..OrgAutonomyPolicyRecord::default()
         },
     );
-    core.account().set_autonomy_policies(policies);
+    core.servers()
+        .primary()
+        .account
+        .set_autonomy_policies(policies);
     assert_eq!(
         teammate_asks::effective_work_intake(&core, "org-1", "mem-1"),
         WorkIntakeMode::AskFirst
     );
 
     // Lifting org policy back to direct_chief restores AutoTriageChief; downgrading peer to PullOnly disables it again.
-    core.account().set_autonomy_policies(HashMap::new());
+    core.servers()
+        .primary()
+        .account
+        .set_autonomy_policies(HashMap::new());
     assert_eq!(
         teammate_asks::effective_work_intake(&core, "org-1", "mem-1"),
         WorkIntakeMode::AutoTriageChief
@@ -1892,13 +1916,16 @@ async fn agent_teammate_work_request_wires_cleans_and_scans_files() {
     std::fs::create_dir_all(&proj).unwrap();
 
     let core = Arc::new(Core::new(Default::default(), Some(&data)).unwrap());
-    core.remote()
-        .stand_in(iroh::SecretKey::generate(), Some("user_1"), Vec::new());
+    core.servers().primary().remote.stand_in(
+        iroh::SecretKey::generate(),
+        Some("user_1"),
+        Vec::new(),
+    );
     let added = workspace::add_project(&core, AddProjectParams::at(proj.clone()))
         .await
         .unwrap();
     let folder = added.path.to_string_lossy().into_owned();
-    core.account().stand_in(AccountInfo {
+    core.servers().primary().account.stand_in(AccountInfo {
         name: Some("Product PM".into()),
         email: None,
         picture_hash: None,
@@ -1932,7 +1959,7 @@ async fn agent_teammate_work_request_wires_cleans_and_scans_files() {
                     hosts: None,
                 }],
                 shares: vec![SharedProject {
-                    project: shares::org_space_key("org-1"),
+                    project: shares::org_space_key_str("org-1"),
                     member: "mem-1".into(),
                     host: "host-1".into(),
                 }],
@@ -2128,9 +2155,11 @@ async fn multi_server_sender_host_uses_org_owning_server_not_cloud() {
     let ee_host_id = ee_secret.public().to_string();
     assert_ne!(cloud_host_id, ee_host_id);
 
-    core.remote()
+    core.servers()
+        .primary()
+        .remote
         .stand_in(cloud_secret, Some("usr_cloud"), Vec::new());
-    core.account().stand_in(AccountInfo {
+    core.servers().primary().account.stand_in(AccountInfo {
         name: Some("Cloud Kishore".into()),
         email: None,
         picture_hash: None,
@@ -2189,7 +2218,7 @@ async fn multi_server_sender_host_uses_org_owning_server_not_cloud() {
                 shares: vec![SharedProject {
                     member: "mem_ankit".into(),
                     host: ankit_host.clone(),
-                    project: crate::server::shares::org_space_key(&canonical_org),
+                    project: crate::server::shares::org_space_key_str(&canonical_org),
                 }],
                 mine: Vec::new(),
                 allowed_repos: None,
@@ -2533,7 +2562,9 @@ async fn send_a2a_message_surfaces_refusal_instead_of_masking_and_fans_out_dead_
         from_agent: "Chief".into(),
         from_agent_cli: None,
         to_agent: Some("Chief".into()),
-        project: ProjectBinding::ProjectUid(crate::server::shares::org_space_key(&canonical_org)),
+        project: ProjectBinding::ProjectUid(crate::server::shares::org_space_key_str(
+            &canonical_org,
+        )),
         project_name: Some("SwishX".into()),
         body: "Hello from Kishore".into(),
         work: None,
@@ -2849,8 +2880,11 @@ async fn work_status_bypasses_pending_trust_for_outbound_work_and_multi_server_o
     let ee = core.servers().add_or_update(ee_entry, false).unwrap();
     let ee_org = ee.canonical_org_id("550E8400-E29B-41D4-A716-446655440000");
     assert_eq!(
-        crate::server::shares::org_project_key(&ee_org, "proj-123"),
-        crate::server::shares::org_project_key("550e8400-e29b-41d4-a716-446655440000", "proj-123"),
+        crate::server::shares::org_project_key_str(&ee_org, "proj-123"),
+        crate::server::shares::org_project_key_str(
+            "550e8400-e29b-41d4-a716-446655440000",
+            "proj-123"
+        ),
         "org_project_key must strip srv_<id>/ and normalize UUID org case"
     );
     assert!(
@@ -2902,26 +2936,29 @@ async fn work_status_bypasses_pending_trust_for_outbound_work_and_multi_server_o
 
     // 2. OutboundWorkRequest carries org_project_id, and a matching WorkStatus reply
     //    bypasses PendingTrust (even without prior allow_for_test) while still rejecting Revoked.
-    core.account().stand_in(sikemux_view::device::AccountInfo {
-        name: Some("Me".into()),
-        email: None,
-        picture_hash: None,
-        staff: false,
-        flags: Vec::new(),
-        features: None,
-        last_fold_id: None,
-        pending_approval: false,
-        pending_approval_reason: None,
-        orgs: vec![sikemux_view::device::AccountOrg {
-            id: "org-1".into(),
-            name: "Acme".into(),
-            role: sikemux_view::device::OrgRole::Member,
-            active: true,
-            preview: false,
-            hidden: false,
-            logo: None,
-        }],
-    });
+    core.servers()
+        .primary()
+        .account
+        .stand_in(sikemux_view::device::AccountInfo {
+            name: Some("Me".into()),
+            email: None,
+            picture_hash: None,
+            staff: false,
+            flags: Vec::new(),
+            features: None,
+            last_fold_id: None,
+            pending_approval: false,
+            pending_approval_reason: None,
+            orgs: vec![sikemux_view::device::AccountOrg {
+                id: "org-1".into(),
+                name: "Acme".into(),
+                role: sikemux_view::device::OrgRole::Member,
+                active: true,
+                preview: false,
+                hidden: false,
+                logo: None,
+            }],
+        });
     let req_id = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
     core.peer().outbox.note_outbound_work(OutboundWorkRequest {
         request_id: req_id.into(),

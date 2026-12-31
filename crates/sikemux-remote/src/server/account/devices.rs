@@ -23,7 +23,7 @@ use sikemux_wire::protocol::{DeviceInfo, Event};
 use super::super::join::NAME_LIMIT;
 use super::super::registry::ServerContext;
 use super::super::{Core, CoreError, CoreResult};
-use super::api::{as_host, as_host_on, host_request, host_request_on};
+use super::api::{as_host_on, host_request_on};
 
 /// What the account asks one of the person's devices to sign before this host adds it:
 /// the account's nonce, who owns the account, and what the account calls this host.
@@ -37,18 +37,21 @@ pub struct DeviceChallenge {
 
 /// Starts adding one of the person's own devices, such as an app, to the account as this host.
 pub async fn device_challenge(core: &Core) -> CoreResult<DeviceChallenge> {
-    let status = core.remote().status();
+    let server = core.servers().personal_default();
+    let status = server.remote.status();
     let user_id = status
         .owner
         .filter(|_| !status.core_id.is_empty())
         .ok_or_else(|| CoreError::from("sign in to reach your other hosts"))?;
-    let hosts: DeviceList = as_host(core, Method::GET, "/v1/devices?role=host", None).await?;
+    let hosts: DeviceList =
+        as_host_on(core, &server, Method::GET, "/v1/devices?role=host", None).await?;
     let host_name = hosts
         .devices
         .iter()
         .find(|known| known.key == status.core_id)
         .map_or_else(|| "this host".to_owned(), |known| known.name.clone());
-    let challenge: Challenge = as_host(core, Method::POST, "/v1/devices/challenge", None).await?;
+    let challenge: Challenge =
+        as_host_on(core, &server, Method::POST, "/v1/devices/challenge", None).await?;
     Ok(DeviceChallenge {
         nonce: challenge.nonce,
         user_id,
@@ -85,15 +88,18 @@ pub async fn device_join_ticket(core: &Core, params: JoinTicketParams) -> CoreRe
         nonce: params.nonce,
         signature: params.signature,
     };
-    let _: Device = as_host(
+    let server = core.servers().personal_default();
+    let _: Device = as_host_on(
         core,
+        &server,
         Method::POST,
         "/v1/devices",
         Some(serde_json::to_value(&registration)?),
     )
     .await?;
-    as_host(
+    as_host_on(
         core,
+        &server,
         Method::POST,
         &format!("/v1/devices/{}/join", params.key),
         Some(json!({ "host": params.host })),
@@ -126,8 +132,10 @@ pub async fn approve_host_sign_in(
     {
         return Err("that is not a sign-in code".into());
     }
-    as_host(
+    let server = core.servers().personal_default();
+    as_host_on(
         core,
+        &server,
         Method::POST,
         &format!("/v1/host-sign-ins/{code}/approve-from-host"),
         None,
@@ -241,7 +249,12 @@ pub async fn keep_name_current_on(core: &Core, server: &ServerContext) {
 /// Renames a device or host on the account, which every device and host
 /// shows from then on.
 pub async fn rename_device(core: &Core, params: DeviceParams) -> CoreResult<()> {
-    rename_device_on(core, &core.servers().primary(), params).await
+    let server = core
+        .servers()
+        .for_device(&params.key)
+        .or_else(|| core.servers().for_link(&params.key))
+        .unwrap_or_else(|| core.servers().personal_default());
+    rename_device_on(core, &server, params).await
 }
 
 pub async fn rename_device_on(
@@ -274,18 +287,32 @@ pub async fn rename_device_on(
 /// A host the account already lost is only forgotten here, and a device it never listed is
 /// taken off this host and the hosts linked with it.
 pub async fn remove_device(core: &Core, params: DeviceParams) -> CoreResult<()> {
-    let Err(error) = host_request(core, Method::DELETE, &device_path(&params.key)?, None).await
+    let server = core
+        .servers()
+        .for_device(&params.key)
+        .or_else(|| core.servers().for_link(&params.key))
+        .unwrap_or_else(|| core.servers().personal_default());
+    let Err(error) = host_request_on(
+        core,
+        &server,
+        Method::DELETE,
+        &device_path(&params.key)?,
+        None,
+    )
+    .await
     else {
         return Ok(());
     };
-    let mut hosts: DeviceList = as_host(core, Method::GET, "/v1/devices?role=host", None).await?;
+    let mut hosts: DeviceList =
+        as_host_on(core, &server, Method::GET, "/v1/devices?role=host", None).await?;
     (core.remote_above().forget_hosts_off_account)(core, &hosts)?;
-    let clients: DeviceList = as_host(core, Method::GET, "/v1/devices?role=client", None).await?;
+    let clients: DeviceList =
+        as_host_on(core, &server, Method::GET, "/v1/devices?role=client", None).await?;
     hosts.devices.extend(clients.devices);
     if hosts.devices.iter().any(|listed| listed.key == params.key) {
         return Err(error);
     }
-    crate::server::remote::revoke(core, &params.key)?;
+    crate::server::remote::revoke_on(core, &server, &params.key)?;
     (core.remote_above().hosts_remove_device)(core, &params.key);
     Ok(())
 }
@@ -321,11 +348,13 @@ pub async fn forget_phones_off_account_on(core: &Core, server: &ServerContext) -
 /// The phones on the account this host has not paired, newest first, so the
 /// person can let them in right after signing in.
 pub async fn phones(core: &Core) -> CoreResult<Vec<Device>> {
-    let status = core.remote().status();
+    let server = core.servers().personal_default();
+    let status = server.remote.status();
     if status.owner.is_none() || status.core_id.is_empty() {
         return Ok(Vec::new());
     }
-    let list: DeviceList = as_host(core, Method::GET, "/v1/devices?role=client", None).await?;
+    let list: DeviceList =
+        as_host_on(core, &server, Method::GET, "/v1/devices?role=client", None).await?;
     Ok(unpaired_phones(list.devices, &status.devices))
 }
 

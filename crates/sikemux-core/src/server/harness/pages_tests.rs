@@ -149,9 +149,11 @@ fn show_request(project: &str, agent: &str, path: &Path, title: &str) -> Harness
 
 fn signed_in_core(dir: &Path, base: &str) -> Arc<Core> {
     let core = Core::new(Default::default(), Some(dir)).unwrap();
-    core.remote()
+    core.servers()
+        .primary()
+        .remote
         .stand_in(SecretKey::generate(), Some("user_2abc"), Vec::new());
-    core.remote().set_accounts_api(base);
+    core.servers().primary().remote.set_accounts_api(base);
     core
 }
 

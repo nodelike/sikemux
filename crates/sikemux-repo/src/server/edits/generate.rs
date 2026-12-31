@@ -46,7 +46,7 @@ pub fn regenerate(
         .iter()
         .filter_map(|agent| known(core, project, agent))
         .collect();
-    let key = core.remote().host_key();
+    let key = core.servers().any_host_key();
     bring_up_to_date(project, checkout, commit, &generate, &signers, key.as_ref())
 }
 

@@ -65,7 +65,7 @@ fn host(when: NotifyWhen) -> Host {
     let secret = SecretKey::generate();
     let host = secret.public().to_string();
     let phone = SecretKey::generate().public().to_string();
-    core.remote().stand_in(
+    core.servers().primary().remote.stand_in(
         secret,
         Some("user_2abc"),
         vec![DeviceInfo {
@@ -79,7 +79,9 @@ fn host(when: NotifyWhen) -> Host {
         }],
     );
     let key = NotificationKey::new(7, [5; 32]);
-    core.remote()
+    core.servers()
+        .primary()
+        .remote
         .set_notifications(&phone, key.id, &key.to_hex(), prefs(when))
         .unwrap();
     let here = Arc::new(Here(AtomicBool::new(true)));
@@ -109,7 +111,7 @@ impl Host {
 
     /// What went out to the server since the last look.
     fn sent(&self) -> Vec<(Push, NotificationCard)> {
-        let outbox = self.core.remote().outbox();
+        let outbox = self.core.servers().primary().remote.outbox();
         let pushes = outbox.waiting();
         outbox.take(usize::MAX);
         pushes
@@ -125,7 +127,9 @@ impl Host {
 
     fn set_prefs(&self, prefs: NotifyPrefs) {
         self.core
-            .remote()
+            .servers()
+            .primary()
+            .remote
             .set_notifications(&self.phone, self.key.id, &self.key.to_hex(), prefs)
             .unwrap();
     }
@@ -241,7 +245,7 @@ async fn a_phone_that_turned_this_host_off_hears_nothing() {
     host.leave();
     host.signal(Signal::Attention(Box::new(attention("r1"))), T);
     assert!(host.sent().is_empty());
-    let status = host.core.remote().status();
+    let status = host.core.servers().primary().remote.status();
     assert_eq!(status.notifications[0].state, NotificationState::Off);
 }
 
@@ -422,13 +426,15 @@ async fn nothing_reaches_a_phone_showing_the_chat() {
 #[tokio::test]
 async fn a_host_signed_out_sends_nothing() {
     let host = host(NotifyWhen::Always);
-    let phones = host.core.remote().status().devices;
+    let phones = host.core.servers().primary().remote.status().devices;
     host.core
-        .remote()
+        .servers()
+        .primary()
+        .remote
         .stand_in(SecretKey::generate(), None, phones);
     host.signal(Signal::Attention(Box::new(attention("r1"))), T);
     assert!(host.sent().is_empty());
-    let status = host.core.remote().status();
+    let status = host.core.servers().primary().remote.status();
     assert_eq!(status.notifications[0].state, NotificationState::SignedOut);
 }
 
@@ -444,9 +450,13 @@ async fn what_the_server_answers_shows_in_settings_and_a_refusal_stops_pushing()
             blob: "AAAA".into(),
             expires_at: T,
         };
-        host.core.remote().note_pushed(&push, result)
+        host.core
+            .servers()
+            .primary()
+            .remote
+            .note_pushed(&push, result)
     };
-    let state = || host.core.remote().status().notifications[0].state;
+    let state = || host.core.servers().primary().remote.status().notifications[0].state;
     assert_eq!(state(), NotificationState::On);
     assert!(push(PushResult::NoToken));
     assert_eq!(state(), NotificationState::PhoneOff);
@@ -470,7 +480,7 @@ async fn what_the_server_answers_shows_in_settings_and_a_refusal_stops_pushing()
 #[tokio::test]
 async fn only_a_paired_phone_with_a_real_key_is_kept() {
     let host = host(NotifyWhen::Always);
-    let remote = &host.core.remote();
+    let remote = &host.core.servers().primary().remote;
     let key = host.key.to_hex();
     assert!(remote
         .set_notifications("stranger", 1, &key, prefs(NotifyWhen::Always))
@@ -497,10 +507,19 @@ async fn only_a_paired_phone_with_a_real_key_is_kept() {
 async fn revoking_a_phone_forgets_its_key() {
     let host = host(NotifyWhen::Always);
     super::super::remote::revoke(&host.core, &host.phone).unwrap();
-    assert!(host.core.remote().status().notifications.is_empty());
     assert!(host
         .core
-        .remote()
+        .servers()
+        .primary()
+        .remote
+        .status()
+        .notifications
+        .is_empty());
+    assert!(host
+        .core
+        .servers()
+        .primary()
+        .remote
         .notify_targets()
         .is_some_and(|(_, targets)| targets.is_empty()));
 }
@@ -508,10 +527,22 @@ async fn revoking_a_phone_forgets_its_key() {
 #[tokio::test]
 async fn clearing_stops_notifications() {
     let host = host(NotifyWhen::Always);
-    host.core.remote().clear_notifications(&host.phone).unwrap();
+    host.core
+        .servers()
+        .primary()
+        .remote
+        .clear_notifications(&host.phone)
+        .unwrap();
     host.signal(Signal::Attention(Box::new(attention("r1"))), T);
     assert!(host.sent().is_empty());
-    assert!(host.core.remote().status().notifications.is_empty());
+    assert!(host
+        .core
+        .servers()
+        .primary()
+        .remote
+        .status()
+        .notifications
+        .is_empty());
 }
 
 /// Against a stand-in for the accounts server: the push goes out on the live
@@ -524,7 +555,9 @@ async fn a_push_reaches_the_server_and_its_answer_comes_back() {
     let host = host(NotifyWhen::Always);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     host.core
-        .remote()
+        .servers()
+        .primary()
+        .remote
         .set_accounts_api(&format!("http://{}", listener.local_addr().unwrap()));
     super::super::remote::ensure_live(&host.core);
     let (stream, _) = listener.accept().await.unwrap();
@@ -569,7 +602,7 @@ async fn a_push_reaches_the_server_and_its_answer_comes_back() {
     socket.send(send(json!({ "type": "ping" }))).await.unwrap();
     assert_eq!(read(socket.next().await.unwrap().unwrap())["type"], "pong");
     assert_eq!(
-        host.core.remote().status().notifications[0].state,
+        host.core.servers().primary().remote.status().notifications[0].state,
         NotificationState::PhoneOff
     );
     super::super::remote::stop_live(&host.core);

@@ -54,7 +54,7 @@ pub(crate) fn heard(core: &Arc<Core>, events: &[AccountEvent]) {
         .filter(|event| event.r#type == AccountEventType::StashChanged)
         .filter_map(|event| event.stash_id.clone())
         .collect();
-    let server = core.servers().primary();
+    let server = core.servers().personal_default();
     let server_id = server.server_id.as_str().to_owned();
     if !removed_ids.is_empty() || !changed_ids.is_empty() {
         let mut disk_evict = Vec::new();
@@ -108,7 +108,7 @@ pub(crate) fn heard(core: &Arc<Core>, events: &[AccountEvent]) {
 /// connection is up again.
 pub(crate) fn catch_up(core: &Arc<Core>) {
     let core = core.clone();
-    let server = core.servers().primary();
+    let server = core.servers().personal_default();
     sikemux_base::runtime::spawn_task(async move {
         let mut cursor = None;
         loop {

@@ -45,7 +45,8 @@ fn remote_core(dir: &Path, secret: &iroh::SecretKey) -> Arc<Core> {
     use sikemux_process::sync::Locked;
     let core = Core::new(Default::default(), Some(dir)).expect("core");
     {
-        let mut inner = core.remote().inner.locked();
+        let primary = core.servers().primary();
+        let mut inner = primary.remote.inner.locked();
         inner.direct_only = true;
         inner.secret = Some(secret.clone());
         inner.stored.owner = Some("user_2test".into());
@@ -81,7 +82,9 @@ async fn link_cores(
     let b = remote_core(b_dir, ep_b.secret_key());
     let id_a = ep_a.id().to_string();
     let id_b = ep_b.id().to_string();
-    a.remote()
+    a.servers()
+        .primary()
+        .remote
         .add_link(
             StoredLink {
                 id: id_b.clone(),
@@ -95,7 +98,9 @@ async fn link_cores(
             AdmittedBy::Ticket,
         )
         .expect("link b on a");
-    b.remote()
+    b.servers()
+        .primary()
+        .remote
         .add_link(
             StoredLink {
                 id: id_a.clone(),
@@ -109,8 +114,8 @@ async fn link_cores(
             AdmittedBy::Ticket,
         )
         .expect("link a on b");
-    assert!(a.remote().link(&id_b).is_some());
-    assert!(b.remote().link(&id_a).is_some());
+    assert!(a.servers().primary().remote.link(&id_b).is_some());
+    assert!(b.servers().primary().remote.link(&id_a).is_some());
 
     let addr_a = ep_a.addr();
     let accept = tokio::spawn({
@@ -1101,8 +1106,16 @@ async fn cross_host_ui_share_and_remote_agent_share_use_one_canonical_link() {
     let temple_proj_dir = tempfile::tempdir().unwrap();
     let (throne, temple, _ep_a, _ep_b, throne_host, temple_host) =
         link_cores(throne_data.path(), "throne", temple_data.path(), "temple").await;
-    throne.remote().set_accounts_api(&api_base);
-    temple.remote().set_accounts_api(&api_base);
+    throne
+        .servers()
+        .primary()
+        .remote
+        .set_accounts_api(&api_base);
+    temple
+        .servers()
+        .primary()
+        .remote
+        .set_accounts_api(&api_base);
 
     let temple_proj = temple.workspaces().project_of(temple_proj_dir.path());
     throne.hosts().team.add(foreign(

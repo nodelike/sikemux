@@ -119,8 +119,8 @@ pub struct Signing {
 impl Signing {
     pub fn of(core: &Core) -> Self {
         Self {
-            key: core.remote().host_key(),
-            hosts: core.remote().host_keys(),
+            key: core.servers().any_host_key(),
+            hosts: core.servers().all_host_keys(),
         }
     }
 

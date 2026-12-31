@@ -147,7 +147,7 @@ fn written(saves: Vec<Result<(), String>>) -> Result<(), String> {
 
 /// The signed-in person's first name, as their account gives it.
 pub(crate) fn first_name(core: &Core) -> Option<String> {
-    let name = core.account().shown()?.name?;
+    let name = core.servers().personal_default().account.shown()?.name?;
     name.split_whitespace().next().map(str::to_owned)
 }
 

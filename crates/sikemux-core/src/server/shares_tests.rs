@@ -15,20 +15,33 @@ fn org_space_key_strips_canonical_server_prefix() {
     let raw_uuid = "550e8400-e29b-41d4-a716-446655440000";
     let upper_uuid = "550E8400-E29B-41D4-A716-446655440000";
     let expected = key(&format!("org-space:{raw_uuid}"));
-    assert_eq!(org_space_key(raw_uuid), expected);
-    assert_eq!(org_space_key(upper_uuid), expected);
+    assert_eq!(org_space_key_str(raw_uuid), expected);
+    assert_eq!(org_space_key_str(upper_uuid), expected);
     assert_eq!(
-        org_space_key(&format!("srv_2a722a2712da58dc/{raw_uuid}")),
+        org_space_key_str(&format!("srv_2a722a2712da58dc/{raw_uuid}")),
         expected
     );
     assert_eq!(
-        org_space_key(&format!("srv_2a722a2712da58dc/{upper_uuid}")),
+        org_space_key_str(&format!("srv_2a722a2712da58dc/{upper_uuid}")),
         expected
     );
-    assert_eq!(org_space_key(&format!("cloud/{raw_uuid}")), expected);
+    assert_eq!(org_space_key_str(&format!("cloud/{raw_uuid}")), expected);
+    let raw = RawOrgId::parse(upper_uuid).unwrap();
+    let ee = ServerId::parse_id("srv_2a722a2712da58dc").unwrap();
+    assert_eq!(org_space_key(&raw, &ee), expected);
+    assert_eq!(
+        org_space_key_for_canonical(&CanonicalOrgId::from_parts(&ee, &raw)),
+        expected
+    );
     // Cloud Clerk org IDs preserve case for compatibility with existing Cloud peers.
-    assert_ne!(org_space_key("org_2AbCdEf"), org_space_key("org_2abcdef"));
-    assert_eq!(org_space_key("org_2AbCdEf"), key("org-space:org_2AbCdEf"));
+    assert_ne!(
+        org_space_key_str("org_2AbCdEf"),
+        org_space_key_str("org_2abcdef")
+    );
+    assert_eq!(
+        org_space_key_str("org_2AbCdEf"),
+        key("org-space:org_2AbCdEf")
+    );
 }
 
 fn make_org_link(org_id: &str, op_id: &str, state: OrgSyncState) -> OrgProjectLink {
@@ -60,7 +73,7 @@ fn make_org_link(org_id: &str, op_id: &str, state: OrgSyncState) -> OrgProjectLi
 }
 
 fn stand_in_org(core: &Core, org_id: &str, name: &str) {
-    core.account().stand_in(AccountInfo {
+    core.servers().primary().account.stand_in(AccountInfo {
         name: Some("Kishore".into()),
         email: None,
         picture_hash: None,
@@ -166,12 +179,12 @@ async fn uncataloged_revoked_and_archived_org_repos_never_auto_connect_or_share(
                     host: "host-alex".into(),
                 },
                 SharedProject {
-                    project: org_project_key("org-acme", "op-revoked"),
+                    project: org_project_key_str("org-acme", "op-revoked"),
                     member: "member-alex".into(),
                     host: "host-alex".into(),
                 },
                 SharedProject {
-                    project: org_project_key("org-acme", "op-archived"),
+                    project: org_project_key_str("org-acme", "op-archived"),
                     member: "member-alex".into(),
                     host: "host-alex".into(),
                 },
@@ -267,7 +280,7 @@ async fn boundary_org_and_project_org_link_stay_strictly_separated() {
                 hosts: None,
             }],
             shares: vec![SharedProject {
-                project: org_project_key("org-acme", "op-studio"),
+                project: org_project_key_str("org-acme", "op-studio"),
                 member: "member-alex".into(),
                 host: "host-alex".into(),
             }],
@@ -543,7 +556,7 @@ async fn org_project_uses_orgproj_share_key_preserves_identity_and_purges_plaint
 
     // Even with 0 repos, share_keys emits the orgproj:<org>:<id> share key.
     let keys = share_keys(&core, &managed);
-    assert_eq!(keys, vec![org_project_key("org-acme", "op-launch")]);
+    assert_eq!(keys, vec![org_project_key_str("org-acme", "op-launch")]);
     assert_eq!(keys[0], key(&stable_id));
 
     // git::set_identities MUST NOT clobber orgproj:<org>:<id> back to a git remote identity.
@@ -612,7 +625,7 @@ fn shared_golden_vector_org_project_share_keys() {
         let project_id = case["projectId"].as_str().unwrap();
         let expected_share_key = case["shareKey"].as_str().unwrap();
         assert_eq!(
-            org_project_key(org_id, project_id),
+            org_project_key_str(org_id, project_id),
             expected_share_key,
             "org_project_key drifted for {label}"
         );

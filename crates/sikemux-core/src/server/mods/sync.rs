@@ -29,7 +29,7 @@ use sikemux_process::clock::epoch_ms;
 use sikemux_process::sync::Locked;
 use tokio::sync::Notify;
 
-use super::super::account::api::{host_send_any, retry_after, Upload};
+use super::super::account::api::{host_send_any_on, retry_after, Upload};
 use super::super::changed::{ChangedCore, Topic, What};
 use super::super::connection::blocking;
 use super::super::parts::Parts;
@@ -282,14 +282,15 @@ pub(super) async fn run(core: Weak<Core>) {
 }
 
 async fn round(core: &Arc<Core>) -> CoreResult<Next> {
-    if core.remote().signed_in_api().is_none() {
+    let server = core.servers().primary_for_cloud_only("personal_mods_sync");
+    if server.remote.signed_in_api().is_none() {
         return Ok(Next::Idle);
     }
     let Some((account, generation, key)) = core.vault().key() else {
         return Ok(Next::Later(KEYLESS));
     };
     let sync = &core.mods().sync;
-    if core.remote().owner().as_deref() != Some(account.as_str()) {
+    if server.remote.owner().as_deref() != Some(account.as_str()) {
         return Ok(Next::Later(KEYLESS));
     }
     let moved = sync.account.locked().as_deref() != Some(account.as_str());
@@ -721,7 +722,8 @@ async fn send_push(
 /// Fails once this host is signed in to another account than the round began with.
 fn same_account(core: &Core) -> CoreResult<()> {
     let synced = core.mods().sync.account.locked().clone();
-    if synced.is_none() || core.remote().owner() != synced {
+    let server = core.servers().primary_for_cloud_only("personal_mods_sync");
+    if synced.is_none() || server.remote.owner() != synced {
         return Err("this host's account changed; the mods' data waits for the next round".into());
     }
     Ok(())
@@ -750,7 +752,8 @@ async fn ask<T: DeserializeOwned>(
             headers: Vec::new(),
         });
     same_account(core)?;
-    let response = host_send_any(core, method, path, body).await?;
+    let server = core.servers().primary_for_cloud_only("personal_mods_sync");
+    let response = host_send_any_on(&server, method, path, body).await?;
     let status = response.status();
     if status.is_success() {
         let body = response.bytes().await.map_err(|error| {

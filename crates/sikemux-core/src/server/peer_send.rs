@@ -892,7 +892,20 @@ where
         core.servers().for_org_str(&target.org),
     ) {
         (Some(server), Some((_, raw))) => (server, raw),
-        (Some(server), None) => (server, target.org.clone()),
+        (Some(server), None) => {
+            let raw = sikemux_accounts::RawOrgId::parse(&target.org)
+                .or_else(|| {
+                    sikemux_accounts::CanonicalOrgId::parse(&target.org)
+                        .map(|canonical| canonical.raw_org_id())
+                })
+                .ok_or_else(|| {
+                    A2ASendError::Permanent(format!(
+                        "invalid organization id '{}' for A2A send",
+                        target.org
+                    ))
+                })?;
+            (server, raw)
+        }
         (None, Some((server, raw))) => (server, raw),
         (None, None) => {
             if enqueue_on_offline {
@@ -962,8 +975,8 @@ where
 
     for host in &hosts {
         let ticket_req = PeerTicketV2Request {
-            from_org: raw_org.clone(),
-            to_org: Some(raw_org.clone()),
+            from_org: raw_org.as_str().to_owned(),
+            to_org: Some(raw_org.as_str().to_owned()),
             to: host.clone(),
             project_scope: Some(message.project.scope_key().to_owned()),
             project_id: project_id.clone(),
@@ -1069,8 +1082,8 @@ where
                         let post_req = DeadDropPostRequest {
                             envelope,
                             ticket: Some(fallback_ticket),
-                            from_org: Some(raw_org.clone()),
-                            to_org: Some(raw_org.clone()),
+                            from_org: Some(raw_org.as_str().to_owned()),
+                            to_org: Some(raw_org.as_str().to_owned()),
                             project_scope: Some(message.project.scope_key().to_owned()),
                             project_id: project_id.clone(),
                         };

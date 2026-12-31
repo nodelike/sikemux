@@ -28,13 +28,13 @@ use sikemux_process::clock::epoch_ms;
 /// Moves the chiefs that lived on `removed`, called `removed_name`, to their new homes. Runs
 /// before this host forgets what `removed` told it.
 pub(super) fn host_removed(core: &Core, removed: &str, removed_name: &str) {
-    let me = core.remote().core_id().unwrap_or_default();
+    let me = core.servers().any_core_id().unwrap_or_default();
     let gone = "was removed from the account";
     for (identity, lead, count) in core.hosts().copies.chiefs_on(removed) {
         let here = (core.workspaces().projects().into_iter())
             .find(|project| project.identity.as_deref() == Some(identity.as_str()));
         let mut holders = core.hosts().copies.holders(&identity);
-        holders.retain(|host| host != removed && core.remote().link(host).is_some());
+        holders.retain(|host| host != removed && core.servers().find_link(host).is_some());
         holders.extend(here.as_ref().map(|_| me.clone()));
         let mut with_copy = core.hosts().copies.with_copy(&identity);
         with_copy.extend(super::copies::holds_copy(core, &identity).then(|| me.clone()));
@@ -194,7 +194,7 @@ pub(crate) async fn take_over_here(
         &home.host_name,
         gone,
         &home.agent_id,
-        &core.remote().core_id().unwrap_or_default(),
+        &core.servers().any_core_id().unwrap_or_default(),
         &identity,
     );
     Ok(chief::OpenedChief { agent_id })
@@ -330,7 +330,7 @@ fn send_on(
         workers,
         posts: waiting,
     } = waiting;
-    let me = core.remote().core_id().unwrap_or_default();
+    let me = core.servers().any_core_id().unwrap_or_default();
     if home == me {
         core.hosts().team.remove(lead);
         deliver_here(core, waiting);

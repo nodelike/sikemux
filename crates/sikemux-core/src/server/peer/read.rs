@@ -318,7 +318,7 @@ fn owners_key(core: &Core) -> Option<String> {
         return None;
     }
     if let [(server_id, owner)] = owners.as_slice() {
-        if server_id == core.servers().primary().server_id.as_str() {
+        if server_id == sikemux_accounts::ServerId::cloud().as_str() {
             return Some(owner.clone());
         }
     }
@@ -673,7 +673,9 @@ fn shared_by_from(core: &Core, copies: &[Copy]) -> Vec<SharedBy> {
 
 pub(crate) fn heed_asking_sync(core: &Core, orgs: &mut [SharedBy]) {
     for org in orgs.iter_mut().filter(|org| org.can_ask) {
-        org.can_ask = crate::server::account::org_policy_cached(core, &org.org).asking;
+        if let Some(canonical) = sikemux_accounts::CanonicalOrgId::parse(&org.org) {
+            org.can_ask = crate::server::account::org_policy_cached(core, &canonical).asking;
+        }
     }
 }
 

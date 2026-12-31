@@ -71,7 +71,7 @@ impl Committer {
 }
 
 pub fn record(core: &Core, dir: &Path, commit: &str, agent: &Agent) {
-    if let Some(key) = core.remote().host_key() {
+    if let Some(key) = core.servers().any_host_key() {
         record_with(dir, commit, std::slice::from_ref(agent), &key);
     }
 }

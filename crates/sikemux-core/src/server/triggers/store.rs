@@ -160,7 +160,7 @@ impl Triggers {
         preserve_local_triggers: bool,
     ) -> usize {
         let identity = sikemux_view::workspace::org_project_identity(org_id, org_project_id);
-        let project_key = crate::server::shares::org_project_key(org_id, org_project_id);
+        let project_key = crate::server::shares::org_project_key_str(org_id, org_project_id);
         let folder_path = std::path::Path::new(folder);
         let removed = self.change(|saved| {
             let (removed, kept) = std::mem::take(&mut saved.triggers)

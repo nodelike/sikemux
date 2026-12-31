@@ -1109,7 +1109,7 @@ pub(crate) async fn publish_runs(core: Arc<Core>) {
 /// The name of the device the person acted from, when it was not this host's own window.
 pub(crate) fn answered_by(core: &Core, peer: &Peer) -> Option<String> {
     let device = peer.device_id()?;
-    Some(core.remote().device_name(&device).unwrap_or(device))
+    Some(core.servers().device_name(&device).unwrap_or(device))
 }
 
 pub(crate) fn answer_trust_for(

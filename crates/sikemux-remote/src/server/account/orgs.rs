@@ -12,7 +12,7 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_S
 use base64::Engine;
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
-use sikemux_accounts::ServerId;
+use sikemux_accounts::{CanonicalOrgId, RawOrgId, ServerId};
 use sikemux_corekit::join::{TrustedKeys, CLOCK_SKEW_SECS};
 use sikemux_process::sync::Locked;
 use sikemux_view::device::{AccountOrg, OrgRole, ServerReach};
@@ -727,29 +727,29 @@ fn read_org_policies_sync(dir: &Path, user_id: &str) -> HashMap<String, OrgPolic
 }
 
 /// Returns `org_id`'s cached policy synchronously (loading `orgs.json` once on cold cache).
-pub fn policy_cached(core: &Core, org_id: &str) -> OrgPolicy {
-    let Some((server, raw_org_id)) = core.servers().for_org_str(org_id) else {
+pub fn policy_cached(core: &Core, org_id: &CanonicalOrgId) -> OrgPolicy {
+    let Some((server, raw_org_id)) = core.servers().for_org(org_id) else {
         return OrgPolicy::default();
     };
-    if let Some(policy) = server.account.cached_org_policy(&raw_org_id) {
+    if let Some(policy) = server.account.cached_org_policy(raw_org_id.as_str()) {
         return policy;
     }
     let (Some(owner), Some(dir)) = (server.remote.owner(), folder_for(core, &server)) else {
         return OrgPolicy::default();
     };
     let map = read_org_policies_sync(&dir, &owner);
-    let policy = map.get(&raw_org_id).copied().unwrap_or_default();
+    let policy = map.get(raw_org_id.as_str()).copied().unwrap_or_default();
     server.account.set_org_policies(map);
     policy
 }
 
 /// `org_id`'s policy, or the default while this host has not heard it from the account.
-/// Routes strictly to the owning server via `ServerRegistry::for_org_str`.
-pub async fn policy(core: &Core, org_id: &str) -> OrgPolicy {
-    let Some((server, raw_org_id)) = core.servers().for_org_str(org_id) else {
+/// Routes strictly to the owning server via `ServerRegistry::for_org`.
+pub async fn policy(core: &Core, org_id: &CanonicalOrgId) -> OrgPolicy {
+    let Some((server, raw_org_id)) = core.servers().for_org(org_id) else {
         return OrgPolicy::default();
     };
-    if let Some(policy) = server.account.cached_org_policy(&raw_org_id) {
+    if let Some(policy) = server.account.cached_org_policy(raw_org_id.as_str()) {
         return policy;
     }
     let (Some(owner), Some(dir)) = (server.remote.owner(), folder_for(core, &server)) else {
@@ -760,7 +760,7 @@ pub async fn policy(core: &Core, org_id: &str) -> OrgPolicy {
         return OrgPolicy::default();
     };
     let map = org_policy_map(&kept.orgs);
-    let policy = map.get(&raw_org_id).copied().unwrap_or_default();
+    let policy = map.get(raw_org_id.as_str()).copied().unwrap_or_default();
     server.account.set_org_policies(map);
     policy
 }
@@ -1084,7 +1084,7 @@ fn read_autonomy_policies_sync(dir: &Path, user_id: &str) -> PolicyReadOutcome {
 fn autonomy_policy_on(
     core: &Core,
     server: &ServerContext,
-    raw_org_id: &str,
+    raw_org_id: &RawOrgId,
 ) -> (
     Option<OrgAutonomyPolicyRecord>,
     bool,
@@ -1092,9 +1092,10 @@ fn autonomy_policy_on(
     PolicyCacheSource,
     u64,
 ) {
+    let raw = raw_org_id.as_str();
     let reachable = server.account.orgs_policy_reachable();
     if let Some((record, corrupt, source, generation)) =
-        server.account.cached_autonomy_policy_with_gen(raw_org_id)
+        server.account.cached_autonomy_policy_with_gen(raw)
     {
         return (record, reachable, corrupt, source, generation);
     }
@@ -1106,7 +1107,7 @@ fn autonomy_policy_on(
         };
         let (record, winning_corrupt, winning_source, generation) = server
             .account
-            .install_autonomy_policies_if_unloaded_and_get(raw_org_id, map, corrupt, source);
+            .install_autonomy_policies_if_unloaded_and_get(raw, map, corrupt, source);
         return (
             record,
             reachable,
@@ -1121,8 +1122,11 @@ fn autonomy_policy_on(
 
 /// Returns the cached autonomy policy record for `org_id` and whether the last org policy fetch
 /// reached the owning server. Loads from `orgs-policy.json` synchronously on first access.
-pub fn autonomy_policy(core: &Core, org_id: &str) -> (Option<OrgAutonomyPolicyRecord>, bool) {
-    let Some((server, raw_org_id)) = core.servers().for_org_str(org_id) else {
+pub fn autonomy_policy(
+    core: &Core,
+    org_id: &CanonicalOrgId,
+) -> (Option<OrgAutonomyPolicyRecord>, bool) {
+    let Some((server, raw_org_id)) = core.servers().for_org(org_id) else {
         return (None, true);
     };
     let (record, reachable, _, _, _) = autonomy_policy_on(core, &server, &raw_org_id);
@@ -1132,9 +1136,10 @@ pub fn autonomy_policy(core: &Core, org_id: &str) -> (Option<OrgAutonomyPolicyRe
 fn autonomy_policy_verified_inner(
     core: &Core,
     server: &Arc<ServerContext>,
-    raw_org_id: &str,
+    raw_org_id: &RawOrgId,
     kick_background_refresh: bool,
 ) -> (Option<OrgAutonomyPolicyRecord>, bool, PolicyVerification) {
+    let raw = raw_org_id.as_str();
     let (record, reachable, corrupt, source, generation) =
         autonomy_policy_on(core, server, raw_org_id);
     if corrupt {
@@ -1150,7 +1155,7 @@ fn autonomy_policy_verified_inner(
     let Some(record) = record else {
         let requires_signed = keys
             .as_ref()
-            .is_some_and(|k| k.has_explicit_key_for_org(raw_org_id));
+            .is_some_and(|k| k.has_explicit_key_for_org(raw));
         if requires_signed
             && (!reachable
                 || source != PolicyCacheSource::FetchedFromServer
@@ -1185,14 +1190,14 @@ fn autonomy_policy_verified_inner(
     };
     let sig = if let Some(cached) = server
         .account
-        .cached_sig_verification(raw_org_id, generation, &keys)
+        .cached_sig_verification(raw, generation, &keys)
     {
         cached
     } else {
         let computed = verify_policy_signature(&record, keys.as_ref());
         server
             .account
-            .store_sig_verification(raw_org_id, generation, keys, computed.clone());
+            .store_sig_verification(raw, generation, keys, computed.clone());
         computed
     };
     let now = now_unix_secs();
@@ -1203,7 +1208,7 @@ fn autonomy_policy_verified_inner(
     ) {
         if let Err(previous) = server
             .account
-            .check_and_record_policy_version(raw_org_id, record.policy_version)
+            .check_and_record_policy_version(raw, record.policy_version)
         {
             let reason = match record.policy_version {
                 Some(version) => format!(
@@ -1229,16 +1234,23 @@ fn autonomy_policy_verified_inner(
     (Some(record), reachable, verification)
 }
 
+/// Returns the verified autonomy policy record for `raw_org_id` on an already-resolved `server`.
+pub fn autonomy_policy_verified_on(
+    core: &Core,
+    server: &Arc<ServerContext>,
+    raw_org_id: &RawOrgId,
+) -> (Option<OrgAutonomyPolicyRecord>, bool, PolicyVerification) {
+    autonomy_policy_verified_inner(core, server, raw_org_id, true)
+}
+
 /// Returns the cached autonomy policy record for `org_id`, whether the owning policy server was
 /// reachable, and the Ed25519 signature + offline staleness verification result.
 pub fn autonomy_policy_verified(
     core: &Core,
-    org_id: &str,
+    org_id: &CanonicalOrgId,
 ) -> (Option<OrgAutonomyPolicyRecord>, bool, PolicyVerification) {
-    let Some((server, raw_org_id)) = core.servers().for_org_str(org_id) else {
-        if sikemux_accounts::OrgRef::parse(org_id)
-            .is_some_and(|parsed| !parsed.server_id.is_cloud())
-        {
+    let Some((server, raw_org_id)) = core.servers().for_org(org_id) else {
+        if !org_id.is_cloud() {
             return (
                 None,
                 false,
@@ -1254,8 +1266,11 @@ pub fn autonomy_policy_verified(
 
 /// Returns the owning server when `org_id` has a cached autonomy policy that failed freshness
 /// due to `expires_at` (never `Tampered`) and the server is eligible for a policy refresh.
-pub fn stale_expired_server_for_org(core: &Core, org_id: &str) -> Option<Arc<ServerContext>> {
-    let (server, raw_org_id) = core.servers().for_org_str(org_id)?;
+pub fn stale_expired_server_for_org(
+    core: &Core,
+    org_id: &CanonicalOrgId,
+) -> Option<Arc<ServerContext>> {
+    let (server, raw_org_id) = core.servers().for_org(org_id)?;
     if !server_eligible_for_policy_refresh(&server) {
         return None;
     }
@@ -1332,7 +1347,7 @@ pub async fn refresh_orgs_single_flight_on(
 /// Attempts a bounded single-flight refresh if `org_id`'s cached policy is `Stale` due to
 /// `expires_at` (never `Tampered`) on an eligible signed-in server. Returns `true` when a
 /// refresh attempt was made.
-pub async fn refresh_org_policy_if_expired(core: &Arc<Core>, org_id: &str) -> bool {
+pub async fn refresh_org_policy_if_expired(core: &Arc<Core>, org_id: &CanonicalOrgId) -> bool {
     let Some(server) = stale_expired_server_for_org(core, org_id) else {
         return false;
     };

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use sikemux_accounts::{OrgRef, ServerId};
+use sikemux_accounts::{CanonicalOrgId, OrgRef, RawOrgId, ServerId};
 use sikemux_process::sync::Locked;
 use sikemux_view::device::{AccountOrg, ServerAccountView};
 use tokio::sync::Notify;
@@ -160,8 +160,18 @@ impl ServerRegistry {
         out
     }
 
+    /// Explicit multi-server fan-out helper returning every registered server context.
+    pub fn all(&self) -> Vec<Arc<ServerContext>> {
+        self.list()
+    }
+
     pub fn get(&self, id: &ServerId) -> Option<Arc<ServerContext>> {
         self.servers.locked().get(id).cloned()
+    }
+
+    /// Explicit server-scoped lookup by `ServerId` (fail-closed; never falls back to primary).
+    pub fn for_server(&self, id: &ServerId) -> Option<Arc<ServerContext>> {
+        self.get(id)
     }
 
     pub fn get_str(&self, id: &str) -> Option<Arc<ServerContext>> {
@@ -169,6 +179,153 @@ impl ServerRegistry {
         self.get(&parsed)
     }
 
+    /// Explicit server-scoped lookup by string `server_id` (fail-closed; never falls back).
+    pub fn for_server_str(&self, id: &str) -> Option<Arc<ServerContext>> {
+        self.get_str(id)
+    }
+
+    /// Strict peer lookup by `server_id` string (fail-closed; never falls back to Cloud/primary).
+    pub fn for_peer(&self, server_id: &str) -> Option<Arc<ServerContext>> {
+        self.get_str(server_id)
+    }
+
+    /// Strict lookup for the server holding linked host `link_id` (fail-closed; never falls back).
+    pub fn for_link(&self, link_id: &str) -> Option<Arc<ServerContext>> {
+        self.list()
+            .into_iter()
+            .find(|server| server.remote.link(link_id).is_some())
+    }
+
+    /// Aggregates linked hosts across every connected server (primary first, deduplicated by id).
+    pub fn all_links(&self) -> Vec<crate::server::remote::StoredLink> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for server in self.list() {
+            for link in server.remote.links() {
+                if seen.insert(link.id.clone()) {
+                    out.push(link);
+                }
+            }
+        }
+        out
+    }
+
+    /// Looks up a linked host across every connected server.
+    pub fn find_link(&self, host_key: &str) -> Option<crate::server::remote::StoredLink> {
+        self.list()
+            .into_iter()
+            .find_map(|server| server.remote.link(host_key))
+    }
+
+    /// True if any connected server's iroh endpoint is currently listening.
+    pub fn any_endpoint_listening(&self) -> bool {
+        self.list()
+            .into_iter()
+            .any(|server| server.remote.endpoint().is_some())
+    }
+
+    /// True if any connected server reports that this host build is too old and must update.
+    pub fn any_too_old(&self) -> bool {
+        self.list()
+            .into_iter()
+            .any(|server| server.remote.too_old())
+    }
+
+    /// Looks up a paired device's display name across every connected server.
+    pub fn device_name(&self, device_id: &str) -> Option<String> {
+        self.list()
+            .into_iter()
+            .find_map(|server| server.remote.device_name(device_id))
+    }
+
+    /// Returns this host's `core_id` on the personal default server, or the first loaded server.
+    pub fn any_core_id(&self) -> Option<String> {
+        self.personal_default().remote.core_id().or_else(|| {
+            self.list()
+                .into_iter()
+                .find_map(|server| server.remote.core_id())
+        })
+    }
+
+    /// Returns this host's secret key on the personal default server, or the first loaded server.
+    pub fn any_host_key(&self) -> Option<iroh::SecretKey> {
+        self.personal_default().remote.host_key().or_else(|| {
+            self.list()
+                .into_iter()
+                .find_map(|server| server.remote.host_key())
+        })
+    }
+
+    /// Aggregates known host public keys (own + linked hosts) across every connected server.
+    pub fn all_host_keys(&self) -> Vec<iroh::PublicKey> {
+        let mut seen = std::collections::HashSet::new();
+        let mut keys = Vec::new();
+        for server in self.list() {
+            for key in server.remote.host_keys() {
+                if seen.insert(key) {
+                    keys.push(key);
+                }
+            }
+        }
+        keys
+    }
+
+    /// True if `host_id` matches this host's `core_id` on any connected server.
+    pub fn is_own_host_id(&self, host_id: &str) -> bool {
+        self.list()
+            .into_iter()
+            .any(|server| server.remote.core_id().as_deref() == Some(host_id))
+    }
+
+    /// True if this host is signed in on at least one connected server.
+    pub fn any_signed_in(&self) -> bool {
+        self.list().into_iter().any(|server| {
+            server.remote.owner().is_some() || server.remote.signed_in_api().is_some()
+        })
+    }
+
+    /// Forgets a linked host across whichever server(s) hold it.
+    pub fn forget_link_any(&self, host_key: &str) -> bool {
+        let mut removed = false;
+        for server in self.list() {
+            if server.remote.forget_link(host_key) {
+                removed = true;
+            }
+        }
+        removed
+    }
+
+    /// Updates a linked host's kind on whichever server holds it.
+    pub fn set_link_kind_any(&self, host_key: &str, kind: sikemux_view::device::HostKind) -> bool {
+        let mut changed = false;
+        for server in self.list() {
+            if server.remote.link_kind(host_key, kind) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Strict lookup for the server holding paired device `device_id` (fail-closed; never falls back).
+    pub fn for_device(&self, device_id: &str) -> Option<Arc<ServerContext>> {
+        self.list()
+            .into_iter()
+            .find(|server| server.remote.is_paired(device_id))
+    }
+
+    /// Strict lookup for the server holding pending pairing request `device_id` (fail-closed).
+    pub fn for_pending_device(&self, device_id: &str) -> Option<Arc<ServerContext>> {
+        self.list()
+            .into_iter()
+            .find(|server| server.remote.is_pending(device_id))
+    }
+
+    /// Returns Sikemux Cloud ONLY if Cloud is registered; never falls back to an EE server.
+    pub fn cloud(&self) -> Option<Arc<ServerContext>> {
+        self.get(&ServerId::cloud())
+    }
+
+    /// Dynamically resolves the current primary server.
     pub fn primary(&self) -> Arc<ServerContext> {
         let primary = self.primary_id.locked().clone();
         let mut map = self.servers.locked();
@@ -181,6 +338,35 @@ impl ServerRegistry {
             .attach_policy_renewal_wake(Arc::clone(&self.policy_renewal_wake));
         map.insert(fallback.server_id.clone(), fallback.clone());
         fallback
+    }
+
+    /// Explicitly named lookup for genuinely Cloud-only / single-personal-plane features
+    /// (such as personal vault, personal mods sync, bug reports, or Cloud telemetry).
+    /// Prefers Sikemux Cloud when registered even if an EE server is primary, falling back to
+    /// `primary()` only for EE-only installs without Cloud.
+    /// Do NOT call this from org/EE/A2A/catalog/shares code; use `for_org`, `for_server`,
+    /// `for_peer`, or `all` instead.
+    pub fn primary_for_cloud_only(&self, _reason: &'static str) -> Arc<ServerContext> {
+        self.cloud().unwrap_or_else(|| self.primary())
+    }
+
+    /// Dynamically resolves the personal default server: primary when signed in, otherwise the
+    /// sole signed-in server (supporting EE-only users without Cloud sign-in), else primary.
+    pub fn personal_default(&self) -> Arc<ServerContext> {
+        let primary = self.primary();
+        if primary.remote.signed_in_api().is_some() || primary.remote.owner().is_some() {
+            return primary;
+        }
+        let mut signed_in = self
+            .list()
+            .into_iter()
+            .filter(|s| s.remote.signed_in_api().is_some() || s.remote.owner().is_some());
+        if let Some(only) = signed_in.next() {
+            if signed_in.next().is_none() {
+                return only;
+            }
+        }
+        primary
     }
 
     pub fn for_api_origin(&self, api_origin: &str) -> Option<Arc<ServerContext>> {
@@ -206,36 +392,38 @@ impl ServerRegistry {
             .cloned()
     }
 
-    /// Strict org-to-server lookup by parsed `OrgRef` — NEVER falls back across servers.
-    pub fn for_org(&self, org: &OrgRef) -> Option<Arc<ServerContext>> {
+    /// Strict org-to-server lookup by parsed `OrgRef` -- NEVER falls back across servers.
+    pub fn for_org_ref(&self, org: &OrgRef) -> Option<Arc<ServerContext>> {
         self.get(&org.server_id)
     }
 
-    /// Resolves a canonical org identifier (`<org_id>` for Cloud, `<server_id>/<org_id>` for
-    /// self-hosted) to its owning `(ServerContext, raw_org_id)`.
+    /// Strict compile-time typed lookup from [`CanonicalOrgId`] to `(ServerContext, RawOrgId)`.
     ///
     /// **Zero cross-server fallback:**
     /// - A scoped `<server_id>/<org_id>` ONLY matches that exact `server_id`.
-    /// - A bare `<org_id>` routes to Cloud when Cloud is registered. Only in a single-server
+    /// - A bare Cloud `<org_id>` routes to Cloud when Cloud is registered. Only in a single-server
     ///   deployment with no Cloud server (e.g., an air-gapped single-server install or local test
     ///   core pointing `accounts_api` at localhost) does a bare `<org_id>` resolve to that sole
     ///   server. If 2+ non-Cloud servers exist with no Cloud server, bare org IDs are rejected.
-    pub fn for_org_str(&self, org_id: &str) -> Option<(Arc<ServerContext>, String)> {
-        let trimmed = org_id.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let parsed = OrgRef::parse(trimmed)?;
-        let explicit_scope = trimmed.contains('/');
+    pub fn for_org(&self, org: &CanonicalOrgId) -> Option<(Arc<ServerContext>, RawOrgId)> {
+        let server_id = org.server_id();
+        let raw = org.raw_org_id();
+        let explicit_scope = org.is_explicitly_scoped();
         let map = self.servers.locked();
-        if let Some(ctx) = map.get(&parsed.server_id) {
-            return Some((ctx.clone(), parsed.org_id));
+        if let Some(ctx) = map.get(&server_id) {
+            return Some((ctx.clone(), raw));
         }
         if !explicit_scope && map.len() == 1 {
             let sole = map.values().next()?.clone();
-            return Some((sole, parsed.org_id));
+            return Some((sole, raw));
         }
         None
+    }
+
+    /// Parses a wire/storage canonical org string and resolves it via [`Self::for_org`].
+    pub fn for_org_str(&self, org_id: &str) -> Option<(Arc<ServerContext>, RawOrgId)> {
+        let canonical = CanonicalOrgId::parse(org_id)?;
+        self.for_org(&canonical)
     }
 
     /// Adds a new `ServerContext` (or updates metadata of an existing one with the same

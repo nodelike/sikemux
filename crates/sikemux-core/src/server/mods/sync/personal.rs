@@ -79,7 +79,12 @@ pub(super) async fn step(core: &Arc<Core>) -> CoreResult<()> {
     let Some(data_dir) = core.config().data_dir.clone() else {
         return Ok(());
     };
-    let Some(account) = core.remote().owner() else {
+    let Some(account) = core
+        .servers()
+        .primary_for_cloud_only("personal_mods_sync")
+        .remote
+        .owner()
+    else {
         return Ok(());
     };
     let host = host_key(core)?;

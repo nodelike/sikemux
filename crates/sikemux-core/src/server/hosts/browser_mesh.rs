@@ -512,7 +512,7 @@ pub(crate) fn active(core: &Core) -> Option<BrowserHome> {
 
 /// Read-only Browser Mesh summary for `sikemux host doctor` and post-install smoke checks.
 pub(crate) fn status_json(core: &Core) -> Value {
-    let links = core.remote().links();
+    let links = core.servers().all_links();
     let linked_hosts = links.len();
     let connected_hosts = links
         .iter()
@@ -698,7 +698,7 @@ pub(crate) fn remote_desktop_home_for(
         if let Some(lead_host) = route::lead_host(core, id) {
             if core.hosts().is_connected(&lead_host) {
                 if let (Some(link), Some(status)) = (
-                    core.remote().link(&lead_host),
+                    core.servers().find_link(&lead_host),
                     core.hosts().machines.get(&lead_host),
                 ) {
                     if status.browser_home || status.has_capability("browser") {
@@ -719,7 +719,7 @@ pub(crate) fn remote_desktop_home(core: &Core) -> Option<(String, String, String
     type HomeRank = (u8, u8, u8, u8, u8, u32, String);
     type HomeInfo = (String, String, String);
     let mut best: Option<(HomeRank, HomeInfo)> = None;
-    for link in core.remote().links() {
+    for link in core.servers().all_links() {
         if !core.hosts().is_connected(&link.id) {
             continue;
         }
@@ -779,7 +779,7 @@ pub(crate) fn remote_headless_home_for(
         if let Some(lead_host) = route::lead_host(core, id) {
             if core.hosts().is_connected(&lead_host) {
                 if let (Some(link), Some(status)) = (
-                    core.remote().link(&lead_host),
+                    core.servers().find_link(&lead_host),
                     core.hosts().machines.get(&lead_host),
                 ) {
                     if status.browser_headless || status.has_capability("browser-headless") {
@@ -800,7 +800,7 @@ pub(crate) fn remote_headless_home(core: &Core) -> Option<(String, String, Strin
     type HomeRank = (u8, u8, u32, String);
     type HomeInfo = (String, String, String);
     let mut best: Option<(HomeRank, HomeInfo)> = None;
-    for link in core.remote().links() {
+    for link in core.servers().all_links() {
         if !core.hosts().is_connected(&link.id) {
             continue;
         }
@@ -1484,7 +1484,7 @@ pub(super) async fn serve_port_forward(
     incoming: Incoming,
     params: Value,
 ) {
-    if core.remote().link(from_host).is_none() {
+    if core.servers().find_link(from_host).is_none() {
         incoming
             .reply(Err(Refusal::not_linked(
                 super::not_linked(core, from_host).to_string(),

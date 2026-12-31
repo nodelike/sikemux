@@ -335,7 +335,7 @@ impl Copies {
     /// the same repository, else in a project of its own among those only elsewhere.
     pub(crate) fn fold(&self, core: &Core, workspace: &mut Workspace) {
         let heard = self.heard.locked().clone();
-        for link in core.remote().links() {
+        for link in core.servers().all_links() {
             let Some(held) = heard.get(&link.id) else {
                 continue;
             };
@@ -365,13 +365,13 @@ impl Copies {
         if self.heard.locked().is_empty() {
             return None;
         }
-        let me = core.remote().core_id().unwrap_or_default();
+        let me = core.servers().any_core_id().unwrap_or_default();
         let mut best = project.chief.as_ref().map(|chief| Rank {
             count: project.chief_count,
             wrote: crate::server::chief::person_wrote_at(core, chief).unwrap_or(0),
             host: me.as_str(),
         });
-        let links = core.remote().links();
+        let links = core.servers().all_links();
         let winner = {
             let heard = self.heard.locked();
             let mut home = None;
@@ -737,11 +737,14 @@ mod tests {
 
         let core = Core::new(Default::default(), Some(data_dir.path())).expect("core");
         {
-            let mut inner = core.remote().inner.locked();
+            let primary = core.servers().primary();
+            let mut inner = primary.remote.inner.locked();
             inner.stored.owner = Some("user_2test".into());
             inner.stored.enabled = true;
         }
-        core.remote()
+        core.servers()
+            .primary()
+            .remote
             .add_link(
                 StoredLink {
                     id: peer_id.to_owned(),
@@ -986,12 +989,12 @@ mod tests {
             Some(dir.path()),
         )
         .expect("core");
-        core.remote().stand_in(
+        core.servers().primary().remote.stand_in(
             iroh::SecretKey::generate(),
             Some("user_2deadlockTest"),
             Vec::new(),
         );
-        core.remote().listen_on_loopback();
+        core.servers().primary().remote.listen_on_loopback();
         crate::server::remote::set_enabled(&core, true)
             .await
             .expect("enable remote");
@@ -1000,7 +1003,9 @@ mod tests {
         core.window().register(window);
 
         let peer_id = iroh::SecretKey::generate().public().to_string();
-        core.remote()
+        core.servers()
+            .primary()
+            .remote
             .add_link(
                 StoredLink {
                     id: peer_id.clone(),

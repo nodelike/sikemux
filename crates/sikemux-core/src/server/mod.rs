@@ -77,6 +77,7 @@ mod entry;
 pub(crate) use sikemux_repo::server::fast_forward;
 pub use sikemux_workspace::server::faces;
 mod ask_aside;
+pub(crate) mod exec_policy;
 mod finished;
 mod follow;
 mod followed_releases;
@@ -1172,10 +1173,11 @@ pub(crate) async fn run_core(
         config.accounts_api.clone(),
     )
     .await;
+    let runtime_server = core.servers().personal_default();
     runtime_file::write(
         &remote::file_path(&config.socket),
-        core.remote().owner(),
-        core.remote().core_id(),
+        runtime_server.remote.owner(),
+        runtime_server.remote.core_id(),
     );
     if let Some(plugins::Provided(plugins)) = config.plugins {
         plugins.set_host_api_signer(Arc::new(CoreHostApiSigner(Arc::downgrade(&core))));
