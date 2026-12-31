@@ -287,12 +287,16 @@ type CGEventSetWindowLocationFn = unsafe extern "C" fn(*mut c_void, CGPoint);
 type SlEventPostToPidFn = unsafe extern "C" fn(i32, *mut c_void);
 type SlpsPostEventRecordToFn = unsafe extern "C" fn(*const ProcessSerialNumber, *const u8) -> i32;
 type GetProcessForPidFn = unsafe extern "C" fn(i32, *mut ProcessSerialNumber) -> i32;
+type GetFrontProcessFn = unsafe extern "C" fn(*mut ProcessSerialNumber) -> i32;
+type GetProcessPidFn = unsafe extern "C" fn(*const ProcessSerialNumber, *mut i32) -> i32;
 
 struct SkyLight {
     set_window_location: Option<CGEventSetWindowLocationFn>,
     post_to_pid: Option<SlEventPostToPidFn>,
     post_event_record_to: Option<SlpsPostEventRecordToFn>,
     get_process_for_pid: Option<GetProcessForPidFn>,
+    get_front_process: Option<GetFrontProcessFn>,
+    get_process_pid: Option<GetProcessPidFn>,
 }
 
 fn skylight() -> &'static SkyLight {
@@ -319,6 +323,8 @@ fn skylight() -> &'static SkyLight {
         let post_pid = lookup(sl, c"SLEventPostToPid".as_ptr());
         let slps = lookup(sl, c"SLPSPostEventRecordTo".as_ptr());
         let psn = lookup(app_svc, c"GetProcessForPID".as_ptr());
+        let front_psn = lookup(app_svc, c"GetFrontProcess".as_ptr());
+        let psn_pid = lookup(app_svc, c"GetProcessPID".as_ptr());
 
         SkyLight {
             set_window_location: (!loc.is_null()).then(|| {
@@ -336,6 +342,14 @@ fn skylight() -> &'static SkyLight {
             get_process_for_pid: (!psn.is_null()).then(|| {
                 // SAFETY: symbol resolved from ApplicationServices matches GetProcessForPID.
                 unsafe { std::mem::transmute::<*mut c_void, GetProcessForPidFn>(psn) }
+            }),
+            get_front_process: (!front_psn.is_null()).then(|| {
+                // SAFETY: symbol resolved from ApplicationServices matches GetFrontProcess.
+                unsafe { std::mem::transmute::<*mut c_void, GetFrontProcessFn>(front_psn) }
+            }),
+            get_process_pid: (!psn_pid.is_null()).then(|| {
+                // SAFETY: symbol resolved from ApplicationServices matches GetProcessPID.
+                unsafe { std::mem::transmute::<*mut c_void, GetProcessPidFn>(psn_pid) }
             }),
         }
     })
@@ -686,6 +700,7 @@ impl Backend {
     }
 
     pub fn list_apps(&self) -> HelperResult<Vec<AppInfo>> {
+        let live_front = frontmost_application_pid();
         let mut out = Vec::new();
         autoreleasepool(|_| {
             let Some(ws_cls) = AnyClass::get(c"NSWorkspace") else {
@@ -714,7 +729,7 @@ impl Backend {
                         let path: Option<Retained<NSString>> = msg_send![&*url, path];
                         path.map(|s| s.to_string())
                     });
-                    let frontmost: bool = msg_send![&*app, isActive];
+                    let ns_is_active: bool = msg_send![&*app, isActive];
                     let hidden: bool = msg_send![&*app, isHidden];
                     out.push(AppInfo {
                         pid: pid as u32,
@@ -723,12 +738,13 @@ impl Backend {
                             .unwrap_or_default(),
                         bundle_id: bundle.map(|s| s.to_string()),
                         executable,
-                        frontmost,
+                        frontmost: ns_is_active,
                         hidden,
                     });
                 }
             }
         });
+        apply_live_frontmost_to_apps(&mut out, live_front);
         Ok(out)
     }
 
@@ -1673,6 +1689,9 @@ impl Backend {
                 if !req.vault_fill && verified.is_secure {
                     return Err(HelperError::secure_input());
                 }
+                let before = (!verified.is_secure && !val.is_empty())
+                    .then(|| ax_read_string_value(&el))
+                    .flatten();
                 let cf_val = CFString::new(val);
                 // SAFETY: setting AXValue string on a valid retained AXUIElementRef.
                 let err = unsafe {
@@ -1683,7 +1702,25 @@ impl Backend {
                     )
                 };
                 if err == 0 {
-                    Ok(json!({ "ok": true, "delivery": "background", "route": "ax_value" }))
+                    let after = (!verified.is_secure && !val.is_empty())
+                        .then(|| ax_read_string_value(&el))
+                        .flatten();
+                    if ax_value_write_applied(
+                        val,
+                        before.as_deref(),
+                        after.as_deref(),
+                        verified.is_secure,
+                    ) {
+                        Ok(json!({ "ok": true, "delivery": "background", "route": "ax_value" }))
+                    } else {
+                        Err(HelperError::new(
+                            "ax_value_not_applied",
+                            format!(
+                                "AXValue write returned success on '{}' but read-back value did not apply; try fill/type instead.",
+                                window.app
+                            ),
+                        ))
+                    }
                 } else {
                     Err(HelperError::background_unavailable(format!(
                         "AXValue write failed (AXError {err}); try fill/type instead."
@@ -2178,6 +2215,7 @@ impl Backend {
                     .text
                     .as_deref()
                     .ok_or_else(|| HelperError::invalid("paste_text requires text"))?;
+                let mut target_el: Option<CFType> = None;
                 if req.node_id.is_some() || req.node_path.is_some() {
                     let el = self.resolve_target_element(&window, req)?;
                     let verified = verify_element_identity(&el, req)?;
@@ -2185,9 +2223,11 @@ impl Backend {
                         return Err(HelperError::secure_input());
                     }
                     let _ = set_ax_focused(&el);
+                    target_el = Some(el);
                 }
                 let (effective, route) = self.deliver_paste_from_clipboard(
                     window,
+                    target_el.as_ref(),
                     requested_delivery,
                     window_parked,
                     "paste_text",
@@ -2217,6 +2257,7 @@ impl Backend {
                     .as_deref()
                     .ok_or_else(|| HelperError::invalid("paste_image requires path"))?;
                 let (canonical_path, png_bytes) = load_and_transcode_image_to_png(raw_path)?;
+                let mut target_el: Option<CFType> = None;
                 if req.node_id.is_some() || req.node_path.is_some() {
                     let el = self.resolve_target_element(&window, req)?;
                     let verified = verify_element_identity(&el, req)?;
@@ -2224,9 +2265,11 @@ impl Backend {
                         return Err(HelperError::secure_input());
                     }
                     let _ = set_ax_focused(&el);
+                    target_el = Some(el);
                 }
                 let (effective, route) = self.deliver_paste_from_clipboard(
                     window,
+                    target_el.as_ref(),
                     requested_delivery,
                     window_parked,
                     "paste_image",
@@ -2256,6 +2299,8 @@ impl Backend {
                     .text
                     .as_deref()
                     .ok_or_else(|| HelperError::invalid("type/fill requires text"))?;
+                let replace_existing = req.replace || req.kind == "fill";
+                let mut target_el: Option<CFType> = None;
 
                 if req.node_id.is_some() || req.node_path.is_some() {
                     let el = self.resolve_target_element(&window, req)?;
@@ -2263,7 +2308,10 @@ impl Backend {
                     if !req.vault_fill && verified.is_secure {
                         return Err(HelperError::secure_input());
                     }
-                    if req.kind == "fill" || req.replace {
+                    if replace_existing {
+                        let before = (!verified.is_secure && !text.is_empty())
+                            .then(|| ax_read_string_value(&el))
+                            .flatten();
                         let cf_val = CFString::new(text);
                         // SAFETY: attempting direct AXValue write before synthetic typing.
                         let err = unsafe {
@@ -2273,24 +2321,48 @@ impl Backend {
                                 cf_val.as_CFTypeRef(),
                             )
                         };
-                        if err == 0 {
-                            return Ok(json!({
-                                "ok": true,
-                                "delivery": "background",
-                                "route": "ax_value"
-                            }));
+                        let after = (err == 0 && !verified.is_secure && !text.is_empty())
+                            .then(|| ax_read_string_value(&el))
+                            .flatten();
+                        match classify_ax_value_fill_result(
+                            err,
+                            text,
+                            before.as_deref(),
+                            after.as_deref(),
+                            verified.is_secure,
+                            requested_delivery,
+                        ) {
+                            AxValueFillOutcome::Applied => {
+                                return Ok(json!({
+                                    "ok": true,
+                                    "delivery": "background",
+                                    "route": "ax_value"
+                                }));
+                            }
+                            AxValueFillOutcome::BackgroundNotApplied => {
+                                return Err(HelperError::new(
+                                    "ax_value_not_applied",
+                                    format!(
+                                        "AXValue write returned success on '{}' but read-back value did not apply (common on Mac Catalyst/Electron fields); retry with delivery: \"auto\" or \"foreground\".",
+                                        window.app
+                                    ),
+                                ));
+                            }
+                            AxValueFillOutcome::FallbackToInteractive => {}
                         }
                     }
                     let _ = set_ax_focused(&el);
+                    target_el = Some(el);
                 }
 
                 if should_use_transient_paste(text, req.vault_fill) {
                     let (effective, route) = self.deliver_paste_from_clipboard(
                         window,
+                        target_el.as_ref(),
                         requested_delivery,
                         window_parked,
                         &req.kind,
-                        req.replace,
+                        replace_existing,
                         &held,
                         agent_id,
                         started_tok,
@@ -2351,8 +2423,16 @@ impl Backend {
                     other => other,
                 };
                 set_effective_delivery(dispatch_delivery);
+                self.ensure_target_element_focused(
+                    &window,
+                    target_el.as_ref(),
+                    dispatch_delivery,
+                    &held,
+                    agent_id,
+                    started_tok,
+                )?;
 
-                if req.replace {
+                if replace_existing {
                     send_key_combo(&window, dispatch_delivery, "a", &["meta".into()], &held)?;
                     std::thread::sleep(Duration::from_millis(15));
                     send_key_combo(&window, dispatch_delivery, "backspace", &[], &held)?;
@@ -2548,10 +2628,69 @@ impl Backend {
         )
     }
 
+    fn ensure_target_element_focused(
+        &self,
+        window: &WindowInfo,
+        target_el: Option<&CFType>,
+        delivery: Delivery,
+        held: &HeldInputs,
+        agent_id: Option<&str>,
+        started_tok: AbortToken,
+    ) -> HelperResult<()> {
+        let Some(el) = target_el else {
+            return Ok(());
+        };
+        let set_ok = set_ax_focused(el);
+        let focused_now = ax_is_focused(el);
+        if focused_now == Some(true) || (set_ok && focused_now.is_none()) {
+            return Ok(());
+        }
+        if perform_ax_action(el, "AXPress") && ax_is_focused(el) == Some(true) {
+            return Ok(());
+        }
+        if let Some(bounds) = ax_element_bounds(el) {
+            let (cx, cy) = clamp_to_displays(bounds.center().0, bounds.center().1);
+            let probe = MacPreflightProbe { backend: self };
+            let ptr_report = evaluate_pointer_preflight(
+                &probe,
+                &PointerPreflightInput {
+                    window,
+                    points: vec![(cx, cy)],
+                    expected_window_bounds: Some(window.bounds),
+                    expected_element_bounds: Some(bounds),
+                    live_element_bounds: Some(bounds),
+                    bounds_tolerance_px: DEFAULT_BOUNDS_TOLERANCE_PX,
+                    delivery,
+                },
+            );
+            if ptr_report.ok {
+                self.abort.check(agent_id, started_tok)?;
+                if delivery == Delivery::Foreground {
+                    self.note_agent_cursor(cx, cy);
+                }
+                send_mouse_click(
+                    window,
+                    delivery,
+                    cx,
+                    cy,
+                    false,
+                    1,
+                    held,
+                    &self.abort,
+                    agent_id,
+                    started_tok,
+                )?;
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn deliver_paste_from_clipboard(
         &self,
         mut window: WindowInfo,
+        target_el: Option<&CFType>,
         requested_delivery: Delivery,
         window_parked: bool,
         action_kind: &str,
@@ -2614,6 +2753,14 @@ impl Backend {
 
         match effective {
             Delivery::Background => {
+                self.ensure_target_element_focused(
+                    &window,
+                    target_el,
+                    Delivery::Background,
+                    held,
+                    agent_id,
+                    started_tok,
+                )?;
                 if replace {
                     if !try_ax_menu_item(window.pid, &["Edit", "Select All"]) {
                         send_key_combo(&window, Delivery::Background, "a", &["meta".into()], held)?;
@@ -2654,6 +2801,14 @@ impl Backend {
                 if !fg_report.ok {
                     return Err(HelperError::preflight(&fg_report));
                 }
+                self.ensure_target_element_focused(
+                    &window,
+                    target_el,
+                    Delivery::Foreground,
+                    held,
+                    agent_id,
+                    started_tok,
+                )?;
                 if replace {
                     send_key_combo(&window, Delivery::Foreground, "a", &["meta".into()], held)?;
                     std::thread::sleep(Duration::from_millis(15));
@@ -2662,6 +2817,14 @@ impl Backend {
                 Ok((Delivery::Foreground, key_route))
             }
             Delivery::Foreground => {
+                self.ensure_target_element_focused(
+                    &window,
+                    target_el,
+                    Delivery::Foreground,
+                    held,
+                    agent_id,
+                    started_tok,
+                )?;
                 if replace {
                     send_key_combo(&window, Delivery::Foreground, "a", &["meta".into()], held)?;
                     std::thread::sleep(Duration::from_millis(15));
@@ -2960,29 +3123,24 @@ impl PreflightProbe for MacPreflightProbe<'_> {
     }
 
     fn focus_owner(&self) -> FocusOwnerResult {
-        let mut out = FocusOwnerResult::Unavailable;
-        autoreleasepool(|_| {
-            let Some(ws_cls) = AnyClass::get(c"NSWorkspace") else {
-                return;
+        if let Some(pid) = live_frontmost_pid() {
+            let app = ns_running_app_info(pid)
+                .map(|a| a.name)
+                .filter(|s| !s.is_empty());
+            return FocusOwnerResult::Owner {
+                pid,
+                app,
+                window_id: None,
             };
-            // SAFETY: NSWorkspace.sharedWorkspace.frontmostApplication returns an optional NSRunningApplication.
-            unsafe {
-                let ws: Retained<AnyObject> = msg_send![ws_cls, sharedWorkspace];
-                let app: Option<Retained<AnyObject>> = msg_send![&*ws, frontmostApplication];
-                if let Some(app) = app {
-                    let pid: i32 = msg_send![&*app, processIdentifier];
-                    if pid > 0 {
-                        let name: Option<Retained<NSString>> = msg_send![&*app, localizedName];
-                        out = FocusOwnerResult::Owner {
-                            pid: pid as u32,
-                            app: name.map(|s| strip_bidi_controls(&s.to_string())),
-                            window_id: None,
-                        };
-                    }
-                }
-            }
-        });
-        out
+        }
+        if let Some(ns) = ns_workspace_frontmost_identity() {
+            return FocusOwnerResult::Owner {
+                pid: ns.pid,
+                app: (!ns.name.is_empty()).then_some(ns.name),
+                window_id: None,
+            };
+        }
+        FocusOwnerResult::Unavailable
     }
 }
 
@@ -3073,7 +3231,58 @@ fn is_healable_preflight(report: &PreflightReport) -> bool {
     }
 }
 
-fn frontmost_application_pid() -> Option<u32> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FrontmostIdentity {
+    pid: u32,
+    name: String,
+    bundle_id: Option<String>,
+}
+
+/// Queries WindowServer directly via Accessibility so headless CLI helpers without a running
+/// main-thread `NSRunLoop` observe live focus changes instead of stale `NSWorkspace` caches.
+fn live_frontmost_pid_via_ax() -> Option<u32> {
+    // SAFETY: AXUIElementCreateSystemWide returns a retained AXUIElementRef or null.
+    let sys_raw = unsafe { AXUIElementCreateSystemWide() };
+    if sys_raw.is_null() {
+        return None;
+    }
+    // SAFETY: wrapping retained system-wide AXUIElementRef.
+    let sys = unsafe { CFType::wrap_under_create_rule(sys_raw) };
+    // SAFETY: sets per-IPC timeout so a hung AX server cannot stall callers.
+    unsafe { AXUIElementSetMessagingTimeout(sys.as_CFTypeRef(), AX_MESSAGING_TIMEOUT_SECS) };
+    let focused_app = ax_copy_attr(&sys, "AXFocusedApplication")?;
+    let mut pid: i32 = 0;
+    // SAFETY: reading owner PID of retained AXUIElementRef.
+    let status = unsafe { AXUIElementGetPid(focused_app.as_CFTypeRef(), &mut pid) };
+    if status == 0 && pid > 0 {
+        Some(pid as u32)
+    } else {
+        None
+    }
+}
+
+fn live_frontmost_pid_via_his() -> Option<u32> {
+    let sl = skylight();
+    let (get_front, get_pid) = (sl.get_front_process?, sl.get_process_pid?);
+    let mut psn = ProcessSerialNumber::default();
+    // SAFETY: GetFrontProcess writes the frontmost PSN into a valid ProcessSerialNumber struct.
+    if unsafe { get_front(&mut psn) } != 0 {
+        return None;
+    }
+    let mut pid: i32 = 0;
+    // SAFETY: GetProcessPID resolves the PID for the live ProcessSerialNumber.
+    if unsafe { get_pid(&psn, &mut pid) } == 0 && pid > 0 {
+        Some(pid as u32)
+    } else {
+        None
+    }
+}
+
+fn live_frontmost_pid() -> Option<u32> {
+    live_frontmost_pid_via_ax().or_else(live_frontmost_pid_via_his)
+}
+
+fn ns_workspace_frontmost_identity() -> Option<FrontmostIdentity> {
     let mut out = None;
     autoreleasepool(|_| {
         let Some(ws_cls) = AnyClass::get(c"NSWorkspace") else {
@@ -3086,12 +3295,44 @@ fn frontmost_application_pid() -> Option<u32> {
             if let Some(app) = app {
                 let pid: i32 = msg_send![&*app, processIdentifier];
                 if pid > 0 {
-                    out = Some(pid as u32);
+                    let name: Option<Retained<NSString>> = msg_send![&*app, localizedName];
+                    let bundle: Option<Retained<NSString>> = msg_send![&*app, bundleIdentifier];
+                    out = Some(FrontmostIdentity {
+                        pid: pid as u32,
+                        name: name
+                            .map(|s| strip_bidi_controls(&s.to_string()))
+                            .unwrap_or_default(),
+                        bundle_id: bundle.map(|s| s.to_string()),
+                    });
                 }
             }
         }
     });
     out
+}
+
+fn select_frontmost_pid(live_ax_pid: Option<u32>, ns_ws_pid: Option<u32>) -> Option<u32> {
+    live_ax_pid.or(ns_ws_pid)
+}
+
+fn resolve_app_frontmost(pid: u32, live_front: Option<u32>, ns_is_active: bool) -> bool {
+    match live_front {
+        Some(front_pid) => pid == front_pid,
+        None => ns_is_active,
+    }
+}
+
+fn apply_live_frontmost_to_apps(apps: &mut [AppInfo], live_front: Option<u32>) {
+    for app in apps.iter_mut() {
+        app.frontmost = resolve_app_frontmost(app.pid, live_front, app.frontmost);
+    }
+}
+
+fn frontmost_application_pid() -> Option<u32> {
+    select_frontmost_pid(
+        live_frontmost_pid(),
+        ns_workspace_frontmost_identity().map(|id| id.pid),
+    )
 }
 
 fn current_mouse_location() -> Option<CGPoint> {
@@ -3107,16 +3348,17 @@ fn current_mouse_location() -> Option<CGPoint> {
     Some(pt)
 }
 
-fn app_info_for_pid(pid: u32) -> Option<AppInfo> {
+fn ns_running_app_info(pid: u32) -> Option<AppInfo> {
+    let pid_i32 = i32::try_from(pid).ok().filter(|&p| p > 0)?;
     let mut out = None;
     autoreleasepool(|_| {
         let Some(cls) = AnyClass::get(c"NSRunningApplication") else {
             return;
         };
-        // SAFETY: O(1) lookup of NSRunningApplication by process identifier.
+        // SAFETY: O(1) lookup of NSRunningApplication by validated positive process identifier.
         unsafe {
             let app: Option<Retained<AnyObject>> =
-                msg_send![cls, runningApplicationWithProcessIdentifier: pid as i32];
+                msg_send![cls, runningApplicationWithProcessIdentifier: pid_i32];
             if let Some(app) = app {
                 let name: Option<Retained<NSString>> = msg_send![&*app, localizedName];
                 let bundle: Option<Retained<NSString>> = msg_send![&*app, bundleIdentifier];
@@ -3141,6 +3383,21 @@ fn app_info_for_pid(pid: u32) -> Option<AppInfo> {
         }
     });
     out
+}
+
+fn frontmost_identity_for_pid(pid: u32) -> Option<FrontmostIdentity> {
+    let info = ns_running_app_info(pid)?;
+    Some(FrontmostIdentity {
+        pid,
+        name: info.name,
+        bundle_id: info.bundle_id,
+    })
+}
+
+fn app_info_for_pid(pid: u32) -> Option<AppInfo> {
+    let mut info = ns_running_app_info(pid)?;
+    info.frontmost = resolve_app_frontmost(pid, frontmost_application_pid(), info.frontmost);
+    Some(info)
 }
 
 fn cf_window_list_contains_window_id(list: &CFArray<CFType>, window_id: u32) -> bool {
@@ -3559,52 +3816,57 @@ fn is_blocking_os_auth_window(
     false
 }
 
-fn active_os_auth_surface() -> Option<String> {
-    let mut front_strict_blocker: Option<String> = None;
-    let mut front_coreservices: Option<String> = None;
-    let mut front_pid: Option<u32> = None;
-    autoreleasepool(|_| {
-        let Some(ws_cls) = AnyClass::get(c"NSWorkspace") else {
-            return;
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct FrontmostAuthCheck {
+    strict_blocker: Option<String>,
+    coreservices_label: Option<String>,
+}
+
+fn check_frontmost_auth_candidates(
+    live_ax: Option<&FrontmostIdentity>,
+    ns_ws: Option<&FrontmostIdentity>,
+) -> FrontmostAuthCheck {
+    let mut result = FrontmostAuthCheck::default();
+    for candidate in [live_ax, ns_ws].into_iter().flatten() {
+        let name = candidate.name.as_str();
+        let bid = candidate.bundle_id.as_deref().unwrap_or_default();
+        let label = if !name.is_empty() {
+            name.to_owned()
+        } else {
+            bid.to_owned()
         };
-        // SAFETY: read-only inspection of NSWorkspace.sharedWorkspace.frontmostApplication.
-        unsafe {
-            let ws: Retained<AnyObject> = msg_send![ws_cls, sharedWorkspace];
-            let app: Option<Retained<AnyObject>> = msg_send![&*ws, frontmostApplication];
-            if let Some(app) = app {
-                let pid: i32 = msg_send![&*app, processIdentifier];
-                if pid > 0 {
-                    front_pid = Some(pid as u32);
-                }
-                let name: Option<Retained<NSString>> = msg_send![&*app, localizedName];
-                let bid: Option<Retained<NSString>> = msg_send![&*app, bundleIdentifier];
-                let name_str = name.map(|s| s.to_string()).unwrap_or_default();
-                let bid_str = bid.map(|s| s.to_string()).unwrap_or_default();
-                let label = if !name_str.is_empty() {
-                    name_str.clone()
-                } else {
-                    bid_str.clone()
-                };
-                if is_strict_os_auth_owner(&name_str) || is_strict_os_auth_owner(&bid_str) {
-                    front_strict_blocker = Some(label);
-                } else if is_coreservices_ui_agent(&name_str) || is_coreservices_ui_agent(&bid_str)
-                {
-                    front_coreservices = Some(label);
-                }
+        if is_strict_os_auth_owner(name) || is_strict_os_auth_owner(bid) {
+            if result.strict_blocker.is_none() {
+                result.strict_blocker = Some(label);
             }
+        } else if (is_coreservices_ui_agent(name) || is_coreservices_ui_agent(bid))
+            && result.coreservices_label.is_none()
+        {
+            result.coreservices_label = Some(label);
         }
-    });
-    if front_strict_blocker.is_some() {
-        return front_strict_blocker;
+    }
+    result
+}
+
+fn active_os_auth_surface() -> Option<String> {
+    let live_ax_pid = live_frontmost_pid();
+    let live_ax_id = live_ax_pid.and_then(frontmost_identity_for_pid);
+    let ns_ws_id = ns_workspace_frontmost_identity();
+    let ns_ws_pid = ns_ws_id.as_ref().map(|id| id.pid);
+
+    let auth_check = check_frontmost_auth_candidates(live_ax_id.as_ref(), ns_ws_id.as_ref());
+    if auth_check.strict_blocker.is_some() {
+        return auth_check.strict_blocker;
     }
     // Also detect visible high-layer or frontmost OS auth / Touch ID / Gatekeeper dialogs.
-    // SAFETY: CGWindowListCopyWindowInfo returns visible on-screen windows.
+    // SAFETY: CGWindowListCopyWindowInfo returns visible on-screen windows in front-to-back order.
     let list = unsafe { CGWindowListCopyWindowInfo(ON_SCREEN_ONLY | EXCLUDE_DESKTOP, 0) };
     if list.is_null() {
-        return front_coreservices;
+        return auth_check.coreservices_label;
     }
     // SAFETY: wrapping retained CFArray from CGWindowListCopyWindowInfo.
     let list: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(list) };
+    let mut top_layer0_seen = false;
     for item in list.iter() {
         let raw = item.as_CFTypeRef();
         if raw.is_null() {
@@ -3628,17 +3890,7 @@ fn active_os_auth_surface() -> Option<String> {
         {
             continue;
         }
-        let owner = info
-            .find(CFString::from_static_string("kCGWindowOwnerName"))
-            .and_then(|v| v.downcast::<CFString>())
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-        if !is_strict_os_auth_owner(&owner) && !is_coreservices_ui_agent(&owner) {
-            continue;
-        }
         let layer = number("kCGWindowLayer").unwrap_or(0.0).round() as i64;
-        let owner_pid = number("kCGWindowOwnerPID").map(|v| v as u32);
-        let owner_is_frontmost = owner_pid.is_some() && owner_pid == front_pid;
         let bounds = info
             .find(CFString::from_static_string("kCGWindowBounds"))
             .and_then(|v| v.downcast::<CFDictionary>())
@@ -3664,6 +3916,24 @@ fn active_os_auth_surface() -> Option<String> {
                 w: 0.0,
                 h: 0.0,
             });
+        let is_top_layer0 =
+            if !top_layer0_seen && layer == 0 && bounds.w >= 24.0 && bounds.h >= 24.0 {
+                top_layer0_seen = true;
+                true
+            } else {
+                false
+            };
+        let owner = info
+            .find(CFString::from_static_string("kCGWindowOwnerName"))
+            .and_then(|v| v.downcast::<CFString>())
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        if !is_strict_os_auth_owner(&owner) && !is_coreservices_ui_agent(&owner) {
+            continue;
+        }
+        let owner_pid = number("kCGWindowOwnerPID").map(|v| v as u32);
+        let owner_is_frontmost = is_top_layer0
+            || owner_pid.is_some_and(|p| live_ax_pid == Some(p) || ns_ws_pid == Some(p));
         if is_blocking_os_auth_window(&owner, layer, bounds, owner_is_frontmost) {
             return Some(owner);
         }
@@ -5711,6 +5981,88 @@ fn set_ax_focused(el: &CFType) -> bool {
             CFString::from_static_string("AXFocused").as_concrete_TypeRef(),
             yes.as_CFTypeRef(),
         ) == 0
+    }
+}
+
+fn ax_is_focused(el: &CFType) -> Option<bool> {
+    ax_copy_attr(el, "AXFocused")
+        .and_then(|v| v.downcast::<CFBoolean>())
+        .map(bool::from)
+}
+
+fn ax_read_string_value(el: &CFType) -> Option<String> {
+    ax_copy_attr(el, "AXValue")
+        .and_then(|v| v.downcast::<CFString>())
+        .map(|s| s.to_string())
+}
+
+fn normalize_ax_value_for_compare(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn ax_value_write_applied(
+    intended: &str,
+    before: Option<&str>,
+    after: Option<&str>,
+    is_secure: bool,
+) -> bool {
+    if is_secure || intended.is_empty() {
+        return true;
+    }
+    let Some(rb) = after else {
+        return false;
+    };
+    if rb.is_empty() {
+        return false;
+    }
+    if rb == intended {
+        return true;
+    }
+    let clean_intended = strip_bidi_controls(intended);
+    let clean_rb = strip_bidi_controls(rb);
+    let norm_intended = normalize_ax_value_for_compare(&clean_intended);
+    if norm_intended.is_empty() {
+        return before != Some(rb);
+    }
+    let norm_rb = normalize_ax_value_for_compare(&clean_rb);
+    if norm_rb.is_empty() {
+        return false;
+    }
+    if norm_rb == norm_intended {
+        return true;
+    }
+    let flat_intended = clean_intended.replace(['\r', '\n'], "");
+    let flat_rb = clean_rb.replace(['\r', '\n'], "");
+    if !flat_intended.trim().is_empty() && flat_intended.trim() == flat_rb.trim() {
+        return true;
+    }
+    norm_rb.contains(&norm_intended) && before != Some(rb)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AxValueFillOutcome {
+    Applied,
+    FallbackToInteractive,
+    BackgroundNotApplied,
+}
+
+fn classify_ax_value_fill_result(
+    set_err: i32,
+    intended: &str,
+    before: Option<&str>,
+    after: Option<&str>,
+    is_secure: bool,
+    requested_delivery: Delivery,
+) -> AxValueFillOutcome {
+    if set_err != 0 {
+        return AxValueFillOutcome::FallbackToInteractive;
+    }
+    if ax_value_write_applied(intended, before, after, is_secure) {
+        AxValueFillOutcome::Applied
+    } else if requested_delivery == Delivery::Background {
+        AxValueFillOutcome::BackgroundNotApplied
+    } else {
+        AxValueFillOutcome::FallbackToInteractive
     }
 }
 
@@ -8048,5 +8400,202 @@ mod tests {
             std::process::id(),
             Some(&no_bundle_win)
         ));
+    }
+
+    #[test]
+    fn live_frontmost_pid_overrides_stale_nsworkspace_and_auth_surface_fails_closed() {
+        // 1. Live AX PID always wins over stale NSWorkspace frontmost PID, with NSWorkspace fallback.
+        assert_eq!(select_frontmost_pid(Some(200), Some(100)), Some(200));
+        assert_eq!(select_frontmost_pid(Some(200), None), Some(200));
+        assert_eq!(select_frontmost_pid(None, Some(100)), Some(100));
+        assert_eq!(select_frontmost_pid(None, None), None);
+
+        // 2. list_apps frontmost resolution prefers live AX PID over stale NSRunningApplication.isActive
+        //    so a stale `isActive: true` never marks two apps frontmost at the same time.
+        let mut apps = vec![
+            AppInfo {
+                pid: 100,
+                name: "Sikemux".into(),
+                bundle_id: Some("com.nodelike.sikemux".into()),
+                executable: None,
+                frontmost: true, // stale NSRunningApplication.isActive from 10 minutes ago
+                hidden: false,
+            },
+            AppInfo {
+                pid: 200,
+                name: "WhatsApp".into(),
+                bundle_id: Some("net.whatsapp.WhatsApp".into()),
+                executable: None,
+                frontmost: false, // stale NSRunningApplication.isActive in headless CLI
+                hidden: false,
+            },
+        ];
+        apply_live_frontmost_to_apps(&mut apps, Some(200));
+        assert!(
+            !apps[0].frontmost,
+            "stale NSWorkspace isActive must be cleared when live AX PID differs"
+        );
+        assert!(
+            apps[1].frontmost,
+            "live AX frontmost PID must mark WhatsApp frontmost"
+        );
+
+        // When live frontmost is unavailable (e.g. Accessibility disabled), fall back to NS isActive.
+        assert!(resolve_app_frontmost(100, None, true));
+        assert!(!resolve_app_frontmost(200, None, false));
+
+        // 3. active_os_auth_surface frontmost check fails closed if EITHER live AX PID OR
+        //    NSWorkspace reports an OS auth surface (by localizedName or bundleIdentifier).
+        let normal = FrontmostIdentity {
+            pid: 200,
+            name: "WhatsApp".into(),
+            bundle_id: Some("net.whatsapp.WhatsApp".into()),
+        };
+        let ax_security = FrontmostIdentity {
+            pid: 901,
+            name: "SecurityAgent".into(),
+            bundle_id: Some("com.apple.SecurityAgent".into()),
+        };
+        let ns_local_auth = FrontmostIdentity {
+            pid: 902,
+            name: "Auth".into(),
+            bundle_id: Some("com.apple.LocalAuthenticationUIAgent".into()),
+        };
+        let coreservices = FrontmostIdentity {
+            pid: 903,
+            name: "CoreServicesUIAgent".into(),
+            bundle_id: Some("com.apple.coreservices.uiagent".into()),
+        };
+
+        let res_ax_blocker = check_frontmost_auth_candidates(Some(&ax_security), Some(&normal));
+        assert_eq!(
+            res_ax_blocker.strict_blocker.as_deref(),
+            Some("SecurityAgent")
+        );
+
+        let res_ns_blocker = check_frontmost_auth_candidates(Some(&normal), Some(&ns_local_auth));
+        assert_eq!(res_ns_blocker.strict_blocker.as_deref(), Some("Auth"));
+
+        let res_ax_only_cs = check_frontmost_auth_candidates(Some(&coreservices), None);
+        assert_eq!(res_ax_only_cs.strict_blocker, None);
+        assert_eq!(
+            res_ax_only_cs.coreservices_label.as_deref(),
+            Some("CoreServicesUIAgent")
+        );
+
+        let res_clean = check_frontmost_auth_candidates(Some(&normal), Some(&normal));
+        assert_eq!(res_clean.strict_blocker, None);
+        assert_eq!(res_clean.coreservices_label, None);
+
+        // 4. Live headless smoke check on macOS: once AppKit is loaded (as Backend::new does),
+        //    AXUIElementCreateSystemWide -> AXFocusedApplication and live_frontmost_pid() both
+        //    resolve a live positive PID on a worker thread with no running main-thread NSRunLoop.
+        // SAFETY: initializes AppKit WindowServer connection just as Backend::new does.
+        let _ = unsafe { NSApplicationLoad() };
+        // SAFETY: read-only TCC preflight check.
+        if unsafe { AXIsProcessTrusted() } {
+            let (ax_pid, live_pid) =
+                std::thread::spawn(|| (live_frontmost_pid_via_ax(), live_frontmost_pid()))
+                    .join()
+                    .expect("worker thread must not panic");
+            assert!(
+                ax_pid.is_some_and(|pid| pid > 0),
+                "live_frontmost_pid_via_ax() should resolve a live positive PID without NSRunLoop"
+            );
+            assert_eq!(live_pid, ax_pid);
+        }
+    }
+
+    #[test]
+    fn catalyst_ax_value_silent_noop_detection_falls_back_in_auto_and_errors_in_background() {
+        // 1. Silent kAXErrorSuccess no-op (empty, None, or unchanged placeholder/value) on Catalyst
+        //    UISearchTextField falls back in Auto/Foreground and errors in explicit Background.
+        for (before, after) in [
+            (None, None),
+            (Some(""), Some("")),
+            (Some("Search"), Some("Search")),
+            (Some("Old chat"), Some("Old chat")),
+            // Unchanged longer string containing the intended substring is still a silent no-op.
+            (Some("Search Alice"), Some("Search Alice")),
+        ] {
+            assert_eq!(
+                classify_ax_value_fill_result(0, "Alice", before, after, false, Delivery::Auto),
+                AxValueFillOutcome::FallbackToInteractive,
+                "Auto must fall back on silent no-op before={before:?} after={after:?}"
+            );
+            assert_eq!(
+                classify_ax_value_fill_result(
+                    0,
+                    "Alice",
+                    before,
+                    after,
+                    false,
+                    Delivery::Foreground
+                ),
+                AxValueFillOutcome::FallbackToInteractive,
+                "Foreground must fall back on silent no-op before={before:?} after={after:?}"
+            );
+            assert_eq!(
+                classify_ax_value_fill_result(
+                    0,
+                    "Alice",
+                    before,
+                    after,
+                    false,
+                    Delivery::Background
+                ),
+                AxValueFillOutcome::BackgroundNotApplied,
+                "Background must return honest error on silent no-op before={before:?} after={after:?}"
+            );
+        }
+
+        // 2. Legitimate AXValue writes (exact match, trailing newline stripped, whitespace/bidi
+        //    normalization, or changed value containing intended text) report Applied.
+        for (intended, before, after) in [
+            ("Alice", Some(""), Some("Alice")),
+            ("Alice\n", Some(""), Some("Alice")),
+            ("hello  \r\n  world", Some(""), Some("hello world")),
+            ("hello\nworld", Some(""), Some("helloworld")),
+            ("Alice", Some(""), Some("\u{200e}Alice")),
+            ("example.com", Some(""), Some("https://example.com")),
+            // Idempotent write where field already holds the exact target text.
+            ("Alice", Some("Alice"), Some("Alice")),
+        ] {
+            assert_eq!(
+                classify_ax_value_fill_result(
+                    0,
+                    intended,
+                    before,
+                    after,
+                    false,
+                    Delivery::Background
+                ),
+                AxValueFillOutcome::Applied,
+                "valid AXValue write must report Applied for intended={intended:?} after={after:?}"
+            );
+        }
+
+        // 3. Empty intended text and secure (vault) fields never false-positive as silent no-ops.
+        assert_eq!(
+            classify_ax_value_fill_result(
+                0,
+                "",
+                Some("old"),
+                Some(""),
+                false,
+                Delivery::Background
+            ),
+            AxValueFillOutcome::Applied
+        );
+        assert_eq!(
+            classify_ax_value_fill_result(0, "s3cr3t", None, Some(""), true, Delivery::Background),
+            AxValueFillOutcome::Applied
+        );
+
+        // 4. Non-zero AXError falls back to interactive path regardless of delivery.
+        assert_eq!(
+            classify_ax_value_fill_result(-25205, "Alice", None, None, false, Delivery::Background),
+            AxValueFillOutcome::FallbackToInteractive
+        );
     }
 }
